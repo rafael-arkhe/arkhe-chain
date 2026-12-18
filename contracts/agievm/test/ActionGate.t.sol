@@ -19,6 +19,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
+import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
@@ -28,6 +29,10 @@ contract RevertingAegisPolicyRegistry {
 }
 
 contract RevertingOpenACVerifier is IOpenACVerifier {
+    function isProductionVerifier() external pure override returns (bool) {
+        return true;
+    }
+
     function verifyIdentity(IdentityProof calldata, bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("OPENAC_VERIFIER_UNAVAILABLE");
     }
@@ -983,8 +988,9 @@ contract ActionGateTest is Test {
         req.signature = abi.encodePacked(r, s, v);
     }
 
-    function _buildPhase0IdentityProof(
+    function _buildSignedIdentityProof(
         LeanIMTPlus leanImt,
+        uint256 holderPk,
         bytes32 nullifier,
         bytes32 policyId_,
         bytes32 actionHash,
@@ -996,9 +1002,11 @@ contract ActionGateTest is Test {
         uint64 issuedAt,
         uint64 expiresAt
     ) internal view returns (IOpenACVerifier.IdentityProof memory proof) {
-        bytes32 commitment = leanImt.computePhase0ProofCommitment(
+        bytes32 digest = leanImt.computeIdentityProofDigest(
             nullifier, policyId_, actionHash, issuerId, credentialLeaf, merkleRoot, issuedAt, expiresAt
         );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(holderPk, digest);
+        address holder = vm.addr(holderPk);
         proof = IOpenACVerifier.IdentityProof({
             nullifier: nullifier,
             policyId: policyId_,
@@ -1010,7 +1018,7 @@ contract ActionGateTest is Test {
             merkleSiblings: siblings,
             issuedAt: issuedAt,
             expiresAt: expiresAt,
-            proof: abi.encode(commitment)
+            proof: abi.encode(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(holder), abi.encodePacked(r, s, v))
         });
     }
 
@@ -1021,15 +1029,20 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.gov.v1");
         bytes32 leaf0 = keccak256("cred.agent.0");
         bytes32 leaf1 = keccak256("cred.agent.1");
         bytes32 leaf2 = keccak256("cred.agent.2");
 
+        uint256 holderPk0 = 0xB0B0;
+        uint256 holderPk1 = 0xB0B1;
+        uint256 holderPk2 = 0xB0B2;
+
         leanImt.setIssuer(issuerId, true);
-        (uint256 idx0,) = leanImt.registerCredentialLeaf(issuerId, leaf0);
-        (uint256 idx1,) = leanImt.registerCredentialLeaf(issuerId, leaf1);
-        (uint256 idx2, bytes32 root3) = leanImt.registerCredentialLeaf(issuerId, leaf2);
+        (uint256 idx0,) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, vm.addr(holderPk0));
+        (uint256 idx1,) = leanImt.registerHolderCredentialLeaf(issuerId, leaf1, vm.addr(holderPk1));
+        (uint256 idx2, bytes32 root3) = leanImt.registerHolderCredentialLeaf(issuerId, leaf2, vm.addr(holderPk2));
         assertEq(idx0, 0);
         assertEq(idx1, 1);
         assertEq(idx2, 2);
@@ -1053,8 +1066,19 @@ contract ActionGateTest is Test {
         siblingsL2[0] = bytes32(0);
         siblingsL2[1] = h01;
         bytes32 nullifier1 = keccak256("nullifier-g0-v2-1");
-        IOpenACVerifier.IdentityProof memory proofV2 = _buildPhase0IdentityProof(
-            leanImt, nullifier1, POLICY_ID, actionHashV2, issuerId, leaf2, root3, 2, siblingsL2, nowTs, nowTs + 600
+        IOpenACVerifier.IdentityProof memory proofV2 = _buildSignedIdentityProof(
+            leanImt,
+            holderPk2,
+            nullifier1,
+            POLICY_ID,
+            actionHashV2,
+            issuerId,
+            leaf2,
+            root3,
+            2,
+            siblingsL2,
+            nowTs,
+            nowTs + 600
         );
 
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 2);
@@ -1069,8 +1093,19 @@ contract ActionGateTest is Test {
         siblingsL1[0] = h0;
         siblingsL1[1] = h2;
         bytes32 nullifier2 = keccak256("nullifier-g0-stage0-2");
-        IOpenACVerifier.IdentityProof memory proofStage0 = _buildPhase0IdentityProof(
-            leanImt, nullifier2, POLICY_ID, actionHashStage0, issuerId, leaf1, root3, 1, siblingsL1, nowTs, nowTs + 600
+        IOpenACVerifier.IdentityProof memory proofStage0 = _buildSignedIdentityProof(
+            leanImt,
+            holderPk1,
+            nullifier2,
+            POLICY_ID,
+            actionHashStage0,
+            issuerId,
+            leaf1,
+            root3,
+            1,
+            siblingsL1,
+            nowTs,
+            nowTs + 600
         );
 
         ActionGate.GateResult memory resStage0 = gate.executeActionWithIdentity(
@@ -1094,10 +1129,12 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.replay.v1");
         bytes32 leaf0 = keccak256("cred.replay.0");
+        uint256 holderPk = 0xB101;
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, vm.addr(holderPk));
 
         gate.setOpenACVerifier(leanImt);
         gate.setOpenACRequired(true);
@@ -1108,8 +1145,19 @@ contract ActionGateTest is Test {
         // Primeira execução consome o nullifier.
         (ActionGate.ActionRequestV2 memory req1, bytes32 hash1) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
-        IOpenACVerifier.IdentityProof memory proof1 = _buildPhase0IdentityProof(
-            leanImt, sharedNullifier, POLICY_ID, hash1, issuerId, leaf0, root1, 0, emptySiblings, nowTs, nowTs + 600
+        IOpenACVerifier.IdentityProof memory proof1 = _buildSignedIdentityProof(
+            leanImt,
+            holderPk,
+            sharedNullifier,
+            POLICY_ID,
+            hash1,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
         );
         ActionGate.GateResult memory res1 = gate.executeRequestV2WithIdentity(req1, proof1);
         assertTrue(res1.approved);
@@ -1117,8 +1165,19 @@ contract ActionGateTest is Test {
         // Segunda execução com nonce novo (2) mas mesmo nullifier deve falhar em G0 antes de SafetyPlane e chat().
         (ActionGate.ActionRequestV2 memory req2, bytes32 hash2) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
-        IOpenACVerifier.IdentityProof memory proof2 = _buildPhase0IdentityProof(
-            leanImt, sharedNullifier, POLICY_ID, hash2, issuerId, leaf0, root1, 0, emptySiblings, nowTs, nowTs + 600
+        IOpenACVerifier.IdentityProof memory proof2 = _buildSignedIdentityProof(
+            leanImt,
+            holderPk,
+            sharedNullifier,
+            POLICY_ID,
+            hash2,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
         );
 
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
@@ -1137,10 +1196,12 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 600, 16);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.ttl.v1");
         bytes32 leaf0 = keccak256("cred.ttl.0");
+        uint256 holderPk = 0xB102;
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, vm.addr(holderPk));
 
         gate.setOpenACVerifier(leanImt);
         gate.setOpenACRequired(true);
@@ -1153,8 +1214,9 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // Expirada (expiresAt < block.timestamp).
-        IOpenACVerifier.IdentityProof memory expiredProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory expiredProof = _buildSignedIdentityProof(
             leanImt,
+            holderPk,
             keccak256("null-ttl-1"),
             POLICY_ID,
             actionHash,
@@ -1171,8 +1233,9 @@ contract ActionGateTest is Test {
         assertEq(resExpired.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Emitida no futuro (issuedAt > block.timestamp).
-        IOpenACVerifier.IdentityProof memory futureProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory futureProof = _buildSignedIdentityProof(
             leanImt,
+            holderPk,
             keccak256("null-ttl-2"),
             POLICY_ID,
             actionHash,
@@ -1189,8 +1252,9 @@ contract ActionGateTest is Test {
         assertEq(resFuture.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Janela TTL maior que maxProofTtl (601 > 600).
-        IOpenACVerifier.IdentityProof memory oversizeTtlProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory oversizeTtlProof = _buildSignedIdentityProof(
             leanImt,
+            holderPk,
             keccak256("null-ttl-3"),
             POLICY_ID,
             actionHash,
@@ -1207,8 +1271,19 @@ contract ActionGateTest is Test {
         assertEq(resOversize.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Sem validade (expiresAt == 0).
-        IOpenACVerifier.IdentityProof memory zeroExpProof = _buildPhase0IdentityProof(
-            leanImt, keccak256("null-ttl-4"), POLICY_ID, actionHash, issuerId, leaf0, root1, 0, emptySiblings, nowTs, 0
+        IOpenACVerifier.IdentityProof memory zeroExpProof = _buildSignedIdentityProof(
+            leanImt,
+            holderPk,
+            keccak256("null-ttl-4"),
+            POLICY_ID,
+            actionHash,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            0
         );
         ActionGate.GateResult memory resZeroExp = gate.executeRequestV2WithIdentity(req, zeroExpProof);
         assertFalse(resZeroExp.approved);
@@ -1221,15 +1296,18 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerA = keccak256("issuer.arkhe.a");
         bytes32 issuerB = keccak256("issuer.arkhe.b");
         bytes32 leafA = keccak256("cred.a.0");
         bytes32 leafB = keccak256("cred.b.0");
+        uint256 holderPkA = 0xB10A;
+        uint256 holderPkB = 0xB10B;
 
         leanImt.setIssuer(issuerA, true);
         leanImt.setIssuer(issuerB, true);
-        (, bytes32 rootA) = leanImt.registerCredentialLeaf(issuerA, leafA);
-        (, bytes32 rootAB) = leanImt.registerCredentialLeaf(issuerB, leafB);
+        (, bytes32 rootA) = leanImt.registerHolderCredentialLeaf(issuerA, leafA, vm.addr(holderPkA));
+        (, bytes32 rootAB) = leanImt.registerHolderCredentialLeaf(issuerB, leafB, vm.addr(holderPkB));
         bytes32 hA = leanImt.computeLeafHash(issuerA, leafA);
         bytes32 hB = leanImt.computeLeafHash(issuerB, leafB);
 
@@ -1248,8 +1326,9 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // 13a. PolicyId divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
-        IOpenACVerifier.IdentityProof memory wrongPolicy = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory wrongPolicy = _buildSignedIdentityProof(
             leanImt,
+            holderPkA,
             keccak256("null-pol-1"),
             keccak256("other-policy"),
             actionHash,
@@ -1266,8 +1345,9 @@ contract ActionGateTest is Test {
         assertEq(resPolicy.reasonCode, ReasonCodes.REJECTED_IDENTITY_POLICY_MISMATCH);
 
         // 13b. ActionHash divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
-        IOpenACVerifier.IdentityProof memory wrongAction = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory wrongAction = _buildSignedIdentityProof(
             leanImt,
+            holderPkA,
             keccak256("null-act-1"),
             POLICY_ID,
             keccak256("other-action"),
@@ -1285,8 +1365,9 @@ contract ActionGateTest is Test {
 
         // 13c. Emissor desativado -> REJECTED_UNAUTHORIZED_ISSUER.
         leanImt.setIssuer(issuerA, false);
-        IOpenACVerifier.IdentityProof memory unauthIssuer = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory unauthIssuer = _buildSignedIdentityProof(
             leanImt,
+            holderPkA,
             keccak256("null-unauth-1"),
             POLICY_ID,
             actionHash,
@@ -1309,8 +1390,9 @@ contract ActionGateTest is Test {
         assertEq(leanImt.revocationEpoch(), 1);
         assertTrue(leanImt.revocationRoot() != bytes32(0));
 
-        IOpenACVerifier.IdentityProof memory revokedLeafProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory revokedLeafProof = _buildSignedIdentityProof(
             leanImt,
+            holderPkA,
             keccak256("null-rev-leaf"),
             POLICY_ID,
             actionHash,
@@ -1333,8 +1415,9 @@ contract ActionGateTest is Test {
         vm.expectRevert(LeanIMTPlus.IssuerAlreadyRevoked.selector);
         leanImt.setIssuer(issuerB, true);
 
-        IOpenACVerifier.IdentityProof memory revokedIssuerProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory revokedIssuerProof = _buildSignedIdentityProof(
             leanImt,
+            holderPkB,
             keccak256("null-rev-issuer"),
             POLICY_ID,
             actionHash,
@@ -1353,10 +1436,12 @@ contract ActionGateTest is Test {
         // 13f. Prova Merkle inválida (siblings errados contra rootA) -> REJECTED_INVALID_IDENTITY_PROOF.
         bytes32 issuerC = keccak256("issuer.arkhe.c");
         bytes32 leafC = keccak256("cred.c.0");
+        uint256 holderPkC = 0xB10C;
         leanImt.setIssuer(issuerC, true);
-        leanImt.registerCredentialLeaf(issuerC, leafC);
-        IOpenACVerifier.IdentityProof memory badMerkle = _buildPhase0IdentityProof(
+        leanImt.registerHolderCredentialLeaf(issuerC, leafC, vm.addr(holderPkC));
+        IOpenACVerifier.IdentityProof memory badMerkle = _buildSignedIdentityProof(
             leanImt,
+            holderPkC,
             keccak256("null-bad-merkle"),
             POLICY_ID,
             actionHash,
@@ -1439,15 +1524,19 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 2);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.window.v1");
         bytes32 leaf0 = keccak256("cred.win.0");
         bytes32 leaf1 = keccak256("cred.win.1");
         bytes32 leaf2 = keccak256("cred.win.2");
+        uint256 holderPk0 = 0xB200;
+        uint256 holderPk1 = 0xB201;
+        uint256 holderPk2 = 0xB202;
 
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
-        (, bytes32 root2) = leanImt.registerCredentialLeaf(issuerId, leaf1);
-        (, bytes32 root3) = leanImt.registerCredentialLeaf(issuerId, leaf2);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, vm.addr(holderPk0));
+        (, bytes32 root2) = leanImt.registerHolderCredentialLeaf(issuerId, leaf1, vm.addr(holderPk1));
+        (, bytes32 root3) = leanImt.registerHolderCredentialLeaf(issuerId, leaf2, vm.addr(holderPk2));
 
         // Janela = 2 -> root1 expirou, root2 e root3 seguem conhecidas.
         assertFalse(leanImt.isKnownRoot(root1));
@@ -1461,8 +1550,9 @@ contract ActionGateTest is Test {
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
 
         // Raiz expirada (root1) falha fechado com REJECTED_UNAUTHORIZED_ISSUER.
-        IOpenACVerifier.IdentityProof memory staleRootProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory staleRootProof = _buildSignedIdentityProof(
             leanImt,
+            holderPk0,
             keccak256("null-stale-root"),
             POLICY_ID,
             actionHash,
@@ -1483,8 +1573,19 @@ contract ActionGateTest is Test {
         bytes32[] memory sibL0AtRoot2 = new bytes32[](1);
         sibL0AtRoot2[0] = leanImt.computeLeafHash(issuerId, leaf1);
         bytes32 nullifierWin = keccak256("null-valid-root2");
-        IOpenACVerifier.IdentityProof memory root2Proof = _buildPhase0IdentityProof(
-            leanImt, nullifierWin, POLICY_ID, actionHash, issuerId, leaf0, root2, 0, sibL0AtRoot2, nowTs, nowTs + 300
+        IOpenACVerifier.IdentityProof memory root2Proof = _buildSignedIdentityProof(
+            leanImt,
+            holderPk0,
+            nullifierWin,
+            POLICY_ID,
+            actionHash,
+            issuerId,
+            leaf0,
+            root2,
+            0,
+            sibL0AtRoot2,
+            nowTs,
+            nowTs + 300
         );
 
         safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
@@ -1499,6 +1600,114 @@ contract ActionGateTest is Test {
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
         assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierWin));
+    }
+
+    /// 16. Teste de consumidor (seam G0): observador externo sem chave privada do titular não consegue
+    ///     forjar prova G0 apenas com dados públicos de `CredentialLeafRegistered`; assinaturas com chave
+    ///     não vinculada, `v` fora de `{27, 28}` ou `high-s` são rejeitadas antes de SafetyPlane e chat().
+    function test_openac_g0_rejects_forged_proof_without_holder_signature() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        bytes32 issuerId = keccak256("issuer.arkhe.forged.v1");
+        bytes32 leaf0 = keccak256("cred.forged.0");
+        uint256 holderPk = 0xC001;
+        uint256 attackerPk = 0xBAD2;
+        address holder = vm.addr(holderPk);
+        address attacker = vm.addr(attackerPk);
+
+        // LeanIMTPlus sem signatureVerifier configurado não é produtivo e é bloqueado em setOpenACVerifier.
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
+        gate.setOpenACVerifier(leanImt);
+
+        // Simulador Fase 0 isolado em test/mocks/ também é bloqueado em setOpenACVerifier.
+        MockPhase0OpenACVerifier mockPhase0 = new MockPhase0OpenACVerifier(3600);
+        assertFalse(mockPhase0.isProductionVerifier(), "MockPhase0OpenACVerifier deve retornar false");
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
+        gate.setOpenACVerifier(mockPhase0);
+
+        leanImt.setSignatureVerifier(verifier);
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, holder);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        (ActionGate.ActionRequestV2 memory req, bytes32 actionHash) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        bytes32 nullifier = keccak256("null-forged-no-secret");
+        bytes32 publicCommitment = keccak256(
+            abi.encode(
+                keccak256("ARKHE_OPENAC_G0_PHASE0_PROOF_V1"),
+                block.chainid,
+                address(leanImt),
+                nullifier,
+                POLICY_ID,
+                actionHash,
+                issuerId,
+                leaf0,
+                root1,
+                nowTs,
+                nowTs + 300
+            )
+        );
+        IOpenACVerifier.IdentityProof memory forgedProof = IOpenACVerifier.IdentityProof({
+            nullifier: nullifier,
+            policyId: POLICY_ID,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 300,
+            proof: abi.encode(publicCommitment)
+        });
+
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 16a. Hash público Fase 0 (somente dados de CredentialLeafRegistered) -> REJECTED_INVALID_IDENTITY_PROOF.
+        ActionGate.GateResult memory resForged = gate.executeRequestV2WithIdentity(req, forgedProof);
+        assertFalse(resForged.approved, "prova forjada sem assinatura do titular deve ser rejeitada");
+        assertEq(resForged.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+
+        // 16b. Assinatura válida EIP-712 de chave não vinculada à credentialLeaf -> REJECTED_INVALID_IDENTITY_PROOF.
+        bytes32 digest = leanImt.computeIdentityProofDigest(
+            nullifier, POLICY_ID, actionHash, issuerId, leaf0, root1, nowTs, nowTs + 300
+        );
+        (uint8 vAtt, bytes32 rAtt, bytes32 sAtt) = vm.sign(attackerPk, digest);
+        IOpenACVerifier.IdentityProof memory wrongHolderProof = forgedProof;
+        wrongHolderProof.proof = abi.encode(
+            ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(attacker), abi.encodePacked(rAtt, sAtt, vAtt)
+        );
+        ActionGate.GateResult memory resWrongHolder = gate.executeRequestV2WithIdentity(req, wrongHolderProof);
+        assertFalse(resWrongHolder.approved, "chave nao vinculada a folha deve ser rejeitada");
+        assertEq(resWrongHolder.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+
+        // 16c. Assinatura do titular com v fora de {27, 28} -> REJECTED_INVALID_IDENTITY_PROOF.
+        (uint8 vHolder, bytes32 rHolder, bytes32 sHolder) = vm.sign(holderPk, digest);
+        IOpenACVerifier.IdentityProof memory badVProof = forgedProof;
+        badVProof.proof = abi.encode(
+            ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(holder), abi.encodePacked(rHolder, sHolder, uint8(26))
+        );
+        ActionGate.GateResult memory resBadV = gate.executeRequestV2WithIdentity(req, badVProof);
+        assertFalse(resBadV.approved, "assinatura com v invalido deve ser rejeitada");
+        assertEq(resBadV.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+
+        // 16d. Assinatura do titular com high-s (maleabilidade) -> REJECTED_INVALID_IDENTITY_PROOF.
+        bytes32 highS = bytes32(SECP256K1_N - uint256(sHolder));
+        uint8 flippedV = vHolder == 27 ? 28 : 27;
+        IOpenACVerifier.IdentityProof memory highSProof = forgedProof;
+        highSProof.proof = abi.encode(
+            ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(holder), abi.encodePacked(rHolder, highS, flippedV)
+        );
+        ActionGate.GateResult memory resHighS = gate.executeRequestV2WithIdentity(req, highSProof);
+        assertFalse(resHighS.approved, "assinatura high-s deve ser rejeitada");
+        assertEq(resHighS.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
     }
 
     /// @notice Guardrail 1 (teste de consumidor): `_preflightAndExecute` exige conjunção `S3 && S7 -> E_EXEC`
@@ -1570,5 +1779,95 @@ contract ActionGateTest is Test {
         assertFalse(res.approved, "ActionGate deve bloquear proposta em HOLD");
         assertEq(res.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve propagar ReasonCodes.SAFETY_HOLD");
         assertEq(gate.lastNonce(signerKey), 0, "HOLD nao deve consumir nonce antes da verificacao");
+    }
+
+    function test_tool_call_with_identity_and_zero_capability_flags_fails_closed() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        leanImt.setSignatureVerifier(verifier);
+        bytes32 issuerId = keccak256("issuer.arkhe.toolcall.v1");
+        bytes32 leaf0 = keccak256("cred.toolcall.0");
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, signer);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes32[] memory emptySiblings = new bytes32[](0);
+
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.consumeActionBudget.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 1. executeRequestV2WithIdentity com TOOL_CALL e capabilityFlags == 0 falha fechado sem consumir orçamento nem nonce.
+        (ActionGate.ActionRequestV2 memory zeroFlagsReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        zeroFlagsReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        zeroFlagsReq.capabilityFlags = 0;
+        bytes32 zeroFlagsHash = gate.computeRequestV2MessageHash(zeroFlagsReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, zeroFlagsHash);
+            zeroFlagsReq.signature = abi.encodePacked(r, s, v);
+        }
+        bytes32 nullifierZero = keccak256("null-toolcall-zero-flags");
+        IOpenACVerifier.IdentityProof memory proofZero = _buildSignedIdentityProof(
+            leanImt,
+            SIGNER_PK,
+            nullifierZero,
+            POLICY_ID,
+            zeroFlagsHash,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
+        );
+
+        ActionGate.GateResult memory resZero = gate.executeRequestV2WithIdentity(zeroFlagsReq, proofZero);
+        assertFalse(resZero.approved);
+        assertEq(resZero.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resZero.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierZero));
+
+        // 2. TOOL_CALL com CAP_PROOF_ENVELOPE sem CAP_SKILL_PIN nem CAP_TYPED_ACTION também falha fechado.
+        (ActionGate.ActionRequestV2 memory proofOnlyReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        proofOnlyReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        proofOnlyReq.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
+        proofOnlyReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        proofOnlyReq.proofEnvelope = abi.encode(bytes32(uint256(1)));
+        bytes32 proofOnlyHash = gate.computeRequestV2MessageHash(proofOnlyReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, proofOnlyHash);
+            proofOnlyReq.signature = abi.encodePacked(r, s, v);
+        }
+        bytes32 nullifierProofOnly = keccak256("null-toolcall-proof-only");
+        IOpenACVerifier.IdentityProof memory proofOnlyIdentity = _buildSignedIdentityProof(
+            leanImt,
+            SIGNER_PK,
+            nullifierProofOnly,
+            POLICY_ID,
+            proofOnlyHash,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
+        );
+
+        ActionGate.GateResult memory resProofOnly = gate.executeRequestV2WithIdentity(proofOnlyReq, proofOnlyIdentity);
+        assertFalse(resProofOnly.approved);
+        assertEq(resProofOnly.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resProofOnly.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierProofOnly));
     }
 }

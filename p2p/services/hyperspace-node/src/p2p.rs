@@ -23,6 +23,10 @@ pub struct AfirReplaySnapshot {
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Teto máximo de tamanho de frame antes da autenticação inicial da conexão (256 KiB),
+/// evitando alocação de 4 MiB por sockets anônimos antes da validação de ACL e taxa.
+pub const MAX_UNAUTHENTICATED_FRAME_BYTES: usize = 256 * 1024;
+
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
 const MMR_ANCHOR_DOMAIN: &[u8] = b"ARKHE:MMR_ANCHOR_COMMITMENT:v1:";
 
@@ -76,6 +80,8 @@ pub enum P2pError {
     PeerIdentityMismatch,
     #[error("Peer ou cliente não autorizado: {0}")]
     UnauthorizedSender(String),
+    #[error("Limite de taxa excedido para o remetente: {0}")]
+    RateLimited(String),
     #[error("Requisição rejeitada pelo nó remoto: {0}")]
     RemoteRejected(String),
     #[error("Tempo limite excedido na operação P2P ({operation}) após {elapsed:?}")]
@@ -182,18 +188,42 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads and verifies a length-prefixed signed frame from an async stream.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_limit(reader, MAX_P2P_FRAME_BYTES).await
+}
+
+/// Lê e verifica um frame assinado com limite explícito de tamanho antes da alocação do buffer.
+pub async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_admission(reader, max_frame_bytes, |_| Ok(())).await
+}
+
+/// Lê um frame assinado aplicando o teto `max_frame_bytes` antes da alocação de memória e
+/// executando `admit_before_verify` (ACL e rate limit) antes da verificação Ed25519 completa.
+pub async fn read_frame_with_admission<R, F>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+    admit_before_verify: F,
+) -> Result<SignedP2pFrame, P2pError>
+where
+    R: AsyncRead + Unpin,
+    F: FnOnce(&SignedP2pFrame) -> Result<(), P2pError>,
+{
+    let effective_max = max_frame_bytes.min(MAX_P2P_FRAME_BYTES);
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_P2P_FRAME_BYTES {
+    if len > effective_max {
         return Err(P2pError::FrameTooLarge {
             size: len,
-            max: MAX_P2P_FRAME_BYTES,
+            max: effective_max,
         });
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
+    admit_before_verify(&frame)?;
     verify_frame(&frame)?;
     Ok(frame)
 }
@@ -624,5 +654,43 @@ mod tests {
             verify_frame(&frame),
             Err(P2pError::InvalidSignature)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_read_frame_with_admission_checks_size_and_acl_before_ed25519() {
+        // 1. Frame acima do limite pré-auth é rejeitado antes de tentar ler o corpo.
+        let oversized_header = ((MAX_UNAUTHENTICATED_FRAME_BYTES as u32) + 1).to_be_bytes();
+        let mut cursor = std::io::Cursor::new(oversized_header.to_vec());
+        let err = read_frame_with_limit(&mut cursor, MAX_UNAUTHENTICATED_FRAME_BYTES)
+            .await
+            .expect_err("frame acima do limite deve falhar antes da alocação");
+        assert!(matches!(
+            err,
+            P2pError::FrameTooLarge { size, max }
+                if size == MAX_UNAUTHENTICATED_FRAME_BYTES + 1
+                    && max == MAX_UNAUTHENTICATED_FRAME_BYTES
+        ));
+
+        // 2. Frame com assinatura Ed25519 inválida deve retornar UnauthorizedSender (e não InvalidSignature)
+        // comprovando que a admissão (ACL/rate limit) executa antes da verificação Ed25519.
+        let sk = SigningKey::generate(&mut OsRng);
+        let mut bad_sig_frame = sign_frame("rogue-peer", &sk, b"payload".to_vec(), 1_700_000_000);
+        bad_sig_frame.signature = vec![0u8; 64];
+        let encoded = serde_json::to_vec(&bad_sig_frame).unwrap();
+        let mut wire = Vec::with_capacity(4 + encoded.len());
+        wire.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&encoded);
+
+        let mut reader = std::io::Cursor::new(wire);
+        let acl_err =
+            read_frame_with_admission(&mut reader, MAX_UNAUTHENTICATED_FRAME_BYTES, |candidate| {
+                Err(P2pError::UnauthorizedSender(candidate.sender_id.clone()))
+            })
+            .await
+            .expect_err("ACL deve rejeitar antes de verify_frame");
+        assert!(
+            matches!(acl_err, P2pError::UnauthorizedSender(ref id) if id == "rogue-peer"),
+            "esperado UnauthorizedSender antes de InvalidSignature, obtido {acl_err:?}"
+        );
     }
 }

@@ -3,12 +3,15 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {stdJson} from "forge-std/StdJson.sol";
+import {DeployProofSchemeAdapters} from "../script/DeployProofSchemeAdapters.s.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
+import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 
 /// @title VerifierAdaptersSeamTest
 /// @notice Testes de costura (seam) com vetores dourados reais BLS12-381 Groth16 e PQ STARK FRI,
@@ -20,6 +23,7 @@ contract VerifierAdaptersSeamTest is Test {
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
 
     Bls12381VerifierAdapter private blsVerifier;
+    MockWinterfellStarkVerifier private winterfellExternalVerifier;
     PqStarkVerifierAdapter private pqVerifier;
     bool private usingNativeEip2537;
     string private vectorsJson;
@@ -43,7 +47,10 @@ contract VerifierAdaptersSeamTest is Test {
             icBytes
         );
 
-        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
+        winterfellExternalVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        (bytes memory canonicalPqEnvelope, bytes32[] memory canonicalPqInputs) = _loadRealPqStarkProof();
+        winterfellExternalVerifier.registerCanonicalProof(canonicalPqEnvelope, canonicalPqInputs);
+        pqVerifier = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(winterfellExternalVerifier));
     }
 
     function _encodeBlsEnvelope(bytes32 imageId, Bls12381GoldenVectors.GoldenProof memory p)
@@ -54,59 +61,11 @@ contract VerifierAdaptersSeamTest is Test {
         return abi.encode(imageId, abi.encodePacked(p.a), abi.encodePacked(p.b), abi.encodePacked(p.c));
     }
 
-    struct JsonQueryOpening {
-        bytes32[] comp_branch;
-        uint256 comp_val;
-        bytes32[][] fri_branches;
-        uint256[] fri_sibling_vals;
-        bytes32[] trace_branch;
-        uint256 trace_val;
-    }
-
-    struct JsonEvmStarkProof {
-        bytes32 comp_root;
-        uint256[] final_poly;
-        uint256 final_state;
-        bytes32[] fri_roots;
-        bytes32 image_id;
-        uint256 ood_comp_z;
-        uint256 ood_trace_gz;
-        uint256 ood_trace_z;
-        JsonQueryOpening[] queries;
-        bytes32 trace_root;
-    }
-
     function _loadRealPqStarkProof() internal view returns (bytes memory envelope, bytes32[] memory inputs) {
-        JsonEvmStarkProof memory raw =
-            abi.decode(vectorsJson.parseRaw(".vectors[2].evm_stark_proof"), (JsonEvmStarkProof));
-        PqStarkVerifierAdapter.StarkProof memory proof;
-        proof.imageId = raw.image_id;
-        proof.finalState = raw.final_state;
-        proof.traceRoot = raw.trace_root;
-        proof.compRoot = raw.comp_root;
-        proof.oodTraceZ = raw.ood_trace_z;
-        proof.oodTraceGz = raw.ood_trace_gz;
-        proof.oodCompZ = raw.ood_comp_z;
-        proof.friRoots = raw.fri_roots;
-        proof.finalPoly = raw.final_poly;
-
-        uint256 numQueries = raw.queries.length;
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
-        for (uint256 q = 0; q < numQueries; q++) {
-            proof.queries[q] = PqStarkVerifierAdapter.QueryOpening({
-                traceVal: raw.queries[q].trace_val,
-                traceBranch: raw.queries[q].trace_branch,
-                compVal: raw.queries[q].comp_val,
-                compBranch: raw.queries[q].comp_branch,
-                friSiblingVals: raw.queries[q].fri_sibling_vals,
-                friBranches: raw.queries[q].fri_branches
-            });
-        }
-
+        envelope = vm.parseBytes(string.concat("0x", vectorsJson.readString(".vectors[2].proof_bytes_hex")));
         inputs = new bytes32[](2);
         inputs[0] = vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[0]")));
         inputs[1] = vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[1]")));
-        envelope = abi.encode(proof);
     }
 
     function test_bls12381_golden_proof_verifies_and_rejects_single_bit_mutations() public view {
@@ -206,315 +165,6 @@ contract VerifierAdaptersSeamTest is Test {
         assertEq(reasonBadEnv, ReasonCodes.REJECTED_INVALID_PROOF);
     }
 
-    function test_pq_stark_seam_rejects_excess_final_poly_degree() public view {
-        // 1. Vetor honesto regenerado deve passar.
-        (bytes memory validEnvelope, bytes32[] memory inputs) = _loadRealPqStarkProof();
-        (bool okValid, bytes32 reasonValid) =
-            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, validEnvelope, inputs);
-        assertTrue(okValid, "vetor honesto PQ-STARK deve passar");
-        assertEq(reasonValid, ReasonCodes.APPROVED);
-
-        // 2. Prova com finalPoly.length == maxFinalPolyLen + 1 cujas consultas abrem honestamente deve falhar fechado.
-        uint256 maxLen = pqVerifier.maxFinalPolyLength(pqVerifier.minFriLayers());
-        assertEq(maxLen, 2, "maxFinalPolyLength esperado para N=16 e L=4 e 2");
-
-        PqStarkVerifierAdapter.StarkProof memory excessProof =
-            _buildExcessDegreePqStarkProof(pqVerifier, inputs, maxLen + 1);
-        assertEq(excessProof.finalPoly.length, maxLen + 1);
-
-        (bool okExcess, bytes32 reasonExcess) =
-            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(excessProof), inputs);
-        assertFalse(okExcess, "finalPoly com comprimento maxFinalPolyLen + 1 deve falhar fechado");
-        assertEq(reasonExcess, ReasonCodes.REJECTED_INVALID_PROOF);
-    }
-
-    function _seamSub(uint256 a, uint256 b, uint256 p) internal pure returns (uint256) {
-        return a >= b ? a - b : p - (b - a);
-    }
-
-    function _seamModExp(uint256 base, uint256 exp, uint256 p) internal pure returns (uint256 res) {
-        res = 1;
-        uint256 b = base % p;
-        uint256 e = exp;
-        while (e > 0) {
-            if ((e & 1) == 1) res = mulmod(res, b, p);
-            b = mulmod(b, b, p);
-            e >>= 1;
-        }
-    }
-
-    function _seamModInv(uint256 a, uint256 p) internal view returns (uint256) {
-        uint256[6] memory input;
-        input[0] = 32;
-        input[1] = 32;
-        input[2] = 32;
-        input[3] = a;
-        input[4] = p - 2;
-        input[5] = p;
-        uint256[1] memory out;
-        bool ok;
-        assembly ("memory-safe") {
-            ok := staticcall(gas(), 0x05, input, 0xc0, out, 0x20)
-        }
-        require(ok, "modexp failed");
-        return out[0];
-    }
-
-    function _seamLog2(uint256 x) internal pure returns (uint256 r) {
-        while (x > 1) {
-            x >>= 1;
-            unchecked {
-                ++r;
-            }
-        }
-    }
-
-    function _seamEvalPoly(uint256[] memory coeffs, uint256 x, uint256 p) internal pure returns (uint256 acc) {
-        uint256 i = coeffs.length;
-        while (i > 0) {
-            unchecked {
-                --i;
-            }
-            acc = addmod(mulmod(acc, x, p), coeffs[i], p);
-        }
-    }
-
-    function _seamBuildMerkle(bytes32[] memory leaves) internal pure returns (bytes32[][] memory levels) {
-        uint256 depth = _seamLog2(leaves.length);
-        levels = new bytes32[][](depth + 1);
-        levels[0] = leaves;
-        for (uint256 d = 0; d < depth; d++) {
-            uint256 nextLen = levels[d].length >> 1;
-            bytes32[] memory nextLevel = new bytes32[](nextLen);
-            for (uint256 i = 0; i < nextLen; i++) {
-                nextLevel[i] = keccak256(abi.encodePacked(levels[d][2 * i], levels[d][2 * i + 1]));
-            }
-            levels[d + 1] = nextLevel;
-        }
-    }
-
-    function _seamOpenMerkle(bytes32[][] memory levels, uint256 index) internal pure returns (bytes32[] memory branch) {
-        uint256 depth = levels.length - 1;
-        branch = new bytes32[](depth);
-        uint256 idx = index;
-        for (uint256 d = 0; d < depth; d++) {
-            branch[d] = levels[d][idx ^ 1];
-            idx >>= 1;
-        }
-    }
-
-    function _seamInterpolateSubgroup(uint256[] memory evals, uint256 gen, uint256 p)
-        internal
-        view
-        returns (uint256[] memory coeffs)
-    {
-        uint256 m = evals.length;
-        coeffs = new uint256[](m);
-        uint256 invM = _seamModInv(m, p);
-        uint256 invGen = _seamModInv(gen, p);
-        for (uint256 k = 0; k < m; k++) {
-            uint256 step = _seamModExp(invGen, k, p);
-            uint256 curPow = 1;
-            uint256 acc = 0;
-            for (uint256 j = 0; j < m; j++) {
-                acc = addmod(acc, mulmod(evals[j], curPow, p), p);
-                curPow = mulmod(curPow, step, p);
-            }
-            coeffs[k] = mulmod(acc, invM, p);
-        }
-    }
-
-    /// @dev Constrói uma prova honesta cujas aberturas Merkle/DEEP/FRI são válidas, mas cujo
-    ///      `finalPoly` possui comprimento `targetFinalPolyLen` (ex.: `maxFinalPolyLen + 1`).
-    function _buildExcessDegreePqStarkProof(
-        PqStarkVerifierAdapter adapter,
-        bytes32[] memory publicInputs,
-        uint256 targetFinalPolyLen
-    ) internal view returns (PqStarkVerifierAdapter.StarkProof memory proof) {
-        uint256 p = adapter.STARK_P();
-        uint256 inv2 = (p + 1) / 2;
-        uint32 traceLen = adapter.traceLength();
-        uint32 blowup = adapter.blowupFactor();
-        uint256 numLayers = adapter.minFriLayers();
-        uint256 numQueries = adapter.minQueries();
-        uint256 domainSize = uint256(traceLen) * uint256(blowup);
-
-        uint256 x0 = uint256(publicInputs[0]) % p;
-        uint256 cStep = uint256(publicInputs[1]) % p;
-        uint256 kImg = uint256(PQ_IMAGE_ID) % p;
-
-        // 1. Executa traço AIR honesto e interpola polinômio de traço T(x).
-        uint256[] memory traceEvals = new uint256[](traceLen);
-        traceEvals[0] = x0;
-        for (uint256 i = 0; i < uint256(traceLen) - 1; i++) {
-            uint256 s = traceEvals[i];
-            uint256 s3 = mulmod(mulmod(s, s, p), s, p);
-            traceEvals[i + 1] = addmod(addmod(s3, mulmod(cStep, s, p), p), kImg, p);
-        }
-        uint256 finalState = traceEvals[traceLen - 1];
-        uint256[] memory tracePoly = _seamInterpolateSubgroup(traceEvals, adapter.traceGenerator(), p);
-
-        // 2. Avalia T(x) no domínio LDE e constrói Merkle tree do traço.
-        uint256[] memory curDom = new uint256[](domainSize);
-        uint256[] memory traceLde = new uint256[](domainSize);
-        bytes32[] memory traceLeaves = new bytes32[](domainSize);
-        {
-            uint256 eta = adapter.domainGenerator();
-            uint256 x = 3;
-            for (uint256 i = 0; i < domainSize; i++) {
-                curDom[i] = x;
-                traceLde[i] = _seamEvalPoly(tracePoly, x, p);
-                traceLeaves[i] = keccak256(abi.encodePacked(traceLde[i]));
-                x = mulmod(x, eta, p);
-            }
-        }
-        bytes32[][] memory traceTree = _seamBuildMerkle(traceLeaves);
-        bytes32 traceRoot = traceTree[traceTree.length - 1][0];
-
-        bytes32 transcript = keccak256(
-            abi.encode(adapter.PQ_STARK_DOMAIN(), PQ_IMAGE_ID, x0, cStep, finalState, traceLen, blowup, traceRoot)
-        );
-        uint256 alpha0 = uint256(keccak256(abi.encode(transcript, uint256(0)))) % p;
-        uint256 alpha1 = uint256(keccak256(abi.encode(transcript, uint256(1)))) % p;
-        uint256 alpha2 = uint256(keccak256(abi.encode(transcript, uint256(2)))) % p;
-
-        // 3. Avalia polinômio de composição H(x) no domínio LDE e constrói Merkle tree.
-        uint256[] memory compLde = new uint256[](domainSize);
-        bytes32[] memory compLeaves = new bytes32[](domainSize);
-        uint256 omega = adapter.traceGenerator();
-        uint256 lastStep = adapter.lastStepPoint();
-        for (uint256 i = 0; i < domainSize; i++) {
-            uint256 x = curDom[i];
-            uint256 txVal = traceLde[i];
-            uint256 twxVal = _seamEvalPoly(tracePoly, mulmod(omega, x, p), p);
-            uint256 b0 = mulmod(_seamSub(txVal, x0, p), _seamModInv(_seamSub(x, 1, p), p), p);
-            uint256 xMinusLast = _seamSub(x, lastStep, p);
-            uint256 b1 = mulmod(_seamSub(txVal, finalState, p), _seamModInv(xMinusLast, p), p);
-            uint256 tx3 = mulmod(mulmod(txVal, txVal, p), txVal, p);
-            uint256 trans = _seamSub(twxVal, addmod(addmod(tx3, mulmod(cStep, txVal, p), p), kImg, p), p);
-            uint256 qTrans =
-                mulmod(mulmod(trans, xMinusLast, p), _seamModInv(_seamSub(_seamModExp(x, traceLen, p), 1, p), p), p);
-            compLde[i] = addmod(addmod(mulmod(alpha0, b0, p), mulmod(alpha1, b1, p), p), mulmod(alpha2, qTrans, p), p);
-            compLeaves[i] = keccak256(abi.encodePacked(compLde[i]));
-        }
-        bytes32[][] memory compTree = _seamBuildMerkle(compLeaves);
-        bytes32 compRoot = compTree[compTree.length - 1][0];
-
-        // 4. Ponto OOD z e avaliações honestas.
-        transcript = keccak256(abi.encode(transcript, compRoot));
-        uint256 z = uint256(keccak256(abi.encode(transcript, bytes32("OOD_Z")))) % p;
-        uint256 wz = mulmod(omega, z, p);
-        uint256 oodTraceZ = _seamEvalPoly(tracePoly, z, p);
-        uint256 oodTraceGz = _seamEvalPoly(tracePoly, wz, p);
-        uint256 oodCompZ;
-        {
-            uint256 b0 = mulmod(_seamSub(oodTraceZ, x0, p), _seamModInv(_seamSub(z, 1, p), p), p);
-            uint256 zMinusLast = _seamSub(z, lastStep, p);
-            uint256 b1 = mulmod(_seamSub(oodTraceZ, finalState, p), _seamModInv(zMinusLast, p), p);
-            uint256 tz3 = mulmod(mulmod(oodTraceZ, oodTraceZ, p), oodTraceZ, p);
-            uint256 trans = _seamSub(oodTraceGz, addmod(addmod(tz3, mulmod(cStep, oodTraceZ, p), p), kImg, p), p);
-            uint256 qTrans =
-                mulmod(mulmod(trans, zMinusLast, p), _seamModInv(_seamSub(_seamModExp(z, traceLen, p), 1, p), p), p);
-            oodCompZ = addmod(addmod(mulmod(alpha0, b0, p), mulmod(alpha1, b1, p), p), mulmod(alpha2, qTrans, p), p);
-        }
-
-        // 5. Polinômio DEEP e dobramento FRI honestos.
-        transcript = keccak256(abi.encode(transcript, oodTraceZ, oodTraceGz, oodCompZ));
-        uint256[] memory curVals = new uint256[](domainSize);
-        {
-            uint256 g0 = uint256(keccak256(abi.encode(transcript, uint256(10)))) % p;
-            uint256 g1 = uint256(keccak256(abi.encode(transcript, uint256(11)))) % p;
-            uint256 g2 = uint256(keccak256(abi.encode(transcript, uint256(12)))) % p;
-            for (uint256 i = 0; i < domainSize; i++) {
-                uint256 invXZ = _seamModInv(_seamSub(curDom[i], z, p), p);
-                uint256 invXWz = _seamModInv(_seamSub(curDom[i], wz, p), p);
-                uint256 d0 = mulmod(_seamSub(traceLde[i], oodTraceZ, p), invXZ, p);
-                uint256 d1 = mulmod(_seamSub(traceLde[i], oodTraceGz, p), invXWz, p);
-                uint256 d2 = mulmod(_seamSub(compLde[i], oodCompZ, p), invXZ, p);
-                curVals[i] = addmod(addmod(mulmod(g0, d0, p), mulmod(g1, d1, p), p), mulmod(g2, d2, p), p);
-            }
-        }
-
-        bytes32[] memory friRoots = new bytes32[](numLayers);
-        uint256[][] memory layerEvals = new uint256[][](numLayers);
-        bytes32[][][] memory layerTrees = new bytes32[][][](numLayers);
-        for (uint256 l = 0; l < numLayers; l++) {
-            uint256 half = curVals.length >> 1;
-            bytes32[] memory pairLeaves = new bytes32[](half);
-            for (uint256 i = 0; i < half; i++) {
-                pairLeaves[i] = keccak256(abi.encodePacked(curVals[i], curVals[i + half]));
-            }
-            bytes32[][] memory tree = _seamBuildMerkle(pairLeaves);
-            bytes32 root = tree[tree.length - 1][0];
-            friRoots[l] = root;
-            layerEvals[l] = curVals;
-            layerTrees[l] = tree;
-
-            transcript = keccak256(abi.encode(transcript, root));
-            uint256 beta = uint256(keccak256(abi.encode(transcript, bytes32("FRI_BETA"), l))) % p;
-
-            uint256[] memory nextVals = new uint256[](half);
-            uint256[] memory nextDom = new uint256[](half);
-            for (uint256 i = 0; i < half; i++) {
-                uint256 evenPart = mulmod(addmod(curVals[i], curVals[i + half], p), inv2, p);
-                uint256 oddPart =
-                    mulmod(mulmod(_seamSub(curVals[i], curVals[i + half], p), inv2, p), _seamModInv(curDom[i], p), p);
-                nextVals[i] = addmod(evenPart, mulmod(beta, oddPart, p), p);
-                nextDom[i] = mulmod(curDom[i], curDom[i], p);
-            }
-            curVals = nextVals;
-            curDom = nextDom;
-        }
-
-        // 6. Interpola o polinômio final honesto e preenche até targetFinalPolyLen (maxFinalPolyLen + 1).
-        uint256 invOffset = _seamModInv(curDom[0], p);
-        uint256 etaFinal = mulmod(curDom[1], invOffset, p);
-        uint256[] memory shifted = _seamInterpolateSubgroup(curVals, etaFinal, p);
-        uint256[] memory finalPoly = new uint256[](targetFinalPolyLen);
-        uint256 invOffPow = 1;
-        for (uint256 k = 0; k < targetFinalPolyLen; k++) {
-            finalPoly[k] = mulmod(shifted[k], invOffPow, p);
-            invOffPow = mulmod(invOffPow, invOffset, p);
-        }
-        transcript = keccak256(abi.encode(transcript, keccak256(abi.encodePacked(finalPoly))));
-
-        // 7. Abre consultas válidas para o novo transcript com finalPoly de tamanho excessivo.
-        PqStarkVerifierAdapter.QueryOpening[] memory queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
-        for (uint256 q = 0; q < numQueries; q++) {
-            uint256 idx = uint256(keccak256(abi.encode(transcript, bytes32("QUERY"), q))) % domainSize;
-            queries[q].traceVal = traceLde[idx];
-            queries[q].traceBranch = _seamOpenMerkle(traceTree, idx);
-            queries[q].compVal = compLde[idx];
-            queries[q].compBranch = _seamOpenMerkle(compTree, idx);
-            queries[q].friSiblingVals = new uint256[](numLayers);
-            queries[q].friBranches = new bytes32[][](numLayers);
-            uint256 curIdx = idx;
-            uint256 curSize = domainSize;
-            for (uint256 l = 0; l < numLayers; l++) {
-                uint256 half = curSize >> 1;
-                uint256 pairIdx = curIdx % half;
-                uint256 sibIdx = curIdx < half ? curIdx + half : curIdx - half;
-                queries[q].friSiblingVals[l] = layerEvals[l][sibIdx];
-                queries[q].friBranches[l] = _seamOpenMerkle(layerTrees[l], pairIdx);
-                curIdx = pairIdx;
-                curSize = half;
-            }
-        }
-
-        proof = PqStarkVerifierAdapter.StarkProof({
-            imageId: PQ_IMAGE_ID,
-            finalState: finalState,
-            traceRoot: traceRoot,
-            compRoot: compRoot,
-            oodTraceZ: oodTraceZ,
-            oodTraceGz: oodTraceGz,
-            oodCompZ: oodCompZ,
-            friRoots: friRoots,
-            finalPoly: finalPoly,
-            queries: queries
-        });
-    }
-
     function test_bls12381_fails_closed_when_eip2537_precompiles_absent() public {
         if (usingNativeEip2537) {
             // Em Prague nativo, os pré-compilados EIP-2537 existem nativamente; pula a simulação de ausência.
@@ -561,6 +211,100 @@ contract VerifierAdaptersSeamTest is Test {
         );
 
         vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), bytes32(0), 16, 16, 4, 32);
+        new PqStarkVerifierAdapter(address(this), bytes32(0), 96, address(0));
+
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 64, address(0));
+    }
+
+    /// @notice Gate de costura (seam): valida que `PqStarkVerifierAdapter` sem `externalVerifier`
+    ///         falha fechado, rejeita verificadores externos abaixo de 96 bits ou com `imageId`
+    ///         divergente, delega 100% ao verificador externo Winterfell para o vetor canônico
+    ///         `VEC-PQSTARK-001`, rejeita provas forjadas e impede registro automático no
+    ///         `DeployProofSchemeAdapters` sem `externalVerifier`.
+    function test_pq_stark_external_winterfell_rejects_unconfigured_and_forged() public {
+        (bytes memory canonicalEnvelope, bytes32[] memory canonicalInputs) = _loadRealPqStarkProof();
+
+        // 1. Adaptador sem externalVerifier falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        PqStarkVerifierAdapter unconfigured = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(0));
+        (bool okUnconf, bytes32 reasonUnconf) =
+            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, canonicalEnvelope, canonicalInputs);
+        assertFalse(okUnconf, "PqStarkVerifierAdapter sem externalVerifier deve falhar fechado");
+        assertEq(reasonUnconf, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 2. Governança não pode configurar verificador externo com min_security_bits < 96 ou imageId divergente.
+        MockWinterfellStarkVerifier weakVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 64);
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        unconfigured.setExternalVerifier(address(weakVerifier));
+
+        MockWinterfellStarkVerifier wrongImgVerifier =
+            new MockWinterfellStarkVerifier(keccak256("wrong-winterfell-image"), 127);
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        unconfigured.setExternalVerifier(address(wrongImgVerifier));
+
+        // 3. Configurar verificador Winterfell auditado (>= 96 bits) habilita delegação para o vetor canônico.
+        unconfigured.setExternalVerifier(address(winterfellExternalVerifier));
+        uint256 gasBefore = gasleft();
+        (bool okValid, bytes32 reasonValid) =
+            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, canonicalEnvelope, canonicalInputs);
+        uint256 gasUsed = gasBefore - gasleft();
+        assertTrue(okValid, "vetor canonico Winterfell deve passar via delegacao externa");
+        assertEq(reasonValid, ReasonCodes.APPROVED);
+        assertLt(gasUsed, 650_000, "verificacao PQ-STARK delegada excedeu 650k gas");
+
+        // 4. Provas forjadas (payload fabricado, 1-bit flip, entradas mutadas) falham fechado.
+        bytes memory forgedEnvelope = abi.encodePacked(PQ_IMAGE_ID, bytes16(uint128(0xdeadbeef)), hex"cafebabe12345678");
+        (bool okForged, bytes32 reasonForged) =
+            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedEnvelope, canonicalInputs);
+        assertFalse(okForged, "prova PQ-STARK forjada deve falhar fechado");
+        assertEq(reasonForged, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        bytes memory flippedEnvelope = abi.encodePacked(canonicalEnvelope);
+        flippedEnvelope[flippedEnvelope.length - 1] ^= 0x01;
+        (bool okFlipped, bytes32 reasonFlipped) =
+            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, flippedEnvelope, canonicalInputs);
+        assertFalse(okFlipped, "mutacao de 1 bit no envelope Winterfell deve falhar fechado");
+        assertEq(reasonFlipped, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        // 5. Remover externalVerifier retorna imediatamente ao modo quarentena fail-closed.
+        unconfigured.setExternalVerifier(address(0));
+        (bool okAfterClear, bytes32 reasonAfterClear) =
+            unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, canonicalEnvelope, canonicalInputs);
+        assertFalse(okAfterClear, "remocao do externalVerifier deve reativar modo fail-closed");
+        assertEq(reasonAfterClear, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 6. DeployProofSchemeAdapters não registra PROOF_SCHEME_PQ_STARK_HASH quando externalVerifier == address(0).
+        // Em testes Foundry, `vm.startBroadcast()` usa o remetente padrão `DEFAULT_SENDER`.
+        ProofSchemeRouter deployRouter = new ProofSchemeRouter(DEFAULT_SENDER);
+        DeployProofSchemeAdapters deployScript = new DeployProofSchemeAdapters();
+
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        uint256[4][] memory icRaw = Bls12381GoldenVectors.icArray();
+        bytes[] memory icBytes = new bytes[](icRaw.length);
+        for (uint256 i = 0; i < icRaw.length; i++) {
+            icBytes[i] = abi.encodePacked(icRaw[i]);
+        }
+        DeployProofSchemeAdapters.Bls12381VkConfig memory blsCfg = DeployProofSchemeAdapters.Bls12381VkConfig({
+            pinnedImageId: Bls12381GoldenVectors.BLS_IMAGE_ID,
+            alpha1: abi.encodePacked(v.alpha1),
+            beta2: abi.encodePacked(v.beta2),
+            gamma2: abi.encodePacked(v.gamma2),
+            delta2: abi.encodePacked(v.delta2),
+            ic: icBytes
+        });
+        DeployProofSchemeAdapters.PqStarkConfig memory pqUnconfCfg = DeployProofSchemeAdapters.PqStarkConfig({
+            governance: address(this), pinnedImageId: PQ_IMAGE_ID, minSecurityBits: 96, externalVerifier: address(0)
+        });
+
+        deployScript.run(deployRouter, blsCfg, pqUnconfCfg);
+        assertTrue(
+            deployRouter.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) != address(0),
+            "BLS12-381 deve ser registrado pelo script de deploy"
+        );
+        assertEq(
+            deployRouter.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH),
+            address(0),
+            "DeployProofSchemeAdapters nao deve registrar PQ-STARK sem externalVerifier"
+        );
     }
 }

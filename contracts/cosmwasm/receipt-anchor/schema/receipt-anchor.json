@@ -1,0 +1,1100 @@
+{
+  "contract_name": "receipt-anchor",
+  "contract_version": "0.1.0",
+  "idl_version": "1.0.0",
+  "instantiate": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "InstantiateMsg",
+    "description": "Mensagem de instanciação do contrato `ReceiptAnchor`.",
+    "type": "object",
+    "required": [
+      "admin",
+      "allowed_relayers",
+      "emitter_addresses"
+    ],
+    "properties": {
+      "admin": {
+        "description": "Endereço administrativo do contrato (governança).",
+        "type": "string"
+      },
+      "allowed_relayers": {
+        "description": "Allowlist de endereços de relayers autorizados para execução via `x/feepay`.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "axelar_gmp": {
+        "description": "Configuração opcional da ponte Axelar GMP com declaração de confiança.",
+        "default": null,
+        "anyOf": [
+          {
+            "$ref": "#/definitions/AxelarGmpConfigMsg"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "emitter_addresses": {
+        "description": "Allowlist de emissores `ActionGate` autorizados (chave pública secp256k1 comprimida de 33 bytes ou não comprimida de 65 bytes em hex, com prefixo `0x` opcional).",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "rate_limit": {
+        "description": "Configuração opcional de limite de taxa por emissor (padrão: 100 recibos por época de 3600s).",
+        "default": null,
+        "anyOf": [
+          {
+            "$ref": "#/definitions/RateLimitConfig"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "definitions": {
+      "AxelarGmpConfigMsg": {
+        "description": "Entrada de configuração da ponte Axelar GMP na instanciação ou governança.",
+        "type": "object",
+        "required": [
+          "allowed_source_addresses",
+          "allowed_source_chains",
+          "ibc_receiver",
+          "trust_declaration"
+        ],
+        "properties": {
+          "allowed_source_addresses": {
+            "description": "Allowlist de endereços de contratos `ActionGate` de origem.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_source_chains": {
+            "description": "Allowlist de cadeias de origem permitidas.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ibc_receiver": {
+            "description": "Endereço receptor IBC do Axelar GMP na Juno.",
+            "type": "string"
+          },
+          "trust_declaration": {
+            "description": "Declaração explícita de confiança Axelar (50 validadores, quadratic_voting, quórum 2/3).",
+            "allOf": [
+              {
+                "$ref": "#/definitions/AxelarTrustDeclaration"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AxelarTrustDeclaration": {
+        "description": "Declaração explícita de confiança do modelo de validadores Axelar GMP.",
+        "type": "object",
+        "required": [
+          "axelar_chain_id",
+          "quorum_denominator",
+          "quorum_numerator",
+          "validator_set_size",
+          "voting_model"
+        ],
+        "properties": {
+          "axelar_chain_id": {
+            "description": "Identificador da cadeia Axelar (ex.: `\"axelar-dojo-1\"` ou `\"axelar-testnet-lisbon-3\"`).",
+            "type": "string"
+          },
+          "quorum_denominator": {
+            "description": "Denominador do limiar de quórum (obrigatório: 3).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "quorum_numerator": {
+            "description": "Numerador do limiar de quórum (obrigatório: 2).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "validator_set_size": {
+            "description": "Tamanho do conjunto de validadores Axelar (obrigatório: 50).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "voting_model": {
+            "description": "Modelo de ponderação de votos (obrigatório: `\"quadratic_voting\"`).",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RateLimitConfig": {
+        "description": "Configuração de limite de taxa por emissor em janelas de época fixas.",
+        "type": "object",
+        "required": [
+          "epoch_duration_secs",
+          "max_receipts_per_epoch"
+        ],
+        "properties": {
+          "epoch_duration_secs": {
+            "description": "Duração de cada época em segundos (deve ser >= 1).",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "max_receipts_per_epoch": {
+            "description": "Número máximo de recibos aceitos por emissor em cada época.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "execute": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "ExecuteMsg",
+    "description": "Mensagens de execução do contrato `ReceiptAnchor`.",
+    "oneOf": [
+      {
+        "description": "Ancora um novo recibo imutável indexado por `receipt_hash`, exigindo relayer autorizado, emissor conhecido, cota disponível e assinatura secp256k1 low-`s` válida sobre `SHA-256(\"{source_chain}:{receipt_hash}:{timestamp}\")`.",
+        "type": "object",
+        "required": [
+          "anchor_receipt"
+        ],
+        "properties": {
+          "anchor_receipt": {
+            "type": "object",
+            "required": [
+              "emitter_address",
+              "receipt_hash",
+              "signature",
+              "source_chain",
+              "timestamp"
+            ],
+            "properties": {
+              "chat_seed": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "emitter_address": {
+                "description": "Emissor `ActionGate` em hex (chave pública secp256k1 de 33 ou 65 bytes, `0x` opcional).",
+                "type": "string"
+              },
+              "model_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "receipt_hash": {
+                "type": "string"
+              },
+              "signature": {
+                "description": "Assinatura compacta `ECDSA_SECP256K1` de 64 bytes (`r || s`) com normalização low-`s` (base64 no JSON).",
+                "allOf": [
+                  {
+                    "$ref": "#/definitions/Binary"
+                  }
+                ]
+              },
+              "source_chain": {
+                "type": "string"
+              },
+              "timestamp": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0.0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Processa um payload Axelar GMP entregue pelo receptor IBC autorizado na Juno, validando cadeia de origem, contrato de origem, declaração de confiança (50 validadores, quadratic voting, quórum 2/3), allowlist de emissores, rate limit e assinatura low-`s`.",
+        "type": "object",
+        "required": [
+          "execute_axelar_gmp"
+        ],
+        "properties": {
+          "execute_axelar_gmp": {
+            "type": "object",
+            "required": [
+              "payload",
+              "source_address",
+              "source_chain"
+            ],
+            "properties": {
+              "payload": {
+                "$ref": "#/definitions/Binary"
+              },
+              "source_address": {
+                "type": "string"
+              },
+              "source_chain": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Atualiza a allowlist de relayers autorizados (restrito ao `admin`).",
+        "type": "object",
+        "required": [
+          "update_allowed_relayers"
+        ],
+        "properties": {
+          "update_allowed_relayers": {
+            "type": "object",
+            "required": [
+              "allowed_relayers"
+            ],
+            "properties": {
+              "allowed_relayers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Atualiza a allowlist de emissores `ActionGate` autorizados (restrito ao `admin`).",
+        "type": "object",
+        "required": [
+          "update_emitter_addresses"
+        ],
+        "properties": {
+          "update_emitter_addresses": {
+            "type": "object",
+            "required": [
+              "emitter_addresses"
+            ],
+            "properties": {
+              "emitter_addresses": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Atualiza a configuração de limite de taxa por emissor (restrito ao `admin`).",
+        "type": "object",
+        "required": [
+          "update_rate_limit"
+        ],
+        "properties": {
+          "update_rate_limit": {
+            "type": "object",
+            "required": [
+              "rate_limit"
+            ],
+            "properties": {
+              "rate_limit": {
+                "$ref": "#/definitions/RateLimitConfig"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Atualiza a configuração da ponte Axelar GMP e sua declaração de confiança (restrito ao `admin`).",
+        "type": "object",
+        "required": [
+          "update_axelar_config"
+        ],
+        "properties": {
+          "update_axelar_config": {
+            "type": "object",
+            "required": [
+              "axelar_gmp"
+            ],
+            "properties": {
+              "axelar_gmp": {
+                "$ref": "#/definitions/AxelarGmpConfigMsg"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    ],
+    "definitions": {
+      "AxelarGmpConfigMsg": {
+        "description": "Entrada de configuração da ponte Axelar GMP na instanciação ou governança.",
+        "type": "object",
+        "required": [
+          "allowed_source_addresses",
+          "allowed_source_chains",
+          "ibc_receiver",
+          "trust_declaration"
+        ],
+        "properties": {
+          "allowed_source_addresses": {
+            "description": "Allowlist de endereços de contratos `ActionGate` de origem.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "allowed_source_chains": {
+            "description": "Allowlist de cadeias de origem permitidas.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ibc_receiver": {
+            "description": "Endereço receptor IBC do Axelar GMP na Juno.",
+            "type": "string"
+          },
+          "trust_declaration": {
+            "description": "Declaração explícita de confiança Axelar (50 validadores, quadratic_voting, quórum 2/3).",
+            "allOf": [
+              {
+                "$ref": "#/definitions/AxelarTrustDeclaration"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AxelarTrustDeclaration": {
+        "description": "Declaração explícita de confiança do modelo de validadores Axelar GMP.",
+        "type": "object",
+        "required": [
+          "axelar_chain_id",
+          "quorum_denominator",
+          "quorum_numerator",
+          "validator_set_size",
+          "voting_model"
+        ],
+        "properties": {
+          "axelar_chain_id": {
+            "description": "Identificador da cadeia Axelar (ex.: `\"axelar-dojo-1\"` ou `\"axelar-testnet-lisbon-3\"`).",
+            "type": "string"
+          },
+          "quorum_denominator": {
+            "description": "Denominador do limiar de quórum (obrigatório: 3).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "quorum_numerator": {
+            "description": "Numerador do limiar de quórum (obrigatório: 2).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "validator_set_size": {
+            "description": "Tamanho do conjunto de validadores Axelar (obrigatório: 50).",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0.0
+          },
+          "voting_model": {
+            "description": "Modelo de ponderação de votos (obrigatório: `\"quadratic_voting\"`).",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Binary": {
+        "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
+        "type": "string"
+      },
+      "RateLimitConfig": {
+        "description": "Configuração de limite de taxa por emissor em janelas de época fixas.",
+        "type": "object",
+        "required": [
+          "epoch_duration_secs",
+          "max_receipts_per_epoch"
+        ],
+        "properties": {
+          "epoch_duration_secs": {
+            "description": "Duração de cada época em segundos (deve ser >= 1).",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          },
+          "max_receipts_per_epoch": {
+            "description": "Número máximo de recibos aceitos por emissor em cada época.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0.0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "query": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "QueryMsg",
+    "description": "Mensagens de consulta do contrato `ReceiptAnchor`.",
+    "oneOf": [
+      {
+        "description": "Retorna o recibo ancorado para o `receipt_hash` informado, ou `None` se inexistente.",
+        "type": "object",
+        "required": [
+          "get_receipt"
+        ],
+        "properties": {
+          "get_receipt": {
+            "type": "object",
+            "required": [
+              "receipt_hash"
+            ],
+            "properties": {
+              "receipt_hash": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna o recibo ancorado para o número de sequência monotônico informado.",
+        "type": "object",
+        "required": [
+          "get_receipt_by_sequence"
+        ],
+        "properties": {
+          "get_receipt_by_sequence": {
+            "type": "object",
+            "required": [
+              "sequence"
+            ],
+            "properties": {
+              "sequence": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0.0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna o estado atual da sequência monotônica, `latest_receipt_hash` e `mmr_root`.",
+        "type": "object",
+        "required": [
+          "get_anchor_state"
+        ],
+        "properties": {
+          "get_anchor_state": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna a configuração atual de governança, allowlists, rate limit e Axelar GMP.",
+        "type": "object",
+        "required": [
+          "get_config"
+        ],
+        "properties": {
+          "get_config": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna o consumo atual da cota de rate limit de um emissor na época consultada.",
+        "type": "object",
+        "required": [
+          "get_issuer_rate_limit"
+        ],
+        "properties": {
+          "get_issuer_rate_limit": {
+            "type": "object",
+            "required": [
+              "emitter_address"
+            ],
+            "properties": {
+              "emitter_address": {
+                "type": "string"
+              },
+              "epoch": {
+                "default": null,
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0.0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "description": "Retorna a declaração de confiança Axelar GMP configurada no contrato.",
+        "type": "object",
+        "required": [
+          "get_trust_declaration"
+        ],
+        "properties": {
+          "get_trust_declaration": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    ]
+  },
+  "migrate": null,
+  "sudo": null,
+  "responses": {
+    "get_anchor_state": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "AnchorStateResponse",
+      "description": "Resposta da consulta `GetAnchorState`.",
+      "type": "object",
+      "required": [
+        "latest_receipt_hash",
+        "max_peak_height",
+        "mmr_root",
+        "sequence"
+      ],
+      "properties": {
+        "latest_receipt_hash": {
+          "type": "string"
+        },
+        "max_peak_height": {
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 0.0
+        },
+        "mmr_root": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "get_config": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "ConfigResponse",
+      "description": "Resposta da consulta `GetConfig`.",
+      "type": "object",
+      "required": [
+        "admin",
+        "allowed_relayers",
+        "emitter_addresses",
+        "rate_limit"
+      ],
+      "properties": {
+        "admin": {
+          "$ref": "#/definitions/Addr"
+        },
+        "allowed_relayers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Addr"
+          }
+        },
+        "axelar_gmp": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AxelarGmpConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "emitter_addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rate_limit": {
+          "$ref": "#/definitions/RateLimitConfig"
+        }
+      },
+      "additionalProperties": false,
+      "definitions": {
+        "Addr": {
+          "description": "A human readable address.\n\nIn Cosmos, this is typically bech32 encoded. But for multi-chain smart contracts no assumptions should be made other than being UTF-8 encoded and of reasonable length.\n\nThis type represents a validated address. It can be created in the following ways 1. Use `Addr::unchecked(input)` 2. Use `let checked: Addr = deps.api.addr_validate(input)?` 3. Use `let checked: Addr = deps.api.addr_humanize(canonical_addr)?` 4. Deserialize from JSON. This must only be done from JSON that was validated before such as a contract's state. `Addr` must not be used in messages sent by the user because this would result in unvalidated instances.\n\nThis type is immutable. If you really need to mutate it (Really? Are you sure?), create a mutable copy using `let mut mutable = Addr::to_string()` and operate on that `String` instance.",
+          "type": "string"
+        },
+        "AxelarGmpConfig": {
+          "description": "Configuração da ponte Axelar GMP com allowlists de cadeia e contrato de origem.",
+          "type": "object",
+          "required": [
+            "allowed_source_addresses",
+            "allowed_source_chains",
+            "ibc_receiver",
+            "trust_declaration"
+          ],
+          "properties": {
+            "allowed_source_addresses": {
+              "description": "Allowlist de endereços de contratos `ActionGate` de origem normalizados em minúsculas.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "allowed_source_chains": {
+              "description": "Allowlist de cadeias de origem permitidas (ex.: `[\"arbitrum\", \"ethereum\"]`).",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "ibc_receiver": {
+              "description": "Endereço receptor IBC do Axelar GMP na Juno (também sujeito à allowlist de relayers).",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Addr"
+                }
+              ]
+            },
+            "trust_declaration": {
+              "description": "Declaração de confiança verificável on-chain.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/AxelarTrustDeclaration"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "AxelarTrustDeclaration": {
+          "description": "Declaração explícita de confiança do modelo de validadores Axelar GMP.",
+          "type": "object",
+          "required": [
+            "axelar_chain_id",
+            "quorum_denominator",
+            "quorum_numerator",
+            "validator_set_size",
+            "voting_model"
+          ],
+          "properties": {
+            "axelar_chain_id": {
+              "description": "Identificador da cadeia Axelar (ex.: `\"axelar-dojo-1\"` ou `\"axelar-testnet-lisbon-3\"`).",
+              "type": "string"
+            },
+            "quorum_denominator": {
+              "description": "Denominador do limiar de quórum (obrigatório: 3).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "quorum_numerator": {
+              "description": "Numerador do limiar de quórum (obrigatório: 2).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "validator_set_size": {
+              "description": "Tamanho do conjunto de validadores Axelar (obrigatório: 50).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "voting_model": {
+              "description": "Modelo de ponderação de votos (obrigatório: `\"quadratic_voting\"`).",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "RateLimitConfig": {
+          "description": "Configuração de limite de taxa por emissor em janelas de época fixas.",
+          "type": "object",
+          "required": [
+            "epoch_duration_secs",
+            "max_receipts_per_epoch"
+          ],
+          "properties": {
+            "epoch_duration_secs": {
+              "description": "Duração de cada época em segundos (deve ser >= 1).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "max_receipts_per_epoch": {
+              "description": "Número máximo de recibos aceitos por emissor em cada época.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "get_issuer_rate_limit": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "IssuerRateLimitResponse",
+      "description": "Resposta da consulta `GetIssuerRateLimit`.",
+      "type": "object",
+      "required": [
+        "emitter_address",
+        "epoch",
+        "limit",
+        "remaining",
+        "used"
+      ],
+      "properties": {
+        "emitter_address": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "limit": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "remaining": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "used": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "get_receipt": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "ReceiptResponse",
+      "description": "Resposta da consulta `GetReceipt` e `GetReceiptBySequence`.",
+      "type": "object",
+      "properties": {
+        "receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AnchoredReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "definitions": {
+        "AnchoredReceipt": {
+          "description": "Registro persistido de um recibo ancorado on-chain.",
+          "type": "object",
+          "required": [
+            "anchored_at",
+            "emitter_address",
+            "mmr_root",
+            "parent_hash",
+            "receipt_hash",
+            "sequence",
+            "signature",
+            "source_chain",
+            "timestamp"
+          ],
+          "properties": {
+            "anchored_at": {
+              "description": "Timestamp do bloco Juno (segundos) em que o recibo foi ancorado.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "axelar_source_address": {
+              "description": "Endereço do contrato `ActionGate` de origem quando entregue via Axelar GMP.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "chat_seed": {
+              "description": "Semente opcional de conversação (`chatSeed` de `WormGraphReceiptAnchor.sol`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emitter_address": {
+              "description": "Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.",
+              "type": "string"
+            },
+            "mmr_root": {
+              "description": "Raiz MMR determinística após a inclusão deste recibo.",
+              "type": "string"
+            },
+            "model_id": {
+              "description": "Identificador opcional do modelo (`modelId` de `WormGraphReceiptAnchor.sol`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_hash": {
+              "description": "Hash do recibo anterior na sequência monotônica (`0x00..00` para o primeiro recibo).",
+              "type": "string"
+            },
+            "receipt_hash": {
+              "description": "Hash criptográfico do recibo (chave primária de consulta).",
+              "type": "string"
+            },
+            "sequence": {
+              "description": "Número de sequência monotônico atribuído na ancoragem (1-indexed).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "signature": {
+              "description": "Assinatura compacta `ECDSA_SECP256K1` de 64 bytes (`r || s`, low-`s`) verificada on-chain.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Binary"
+                }
+              ]
+            },
+            "source_chain": {
+              "description": "Identificador da cadeia de origem do recibo (ex.: `\"arkhe-mainnet\"` ou `\"arbitrum\"`).",
+              "type": "string"
+            },
+            "timestamp": {
+              "description": "Carimbo de tempo UNIX (segundos) reportado no recibo original.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        "Binary": {
+          "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
+          "type": "string"
+        }
+      }
+    },
+    "get_receipt_by_sequence": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "ReceiptResponse",
+      "description": "Resposta da consulta `GetReceipt` e `GetReceiptBySequence`.",
+      "type": "object",
+      "properties": {
+        "receipt": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AnchoredReceipt"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "definitions": {
+        "AnchoredReceipt": {
+          "description": "Registro persistido de um recibo ancorado on-chain.",
+          "type": "object",
+          "required": [
+            "anchored_at",
+            "emitter_address",
+            "mmr_root",
+            "parent_hash",
+            "receipt_hash",
+            "sequence",
+            "signature",
+            "source_chain",
+            "timestamp"
+          ],
+          "properties": {
+            "anchored_at": {
+              "description": "Timestamp do bloco Juno (segundos) em que o recibo foi ancorado.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "axelar_source_address": {
+              "description": "Endereço do contrato `ActionGate` de origem quando entregue via Axelar GMP.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "chat_seed": {
+              "description": "Semente opcional de conversação (`chatSeed` de `WormGraphReceiptAnchor.sol`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "emitter_address": {
+              "description": "Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.",
+              "type": "string"
+            },
+            "mmr_root": {
+              "description": "Raiz MMR determinística após a inclusão deste recibo.",
+              "type": "string"
+            },
+            "model_id": {
+              "description": "Identificador opcional do modelo (`modelId` de `WormGraphReceiptAnchor.sol`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "parent_hash": {
+              "description": "Hash do recibo anterior na sequência monotônica (`0x00..00` para o primeiro recibo).",
+              "type": "string"
+            },
+            "receipt_hash": {
+              "description": "Hash criptográfico do recibo (chave primária de consulta).",
+              "type": "string"
+            },
+            "sequence": {
+              "description": "Número de sequência monotônico atribuído na ancoragem (1-indexed).",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            },
+            "signature": {
+              "description": "Assinatura compacta `ECDSA_SECP256K1` de 64 bytes (`r || s`, low-`s`) verificada on-chain.",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/Binary"
+                }
+              ]
+            },
+            "source_chain": {
+              "description": "Identificador da cadeia de origem do recibo (ex.: `\"arkhe-mainnet\"` ou `\"arbitrum\"`).",
+              "type": "string"
+            },
+            "timestamp": {
+              "description": "Carimbo de tempo UNIX (segundos) reportado no recibo original.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        "Binary": {
+          "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
+          "type": "string"
+        }
+      }
+    },
+    "get_trust_declaration": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "TrustDeclarationResponse",
+      "description": "Resposta da consulta `GetTrustDeclaration`.",
+      "type": "object",
+      "properties": {
+        "trust_declaration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AxelarTrustDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "definitions": {
+        "AxelarTrustDeclaration": {
+          "description": "Declaração explícita de confiança do modelo de validadores Axelar GMP.",
+          "type": "object",
+          "required": [
+            "axelar_chain_id",
+            "quorum_denominator",
+            "quorum_numerator",
+            "validator_set_size",
+            "voting_model"
+          ],
+          "properties": {
+            "axelar_chain_id": {
+              "description": "Identificador da cadeia Axelar (ex.: `\"axelar-dojo-1\"` ou `\"axelar-testnet-lisbon-3\"`).",
+              "type": "string"
+            },
+            "quorum_denominator": {
+              "description": "Denominador do limiar de quórum (obrigatório: 3).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "quorum_numerator": {
+              "description": "Numerador do limiar de quórum (obrigatório: 2).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "validator_set_size": {
+              "description": "Tamanho do conjunto de validadores Axelar (obrigatório: 50).",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "voting_model": {
+              "description": "Modelo de ponderação de votos (obrigatório: `\"quadratic_voting\"`).",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  }
+}

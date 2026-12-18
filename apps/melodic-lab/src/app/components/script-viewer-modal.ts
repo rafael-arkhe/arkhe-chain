@@ -100,9 +100,9 @@ interface KeyFunctionChip {
       <!-- Mounted polite live region for copy and function-jump announcements -->
       <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="script-viewer-status">{{ statusAnnouncement() }}</p>
 
-      @if (copyErrorState()) {
-        <div class="shrink-0 px-4 pt-3 bg-slate-950">
-          <app-async-status-banner [state]="copyErrorState()" />
+      @if (copyErrorState(); as copyErr) {
+        <div class="shrink-0 px-4 pt-3 bg-slate-950/60 border-b border-slate-800/80 pb-3">
+          <app-async-status-banner [state]="copyErr" />
         </div>
       }
 
@@ -131,9 +131,9 @@ interface KeyFunctionChip {
           </div>
         } @else if (!scriptLoaded()) {
           <app-deferred-panel-skeleton
-            variant="code"
             title="Carregando o código do servidor…"
-            subtitle="Preparando arkhe_melodic_pipeline.py no motor forense"
+            subtitle="arkhe_melodic_pipeline.py"
+            variant="code"
             minHeightClass="min-h-[260px]"
           />
         } @else {
@@ -240,7 +240,9 @@ export class ScriptViewerModal {
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
       this.copied.set(false);
-      this.copyError.set('Não foi possível copiar o script para a área de transferência.');
+      this.copyError.set(
+        'Não foi possível copiar o script. Verifique as permissões da área de transferência.',
+      );
     }
   }
 }

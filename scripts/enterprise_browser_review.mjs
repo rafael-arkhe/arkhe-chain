@@ -53,6 +53,8 @@ try {
   // Next reads .env files; these checks deliberately exercise the unconfigured gate.
   delete process.env.ARKHE_SERPRO_CONSUMER_KEY;
   delete process.env.ARKHE_SERPRO_CONSUMER_SECRET;
+  delete process.env.ARKHE_PIX_GATEWAY_URL;
+  delete process.env.ARKHE_CUSTODY_URL;
   server = createServer(app.getRequestHandler());
   await new Promise((resolveListen, reject) => { server.once('error', reject); server.listen(3011, '127.0.0.1', resolveListen); });
   browser = await chromium.launch({ headless: true });
@@ -100,6 +102,11 @@ try {
 
   await page.goto(`${origin}/enterprise/onboarding`);
   await page.getByLabel('Razão social', { exact: true }).waitFor();
+  const readinessBanner = page.getByRole('status', { name: 'Prontidão do servidor para confirmação' });
+  await readinessBanner.getByText('Modo somente pré-visualização', { exact: true }).waitFor();
+  await readinessBanner.getByText('Serpro', { exact: false }).waitFor();
+  await readinessBanner.getByText('arkhe-pix-gateway', { exact: false }).waitFor();
+  await readinessBanner.getByText('arkhe-custody', { exact: false }).waitFor();
   await screenshot(page, 'enterprise-onboarding-desktop');
   await page.getByLabel('Razão social', { exact: true }).fill('Empresa de teste');
   await page.getByLabel('CNPJ numérico ou alfanumérico', { exact: true }).fill('12.abc.345/01de-35');
@@ -107,28 +114,27 @@ try {
   await page.getByRole('button', { name: 'Continuar', exact: true }).click();
   await page.getByRole('button', { name: 'Usar sugestão: Genérico / Não classificado' }).click();
   await page.getByRole('button', { name: 'Gerar preview', exact: true }).click();
-  await page.getByText('PREVIEW OBRIGATÓRIO · ADR-010', { exact: true }).waitFor();
+  await page.getByText('PRÉ-VISUALIZAÇÃO OBRIGATÓRIA', { exact: true }).waitFor();
   await screenshot(page, 'enterprise-onboarding-preview-desktop');
   await page.getByRole('button', { name: 'Continuar', exact: true }).click();
   await page.getByRole('button', { name: 'Continuar', exact: true }).click();
   await page.getByRole('button', { name: 'Gerar preview', exact: true }).click();
-  await page.getByLabel('Contrato social ou estatuto', { exact: true }).setInputFiles({ name: 'contrato-sintetico.txt', mimeType: 'text/plain', buffer: Buffer.from('Constituicao sintetica para teste, sem valor legal.') });
-  await page.getByLabel('Documento de identidade do signatário', { exact: true }).setInputFiles({ name: 'identidade-sintetica.txt', mimeType: 'text/plain', buffer: Buffer.from('Identidade sintetica para teste, sem dados reais.') });
-  await page.getByLabel('Chave Ed25519 da sua conta (.pem)', { exact: true }).setInputFiles(join(dataDir, 'owner.private.pem'));
-  await page.getByRole('checkbox', { name: /Declaro representar/ }).check();
-  await page.getByRole('button', { name: 'Assinar declaração e registrar hashes', exact: true }).click();
-  await page.getByText('Declaração e hashes registrados no WormGraph local.', { exact: false }).waitFor();
-  await screenshot(page, 'enterprise-representation-recorded');
-  report.checks.push('Alphanumeric CNPJ preserved; mandatory document hashes and Ed25519 declaration recorded through real Rust WormGraph engine; no powers-verification claim');
+  await page.getByText('CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256)', { exact: true }).waitFor();
+  await page.getByText('A verificação de representação ICP-Brasil está indisponível', { exact: false }).waitFor();
   await page.getByRole('checkbox', { name: /Revisei o preview/ }).check();
-  const blockedCommit = page.waitForResponse(response => response.url().endsWith('/api/enterprise/commit') && response.request().method() === 'POST');
-  await page.getByRole('button', { name: 'Confirmar perfil', exact: true }).click();
-  assert.equal((await blockedCommit).status(), 503);
-  await page.getByRole('alert').getByText('Confirmação bloqueada:', { exact: false }).waitFor();
+  const confirmButton = page.getByRole('button', { name: 'Confirmar perfil', exact: true });
+  assert.equal(await confirmButton.isDisabled(), true, 'Confirmar perfil must stay disabled when server prerequisites are missing');
   await screenshot(page, 'enterprise-onboarding-blocked-commit');
+  const pendingState = await (await context.request.get(`${origin}/api/enterprise`)).json();
+  assert.ok(pendingState.pendingPreview?.previewHash, 'Server must hold an active preview before direct commit guard check');
+  const blockedCommit = await context.request.post('/api/enterprise/commit', {
+    headers: { Origin: origin },
+    data: { previewHash: pendingState.pendingPreview.previewHash, representationId: '', confirm: true },
+  });
+  assert.equal(blockedCommit.status(), 503);
   assert.equal((await (await context.request.get(`${origin}/api/enterprise`)).json()).profile, null);
-  report.checks.push('Six-step wizard generates server preview; unconfigured registry blocks commit with visible error and leaves profile empty');
-  report.expectedApiFailures.push('POST enterprise/commit 503: registry not configured');
+  report.checks.push('Step 0 surfaces preview-only readiness banner; plain pt-BR preview heading renders; Step 5 keeps Confirmar perfil disabled; direct API commit returns HTTP 503 and leaves profile empty');
+  report.expectedApiFailures.push('POST enterprise/commit 503: server prerequisites not configured');
 
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [path, heading, name] of [

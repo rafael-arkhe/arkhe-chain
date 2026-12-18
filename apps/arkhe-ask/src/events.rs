@@ -11,7 +11,7 @@ use arkhe_runtime::portable_wer::{
 };
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
-    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
+    regenerate::{advance_peaks, CheckpointBinding, PROFILE_DIGEST_HEX},
     WormGraph,
 };
 use async_trait::async_trait;
@@ -353,8 +353,13 @@ enum PreparedAnchor {
         envelope: EvidenceEnvelope,
         custody_proof: Box<AskAnchorCustodyProof>,
         payload_json: serde_json::Value,
-        expected_prior_hashes: Vec<Digest32>,
+        expected_frontier: AnchorFrontier,
     },
+}
+
+enum HeadFenceCheck {
+    Matched,
+    Diverged(AnchorFrontier),
 }
 
 struct QuarantineRecord<'a> {
@@ -416,15 +421,82 @@ impl VerifiedEvent {
             return Err("invalid verified event".into());
         }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        let hash = Digest32::blake3(b"AKG:ASK:EVENT:v1\0", &bytes);
-        Ok(EvidenceEnvelope {
-            record_hash: hash,
+        let payload_digest = Digest32::blake3(b"AKG:ASK:EVENT:v1\0", &bytes);
+        let mut envelope = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
             kind: "ask.citation.verified.v1".into(),
             subject: self.proof.record_digest,
-            payload_digest: hash,
+            payload_digest,
             policy_digest,
             causal_parents: vec![],
-        })
+        };
+        envelope.record_hash = WormGraph::compute_record_hash(&envelope);
+        Ok(envelope)
+    }
+}
+
+/// Compact MMR anchor head resolved in `O(1)` from the latest indexed
+/// checkpoint in `ask_proof_anchors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorHead {
+    pub leaf_count: u64,
+    pub root: Digest32,
+    pub peaks: Vec<Digest32>,
+    pub last_event_id: Option<String>,
+}
+
+impl AnchorHead {
+    /// Empty anchor head representing a chain with zero anchored leaves.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Validate fail-closed MMR peak-count and lineage invariants for this head.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.leaf_count == 0 {
+            if !self.peaks.is_empty() || self.root != Digest32::ZERO || self.last_event_id.is_some()
+            {
+                return Err(
+                    "invalid empty anchor head: expected zero root, no peaks, and no last_event_id"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.peaks.len() != self.leaf_count.count_ones() as usize {
+            return Err(format!(
+                "anchor head peak count mismatch: leaf_count={} expects {} peaks, got {}",
+                self.leaf_count,
+                self.leaf_count.count_ones(),
+                self.peaks.len()
+            ));
+        }
+        if self
+            .last_event_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("invalid non-empty anchor head: missing last_event_id".into());
+        }
+        Ok(())
+    }
+
+    /// Construct a validated [`AnchorHead`] from a persisted event ID and signed checkpoint.
+    pub fn from_checkpoint(
+        event_id: String,
+        checkpoint: &SignedCheckpoint,
+    ) -> Result<Self, String> {
+        if checkpoint.leaf_count == 0 {
+            return Err("anchor checkpoint leaf_count must be >= 1".into());
+        }
+        let head = Self {
+            leaf_count: checkpoint.leaf_count,
+            root: Digest32(checkpoint.root),
+            peaks: checkpoint.peaks.iter().copied().map(Digest32).collect(),
+            last_event_id: Some(event_id),
+        };
+        head.validate()?;
+        Ok(head)
     }
 }
 
@@ -439,6 +511,46 @@ pub struct AskAnchorCustodyProof {
     pub checkpoint: SignedCheckpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
+}
+
+/// Cached incremental MMR peak frontier for the linear `ask_proof_anchors` chain.
+///
+/// Tracks the latest committed leaf count, MMR peak digests, and head row identity
+/// (`last_event_id`, `last_anchored_at`) so subsequent events advance in `O(log N)`
+/// via `arkhe_wormgraph::regenerate::advance_peaks` without scanning historical rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorFrontier {
+    pub leaf_count: u64,
+    pub peaks: Vec<Digest32>,
+    pub last_event_id: Option<String>,
+    pub last_anchored_at: Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>>,
+}
+
+impl AnchorFrontier {
+    /// Construct a validated frontier from a committed head anchor row's signed checkpoint.
+    pub fn from_checkpoint(
+        event_id: String,
+        anchored_at: sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+        checkpoint: &SignedCheckpoint,
+    ) -> Result<Self, String> {
+        if checkpoint.leaf_count == 0 {
+            return Err("checkpoint leaf_count must be positive".into());
+        }
+        if checkpoint.peaks.len() != checkpoint.leaf_count.count_ones() as usize {
+            return Err(format!(
+                "checkpoint peak count {} does not match leaf_count {} popcount {}",
+                checkpoint.peaks.len(),
+                checkpoint.leaf_count,
+                checkpoint.leaf_count.count_ones()
+            ));
+        }
+        Ok(Self {
+            leaf_count: checkpoint.leaf_count,
+            peaks: checkpoint.peaks.iter().copied().map(Digest32).collect(),
+            last_event_id: Some(event_id),
+            last_anchored_at: Some(anchored_at),
+        })
+    }
 }
 
 /// Production custody configuration for `arkhe-ask` proof anchoring.
@@ -577,19 +689,21 @@ impl AskCustodyConfig {
     }
 
     /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed,
-    /// RFC 3161 CMS-timestamped retrieval checkpoint over `existing_hashes + [envelope.record_hash]`.
+    /// RFC 3161 CMS-timestamped retrieval checkpoint by incrementally advancing
+    /// `head` with `envelope.record_hash` in `O(log N)` time.
     ///
-    /// Fails closed if KMS signing, RFC 3161 TSA timestamping, or offline verification fails.
+    /// Fails closed if `head` violates MMR peak continuity, or if KMS signing,
+    /// RFC 3161 TSA timestamping, or offline verification fails.
     /// Never transmits raw query, answer, or claim text outside `arkhe-ask`.
     pub fn seal_event(
         &self,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        head: &AnchorHead,
         issued_at: u64,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         self.seal_event_with_timeout(
             event,
-            existing_hashes,
+            head,
             issued_at,
             external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
         )
@@ -600,16 +714,33 @@ impl AskCustodyConfig {
     pub fn seal_event_with_timeout(
         &self,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        head: &AnchorHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        head.validate()?;
+        self.seal_event_from_peaks(event, head.leaf_count, &head.peaks, issued_at, timeout)
+    }
+
+    /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed, RFC 3161 CMS-timestamped
+    /// retrieval checkpoint by advancing `(prev_leaf_count, prev_peaks)` in `O(log N)` via
+    /// [`arkhe_wormgraph::regenerate::advance_peaks`].
+    pub fn seal_event_from_peaks(
+        &self,
+        event: &VerifiedEvent,
+        prev_leaf_count: u64,
+        prev_peaks: &[Digest32],
         issued_at: u64,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
-        let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
-        hashes.extend_from_slice(existing_hashes);
-        hashes.push(envelope.record_hash);
-
-        let mmr = rebuild(&hashes).map_err(|e| format!("MMR rebuild failed: {e:?}"))?;
+        let mmr = advance_peaks(prev_leaf_count, prev_peaks, envelope.record_hash)
+            .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
+        if mmr.leaf_count != prev_leaf_count + 1
+            || mmr.peaks.len() != mmr.leaf_count.count_ones() as usize
+        {
+            return Err("MMR advance_peaks continuity violation".into());
+        }
         let profile_digest = Digest32(
             hex::decode(PROFILE_DIGEST_HEX)
                 .map_err(|e| e.to_string())?
@@ -712,6 +843,13 @@ impl AskCustodyConfig {
         {
             return Err("replayed anchor rejected: custody_proof envelope hash mismatch".into());
         }
+        if proof.checkpoint.leaf_count == 0
+            || proof.checkpoint.peaks.len() != proof.checkpoint.leaf_count.count_ones() as usize
+        {
+            return Err(
+                "replayed anchor rejected: checkpoint leaf_count/peaks continuity mismatch".into(),
+            );
+        }
         proof
             .checkpoint
             .verify(&proof.checkpoint.binding(), &self.trust)
@@ -756,7 +894,7 @@ pub trait ProofJournal: Send + Sync {
 pub struct InMemoryCustodyJournal {
     custody: Arc<AskCustodyConfig>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
-    hashes: tokio::sync::Mutex<Vec<Digest32>>,
+    head: tokio::sync::Mutex<AnchorHead>,
 }
 
 impl InMemoryCustodyJournal {
@@ -764,7 +902,7 @@ impl InMemoryCustodyJournal {
         Self {
             custody,
             rekor: None,
-            hashes: tokio::sync::Mutex::new(Vec::new()),
+            head: tokio::sync::Mutex::new(AnchorHead::empty()),
         }
     }
 
@@ -779,12 +917,12 @@ impl InMemoryCustodyJournal {
     ) -> Result<(String, AskAnchorCustodyProof), String> {
         let event = VerifiedEvent::new(proof.clone());
         let event_id = event.event_id.clone();
-        let mut hashes = self.hashes.lock().await;
+        let mut head = self.head.lock().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let (envelope, mut custody_proof) = self.custody.seal_event(&event, &hashes, now)?;
+        let (_envelope, mut custody_proof) = self.custody.seal_event(&event, &head, now)?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
             let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
@@ -794,7 +932,7 @@ impl InMemoryCustodyJournal {
                 .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
             custody_proof.rekor_witness = Some(witness);
         }
-        hashes.push(envelope.record_hash);
+        *head = AnchorHead::from_checkpoint(event_id.clone(), &custody_proof.checkpoint)?;
         Ok((event_id, custody_proof))
     }
 }
@@ -833,6 +971,7 @@ pub struct PgProofJournal {
     custody: Option<Arc<AskCustodyConfig>>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     external_timeout: Duration,
+    frontier: Arc<tokio::sync::RwLock<AnchorFrontier>>,
 }
 impl PgProofJournal {
     pub async fn connect(pool: impl Into<RlsPool>) -> Result<Self, String> {
@@ -846,31 +985,81 @@ impl PgProofJournal {
         let pool = pool.into();
         pool.migrate_if_privileged().await?;
         let graph = Arc::new(WormGraph::new());
+        type ReplayAnchorRow = (
+            String,
+            sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+            serde_json::Value,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<i64>,
+        );
         let mut tx = pool.begin_system().await?;
-        let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
-            sqlx::query_as(
-                "SELECT envelope, policy_digest, custody_proof \
-                 FROM ask_proof_anchors \
-                 ORDER BY anchored_at ASC, event_id ASC",
-            )
-            .fetch_all(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
+        let rows: Vec<ReplayAnchorRow> = sqlx::query_as(
+            "SELECT event_id, anchored_at, envelope, policy_digest, custody_proof, leaf_count \
+             FROM ask_proof_anchors \
+             ORDER BY leaf_count ASC NULLS LAST, anchored_at ASC, event_id ASC",
+        )
+        .fetch_all(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await?;
-        for (value, policy_col, proof_val) in rows {
+        let mut frontier = AnchorFrontier::default();
+        let mut expected_leaf_count: u64 = 1;
+        for (event_id, anchored_at, value, policy_col, proof_val, leaf_count_col) in rows {
             let envelope: EvidenceEnvelope =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let parsed_proof: Option<AskAnchorCustodyProof> = proof_val
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("malformed custody_proof JSON on replay: {e}"))?;
             if let Some(ref cfg) = custody {
-                let parsed_proof: Option<AskAnchorCustodyProof> = proof_val
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| format!("malformed custody_proof JSON on replay: {e}"))?;
                 cfg.verify_replayed_anchor(
                     &envelope,
                     policy_col.as_deref(),
                     parsed_proof.as_ref(),
                 )?;
+                let col_lc = leaf_count_col
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| {
+                        "replayed anchor rejected: missing or invalid leaf_count column".to_string()
+                    })?;
+                let cp = &parsed_proof
+                    .as_ref()
+                    .expect("verify_replayed_anchor requires custody_proof")
+                    .checkpoint;
+                if col_lc != expected_leaf_count
+                    || cp.leaf_count != col_lc
+                    || cp.peaks.len() != col_lc.count_ones() as usize
+                {
+                    return Err(format!(
+                        "replayed anchor sequence gap detected: expected leaf_count={}, got col={} checkpoint={}",
+                        expected_leaf_count, col_lc, cp.leaf_count
+                    ));
+                }
+                expected_leaf_count = expected_leaf_count
+                    .checked_add(1)
+                    .ok_or_else(|| "anchor leaf_count overflow on replay".to_string())?;
             }
+            let snap = advance_peaks(frontier.leaf_count, &frontier.peaks, envelope.record_hash)
+                .map_err(|e| format!("MMR replay advance_peaks failed: {e:?}"))?;
+            if let Some(ref proof) = parsed_proof {
+                let expected_peaks: Vec<[u8; 32]> = snap.peaks.iter().map(|p| p.0).collect();
+                if proof.checkpoint.leaf_count != snap.leaf_count
+                    || proof.checkpoint.peaks != expected_peaks
+                    || proof.checkpoint.root != snap.root.0
+                {
+                    return Err(
+                        "replayed anchor rejected: custody_proof MMR checkpoint diverges from anchor chain"
+                            .into(),
+                    );
+                }
+            }
+            frontier = AnchorFrontier {
+                leaf_count: snap.leaf_count,
+                peaks: snap.peaks,
+                last_event_id: Some(event_id),
+                last_anchored_at: Some(anchored_at),
+            };
             graph.append_verified(envelope).await?;
         }
         Ok(Self {
@@ -879,6 +1068,7 @@ impl PgProofJournal {
             custody,
             rekor: None,
             external_timeout: external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
+            frontier: Arc::new(tokio::sync::RwLock::new(frontier)),
         })
     }
 
@@ -902,7 +1092,8 @@ impl PgProofJournal {
     }
 
     /// Create a sibling journal view sharing the rehydrated graph, custody config,
-    /// and Rekor submitter, but backed by an isolated PostgreSQL connection pool.
+    /// cached MMR peak frontier, and Rekor submitter, but backed by an isolated
+    /// PostgreSQL connection pool.
     pub fn with_pool(&self, pool: PgPool) -> Self {
         Self {
             pool: RlsPool::new(pool),
@@ -910,6 +1101,7 @@ impl PgProofJournal {
             custody: self.custody.clone(),
             rekor: self.rekor.clone(),
             external_timeout: self.external_timeout,
+            frontier: Arc::clone(&self.frontier),
         }
     }
 
@@ -937,32 +1129,118 @@ impl PgProofJournal {
         Ok(count.max(0) as u64)
     }
 
-    async fn load_prior_anchor_hashes(
-        conn: &mut PgConnection,
-        exclude_event_id: &str,
-    ) -> Result<Vec<Digest32>, String> {
-        let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT envelope FROM ask_proof_anchors \
-             WHERE event_id <> $1 \
-             ORDER BY anchored_at ASC, event_id ASC",
+    async fn update_cached_frontier(&self, next: AnchorFrontier) {
+        let mut guard = self.frontier.write().await;
+        if next.leaf_count >= guard.leaf_count {
+            *guard = next;
+        }
+    }
+
+    /// Resolve the latest indexed MMR anchor head in `O(1)` via
+    /// `ORDER BY leaf_count DESC LIMIT 1`.
+    ///
+    /// Fails closed if the latest row is missing `custody_proof`, has a
+    /// mismatched `leaf_count`, or violates `peaks.len() == leaf_count.count_ones()`.
+    pub async fn load_latest_anchor_head(conn: &mut PgConnection) -> Result<AnchorHead, String> {
+        let latest: Option<(String, i64, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT event_id, leaf_count, custody_proof \
+             FROM ask_proof_anchors \
+             WHERE leaf_count IS NOT NULL \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
         )
-        .bind(exclude_event_id)
-        .fetch_all(conn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| e.to_string())?;
-        let mut hashes = Vec::with_capacity(existing.len());
-        for (env_val,) in existing {
-            let env: EvidenceEnvelope =
-                serde_json::from_value(env_val).map_err(|e| e.to_string())?;
-            hashes.push(env.record_hash);
+
+        let Some((event_id, leaf_count_raw, proof_val)) = latest else {
+            return Ok(AnchorHead::empty());
+        };
+        let leaf_count = u64::try_from(leaf_count_raw)
+            .map_err(|_| format!("invalid negative anchor leaf_count: {leaf_count_raw}"))?;
+        if leaf_count == 0 {
+            return Err("anchor head leaf_count must be >= 1".into());
         }
-        Ok(hashes)
+        let proof_json =
+            proof_val.ok_or_else(|| "anchor head row missing custody_proof payload".to_string())?;
+        let custody_proof: AskAnchorCustodyProof = serde_json::from_value(proof_json)
+            .map_err(|e| format!("malformed custody_proof JSON at anchor head: {e}"))?;
+        if custody_proof.checkpoint.leaf_count != leaf_count {
+            return Err(format!(
+                "anchor head leaf_count mismatch: column={} checkpoint={}",
+                leaf_count, custody_proof.checkpoint.leaf_count
+            ));
+        }
+        AnchorHead::from_checkpoint(event_id, &custody_proof.checkpoint)
+    }
+
+    async fn check_anchor_head_fence(
+        conn: &mut PgConnection,
+        cfg: &AskCustodyConfig,
+        expected: &AnchorFrontier,
+    ) -> Result<HeadFenceCheck, String> {
+        let head: Option<(
+            String,
+            i64,
+            sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+            Option<serde_json::Value>,
+        )> = sqlx::query_as(
+            "SELECT event_id, leaf_count, anchored_at, custody_proof \
+             FROM ask_proof_anchors \
+             WHERE leaf_count IS NOT NULL \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let Some((event_id, leaf_count_raw, anchored_at, proof_val)) = head else {
+            if expected.leaf_count == 0
+                && expected.last_event_id.is_none()
+                && expected.last_anchored_at.is_none()
+            {
+                return Ok(HeadFenceCheck::Matched);
+            }
+            return Ok(HeadFenceCheck::Diverged(AnchorFrontier::default()));
+        };
+
+        let leaf_count = u64::try_from(leaf_count_raw)
+            .map_err(|_| format!("invalid negative anchor leaf_count: {leaf_count_raw}"))?;
+        if leaf_count == 0 {
+            return Err("anchor head leaf_count must be >= 1".into());
+        }
+
+        if expected.leaf_count == leaf_count
+            && expected.last_event_id.as_deref() == Some(event_id.as_str())
+            && expected.last_anchored_at == Some(anchored_at)
+        {
+            return Ok(HeadFenceCheck::Matched);
+        }
+
+        let proof_val = proof_val.ok_or_else(|| {
+            "head anchor row missing custody_proof in production custody mode".to_string()
+        })?;
+        let proof: AskAnchorCustodyProof = serde_json::from_value(proof_val)
+            .map_err(|e| format!("malformed head custody_proof JSON: {e}"))?;
+        if proof.checkpoint.leaf_count != leaf_count {
+            return Err(format!(
+                "anchor head leaf_count mismatch: column={} checkpoint={}",
+                leaf_count, proof.checkpoint.leaf_count
+            ));
+        }
+        proof
+            .checkpoint
+            .verify(&proof.checkpoint.binding(), &cfg.trust)
+            .map_err(|e| format!("head anchor custody verification failed: {}", e.0))?;
+        let refreshed = AnchorFrontier::from_checkpoint(event_id, anchored_at, &proof.checkpoint)?;
+        Ok(HeadFenceCheck::Diverged(refreshed))
     }
 
     async fn seal_event_off_tx(
         cfg: &Arc<AskCustodyConfig>,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        frontier: &AnchorFrontier,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         let now = SystemTime::now()
@@ -971,11 +1249,12 @@ impl PgProofJournal {
             .as_secs();
         let cfg = Arc::clone(cfg);
         let event = event.clone();
-        let hashes = existing_hashes.to_vec();
+        let prev_leaf_count = frontier.leaf_count;
+        let prev_peaks = frontier.peaks.clone();
         tokio::time::timeout(
             timeout,
             tokio::task::spawn_blocking(move || {
-                cfg.seal_event_with_timeout(&event, &hashes, now, timeout)
+                cfg.seal_event_from_peaks(&event, prev_leaf_count, &prev_peaks, now, timeout)
             }),
         )
         .await
@@ -999,8 +1278,8 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        // Step 1: Short transaction to persist outbox row and snapshot prior anchor hashes.
-        let mut existing_hashes = {
+        // Step 1: Short transaction to persist outbox row.
+        {
             let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
             let outbox_res = sqlx::query(
                 "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
@@ -1018,25 +1297,20 @@ impl PgProofJournal {
             if outbox_res.rows_affected() != 1 {
                 return Err("event id bound to different payload".into());
             }
-            let hashes = if self.custody.is_some() {
-                Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?
-            } else {
-                Vec::new()
-            };
             tx.commit().await?;
-            hashes
-        };
+        }
 
         let Some(ref cfg) = self.custody else {
             return Ok(None);
         };
 
+        let mut expected_frontier = self.frontier.read().await.clone();
         let timeout = self.external_timeout;
         // Steps 2 & 3: Seal outside any DB transaction, then optimistically validate
-        // and commit the anchor chain in a short serialized transaction.
+        // the head row under the advisory lock and commit the anchor chain.
         for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
             let (envelope, mut custody_proof) =
-                Self::seal_event_off_tx(cfg, &event, &existing_hashes, timeout).await?;
+                Self::seal_event_off_tx(cfg, &event, &expected_frontier, timeout).await?;
             if let Some(ref rekor) = self.rekor {
                 let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
                 let witness = tokio::time::timeout(timeout, rekor.submit_digest(&digest))
@@ -1045,6 +1319,18 @@ impl PgProofJournal {
                     .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
                 custody_proof.rekor_witness = Some(witness);
             }
+
+            let next_leaf_count = expected_frontier
+                .leaf_count
+                .checked_add(1)
+                .ok_or_else(|| "anchor leaf_count overflow".to_string())?;
+            if custody_proof.checkpoint.leaf_count != next_leaf_count
+                || custody_proof.checkpoint.peaks.len() != next_leaf_count.count_ones() as usize
+            {
+                return Err("sealed checkpoint violates strict sequential continuity".into());
+            }
+            let leaf_count_i64 = i64::try_from(next_leaf_count)
+                .map_err(|_| "anchor leaf_count exceeds BIGINT range".to_string())?;
 
             let policy_hex = cfg.policy_digest.to_hex();
             let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
@@ -1055,33 +1341,44 @@ impl PgProofJournal {
                 .execute(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
-            let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?;
-            if current_hashes != existing_hashes {
+            if let HeadFenceCheck::Diverged(refreshed) =
+                Self::check_anchor_head_fence(tx.conn(), cfg, &expected_frontier).await?
+            {
                 // Anchor chain advanced concurrently while sealing; close tx before retrying I/O.
                 drop(tx);
-                existing_hashes = current_hashes;
+                self.update_cached_frontier(refreshed.clone()).await;
+                expected_frontier = refreshed;
                 continue;
             }
-            let anchor_res = sqlx::query(
-                "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                 VALUES($1,$2,$3,$4,$5) \
-                 ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                 WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                   AND ask_proof_anchors.envelope=EXCLUDED.envelope \
-                   AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
-            )
-            .bind(&event.event_id)
-            .bind(&payload)
-            .bind(&env_json)
-            .bind(&policy_hex)
-            .bind(&proof_json)
-            .execute(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-            if anchor_res.rows_affected() != 1 {
+            let anchored_at: Option<(sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,)> =
+                sqlx::query_as(
+                    "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof,leaf_count) \
+                     VALUES($1,$2,$3,$4,$5,$6) \
+                     ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                     WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                       AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                       AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest \
+                     RETURNING anchored_at",
+                )
+                .bind(&event.event_id)
+                .bind(&payload)
+                .bind(&env_json)
+                .bind(&policy_hex)
+                .bind(&proof_json)
+                .bind(leaf_count_i64)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some((anchored_at,)) = anchored_at else {
                 return Err("anchor id collision".into());
-            }
+            };
+            let next_frontier = AnchorFrontier::from_checkpoint(
+                event.event_id.clone(),
+                anchored_at,
+                &custody_proof.checkpoint,
+            )?;
             tx.commit().await?;
+            self.update_cached_frontier(next_frontier).await;
             self.graph.append_verified(envelope).await?;
             return Ok(Some(custody_proof));
         }
@@ -1288,8 +1585,8 @@ impl PgProofJournal {
         let value = serde_json::to_value(event)
             .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
 
-        // Short read transaction: verify outbox admission and inspect existing anchors.
-        let prior_hashes = {
+        // Short read transaction: verify outbox admission and check if already anchored.
+        {
             let mut tx = self
                 .pool
                 .begin_tenant(&event.proof.tenant_id)
@@ -1337,28 +1634,22 @@ impl PgProofJournal {
                     tx.commit().await.map_err(ConsumeRecordError::Transient)?;
                     return Ok(PreparedAnchor::AlreadyAnchored(envelope));
                 }
-                let hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
-                    .await
-                    .map_err(ConsumeRecordError::Transient)?;
-                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                Some(hashes)
-            } else {
-                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                None
             }
-        };
+            tx.commit().await.map_err(ConsumeRecordError::Transient)?;
+        }
 
         // External KMS/TSA sealing runs completely outside any database transaction.
-        if let (Some(cfg), Some(expected_prior_hashes)) = (&self.custody, prior_hashes) {
+        if let Some(ref cfg) = self.custody {
+            let expected_frontier = self.frontier.read().await.clone();
             let (envelope, custody_proof) =
-                Self::seal_event_off_tx(cfg, event, &expected_prior_hashes, self.external_timeout)
+                Self::seal_event_off_tx(cfg, event, &expected_frontier, self.external_timeout)
                     .await
                     .map_err(ConsumeRecordError::Transient)?;
             return Ok(PreparedAnchor::NewCustody {
                 envelope,
                 custody_proof: Box::new(custody_proof),
                 payload_json: value,
-                expected_prior_hashes,
+                expected_frontier,
             });
         }
 
@@ -1434,8 +1725,8 @@ impl PgProofJournal {
                 .await
                 .map_err(ConsumeRecordError::Transient)?;
 
-            let envelope = match &prepared {
-                PreparedAnchor::AlreadyAnchored(env) => env.clone(),
+            let (envelope, committed_frontier) = match &prepared {
+                PreparedAnchor::AlreadyAnchored(env) => (env.clone(), None),
                 PreparedAnchor::NewPlain {
                     envelope,
                     payload_json,
@@ -1461,81 +1752,135 @@ impl PgProofJournal {
                             detail: "anchor id collision".into(),
                         });
                     }
-                    envelope.clone()
+                    (envelope.clone(), None)
                 }
                 PreparedAnchor::NewCustody {
                     envelope,
                     custody_proof,
                     payload_json,
-                    expected_prior_hashes,
+                    expected_frontier,
                 } => {
+                    let Some(ref cfg) = self.custody else {
+                        return Err(ConsumeRecordError::Transient(
+                            "custody config missing".into(),
+                        ));
+                    };
                     sqlx::query(
                         "SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))",
                     )
                     .execute(tx.conn())
                     .await
                     .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
-                        .await
-                        .map_err(ConsumeRecordError::Transient)?;
-                    if &current_hashes != expected_prior_hashes {
-                        // Drop tx before re-sealing outside any transaction.
-                        drop(tx);
-                        let Some(ref cfg) = self.custody else {
-                            return Err(ConsumeRecordError::Transient(
-                                "custody config missing during retry".into(),
-                            ));
-                        };
-                        let (new_env, new_proof) = Self::seal_event_off_tx(
-                            cfg,
-                            event,
-                            &current_hashes,
-                            self.external_timeout,
+                    if let HeadFenceCheck::Diverged(refreshed) =
+                        Self::check_anchor_head_fence(tx.conn(), cfg, expected_frontier)
+                            .await
+                            .map_err(ConsumeRecordError::Transient)?
+                    {
+                        // Check in O(1) via PK whether this event was already anchored concurrently.
+                        let policy_hex = cfg.policy_digest.to_hex();
+                        let already_anchored: Option<(
+                            serde_json::Value,
+                            serde_json::Value,
+                            Option<String>,
+                        )> = sqlx::query_as(
+                            "SELECT payload, envelope, policy_digest \
+                             FROM ask_proof_anchors WHERE event_id=$1",
                         )
+                        .bind(&event.event_id)
+                        .fetch_optional(tx.conn())
                         .await
-                        .map_err(ConsumeRecordError::Transient)?;
-                        prepared = PreparedAnchor::NewCustody {
-                            envelope: new_env,
-                            custody_proof: Box::new(new_proof),
-                            payload_json: payload_json.clone(),
-                            expected_prior_hashes: current_hashes,
-                        };
-                        continue;
-                    }
-                    let policy_hex = self
-                        .custody
-                        .as_ref()
-                        .map(|c| c.policy_digest.to_hex())
-                        .ok_or_else(|| {
-                            ConsumeRecordError::Transient("custody config missing".into())
+                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                        if let Some((stored_payload, stored_env, stored_policy)) = already_anchored
+                        {
+                            if stored_payload != *payload_json
+                                || stored_policy.as_deref() != Some(policy_hex.as_str())
+                            {
+                                return Err(ConsumeRecordError::Permanent {
+                                    reason: PoisonPillReason::AnchorCollision,
+                                    detail: "anchor id collision".into(),
+                                });
+                            }
+                            let stored_envelope: EvidenceEnvelope =
+                                serde_json::from_value(stored_env)
+                                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                            (stored_envelope, Some(refreshed))
+                        } else {
+                            // Drop tx before re-sealing outside any transaction.
+                            drop(tx);
+                            self.update_cached_frontier(refreshed.clone()).await;
+                            let (new_env, new_proof) = Self::seal_event_off_tx(
+                                cfg,
+                                event,
+                                &refreshed,
+                                self.external_timeout,
+                            )
+                            .await
+                            .map_err(ConsumeRecordError::Transient)?;
+                            prepared = PreparedAnchor::NewCustody {
+                                envelope: new_env,
+                                custody_proof: Box::new(new_proof),
+                                payload_json: payload_json.clone(),
+                                expected_frontier: refreshed,
+                            };
+                            continue;
+                        }
+                    } else {
+                        let next_leaf_count =
+                            expected_frontier.leaf_count.checked_add(1).ok_or_else(|| {
+                                ConsumeRecordError::Transient("anchor leaf_count overflow".into())
+                            })?;
+                        if custody_proof.checkpoint.leaf_count != next_leaf_count
+                            || custody_proof.checkpoint.peaks.len()
+                                != next_leaf_count.count_ones() as usize
+                        {
+                            return Err(ConsumeRecordError::Transient(
+                                "sealed checkpoint violates strict sequential continuity".into(),
+                            ));
+                        }
+                        let leaf_count_i64 = i64::try_from(next_leaf_count).map_err(|_| {
+                            ConsumeRecordError::Transient(
+                                "anchor leaf_count exceeds BIGINT range".into(),
+                            )
                         })?;
-                    let env_json = serde_json::to_value(envelope)
+                        let policy_hex = cfg.policy_digest.to_hex();
+                        let env_json = serde_json::to_value(envelope)
+                            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                        let proof_json = serde_json::to_value(custody_proof)
+                            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                        let anchored_at: Option<(
+                            sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                        )> = sqlx::query_as(
+                            "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof,leaf_count) \
+                             VALUES($1,$2,$3,$4,$5,$6) \
+                             ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                             WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                               AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                               AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest \
+                             RETURNING anchored_at",
+                        )
+                        .bind(&event.event_id)
+                        .bind(payload_json)
+                        .bind(env_json)
+                        .bind(policy_hex)
+                        .bind(proof_json)
+                        .bind(leaf_count_i64)
+                        .fetch_optional(tx.conn())
+                        .await
                         .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let proof_json = serde_json::to_value(custody_proof)
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let result = sqlx::query(
-                        "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                         VALUES($1,$2,$3,$4,$5) \
-                         ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                         WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                           AND ask_proof_anchors.envelope=EXCLUDED.envelope \
-                           AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
-                    )
-                    .bind(&event.event_id)
-                    .bind(payload_json)
-                    .bind(env_json)
-                    .bind(policy_hex)
-                    .bind(proof_json)
-                    .execute(tx.conn())
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    if result.rows_affected() != 1 {
-                        return Err(ConsumeRecordError::Permanent {
-                            reason: PoisonPillReason::AnchorCollision,
-                            detail: "anchor id collision".into(),
-                        });
+                        let Some((anchored_at,)) = anchored_at else {
+                            return Err(ConsumeRecordError::Permanent {
+                                reason: PoisonPillReason::AnchorCollision,
+                                detail: "anchor id collision".into(),
+                            });
+                        };
+                        let next_frontier = AnchorFrontier::from_checkpoint(
+                            event.event_id.clone(),
+                            anchored_at,
+                            &custody_proof.checkpoint,
+                        )
+                        .map_err(ConsumeRecordError::Transient)?;
+                        (envelope.clone(), Some(next_frontier))
                     }
-                    envelope.clone()
                 }
             };
 
@@ -1554,6 +1899,9 @@ impl PgProofJournal {
                 return Ok(None);
             }
             tx.commit().await.map_err(ConsumeRecordError::Transient)?;
+            if let Some(updated_frontier) = committed_frontier {
+                self.update_cached_frontier(updated_frontier).await;
+            }
             return Ok(Some(envelope));
         }
 
