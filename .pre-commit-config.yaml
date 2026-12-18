@@ -54,6 +54,13 @@ repos:
         name: Inventário de testes #[ignore] cobertos no CI
         entry: python3 scripts/check_ci_ignored_tests.py
         language: system
+        files: '(^|/)Cargo\.toml$|^scripts/check_ci_ignored_tests\.py$|^\.github/workflows/ci\.yml$'
+        pass_filenames: false
+      - id: sync-constitutional-invariants
+        name: Verificador de sincronização do manifesto de invariantes constitucionais
+        entry: python3 scripts/sync_constitutional_invariants.py --check
+        language: system
+        files: '^(formal/constitutional_invariants\.json|kernel/arkhe-core/src/invariants\.rs|kernel/arkhe-l10n/locales/.*\.json)$'
         pass_filenames: false
       - id: check-workflow-permissions
         name: Verificador de permissões mínimas em workflows GitHub Actions

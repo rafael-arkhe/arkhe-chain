@@ -621,10 +621,6 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ga_blocking.append("podman_runtime_containment")
     if not onprem_ext_closed:
         ga_blocking.append("onprem_production_signoffs")
-    if not (win_code_ready and win_ext_closed):
-        ga_blocking.append("windows_signed_release")
-    if not (podman_code_ready and podman_ext_closed):
-        ga_blocking.append("podman_runtime_qualification")
     ga_eligible = len(ga_blocking) == 0
 
     onprem_tier_summary = {
@@ -694,8 +690,6 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "onprem_production_signoffs",
-                    "windows_signed_release",
-                    "podman_runtime_qualification",
                 ],
                 "onprem_signoffs": onprem_tier_summary,
                 "external_evidence": {

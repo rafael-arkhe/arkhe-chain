@@ -37,7 +37,7 @@ const sections = [
       ['/equipe', 'Equipe & acesso', Users, true],
       ['/verificar', 'Verificação offline', ScanLine, false],
       ['/faturamento', 'Faturamento', ReceiptText, true],
-      ['/auditoria', 'Trilha de auditoria', Fingerprint, false],
+      ['/auditoria', 'Trilha de auditoria', Fingerprint, true],
       ['/assistente', 'Inteligência local', Sparkles, false],
       ['/credenciais', 'Identidade & credenciais', KeyRound, false],
     ],
@@ -341,9 +341,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <ShieldCheck size={25} />
                   <strong>Confiança verificável</strong>
                   <p>Cada estado informa o que foi efetivamente verificado.</p>
-                  <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
-                    Explorar evidências →
-                  </Link>
+                  {user.data?.role === 'owner' ? (
+                    <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
+                      Explorar evidências →
+                    </Link>
+                  ) : (
+                    <Link href="/verificar" onClick={() => setMenuOpen(false)}>
+                      Verificação offline →
+                    </Link>
+                  )}
                 </div>
               </Dialog.Content>
             </Dialog.Portal>
@@ -386,7 +392,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <ShieldCheck size={25} />
               <strong>Confiança verificável</strong>
               <p>Cada estado informa o que foi efetivamente verificado.</p>
-              <Link href="/auditoria">Explorar evidências →</Link>
+              {user.data?.role === 'owner' ? (
+                <Link href="/auditoria">Explorar evidências →</Link>
+              ) : (
+                <Link href="/verificar">Verificação offline →</Link>
+              )}
             </div>
           </aside>
         )}
