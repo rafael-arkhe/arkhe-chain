@@ -31,6 +31,9 @@ pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
 /// Cap concurrent database operations to protect the 5-connection `PgPool`.
 pub const MAX_CONCURRENT_DB_OPS: usize = 2;
 
+/// Default maximum number of tenants discovered per quota alert evaluation pass from PostgreSQL.
+pub const DEFAULT_ALERT_DISCOVERY_LIMIT: i32 = 1_000;
+
 static WORKER_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn default_worker_id() -> String {
@@ -825,6 +828,24 @@ impl QuotaAlertEvaluator {
         }
 
         if let Some(pool) = &self.pool {
+            match billing_api::pg_list_quota_alert_tenants(pool, DEFAULT_ALERT_DISCOVERY_LIMIT)
+                .await
+            {
+                Ok(pg_tenants) => {
+                    let mut seen: HashSet<String> = tenant_ids.iter().cloned().collect();
+                    for tid in pg_tenants {
+                        if seen.insert(tid.clone()) {
+                            tenant_ids.push(tid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to discover quota alert tenants from postgres; using local in-memory tenants"
+                    );
+                }
+            }
             if tenant_ids.is_empty() {
                 return report;
             }

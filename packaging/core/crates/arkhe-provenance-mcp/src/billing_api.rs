@@ -93,6 +93,10 @@ pub const SQL_DISCOVER_UNSENT_METER_TENANTS: &str = "\
 SELECT tenant_id, stripe_customer_id \
 FROM arkhe_discover_unsent_meter_tenants($1)";
 
+pub const SQL_LIST_QUOTA_ALERT_TENANTS: &str = "\
+SELECT tenant_id \
+FROM arkhe_list_quota_alert_tenants($1)";
+
 pub const SQL_CLAIM_UNSENT_METER_TENANTS: &str = "\
 SELECT tenant_id, stripe_customer_id, claim_expires_at \
 FROM arkhe_claim_unsent_meter_tenants($1, $2, $3)";
@@ -1071,6 +1075,18 @@ pub async fn pg_discover_unsent_meter_tenants(
         .into_iter()
         .map(|r| (r.get("tenant_id"), r.get("stripe_customer_id")))
         .collect())
+}
+
+/// Discover tenants with enabled persisted rules in `billing_quota_alerts` using the
+/// least-privilege `arkhe_list_quota_alert_tenants` `SECURITY DEFINER` SQL function.
+pub async fn pg_list_quota_alert_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(SQL_LIST_QUOTA_ALERT_TENANTS)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
 }
 
 /// Resolve a `tenant_id` from a `stripe_customer_id` using the minimal `SECURITY DEFINER`
