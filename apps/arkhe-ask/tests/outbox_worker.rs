@@ -455,6 +455,154 @@ async fn run_outbox_worker_latches_halted_on_poison_pill_and_exits_on_shutdown()
     );
 }
 
+struct SpyCursorStore {
+    expected_topic: String,
+    cursors: std::collections::HashMap<i32, i64>,
+    query_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl arkhe_ask::events::KafkaCursorStore for SpyCursorStore {
+    async fn fetch_topic_cursors(
+        &self,
+        topic: &str,
+    ) -> Result<std::collections::HashMap<i32, i64>, String> {
+        assert_eq!(topic, self.expected_topic);
+        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.cursors.clone())
+    }
+}
+
+struct DelayedPartitionClient {
+    latest: i64,
+    delay: Duration,
+    in_flight: Arc<AtomicUsize>,
+    peak_in_flight: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl arkhe_ask::events::KafkaPartitionOffsetClient for DelayedPartitionClient {
+    async fn latest_offset(&self) -> Result<i64, String> {
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Ok(self.latest)
+    }
+}
+
+#[tokio::test]
+async fn outbox_lag_check_batches_cursors_and_runs_partition_offsets_concurrently() {
+    let app = router(
+        Box::new(InMemoryStore { chunks: vec![] }),
+        Box::new(EchoProvider),
+    );
+
+    // P = 8 partitions (using IDs 10..18 to avoid Prometheus gauge label collisions
+    // with sibling tests in this binary) with mixed cursor states:
+    // - present cursors with positive lag (10, 14, 16)
+    // - caught-up cursor with zero lag (11, 15)
+    // - cursor ahead of latest offset clamped to 0 (12)
+    // - missing cursors defaulting to offset 0 (13, 17)
+    let cursors = std::collections::HashMap::from([
+        (10, 10),
+        (11, 20),
+        (12, 30),
+        (14, 100),
+        (15, 0),
+        (16, 40),
+    ]);
+    let latest_by_partition = [
+        (10, 15, 5u64),
+        (11, 20, 0),
+        (12, 25, 0),
+        (13, 7, 7),
+        (14, 112, 12),
+        (15, 0, 0),
+        (16, 49, 9),
+        (17, 11, 11),
+    ];
+
+    let cursor_store = SpyCursorStore {
+        expected_topic: "arkhe.proofs.v1".into(),
+        cursors,
+        query_calls: AtomicUsize::new(0),
+    };
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let mut partitions = std::collections::BTreeMap::new();
+    for &(pid, latest, _) in &latest_by_partition {
+        partitions.insert(
+            pid,
+            Arc::new(DelayedPartitionClient {
+                latest,
+                delay: Duration::from_millis(20),
+                in_flight: Arc::clone(&in_flight),
+                peak_in_flight: Arc::clone(&peak_in_flight),
+            }),
+        );
+    }
+
+    let started = Instant::now();
+    let total_lag = arkhe_ask::events::compute_kafka_offset_lag(
+        &cursor_store,
+        "arkhe.proofs.v1",
+        &partitions,
+        arkhe_ask::events::DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+        arkhe_ask::events::DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+    )
+    .await
+    .expect("concurrent lag check should succeed");
+    let elapsed = started.elapsed();
+
+    let query_calls = cursor_store.query_calls.load(Ordering::SeqCst);
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    eprintln!(
+        "lag_check_measurement: partitions={} cursor_queries={} elapsed_ms={} peak_in_flight={} total_lag={}",
+        partitions.len(),
+        query_calls,
+        elapsed.as_millis(),
+        peak,
+        total_lag
+    );
+
+    assert_eq!(
+        total_lag, 44,
+        "aggregate lag must match exact sum of per-partition non-negative lags"
+    );
+    assert_eq!(
+        query_calls, 1,
+        "lag check must fetch all topic cursors in exactly one query per tick"
+    );
+    assert!(
+        peak > 1,
+        "expected concurrent per-partition Kafka offset RPCs, peak_in_flight={peak}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(60),
+        "expected concurrent P=8 x 20ms lag check under 60ms, elapsed={elapsed:?}"
+    );
+
+    let response = app
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let rendered = String::from_utf8(body.to_vec()).unwrap();
+
+    for &(pid, _, expected_lag) in &latest_by_partition {
+        let needle = format!(
+            "arkhe_kafka_consumer_partition_offset_lag{{partition=\"{pid}\"}} {expected_lag}"
+        );
+        assert!(
+            rendered.contains(&needle),
+            "missing expected per-partition lag gauge `{needle}` in /metrics:\n{rendered}"
+        );
+    }
+}
+
 struct SlowLagDriverState {
     connect_calls: AtomicUsize,
     tick_calls: AtomicUsize,

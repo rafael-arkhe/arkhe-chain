@@ -51,4 +51,5 @@ libc = "0.2"
 # Same crate instance dcap-qvl already resolves (scale 3.7.x), aliased to the
 # name it uses internally. Only used to encode synthetic quotes in tests.
 scale = { package = "parity-scale-codec", version = "3.7.5", features = ["std"] }
+serde_json = "1"
 

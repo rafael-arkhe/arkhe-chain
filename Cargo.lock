@@ -1332,6 +1332,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2084,6 +2085,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-metacognition",
+ "arkhe-tee",
  "arkhe-verify-core",
  "blake3",
  "hex",
