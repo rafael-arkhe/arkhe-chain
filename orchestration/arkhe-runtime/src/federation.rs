@@ -65,6 +65,76 @@ use thiserror::Error;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+struct QuorumFanoutOutcome<T, E> {
+    /// Successful results sorted in ascending hub-index order.
+    successes: Vec<(usize, T)>,
+    /// Failed results sorted in ascending hub-index order.
+    failures: Vec<(usize, E)>,
+}
+
+/// Spawns all hub futures concurrently in a [`tokio::task::JoinSet`], returning
+/// as soon as `required` successes arrive or quorum becomes impossible (when
+/// `should_abort_on_impossible` permits early exit). Any remaining in-flight
+/// tasks are aborted immediately upon exit, and collected results are sorted by
+/// original hub index for deterministic selection.
+async fn collect_quorum_concurrently<F, T, E, P>(
+    futs: impl IntoIterator<Item = F>,
+    required: usize,
+    mut should_abort_on_impossible: P,
+) -> QuorumFanoutOutcome<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+    P: FnMut(&[(usize, T)], &[(usize, E)]) -> bool,
+{
+    let mut set = tokio::task::JoinSet::new();
+    let mut total = 0usize;
+    for (idx, fut) in futs.into_iter().enumerate() {
+        total += 1;
+        set.spawn(async move { (idx, fut.await) });
+    }
+
+    let mut successes: Vec<(usize, T)> = Vec::new();
+    let mut failures: Vec<(usize, E)> = Vec::new();
+    let mut remaining = total;
+
+    if required == 0 {
+        set.abort_all();
+        return QuorumFanoutOutcome {
+            successes,
+            failures,
+        };
+    }
+
+    while let Some(joined) = set.join_next().await {
+        remaining = remaining.saturating_sub(1);
+        if let Ok((idx, res)) = joined {
+            match res {
+                Ok(v) => successes.push((idx, v)),
+                Err(e) => failures.push((idx, e)),
+            }
+        }
+        if successes.len() >= required {
+            set.abort_all();
+            break;
+        }
+        if successes.len() + remaining < required
+            && should_abort_on_impossible(&successes, &failures)
+        {
+            set.abort_all();
+            break;
+        }
+    }
+
+    successes.sort_by_key(|(idx, _)| *idx);
+    failures.sort_by_key(|(idx, _)| *idx);
+    QuorumFanoutOutcome {
+        successes,
+        failures,
+    }
+}
+
 /// Atraso padrão antes de disparar requisição hedged de cognição (Camada 2) para um hub de backup.
 pub const DEFAULT_COGNITION_HEDGE_DELAY: Duration = Duration::from_millis(150);
 
@@ -1012,21 +1082,36 @@ impl FederationCoordinator {
         let coordinator_clock =
             advance_logical_clock(None, Some(proposal_clock), &self.config.instance_id);
 
+        enum ProposeHubFailure {
+            RpcOrDigest(String),
+            ClockViolation(String),
+            KernelModeViolation(String),
+            VerdictRejected {
+                code: i32,
+                reason: String,
+                detail: String,
+            },
+        }
+
         // Phase 1: Concurrent ProposeVerdict fan-out over pre-warmed channels with early quorum exit.
-        let mut propose_set = tokio::task::JoinSet::new();
-        for hub in &self.config.regional_hubs {
+        let propose_futs = self.config.regional_hubs.iter().map(|hub| {
             let hub = hub.clone();
             let registry = Arc::clone(&self.client_registry);
+            let health_tracker = Arc::clone(&self.health_tracker);
             let timeout = self.config.rpc_timeout;
             let intent_c = intent.clone();
             let proposal_c = proposal.clone();
             let coord_clock_c = coordinator_clock.clone();
-            propose_set.spawn(async move {
+            let proposal_clock_c = proposal_clock.clone();
+            async move {
                 let rpc_started = Instant::now();
                 let spec = HubEndpointSpec::new(&hub.verifier_url, &hub.verifier_server_domain);
-                let result: Result<PrepareVote, String> = async {
+                let result: Result<(RegionalHubEndpoint, PrepareVote), ProposeHubFailure> = async {
                     let ch = registry.get_channel(&spec).await.map_err(|e| {
-                        format!("connect hub={} ({}): {e}", hub.hub_id, hub.verifier_url)
+                        ProposeHubFailure::RpcOrDigest(format!(
+                            "connect hub={} ({}): {e}",
+                            hub.hub_id, hub.verifier_url
+                        ))
                     })?;
                     let mut client = FormalVerificationServiceClient::new(ch);
                     let mut req = tonic::Request::new(ProposeVerdictRequest {
@@ -1040,21 +1125,89 @@ impl FederationCoordinator {
                     let resp = client
                         .propose_verdict(req)
                         .await
-                        .map_err(|s| format!("propose_verdict hub={}: {s}", hub.hub_id))?
+                        .map_err(|s| {
+                            ProposeHubFailure::RpcOrDigest(format!(
+                                "propose_verdict hub={}: {s}",
+                                hub.hub_id
+                            ))
+                        })?
                         .into_inner();
-                    ensure_protocol_version(&resp.protocol_version)
-                        .map_err(|e| format!("version hub={}: {e}", hub.hub_id))?;
-                    let vote = resp
-                        .vote
-                        .ok_or_else(|| format!("missing PrepareVote from hub={}", hub.hub_id))?;
-                    verify_prepare_vote(&vote, &hub.verifier_verifying_key)
-                        .map_err(|e| format!("invalid PrepareVote from hub={}: {e}", hub.hub_id))?;
-                    Ok(vote)
+                    ensure_protocol_version(&resp.protocol_version).map_err(|e| {
+                        ProposeHubFailure::RpcOrDigest(format!("version hub={}: {e}", hub.hub_id))
+                    })?;
+                    let vote = resp.vote.ok_or_else(|| {
+                        ProposeHubFailure::RpcOrDigest(format!(
+                            "missing PrepareVote from hub={}",
+                            hub.hub_id
+                        ))
+                    })?;
+                    verify_prepare_vote(&vote, &hub.verifier_verifying_key).map_err(|e| {
+                        ProposeHubFailure::RpcOrDigest(format!(
+                            "invalid PrepareVote from hub={}: {e}",
+                            hub.hub_id
+                        ))
+                    })?;
+                    if vote.round != round
+                        || vote.intent_digest.as_slice() != intent_digest.as_slice()
+                        || vote.proposal_digest.as_slice() != proposal_digest.as_slice()
+                    {
+                        return Err(ProposeHubFailure::RpcOrDigest(format!(
+                            "hub={}: vote digest mismatch",
+                            hub.hub_id
+                        )));
+                    }
+                    if vote.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+                        return Err(ProposeHubFailure::KernelModeViolation(format!(
+                            "hub={} returned non-FFI kernel_mode '{}'",
+                            hub.hub_id, vote.kernel_mode
+                        )));
+                    }
+                    let Some(vclock) = vote.logical_clock.as_ref() else {
+                        return Err(ProposeHubFailure::ClockViolation(format!(
+                            "hub={} omitted logical_clock",
+                            hub.hub_id
+                        )));
+                    };
+                    if !logical_clock_lt(&proposal_clock_c, vclock) {
+                        return Err(ProposeHubFailure::ClockViolation(format!(
+                            "hub={} returned non-monotonic logical_clock (proposal={} >= vote={})",
+                            hub.hub_id, proposal_clock_c.lamport, vclock.lamport
+                        )));
+                    }
+                    if !vote.approved || vote.verdict_code != AgiVerdictCode::Ok as i32 {
+                        return Err(ProposeHubFailure::VerdictRejected {
+                            code: vote.verdict_code,
+                            reason: vote.reason.clone(),
+                            detail: format!(
+                                "hub={} rejected (code={}, reason={})",
+                                hub.hub_id, vote.verdict_code, vote.reason
+                            ),
+                        });
+                    }
+                    Ok((hub.clone(), vote))
                 }
                 .await;
-                (hub, result, rpc_started.elapsed())
-            });
-        }
+                let elapsed = rpc_started.elapsed();
+                match &result {
+                    Ok(_) => health_tracker.record_success(&hub.hub_id, elapsed),
+                    Err(ProposeHubFailure::VerdictRejected { .. }) => {}
+                    Err(_) => health_tracker.record_failure(&hub.hub_id, elapsed),
+                }
+                result
+            }
+        });
+
+        let propose_outcome = collect_quorum_concurrently(
+            propose_futs,
+            self.config.quorum_k,
+            |successes, failures| {
+                !successes.is_empty()
+                    || !failures
+                        .iter()
+                        .any(|(_, f)| matches!(f, ProposeHubFailure::VerdictRejected { .. }))
+            },
+        )
+        .await;
 
         let mut approved_votes: Vec<PrepareVote> = Vec::new();
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -1063,68 +1216,29 @@ impl FederationCoordinator {
         let mut kernel_mode_violation: Option<String> = None;
         let mut failure_reasons: Vec<String> = Vec::new();
 
-        while let Some(joined) = propose_set.join_next().await {
-            let Ok((hub, res, elapsed)) = joined else {
-                failure_reasons.push("propose_verdict task panicked or cancelled".into());
-                continue;
-            };
-            match res {
-                Ok(vote) => {
-                    if vote.round != round
-                        || vote.intent_digest.as_slice() != intent_digest.as_slice()
-                        || vote.proposal_digest.as_slice() != proposal_digest.as_slice()
-                    {
-                        self.health_tracker.record_failure(&hub.hub_id, elapsed);
-                        failure_reasons.push(format!("hub={}: vote digest mismatch", hub.hub_id));
-                        continue;
-                    }
-                    if vote.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
-                        self.health_tracker.record_failure(&hub.hub_id, elapsed);
-                        let msg = format!(
-                            "hub={} returned non-FFI kernel_mode '{}'",
-                            hub.hub_id, vote.kernel_mode
-                        );
-                        failure_reasons.push(msg.clone());
-                        kernel_mode_violation = Some(msg);
-                        continue;
-                    }
-                    let Some(vclock) = vote.logical_clock.as_ref() else {
-                        self.health_tracker.record_failure(&hub.hub_id, elapsed);
-                        let msg = format!("hub={} omitted logical_clock", hub.hub_id);
-                        failure_reasons.push(msg.clone());
-                        clock_violation = Some(msg);
-                        continue;
-                    };
-                    if !logical_clock_lt(proposal_clock, vclock) {
-                        self.health_tracker.record_failure(&hub.hub_id, elapsed);
-                        let msg = format!(
-                            "hub={} returned non-monotonic logical_clock (proposal={} >= vote={})",
-                            hub.hub_id, proposal_clock.lamport, vclock.lamport
-                        );
-                        failure_reasons.push(msg.clone());
-                        clock_violation = Some(msg);
-                        continue;
-                    }
-                    if !vote.approved || vote.verdict_code != AgiVerdictCode::Ok as i32 {
-                        failure_reasons.push(format!(
-                            "hub={} rejected (code={}, reason={})",
-                            hub.hub_id, vote.verdict_code, vote.reason
-                        ));
-                        rejection_verdict.get_or_insert((vote.verdict_code, vote.reason.clone()));
-                        continue;
-                    }
-                    self.health_tracker.record_success(&hub.hub_id, elapsed);
-                    if seen_keys.insert(hub.verifier_verifying_key.to_bytes()) {
-                        approved_votes.push(vote);
-                        if approved_votes.len() >= self.config.quorum_k {
-                            propose_set.abort_all();
-                            break;
-                        }
-                    }
+        for (_, (hub, vote)) in propose_outcome.successes {
+            if seen_keys.insert(hub.verifier_verifying_key.to_bytes()) {
+                approved_votes.push(vote);
+            }
+        }
+        for (_, failure) in propose_outcome.failures {
+            match failure {
+                ProposeHubFailure::RpcOrDigest(msg) => failure_reasons.push(msg),
+                ProposeHubFailure::ClockViolation(msg) => {
+                    failure_reasons.push(msg.clone());
+                    clock_violation = Some(msg);
                 }
-                Err(e) => {
-                    self.health_tracker.record_failure(&hub.hub_id, elapsed);
-                    failure_reasons.push(e);
+                ProposeHubFailure::KernelModeViolation(msg) => {
+                    failure_reasons.push(msg.clone());
+                    kernel_mode_violation = Some(msg);
+                }
+                ProposeHubFailure::VerdictRejected {
+                    code,
+                    reason,
+                    detail,
+                } => {
+                    failure_reasons.push(detail);
+                    rejection_verdict.get_or_insert((code, reason));
                 }
             }
         }
@@ -1224,105 +1338,102 @@ impl FederationCoordinator {
         }
 
         // Phase 2: Concurrent CommitVerdict fan-out over pre-warmed channels with early quorum exit.
-        let mut commit_set = tokio::task::JoinSet::new();
-        for hub in &self.config.regional_hubs {
+        let commit_futs = self.config.regional_hubs.iter().map(|hub| {
             let hub = hub.clone();
             let registry = Arc::clone(&self.client_registry);
+            let health_tracker = Arc::clone(&self.health_tracker);
             let timeout = self.config.rpc_timeout;
             let cert_c = commit_cert.clone();
             let rt_key = self.config.runtime_signing_key.clone();
-            commit_set.spawn(async move {
+            async move {
                 let rpc_started = Instant::now();
                 let spec = HubEndpointSpec::new(&hub.verifier_url, &hub.verifier_server_domain);
-                let result: Result<(FormalVerdict, [u8; 32], CrossValidationAttestation), String> =
-                    async {
-                        let ch = registry
-                            .get_channel(&spec)
-                            .await
-                            .map_err(|e| format!("connect hub={}: {e}", hub.hub_id))?;
-                        let mut client = FormalVerificationServiceClient::new(ch);
-                        let mut req = tonic::Request::new(CommitVerdictRequest {
-                            protocol_version: PROTOCOL_VERSION.into(),
-                            certificate: Some(cert_c),
-                        });
-                        req.set_timeout(timeout);
-                        let resp = client
-                            .commit_verdict(req)
-                            .await
-                            .map_err(|s| format!("commit_verdict hub={}: {s}", hub.hub_id))?
-                            .into_inner();
-                        ensure_protocol_version(&resp.protocol_version)
-                            .map_err(|e| format!("version hub={}: {e}", hub.hub_id))?;
-                        let verdict = resp.verdict.ok_or_else(|| {
-                            format!("missing FormalVerdict from hub={}", hub.hub_id)
+                let result: Result<
+                    (String, FormalVerdict, [u8; 32], CrossValidationAttestation),
+                    String,
+                > = async {
+                    let ch = registry
+                        .get_channel(&spec)
+                        .await
+                        .map_err(|e| format!("connect hub={}: {e}", hub.hub_id))?;
+                    let mut client = FormalVerificationServiceClient::new(ch);
+                    let mut req = tonic::Request::new(CommitVerdictRequest {
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        certificate: Some(cert_c),
+                    });
+                    req.set_timeout(timeout);
+                    let resp = client
+                        .commit_verdict(req)
+                        .await
+                        .map_err(|s| format!("commit_verdict hub={}: {s}", hub.hub_id))?
+                        .into_inner();
+                    ensure_protocol_version(&resp.protocol_version)
+                        .map_err(|e| format!("version hub={}: {e}", hub.hub_id))?;
+                    let verdict = resp
+                        .verdict
+                        .ok_or_else(|| format!("missing FormalVerdict from hub={}", hub.hub_id))?;
+                    if verdict.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+                        return Err(format!(
+                            "non-FFI kernel_mode '{}' from hub={}",
+                            verdict.kernel_mode, hub.hub_id
+                        ));
+                    }
+                    let vd =
+                        verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(|e| {
+                            format!("invalid FormalVerdict from hub={}: {e}", hub.hub_id)
                         })?;
-                        if verdict.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
-                            return Err(format!(
-                                "non-FFI kernel_mode '{}' from hub={}",
-                                verdict.kernel_mode, hub.hub_id
-                            ));
-                        }
-                        let vd =
-                            verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(|e| {
-                                format!("invalid FormalVerdict from hub={}: {e}", hub.hub_id)
-                            })?;
-                        if verdict.intent_digest.as_slice() != intent_digest.as_slice()
-                            || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
-                        {
-                            return Err(format!(
-                                "hub={}: FormalVerdict causal digest binding mismatch",
-                                hub.hub_id
-                            ));
-                        }
-                        if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
-                            return Err(format!(
-                                "hub={}: CommitVerdict returned rejected verdict ({})",
-                                hub.hub_id, verdict.reason
-                            ));
-                        }
-                        let mut attestation = CrossValidationAttestation {
-                            protocol_version: PROTOCOL_VERSION.into(),
-                            hub_id: hub.hub_id.clone(),
-                            region_id: hub.region_id.clone(),
-                            subject_digest: vd.to_vec(),
-                            approved: verdict.approved,
-                            verdict_code: verdict.verdict_code,
-                            attested_at_unix: now_unix,
-                            canonical_digest: Vec::new(),
-                            signer_public_key: Vec::new(),
-                            signature: Vec::new(),
-                        };
-                        sign_attestation(&mut attestation, &rt_key);
-                        Ok((verdict, vd, attestation))
+                    if verdict.intent_digest.as_slice() != intent_digest.as_slice()
+                        || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
+                    {
+                        return Err(format!(
+                            "hub={}: FormalVerdict causal digest binding mismatch",
+                            hub.hub_id
+                        ));
                     }
-                    .await;
-                (hub.hub_id, result, rpc_started.elapsed())
-            });
-        }
-
-        let mut committed_list: Vec<(String, FormalVerdict, [u8; 32], CrossValidationAttestation)> =
-            Vec::new();
-        let mut commit_errors = Vec::new();
-        while let Some(joined) = commit_set.join_next().await {
-            let Ok((hub_id, res, elapsed)) = joined else {
-                commit_errors.push("commit_verdict task panicked or cancelled".into());
-                continue;
-            };
-            match res {
-                Ok((verdict, vd, att)) => {
-                    self.health_tracker.record_success(&hub_id, elapsed);
-                    committed_list.push((hub_id, verdict, vd, att));
-                    if committed_list.len() >= self.config.quorum_k {
-                        commit_set.abort_all();
-                        break;
+                    if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
+                        return Err(format!(
+                            "hub={}: CommitVerdict returned rejected verdict ({})",
+                            hub.hub_id, verdict.reason
+                        ));
                     }
+                    let mut attestation = CrossValidationAttestation {
+                        protocol_version: PROTOCOL_VERSION.into(),
+                        hub_id: hub.hub_id.clone(),
+                        region_id: hub.region_id.clone(),
+                        subject_digest: vd.to_vec(),
+                        approved: verdict.approved,
+                        verdict_code: verdict.verdict_code,
+                        attested_at_unix: now_unix,
+                        canonical_digest: Vec::new(),
+                        signer_public_key: Vec::new(),
+                        signature: Vec::new(),
+                    };
+                    sign_attestation(&mut attestation, &rt_key);
+                    Ok((hub.hub_id.clone(), verdict, vd, attestation))
                 }
-                Err(e) => {
-                    self.health_tracker.record_failure(&hub_id, elapsed);
-                    commit_errors.push(e);
+                .await;
+                let elapsed = rpc_started.elapsed();
+                match &result {
+                    Ok(_) => health_tracker.record_success(&hub.hub_id, elapsed),
+                    Err(_) => health_tracker.record_failure(&hub.hub_id, elapsed),
                 }
+                result
             }
-        }
+        });
+
+        let commit_outcome =
+            collect_quorum_concurrently(commit_futs, self.config.quorum_k, |_, _| true).await;
+        let mut committed_list: Vec<(String, FormalVerdict, [u8; 32], CrossValidationAttestation)> =
+            commit_outcome
+                .successes
+                .into_iter()
+                .map(|(_, item)| item)
+                .collect();
+        let commit_errors: Vec<String> = commit_outcome
+            .failures
+            .into_iter()
+            .map(|(_, err)| err)
+            .collect();
         if committed_list.len() < self.config.quorum_k {
             let err = if committed_list.is_empty() {
                 FederationError::ServiceUnavailable {
@@ -1599,15 +1710,14 @@ impl FederationCoordinator {
         let mut anchor_quorum_hubs: Vec<String> = Vec::new();
         if !anchor_targets.is_empty() {
             let required_anchors = self.config.quorum_k.min(anchor_targets.len());
-            let mut anchor_set = tokio::task::JoinSet::new();
-            for (hub_id, anchor_cfg) in anchor_targets {
+            let anchor_futs = anchor_targets.into_iter().map(|(hub_id, anchor_cfg)| {
                 let registry = Arc::clone(&self.client_registry);
                 let timeout = self.config.rpc_timeout;
                 let proto_evidence_c = proto_evidence.clone();
                 let proto_receipt_c = proto_receipt.clone();
                 let attestations_c = attestations.clone();
-                anchor_set.spawn(async move {
-                    let res = call_evidence_anchor_pooled(
+                async move {
+                    call_evidence_anchor_pooled(
                         registry,
                         &anchor_cfg,
                         timeout,
@@ -1615,41 +1725,39 @@ impl FederationCoordinator {
                         &proto_receipt_c,
                         &attestations_c,
                     )
-                    .await;
-                    (hub_id, res)
-                });
-            }
-
-            let mut anchored_hashes = Vec::new();
-            let mut last_checkpoint_root = Vec::new();
-            let mut anchor_errors = Vec::new();
-            while let Some(joined) = anchor_set.join_next().await {
-                let Ok((hub_id, res)) = joined else {
-                    anchor_errors.push("evidence_anchor task panicked or cancelled".into());
-                    continue;
-                };
-                match res {
-                    Ok((anchor_hash, checkpoint_root)) => {
-                        anchored_hashes.push(anchor_hash);
-                        last_checkpoint_root = checkpoint_root;
-                        anchor_quorum_hubs.push(hub_id);
-                        if anchored_hashes.len() >= required_anchors {
-                            anchor_set.abort_all();
-                            break;
-                        }
-                    }
-                    Err(e) => anchor_errors.push(format!("hub={hub_id}: {e}")),
+                    .await
+                    .map(|(anchor_hash, checkpoint_root)| {
+                        (hub_id.clone(), anchor_hash, checkpoint_root)
+                    })
+                    .map_err(|e| format!("hub={hub_id}: {e}"))
                 }
-            }
-            if anchored_hashes.len() < required_anchors {
+            });
+            let anchor_outcome =
+                collect_quorum_concurrently(anchor_futs, required_anchors, |_, _| true).await;
+            if anchor_outcome.successes.len() < required_anchors {
+                let anchor_errors: Vec<String> = anchor_outcome
+                    .failures
+                    .into_iter()
+                    .map(|(_, err)| err)
+                    .collect();
                 return Err(FederationError::QuorumNotMet {
                     stage: "evidence_anchor",
                     required: required_anchors,
-                    achieved: anchored_hashes.len(),
+                    achieved: anchor_outcome.successes.len(),
                     reason: anchor_errors.join("; "),
                 });
             }
-            let anchor_hash = anchored_hashes[0];
+            anchor_quorum_hubs = anchor_outcome
+                .successes
+                .iter()
+                .map(|(_, (hub_id, _, _))| hub_id.clone())
+                .collect();
+            let anchor_hash = anchor_outcome.successes[0].1 .1;
+            let last_checkpoint_root = anchor_outcome
+                .successes
+                .last()
+                .map(|(_, (_, _, root))| root.clone())
+                .unwrap_or_default();
             evidence_anchor_digest = Some(anchor_hash);
             proto_evidence.anchored_checkpoint_hash = last_checkpoint_root;
             sign_evidence(&mut proto_evidence, &self.config.runtime_signing_key);
@@ -1761,7 +1869,6 @@ impl FederationCoordinator {
                 reason: "no regional cognition hub available".into(),
             });
         }
-
         let max_inflight = self.max_hedged_attempts.max(1).min(ranked.len());
         let mut join_set = tokio::task::JoinSet::new();
         let mut next_pos = 0usize;
@@ -2279,5 +2386,96 @@ fn build_verify_bundle(
             commit_certificate_digest: receipt.commit_certificate_digest.clone(),
             authority_token_digest: receipt.authority_token_digest.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    struct AbortGuard(Arc<AtomicBool>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_quorum_exits_early_aborts_stalled_and_preserves_index_order() {
+        let stalled_dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = stalled_dropped.clone();
+
+        let futs: Vec<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<&'static str, &'static str>> + Send>,
+            >,
+        > = vec![
+            Box::pin(async move {
+                let _guard = AbortGuard(dropped_clone);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("hub-0")
+            }),
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok("hub-1")
+            }),
+            Box::pin(async { Ok("hub-2") }),
+        ];
+
+        let started = Instant::now();
+        let outcome = collect_quorum_concurrently(futs, 2, |_, _| true).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected early quorum exit well below stalled task duration, got {elapsed:?}"
+        );
+        assert_eq!(outcome.successes, vec![(1, "hub-1"), (2, "hub-2")]);
+        assert!(outcome.failures.is_empty());
+
+        // Give the runtime a tick to drop the aborted task.
+        tokio::task::yield_now().await;
+        assert!(
+            stalled_dropped.load(Ordering::SeqCst),
+            "stalled task must be aborted immediately after quorum is reached"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_quorum_exits_early_when_quorum_becomes_impossible() {
+        let stalled_dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = stalled_dropped.clone();
+
+        let futs: Vec<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<&'static str, &'static str>> + Send>,
+            >,
+        > = vec![
+            Box::pin(async move {
+                let _guard = AbortGuard(dropped_clone);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok("hub-0")
+            }),
+            Box::pin(async { Err("err-1") }),
+            Box::pin(async { Err("err-2") }),
+        ];
+
+        let started = Instant::now();
+        let outcome = collect_quorum_concurrently(futs, 2, |_, _| true).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected early exit on impossible quorum, got {elapsed:?}"
+        );
+        assert!(outcome.successes.is_empty());
+        assert_eq!(outcome.failures, vec![(1, "err-1"), (2, "err-2")]);
+
+        tokio::task::yield_now().await;
+        assert!(
+            stalled_dropped.load(Ordering::SeqCst),
+            "stalled task must be aborted when quorum becomes impossible"
+        );
     }
 }

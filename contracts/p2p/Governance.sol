@@ -155,9 +155,7 @@ contract Governance {
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
     event SlhDsaEmergencyFallbackConfigured(
-        bytes32 slhDsaQuorumRoot,
-        bytes32 slhDsaEmergencyProgramVKey,
-        bool starkVerificationEnabled
+        bytes32 slhDsaQuorumRoot, bytes32 slhDsaEmergencyProgramVKey, bool starkVerificationEnabled
     );
     event EmergencySlhDsaRotationRatified(
         bytes32 indexed proposalId,
@@ -169,10 +167,7 @@ contract Governance {
         uint256 eta
     );
     event EmergencySlhDsaCommitmentUpdated(
-        bytes32 indexed previousRoot,
-        bytes32 indexed newRoot,
-        uint64 indexed epoch,
-        uint256 timestamp
+        bytes32 indexed previousRoot, bytes32 indexed newRoot, uint64 indexed epoch, uint256 timestamp
     );
 
     modifier onlySelf() {
@@ -210,22 +205,13 @@ contract Governance {
         return (totalWeight * QUORUM_NUMERATOR) / QUORUM_DENOMINATOR + 1;
     }
 
-    function createProposal(
-        bytes32 proposalHash,
-        string calldata description,
-        uint256 votingPeriod
-    ) external returns (bytes32) {
+    function createProposal(bytes32 proposalHash, string calldata description, uint256 votingPeriod)
+        external
+        returns (bytes32)
+    {
         if (votingPeriod == 0) revert InvalidVotingPeriod();
         return _createProposal(
-            proposalHash,
-            description,
-            ProposalKind.Standard,
-            votingPeriod,
-            address(0),
-            "",
-            bytes32(0),
-            0,
-            0
+            proposalHash, description, ProposalKind.Standard, votingPeriod, address(0), "", bytes32(0), 0, 0
         );
     }
 
@@ -239,15 +225,7 @@ contract Governance {
         if (votingPeriod == 0) revert InvalidVotingPeriod();
         if (target == address(0) || callData.length == 0) revert ProposalHasNoAction();
         return _createProposal(
-            proposalHash,
-            description,
-            ProposalKind.Action,
-            votingPeriod,
-            target,
-            callData,
-            bytes32(0),
-            0,
-            0
+            proposalHash, description, ProposalKind.Action, votingPeriod, target, callData, bytes32(0), 0, 0
         );
     }
 
@@ -264,9 +242,8 @@ contract Governance {
         }
         if (nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
 
-        bytes32 transitionHash = keccak256(
-            abi.encode("ARKHE:EPOCH_TRANSITION:v1", epoch, nextEpoch, nextValidatorSetHash, nextTotalWeight)
-        );
+        bytes32 transitionHash =
+            keccak256(abi.encode("ARKHE:EPOCH_TRANSITION:v1", epoch, nextEpoch, nextValidatorSetHash, nextTotalWeight));
         return _createProposal(
             transitionHash,
             description,
@@ -298,13 +275,7 @@ contract Governance {
         if (nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
 
         bytes32 emergencyHash = keccak256(
-            abi.encode(
-                "ARKHE:SLH_DSA_EMERGENCY_ROTATION:v1",
-                epoch,
-                nextEpoch,
-                nextValidatorSetHash,
-                nextTotalWeight
-            )
+            abi.encode("ARKHE:SLH_DSA_EMERGENCY_ROTATION:v1", epoch, nextEpoch, nextValidatorSetHash, nextTotalWeight)
         );
         return _createProposal(
             emergencyHash,
@@ -324,11 +295,9 @@ contract Governance {
      *         attesting to a > 2/3 SLH-DSA-SHA2-128s constitutional quorum over `slhDsaQuorumRoot`.
      *         Preserves the mandatory `timelockDelay` before execution via `executeEmergencySlhDsaRotation`.
      */
-    function ratifyEmergencySlhDsaRotation(
-        bytes32 proposalId,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external {
+    function ratifyEmergencySlhDsaRotation(bytes32 proposalId, bytes calldata publicValues, bytes calldata proofBytes)
+        external
+    {
         if (!slhDsaStarkVerificationEnabled) revert SlhDsaEmergencyVerificationDisabled();
         if (slhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
         if (slhDsaEmergencyProgramVKey == bytes32(0)) revert InvalidVKey();
@@ -339,8 +308,7 @@ contract Governance {
         if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
         if (block.timestamp > p.deadline) revert ProposalExpired();
 
-        SlhDsaEmergencyRotationPublicValues memory pv =
-            abi.decode(publicValues, (SlhDsaEmergencyRotationPublicValues));
+        SlhDsaEmergencyRotationPublicValues memory pv = abi.decode(publicValues, (SlhDsaEmergencyRotationPublicValues));
 
         if (pv.chainId != block.chainid) revert InvalidChainId();
         if (pv.governanceContract != address(this)) revert InvalidGovernanceContract();
@@ -349,10 +317,7 @@ contract Governance {
             revert StaleOrInvalidEpoch();
         }
         if (pv.proposalId != proposalId) revert ProposalIdMismatch();
-        if (
-            pv.nextValidatorSetHash != p.nextValidatorSetHash ||
-            pv.nextTotalWeight != p.nextTotalWeight
-        ) {
+        if (pv.nextValidatorSetHash != p.nextValidatorSetHash || pv.nextTotalWeight != p.nextTotalWeight) {
             revert EmergencyValidatorSetMismatch();
         }
         if (pv.envelopeHash == bytes32(0) || consumedEmergencyEnvelopeHashes[pv.envelopeHash]) {
@@ -362,9 +327,8 @@ contract Governance {
             revert EmergencyRotationEpochAlreadyConsumed();
         }
         if (
-            pv.totalSlhDsaWeight == 0 ||
-            pv.signedWeight > pv.totalSlhDsaWeight ||
-            pv.signedWeight * QUORUM_DENOMINATOR <= pv.totalSlhDsaWeight * QUORUM_NUMERATOR
+            pv.totalSlhDsaWeight == 0 || pv.signedWeight > pv.totalSlhDsaWeight
+                || pv.signedWeight * QUORUM_DENOMINATOR <= pv.totalSlhDsaWeight * QUORUM_NUMERATOR
         ) {
             revert InsufficientBftQuorum();
         }
@@ -410,13 +374,7 @@ contract Governance {
         totalValidatorWeight = p.nextTotalWeight;
         p.status = Status.Executed;
 
-        emit EpochTransitioned(
-            previousEpoch,
-            epoch,
-            previousHash,
-            validatorSetHash,
-            totalValidatorWeight
-        );
+        emit EpochTransitioned(previousEpoch, epoch, previousHash, validatorSetHash, totalValidatorWeight);
         emit ProposalExecuted(proposalId, address(this));
     }
 
@@ -424,11 +382,7 @@ contract Governance {
      * @notice Ratifies a pending proposal using a SNARK proving an OpenCLAW BFT quorum certificate
      *         over the active `validatorSetHash` and `epoch` with > 2/3 validator weight.
      */
-    function ratifyWithProof(
-        bytes32 proposalId,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external {
+    function ratifyWithProof(bytes32 proposalId, bytes calldata publicValues, bytes calldata proofBytes) external {
         Proposal storage p = proposals[proposalId];
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Pending) revert ProposalNotPending();
@@ -445,8 +399,8 @@ contract Governance {
 
         // Enforce strict > 2/3 BFT quorum weight and upper bound <= totalValidatorWeight.
         if (
-            pv.signedWeight > totalValidatorWeight ||
-            pv.signedWeight * QUORUM_DENOMINATOR <= totalValidatorWeight * QUORUM_NUMERATOR
+            pv.signedWeight > totalValidatorWeight
+                || pv.signedWeight * QUORUM_DENOMINATOR <= totalValidatorWeight * QUORUM_NUMERATOR
         ) {
             revert InsufficientBftQuorum();
         }
@@ -470,27 +424,13 @@ contract Governance {
                 validatorSetHash = p.nextValidatorSetHash;
                 totalValidatorWeight = p.nextTotalWeight;
                 p.status = Status.Executed;
-                emit EpochTransitioned(
-                    previousEpoch,
-                    epoch,
-                    previousHash,
-                    validatorSetHash,
-                    totalValidatorWeight
-                );
+                emit EpochTransitioned(previousEpoch, epoch, previousHash, validatorSetHash, totalValidatorWeight);
             }
         } else {
             p.status = Status.Rejected;
         }
 
-        emit ProposalRatified(
-            proposalId,
-            p.status,
-            pv.epoch,
-            pv.round,
-            pv.signedWeight,
-            pv.certificateHash,
-            p.eta
-        );
+        emit ProposalRatified(proposalId, p.status, pv.epoch, pv.round, pv.signedWeight, pv.certificateHash, p.eta);
     }
 
     /**
@@ -561,11 +501,7 @@ contract Governance {
         slhDsaQuorumRoot = newQuorumRoot;
         slhDsaEmergencyProgramVKey = newProgramVKey;
         slhDsaStarkVerificationEnabled = enableStarkVerification;
-        emit SlhDsaEmergencyFallbackConfigured(
-            newQuorumRoot,
-            newProgramVKey,
-            enableStarkVerification
-        );
+        emit SlhDsaEmergencyFallbackConfigured(newQuorumRoot, newProgramVKey, enableStarkVerification);
     }
 
     /**
@@ -586,13 +522,10 @@ contract Governance {
      * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
      *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
      */
-    function rotateEmergencyAuthorityWithSlhDsaStark(
-        bytes32,
-        uint64,
-        uint256,
-        bytes calldata,
-        bytes calldata
-    ) external pure {
+    function rotateEmergencyAuthorityWithSlhDsaStark(bytes32, uint64, uint256, bytes calldata, bytes calldata)
+        external
+        pure
+    {
         revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
@@ -608,9 +541,7 @@ contract Governance {
         uint256 nextTotalWeight
     ) internal returns (bytes32) {
         uint256 nonce = ++proposalNonce;
-        bytes32 proposalId = keccak256(
-            abi.encode(block.chainid, address(this), proposalHash, msg.sender, nonce)
-        );
+        bytes32 proposalId = keccak256(abi.encode(block.chainid, address(this), proposalHash, msg.sender, nonce));
         uint256 deadline = block.timestamp + votingPeriod;
 
         proposals[proposalId] = Proposal({
