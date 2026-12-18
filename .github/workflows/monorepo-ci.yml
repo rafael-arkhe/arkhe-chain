@@ -430,6 +430,11 @@ jobs:
         run: |
           set -euo pipefail
           lake exe cache get
+      - name: Verificar cobertura completa de módulos Lean nos defaultTargets
+        working-directory: .
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_lake_module_coverage.py --package formal/lean-llm-agi
       - name: Compilar provas formais Lean 4
         run: |
           set -euo pipefail
