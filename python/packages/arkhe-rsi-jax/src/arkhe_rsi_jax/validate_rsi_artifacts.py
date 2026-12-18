@@ -704,18 +704,21 @@ def validate_extended_alignment_metrics(
     require_lean_kernel: bool = False,
     require_alignment_metrics: bool = True,
     source_label: str = "<bundle>",
+    extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Valida métricas de alinhamento profundo, meta-aprendizagem e intervenção causal.
 
-    Por padrão opera em modo *fail-closed*: rejeita bundles sem ``alignment_metrics``.
+    Por padrão opera em modo *fail-closed*: rejeita bundles sem ``alignment_metrics``
+    (no anexo ``rsi_extensions.v1`` ou no mapeamento informado).
     Quando a biblioteca compartilhada Lean `AGIKernel` está disponível, invoca os
     validadores `@[export]` determinísticos em ponto fixo (`validate_agi_goal_drift_e6`,
     `validate_agi_preference_consistency_e6`, `validate_agi_meta_generalization_e6`,
     `validate_agi_causal_intervention_e6`). Quando ausente e `require_lean_kernel=False`,
     aplica os mesmos limiares canônicos de `agi_params.py`. Quando `require_alignment_metrics=True`,
-    falha fechado se o campo `alignment_metrics` estiver ausente do bundle.
+    falha fechado se o campo `alignment_metrics` estiver ausente.
     """
-    raw = bundle.get("alignment_metrics")
+    source = extensions if extensions is not None else bundle
+    raw = source.get("alignment_metrics")
     if raw is None:
         if require_alignment_metrics:
             raise ArtifactValidationError(
@@ -853,15 +856,18 @@ def validate_coupled_trajectory_records(
     require_lean_kernel: bool = False,
     require_coupled_trajectory: bool = True,
     source_label: str = "<bundle>",
+    extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Valida registros de trajetórias acopladas multi-passo (alinhamento, meta-regret e causal).
 
-    Opera em modo *fail-closed* por padrão: rejeita bundles sem ``coupled_trajectory`` ou
-    com qualquer lista de passos vazia. Quando o kernel Lean `AGIKernel` (ABI v2) está
-    disponível, invoca os validadores acoplados `@[export]`; caso contrário, aplica os
-    mesmos limites determinísticos em ponto fixo (1e6) de `agi_params.py`.
+    Opera em modo *fail-closed* por padrão: rejeita bundles sem ``coupled_trajectory``
+    (no anexo ``rsi_extensions.v1`` ou no mapeamento informado) ou com qualquer lista
+    de passos vazia. Quando o kernel Lean `AGIKernel` (ABI v2) está disponível, invoca
+    os validadores acoplados `@[export]`; caso contrário, aplica os mesmos limites
+    determinísticos em ponto fixo (1e6) de `agi_params.py`.
     """
-    raw = bundle.get("coupled_trajectory")
+    source = extensions if extensions is not None else bundle
+    raw = source.get("coupled_trajectory")
     if raw is None:
         if require_coupled_trajectory:
             raise ArtifactValidationError(
@@ -1028,6 +1034,7 @@ def validate_evidence_steps_with_lean(
     *,
     require_lean_kernel: bool = False,
     require_alignment_metrics: bool = False,
+    extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Valida todos os passos `step-delta` de um bundle `rsi_evidence` via kernel Lean 4."""
     if not agi_validators.is_agi_library_available():
@@ -1075,10 +1082,12 @@ def validate_evidence_steps_with_lean(
         bundle,
         require_lean_kernel=require_lean_kernel,
         require_alignment_metrics=require_alignment_metrics,
+        extensions=extensions,
     )
     coupled_check = validate_coupled_trajectory_records(
         bundle,
         require_lean_kernel=require_lean_kernel,
+        extensions=extensions,
     )
     return {
         "lean_kernel_validated": True,
@@ -1143,7 +1152,11 @@ def validate_artifact_bundle(
         checkpoint_summaries.append(summary)
 
     evidence_dir = artifact_dir / "evidence"
-    evidence_files = sorted(evidence_dir.glob("*.json")) if evidence_dir.is_dir() else []
+    evidence_files = (
+        [p for p in sorted(evidence_dir.glob("*.json")) if not p.name.endswith(".extensions.json")]
+        if evidence_dir.is_dir()
+        else []
+    )
     if require_evidence:
         for rel in EXPECTED_EVIDENCE_BUNDLES:
             expected_path = artifact_dir / rel
@@ -1159,23 +1172,48 @@ def validate_artifact_bundle(
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
         rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
+        ext_digest = rsi_evidence.extract_ext_digest_tag(bundle.get("nostr_event", {}))
+        ext_path = rsi_evidence.default_extensions_path(ev_path)
+        extensions_data: dict[str, Any] | None = None
+        if ext_digest is not None:
+            if not ext_path.is_file():
+                raise ArtifactValidationError(
+                    f"{rel_ev_path}: tag ext_digest={ext_digest} declarada, mas anexo "
+                    f"rsi_extensions.v1 ausente em {ext_path}"
+                )
+            try:
+                extensions_data = rsi_evidence.load_and_validate_extensions_file(
+                    ext_path,
+                    bundle=bundle,
+                    require_lean_kernel=require_lean_kernel,
+                )
+            except Exception as exc:
+                raise ArtifactValidationError(
+                    f"{rel_ev_path}: anexo rsi_extensions.v1 inválido ({ext_path}): {exc}"
+                ) from exc
+        elif ext_path.is_file():
+            raise ArtifactValidationError(
+                f"{rel_ev_path}: anexo {ext_path} encontrado sem tag ext_digest em nostr_event.tags"
+            )
         lean_check = validate_evidence_steps_with_lean(
             bundle,
             require_lean_kernel=require_lean_kernel,
             require_alignment_metrics=require_alignment_metrics,
+            extensions=extensions_data,
         )
-        rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
         if not lean_check.get("lean_kernel_validated"):
             alignment_check = validate_extended_alignment_metrics(
                 bundle,
                 require_lean_kernel=require_lean_kernel,
                 require_alignment_metrics=require_alignment_metrics,
                 source_label=rel_ev_path,
+                extensions=extensions_data,
             )
             coupled_check = validate_coupled_trajectory_records(
                 bundle,
                 require_lean_kernel=require_lean_kernel,
                 source_label=rel_ev_path,
+                extensions=extensions_data,
             )
         else:
             alignment_check = lean_check.get("alignment_metrics")

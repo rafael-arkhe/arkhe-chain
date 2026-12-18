@@ -562,7 +562,9 @@ fn prove_evm_stark(
     while shifted_coeffs.len() > 1 && shifted_coeffs.last().unwrap().is_zero() {
         shifted_coeffs.pop();
     }
-    assert!(shifted_coeffs.len() <= final_domain_size);
+    let max_final_poly_len = (2 * trace_length) >> num_fri_layers;
+    assert!(max_final_poly_len > 0 && max_final_poly_len < final_domain_size);
+    assert!(shifted_coeffs.len() <= max_final_poly_len);
     let final_poly: Vec<[u8; 32]> = shifted_coeffs.iter().map(biguint_to_be32).collect();
 
     let final_poly_hash = keccak_words(&final_poly);
@@ -765,8 +767,8 @@ fn main() {
     let pq_tee_rd =
         derive_co_attestation_report_data("PROOF_SCHEME_PQ_STARK_HASH", &action_digest, &pq_digest);
 
-    // 4. EVM PQ STARK real Stark-prime FRI STARK proof (N=16, B=8, L=4, Q=4)
-    let evm_stark = prove_evm_stark(pq_image_id, pq_x0, pq_x1, 16, 8, 4, 4);
+    // 4. EVM PQ STARK real Stark-prime FRI STARK proof (N=16, B=16, L=4, Q=32 -> 96 bits)
+    let evm_stark = prove_evm_stark(pq_image_id, pq_x0, pq_x1, 16, 16, 4, 32);
 
     // Write circuits/schemes/bls12_381_groth16.json
     let bls_scheme = json!({
@@ -808,7 +810,7 @@ fn main() {
         "proof_scheme_id": "PROOF_SCHEME_PQ_STARK_HASH",
         "primitive": "hash-based-fri-stark",
         "circuit": "ArkheStarkAir(s_{i+1} = s_i^3 + c*s_i + k_img)",
-        "security_bits_estimate": 127,
+        "security_bits_estimate": 96,
         "post_quantum": true,
         "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
         "status": "ACTIVE",
@@ -829,16 +831,17 @@ fn main() {
                 "field": "stark251 (2^251 + 17*2^192 + 1)",
                 "hash_fn": "Keccak-256",
                 "trace_length": 16,
-                "blowup_factor": 8,
+                "blowup_factor": 16,
                 "min_fri_layers": 4,
-                "min_queries": 4
+                "min_queries": 32,
+                "min_security_bits": 96
             }
         },
         "target_runtime": {
             "evm_adapter": "PqStarkVerifierAdapter",
             "cosmwasm_backend": "winter-verifier-0.13",
             "min_fri_layers": 4,
-            "gas_envelope": 650000
+            "gas_envelope": 2200000
         },
         "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME"
     });

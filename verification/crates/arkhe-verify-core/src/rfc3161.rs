@@ -3666,13 +3666,13 @@ mod tests {
             validity: Validity {
                 not_before: Time::UtcTime(
                     x509_cert::der::asn1::UtcTime::from_unix_duration(
-                        std::time::Duration::from_secs(not_before),
+                        core::time::Duration::from_secs(not_before),
                     )
                     .map_err(|e| e.to_string())?,
                 ),
                 not_after: Time::UtcTime(
                     x509_cert::der::asn1::UtcTime::from_unix_duration(
-                        std::time::Duration::from_secs(not_after),
+                        core::time::Duration::from_secs(not_after),
                     )
                     .map_err(|e| e.to_string())?,
                 ),

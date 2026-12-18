@@ -154,3 +154,34 @@ def test_forged_loss_delta_inconsistent_rejected():
         arkhe_ann_py.ConvergenceViolationError, match=r"step=2: loss_delta_inconsistent"
     ):
         arkhe_ann_py.verify_rsi_evidence_bundle_json(json.dumps(tampered), trusted)
+
+
+def test_verify_rsi_evidence_envelope_json_accepts_real_v2_envelope_and_fails_closed():
+    envelope_path = (
+        Path(__file__).resolve().parents[4]
+        / "tests"
+        / "fixtures"
+        / "rsi_v3_3_v2_envelope_with_ext_digest.json"
+    )
+    raw = envelope_path.read_text(encoding="utf-8")
+    envelope = json.loads(raw)
+    ed_pub = envelope["attestation"]["public_key_hex"]
+    nostr_pub = envelope["bundle"]["nostr_event"]["pubkey"]
+
+    assert arkhe_ann_py.RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION == "arkhe.rsi.evidence_envelope.v2"
+    final_hash = arkhe_ann_py.verify_rsi_evidence_envelope_json(raw, [ed_pub], [nostr_pub])
+    assert final_hash == envelope["bundle"]["final_accumulator_hash"]
+
+    # Raízes de confiança vazias devem falhar fechado
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="empty_trust_roots"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(raw, [], [nostr_pub])
+
+    # Chave Ed25519 não confiável deve falhar fechado
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="untrusted_attestation_key"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(raw, ["00" * 32], [nostr_pub])
+
+    # Adulteração no bundle interno invalida envelope_digest
+    tampered = copy.deepcopy(envelope)
+    tampered["bundle"]["seed"] += 1
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="envelope_digest_mismatch"):
+        arkhe_ann_py.verify_rsi_evidence_envelope_json(json.dumps(tampered), [ed_pub], [nostr_pub])

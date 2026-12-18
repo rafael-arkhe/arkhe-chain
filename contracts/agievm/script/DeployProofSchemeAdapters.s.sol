@@ -29,6 +29,27 @@ contract DeployProofSchemeAdapters is Script {
         uint8 minQueries;
     }
 
+    /// @notice Parâmetros canônicos PQ-STARK EVM (>= 96 bits de solidez conjecturada: 32 * (log2(16) - 1) = 96).
+    uint32 public constant DEFAULT_PQ_TRACE_LENGTH = 16;
+    uint32 public constant DEFAULT_PQ_BLOWUP_FACTOR = 16;
+    uint8 public constant DEFAULT_PQ_MIN_FRI_LAYERS = 4;
+    uint8 public constant DEFAULT_PQ_MIN_QUERIES = 32;
+
+    function defaultPqStarkConfig(address governance, bytes32 pinnedImageId)
+        external
+        pure
+        returns (PqStarkConfig memory)
+    {
+        return PqStarkConfig({
+            governance: governance,
+            pinnedImageId: pinnedImageId,
+            traceLength: DEFAULT_PQ_TRACE_LENGTH,
+            blowupFactor: DEFAULT_PQ_BLOWUP_FACTOR,
+            minFriLayers: DEFAULT_PQ_MIN_FRI_LAYERS,
+            minQueries: DEFAULT_PQ_MIN_QUERIES
+        });
+    }
+
     function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkConfig calldata pqCfg)
         external
         returns (Bls12381VerifierAdapter blsAdapter, PqStarkVerifierAdapter pqAdapter)

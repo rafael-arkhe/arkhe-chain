@@ -12,7 +12,7 @@ libp2p = ["dep:libp2p-connection-limits", "dep:libp2p-identity"]
 [dependencies]
 blake3.workspace = true
 libp2p-connection-limits = { version = "0.6", optional = true }
-libp2p-identity = { version = "0.2", features = ["rand"], optional = true }
+libp2p-identity = { version = "0.2", features = ["ed25519", "rand"], optional = true }
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
