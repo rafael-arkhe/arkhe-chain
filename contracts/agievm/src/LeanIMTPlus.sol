@@ -245,6 +245,11 @@ contract LeanIMTPlus is IOpenACVerifier {
     }
 
     /// @inheritdoc IOpenACVerifier
+    function isProductionVerifier() external view override returns (bool) {
+        return false;
+    }
+
+    /// @inheritdoc IOpenACVerifier
     function currentRoot() external view override returns (bytes32) {
         return _currentRoot;
     }

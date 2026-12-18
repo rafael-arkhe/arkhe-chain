@@ -28,6 +28,10 @@ contract RevertingAegisPolicyRegistry {
 }
 
 contract RevertingOpenACVerifier is IOpenACVerifier {
+    function isProductionVerifier() external pure override returns (bool) {
+        return true;
+    }
+
     function verifyIdentity(IdentityProof calldata, bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("OPENAC_VERIFIER_UNAVAILABLE");
     }

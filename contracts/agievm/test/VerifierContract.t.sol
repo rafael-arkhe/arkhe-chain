@@ -3,7 +3,9 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
+import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
+import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
@@ -91,5 +93,74 @@ contract VerifierContractTest is Test {
         );
         assertFalse(ok);
         assertEq(reason, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    function _assertOpenACContractInvariants(
+        IOpenACVerifier openAcVerifier,
+        bytes32 issuerId,
+        bytes32 leaf,
+        bytes32 root,
+        bool expectedProduction
+    ) internal {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        bytes32 policyId = keccak256("openac-contract-policy-v1");
+        bytes32 actionHash = keccak256("openac-contract-action-v1");
+
+        assertEq(
+            openAcVerifier.isProductionVerifier(), expectedProduction, "flag isProductionVerifier deve corresponder"
+        );
+        assertTrue(openAcVerifier.isKnownRoot(root), "raiz registrada deve ser conhecida");
+        assertEq(openAcVerifier.currentRoot(), root, "raiz atual deve coincidir");
+
+        IOpenACVerifier.IdentityProof memory baseProof = IOpenACVerifier.IdentityProof({
+            nullifier: keccak256("openac-contract-nullifier-1"),
+            policyId: policyId,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf,
+            merkleRoot: root,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 300,
+            proof: hex"deadbeef"
+        });
+
+        // Prova malformada falha fechado com REJECTED_INVALID_IDENTITY_PROOF.
+        (bool okMalformed, bytes32 reasonMalformed) = openAcVerifier.verifyIdentity(baseProof, policyId, actionHash);
+        assertFalse(okMalformed, "prova malformada deve falhar fechado");
+        assertEq(reasonMalformed, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+
+        // Divergência de política falha fechado com REJECTED_IDENTITY_POLICY_MISMATCH.
+        (bool okPolicy, bytes32 reasonPolicy) =
+            openAcVerifier.verifyIdentity(baseProof, keccak256("other-policy"), actionHash);
+        assertFalse(okPolicy, "politica divergente deve falhar fechado");
+        assertEq(reasonPolicy, ReasonCodes.REJECTED_IDENTITY_POLICY_MISMATCH);
+
+        // TTL expirado falha fechado com REJECTED_IDENTITY_EXPIRED.
+        IOpenACVerifier.IdentityProof memory expiredProof = baseProof;
+        expiredProof.issuedAt = nowTs - 600;
+        expiredProof.expiresAt = nowTs - 1;
+        (bool okExpired, bytes32 reasonExpired) = openAcVerifier.verifyIdentity(expiredProof, policyId, actionHash);
+        assertFalse(okExpired, "prova expirada deve falhar fechado");
+        assertEq(reasonExpired, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
+
+        // Nullifier zero falha fechado com REJECTED_INVALID_IDENTITY_PROOF.
+        IOpenACVerifier.IdentityProof memory zeroNullifierProof = baseProof;
+        zeroNullifierProof.nullifier = bytes32(0);
+        (bool okZero, bytes32 reasonZero) = openAcVerifier.verifyIdentity(zeroNullifierProof, policyId, actionHash);
+        assertFalse(okZero, "nullifier zero deve falhar fechado");
+        assertEq(reasonZero, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+    }
+
+    function test_openac_lean_imt_plus_contract_invariants() public {
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        bytes32 issuerId = keccak256("issuer.contract.v1");
+        bytes32 leaf = keccak256("cred.contract.0");
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root) = leanImt.registerCredentialLeaf(issuerId, leaf);
+
+        _assertOpenACContractInvariants(leanImt, issuerId, leaf, root, false);
     }
 }
