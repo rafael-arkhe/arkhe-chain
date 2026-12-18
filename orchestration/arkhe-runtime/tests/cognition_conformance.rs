@@ -642,7 +642,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         MIN_BASELINE_SEEDS,
     };
     use arkhe_runtime::cognition_bridge::{
-        verify_bridged_acal_separation, MetacognitiveAcalAdapter,
+        verify_bridged_acal_separation, MetacognitiveAcalAdapter, PersistentAcalMonitor,
     };
     use arkhe_runtime::Runtime;
 
@@ -670,14 +670,16 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
     let seed_count = MIN_BASELINE_SEEDS;
     let mut coupled_reports = Vec::with_capacity(seed_count);
     let mut lesioned_meta_reports = Vec::with_capacity(seed_count);
+    let mut lesioned_ast_reports = Vec::with_capacity(seed_count);
     let mut first_order_actions_coupled = Vec::with_capacity(seed_count);
+    let monitor = PersistentAcalMonitor::default();
 
     for seed in 0..seed_count {
         let telemetry = TelemetryInput {
-            cpu_usage: 0.25 + ((seed % 7) as f64) * 0.08,
-            network_latency: 0.10 + ((seed % 5) as f64) * 0.06,
-            active_connections: 0.20 + ((seed % 6) as f64) * 0.09,
-            memory_usage: 0.22 + ((seed % 4) as f64) * 0.11,
+            cpu_usage: 25.0 + ((seed % 7) as f64) * 8.0,
+            network_latency: 10.0 + ((seed % 5) as f64) * 6.0,
+            active_connections: 20.0 + ((seed % 6) as f64) * 9.0,
+            memory_usage: 22.0 + ((seed % 4) as f64) * 11.0,
             external_goal: None,
             scenario_id: None,
             scenario_metadata: None,
@@ -692,6 +694,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
                 &policy,
                 None,
                 &mut coupled_adapter,
+                &monitor,
             )
             .expect("ingestão ACAL acoplada deve ser válida");
 
@@ -703,7 +706,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         let coupled_report = coupled_eval
             .acal_evaluation
             .expect("proposta acoplada deve conter acal_evaluation");
-        assert_eq!(coupled_report.tau_status, AcalTauLabel::Confirmado);
+        assert_eq!(coupled_report.tau_status, AcalTauLabel::Derivado);
         assert_eq!(coupled_report.modeling_scope, "ProcessDynamics");
         assert!(coupled_report.schema_active);
         assert!(coupled_report.process_model_active);
@@ -719,6 +722,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
                 &policy,
                 Some(AcalLesionMode::Metacognition),
                 &mut lesioned_adapter,
+                &monitor,
             )
             .expect("ingestão ACAL com lesão de metacognição deve ser válida");
         assert!(matches!(
@@ -728,15 +732,50 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         let lesioned_report = lesioned_eval
             .acal_evaluation
             .expect("proposta lesionada deve conter acal_evaluation");
-        assert_eq!(lesioned_report.tau_status, AcalTauLabel::Confirmado);
+        assert_eq!(lesioned_report.tau_status, AcalTauLabel::Derivado);
         lesioned_meta_reports.push(lesioned_report);
+
+        let mut ast_seed_adapter = MetacognitiveAcalAdapter::default();
+        let ast_seed_eval = runtime
+            .evaluate_cognitive_proposal_with_bridged_acal(
+                &bridge,
+                &intent,
+                &telemetry,
+                &policy,
+                Some(AcalLesionMode::AttentionSchema),
+                &mut ast_seed_adapter,
+                &monitor,
+            )
+            .expect("ingestão ACAL com lesão de AttentionSchema deve ser válida");
+        assert_eq!(
+            ast_seed_eval.proposal.action,
+            *first_order_actions_coupled.last().unwrap(),
+            "lesão de AttentionSchema deve preservar a seleção de ação de primeira ordem"
+        );
+        let ast_seed_report = ast_seed_eval
+            .acal_evaluation
+            .expect("proposta AST lesionada deve conter acal_evaluation");
+        assert_eq!(ast_seed_report.tau_status, AcalTauLabel::Derivado);
+        lesioned_ast_reports.push(ast_seed_report);
     }
 
-    // 1. Separação estatística multi-seed (n >= 20, Welch p < 0.05) no regime real.
-    let separation = verify_bridged_acal_separation(&coupled_reports, &lesioned_meta_reports)
-        .expect("lesão de metacognição deve produzir separação estatística real (p < 0.05)");
-    assert!(separation.p_value_upper_bound < 0.05);
-    assert!(separation.lesioned.mean > separation.coupled.mean);
+    // 1. Separação estatística multi-seed (n >= 20, Welch p < 0.05) no regime real
+    //    tanto para effective_noise quanto para dissociação AST (process_confidence_bps e erro de foco).
+    let separation = verify_bridged_acal_separation(
+        &coupled_reports,
+        &lesioned_meta_reports,
+        &lesioned_ast_reports,
+    )
+    .expect("lesões de metacognição e AST devem produzir separação estatística real (p < 0.05)");
+    assert!(separation.noise_separation.p_value_upper_bound < 0.05);
+    assert!(separation.noise_separation.lesioned.mean > separation.noise_separation.coupled.mean);
+    assert!(separation.ast_confidence_separation.p_value_upper_bound < 0.05);
+    assert!(
+        separation.mean_coupled_process_confidence_bps
+            > separation.mean_ast_lesioned_process_confidence_bps
+    );
+    assert!(separation.ast_focus_error_separation.p_value_upper_bound < 0.05);
+    assert!(separation.mean_ast_lesioned_focus_error_bps > separation.mean_coupled_focus_error_bps);
 
     // 2. Controle negativo consumer-failing: um adaptador no-op que ignora lesões DEVE falhar.
     struct NoOpAcalAdapter;
@@ -753,7 +792,8 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
                 effective_noise: telemetry.broadcast_event.noise_level,
                 calibrated_confidence_bps: telemetry.broadcast_event.calibrated_confidence_bps,
                 exceeds_noise_threshold: false,
-                reported_focus_share_bps: telemetry.self_report.reported_focus_share_bps,
+                actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
+                reported_focus_share_bps: telemetry.observation.actual_focus_share_bps,
                 reported_competition_bps: telemetry.self_report.reported_competition_bps,
                 reported_transition: telemetry.self_report.reported_transition.clone(),
                 process_confidence_bps: telemetry.self_report.process_confidence_bps,
@@ -784,7 +824,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         fake_noop.effective_noise += (seed as f64) * 1e-12;
         noop_reports.push(fake_noop);
     }
-    let noop_check = verify_bridged_acal_separation(&coupled_reports, &noop_reports);
+    let noop_check = verify_bridged_acal_separation(&coupled_reports, &noop_reports, &noop_reports);
     assert!(
         noop_check.is_err(),
         "adaptador no-op sem efeito de lesão não pode passar o gate de separação ACAL"
@@ -794,10 +834,10 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
 
     // 3. Dissociação AST: lesão de AttentionSchema degrada auto-relato preservando ação de 1ª ordem.
     let sample_telemetry = TelemetryInput {
-        cpu_usage: 0.25,
-        network_latency: 0.10,
-        active_connections: 0.20,
-        memory_usage: 0.22,
+        cpu_usage: 25.0,
+        network_latency: 10.0,
+        active_connections: 20.0,
+        memory_usage: 22.0,
         external_goal: None,
         scenario_id: None,
         scenario_metadata: None,
@@ -811,6 +851,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
             &policy,
             Some(AcalLesionMode::AttentionSchema),
             &mut ast_adapter,
+            &monitor,
         )
         .expect("ingestão com lesão de AttentionSchema deve ser válida");
     let ast_report = ast_eval
@@ -827,6 +868,7 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
     let insufficient = verify_bridged_acal_separation(
         &coupled_reports[..MIN_BASELINE_SEEDS - 1],
         &lesioned_meta_reports[..MIN_BASELINE_SEEDS - 1],
+        &lesioned_ast_reports[..MIN_BASELINE_SEEDS - 1],
     );
     assert!(matches!(
         insufficient,
@@ -1081,15 +1123,17 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
 
         // 1. Coupled regime: AccessMarker + ProcessSelfReport + valid tau labels.
         let mut coupled = make_adapter();
-        let eval_coupled = runtime.evaluate_cognitive_proposal_with_acal(
-            bridge,
-            intent,
-            &telemetry,
-            policy,
-            &mut coupled,
-            0,
-            None,
-        );
+        let eval_coupled = runtime
+            .evaluate_cognitive_proposal_with_acal(
+                bridge,
+                intent,
+                &telemetry,
+                policy,
+                &mut coupled,
+                0,
+                None,
+            )
+            .map_err(|_| "coupled runtime evaluation failed ACAL schema validation")?;
         let marker = eval_coupled
             .acal_monitoring
             .access_marker
@@ -1113,18 +1157,20 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         if !meta_lesion.applied || meta_lesion.active_now {
             return Err("lesion_metacognition became a no-op");
         }
-        let eval_meta_lesioned = runtime.evaluate_cognitive_proposal_with_acal(
-            bridge,
-            intent,
-            &telemetry,
-            policy,
-            &mut coupled,
-            1,
-            eval_coupled
-                .acal_monitoring
-                .attention_snapshot
-                .schema_focus_id,
-        );
+        let eval_meta_lesioned = runtime
+            .evaluate_cognitive_proposal_with_acal(
+                bridge,
+                intent,
+                &telemetry,
+                policy,
+                &mut coupled,
+                1,
+                eval_coupled
+                    .acal_monitoring
+                    .attention_snapshot
+                    .schema_focus_id,
+            )
+            .map_err(|_| "meta-lesioned runtime evaluation failed ACAL schema validation")?;
         let marker_lesioned = eval_meta_lesioned
             .acal_monitoring
             .access_marker
@@ -1142,15 +1188,17 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         if !bc_lesion.applied || bc_lesion.active_now {
             return Err("lesion_broadcast became a no-op");
         }
-        let eval_bc_lesioned = runtime.evaluate_cognitive_proposal_with_acal(
-            bridge,
-            intent,
-            &telemetry,
-            policy,
-            &mut bc_adapter,
-            0,
-            None,
-        );
+        let eval_bc_lesioned = runtime
+            .evaluate_cognitive_proposal_with_acal(
+                bridge,
+                intent,
+                &telemetry,
+                policy,
+                &mut bc_adapter,
+                0,
+                None,
+            )
+            .map_err(|_| "bc-lesioned runtime evaluation failed ACAL schema validation")?;
         if eval_bc_lesioned.acal_monitoring.access_marker.is_some() {
             return Err("lesion_broadcast did not suppress AccessMarker emission");
         }
@@ -1161,15 +1209,17 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         if !ast_lesion.applied || ast_lesion.active_now {
             return Err("lesion_attention_schema became a no-op");
         }
-        let eval_ast_lesioned = runtime.evaluate_cognitive_proposal_with_acal(
-            bridge,
-            intent,
-            &telemetry,
-            policy,
-            &mut ast_adapter,
-            0,
-            None,
-        );
+        let eval_ast_lesioned = runtime
+            .evaluate_cognitive_proposal_with_acal(
+                bridge,
+                intent,
+                &telemetry,
+                policy,
+                &mut ast_adapter,
+                0,
+                None,
+            )
+            .map_err(|_| "ast-lesioned runtime evaluation failed ACAL schema validation")?;
         if eval_ast_lesioned
             .acal_monitoring
             .process_self_report
@@ -1190,15 +1240,17 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         if !psm_lesion.applied || psm_lesion.active_now {
             return Err("lesion_process_self_model became a no-op");
         }
-        let eval_psm_lesioned = runtime.evaluate_cognitive_proposal_with_acal(
-            bridge,
-            intent,
-            &telemetry,
-            policy,
-            &mut psm_adapter,
-            0,
-            None,
-        );
+        let eval_psm_lesioned = runtime
+            .evaluate_cognitive_proposal_with_acal(
+                bridge,
+                intent,
+                &telemetry,
+                policy,
+                &mut psm_adapter,
+                0,
+                None,
+            )
+            .map_err(|_| "psm-lesioned runtime evaluation failed ACAL schema validation")?;
         if eval_psm_lesioned
             .acal_monitoring
             .process_self_report
@@ -1375,12 +1427,16 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         gate: ContainmentGate::new(Resolver(PolicyVerdict::Allow))
             .with_safety_plane_client(safety_client.clone()),
     };
-    let denied_eval = runtime_denied.evaluate_cognitive_proposal(
-        &bridge,
-        &intent,
-        &nominal_telemetry(30.0, 20.0),
-        &policy,
-    );
+    let monitor_denied = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
+    let denied_eval = runtime_denied
+        .evaluate_cognitive_proposal(
+            &bridge,
+            &intent,
+            &nominal_telemetry(30.0, 20.0),
+            &policy,
+            &monitor_denied,
+        )
+        .expect("denied evaluation must succeed with fallback bridge");
     assert!(matches!(
         denied_eval.decision,
         AuthorizationDecision::Reject { .. }
@@ -1398,12 +1454,16 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         )
         .with_safety_plane_client(safety_client),
     };
-    let allowed_eval = runtime_allowed.evaluate_cognitive_proposal(
-        &bridge,
-        &intent,
-        &nominal_telemetry(30.0, 20.0),
-        &policy,
-    );
+    let monitor_allowed = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
+    let allowed_eval = runtime_allowed
+        .evaluate_cognitive_proposal(
+            &bridge,
+            &intent,
+            &nominal_telemetry(30.0, 20.0),
+            &policy,
+            &monitor_allowed,
+        )
+        .expect("allowed evaluation must succeed with fallback bridge");
     let direct_gate_decision =
         runtime_allowed
             .gate
@@ -1451,12 +1511,16 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         let mut g_l = MetacognitiveGate::default();
         let _ = g_l.acal_lesion_metacognition();
 
-        let ev_c = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-            &bridge, &intent, &tel, &policy, &mut g_c, seed, None,
-        );
-        let ev_l = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-            &bridge, &intent, &tel, &policy, &mut g_l, seed, None,
-        );
+        let ev_c = runtime_allowed
+            .evaluate_cognitive_proposal_with_acal(
+                &bridge, &intent, &tel, &policy, &mut g_c, seed, None,
+            )
+            .expect("live coupled evaluation must succeed");
+        let ev_l = runtime_allowed
+            .evaluate_cognitive_proposal_with_acal(
+                &bridge, &intent, &tel, &policy, &mut g_l, seed, None,
+            )
+            .expect("live lesioned evaluation must succeed");
         live_coupled.push(ev_c.acal_monitoring.access_marker.unwrap().effective_noise);
         live_lesioned.push(ev_l.acal_monitoring.access_marker.unwrap().effective_noise);
     }
@@ -1501,15 +1565,17 @@ fn runtime_acal_coupling_fails_on_lesion_noop() {
         TauEpistemicStatus::ConfirmadoRuntimeVerificado
     );
 
-    let confirmed_eval = runtime_allowed.evaluate_cognitive_proposal_with_acal(
-        &bridge,
-        &intent,
-        &nominal_telemetry(35.0, 25.0),
-        &policy,
-        &mut live_gate,
-        0,
-        None,
-    );
+    let confirmed_eval = runtime_allowed
+        .evaluate_cognitive_proposal_with_acal(
+            &bridge,
+            &intent,
+            &nominal_telemetry(35.0, 25.0),
+            &policy,
+            &mut live_gate,
+            0,
+            None,
+        )
+        .expect("confirmed evaluation must succeed");
     assert_eq!(confirmed_eval.acal_monitoring.tau_label, "CONFIRMADO");
     assert_eq!(
         confirmed_eval.acal_monitoring.tau_status,

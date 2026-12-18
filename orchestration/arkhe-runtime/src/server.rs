@@ -409,6 +409,7 @@ pub struct LiveState {
     pub retention: RetentionPolicy,
     pub dispatch: Option<Arc<LiveDispatchPipeline>>,
     pub cognition_bridge: Option<PythonCognitionBridge>,
+    pub acal_monitor: Arc<crate::cognition_bridge::PersistentAcalMonitor>,
     pub formal_verifier: Option<Arc<dyn FormalKernelVerifier>>,
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
@@ -797,6 +798,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "COGNITION_BRIDGE_UNAVAILABLE",
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
+        GovernedPipelineError::AcalSchemaInvalid(err) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            locale,
+            "ACAL_SCHEMA_INVALID",
+            "http.error.ACAL_SCHEMA_INVALID",
+        )
+        .with_field("reason", Value::String(err.to_string())),
         GovernedPipelineError::TelemetryAttestationRejected(reason) => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1139,8 +1147,18 @@ async fn commit_proposed_work_inner(
                 work.intent.clone(),
                 telemetry,
                 s.policy.clone(),
+                &s.acal_monitor,
             )
-            .await;
+            .await
+            .map_err(|err| {
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "ACAL_SCHEMA_INVALID",
+                    "http.error.ACAL_SCHEMA_INVALID",
+                )
+                .with_field("reason", Value::String(err.to_string()))
+            })?;
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -2519,6 +2537,7 @@ mod probe_tests {
             retention: RetentionPolicy::default(),
             dispatch,
             cognition_bridge: None,
+            acal_monitor: Arc::new(crate::cognition_bridge::PersistentAcalMonitor::default()),
             formal_verifier: None,
             telemetry_verifying_key: None,
             domain_evidence_verifying_key: None,

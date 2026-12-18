@@ -67,8 +67,10 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
-    let eval_denied =
-        runtime_denied.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
+    let monitor_denied = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
+    let eval_denied = runtime_denied
+        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_denied)
+        .expect("fallback cognitive evaluation must succeed");
     assert!(matches!(
         eval_denied.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -84,8 +86,10 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
             EStopState::Nominal,
         ),
     };
-    let eval_expired =
-        runtime_expired.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
+    let monitor_expired = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
+    let eval_expired = runtime_expired
+        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_expired)
+        .expect("fallback cognitive evaluation must succeed");
     assert!(matches!(
         eval_expired.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
@@ -101,8 +105,10 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
             EStopState::Nominal,
         ),
     };
-    let eval_allowed =
-        runtime_allowed.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
+    let monitor_allowed = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
+    let eval_allowed = runtime_allowed
+        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_allowed)
+        .expect("fallback cognitive evaluation must succeed");
     assert!(matches!(
         eval_allowed.decision,
         AuthorizationDecision::Allow { .. }
@@ -118,14 +124,17 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
+    let monitor_denied = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
     let eval_denied = runtime_denied
         .evaluate_cognitive_proposal_async(
             fallback_bridge(),
             intent.clone(),
             telemetry.clone(),
             policy.clone(),
+            &monitor_denied,
         )
-        .await;
+        .await
+        .expect("fallback async evaluation must succeed");
     assert!(matches!(
         eval_denied.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -140,9 +149,17 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
             EStopState::Nominal,
         ),
     };
+    let monitor_allowed = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
     let eval_allowed = runtime_allowed
-        .evaluate_cognitive_proposal_async(fallback_bridge(), intent, telemetry, policy)
-        .await;
+        .evaluate_cognitive_proposal_async(
+            fallback_bridge(),
+            intent,
+            telemetry,
+            policy,
+            &monitor_allowed,
+        )
+        .await
+        .expect("fallback async evaluation must succeed");
     assert!(matches!(
         eval_allowed.decision,
         AuthorizationDecision::Allow { .. }

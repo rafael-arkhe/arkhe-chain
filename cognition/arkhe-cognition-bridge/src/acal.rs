@@ -144,6 +144,9 @@ impl AcalTelemetryIpc {
                 observed: self.schema_version.clone(),
             });
         }
+        if self.tau_status == AcalTauLabel::Confirmado {
+            return Err(AcalSchemaError::UnattestedConfirmedTau);
+        }
         if !is_valid_scope(&self.modeling_scope) {
             return Err(AcalSchemaError::MalformedField(format!(
                 "modeling_scope inválido: '{}'",
@@ -241,6 +244,10 @@ pub enum AcalSchemaError {
     InvalidSchemaVersion { expected: String, observed: String },
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
+    #[error(
+        "rótulo epistemológico CONFIRMADO rejeitado em telemetria IPC ACAL sem atestação de hardware/runtime"
+    )]
+    UnattestedConfirmedTau,
 }
 
 /// Resumo determinístico da ingestão de telemetria ACAL em um adaptador Rust.
@@ -252,6 +259,8 @@ pub struct AcalBridgeIngestReport {
     pub effective_noise: f64,
     pub calibrated_confidence_bps: Option<u16>,
     pub exceeds_noise_threshold: bool,
+    #[serde(default)]
+    pub actual_focus_share_bps: u16,
     pub reported_focus_share_bps: u16,
     pub reported_competition_bps: u16,
     pub reported_transition: String,

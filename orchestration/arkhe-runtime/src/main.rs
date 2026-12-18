@@ -265,6 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention: retention_policy,
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
+        acal_monitor: Arc::new(arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default()),
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
         domain_evidence_verifying_key,

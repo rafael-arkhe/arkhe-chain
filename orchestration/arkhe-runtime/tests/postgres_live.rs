@@ -433,6 +433,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
             Arc::new(CountingExecutor(exec_calls.clone())),
         ))),
         cognition_bridge: None,
+        acal_monitor: Arc::new(arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default()),
         formal_verifier: None,
         telemetry_verifying_key: None,
         domain_evidence_verifying_key: None,

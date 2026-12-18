@@ -10,6 +10,9 @@
 //!   without granting execution authority outside `ContainmentGate`.
 
 #[cfg(feature = "cognition-full")]
+use std::sync::Mutex;
+
+#[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::AcalTelemetryIpc;
 use arkhe_cognition_bridge::{
     AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, CognitiveProposal,
@@ -167,6 +170,7 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
             exceeds_noise_threshold: marker
                 .as_ref()
                 .map_or(status.noise_amplified, |m| m.exceeds_noise_threshold),
+            actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
             reported_focus_share_bps: self_report.reported_focus_share_bps,
             reported_competition_bps: self_report.reported_competition_bps,
             reported_transition: transition_to_str(self_report.reported_transition).to_string(),
@@ -195,29 +199,182 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
     }
 }
 
+/// Relatório estatístico agregado da ponte ACAL IPC cobrindo amplificação de ruído
+/// (lesão de metacognição) e dissociação AST (`process_confidence_bps` e erro de foco)
+/// sob `n >= 20` seeds e teste `t` de Welch (`p < 0.05`).
+#[cfg(feature = "cognition-full")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgedAcalSeparationReport {
+    pub noise_separation: NoiseThresholdBaselineReport,
+    pub ast_confidence_separation: NoiseThresholdBaselineReport,
+    pub ast_focus_error_separation: NoiseThresholdBaselineReport,
+    pub mean_coupled_process_confidence_bps: f64,
+    pub mean_ast_lesioned_process_confidence_bps: f64,
+    pub mean_coupled_focus_error_bps: f64,
+    pub mean_ast_lesioned_focus_error_bps: f64,
+}
+
 /// Avalia em modo fail-closed a separação estatística via teste `t` de Welch
 /// (`n >= 20` seeds, `p < 0.05`) sobre relatórios ACAL ingeridos da ponte IPC
-/// nos regimes acoplado e lesionado, sem mutar qualquer estado em caso de erro.
+/// nos regimes acoplado, lesionado em metacognição e lesionado em AST
+/// (`process_confidence_bps` e erro de foco), sem mutar qualquer estado em caso de erro.
 #[cfg(feature = "cognition-full")]
 pub fn verify_bridged_acal_separation(
     coupled_reports: &[AcalBridgeIngestReport],
-    lesioned_reports: &[AcalBridgeIngestReport],
-) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
-    if coupled_reports.len() < MIN_BASELINE_SEEDS || lesioned_reports.len() < MIN_BASELINE_SEEDS {
+    lesioned_meta_reports: &[AcalBridgeIngestReport],
+    lesioned_ast_reports: &[AcalBridgeIngestReport],
+) -> Result<BridgedAcalSeparationReport, BaselineCalibrationError> {
+    let min_observed = coupled_reports
+        .len()
+        .min(lesioned_meta_reports.len())
+        .min(lesioned_ast_reports.len());
+    if min_observed < MIN_BASELINE_SEEDS {
         return Err(BaselineCalibrationError::InsufficientSeeds {
-            observed: coupled_reports.len().min(lesioned_reports.len()),
+            observed: min_observed,
             required: MIN_BASELINE_SEEDS,
         });
     }
-    let coupled_noise: Vec<f64> = coupled_reports.iter().map(|r| r.effective_noise).collect();
-    let lesioned_noise: Vec<f64> = lesioned_reports.iter().map(|r| r.effective_noise).collect();
     let criteria = FalsificationCriteria {
         min_seeds: MIN_BASELINE_SEEDS,
         max_p_value: 0.05,
         require_non_overlapping_margin: false,
     };
-    NoiseThresholdBaselineReport::from_paired_samples(&coupled_noise, &lesioned_noise, &criteria)
+
+    let coupled_noise: Vec<f64> = coupled_reports.iter().map(|r| r.effective_noise).collect();
+    let lesioned_noise: Vec<f64> = lesioned_meta_reports
+        .iter()
+        .map(|r| r.effective_noise)
+        .collect();
+    let noise_separation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_noise,
+        &lesioned_noise,
+        &criteria,
+    )?;
+
+    // Déficit de confiança de processo (10_000 - process_confidence_bps): cresce sob lesão AST.
+    let coupled_conf_values: Vec<f64> = coupled_reports
+        .iter()
+        .map(|r| f64::from(r.process_confidence_bps.unwrap_or(0)))
+        .collect();
+    let lesioned_ast_conf_values: Vec<f64> = lesioned_ast_reports
+        .iter()
+        .map(|r| f64::from(r.process_confidence_bps.unwrap_or(0)))
+        .collect();
+    let coupled_conf_deficit: Vec<f64> = coupled_conf_values
+        .iter()
+        .map(|v| (10_000.0 - *v).max(0.0))
+        .collect();
+    let lesioned_ast_conf_deficit: Vec<f64> = lesioned_ast_conf_values
+        .iter()
+        .map(|v| (10_000.0 - *v).max(0.0))
+        .collect();
+    let ast_confidence_separation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_conf_deficit,
+        &lesioned_ast_conf_deficit,
+        &criteria,
+    )?;
+
+    // Erro absoluto de foco (|actual_focus_share_bps - reported_focus_share_bps|): cresce sob lesão AST.
+    let coupled_focus_errors: Vec<f64> = coupled_reports
+        .iter()
+        .map(|r| {
+            f64::from(
+                r.actual_focus_share_bps
+                    .abs_diff(r.reported_focus_share_bps),
+            )
+        })
+        .collect();
+    let lesioned_ast_focus_errors: Vec<f64> = lesioned_ast_reports
+        .iter()
+        .map(|r| {
+            f64::from(
+                r.actual_focus_share_bps
+                    .abs_diff(r.reported_focus_share_bps),
+            )
+        })
+        .collect();
+    let ast_focus_error_separation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_focus_errors,
+        &lesioned_ast_focus_errors,
+        &criteria,
+    )?;
+
+    let n = coupled_reports.len() as f64;
+    let mean_coupled_process_confidence_bps = coupled_conf_values.iter().sum::<f64>() / n;
+    let mean_ast_lesioned_process_confidence_bps = lesioned_ast_conf_values.iter().sum::<f64>() / n;
+    let mean_coupled_focus_error_bps = coupled_focus_errors.iter().sum::<f64>() / n;
+    let mean_ast_lesioned_focus_error_bps = lesioned_ast_focus_errors.iter().sum::<f64>() / n;
+
+    Ok(BridgedAcalSeparationReport {
+        noise_separation,
+        ast_confidence_separation,
+        ast_focus_error_separation,
+        mean_coupled_process_confidence_bps,
+        mean_ast_lesioned_process_confidence_bps,
+        mean_coupled_focus_error_bps,
+        mean_ast_lesioned_focus_error_bps,
+    })
 }
+
+/// Estado persistente de monitoramento observacional ACAL compartilhado entre
+/// requisições do runtime (`Mutex<MetacognitiveGate>` + `step_index` + `previous_focus`).
+#[cfg(feature = "cognition-full")]
+#[derive(Debug, Default)]
+pub struct PersistentAcalMonitor {
+    gate: Mutex<MetacognitiveGate>,
+    cursor: Mutex<(u64, Option<Digest32>)>,
+}
+
+#[cfg(feature = "cognition-full")]
+impl PersistentAcalMonitor {
+    pub fn new(gate: MetacognitiveGate) -> Self {
+        Self {
+            gate: Mutex::new(gate),
+            cursor: Mutex::new((0, None)),
+        }
+    }
+
+    pub fn gate(&self) -> &Mutex<MetacognitiveGate> {
+        &self.gate
+    }
+
+    pub fn step_index(&self) -> u64 {
+        let cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        cursor.0
+    }
+
+    pub fn previous_focus(&self) -> Option<Digest32> {
+        let cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        cursor.1
+    }
+
+    pub fn observe(
+        &self,
+        intent: &WorkIntent,
+        proposal: &CognitiveProposal,
+        telemetry: &TelemetryInput,
+    ) -> AcalMonitoringObservation {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let (step_index, previous_focus) = *cursor;
+        let obs = observe_proposal_with_acal(
+            &mut *gate,
+            intent,
+            proposal,
+            telemetry,
+            step_index,
+            previous_focus,
+        );
+        let next_focus = obs.attention_snapshot.schema_focus_id.or(previous_focus);
+        *cursor = (step_index.saturating_add(1), next_focus);
+        obs
+    }
+}
+
+/// Stub sem estado quando a feature `cognition-full` está desativada.
+#[cfg(not(feature = "cognition-full"))]
+#[derive(Debug, Default)]
+pub struct PersistentAcalMonitor;
 
 #[cfg(feature = "cognition-full")]
 fn ingest_proposal_acal_default(proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
@@ -439,7 +596,7 @@ impl<R: PolicyResolver> Runtime<R> {
         adapter: &mut A,
         step_index: u64,
         previous_focus: Option<Digest32>,
-    ) -> CognitiveEvaluation {
+    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
         let acal_evaluation = ingest_proposal_acal_default(&proposal);
         let acal_monitoring = observe_proposal_with_acal(
@@ -452,48 +609,60 @@ impl<R: PolicyResolver> Runtime<R> {
         );
         // ContainmentGate::authorize remains the sole execution authority.
         let decision = self.gate.authorize(intent, Some(&record), policy);
-        CognitiveEvaluation {
+        Ok(CognitiveEvaluation {
             proposal,
             record,
             decision,
             acal_evaluation,
             acal_monitoring,
-        }
+        })
     }
 
-    /// Requests a bounded cognitive proposal from the isolated Rust-Python bridge
-    /// and validates the resulting `WorkerExecutionRecord` through `ContainmentGate`.
+    /// Requests a bounded cognitive proposal from the isolated Rust-Python bridge,
+    /// forwards live signals into a persistent [`PersistentAcalMonitor`], and
+    /// validates the resulting `WorkerExecutionRecord` through `ContainmentGate`.
     pub fn evaluate_cognitive_proposal(
         &self,
         bridge: &PythonCognitionBridge,
         intent: &WorkIntent,
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
-    ) -> CognitiveEvaluation {
+        monitor: &PersistentAcalMonitor,
+    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         #[cfg(feature = "cognition-full")]
-        {
-            let mut gate = MetacognitiveGate::default();
-            return self.evaluate_cognitive_proposal_with_acal(
-                bridge, intent, telemetry, policy, &mut gate, 0, None,
-            );
-        }
-        #[cfg(not(feature = "cognition-full"))]
         {
             let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
             let acal_evaluation = ingest_proposal_acal_default(&proposal);
+            let acal_monitoring = monitor.observe(intent, &proposal, telemetry);
             let decision = self.gate.authorize(intent, Some(&record), policy);
-            CognitiveEvaluation {
+            Ok(CognitiveEvaluation {
                 proposal,
                 record,
                 decision,
                 acal_evaluation,
-            }
+                acal_monitoring,
+            })
+        }
+        #[cfg(not(feature = "cognition-full"))]
+        {
+            let _ = monitor;
+            let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
+            let acal_evaluation = ingest_proposal_acal_default(&proposal);
+            let decision = self.gate.authorize(intent, Some(&record), policy);
+            Ok(CognitiveEvaluation {
+                proposal,
+                record,
+                decision,
+                acal_evaluation,
+            })
         }
     }
 
     /// Requests a bounded cognitive proposal with an optional read-only ACAL lesion
     /// mode, ingests bridged ACAL telemetry into a caller-supplied [`AcalBridgeAdapter`]
-    /// in fail-closed mode, and enforces `ContainmentGate` as the sole execution gate.
+    /// in fail-closed mode, observes through a persistent [`PersistentAcalMonitor`],
+    /// and enforces `ContainmentGate` as the sole execution gate.
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_cognitive_proposal_with_bridged_acal(
         &self,
         bridge: &PythonCognitionBridge,
@@ -502,6 +671,7 @@ impl<R: PolicyResolver> Runtime<R> {
         policy: &PolicyBinding,
         acal_lesion: Option<AcalLesionMode>,
         acal_adapter: &mut dyn AcalBridgeAdapter,
+        monitor: &PersistentAcalMonitor,
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         let (proposal, record) =
             bridge.propose_or_fallback_with_lesion(intent, telemetry, acal_lesion);
@@ -510,10 +680,9 @@ impl<R: PolicyResolver> Runtime<R> {
             None => None,
         };
         #[cfg(feature = "cognition-full")]
-        let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, intent, &proposal, telemetry, 0, None)
-        };
+        let acal_monitoring = monitor.observe(intent, &proposal, telemetry);
+        #[cfg(not(feature = "cognition-full"))]
+        let _ = monitor;
         let decision = self.gate.authorize(intent, Some(&record), policy);
         Ok(CognitiveEvaluation {
             proposal,
@@ -533,7 +702,8 @@ impl<R: PolicyResolver> Runtime<R> {
         intent: WorkIntent,
         telemetry: TelemetryInput,
         policy: PolicyBinding,
-    ) -> CognitiveEvaluation {
+        monitor: &PersistentAcalMonitor,
+    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         let intent_for_worker = intent.clone();
         let telemetry_for_worker = telemetry.clone();
         let (proposal, record) = tokio::task::spawn_blocking(move || {
@@ -552,18 +722,17 @@ impl<R: PolicyResolver> Runtime<R> {
         });
         let acal_evaluation = ingest_proposal_acal_default(&proposal);
         #[cfg(feature = "cognition-full")]
-        let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, &intent, &proposal, &telemetry, 0, None)
-        };
+        let acal_monitoring = monitor.observe(&intent, &proposal, &telemetry);
+        #[cfg(not(feature = "cognition-full"))]
+        let _ = monitor;
         let decision = self.gate.authorize(&intent, Some(&record), &policy);
-        CognitiveEvaluation {
+        Ok(CognitiveEvaluation {
             proposal,
             record,
             decision,
             acal_evaluation,
             #[cfg(feature = "cognition-full")]
             acal_monitoring,
-        }
+        })
     }
 }

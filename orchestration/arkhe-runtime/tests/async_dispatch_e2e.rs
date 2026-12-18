@@ -358,6 +358,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
             enqueue.clone(),
         ))),
         cognition_bridge: None,
+        acal_monitor: Arc::new(arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default()),
         formal_verifier: Some(Arc::new(AllowTestFormalVerifier)),
         telemetry_verifying_key: Some(telem_sk.verifying_key()),
         domain_evidence_verifying_key: None,
