@@ -526,7 +526,18 @@ impl HeartbeatRelayer {
                 report.circuit_breaker_tripped,
                 report.reason
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            match self.dispatch_e_stop_fail_closed(reason.clone()).await {
+                RelayerTickOutcome::EStopTriggered { .. } => {}
+                RelayerTickOutcome::EStopFailed { ipc_error, .. } => {
+                    tracing::error!(
+                        reason = %reason,
+                        ipc_error = %ipc_error,
+                        "prosseguindo com broadcast de quarentena federada após falha de IPC local em trigger_e_stop"
+                    );
+                }
+                RelayerTickOutcome::Synced { .. }
+                | RelayerTickOutcome::HeartbeatAlreadyCurrent { .. } => {}
+            }
             return self
                 .broadcast_network_quarantine(
                     &reason,
@@ -606,6 +617,82 @@ impl HeartbeatRelayer {
         Ok(acks)
     }
 
+    /// Registra falha de IPC ao despachar `trigger_e_stop`, incrementa o contador
+    /// Prometheus e degrada a flag de readiness do gateway (fail-closed).
+    fn record_estop_ipc_failure(&self, reason: &str, ipc_error: &str) {
+        let _ = arkhe_observability::prometheus_handle();
+        self.estop_ipc_errors.fetch_add(1, Ordering::SeqCst);
+        self.readiness.store(false, Ordering::SeqCst);
+        metrics::counter!("arkhe_safety_relayer_estop_ipc_errors_total").increment(1);
+        tracing::error!(
+            reason = %reason,
+            ipc_error = %ipc_error,
+            daemon_socket = %self.daemon.socket_path().display(),
+            "FAIL_CLOSED: falha de IPC ao acionar trigger_e_stop no arkhe-safety-daemon; readiness do gateway degradada"
+        );
+    }
+
+    /// Despacha `trigger_e_stop` ao `arkhe-safety-daemon` em modo fail-closed.
+    ///
+    /// Em caso de erro de transporte/timeout ou rejeição pelo daemon, emite
+    /// `tracing::error!`, incrementa `arkhe_safety_relayer_estop_ipc_errors_total`,
+    /// degrada `readiness` para `false` e retorna [`RelayerTickOutcome::EStopFailed`].
+    async fn dispatch_e_stop_fail_closed(&self, reason: String) -> RelayerTickOutcome {
+        match self.daemon.trigger_e_stop(&reason).await {
+            Ok(resp) if resp.ok => {
+                tracing::warn!(
+                    reason = %reason,
+                    daemon_code = %resp.code,
+                    "relayer acionou E-stop fail-closed no arkhe-safety-daemon"
+                );
+                RelayerTickOutcome::EStopTriggered { reason }
+            }
+            Ok(resp) => {
+                let ipc_error = resp
+                    .error
+                    .unwrap_or_else(|| format!("daemon_rejected_estop:{}", resp.code));
+                self.record_estop_ipc_failure(&reason, &ipc_error);
+                RelayerTickOutcome::EStopFailed { reason, ipc_error }
+            }
+            Err(err) => {
+                let ipc_error = err.to_string();
+                self.record_estop_ipc_failure(&reason, &ipc_error);
+                RelayerTickOutcome::EStopFailed { reason, ipc_error }
+            }
+        }
+    }
+
+    /// Propaga `NetworkQuarantineOrder` para peers L10 registrando falhas sem descarte silencioso.
+    async fn dispatch_network_quarantine_logged(
+        &self,
+        reason: &str,
+        coherence_score_e6: u64,
+        threshold_e6: u64,
+    ) {
+        match self
+            .broadcast_network_quarantine(reason, coherence_score_e6, threshold_e6)
+            .await
+        {
+            Ok(acks) => {
+                if !acks.is_empty() {
+                    tracing::warn!(
+                        reason = %reason,
+                        ack_count = acks.len(),
+                        "quarentena federada propagada para peers L10"
+                    );
+                }
+            }
+            Err(err) => {
+                self.readiness.store(false, Ordering::SeqCst);
+                tracing::error!(
+                    reason = %reason,
+                    error = %err,
+                    "FAIL_CLOSED: falha ao propagar NetworkQuarantineOrder para peers L10; readiness do gateway degradada"
+                );
+            }
+        }
+    }
+
     /// Executa um ciclo síncrono de leitura, publicação on-chain e sincronização de TTL.
     ///
     /// Fail-closed: qualquer veto on-chain (`circuitBreakerTripped` ou `SAFETY_VETO`),
@@ -616,13 +703,23 @@ impl HeartbeatRelayer {
     }
 
     pub async fn sync_once_at(&self, now_unix_secs: u64) -> RelayerTickOutcome {
+        let outcome = self.sync_once_at_inner(now_unix_secs).await;
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::counter!(
+            "arkhe_safety_relayer_ticks_total",
+            "outcome" => outcome.metric_label()
+        )
+        .increment(1);
+        outcome
+    }
+
+    async fn sync_once_at_inner(&self, now_unix_secs: u64) -> RelayerTickOutcome {
         // 1. Verificar estado atual on-chain (vetos / disjuntor têm precedência imediata).
         let onchain_before = match self.onchain.fetch_safety_state().await {
             Ok(status) => status,
             Err(err) => {
                 let reason = format!("onchain_safety_plane_unreachable:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                return RelayerTickOutcome::EStopTriggered { reason };
+                return self.dispatch_e_stop_fail_closed(reason).await;
             }
         };
 
@@ -632,11 +729,10 @@ impl HeartbeatRelayer {
             } else {
                 "onchain_circuit_breaker_tripped".to_string()
             };
-            let _ = self.daemon.trigger_e_stop(&reason).await;
-            let _ = self
-                .broadcast_network_quarantine(&reason, 0, 1_000_000)
+            let outcome = self.dispatch_e_stop_fail_closed(reason.clone()).await;
+            self.dispatch_network_quarantine_logged(&reason, 0, 1_000_000)
                 .await;
-            return RelayerTickOutcome::EStopTriggered { reason };
+            return outcome;
         }
 
         // 2. Consultar estado de heartbeat no supervisor CosmWasm x/clock v2.
@@ -644,8 +740,7 @@ impl HeartbeatRelayer {
             Ok(state) => state,
             Err(err) => {
                 let reason = format!("xclock_supervisor_unreachable:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                return RelayerTickOutcome::EStopTriggered { reason };
+                return self.dispatch_e_stop_fail_closed(reason).await;
             }
         };
 
@@ -659,14 +754,12 @@ impl HeartbeatRelayer {
 
         if hb.last_block_height == 0 || hb.last_block_time == 0 || ttl_secs == 0 {
             let reason = "xclock_heartbeat_uninitialized_or_zero_ttl".to_string();
-            let _ = self.daemon.trigger_e_stop(&reason).await;
-            return RelayerTickOutcome::EStopTriggered { reason };
+            return self.dispatch_e_stop_fail_closed(reason).await;
         }
 
         if hb.last_hash.trim().is_empty() {
             let reason = "xclock_invalid_proof_hash:last_hash_empty".to_string();
-            let _ = self.daemon.trigger_e_stop(&reason).await;
-            return RelayerTickOutcome::EStopTriggered { reason };
+            return self.dispatch_e_stop_fail_closed(reason).await;
         }
 
         // 3. Verificar expiração de TTL do heartbeat vindo do supervisor Juno.
@@ -676,8 +769,7 @@ impl HeartbeatRelayer {
                 "xclock_heartbeat_ttl_expired:age={}s>ttl={}s",
                 age_secs, ttl_secs
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
-            return RelayerTickOutcome::EStopTriggered { reason };
+            return self.dispatch_e_stop_fail_closed(reason).await;
         }
 
         // Derivação SHA-256 canônica compartilhada com `arkhe-lease-distributor`.
@@ -693,8 +785,7 @@ impl HeartbeatRelayer {
                 .await
             {
                 let reason = format!("safety_plane_record_heartbeat_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                return RelayerTickOutcome::EStopTriggered { reason };
+                return self.dispatch_e_stop_fail_closed(reason).await;
             }
             self.last_relayed_height
                 .store(hb.last_block_height, Ordering::Release);
@@ -705,8 +796,7 @@ impl HeartbeatRelayer {
             Ok(status) => status,
             Err(err) => {
                 let reason = format!("onchain_post_heartbeat_check_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                return RelayerTickOutcome::EStopTriggered { reason };
+                return self.dispatch_e_stop_fail_closed(reason).await;
             }
         };
 
@@ -720,13 +810,12 @@ impl HeartbeatRelayer {
                 onchain_after.safety_veto_active,
                 onchain_after.is_heartbeat_fresh
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            let outcome = self.dispatch_e_stop_fail_closed(reason.clone()).await;
             if onchain_after.circuit_breaker_tripped {
-                let _ = self
-                    .broadcast_network_quarantine(&reason, 0, 1_000_000)
+                self.dispatch_network_quarantine_logged(&reason, 0, 1_000_000)
                     .await;
             }
-            return RelayerTickOutcome::EStopTriggered { reason };
+            return outcome;
         }
 
         // 6. Sincronizar TTL restante com arkhe-safety-daemon.
@@ -756,13 +845,11 @@ impl HeartbeatRelayer {
             }
             Ok(resp) => {
                 let reason = format!("daemon_heartbeat_sync_rejected:{}", resp.code);
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                RelayerTickOutcome::EStopTriggered { reason }
+                self.dispatch_e_stop_fail_closed(reason).await
             }
             Err(err) => {
                 let reason = format!("daemon_heartbeat_sync_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
-                RelayerTickOutcome::EStopTriggered { reason }
+                self.dispatch_e_stop_fail_closed(reason).await
             }
         }
     }
@@ -774,7 +861,34 @@ impl HeartbeatRelayer {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                let _ = self.sync_once().await;
+                match self.sync_once().await {
+                    RelayerTickOutcome::Synced {
+                        juno_height,
+                        ttl_secs,
+                    } => {
+                        tracing::debug!(
+                            juno_height,
+                            ttl_secs,
+                            "ciclo do relayer sincronizado com sucesso"
+                        );
+                    }
+                    RelayerTickOutcome::HeartbeatAlreadyCurrent { juno_height } => {
+                        tracing::trace!(juno_height, "heartbeat on-chain já está atualizado");
+                    }
+                    RelayerTickOutcome::EStopTriggered { reason } => {
+                        tracing::warn!(
+                            reason = %reason,
+                            "ciclo do relayer acionou E-stop fail-closed"
+                        );
+                    }
+                    RelayerTickOutcome::EStopFailed { reason, ipc_error } => {
+                        tracing::error!(
+                            reason = %reason,
+                            ipc_error = %ipc_error,
+                            "FAIL_CLOSED: ciclo do relayer falhou ao entregar E-stop via IPC"
+                        );
+                    }
+                }
             }
         })
     }
@@ -785,4 +899,146 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubXClockObserver(XClockHeartbeatState);
+
+    #[async_trait::async_trait]
+    impl XClockObserver for StubXClockObserver {
+        async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct StubSafetyPlaneClient(EvmSafetyPlaneState);
+
+    #[async_trait::async_trait]
+    impl SafetyPlaneEvmClient for StubSafetyPlaneClient {
+        async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+            Ok(self.0.clone())
+        }
+
+        async fn record_heartbeat(
+            &self,
+            _block_height: u64,
+            _block_time: u64,
+            _proof_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xstub".into())
+        }
+    }
+
+    fn parse_prometheus_counter(metrics_text: &str, metric_prefix: &str) -> u64 {
+        metrics_text
+            .lines()
+            .filter(|line| !line.starts_with('#') && line.starts_with(metric_prefix))
+            .filter_map(|line| line.split_whitespace().last())
+            .filter_map(|val| val.parse::<u64>().ok())
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn relayer_records_estop_ipc_failure_metric_and_marks_unhealthy_when_daemon_unreachable()
+    {
+        let _ = arkhe_observability::prometheus_handle();
+        let before_metrics = arkhe_observability::render_metrics();
+        let ipc_errors_before = parse_prometheus_counter(
+            &before_metrics,
+            "arkhe_safety_relayer_estop_ipc_errors_total",
+        );
+        let estop_failed_ticks_before = parse_prometheus_counter(
+            &before_metrics,
+            "arkhe_safety_relayer_ticks_total{outcome=\"estop_failed\"}",
+        );
+
+        let unreachable_socket = std::env::temp_dir().join(format!(
+            "arkhe-unreachable-daemon-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let daemon = SafetyDaemonClient::new(&unreachable_socket, Duration::from_millis(100));
+        let ready = Arc::new(AtomicBool::new(true));
+
+        let relayer = HeartbeatRelayer::new(
+            Arc::new(StubXClockObserver(XClockHeartbeatState {
+                last_block_height: 42,
+                last_block_time: 1_700_000_000,
+                last_hash: "block-hash-42".into(),
+                tick_count: 42,
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            })),
+            Arc::new(StubSafetyPlaneClient(EvmSafetyPlaneState {
+                circuit_breaker_tripped: false,
+                safety_veto_active: false,
+                heartbeat_enforced: true,
+                heartbeat_ttl_seconds: 30,
+                last_heartbeat_block_height: 41,
+                is_heartbeat_fresh: true,
+            })),
+            daemon,
+            RelayerConfig {
+                heartbeat_ttl_secs: 30,
+                poll_interval: Duration::from_secs(5),
+            },
+        )
+        .with_readiness_flag(Arc::clone(&ready));
+
+        assert!(relayer.is_ready());
+        assert_eq!(relayer.estop_ipc_error_count(), 0);
+
+        // TTL expirado (45s > 30s) força trigger_e_stop contra o socket inalcançável.
+        let outcome = relayer.sync_once_at(1_700_000_045).await;
+
+        match outcome {
+            RelayerTickOutcome::EStopFailed { reason, ipc_error } => {
+                assert!(
+                    reason.contains("xclock_heartbeat_ttl_expired"),
+                    "motivo inesperado: {reason}"
+                );
+                assert!(
+                    !ipc_error.is_empty(),
+                    "ipc_error deve descrever a falha de transporte"
+                );
+            }
+            other => panic!("esperava RelayerTickOutcome::EStopFailed, obteve {other:?}"),
+        }
+
+        assert_eq!(relayer.estop_ipc_error_count(), 1);
+        assert!(
+            !relayer.is_ready(),
+            "relayer deve degradar readiness após falha de IPC"
+        );
+        assert!(
+            !ready.load(Ordering::SeqCst),
+            "flag compartilhada de readiness do gateway deve ficar false"
+        );
+
+        let after_metrics = arkhe_observability::render_metrics();
+        let ipc_errors_after = parse_prometheus_counter(
+            &after_metrics,
+            "arkhe_safety_relayer_estop_ipc_errors_total",
+        );
+        let estop_failed_ticks_after = parse_prometheus_counter(
+            &after_metrics,
+            "arkhe_safety_relayer_ticks_total{outcome=\"estop_failed\"}",
+        );
+
+        assert!(
+            ipc_errors_after > ipc_errors_before,
+            "arkhe_safety_relayer_estop_ipc_errors_total deve incrementar (antes={ipc_errors_before}, depois={ipc_errors_after})"
+        );
+        assert!(
+            estop_failed_ticks_after > estop_failed_ticks_before,
+            "arkhe_safety_relayer_ticks_total{{outcome=\"estop_failed\"}} deve incrementar (antes={estop_failed_ticks_before}, depois={estop_failed_ticks_after})"
+        );
+    }
 }
