@@ -4,20 +4,26 @@
 //! limites de conexão libp2p, limitação de taxa por peer (token bucket),
 //! pool assíncrono limitado de workers e guarda contra replay (`AfirReplayGuard`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 #[cfg(feature = "libp2p")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "libp2p")]
+use arc_swap::ArcSwap;
+use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 const DEFAULT_RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
+const RATE_LIMIT_SHARD_COUNT: usize = 16;
 const DEFAULT_MAX_SNAPSHOT_FUTURE_SKEW_SECS: u64 = 30;
 
 fn default_rate_limit_max_buckets() -> usize {
@@ -319,14 +325,78 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompiledPeerDecision {
+    Admit,
+    Jailed,
+    InsufficientStake { actual: u64, required: u64 },
+    InsufficientReputation { actual_bps: u32, required_bps: u32 },
+}
+
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Debug)]
+enum CompiledSnapshotState {
+    Missing,
+    InvalidStateRoot,
+    Ready {
+        captured_at_unix_secs: u64,
+        state_root: [u8; 32],
+        decisions: HashMap<libp2p_identity::PeerId, CompiledPeerDecision>,
+    },
+}
+
+#[cfg(feature = "libp2p")]
+fn compile_stake_snapshot(
+    config: &StakeAdmissionConfig,
+    expected_state_root: Option<[u8; 32]>,
+    snapshot: &StakeSnapshot,
+) -> Result<CompiledSnapshotState, PeerAdmissionError> {
+    let recomputed_root = StakeSnapshot::compute_state_root(&snapshot.records);
+    if snapshot.state_root != recomputed_root {
+        return Err(PeerAdmissionError::StateRootMismatch);
+    }
+    if let Some(expected) = expected_state_root {
+        if snapshot.state_root != expected {
+            return Err(PeerAdmissionError::StateRootMismatch);
+        }
+    }
+
+    let mut decisions = HashMap::with_capacity(snapshot.records.len());
+    for (&peer_id, record) in &snapshot.records {
+        let decision = if record.jailed {
+            CompiledPeerDecision::Jailed
+        } else if record.bonded_stake < config.min_bonded_stake {
+            CompiledPeerDecision::InsufficientStake {
+                actual: record.bonded_stake,
+                required: config.min_bonded_stake,
+            }
+        } else if record.reputation_bps < config.min_reputation_bps {
+            CompiledPeerDecision::InsufficientReputation {
+                actual_bps: record.reputation_bps,
+                required_bps: config.min_reputation_bps,
+            }
+        } else {
+            CompiledPeerDecision::Admit
+        };
+        decisions.insert(peer_id, decision);
+    }
+
+    Ok(CompiledSnapshotState::Ready {
+        captured_at_unix_secs: snapshot.captured_at_unix_secs,
+        state_root: snapshot.state_root,
+        decisions,
+    })
+}
+
 /// Política fail-closed de admissão por stake e reputação independente de `arkhe-openclaw`,
 /// adequada para camadas base como `arkhe-omninode-client`.
 #[cfg(feature = "libp2p")]
 #[derive(Clone)]
 pub struct StakeAdmissionPolicy {
     config: StakeAdmissionConfig,
-    snapshot: Arc<RwLock<Option<StakeSnapshot>>>,
-    expected_state_root: Arc<RwLock<Option<[u8; 32]>>>,
+    expected_state_root: Option<[u8; 32]>,
+    state: Arc<ArcSwap<CompiledSnapshotState>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -336,18 +406,20 @@ impl StakeAdmissionPolicy {
     pub fn empty(config: StakeAdmissionConfig) -> Self {
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(None)),
-            expected_state_root: Arc::new(RwLock::new(None)),
+            expected_state_root: None,
+            state: Arc::new(ArcSwap::from_pointee(CompiledSnapshotState::Missing)),
             clock: Arc::new(current_unix_secs),
         }
     }
 
-    /// Cria uma política inicializada com um snapshot de stake e reputação.
+    /// Cria uma política inicializada com um snapshot pré-validado de stake e reputação.
     pub fn with_snapshot(config: StakeAdmissionConfig, snapshot: StakeSnapshot) -> Self {
+        let compiled = compile_stake_snapshot(&config, None, &snapshot)
+            .unwrap_or(CompiledSnapshotState::InvalidStateRoot);
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(Some(snapshot))),
-            expected_state_root: Arc::new(RwLock::new(None)),
+            expected_state_root: None,
+            state: Arc::new(ArcSwap::from_pointee(compiled)),
             clock: Arc::new(current_unix_secs),
         }
     }
@@ -362,78 +434,92 @@ impl StakeAdmissionPolicy {
     }
 
     /// Fixa o `state_root` esperado; qualquer divergência falha fechado.
-    pub fn with_expected_state_root(self, root: [u8; 32]) -> Self {
-        if let Ok(mut guard) = self.expected_state_root.write() {
-            *guard = Some(root);
+    pub fn with_expected_state_root(mut self, root: [u8; 32]) -> Self {
+        self.expected_state_root = Some(root);
+        let current = self.state.load();
+        if let CompiledSnapshotState::Ready { state_root, .. } = current.as_ref() {
+            if *state_root != root {
+                self.state
+                    .store(Arc::new(CompiledSnapshotState::InvalidStateRoot));
+            }
         }
         self
     }
 
-    /// Atualiza o snapshot ativo de forma atômica após validação.
+    /// Atualiza o snapshot ativo de forma atômica após validação completa e compilação da tabela.
     pub fn update_snapshot(
         &self,
         snapshot: Option<StakeSnapshot>,
     ) -> Result<(), PeerAdmissionError> {
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = snapshot;
+        let Some(snapshot) = snapshot else {
+            self.state.store(Arc::new(CompiledSnapshotState::Missing));
+            return Ok(());
+        };
+        match compile_stake_snapshot(&self.config, self.expected_state_root, &snapshot) {
+            Ok(compiled) => {
+                self.state.store(Arc::new(compiled));
+                Ok(())
+            }
+            Err(err) => {
+                self.state
+                    .store(Arc::new(CompiledSnapshotState::InvalidStateRoot));
+                Err(err)
+            }
         }
-        Ok(())
     }
 }
 
 #[cfg(feature = "libp2p")]
 impl PeerAdmissionPolicy for StakeAdmissionPolicy {
     fn check_peer(&self, peer_id: &libp2p_identity::PeerId) -> Result<(), PeerAdmissionError> {
-        let guard = self
-            .snapshot
-            .read()
-            .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
-        let Some(snapshot) = guard.as_ref() else {
-            return Err(PeerAdmissionError::MissingSnapshot);
+        let state = self.state.load();
+        let CompiledSnapshotState::Ready {
+            captured_at_unix_secs,
+            decisions,
+            ..
+        } = state.as_ref()
+        else {
+            return match state.as_ref() {
+                CompiledSnapshotState::Missing => Err(PeerAdmissionError::MissingSnapshot),
+                CompiledSnapshotState::InvalidStateRoot => {
+                    Err(PeerAdmissionError::StateRootMismatch)
+                }
+                CompiledSnapshotState::Ready { .. } => unreachable!(),
+            };
         };
 
         let now = (self.clock)();
-        if now.saturating_sub(snapshot.captured_at_unix_secs) > self.config.max_snapshot_age_secs {
+        if *captured_at_unix_secs > now.saturating_add(self.config.max_snapshot_future_skew_secs) {
+            return Err(PeerAdmissionError::FutureSnapshot);
+        }
+        if now.saturating_sub(*captured_at_unix_secs) > self.config.max_snapshot_age_secs {
             return Err(PeerAdmissionError::ExpiredSnapshot);
         }
 
-        let recomputed_root = StakeSnapshot::compute_state_root(&snapshot.records);
-        if snapshot.state_root != recomputed_root {
-            return Err(PeerAdmissionError::StateRootMismatch);
-        }
-        if let Ok(expected_guard) = self.expected_state_root.read() {
-            if let Some(expected) = *expected_guard {
-                if snapshot.state_root != expected {
-                    return Err(PeerAdmissionError::StateRootMismatch);
-                }
+        match decisions.get(peer_id) {
+            Some(CompiledPeerDecision::Admit) => Ok(()),
+            Some(CompiledPeerDecision::Jailed) => Err(PeerAdmissionError::JailedPeer {
+                peer_id: peer_id.to_string(),
+            }),
+            Some(CompiledPeerDecision::InsufficientStake { actual, required }) => {
+                Err(PeerAdmissionError::InsufficientStake {
+                    peer_id: peer_id.to_string(),
+                    actual: *actual,
+                    required: *required,
+                })
             }
-        }
-
-        let Some(record) = snapshot.records.get(peer_id) else {
-            return Err(PeerAdmissionError::UnregisteredPeer {
+            Some(CompiledPeerDecision::InsufficientReputation {
+                actual_bps,
+                required_bps,
+            }) => Err(PeerAdmissionError::InsufficientReputation {
                 peer_id: peer_id.to_string(),
-            });
-        };
-        if record.jailed {
-            return Err(PeerAdmissionError::JailedPeer {
+                actual_bps: *actual_bps,
+                required_bps: *required_bps,
+            }),
+            None => Err(PeerAdmissionError::UnregisteredPeer {
                 peer_id: peer_id.to_string(),
-            });
+            }),
         }
-        if record.bonded_stake < self.config.min_bonded_stake {
-            return Err(PeerAdmissionError::InsufficientStake {
-                peer_id: peer_id.to_string(),
-                actual: record.bonded_stake,
-                required: self.config.min_bonded_stake,
-            });
-        }
-        if record.reputation_bps < self.config.min_reputation_bps {
-            return Err(PeerAdmissionError::InsufficientReputation {
-                peer_id: peer_id.to_string(),
-                actual_bps: record.reputation_bps,
-                required_bps: self.config.min_reputation_bps,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -525,12 +611,14 @@ struct Bucket {
     last_refill: Instant,
 }
 
-/// Limitador de taxa por chave (peer ou remetente) baseado em token bucket.
+/// Limitador de taxa por chave (peer ou remetente) baseado em token bucket com shards LRU limitados.
 #[derive(Clone, Debug)]
 pub struct TokenBucketRateLimiter<K: Eq + Hash + Clone> {
     capacity: f64,
     refill_per_sec: f64,
-    buckets: Arc<Mutex<HashMap<K, Bucket>>>,
+    max_buckets: usize,
+    hasher: RandomState,
+    shards: Arc<Vec<Mutex<LruCache<K, Bucket>>>>,
 }
 
 impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
@@ -538,17 +626,30 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
         Self::with_max_buckets(capacity, refill_per_sec, DEFAULT_RATE_LIMIT_MAX_BUCKETS)
     }
 
-    pub fn with_max_buckets(capacity: u32, refill_per_sec: f64, _max_buckets: usize) -> Self {
+    pub fn with_max_buckets(capacity: u32, refill_per_sec: f64, max_buckets: usize) -> Self {
         let cap = f64::from(capacity.max(1));
         let rate = if refill_per_sec.is_finite() && refill_per_sec >= 0.0 {
             refill_per_sec
         } else {
             0.0
         };
+        let total_buckets = max_buckets.max(1);
+        let shard_count = RATE_LIMIT_SHARD_COUNT.min(total_buckets);
+        let base_cap = total_buckets / shard_count;
+        let remainder = total_buckets % shard_count;
+        let shards = (0..shard_count)
+            .map(|idx| {
+                let shard_cap = base_cap + usize::from(idx < remainder);
+                let non_zero = NonZeroUsize::new(shard_cap).expect("capacidade de shard >= 1");
+                Mutex::new(LruCache::new(non_zero))
+            })
+            .collect();
         Self {
             capacity: cap,
             refill_per_sec: rate,
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            max_buckets: total_buckets,
+            hasher: RandomState::new(),
+            shards: Arc::new(shards),
         }
     }
 
@@ -561,19 +662,26 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
     }
 
     pub fn max_buckets(&self) -> usize {
-        DEFAULT_RATE_LIMIT_MAX_BUCKETS
+        self.max_buckets
     }
 
     pub fn shard_count(&self) -> usize {
-        1
+        self.shards.len()
     }
 
     pub fn len(&self) -> usize {
-        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().map(|cache| cache.len()).unwrap_or(0))
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn shard_index(&self, key: &K) -> usize {
+        (self.hasher.hash_one(key) as usize) % self.shards.len()
     }
 
     /// Consome 1 token para `key` no instante atual. Retorna `false` se o limite foi excedido.
@@ -583,25 +691,37 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
 
     /// Variante determinística para testes com instante explícito.
     pub fn check_and_consume_at(&self, key: &K, now: Instant) -> bool {
-        let Ok(mut map) = self.buckets.lock() else {
+        let idx = self.shard_index(key);
+        let Ok(mut shard) = self.shards[idx].lock() else {
             return false;
         };
-        let entry = map.entry(key.clone()).or_insert_with(|| Bucket {
-            tokens: self.capacity,
-            last_refill: now,
-        });
-        let elapsed = now
-            .saturating_duration_since(entry.last_refill)
-            .as_secs_f64();
-        if elapsed > 0.0 && self.refill_per_sec > 0.0 {
-            entry.tokens = (entry.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-            entry.last_refill = now;
-        }
-        if entry.tokens >= 1.0 {
-            entry.tokens -= 1.0;
-            true
+        if let Some(entry) = shard.get_mut(key) {
+            let elapsed = now
+                .saturating_duration_since(entry.last_refill)
+                .as_secs_f64();
+            if elapsed > 0.0 && self.refill_per_sec > 0.0 {
+                entry.tokens = (entry.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+                entry.last_refill = now;
+            }
+            if entry.tokens >= 1.0 {
+                entry.tokens -= 1.0;
+                true
+            } else {
+                false
+            }
         } else {
-            false
+            let mut bucket = Bucket {
+                tokens: self.capacity,
+                last_refill: now,
+            };
+            let allowed = if bucket.tokens >= 1.0 {
+                bucket.tokens -= 1.0;
+                true
+            } else {
+                false
+            };
+            shard.put(key.clone(), bucket);
+            allowed
         }
     }
 }
@@ -711,7 +831,8 @@ pub enum ReplayError {
 pub struct AfirReplayGuard {
     policy: AfirReplayPolicy,
     seen: HashMap<([u8; 32], [u8; 32]), u64>,
-    order: VecDeque<([u8; 32], [u8; 32], u64)>,
+    by_timestamp: BTreeMap<(u64, u64), ([u8; 32], [u8; 32])>,
+    next_seq: u64,
 }
 
 impl AfirReplayGuard {
@@ -719,7 +840,8 @@ impl AfirReplayGuard {
         Self {
             policy,
             seen: HashMap::new(),
-            order: VecDeque::new(),
+            by_timestamp: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
@@ -765,17 +887,20 @@ impl AfirReplayGuard {
             return Err(ReplayError::CapacityExceeded);
         }
 
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.seen.insert(key, timestamp_secs);
-        self.order.push_back((sender, message_id, timestamp_secs));
+        self.by_timestamp.insert((timestamp_secs, seq), key);
         Ok(())
     }
 
     fn evict_expired(&mut self, now_secs: u64) {
-        while let Some(&(sender, msg_id, ts)) = self.order.front() {
+        while let Some((&(ts, _seq), _)) = self.by_timestamp.first_key_value() {
             if now_secs.saturating_sub(ts) > self.policy.max_age_secs {
-                self.order.pop_front();
-                if self.seen.get(&(sender, msg_id)).copied() == Some(ts) {
-                    self.seen.remove(&(sender, msg_id));
+                if let Some((_order_key, key)) = self.by_timestamp.pop_first() {
+                    if self.seen.get(&key).copied() == Some(ts) {
+                        self.seen.remove(&key);
+                    }
                 }
             } else {
                 break;
@@ -992,12 +1117,98 @@ mod tests {
         );
 
         // 4. Divergent state root fails closed
-        let mut tampered = snapshot;
+        let mut tampered = snapshot.clone();
         tampered.state_root[0] ^= 0xff;
-        let divergent = StakeAdmissionPolicy::with_snapshot(config, tampered).with_clock(|| 1_010);
+        let divergent =
+            StakeAdmissionPolicy::with_snapshot(config, tampered.clone()).with_clock(|| 1_010);
         assert_eq!(
             divergent.check_peer(&peer_valid),
             Err(PeerAdmissionError::StateRootMismatch)
+        );
+
+        // 5. Future snapshot beyond allowed skew fails closed
+        let future_policy =
+            StakeAdmissionPolicy::with_snapshot(config, snapshot.clone()).with_clock(|| 969); // captured_at=1000 > 969 + 30 = 999
+        assert_eq!(
+            future_policy.check_peer(&peer_valid),
+            Err(PeerAdmissionError::FutureSnapshot)
+        );
+        let skew_edge_policy =
+            StakeAdmissionPolicy::with_snapshot(config, snapshot.clone()).with_clock(|| 970); // captured_at=1000 == 970 + 30
+        assert_eq!(skew_edge_policy.check_peer(&peer_valid), Ok(()));
+
+        // 6. update_snapshot pre-validates state_root and swaps atomically
+        let dynamic = StakeAdmissionPolicy::empty(config).with_clock(|| 1_010);
+        assert_eq!(
+            dynamic.update_snapshot(Some(tampered)),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
+        assert_eq!(
+            dynamic.check_peer(&peer_valid),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
+        assert_eq!(dynamic.update_snapshot(Some(snapshot)), Ok(()));
+        assert_eq!(dynamic.check_peer(&peer_valid), Ok(()));
+    }
+
+    #[test]
+    fn token_bucket_sharded_lru_bounds_memory_and_evicts_lru() {
+        let limiter = TokenBucketRateLimiter::<u64>::with_max_buckets(1, 0.0, 32);
+        assert_eq!(limiter.max_buckets(), 32);
+        assert_eq!(limiter.shard_count(), 16);
+
+        let t0 = Instant::now();
+        for key in 0..500u64 {
+            assert!(limiter.check_and_consume_at(&key, t0));
+        }
+        assert!(
+            limiter.len() <= 32,
+            "total de buckets {} excedeu max_buckets 32",
+            limiter.len()
+        );
+
+        // Limite unitário garante evicção LRU determinística em um único shard
+        let tiny = TokenBucketRateLimiter::<u64>::with_max_buckets(1, 0.0, 1);
+        assert_eq!(tiny.shard_count(), 1);
+        assert!(tiny.check_and_consume_at(&1, t0));
+        assert!(!tiny.check_and_consume_at(&1, t0));
+        assert!(tiny.check_and_consume_at(&2, t0));
+        assert_eq!(tiny.len(), 1);
+        // Chave 1 foi evictada e recebe novo bucket
+        assert!(tiny.check_and_consume_at(&1, t0));
+    }
+
+    #[test]
+    fn replay_guard_evicts_expired_entries_behind_future_skew_without_hol_blocking() {
+        let mut guard = AfirReplayGuard::new(AfirReplayPolicy {
+            max_entries: 2,
+            max_age_secs: 60,
+            max_future_skew_secs: 30,
+        });
+        let sender = [0x22u8; 32];
+        let msg_future = AfirReplayGuard::message_id(b"test", b"future-skew");
+        let msg_old = AfirReplayGuard::message_id(b"test", b"older");
+        let msg_new = AfirReplayGuard::message_id(b"test", b"newer");
+
+        assert_eq!(
+            guard.validate_and_record(sender, msg_future, 1_025, 1_000),
+            Ok(())
+        );
+        assert_eq!(
+            guard.validate_and_record(sender, msg_old, 950, 1_000),
+            Ok(())
+        );
+        assert_eq!(guard.len(), 2);
+
+        // Em t = 1_020, msg_old (950) expirou (idade 70 > 60), enquanto msg_future (1_025) segue válida.
+        assert_eq!(
+            guard.validate_and_record(sender, msg_new, 1_020, 1_020),
+            Ok(())
+        );
+        assert_eq!(guard.len(), 2);
+        assert_eq!(
+            guard.validate_and_record(sender, msg_future, 1_025, 1_020),
+            Err(ReplayError::ReplayDetected)
         );
     }
 }

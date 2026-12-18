@@ -2284,9 +2284,11 @@ dependencies = [
 name = "arkhe-p2p-guard"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "libp2p-connection-limits",
  "libp2p-identity",
+ "lru",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -10806,6 +10808,7 @@ dependencies = [
 name = "omninode-service"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "arkhe-afir",
  "arkhe-ann-spec",
  "arkhe-consensus-core",
