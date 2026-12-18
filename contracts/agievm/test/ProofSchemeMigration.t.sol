@@ -12,6 +12,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
+import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifiers.s.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
@@ -1324,6 +1325,126 @@ contract ProofSchemeMigrationTest is Test {
             blockNumber, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
         );
         assertEq(bridge.settledBlocks(blockNumber), bytes32(0));
+    }
+
+    /// @notice Confirma que `quarantinePqStark` congela `PROOF_SCHEME_PQ_STARK_HASH` em modo fail-closed
+    ///         no `ProofSchemeRouter` e no `ActionGate` sem interromper BN254 nem BLS12-381.
+    function test_pq_stark_frozen_fails_closed_in_action_gate_and_router() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        // Executa o script de quarentena seletiva sob a governança do registro e do roteador.
+        QuarantineForgeableVerifiers quarantineScript = new QuarantineForgeableVerifiers();
+        (bool quarantineOk,) = address(quarantineScript)
+            .delegatecall(abi.encodeCall(QuarantineForgeableVerifiers.quarantinePqStark, (registry, router)));
+        assertTrue(quarantineOk, "quarantinePqStark deve executar com sucesso sob governanca");
+
+        // 1. ProofSchemeRouter remove apenas PQ-STARK e falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH), address(0));
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16), address(bn254Adapter));
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16), address(blsAdapter));
+
+        bytes memory pqEnvelope =
+            hex"111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000001";
+        bytes32[] memory pqInputs = new bytes32[](2);
+        pqInputs[0] = bytes32(uint256(1));
+        pqInputs[1] = bytes32(uint256(2));
+        (bool routerPqOk, bytes32 routerPqReason) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnvelope, pqInputs);
+        assertFalse(routerPqOk, "ProofSchemeRouter deve rejeitar PQ-STARK em quarentena");
+        assertEq(routerPqReason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 2. ModelRegistry revoga apenas PQ-STARK e preserva BN254 e BLS12-381 ativos.
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH).status),
+            uint8(ModelRegistry.ProofSchemeStatus.REVOKED)
+        );
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16).status),
+            uint8(ModelRegistry.ProofSchemeStatus.ACTIVE)
+        );
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16).status),
+            uint8(ModelRegistry.ProofSchemeStatus.ACTIVE)
+        );
+
+        // 3. ActionGate rejeita PQ-STARK revogado no ModelRegistry (fail-closed).
+        (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 301, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        pqReq.proofEnvelope = pqEnvelope;
+        pqReq.proofPublicInputs = pqInputs;
+        pqReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory pqRevokedRes = gate.executeRequestV2(pqReq);
+        assertFalse(pqRevokedRes.approved, "ActionGate deve bloquear PQ-STARK apos quarentena");
+        assertEq(pqRevokedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        // 4. Defesa em profundidade: mesmo que ModelRegistry reative PQ-STARK sem verificador no roteador,
+        //    ActionGate ainda falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME via ProofSchemeRouter.
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        (ActionGate.ActionRequestV2 memory pqReqUnrouted, bytes32 msgPqUnrouted) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        pqReqUnrouted.proofEnvelope = pqEnvelope;
+        pqReqUnrouted.proofPublicInputs = pqInputs;
+        pqReqUnrouted.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, keccak256(pqEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory pqUnroutedRes = gate.executeRequestV2(pqReqUnrouted);
+        assertFalse(pqUnroutedRes.approved, "ActionGate deve falhar fechado quando PQ-STARK foi removido do roteador");
+        assertEq(pqUnroutedRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 5. BN254 Groth16 continua operando normalmente no ActionGate.
+        (ActionGate.ActionRequestV2 memory bnReq, bytes32 msgBn) = _buildProofEnvelopeRequestV2(
+            MODEL_BN254, 303, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
+        bnReq.proofEnvelope = bnEnvelope;
+        bnReq.proofPublicInputs = bnInputs;
+        bnReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory bnRes = gate.executeRequestV2(bnReq);
+        assertTrue(bnRes.approved, "BN254 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
+        assertEq(bnRes.reasonCode, ReasonCodes.APPROVED);
+
+        // 6. BLS12-381 Groth16 continua operando normalmente no ActionGate.
+        (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
+            MODEL_BLS12,
+            304,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
+        blsReq.proofEnvelope = blsEnvelope;
+        blsReq.proofPublicInputs = blsInputs;
+        blsReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory blsRes = gate.executeRequestV2(blsReq);
+        assertTrue(blsRes.approved, "BLS12-381 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
+        assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
     }
 
     /// @notice Garante que `ProofSchemeRouter.verifyProofEnvelope` falha fechado com
