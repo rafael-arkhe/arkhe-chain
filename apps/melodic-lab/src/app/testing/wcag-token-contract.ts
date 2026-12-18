@@ -1,3 +1,5 @@
+import { expect } from 'vitest';
+
 export type WcagContrastTokenName =
   | '--arkhe-input-border'
   | '--arkhe-badge-accent-bg'
@@ -74,22 +76,56 @@ export function expectContrastTokenClasses(
   element: Element | null,
   options: ContrastTokenAssertionOptions,
 ): void {
-  void element;
-  void options;
-  throw new Error('Not implemented');
+  expect(element).toBeTruthy();
+  const className = element!.getAttribute('class') ?? '';
+
+  for (const token of options.tokens) {
+    const entry = WCAG_TOKEN_CONTRACT[token];
+    expect(className, `Esperado token de contraste ${entry.cssVar} (${entry.role})`).toContain(
+      entry.cssVar,
+    );
+  }
+
+  for (const requiredClass of options.requiredClasses ?? []) {
+    expect(className).toContain(requiredClass);
+  }
+
+  const forbiddenClasses = [...LEGACY_LOW_CONTRAST_CLASSES, ...(options.forbiddenClasses ?? [])];
+  for (const forbiddenClass of forbiddenClasses) {
+    expect(className).not.toContain(forbiddenClass);
+  }
 }
 
 export function expectSvgAxisTokenAttrs(
   svg: SVGSVGElement | Element | null,
-  options?: SvgAxisTokenAssertionOptions,
+  options: SvgAxisTokenAssertionOptions = {},
 ): void {
-  void svg;
-  void options;
-  throw new Error('Not implemented');
+  expect(svg).toBeTruthy();
+  const expectedAxisCount = options.expectedAxisCount ?? 2;
+  const tickToken = WCAG_TOKEN_CONTRACT[options.tickTextToken ?? '--arkhe-chart-tick-text'];
+  const strokeToken = WCAG_TOKEN_CONTRACT[options.axisStrokeToken ?? '--arkhe-chart-axis-stroke'];
+
+  const axisGroups = Array.from(svg!.querySelectorAll<SVGGElement>('g[color]')).filter((group) =>
+    (group.getAttribute('color') ?? '').includes(tickToken.cssVar),
+  );
+  expect(axisGroups.length).toBe(expectedAxisCount);
+
+  for (const group of axisGroups) {
+    const domain = group.querySelector('.domain');
+    expect(domain).toBeTruthy();
+    expect(domain?.getAttribute('stroke')).toContain(strokeToken.cssVar);
+  }
 }
 
 export function expectLabeledFormControls(root: HTMLElement, expectedCount: number): void {
-  void root;
-  void expectedCount;
-  throw new Error('Not implemented');
+  const controls = Array.from(
+    root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select'),
+  );
+  expect(controls.length).toBe(expectedCount);
+  for (const control of controls) {
+    expect(control.id).toBeTruthy();
+    const label = root.querySelector<HTMLLabelElement>(`label[for="${control.id}"]`);
+    expect(label, `Ausente <label for="${control.id}">`).toBeTruthy();
+    expect(label?.textContent?.trim().length).toBeGreaterThan(0);
+  }
 }
