@@ -10,6 +10,7 @@ import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
+import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
 
 /// @title VerifierContractTest
 /// @notice Suíte parametrizada de contrato `IProofSchemeVerifier` executada sobre os adaptadores
@@ -195,5 +196,40 @@ contract VerifierContractTest is Test {
         (bool okValid, bytes32 reasonValid) = leanImt.verifyIdentity(validProof, policyId, actionHash);
         assertTrue(okValid, "prova assinada pelo titular deve aprovar");
         assertEq(reasonValid, ReasonCodes.APPROVED);
+    }
+
+    function test_openac_mock_phase0_contract_invariants() public {
+        MockPhase0OpenACVerifier mockPhase0 = new MockPhase0OpenACVerifier(3600);
+        bytes32 issuerId = keccak256("issuer.mock.phase0.v1");
+        bytes32 leaf = keccak256("cred.mock.phase0.0");
+        mockPhase0.setIssuer(issuerId, true);
+        (, bytes32 root) = mockPhase0.registerCredentialLeaf(issuerId, leaf);
+
+        _assertOpenACContractInvariants(mockPhase0, issuerId, leaf, root, false);
+
+        // No simulador isolado Fase 0, o compromisso público é aceito apenas no mock (nunca em produção).
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        bytes32 policyId = keccak256("openac-contract-policy-v1");
+        bytes32 actionHash = keccak256("openac-contract-action-v1");
+        bytes32 nullifier = keccak256("openac-mock-valid-nullifier");
+        bytes32 commitment = mockPhase0.computePhase0ProofCommitment(
+            nullifier, policyId, actionHash, issuerId, leaf, root, nowTs, nowTs + 300
+        );
+        IOpenACVerifier.IdentityProof memory mockProof = IOpenACVerifier.IdentityProof({
+            nullifier: nullifier,
+            policyId: policyId,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf,
+            merkleRoot: root,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 300,
+            proof: abi.encode(commitment)
+        });
+        (bool okMock, bytes32 reasonMock) = mockPhase0.verifyIdentity(mockProof, policyId, actionHash);
+        assertTrue(okMock, "simulador Fase 0 deve aceitar compromisso de teste");
+        assertEq(reasonMock, ReasonCodes.APPROVED);
     }
 }

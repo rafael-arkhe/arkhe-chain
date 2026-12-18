@@ -19,6 +19,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
+import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
@@ -1619,6 +1620,12 @@ contract ActionGateTest is Test {
         // LeanIMTPlus sem signatureVerifier configurado não é produtivo e é bloqueado em setOpenACVerifier.
         vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
         gate.setOpenACVerifier(leanImt);
+
+        // Simulador Fase 0 isolado em test/mocks/ também é bloqueado em setOpenACVerifier.
+        MockPhase0OpenACVerifier mockPhase0 = new MockPhase0OpenACVerifier(3600);
+        assertFalse(mockPhase0.isProductionVerifier(), "MockPhase0OpenACVerifier deve retornar false");
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
+        gate.setOpenACVerifier(mockPhase0);
 
         leanImt.setSignatureVerifier(verifier);
         leanImt.setIssuer(issuerId, true);
