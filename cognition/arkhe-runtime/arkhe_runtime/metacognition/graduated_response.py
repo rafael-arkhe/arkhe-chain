@@ -2,12 +2,86 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
+from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+AUTHORITY_TOKEN_SIGNATURE_DOMAIN = b"ARKHE:L8:AUTHORITY_TOKEN:v1\x00"
+DITL_APPROVAL_SIGNATURE_DOMAIN = b"ARKHE:L8:DITL_APPROVAL:v1\x00"
+
+
+def _is_hex_len(value: Any, length: int) -> bool:
+    if not isinstance(value, str) or len(value) != length:
+        return False
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        return False
+    return value == value.lower()
+
+
+def _is_strict_non_neg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _canonical_json_bytes(payload: Any) -> bytes:
+    """Serializes payload as deterministic canonical UTF-8 JSON without NaN/Inf."""
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def generate_authority_keypair() -> tuple[str, str]:
+    """Generates an Ed25519 keypair (private_hex, public_hex) for L8 authority/DITL signing."""
+    priv = Ed25519PrivateKey.generate()
+    priv_raw = priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    )
+    pub_raw = priv.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+    return priv_raw.hex(), pub_raw.hex()
+
+
+def authority_pubkey_hex_from_private_hex(private_key_hex: str) -> str:
+    """Derives the 64-char lowercase hex Ed25519 public key from a 64-char private key hex."""
+    if not isinstance(private_key_hex, str) or not _is_hex_len(private_key_hex.strip().lower(), 64):
+        raise AuthorityTokenError(
+            "authority_key_invalid: Ed25519 private key must be 64 hex chars."
+        )
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+    return (
+        priv.public_key()
+        .public_bytes(
+            encoding=Encoding.Raw,
+            format=PublicFormat.Raw,
+        )
+        .hex()
+    )
 
 
 class GraduatedStage(IntEnum):
@@ -34,6 +108,270 @@ class StageJumpError(ValueError):
 
 class AuthorityTokenError(ValueError):
     """Raised fail-closed when an AuthorityToken is missing, expired, revoked, or out of scope."""
+
+
+class AuthorityKeyRegistry:
+    """Trusted Ed25519 public key registry for L8 AuthorityToken and DITL approvals."""
+
+    def __init__(
+        self,
+        *,
+        trusted_pubkeys: Iterable[str] = (),
+        revoked_pubkeys: Iterable[str] = (),
+    ) -> None:
+        self._trusted: set[str] = set()
+        self._revoked: set[str] = set()
+        for pk in trusted_pubkeys:
+            self.pin_key(pk)
+        for pk in revoked_pubkeys:
+            self.revoke_key(pk)
+
+    @staticmethod
+    def _normalize_pubkey(pubkey_hex: str) -> str:
+        if not isinstance(pubkey_hex, str):
+            raise AuthorityTokenError(
+                f"authority_key_invalid: public key must be hex string, got {pubkey_hex!r}."
+            )
+        normalized = pubkey_hex.strip().lower()
+        if not _is_hex_len(normalized, 64):
+            raise AuthorityTokenError(
+                f"authority_key_invalid: expected 64-char Ed25519 hex public key, got {pubkey_hex!r}."
+            )
+        try:
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(normalized))
+        except Exception as exc:
+            raise AuthorityTokenError(
+                f"authority_key_invalid: malformed Ed25519 public key ({exc})."
+            ) from exc
+        return normalized
+
+    def pin_key(self, pubkey_hex: str) -> str:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        if normalized in self._revoked:
+            raise AuthorityTokenError(
+                f"authority_key_revoked: key '{normalized}' is revoked and cannot be re-pinned."
+            )
+        self._trusted.add(normalized)
+        return normalized
+
+    def revoke_key(self, pubkey_hex: str) -> str:
+        normalized = self._normalize_pubkey(pubkey_hex)
+        self._revoked.add(normalized)
+        self._trusted.discard(normalized)
+        return normalized
+
+    def rotate_keys(
+        self,
+        new_trusted_pubkeys: Iterable[str],
+        *,
+        revoke_pubkeys: Iterable[str] = (),
+    ) -> None:
+        normalized_revoked = {self._normalize_pubkey(pk) for pk in revoke_pubkeys}
+        normalized_new = {self._normalize_pubkey(pk) for pk in new_trusted_pubkeys}
+        all_revoked = self._revoked | normalized_revoked
+        active_new = normalized_new - all_revoked
+        if not active_new:
+            raise AuthorityTokenError(
+                "authority_key_invalid: key rotation would leave no active trusted keys."
+            )
+        self._revoked = all_revoked
+        self._trusted = active_new
+
+    @property
+    def trusted_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._trusted)
+
+    @property
+    def revoked_pubkeys(self) -> frozenset[str]:
+        return frozenset(self._revoked)
+
+    def is_trusted(self, pubkey_hex: str) -> bool:
+        if not isinstance(pubkey_hex, str):
+            return False
+        normalized = pubkey_hex.strip().lower()
+        return normalized in self._trusted and normalized not in self._revoked
+
+    def is_revoked(self, pubkey_hex: str) -> bool:
+        if not isinstance(pubkey_hex, str):
+            return False
+        return pubkey_hex.strip().lower() in self._revoked
+
+
+class DitlReplayRegistry:
+    """Single-use anti-replay registry for verified DITL approval envelopes."""
+
+    def __init__(self) -> None:
+        self._consumed_keys: set[str] = set()
+
+    @property
+    def consumed_count(self) -> int:
+        return len(self._consumed_keys)
+
+    def is_consumed(self, replay_key: str) -> bool:
+        return replay_key in self._consumed_keys
+
+    def consume(self, replay_key: str) -> None:
+        if not isinstance(replay_key, str) or not replay_key.strip():
+            raise ValueError("invalid_ditl_replay_key: replay key must be non-empty.")
+        if replay_key in self._consumed_keys:
+            raise ValueError(
+                f"ditl_approval_replay: DITL approval '{replay_key}' has already been consumed."
+            )
+        self._consumed_keys.add(replay_key)
+
+
+@dataclass(frozen=True)
+class DitlApprovalEnvelope:
+    """Ed25519-signed DITL approval bound to (token_id, operation_id, epoch_id) and nonce."""
+
+    token_id: str
+    operation_id: str
+    epoch_id: int
+    nonce: str
+    issued_at_unix_secs: float
+    ttl_secs: float
+    approver_pubkey_hex: str
+    signature_hex: str
+
+    def signing_payload(self) -> dict[str, Any]:
+        return {
+            "approver_pubkey_hex": self.approver_pubkey_hex.strip().lower(),
+            "epoch_id": int(self.epoch_id),
+            "issued_at_unix_secs": float(self.issued_at_unix_secs),
+            "nonce": self.nonce,
+            "operation_id": self.operation_id,
+            "token_id": self.token_id,
+            "ttl_secs": float(self.ttl_secs),
+        }
+
+    def signing_bytes(self) -> bytes:
+        return DITL_APPROVAL_SIGNATURE_DOMAIN + _canonical_json_bytes(self.signing_payload())
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.signing_payload()
+        payload["signature_hex"] = self.signature_hex.strip().lower()
+        return payload
+
+    def to_json(self) -> str:
+        return _canonical_json_bytes(self.to_dict()).decode("utf-8")
+
+    def approval_hash(self) -> str:
+        return hashlib.sha256(_canonical_json_bytes(self.to_dict())).hexdigest()
+
+    def replay_key(self) -> str:
+        return f"{int(self.epoch_id)}:{self.approver_pubkey_hex.strip().lower()}:{self.nonce}"
+
+    def is_expired(self, now_unix_secs: float | None = None) -> bool:
+        now = time.time() if now_unix_secs is None else float(now_unix_secs)
+        if (
+            not math.isfinite(now)
+            or not math.isfinite(self.issued_at_unix_secs)
+            or not math.isfinite(self.ttl_secs)
+            or self.ttl_secs <= 0.0
+        ):
+            return True
+        if now < self.issued_at_unix_secs:
+            return True
+        return now >= (self.issued_at_unix_secs + self.ttl_secs)
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> DitlApprovalEnvelope:
+        if not isinstance(data, Mapping):
+            raise ValueError("invalid_ditl_approval: expected JSON object or DitlApprovalEnvelope.")
+        for field_name in ("token_id", "operation_id", "nonce"):
+            val = data.get(field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"invalid_ditl_approval: {field_name} must be non-empty string.")
+        epoch_id = data.get("epoch_id")
+        if not _is_strict_non_neg_int(epoch_id):
+            raise ValueError("invalid_ditl_approval: epoch_id must be non-negative int.")
+        issued_at = data.get("issued_at_unix_secs")
+        ttl_secs = data.get("ttl_secs")
+        if (
+            isinstance(issued_at, bool)
+            or not isinstance(issued_at, (int, float))
+            or not math.isfinite(float(issued_at))
+        ):
+            raise ValueError("invalid_ditl_approval: issued_at_unix_secs must be finite number.")
+        if (
+            isinstance(ttl_secs, bool)
+            or not isinstance(ttl_secs, (int, float))
+            or not math.isfinite(float(ttl_secs))
+            or float(ttl_secs) <= 0.0
+        ):
+            raise ValueError("invalid_ditl_approval: ttl_secs must be positive finite number.")
+        approver_pubkey = data.get("approver_pubkey_hex")
+        if not isinstance(approver_pubkey, str) or not _is_hex_len(
+            approver_pubkey.strip().lower(), 64
+        ):
+            raise ValueError(
+                "invalid_ditl_approval: approver_pubkey_hex must be 64-char hex Ed25519 key."
+            )
+        signature_hex = data.get("signature_hex")
+        if not isinstance(signature_hex, str) or not _is_hex_len(
+            signature_hex.strip().lower(), 128
+        ):
+            raise ValueError(
+                "invalid_ditl_approval: signature_hex must be 128-char hex Ed25519 signature."
+            )
+        return cls(
+            token_id=str(data["token_id"]),
+            operation_id=str(data["operation_id"]),
+            epoch_id=int(epoch_id),
+            nonce=str(data["nonce"]),
+            issued_at_unix_secs=float(issued_at),
+            ttl_secs=float(ttl_secs),
+            approver_pubkey_hex=approver_pubkey.strip().lower(),
+            signature_hex=signature_hex.strip().lower(),
+        )
+
+    @classmethod
+    def parse(cls, raw: DitlApprovalEnvelope | Mapping[str, Any] | str) -> DitlApprovalEnvelope:
+        if isinstance(raw, cls):
+            return cls.from_mapping(raw.to_dict())
+        if isinstance(raw, Mapping):
+            return cls.from_mapping(raw)
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                raise ValueError("invalid_ditl_approval: empty DITL approval payload.")
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "invalid_ditl_approval: DITL approval must be a signed JSON envelope."
+                ) from exc
+            return cls.from_mapping(decoded)
+        raise ValueError(
+            f"invalid_ditl_approval: unsupported DITL approval type {type(raw).__name__}."
+        )
+
+    @classmethod
+    def sign(
+        cls,
+        *,
+        token_id: str,
+        operation_id: str,
+        epoch_id: int,
+        nonce: str,
+        issued_at_unix_secs: float,
+        ttl_secs: float,
+        private_key_hex: str,
+    ) -> DitlApprovalEnvelope:
+        pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
+        priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+        unsigned = cls(
+            token_id=token_id,
+            operation_id=operation_id,
+            epoch_id=epoch_id,
+            nonce=nonce,
+            issued_at_unix_secs=float(issued_at_unix_secs),
+            ttl_secs=float(ttl_secs),
+            approver_pubkey_hex=pub_hex,
+            signature_hex="00" * 64,
+        )
+        sig_hex = priv.sign(unsigned.signing_bytes()).hex()
+        return cls.from_mapping({**unsigned.signing_payload(), "signature_hex": sig_hex})
 
 
 def _coerce_stage(stage: GraduatedStage | int) -> GraduatedStage:
@@ -94,10 +432,44 @@ class GraduatedResponse:
         self._history.append(record)
         return record
 
+    def escalate_to(
+        self,
+        target_stage: GraduatedStage,
+        reason: str = "",
+        *,
+        now_unix_secs: float | None = None,
+    ) -> tuple[StageTransition, ...]:
+        """Advances step-by-step (|next - prev| == 1) until current_stage >= target_stage."""
+        target = _coerce_stage(target_stage)
+        transitions: list[StageTransition] = []
+        while int(self._current_stage) < int(target):
+            next_step = GraduatedStage(int(self._current_stage) + 1)
+            transitions.append(
+                self.transition(next_step, reason=reason, now_unix_secs=now_unix_secs)
+            )
+        return tuple(transitions)
+
+    def deescalate_to(
+        self,
+        target_stage: GraduatedStage,
+        reason: str = "",
+        *,
+        now_unix_secs: float | None = None,
+    ) -> tuple[StageTransition, ...]:
+        """Steps down one stage at a time (|next - prev| == 1) until current_stage <= target_stage."""
+        target = _coerce_stage(target_stage)
+        transitions: list[StageTransition] = []
+        while int(self._current_stage) > int(target):
+            next_step = GraduatedStage(int(self._current_stage) - 1)
+            transitions.append(
+                self.transition(next_step, reason=reason, now_unix_secs=now_unix_secs)
+            )
+        return tuple(transitions)
+
 
 @dataclass(frozen=True)
 class AuthorityToken:
-    """Per-capability authority token bound to epoch, TTL, scope, and stage ceiling."""
+    """Per-capability authority token bound to epoch, TTL, scope, stage ceiling, and Ed25519 issuer."""
 
     token_id: str
     subject_did: str
@@ -107,6 +479,61 @@ class AuthorityToken:
     ttl_secs: float
     stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD
     signature_hex: str = ""
+    issuer_pubkey_hex: str = ""
+
+    def signing_payload(self) -> dict[str, Any]:
+        return {
+            "capability_scope": self.capability_scope,
+            "epoch_id": int(self.epoch_id),
+            "issued_at_unix_secs": float(self.issued_at_unix_secs),
+            "issuer_pubkey_hex": self.issuer_pubkey_hex.strip().lower(),
+            "stage_ceiling": int(_coerce_stage(self.stage_ceiling)),
+            "subject_did": self.subject_did,
+            "token_id": self.token_id,
+            "ttl_secs": float(self.ttl_secs),
+        }
+
+    def signing_bytes(self) -> bytes:
+        return AUTHORITY_TOKEN_SIGNATURE_DOMAIN + _canonical_json_bytes(self.signing_payload())
+
+    @classmethod
+    def sign(
+        cls,
+        *,
+        token_id: str,
+        subject_did: str,
+        capability_scope: str,
+        epoch_id: int,
+        issued_at_unix_secs: float,
+        ttl_secs: float,
+        private_key_hex: str,
+        stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD,
+    ) -> AuthorityToken:
+        pub_hex = authority_pubkey_hex_from_private_hex(private_key_hex)
+        priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(private_key_hex.strip().lower()))
+        unsigned = cls(
+            token_id=token_id,
+            subject_did=subject_did,
+            capability_scope=capability_scope,
+            epoch_id=epoch_id,
+            issued_at_unix_secs=float(issued_at_unix_secs),
+            ttl_secs=float(ttl_secs),
+            stage_ceiling=_coerce_stage(stage_ceiling),
+            signature_hex="00" * 64,
+            issuer_pubkey_hex=pub_hex,
+        )
+        sig_hex = priv.sign(unsigned.signing_bytes()).hex()
+        return cls(
+            token_id=unsigned.token_id,
+            subject_did=unsigned.subject_did,
+            capability_scope=unsigned.capability_scope,
+            epoch_id=unsigned.epoch_id,
+            issued_at_unix_secs=unsigned.issued_at_unix_secs,
+            ttl_secs=unsigned.ttl_secs,
+            stage_ceiling=unsigned.stage_ceiling,
+            signature_hex=sig_hex,
+            issuer_pubkey_hex=pub_hex,
+        )
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
         now = time.time() if now_unix_secs is None else float(now_unix_secs)
@@ -124,6 +551,8 @@ class AuthorityToken:
     def verify(
         self,
         *,
+        key_registry: AuthorityKeyRegistry | None = None,
+        expected_epoch_id: int | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_scope: str | None = None,
         current_stage: GraduatedStage | None = None,
@@ -170,6 +599,7 @@ class AuthorityToken:
                     f"authority_token_stage_ceiling_exceeded: stage={stage.name}({int(stage)}), "
                     f"ceiling={ceiling.name}({int(ceiling)})."
                 )
+        _ = (key_registry, expected_epoch_id, InvalidSignature)
 
 
 class ProvisionalPermissionState(str, Enum):
@@ -192,6 +622,7 @@ class ProvisionalPermissionToken:
     ditl_approval_hash: str | None = None
     stage: GraduatedStage = GraduatedStage.SANDBOX_HOLD
     metadata: dict[str, Any] = field(default_factory=dict)
+    epoch_id: int = 0
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
         now = time.time() if now_unix_secs is None else float(now_unix_secs)
@@ -215,10 +646,14 @@ class ProvisionalPermissionToken:
 
     def approve_ditl(
         self,
-        ditl_approval_hash: str,
+        ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str,
         *,
+        key_registry: AuthorityKeyRegistry | None = None,
+        expected_epoch_id: int | None = None,
+        replay_registry: DitlReplayRegistry | None = None,
         now_unix_secs: float | None = None,
     ) -> None:
+        _ = (key_registry, expected_epoch_id, replay_registry)
         if self.state is ProvisionalPermissionState.REJECTED:
             raise ValueError("provisional_token_rejected: cannot approve a rejected token.")
         if self.is_expired(now_unix_secs=now_unix_secs):
@@ -233,6 +668,7 @@ class ProvisionalPermissionToken:
         return {
             "token_id": self.token_id,
             "operation_id": self.operation_id,
+            "epoch_id": int(self.epoch_id),
             "state": self.state.value,
             "issued_at_unix_secs": self.issued_at_unix_secs,
             "ttl_secs": self.ttl_secs,

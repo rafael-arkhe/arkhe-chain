@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -10,8 +10,11 @@ from typing import Any
 from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
 from .graduated_response import (
+    AuthorityKeyRegistry,
     AuthorityToken,
     AuthorityTokenError,
+    DitlApprovalEnvelope,
+    DitlReplayRegistry,
     GraduatedResponse,
     GraduatedStage,
     ProvisionalPermissionState,
@@ -171,6 +174,10 @@ class MetacognitiveGate:
         trajectory_evaluator: TrajectoryEvaluator,
         *,
         initial_stage: GraduatedStage = GraduatedStage.NOMINAL,
+        authority_key_registry: AuthorityKeyRegistry | None = None,
+        active_epoch_id: int = 0,
+        ditl_replay_registry: DitlReplayRegistry | None = None,
+        require_authority_token: bool = True,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -178,10 +185,19 @@ class MetacognitiveGate:
             raise ValueError("rollback_manager must not be None.")
         if trajectory_evaluator is None:
             raise ValueError("trajectory_evaluator must not be None.")
+        if isinstance(active_epoch_id, bool) or not isinstance(active_epoch_id, int) or active_epoch_id < 0:
+            raise ValueError(f"active_epoch_id must be non-negative int, got {active_epoch_id!r}.")
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
         self.graduated_response = GraduatedResponse(initial_stage)
+        self.authority_key_registry: AuthorityKeyRegistry | None = authority_key_registry
+        self.active_epoch_id: int = active_epoch_id
+        self.ditl_replay_registry: DitlReplayRegistry = (
+            ditl_replay_registry if ditl_replay_registry is not None else DitlReplayRegistry()
+        )
+        self.require_authority_token: bool = bool(require_authority_token)
+        self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
 
     def _try_rollback(
         self,
@@ -222,7 +238,7 @@ class MetacognitiveGate:
         authority_token: AuthorityToken | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
-        ditl_approval_hash: str | None = None,
+        ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
         """Shared fail-closed L4 gate evaluation without rolling back.
@@ -643,7 +659,7 @@ class MetacognitiveGate:
         authority_token: AuthorityToken | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
-        ditl_approval_hash: str | None = None,
+        ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
