@@ -9,14 +9,11 @@ use ark_relations::lc;
 use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable};
 use ark_serialize::CanonicalSerialize;
 use ark_snark::SNARK;
-use num_bigint::BigUint;
-use num_traits::{One, Zero};
 use proof_scheme_router::stark_air::{ArkheStarkAir, ArkheStarkPublicInputs};
 use proof_scheme_router::verifiers::derive_co_attestation_report_data;
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use serde_json::json;
-use sha3::{Digest as KeccakDigest, Keccak256};
 use winter_air::{BatchingMethod, FieldExtension, PartitionOptions, ProofOptions};
 use winter_crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree};
 use winter_math::{fields::f128::BaseElement, FieldElement, StarkField};
@@ -206,430 +203,6 @@ fn bn_g2_eip197(p: &BnG2) -> [[String; 2]; 2] {
     ]
 }
 
-// ============================================================================
-// EVM Stark-Prime FRI STARK Prover (matches PqStarkVerifierAdapter.sol)
-// ============================================================================
-
-fn stark_p() -> BigUint {
-    BigUint::parse_bytes(
-        b"0800000000000011000000000000000000000000000000000000000000000001",
-        16,
-    )
-    .unwrap()
-}
-
-fn f_add(a: &BigUint, b: &BigUint, p: &BigUint) -> BigUint {
-    (a + b) % p
-}
-
-fn f_sub(a: &BigUint, b: &BigUint, p: &BigUint) -> BigUint {
-    if a >= b {
-        (a - b) % p
-    } else {
-        (p - ((b - a) % p)) % p
-    }
-}
-
-fn f_mul(a: &BigUint, b: &BigUint, p: &BigUint) -> BigUint {
-    (a * b) % p
-}
-
-fn f_pow(base: &BigUint, exp: &BigUint, p: &BigUint) -> BigUint {
-    base.modpow(exp, p)
-}
-
-fn f_inv(a: &BigUint, p: &BigUint) -> BigUint {
-    assert!(!a.is_zero(), "inversion of zero");
-    let exp = p - BigUint::from(2u32);
-    a.modpow(&exp, p)
-}
-
-fn biguint_to_be32(x: &BigUint) -> [u8; 32] {
-    let bytes = x.to_bytes_be();
-    let mut out = [0u8; 32];
-    let offset = 32usize.saturating_sub(bytes.len());
-    out[offset..].copy_from_slice(&bytes[bytes.len().saturating_sub(32)..]);
-    out
-}
-
-fn keccak256(data: &[u8]) -> [u8; 32] {
-    let mut h = Keccak256::new();
-    h.update(data);
-    let res = h.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&res);
-    out
-}
-
-fn keccak_words(words: &[[u8; 32]]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(words.len() * 32);
-    for w in words {
-        buf.extend_from_slice(w);
-    }
-    keccak256(&buf)
-}
-
-fn u64_to_be32(v: u64) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[24..32].copy_from_slice(&v.to_be_bytes());
-    out
-}
-
-fn str_to_bytes32(s: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let b = s.as_bytes();
-    out[..b.len()].copy_from_slice(b);
-    out
-}
-
-fn eval_poly(coeffs: &[BigUint], x: &BigUint, p: &BigUint) -> BigUint {
-    let mut acc = BigUint::zero();
-    for c in coeffs.iter().rev() {
-        acc = f_add(&f_mul(&acc, x, p), c, p);
-    }
-    acc
-}
-
-/// Lagrange interpolation on a power-of-2 multiplicative subgroup {omega^i}.
-fn interpolate_subgroup(evals: &[BigUint], omega: &BigUint, p: &BigUint) -> Vec<BigUint> {
-    let n = evals.len();
-    let inv_n = f_inv(&BigUint::from(n as u64), p);
-    let inv_omega = f_inv(omega, p);
-    let mut coeffs = vec![BigUint::zero(); n];
-    for (k, coeff) in coeffs.iter_mut().enumerate() {
-        let mut sum = BigUint::zero();
-        let w_neg_k = f_pow(&inv_omega, &BigUint::from(k as u64), p);
-        let mut w_pow = BigUint::one();
-        for e in evals.iter() {
-            sum = f_add(&sum, &f_mul(e, &w_pow, p), p);
-            w_pow = f_mul(&w_pow, &w_neg_k, p);
-        }
-        *coeff = f_mul(&sum, &inv_n, p);
-    }
-    coeffs
-}
-
-/// Positional Merkle tree (index bit 0 = left/right).
-fn build_merkle(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
-    assert!(leaves.len().is_power_of_two());
-    let mut layers = vec![leaves.to_vec()];
-    while layers.last().unwrap().len() > 1 {
-        let prev = layers.last().unwrap();
-        let mut next = Vec::with_capacity(prev.len() / 2);
-        for i in (0..prev.len()).step_by(2) {
-            next.push(keccak_words(&[prev[i], prev[i + 1]]));
-        }
-        layers.push(next);
-    }
-    layers
-}
-
-fn merkle_proof(layers: &[Vec<[u8; 32]>], mut idx: usize) -> Vec<[u8; 32]> {
-    let mut branch = Vec::with_capacity(layers.len() - 1);
-    for layer in &layers[..layers.len() - 1] {
-        let sib = idx ^ 1;
-        branch.push(layer[sib]);
-        idx >>= 1;
-    }
-    branch
-}
-
-type EvmStarkQueryOpening = (
-    [u8; 32],
-    Vec<[u8; 32]>,
-    [u8; 32],
-    Vec<[u8; 32]>,
-    Vec<[u8; 32]>,
-    Vec<Vec<[u8; 32]>>,
-);
-
-struct EvmStarkProofData {
-    image_id: [u8; 32],
-    final_state: [u8; 32],
-    trace_root: [u8; 32],
-    comp_root: [u8; 32],
-    ood_trace_z: [u8; 32],
-    ood_trace_gz: [u8; 32],
-    ood_comp_z: [u8; 32],
-    fri_roots: Vec<[u8; 32]>,
-    final_poly: Vec<[u8; 32]>,
-    queries: Vec<EvmStarkQueryOpening>,
-}
-
-fn prove_evm_stark(
-    image_id: [u8; 32],
-    public_input_0: [u8; 32],
-    public_input_1: [u8; 32],
-    trace_length: usize,
-    blowup_factor: usize,
-    num_fri_layers: usize,
-    num_queries: usize,
-) -> EvmStarkProofData {
-    let p = stark_p();
-    let gen = BigUint::from(3u32);
-    let p_minus_1 = &p - BigUint::one();
-    let omega = f_pow(&gen, &(&p_minus_1 / BigUint::from(trace_length as u64)), &p);
-    let domain_size = trace_length * blowup_factor;
-    let eta = f_pow(&gen, &(&p_minus_1 / BigUint::from(domain_size as u64)), &p);
-    let last_step_pt = f_pow(&omega, &BigUint::from((trace_length - 1) as u64), &p);
-    let inv_2 = f_inv(&BigUint::from(2u32), &p);
-
-    let x0 = BigUint::from_bytes_be(&public_input_0) % &p;
-    let c_step = BigUint::from_bytes_be(&public_input_1) % &p;
-    let k_img = BigUint::from_bytes_be(&image_id) % &p;
-
-    // 1. Execution trace
-    let mut trace = Vec::with_capacity(trace_length);
-    let mut s = x0.clone();
-    trace.push(s.clone());
-    for _ in 1..trace_length {
-        let s2 = f_mul(&s, &s, &p);
-        let s3 = f_mul(&s2, &s, &p);
-        let cs = f_mul(&c_step, &s, &p);
-        s = f_add(&f_add(&s3, &cs, &p), &k_img, &p);
-        trace.push(s.clone());
-    }
-    let final_state = trace[trace_length - 1].clone();
-
-    // 2. Interpolate trace polynomial T(x) and evaluate over LDE domain D = {3 * eta^j}
-    let trace_poly = interpolate_subgroup(&trace, &omega, &p);
-    let mut domain_pts = Vec::with_capacity(domain_size);
-    let mut cur_x = gen.clone();
-    for _ in 0..domain_size {
-        domain_pts.push(cur_x.clone());
-        cur_x = f_mul(&cur_x, &eta, &p);
-    }
-
-    let trace_lde: Vec<BigUint> = domain_pts
-        .iter()
-        .map(|x| eval_poly(&trace_poly, x, &p))
-        .collect();
-    let trace_leaves: Vec<[u8; 32]> = trace_lde
-        .iter()
-        .map(|v| keccak256(&biguint_to_be32(v)))
-        .collect();
-    let trace_tree = build_merkle(&trace_leaves);
-    let trace_root = trace_tree.last().unwrap()[0];
-
-    // 3. Fiat-Shamir: alpha0, alpha1, alpha2
-    let domain_tag = keccak256(b"ARKHE-PQ-STARK-HASH-V1");
-    let mut transcript = keccak_words(&[
-        domain_tag,
-        image_id,
-        biguint_to_be32(&x0),
-        biguint_to_be32(&c_step),
-        biguint_to_be32(&final_state),
-        u64_to_be32(trace_length as u64),
-        u64_to_be32(blowup_factor as u64),
-        trace_root,
-    ]);
-    let alpha0 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(0)])) % &p;
-    let alpha1 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(1)])) % &p;
-    let alpha2 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(2)])) % &p;
-
-    // 4. Composition polynomial H(x) over LDE domain D
-    let eval_comp = |x: &BigUint| -> BigUint {
-        let tx = eval_poly(&trace_poly, x, &p);
-        let twx = eval_poly(&trace_poly, &f_mul(&omega, x, &p), &p);
-        let b0 = f_mul(
-            &f_sub(&tx, &x0, &p),
-            &f_inv(&f_sub(x, &BigUint::one(), &p), &p),
-            &p,
-        );
-        let x_minus_last = f_sub(x, &last_step_pt, &p);
-        let b1 = f_mul(&f_sub(&tx, &final_state, &p), &f_inv(&x_minus_last, &p), &p);
-        let tx3 = f_mul(&f_mul(&tx, &tx, &p), &tx, &p);
-        let expected_next = f_add(&f_add(&tx3, &f_mul(&c_step, &tx, &p), &p), &k_img, &p);
-        let trans = f_sub(&twx, &expected_next, &p);
-        let x_pow_n = f_pow(x, &BigUint::from(trace_length as u64), &p);
-        let q_trans = f_mul(
-            &f_mul(&trans, &x_minus_last, &p),
-            &f_inv(&f_sub(&x_pow_n, &BigUint::one(), &p), &p),
-            &p,
-        );
-        f_add(
-            &f_add(&f_mul(&alpha0, &b0, &p), &f_mul(&alpha1, &b1, &p), &p),
-            &f_mul(&alpha2, &q_trans, &p),
-            &p,
-        )
-    };
-
-    let comp_lde: Vec<BigUint> = domain_pts.iter().map(eval_comp).collect();
-    let comp_leaves: Vec<[u8; 32]> = comp_lde
-        .iter()
-        .map(|v| keccak256(&biguint_to_be32(v)))
-        .collect();
-    let comp_tree = build_merkle(&comp_leaves);
-    let comp_root = comp_tree.last().unwrap()[0];
-
-    // 5. OOD point z and evaluations
-    transcript = keccak_words(&[transcript, comp_root]);
-    let z = BigUint::from_bytes_be(&keccak_words(&[transcript, str_to_bytes32("OOD_Z")])) % &p;
-    let wz = f_mul(&omega, &z, &p);
-    let ood_trace_z = eval_poly(&trace_poly, &z, &p);
-    let ood_trace_gz = eval_poly(&trace_poly, &wz, &p);
-    let ood_comp_z = eval_comp(&z);
-
-    // 6. DEEP polynomial f_0(x) over LDE domain D
-    transcript = keccak_words(&[
-        transcript,
-        biguint_to_be32(&ood_trace_z),
-        biguint_to_be32(&ood_trace_gz),
-        biguint_to_be32(&ood_comp_z),
-    ]);
-    let gamma0 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(10)])) % &p;
-    let gamma1 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(11)])) % &p;
-    let gamma2 = BigUint::from_bytes_be(&keccak_words(&[transcript, u64_to_be32(12)])) % &p;
-
-    let mut cur_evals: Vec<BigUint> = (0..domain_size)
-        .map(|i| {
-            let x = &domain_pts[i];
-            let inv_xz = f_inv(&f_sub(x, &z, &p), &p);
-            let inv_xwz = f_inv(&f_sub(x, &wz, &p), &p);
-            let d0 = f_mul(&f_sub(&trace_lde[i], &ood_trace_z, &p), &inv_xz, &p);
-            let d1 = f_mul(&f_sub(&trace_lde[i], &ood_trace_gz, &p), &inv_xwz, &p);
-            let d2 = f_mul(&f_sub(&comp_lde[i], &ood_comp_z, &p), &inv_xz, &p);
-            f_add(
-                &f_add(&f_mul(&gamma0, &d0, &p), &f_mul(&gamma1, &d1, &p), &p),
-                &f_mul(&gamma2, &d2, &p),
-                &p,
-            )
-        })
-        .collect();
-
-    // 7. FRI folding layers
-    let mut cur_domain = domain_pts.clone();
-    let mut fri_layers_evals: Vec<Vec<BigUint>> = Vec::with_capacity(num_fri_layers);
-    let mut fri_trees: Vec<Vec<Vec<[u8; 32]>>> = Vec::with_capacity(num_fri_layers);
-    let mut fri_roots: Vec<[u8; 32]> = Vec::with_capacity(num_fri_layers);
-
-    for l in 0..num_fri_layers {
-        let half = cur_evals.len() / 2;
-        let pair_leaves: Vec<[u8; 32]> = (0..half)
-            .map(|i| {
-                keccak_words(&[
-                    biguint_to_be32(&cur_evals[i]),
-                    biguint_to_be32(&cur_evals[i + half]),
-                ])
-            })
-            .collect();
-        let tree = build_merkle(&pair_leaves);
-        let root = tree.last().unwrap()[0];
-
-        transcript = keccak_words(&[transcript, root]);
-        let beta = BigUint::from_bytes_be(&keccak_words(&[
-            transcript,
-            str_to_bytes32("FRI_BETA"),
-            u64_to_be32(l as u64),
-        ])) % &p;
-
-        fri_layers_evals.push(cur_evals.clone());
-        fri_trees.push(tree);
-        fri_roots.push(root);
-
-        let mut next_evals = Vec::with_capacity(half);
-        let mut next_domain = Vec::with_capacity(half);
-        for i in 0..half {
-            let f_pos = &cur_evals[i];
-            let f_neg = &cur_evals[i + half];
-            let x = &cur_domain[i];
-            let even = f_mul(&f_add(f_pos, f_neg, &p), &inv_2, &p);
-            let odd = f_mul(
-                &f_mul(&f_sub(f_pos, f_neg, &p), &inv_2, &p),
-                &f_inv(x, &p),
-                &p,
-            );
-            next_evals.push(f_add(&even, &f_mul(&beta, &odd, &p), &p));
-            next_domain.push(f_mul(x, x, &p));
-        }
-        cur_evals = next_evals;
-        cur_domain = next_domain;
-    }
-
-    // 8. Interpolate final low-degree remainder polynomial on coset {offset_final * eta_final^j}
-    let final_domain_size = cur_evals.len();
-    let offset_final = cur_domain[0].clone();
-    let inv_offset_final = f_inv(&offset_final, &p);
-    let eta_final = f_mul(&cur_domain[1], &inv_offset_final, &p);
-    let mut shifted_coeffs = interpolate_subgroup(&cur_evals, &eta_final, &p);
-    // Unshift: P(x) = sum c_k * (x / offset_final)^k
-    let mut inv_off_pow = BigUint::one();
-    for c in shifted_coeffs.iter_mut() {
-        *c = f_mul(c, &inv_off_pow, &p);
-        inv_off_pow = f_mul(&inv_off_pow, &inv_offset_final, &p);
-    }
-    // Trim trailing zero coefficients (keeping at least 1)
-    while shifted_coeffs.len() > 1 && shifted_coeffs.last().unwrap().is_zero() {
-        shifted_coeffs.pop();
-    }
-    let max_final_poly_len = (2 * trace_length) >> num_fri_layers;
-    assert!(max_final_poly_len > 0 && max_final_poly_len < final_domain_size);
-    assert!(shifted_coeffs.len() <= max_final_poly_len);
-    let final_poly: Vec<[u8; 32]> = shifted_coeffs.iter().map(biguint_to_be32).collect();
-
-    let final_poly_hash = keccak_words(&final_poly);
-    transcript = keccak_words(&[transcript, final_poly_hash]);
-
-    // 9. Open queries
-    let mut queries = Vec::with_capacity(num_queries);
-    for q in 0..num_queries {
-        let idx_big = BigUint::from_bytes_be(&keccak_words(&[
-            transcript,
-            str_to_bytes32("QUERY"),
-            u64_to_be32(q as u64),
-        ]));
-        let idx = (idx_big % BigUint::from(domain_size as u64))
-            .to_u64_digits()
-            .first()
-            .copied()
-            .unwrap_or(0) as usize;
-
-        let trace_val = biguint_to_be32(&trace_lde[idx]);
-        let trace_branch = merkle_proof(&trace_tree, idx);
-        let comp_val = biguint_to_be32(&comp_lde[idx]);
-        let comp_branch = merkle_proof(&comp_tree, idx);
-
-        let mut cur_idx = idx;
-        let mut cur_size = domain_size;
-        let mut fri_sibling_vals = Vec::with_capacity(num_fri_layers);
-        let mut fri_branches = Vec::with_capacity(num_fri_layers);
-        for l in 0..num_fri_layers {
-            let half = cur_size / 2;
-            let pair_idx = cur_idx % half;
-            let sib_idx = if cur_idx < half {
-                cur_idx + half
-            } else {
-                cur_idx - half
-            };
-            fri_sibling_vals.push(biguint_to_be32(&fri_layers_evals[l][sib_idx]));
-            fri_branches.push(merkle_proof(&fri_trees[l], pair_idx));
-            cur_idx = pair_idx;
-            cur_size = half;
-        }
-        queries.push((
-            trace_val,
-            trace_branch,
-            comp_val,
-            comp_branch,
-            fri_sibling_vals,
-            fri_branches,
-        ));
-    }
-
-    EvmStarkProofData {
-        image_id,
-        final_state: biguint_to_be32(&final_state),
-        trace_root,
-        comp_root,
-        ood_trace_z: biguint_to_be32(&ood_trace_z),
-        ood_trace_gz: biguint_to_be32(&ood_trace_gz),
-        ood_comp_z: biguint_to_be32(&ood_comp_z),
-        fri_roots,
-        final_poly,
-        queries,
-    }
-}
-
 fn main() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -767,9 +340,6 @@ fn main() {
     let pq_tee_rd =
         derive_co_attestation_report_data("PROOF_SCHEME_PQ_STARK_HASH", &action_digest, &pq_digest);
 
-    // 4. EVM PQ STARK real Stark-prime FRI STARK proof (N=16, B=16, L=4, Q=32 -> 96 bits)
-    let evm_stark = prove_evm_stark(pq_image_id, pq_x0, pq_x1, 16, 16, 4, 32);
-
     // Write circuits/schemes/bls12_381_groth16.json
     let bls_scheme = json!({
         "schema_version": 2,
@@ -810,13 +380,13 @@ fn main() {
         "proof_scheme_id": "PROOF_SCHEME_PQ_STARK_HASH",
         "primitive": "hash-based-fri-stark",
         "circuit": "ArkheStarkAir(s_{i+1} = s_i^3 + c*s_i + k_img)",
-        "security_bits_estimate": 96,
+        "security_bits_estimate": 127,
         "post_quantum": true,
         "image_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
         "status": "ACTIVE",
         "requires_tee_co_attestation": true,
         "air_parameters": {
-            "cosmwasm_winterfell": {
+            "winterfell": {
                 "field": "f128 (2^128 - 45*2^40 + 1)",
                 "hash_fn": "BLAKE3-256",
                 "trace_length": 64,
@@ -826,22 +396,14 @@ fn main() {
                 "fri_folding_factor": 4,
                 "fri_remainder_max_degree": 31,
                 "min_security_bits": 127
-            },
-            "evm_stark_prime": {
-                "field": "stark251 (2^251 + 17*2^192 + 1)",
-                "hash_fn": "Keccak-256",
-                "trace_length": 16,
-                "blowup_factor": 16,
-                "min_fri_layers": 4,
-                "min_queries": 32,
-                "min_security_bits": 96
             }
         },
         "target_runtime": {
             "evm_adapter": "PqStarkVerifierAdapter",
+            "evm_external_verifier": "winter-verifier-0.13-stylus",
             "cosmwasm_backend": "winter-verifier-0.13",
-            "min_fri_layers": 4,
-            "gas_envelope": 2200000
+            "min_security_bits": 96,
+            "gas_envelope": 650000
         },
         "deprecation_reason_code": "REJECTED_DEPRECATED_PROOF_SCHEME"
     });
@@ -855,7 +417,7 @@ fn main() {
     let vectors = json!({
         "schema_version": 2,
         "domain": "ARKHE-TEE-COATTEST-V1",
-        "description": "Vetores determinísticos reais gerados por provadores Groth16 (BN254/BLS12-381) e STARK FRI (Winterfell/Stark251) com co-atestação TEE WAVS/SGX.",
+        "description": "Vetores determinísticos reais gerados por provadores Groth16 (BN254/BLS12-381) e STARK FRI (Winterfell) com co-atestação TEE WAVS/SGX.",
         "vectors": [
             {
                 "id": "VEC-BN254-001",
@@ -907,25 +469,6 @@ fn main() {
                 "proof_bytes_hex": to_hex(&pq_cw_envelope),
                 "proof_digest_blake3_hex": to_hex(&pq_digest),
                 "expected_tee_report_data_hex": to_hex(&pq_tee_rd),
-                "evm_stark_proof": {
-                    "image_id": format!("0x{}", to_hex(&evm_stark.image_id)),
-                    "final_state": format!("0x{}", to_hex(&evm_stark.final_state)),
-                    "trace_root": format!("0x{}", to_hex(&evm_stark.trace_root)),
-                    "comp_root": format!("0x{}", to_hex(&evm_stark.comp_root)),
-                    "ood_trace_z": format!("0x{}", to_hex(&evm_stark.ood_trace_z)),
-                    "ood_trace_gz": format!("0x{}", to_hex(&evm_stark.ood_trace_gz)),
-                    "ood_comp_z": format!("0x{}", to_hex(&evm_stark.ood_comp_z)),
-                    "fri_roots": evm_stark.fri_roots.iter().map(|r| format!("0x{}", to_hex(r))).collect::<Vec<_>>(),
-                    "final_poly": evm_stark.final_poly.iter().map(|c| format!("0x{}", to_hex(c))).collect::<Vec<_>>(),
-                    "queries": evm_stark.queries.iter().map(|q| json!({
-                        "trace_val": format!("0x{}", to_hex(&q.0)),
-                        "trace_branch": q.1.iter().map(|b| format!("0x{}", to_hex(b))).collect::<Vec<_>>(),
-                        "comp_val": format!("0x{}", to_hex(&q.2)),
-                        "comp_branch": q.3.iter().map(|b| format!("0x{}", to_hex(b))).collect::<Vec<_>>(),
-                        "fri_sibling_vals": q.4.iter().map(|v| format!("0x{}", to_hex(v))).collect::<Vec<_>>(),
-                        "fri_branches": q.5.iter().map(|br| br.iter().map(|b| format!("0x{}", to_hex(b))).collect::<Vec<_>>()).collect::<Vec<_>>()
-                    })).collect::<Vec<_>>()
-                },
                 "requires_tee_co_attestation": true
             }
         ]
@@ -940,9 +483,5 @@ fn main() {
     println!(
         "  CosmWasm PQ STARK envelope size: {} bytes",
         pq_cw_envelope.len()
-    );
-    println!(
-        "  EVM PQ STARK final_poly len: {}",
-        evm_stark.final_poly.len()
     );
 }

@@ -411,6 +411,9 @@ class AgenticCognitiveCycle:
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
         allow_simulation_fallback: bool = True,
+        authority_key_registry: Any | None = None,
+        active_epoch_id: int = 0,
+        require_authority_token: bool = True,
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -479,6 +482,9 @@ class AgenticCognitiveCycle:
                 interrupt_authority=self.interrupt_authority,
                 rollback_manager=self.rollback_manager,
                 trajectory_evaluator=self.trajectory_evaluator,
+                authority_key_registry=authority_key_registry,
+                active_epoch_id=active_epoch_id,
+                require_authority_token=require_authority_token,
             )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
@@ -1090,7 +1096,8 @@ class AgenticCognitiveCycle:
         requested_stage: Any | None = None,
         authority_token: Any | None = None,
         revoked_token_ids: Any | None = None,
-        ditl_approval_hash: str | None = None,
+        required_capability: str = "actuate:runtime",
+        ditl_approval_hash: Any | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -1177,6 +1184,7 @@ class AgenticCognitiveCycle:
                 requested_stage=requested_stage,
                 authority_token=authority_token,
                 revoked_token_ids=revoked_token_ids,
+                required_capability=required_capability,
                 ditl_approval_hash=ditl_approval_hash,
             )
             if not gate_decision.allowed or gate_decision.epistemic_hold:

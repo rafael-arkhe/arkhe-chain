@@ -16,8 +16,9 @@ use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
     Ed25519AuthorizationStore, EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient,
-    SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
-    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    MmapNonceJournal, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    SafetyPlaneClient, SafetyRejection, WatchdogStage, MMAP_JOURNAL_LOCKED_ERROR,
+    REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
@@ -586,6 +587,180 @@ fn seam_mcu_loopback_transport_and_ethercat_pdo_cycle() {
         .enforce(&prop, 2_500_000_000)
         .expect_err("DeEnergized deve bloquear no cliente MCU");
     assert_eq!(de_err.0, BlockedCode::BlockedSafetyViolation);
+}
+
+#[test]
+fn ethercat_aae_concurrent_open_rejects_second_executor() {
+    let db_path = temp_db_path("concurrent-lock");
+    let key = signing_key(0x61);
+    let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
+    let state_hash = digest(61);
+    let prop = make_joint_proposal(
+        JointId::LeftShoulderPitch,
+        digest_u64(7001),
+        10.0,
+        1.0,
+        0.10,
+    );
+    let tok = sign_authorization_token(
+        &key,
+        prop.proposal_hash,
+        state_hash,
+        prop.nonce,
+        prop.context_id,
+        i64::MAX,
+    );
+
+    {
+        let mut master_primary = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let executor_primary = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            EtherCatMailboxDispatcher::new(master_primary.mailbox()),
+        )
+        .unwrap();
+
+        let master_secondary = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let second_open = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            EtherCatMailboxDispatcher::new(master_secondary.mailbox()),
+        );
+        let err = match second_open {
+            Ok(_) => panic!(
+                "segunda instância concorrente de AuthorizedActionExecutor deve falhar fechado"
+            ),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains(MMAP_JOURNAL_LOCKED_ERROR),
+            "erro inesperado ao rejeitar segunda instância concorrente: {err}"
+        );
+
+        // O executor primário continua operacional enquanto o secundário foi rejeitado.
+        executor_primary
+            .disengage_kill_switch(&operator(), "validando lock exclusivo", 1_000)
+            .unwrap();
+        let dec = executor_primary.execute(&prop, &tok, state_hash, 2_000);
+        assert!(
+            dec.is_approved(),
+            "executor primário deveria aprovar: {dec:?}"
+        );
+        let report = master_primary.run_pdo_cycle().unwrap();
+        assert_eq!(report.health, RingHealth::Healthy);
+    }
+
+    // Após o encerramento do executor primário, uma nova abertura tem sucesso e bloqueia replay.
+    {
+        let master_reopened = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let executor_reopened = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            EtherCatMailboxDispatcher::new(master_reopened.mailbox()),
+        )
+        .expect("reabertura após drop do executor primário deve ter sucesso");
+        executor_reopened
+            .disengage_kill_switch(&operator(), "reabertura pós-drop", 3_000)
+            .unwrap();
+        let replay = executor_reopened.execute(&prop, &tok, state_hash, 4_000);
+        assert_eq!(replay.blocked_code(), Some(BlockedCode::BlockedReplayNonce));
+    }
+
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn ethercat_aae_journal_expansion_replays_nonces_after_restart() {
+    let db_path = temp_db_path("expansion-replay");
+    let journal_path = journal_path_for_db(&db_path);
+    let key = signing_key(0x62);
+    let limits = SafetyLimits::new(15.0, 4.0, -0.04, 0.18);
+    let state_hash = digest(62);
+
+    // Pré-cria o journal com capacidade mínima (64) para forçar expansão durante 40 ações (80 registros).
+    {
+        let _seed_journal = MmapNonceJournal::open_with_capacity(&journal_path, 64).unwrap();
+    }
+    let initial_size = std::fs::metadata(&journal_path).unwrap().len();
+
+    let total_actions = 40u64;
+    let mut actions = Vec::with_capacity(total_actions as usize);
+    for i in 0..total_actions {
+        let joint = JointId::ALL[(i as usize) % JointId::ALL.len()];
+        let prop = make_joint_proposal(joint, digest_u64(80_000 + i), 11.0, 1.5, 0.08);
+        let tok = sign_authorization_token(
+            &key,
+            prop.proposal_hash,
+            state_hash,
+            prop.nonce,
+            prop.context_id,
+            i64::MAX,
+        );
+        actions.push((prop, tok));
+    }
+
+    {
+        let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let executor = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            EtherCatMailboxDispatcher::new(master.mailbox()),
+        )
+        .unwrap();
+        executor
+            .disengage_kill_switch(&operator(), "teste de expansão de journal", 1_000)
+            .unwrap();
+
+        for (idx, (prop, tok)) in actions.iter().enumerate() {
+            let dec = executor.execute(prop, tok, state_hash, 2_000 + (idx as i64) * 10);
+            assert!(
+                dec.is_approved(),
+                "ação {idx} deveria ser aprovada durante expansão: {dec:?}"
+            );
+        }
+        let report = master.run_pdo_cycle().unwrap();
+        assert_eq!(report.health, RingHealth::Healthy);
+        // Encerra via Drop direto sem shutdown explícito para exercitar drain_pending(true).
+    }
+
+    let expanded_size = std::fs::metadata(&journal_path).unwrap().len();
+    assert!(
+        expanded_size > initial_size,
+        "journal deveria ter expandido além de {initial_size} bytes (atual: {expanded_size})"
+    );
+
+    {
+        let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+        let reopened = AuthorizedActionExecutor::open_halted(
+            &db_path,
+            McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+            Ed25519AuthorizationStore::from_signing_key(&key),
+            EtherCatMailboxDispatcher::new(master.mailbox()),
+        )
+        .expect("reabertura após expansão e Drop deve ter sucesso");
+        assert!(
+            reopened.list_uncertain().unwrap().is_empty(),
+            "todos os registros Completed drenados no Drop devem estar consolidados"
+        );
+        reopened
+            .disengage_kill_switch(&operator(), "validando replay pós-expansão", 5_000)
+            .unwrap();
+
+        for (idx, (prop, tok)) in actions.iter().enumerate() {
+            let dec = reopened.execute(prop, tok, state_hash, 6_000 + (idx as i64) * 10);
+            assert_eq!(
+                dec.blocked_code(),
+                Some(BlockedCode::BlockedReplayNonce),
+                "nonce {idx} deve permanecer bloqueado contra replay após expansão e reinício"
+            );
+        }
+    }
+
+    cleanup_db(&db_path);
 }
 
 #[test]

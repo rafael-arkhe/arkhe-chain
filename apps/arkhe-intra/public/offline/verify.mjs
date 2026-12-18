@@ -146,13 +146,50 @@ async function verifyCycleSignatures({ docId, authorId, revision, digest, signat
   return { state, valid: chainValid, details };
 }
 
+/**
+ * Verify an archived revision cycle snapshot against its signed BLAKE3 digest.
+ * Missing snapshots remain allowed for backward compatibility with legacy v2 bundles.
+ */
+export function verifyCycleSnapshot({ docId, authorId, cycle, wasm }) {
+  if (cycle?.snapshot === undefined) {
+    return { checked: false, valid: true };
+  }
+  const snapshot = cycle.snapshot;
+  if (
+    !snapshot
+    || typeof snapshot !== 'object'
+    || typeof snapshot.title !== 'string'
+    || typeof snapshot.department !== 'string'
+    || typeof snapshot.body !== 'string'
+    || !Number.isInteger(cycle?.revision)
+    || typeof cycle?.digest !== 'string'
+    || !HEX64.test(cycle.digest)
+  ) {
+    return { checked: true, valid: false };
+  }
+  const snapshotContent = JSON.stringify({
+    domain: 'arkhe-intra/document/v1',
+    id: docId,
+    revision: cycle.revision,
+    title: snapshot.title,
+    department: snapshot.department,
+    body: snapshot.body,
+    authorId,
+  });
+  return {
+    checked: true,
+    valid: wasm.blake3_hex(encode(snapshotContent)) === cycle.digest,
+  };
+}
+
 async function verifyV2(bundle, trust, wasm) {
   const doc = bundle.document;
   const content = JSON.stringify({ domain: 'arkhe-intra/document/v1', id: doc.id, revision: doc.revision, title: doc.title, department: doc.department, body: doc.body, authorId: doc.authorId });
-  const integrity = wasm.blake3_hex(encode(content)) === doc.digest;
+  const docIntegrity = wasm.blake3_hex(encode(content)) === doc.digest;
 
   const history = doc.revisionHistory === undefined ? [] : doc.revisionHistory;
   let historyValid = Array.isArray(history);
+  let allSnapshotsValid = true;
   const historyDetails = [];
   const allSignatures = [];
   let prevRevision = 0;
@@ -168,6 +205,13 @@ async function verifyV2(bundle, trust, wasm) {
         trust,
         wasm,
       });
+      const snapshotResult = verifyCycleSnapshot({
+        docId: doc.id,
+        authorId: doc.authorId,
+        cycle,
+        wasm,
+      });
+      if (!snapshotResult.valid) allSnapshotsValid = false;
       const lastSig = Array.isArray(cycle?.signatures) ? cycle.signatures.at(-1) : null;
       const rejectionMatches = Boolean(
         cycle?.outcome === 'changes_requested'
@@ -179,13 +223,21 @@ async function verifyV2(bundle, trust, wasm) {
         && cycle.rejection.at === lastSig.at,
       );
       const revisionOrdered = Number.isInteger(cycle?.revision) && cycle.revision > prevRevision && cycle.revision < doc.revision;
-      const cycleValid = revisionOrdered && cycleResult.valid && cycleResult.state === 'changes_requested' && rejectionMatches;
+      const cycleValid = revisionOrdered && cycleResult.valid && cycleResult.state === 'changes_requested' && rejectionMatches && snapshotResult.valid;
       if (!cycleValid) historyValid = false;
       if (Number.isInteger(cycle?.revision)) prevRevision = cycle.revision;
-      historyDetails.push({ revision: cycle?.revision, digest: cycle?.digest, valid: cycleValid, signatures: cycleResult.details });
+      historyDetails.push({
+        revision: cycle?.revision,
+        digest: cycle?.digest,
+        valid: cycleValid,
+        snapshotVerified: snapshotResult.checked ? snapshotResult.valid : null,
+        signatures: cycleResult.details,
+      });
       allSignatures.push(...cycleResult.details);
     }
   }
+
+  const integrity = docIntegrity && allSnapshotsValid;
 
   const current = await verifyCycleSignatures({
     docId: doc.id,

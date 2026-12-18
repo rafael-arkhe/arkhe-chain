@@ -43,11 +43,20 @@ pub const MAX_DELEGATED_TOKEN_TTL_SECS: i64 = 300;
 /// Tolerância máxima (em segundos) para `iat` no futuro por desvio de relógio.
 pub const MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS: i64 = 30;
 
+/// Alias de compatibilidade para a tolerância máxima de desvio futuro de `iat` (em segundos).
+pub const MAX_DELEGATED_TOKEN_IAT_SKEW_SECS: i64 = MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS;
+
 /// Audiência canônica exigida pelo `arkhe-runtime` nos tokens delegados.
 pub const RUNTIME_TOKEN_AUDIENCE: &str = "arkhe-runtime";
 
 /// Emissor padrão para tokens delegados emitidos via SDK.
 pub const RUNTIME_DEFAULT_ISSUER: &str = "arkhe-runtime-client";
+
+/// Escopo exigido para submissão de trabalho e handoff cognitivo.
+pub const RUNTIME_SCOPE_WORK_SUBMIT: &str = "work:submit";
+
+/// Escopo exigido para leitura de evidências, objetos canônicos e status.
+pub const RUNTIME_SCOPE_EVIDENCE_READ: &str = "evidence:read";
 
 /// Escopo padrão para chamadas ao `arkhe-runtime`.
 pub const RUNTIME_DEFAULT_SCOPE: &str = "work:submit evidence:read";
@@ -86,6 +95,15 @@ pub struct DelegatedRuntimeTokenClaims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+}
+
+impl DelegatedRuntimeTokenClaims {
+    /// Verifica se o token delega explicitamente o escopo exigido.
+    #[must_use]
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        let required = required_scope.trim();
+        !required.is_empty() && self.scope.split_whitespace().any(|s| s == required)
+    }
 }
 
 /// Assina um token delegado `v1.<base64url>.<sig>` com HMAC-SHA256.
@@ -160,12 +178,15 @@ pub fn verify_delegated_runtime_token(
         .exp
         .checked_sub(claims.iat)
         .is_some_and(|ttl| ttl > 0 && ttl <= MAX_DELEGATED_TOKEN_TTL_SECS);
+    let iat_skew_valid = now_unix
+        .checked_add(MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS)
+        .is_some_and(|max_iat| claims.iat <= max_iat);
     if claims.tenant_id.trim().is_empty()
         || claims.iss.trim().is_empty()
         || claims.jti.trim().is_empty()
         || claims.scope.split_whitespace().next().is_none()
         || claims.aud != RUNTIME_TOKEN_AUDIENCE
-        || claims.iat > now_unix.saturating_add(MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS)
+        || !iat_skew_valid
         || claims.exp <= now_unix
         || !ttl_valid
     {
@@ -600,6 +621,7 @@ impl ProposedWork {
             confidence_bps: None,
             uncertainty_note: Some("proposta submetida via arkhe-runtime-client".into()),
             execution_id: format!("client:{}", output_digest.to_hex()),
+            formal_invariant_proof: None,
         };
         Self {
             intent,
@@ -701,6 +723,8 @@ pub struct CognitionHandoffResponse {
     pub formal_verdict_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_decision: Option<String>,
 }
 
 /// Contrato canônico aceito por `POST /v1/federated/work` no `arkhe-runtime`.
@@ -1569,6 +1593,7 @@ mod tests {
                     confidence_bps: Some(9500),
                     uncertainty_note: None,
                     execution_id: "exec-1".into(),
+                    formal_invariant_proof: None,
                 },
                 telemetry_attestation: None,
                 review_decision: None,

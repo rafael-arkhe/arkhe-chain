@@ -36,13 +36,21 @@ mod cross_process_consumers {
         journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token,
         update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
         AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-        ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits,
-        SafetyPlaneClient, UnixSocketMcuServer, WatchdogStage,
+        ExecutionDecision, McuSafetyPlaneClient, McuTransport, McuTransportError,
+        SafeActuatorCommand, SafetyLimits, SafetyPlaneClient, UnixSocketMcuServer,
+        UnixSocketMcuTransport, WatchdogStage,
     };
     use arkhe_kernel::mcu_unix_transport::MAX_RPC_LINE_BYTES;
-    use arkhe_safety_mcu::DOF_COUNT as MCU_DOF_COUNT;
+    use arkhe_safety_mcu::{
+        compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
+        compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
+        x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
+        JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+        MCU_SESSION_REQ_KEY_DOMAIN,
+    };
     use arkhe_safety_transport::PeerUidPolicy;
     use ed25519_dalek::{SigningKey, VerifyingKey};
+    use sha2::{Digest as Sha2Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -300,6 +308,250 @@ mod cross_process_consumers {
         let _ = child.wait();
         let _ = std::fs::remove_file(&sock_path);
         cleanup_all(&db_path);
+    }
+
+    /// Teste consumidor cross-process `CG-1`/`CG-7`: valida três ataques reais sobre UDS contra
+    /// o processo MCU isolado:
+    /// 1. processo local sem chave privada tentando derivar `session_key` apenas com chaves públicas;
+    /// 2. adulteração de `requested_joints` após assinatura de `request_mac`;
+    /// 3. envio de ciclo rápido após `expires_at_ms` (TTL fail-closed).
+    #[test]
+    fn cg7_cross_process_uds_mcu_rejects_forged_session_tampered_joints_and_expired_ttl() {
+        let sock_path = temp_path("cg7-mcu-sec", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0x39u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x4Au8; 32]);
+        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
+        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
+
+        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
+        let mut child = Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
+                "--nocapture",
+            ])
+            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
+            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("falha ao iniciar processo MCU isolado");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket Unix 0o600 do processo MCU isolado"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let transport =
+            UnixSocketMcuTransport::new(&sock_path, Duration::from_secs(2), current_uid_policy())
+                .expect("falha ao construir transporte UDS");
+
+        // Estabelece sessão legítima via X25519 + Ed25519 com TTL de 200 ms.
+        let mut now_ns: i64 = 1_000_000;
+        let uptime_ms = transport.uptime_ms().expect("uptime_ms via UDS");
+        let client_eph_sk = [0x6Cu8; 32];
+        let client_eph_pk = x25519_public_key_from_secret(&client_eph_sk);
+        let handshake_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        let token = ProceedToken::sign(
+            &gov_sk,
+            handshake_digest,
+            [0x77u8; 32],
+            1,
+            uptime_ms,
+            uptime_ms + 200,
+        );
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: handshake_digest,
+            proceed_token: Some(token),
+        };
+        let established = transport
+            .establish_session(&frame, client_eph_pk, now_ns)
+            .expect("establish_session via UDS")
+            .expect("transporte UDS deve suportar sessão rápida");
+        assert!(established.receipt.verify(&mcu_sk.verifying_key()));
+        assert_eq!(
+            established.receipt.intent_digest,
+            compute_mcu_session_receipt_digest(
+                established.session_id,
+                &client_eph_pk,
+                &established.mcu_eph_pk,
+                established.expires_at_ms,
+            )
+        );
+
+        let observed_mcu_vk = transport
+            .mcu_verifying_key()
+            .expect("consulta de chave pública MCU via UDS");
+        let shared = x25519_shared_secret(&client_eph_sk, &established.mcu_eph_pk)
+            .expect("segredo compartilhado X25519 válido");
+        let keys = derive_mcu_session_keys(
+            &shared,
+            &gov_sk.verifying_key(),
+            &observed_mcu_vk,
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.session_id,
+            established.expires_at_ms,
+        )
+        .expect("chaves direcionais válidas");
+
+        let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
+        for (idx, joint) in requested.iter_mut().enumerate() {
+            joint.joint_index = idx as u8;
+        }
+        requested[0].torque_nm = 10.0;
+        requested[1].torque_nm = 15.0;
+        let intent_digest = [0xABu8; 32];
+
+        // Ataque 1: processo local sem chave privada tenta derivar chave apenas com entradas públicas.
+        let mut public_hasher = Sha256::new();
+        public_hasher.update(MCU_SESSION_REQ_KEY_DOMAIN);
+        public_hasher.update(gov_sk.verifying_key().as_bytes());
+        public_hasher.update(observed_mcu_vk.as_bytes());
+        public_hasher.update(client_eph_pk);
+        public_hasher.update(established.mcu_eph_pk);
+        public_hasher.update(established.session_id.to_le_bytes());
+        public_hasher.update(established.expires_at_ms.to_le_bytes());
+        let forged_public_key: [u8; 32] = public_hasher.finalize().into();
+        let forged_mac = compute_mcu_session_request_mac(
+            &forged_public_key,
+            established.session_id,
+            10,
+            &intent_digest,
+            &requested,
+        );
+        let forged_res = transport.execute_fast_actuation_cycle(
+            established.session_id,
+            10,
+            intent_digest,
+            &forged_mac,
+            &requested,
+            now_ns,
+        );
+        assert!(
+            matches!(
+                forged_res,
+                Err(McuTransportError::McuRejected(
+                    McuCommandError::InvalidProceedToken
+                ))
+            ),
+            "MAC derivado apenas com chaves públicas deve ser rejeitado: {forged_res:?}"
+        );
+
+        // Ataque 2: adulteração de requested_joints após assinatura do request_mac legítimo.
+        let valid_mac = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            11,
+            &intent_digest,
+            &requested,
+        );
+        let mut tampered_requested = requested;
+        tampered_requested[1].torque_nm = 34.0;
+        let tampered_res = transport.execute_fast_actuation_cycle(
+            established.session_id,
+            11,
+            intent_digest,
+            &valid_mac,
+            &tampered_requested,
+            now_ns,
+        );
+        assert!(
+            matches!(
+                tampered_res,
+                Err(McuTransportError::McuRejected(
+                    McuCommandError::InvalidProceedToken
+                ))
+            ),
+            "adulteração de requested_joints pós-MAC deve ser rejeitada: {tampered_res:?}"
+        );
+
+        // Execução legítima com o MAC válido deve ser aceita e verificável sob rcpt_key.
+        let (outcome, clamped) = transport
+            .execute_fast_actuation_cycle(
+                established.session_id,
+                11,
+                intent_digest,
+                &valid_mac,
+                &requested,
+                now_ns,
+            )
+            .expect("ciclo rápido legítimo via UDS")
+            .expect("resposta de ciclo rápido presente");
+        assert!(outcome.actuation_permitted);
+        assert!((clamped[0].torque_nm - 10.0).abs() < 1e-6);
+        assert_eq!(
+            outcome.receipt.mcu_signature,
+            compute_mcu_session_receipt_mac(
+                &keys.rcpt_key,
+                established.session_id,
+                &outcome.receipt,
+            )
+        );
+
+        // Ataque 3: avançar relógio monotônico do servidor além de expires_at_ms mantendo watchdog Nominal.
+        let expire_deadline = Instant::now() + Duration::from_secs(2);
+        let mut hb_seq = 100u64;
+        while transport.uptime_ms().expect("uptime durante heartbeats") < established.expires_at_ms
+        {
+            assert!(
+                Instant::now() < expire_deadline,
+                "timeout aguardando relógio monotônico da MCU ultrapassar expires_at_ms"
+            );
+            std::thread::sleep(Duration::from_millis(4));
+            now_ns += 4_000_000;
+            let hb = CanFdIntentFrame {
+                kind: CanFdCommandKind::Heartbeat,
+                sequence: hb_seq,
+                intent_digest: [0u8; 32],
+                proceed_token: None,
+            };
+            hb_seq += 1;
+            let stage = transport
+                .send_control_frame(&hb, now_ns)
+                .expect("heartbeat UDS");
+            assert_eq!(stage, WatchdogStage::Nominal);
+        }
+        assert!(transport.uptime_ms().expect("uptime pós-heartbeats") >= established.expires_at_ms);
+
+        let expired_mac = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            12,
+            &intent_digest,
+            &requested,
+        );
+        let expired_res = transport.execute_fast_actuation_cycle(
+            established.session_id,
+            12,
+            intent_digest,
+            &expired_mac,
+            &requested,
+            now_ns,
+        );
+        assert!(
+            matches!(
+                expired_res,
+                Err(McuTransportError::McuRejected(
+                    McuCommandError::InvalidProceedToken
+                ))
+            ),
+            "ciclo enviado após expires_at_ms deve ser rejeitado fail-closed: {expired_res:?}"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     /// Helper de processo filho supervisor que dispara o kill switch cross-process.

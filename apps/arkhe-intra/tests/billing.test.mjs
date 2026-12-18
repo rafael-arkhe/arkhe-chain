@@ -583,3 +583,156 @@ test('Faturamento /faturamento: catálogo self-serve de planos, Stripe Checkout 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('billingUsage agrega série local e Stripe por YYYY-MM quando granularity=month', async () => {
+  const sql = billingStore();
+  const prevMeterId = process.env.STRIPE_METER_ID;
+  process.env.STRIPE_METER_ID = 'mtr_fixture_monthly';
+
+  // Seed multi-day, multi-month events in 2025-10 and 2025-11 (isolated historical range).
+  const oct05 = Math.floor(Date.parse('2025-10-05T12:00:00Z') / 1000);
+  const oct20 = Math.floor(Date.parse('2025-10-20T12:00:00Z') / 1000);
+  const nov03 = Math.floor(Date.parse('2025-11-03T12:00:00Z') / 1000);
+  const nov18 = Math.floor(Date.parse('2025-11-18T12:00:00Z') / 1000);
+
+  sql.prepare(
+    'INSERT OR REPLACE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,1)',
+  ).run('ev-month-oct-1', 'test-tenant', '2025-10', 100, oct05);
+  sql.prepare(
+    'INSERT OR REPLACE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,1)',
+  ).run('ev-month-oct-2', 'test-tenant', '2025-10', 150, oct20);
+  sql.prepare(
+    'INSERT OR REPLACE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,1)',
+  ).run('ev-month-nov-1', 'test-tenant', '2025-11', 200, nov03);
+  sql.prepare(
+    'INSERT OR REPLACE INTO billing_usage_events(id, tenant_id, cycle, units, recorded_at, stripe_synced) VALUES(?,?,?,?,?,1)',
+  ).run('ev-month-nov-2', 'test-tenant', '2025-11', 50, nov18);
+
+  const mockStripeApi = async () => ({
+    data: [
+      { start_time: oct05, end_time: oct05 + 3600, aggregated_value: 90 },
+      { start_time: oct20, end_time: oct20 + 3600, aggregated_value: 140 },
+      { start_time: nov03, end_time: nov03 + 3600, aggregated_value: 195 },
+      { start_time: nov18, end_time: nov18 + 3600, aggregated_value: 55 },
+    ],
+  });
+
+  try {
+    const monthly = await billingUsage(
+      { from: '2025-10-01', to: '2025-11-30', granularity: 'month', refresh: 'true' },
+      mockStripeApi,
+    );
+    assert.equal(monthly.granularity, 'month');
+    assert.deepEqual(monthly.series, [
+      { date: '2025-10', localUnits: 250, stripeUnits: 230 },
+      { date: '2025-11', localUnits: 500, stripeUnits: 480 },
+    ]);
+    assert.deepEqual(monthly.buckets, [
+      { bucket: '2025-10', units: 250 },
+      { bucket: '2025-11', units: 250 },
+    ]);
+
+    const daily = await billingUsage(
+      { from: '2025-10-01', to: '2025-11-30', granularity: 'day' },
+      mockStripeApi,
+    );
+    assert.equal(daily.granularity, 'day');
+    assert.equal(daily.series.length, 4);
+    assert.equal(daily.series[0].date, '2025-10-05');
+    assert.equal(daily.series[3].date, '2025-11-18');
+  } finally {
+    if (prevMeterId === undefined) delete process.env.STRIPE_METER_ID;
+    else process.env.STRIPE_METER_ID = prevMeterId;
+  }
+});
+
+test('saveBillingAlerts e PUT /api/billing/alerts rejeitam thresholds vazio sem clearAll: true', async () => {
+  const saved = saveBillingAlerts(
+    {
+      channel: 'email',
+      destination: 'guarda@arkhe.test',
+      thresholds: [
+        { thresholdPercent: 75, enabled: true },
+        { thresholdPercent: 90, enabled: true },
+      ],
+    },
+    { role: 'owner' },
+  );
+  assert.equal(saved.thresholds.length, 2);
+
+  // Sem clearAll -> HTTP 400 e regras existentes preservadas.
+  assert.throws(
+    () =>
+      saveBillingAlerts(
+        { channel: 'email', destination: 'guarda@arkhe.test', thresholds: [] },
+        { role: 'owner' },
+      ),
+    err => err?.status === 400 && /clearAll: true/.test(err.message),
+  );
+
+  // clearAll: false -> HTTP 400 e regras existentes preservadas.
+  assert.throws(
+    () =>
+      saveBillingAlerts(
+        { channel: 'email', destination: 'guarda@arkhe.test', thresholds: [], clearAll: false },
+        { role: 'owner' },
+      ),
+    { status: 400 },
+  );
+
+  const preserved = billingAlerts();
+  assert.equal(preserved.thresholds.length, 2);
+  assert.equal(preserved.destination, 'guarda@arkhe.test');
+
+  // Via HTTP BFF PUT /api/billing/alerts: vazio sem clearAll retorna 400; com clearAll: true retorna 200 e limpa.
+  const { handle } = await import('../lib/http.mjs');
+  const base = 'http://127.0.0.1:3003';
+  const creds = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = creds.find(row => row.email.startsWith('owner@'));
+  const login = await handle(
+    new Request(`${base}/api/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify(ownerCred),
+    }),
+    ['login'],
+  );
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+
+  const rejectedRes = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'email', destination: 'guarda@arkhe.test', thresholds: [] }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(rejectedRes.status, 400);
+
+  const clearedRes = await handle(
+    new Request(`${base}/api/billing/alerts`, {
+      method: 'PUT',
+      headers: { Cookie: cookie, Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: 'email',
+        destination: 'guarda@arkhe.test',
+        thresholds: [],
+        clearAll: true,
+      }),
+    }),
+    ['billing', 'alerts'],
+  );
+  assert.equal(clearedRes.status, 200);
+  const clearedBody = await clearedRes.json();
+  // Após limpar as linhas do banco, billingAlerts() retorna os 3 limiares padrão desativados sem destino salvo.
+  assert.equal(clearedBody.destination, '');
+  assert.deepEqual(
+    clearedBody.thresholds.map(t => ({ pct: t.thresholdPercent, enabled: t.enabled })),
+    [
+      { pct: 75, enabled: false },
+      { pct: 90, enabled: false },
+      { pct: 100, enabled: false },
+    ],
+  );
+});
+

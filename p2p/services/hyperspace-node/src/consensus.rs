@@ -1,14 +1,21 @@
+use crate::handshake::{
+    read_handshake_v2, HandshakeError, IpConnectionLimiter, P2pHandshakeV2, P2pHandshakeValidator,
+    DEFAULT_MAX_TOTAL_CONNECTIONS,
+};
 use crate::health::HyperspaceHealthMonitor;
+use crate::keystore::{
+    default_validator_key_path, EphemeralValidatorKeyProvider, FileValidatorKeyProvider,
+    KeystoreError, ValidatorKeyProvider,
+};
 use crate::p2p::{
-    read_frame_with_admission, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload,
-    HyperspaceMessage, HyperspaceResponse, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey,
-    SignedP2pFrame, MAX_P2P_FRAME_BYTES, MAX_UNAUTHENTICATED_FRAME_BYTES,
+    read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
+    HyperspaceResponse, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
 };
 use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
 use arkhe_crypto::{
     CryptoError, GatewayTrustPolicy, MlDsa65KeyPair, MlDsa65PublicKey, ProposalScope,
-    RsiAdmissionCertificate, MLDSA65_SECRET_KEY_LEN,
+    RsiAdmissionCertificate,
 };
 use arkhe_hyperspace_sdk::{ConsensusError, DagBlock, MysticetiDagState};
 use arkhe_p2p_guard::{
@@ -22,13 +29,13 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::oneshot;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -66,6 +73,8 @@ pub trait ConsensusStateStore: Send + Sync {
         message_id: [u8; 32],
         timestamp_secs: u64,
     ) -> Result<(), ConsensusStateError>;
+    /// Remove entradas de replay mais antigas que `cutoff_secs`, retornando a quantidade podada.
+    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError>;
     fn put_anchored_afir_root(
         &self,
         inference_root: Digest32,
@@ -80,29 +89,47 @@ pub trait ConsensusStateStore: Send + Sync {
         &self,
         proposal: &SelfImprovementProposal,
     ) -> Result<(), ConsensusStateError>;
-    fn load_node_block_keypair(
-        &self,
-        node_id: &str,
-    ) -> Result<Option<MlDsa65KeyPair>, ConsensusStateError>;
-    fn save_node_block_keypair(
-        &self,
-        node_id: &str,
-        keypair: &MlDsa65KeyPair,
-    ) -> Result<(), ConsensusStateError>;
-    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError>;
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
+/// Modo de durabilidade SQLite WAL para [`SqliteConsensusStateStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqliteDurabilityMode {
+    /// Durabilidade estrita com `PRAGMA synchronous = FULL` (padrão fail-closed).
+    #[default]
+    Full,
+    /// `PRAGMA synchronous = NORMAL` em modo WAL para ambientes com checkpoint controlado.
+    WalNormal,
+}
+
+impl SqliteDurabilityMode {
+    fn pragma_synchronous(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::WalNormal => "NORMAL",
+        }
+    }
+}
+
 /// Implementação SQLite WAL durável de [`ConsensusStateStore`] usando `PRAGMA journal_mode = WAL`,
-/// `PRAGMA synchronous = FULL` e transações `BEGIN IMMEDIATE`.
+/// `PRAGMA synchronous` configurável via [`SqliteDurabilityMode`] e transações `BEGIN IMMEDIATE`.
 pub struct SqliteConsensusStateStore {
     path: Option<PathBuf>,
+    durability: SqliteDurabilityMode,
     conn: Mutex<Connection>,
 }
 
 impl SqliteConsensusStateStore {
-    /// Abre (ou cria) o banco SQLite WAL de consenso em `path`.
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConsensusStateError> {
+        Self::open_with_durability(path, SqliteDurabilityMode::Full)
+    }
+
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com o [`SqliteDurabilityMode`] especificado.
+    pub fn open_with_durability(
+        path: impl AsRef<Path>,
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -112,31 +139,37 @@ impl SqliteConsensusStateStore {
         }
         let conn =
             Connection::open(&path).map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, Some(path))
+        Self::configure_and_init(conn, Some(path), durability)
     }
 
-    /// Cria um banco SQLite em memória (para testes unitários efêmeros).
+    /// Cria um banco SQLite em memória (para testes unitários efêmeros) com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn in_memory() -> Result<Self, ConsensusStateError> {
+        Self::in_memory_with_durability(SqliteDurabilityMode::Full)
+    }
+
+    /// Cria um banco SQLite em memória com o [`SqliteDurabilityMode`] especificado.
+    pub fn in_memory_with_durability(
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, None)
+        Self::configure_and_init(conn, None, durability)
     }
 
     fn configure_and_init(
         conn: Connection,
         path: Option<PathBuf>,
+        durability: SqliteDurabilityMode,
     ) -> Result<Self, ConsensusStateError> {
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            ",
-        )
-        .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        let pragmas = format!(
+            "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = {};\nPRAGMA foreign_keys = ON;",
+            durability.pragma_synchronous()
+        );
+        conn.execute_batch(&pragmas)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
         conn.execute_batch(
             "
@@ -159,13 +192,8 @@ impl SqliteConsensusStateStore {
                 UNIQUE(sender, message_id)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_replay_entries_timestamp_secs
-                ON replay_entries(timestamp_secs);
-
-            CREATE TABLE IF NOT EXISTS node_identity (
-                node_id TEXT PRIMARY KEY,
-                block_sk_bytes BLOB NOT NULL
-            );
+            CREATE INDEX IF NOT EXISTS idx_replay_entries_timestamp
+                ON replay_entries (timestamp_secs);
 
             CREATE TABLE IF NOT EXISTS anchored_afir_roots (
                 inference_root BLOB PRIMARY KEY,
@@ -187,12 +215,18 @@ impl SqliteConsensusStateStore {
 
         Ok(Self {
             path,
+            durability,
             conn: Mutex::new(conn),
         })
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Retorna o modo de durabilidade SQLite WAL configurado nesta instância.
+    pub fn durability_mode(&self) -> SqliteDurabilityMode {
+        self.durability
     }
 }
 
@@ -411,6 +445,28 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
         Ok(())
     }
 
+    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStateError::LockPoisoned)?;
+        let cutoff = i64::try_from(cutoff_secs).map_err(|_| {
+            ConsensusStateError::Persistence("cutoff_secs fora do intervalo i64".into())
+        })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM replay_entries WHERE timestamp_secs < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        Ok(deleted)
+    }
+
     fn put_anchored_afir_root(
         &self,
         inference_root: Digest32,
@@ -478,88 +534,6 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
         Ok(())
     }
 
-    fn load_node_block_keypair(
-        &self,
-        node_id: &str,
-    ) -> Result<Option<MlDsa65KeyPair>, ConsensusStateError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConsensusStateError::LockPoisoned)?;
-        let mut stmt = conn
-            .prepare("SELECT block_sk_bytes FROM node_identity WHERE node_id = ?1")
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        let mut rows = stmt
-            .query(params![node_id])
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        let Some(row) = rows
-            .next()
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let raw: Vec<u8> = row
-            .get(0)
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        let sk_bytes: [u8; MLDSA65_SECRET_KEY_LEN] = raw.try_into().map_err(|v: Vec<u8>| {
-            ConsensusStateError::Persistence(format!(
-                "chave privada ML-DSA-65 corrompida em node_identity: esperado {MLDSA65_SECRET_KEY_LEN} bytes, obtido {}",
-                v.len()
-            ))
-        })?;
-        let keypair = MlDsa65KeyPair::from_private_bytes(sk_bytes).map_err(|e| {
-            ConsensusStateError::Persistence(format!(
-                "falha ao reconstruir MlDsa65KeyPair a partir de node_identity: {e}"
-            ))
-        })?;
-        Ok(Some(keypair))
-    }
-
-    fn save_node_block_keypair(
-        &self,
-        node_id: &str,
-        keypair: &MlDsa65KeyPair,
-    ) -> Result<(), ConsensusStateError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConsensusStateError::LockPoisoned)?;
-        let sk_bytes = keypair.to_private_bytes();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO node_identity (node_id, block_sk_bytes) VALUES (?1, ?2)",
-            params![node_id, sk_bytes.as_slice()],
-        )
-        .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Ok(())
-    }
-
-    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| ConsensusStateError::LockPoisoned)?;
-        let cutoff = i64::try_from(cutoff_secs).map_err(|_| {
-            ConsensusStateError::Persistence("cutoff_secs fora do intervalo i64".into())
-        })?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        let deleted = tx
-            .execute(
-                "DELETE FROM replay_entries WHERE timestamp_secs < ?1",
-                params![cutoff],
-            )
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Ok(deleted)
-    }
-
     fn health_check(&self) -> Result<(), ConsensusStateError> {
         let conn = self
             .conn
@@ -574,70 +548,7 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
 
 const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
 const MAX_BROADCAST_CONCURRENCY: usize = 16;
-const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 64;
-const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 8;
-
-/// Rastreador de conexões TCP simultâneas por endereço IP com liberação RAII.
-#[derive(Clone, Debug)]
-struct IpConnectionTracker {
-    max_per_ip: usize,
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-}
-
-/// Guarda RAII que decrementa automaticamente a contagem do IP ao encerrar a conexão.
-struct IpConnectionGuard {
-    ip: IpAddr,
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-}
-
-impl Drop for IpConnectionGuard {
-    fn drop(&mut self) {
-        let mut counts = self
-            .counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = counts.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.ip);
-            }
-        }
-    }
-}
-
-impl IpConnectionTracker {
-    fn new(max_per_ip: usize) -> Self {
-        Self {
-            max_per_ip: max_per_ip.max(1),
-            counts: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn try_acquire(&self, ip: IpAddr) -> Option<IpConnectionGuard> {
-        let mut counts = self
-            .counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = counts.entry(ip).or_insert(0);
-        if *entry >= self.max_per_ip {
-            return None;
-        }
-        *entry += 1;
-        Some(IpConnectionGuard {
-            ip,
-            counts: Arc::clone(&self.counts),
-        })
-    }
-
-    #[cfg(test)]
-    fn active_for_ip(&self, ip: IpAddr) -> usize {
-        let counts = self
-            .counts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counts.get(&ip).copied().unwrap_or(0)
-    }
-}
+const DEFAULT_REPLAY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,13 +669,13 @@ pub struct MysticetiConsensusEngine {
     submitter_acl: SubmitterAcl,
     rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
     worker_pool: BoundedWorkerPool,
-    connection_semaphore: Arc<Semaphore>,
-    ip_connections: IpConnectionTracker,
     trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
     trusted_mmr_pqc_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
     trusted_mmr_ed25519_keys: Arc<Mutex<Vec<[u8; 32]>>>,
     pub dag: Arc<Mutex<MysticetiDagState>>,
     replay_guard: Arc<Mutex<AfirReplayGuard>>,
+    replay_policy: AfirReplayPolicy,
+    replay_prune_interval: Duration,
     anchored_afir_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     anchored_mmr_roots: Arc<Mutex<HashMap<Digest32, Digest32>>>,
     gateway_policy: GatewayTrustPolicy,
@@ -772,6 +683,32 @@ pub struct MysticetiConsensusEngine {
     state_store: Arc<dyn ConsensusStateStore>,
     p2p_timeouts: P2pTimeouts,
     peer_pool: PeerConnectionPool,
+    ip_limiter: IpConnectionLimiter,
+}
+
+impl P2pHandshakeValidator for MysticetiConsensusEngine {
+    fn validate_handshake(
+        &self,
+        handshake: &P2pHandshakeV2,
+        now_secs: u64,
+    ) -> Result<[u8; 32], HandshakeError> {
+        handshake.verify_timestamp(
+            now_secs,
+            self.replay_policy.max_age_secs,
+            self.replay_policy.max_future_skew_secs,
+        )?;
+        if !self.is_authorized_submitter(&handshake.sender_pubkey) {
+            return Err(HandshakeError::Unauthorized);
+        }
+        if !self
+            .rate_limiter
+            .check_and_consume(&handshake.sender_pubkey)
+        {
+            return Err(HandshakeError::RateLimited);
+        }
+        handshake.verify_signature()?;
+        Ok(handshake.sender_pubkey)
+    }
 }
 
 impl MysticetiConsensusEngine {
@@ -783,19 +720,34 @@ impl MysticetiConsensusEngine {
     }
 
     /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path`,
-    /// recuperando DAG, guarda de replay, raízes ancoradas e propostas RSI admitidas.
+    /// carregando a chave ML-DSA-65 do arquivo dedicado `0600` adjacente e recuperando o estado.
     pub fn open(
         node_id: String,
         state_path: impl AsRef<Path>,
     ) -> Result<Self, ConsensusStateError> {
+        let state_ref = state_path.as_ref();
+        let key_provider: Arc<dyn ValidatorKeyProvider> = Arc::new(FileValidatorKeyProvider::new(
+            default_validator_key_path(state_ref),
+        ));
+        Self::open_with_key_provider(node_id, state_ref, key_provider)
+    }
+
+    /// Abre o motor de consenso apoiado por SQLite WAL durável em `state_path` com um
+    /// [`ValidatorKeyProvider`] externo (arquivo `0600`, variável de ambiente ou KMS).
+    pub fn open_with_key_provider(
+        node_id: String,
+        state_path: impl AsRef<Path>,
+        key_provider: Arc<dyn ValidatorKeyProvider>,
+    ) -> Result<Self, ConsensusStateError> {
         let store = Arc::new(SqliteConsensusStateStore::open(state_path)?);
         let signing_key = SigningKey::generate(&mut OsRng);
-        Self::with_state_store(
+        Self::with_state_store_and_key_provider(
             node_id,
             signing_key,
             AfirReplayPolicy::default(),
             None,
             store,
+            key_provider,
         )
     }
 
@@ -805,19 +757,24 @@ impl MysticetiConsensusEngine {
         validators: BTreeMap<String, MlDsa65PublicKey>,
         state_path: impl AsRef<Path>,
     ) -> Result<Self, ConsensusStateError> {
-        let store = Arc::new(SqliteConsensusStateStore::open(state_path)?);
+        let state_ref = state_path.as_ref();
+        let store = Arc::new(SqliteConsensusStateStore::open(state_ref)?);
         let signing_key = SigningKey::generate(&mut OsRng);
-        Self::with_state_store(
+        let key_provider: Arc<dyn ValidatorKeyProvider> = Arc::new(FileValidatorKeyProvider::new(
+            default_validator_key_path(state_ref),
+        ));
+        Self::with_state_store_and_key_provider(
             node_id,
             signing_key,
             AfirReplayPolicy::default(),
             Some(validators),
             store,
+            key_provider,
         )
     }
 
     /// Inicializa o motor de consenso sobre uma implementação de [`ConsensusStateStore`]
-    /// restaurando todo o estado persistido.
+    /// restaurando todo o estado persistido com provedor efêmero de chave.
     pub fn with_state_store(
         node_id: String,
         signing_key: SigningKey,
@@ -825,73 +782,61 @@ impl MysticetiConsensusEngine {
         validators: Option<BTreeMap<String, MlDsa65PublicKey>>,
         state_store: Arc<dyn ConsensusStateStore>,
     ) -> Result<Self, ConsensusStateError> {
+        Self::with_state_store_and_key_provider(
+            node_id,
+            signing_key,
+            replay_policy,
+            validators,
+            state_store,
+            Arc::new(EphemeralValidatorKeyProvider),
+        )
+    }
+
+    /// Inicializa o motor de consenso sobre [`ConsensusStateStore`] e [`ValidatorKeyProvider`],
+    /// validando a identidade ML-DSA-65 contra `dag_committee` (fail-closed) e podando
+    /// `replay_entries` expiradas antes do carregamento.
+    pub fn with_state_store_and_key_provider(
+        node_id: String,
+        signing_key: SigningKey,
+        replay_policy: AfirReplayPolicy,
+        validators: Option<BTreeMap<String, MlDsa65PublicKey>>,
+        state_store: Arc<dyn ConsensusStateStore>,
+        key_provider: Arc<dyn ValidatorKeyProvider>,
+    ) -> Result<Self, ConsensusStateError> {
+        let block_keypair = key_provider
+            .load_or_create_validator_key(&node_id)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+
         let now_secs = Self::now_unix_secs();
         let cutoff_secs = now_secs.saturating_sub(replay_policy.max_age_secs);
-        state_store.prune_replay_entries(cutoff_secs)?;
+        let _ = state_store.prune_replay_entries(cutoff_secs)?;
 
         let snapshot = state_store.load_snapshot()?;
         let guard_policy = P2pGuardPolicy::default();
-        let persisted_keypair = state_store.load_node_block_keypair(&node_id)?;
-        let (block_keypair, committee) = if let Some(explicit) = validators {
-            let kp = match (persisted_keypair, explicit.get(&node_id)) {
-                (Some(loaded), Some(expected_pk)) => {
-                    if &loaded.public != expected_pk {
-                        return Err(ConsensusStateError::Persistence(format!(
-                            "chave ML-DSA-65 persistida para '{node_id}' diverge da entrada em dag_committee"
-                        )));
-                    }
-                    loaded
+        let committee = if let Some(explicit) = validators {
+            if let Some(expected_pk) = explicit.get(&node_id) {
+                if expected_pk != &block_keypair.public {
+                    return Err(ConsensusStateError::Persistence(
+                        KeystoreError::CommitteeMismatch { node_id }.to_string(),
+                    ));
                 }
-                (None, Some(_)) => {
-                    return Err(ConsensusStateError::Persistence(format!(
-                        "chave ML-DSA-65 ausente em node_identity para validador '{node_id}' presente em dag_committee"
-                    )));
-                }
-                (Some(loaded), None) => loaded,
-                (None, None) => {
-                    let generated = MlDsa65KeyPair::generate();
-                    state_store.save_node_block_keypair(&node_id, &generated)?;
-                    generated
-                }
-            };
+            }
             state_store.save_committee(&explicit)?;
-            (kp, explicit)
+            explicit
         } else if !snapshot.committee.is_empty() {
-            let kp = match (persisted_keypair, snapshot.committee.get(&node_id)) {
-                (Some(loaded), Some(expected_pk)) => {
-                    if &loaded.public != expected_pk {
-                        return Err(ConsensusStateError::Persistence(format!(
-                            "chave ML-DSA-65 persistida para '{node_id}' diverge da entrada em dag_committee"
-                        )));
-                    }
-                    loaded
+            if let Some(expected_pk) = snapshot.committee.get(&node_id) {
+                if expected_pk != &block_keypair.public {
+                    return Err(ConsensusStateError::Persistence(
+                        KeystoreError::CommitteeMismatch { node_id }.to_string(),
+                    ));
                 }
-                (None, Some(_)) => {
-                    return Err(ConsensusStateError::Persistence(format!(
-                        "chave ML-DSA-65 ausente em node_identity para validador '{node_id}' presente em dag_committee"
-                    )));
-                }
-                (Some(loaded), None) => loaded,
-                (None, None) => {
-                    let generated = MlDsa65KeyPair::generate();
-                    state_store.save_node_block_keypair(&node_id, &generated)?;
-                    generated
-                }
-            };
-            (kp, snapshot.committee)
+            }
+            snapshot.committee
         } else {
-            let kp = match persisted_keypair {
-                Some(loaded) => loaded,
-                None => {
-                    let generated = MlDsa65KeyPair::generate();
-                    state_store.save_node_block_keypair(&node_id, &generated)?;
-                    generated
-                }
-            };
             let mut local = BTreeMap::new();
-            local.insert(node_id.clone(), kp.public.clone());
+            local.insert(node_id.clone(), block_keypair.public.clone());
             state_store.save_committee(&local)?;
-            (kp, local)
+            local
         };
 
         let mut dag = MysticetiDagState::from_committee(committee)
@@ -901,41 +846,41 @@ impl MysticetiConsensusEngine {
                 .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
         }
 
-        let mut replay_guard = AfirReplayGuard::new(replay_policy);
+        let mut replay_guard = AfirReplayGuard::new(replay_policy.clone());
         for (sender, msg_id, ts) in snapshot.replay_entries {
+            if ts < cutoff_secs {
+                continue;
+            }
             match replay_guard.validate_and_record(sender, msg_id, ts, now_secs) {
-                Ok(()) | Err(ReplayError::ReplayDetected | ReplayError::Expired) => {}
-                Err(err @ ReplayError::CapacityExceeded) => {
-                    return Err(ConsensusStateError::Persistence(format!(
-                        "capacidade de AfirReplayGuard excedida na recarga do SQLite: {err}"
-                    )));
+                Ok(()) | Err(ReplayError::Expired) | Err(ReplayError::ReplayDetected) => {}
+                Err(ReplayError::CapacityExceeded) => {
+                    return Err(ConsensusStateError::Persistence(
+                        "capacidade da tabela de replay esgotada ao recarregar estado após poda TTL"
+                            .into(),
+                    ));
                 }
-                Err(ReplayError::FutureTimestamp) => {
-                    return Err(ConsensusStateError::Persistence(format!(
-                        "timestamp futuro inválido em replay_entries na recarga do SQLite: {ts}"
-                    )));
-                }
+                Err(ReplayError::FutureTimestamp) => {}
             }
         }
 
-        let max_total_conns =
-            (guard_policy.max_established_incoming as usize).max(DEFAULT_MAX_TOTAL_CONNECTIONS);
+        let signing_key = Arc::new(signing_key);
+        let peer_pool = PeerConnectionPool::new(P2pTimeouts::default(), Arc::clone(&signing_key));
 
         Ok(Self {
             node_id,
-            signing_key: Arc::new(signing_key),
+            signing_key,
             block_keypair: Arc::new(block_keypair),
             peers: Arc::new(Mutex::new(Vec::new())),
             submitter_acl: SubmitterAcl::empty(),
             rate_limiter: TokenBucketRateLimiter::from_policy(&guard_policy),
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
-            connection_semaphore: Arc::new(Semaphore::new(max_total_conns)),
-            ip_connections: IpConnectionTracker::new(DEFAULT_MAX_CONNECTIONS_PER_IP),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
             trusted_mmr_pqc_keys: Arc::new(Mutex::new(Vec::new())),
             trusted_mmr_ed25519_keys: Arc::new(Mutex::new(Vec::new())),
             dag: Arc::new(Mutex::new(dag)),
             replay_guard: Arc::new(Mutex::new(replay_guard)),
+            replay_policy,
+            replay_prune_interval: DEFAULT_REPLAY_PRUNE_INTERVAL,
             anchored_afir_roots: Arc::new(Mutex::new(snapshot.anchored_afir_roots)),
             anchored_mmr_roots: Arc::new(Mutex::new(snapshot.anchored_mmr_roots)),
             gateway_policy: GatewayTrustPolicy {
@@ -945,7 +890,8 @@ impl MysticetiConsensusEngine {
             admitted_proposals: Arc::new(Mutex::new(snapshot.admitted_proposals)),
             state_store,
             p2p_timeouts: P2pTimeouts::default(),
-            peer_pool: PeerConnectionPool::new(P2pTimeouts::default()),
+            peer_pool,
+            ip_limiter: IpConnectionLimiter::default(),
         })
     }
 
@@ -965,19 +911,39 @@ impl MysticetiConsensusEngine {
     /// Configura os tempos limite P2P do servidor e do pool persistente de peers.
     pub fn with_p2p_timeouts(mut self, timeouts: P2pTimeouts) -> Self {
         self.p2p_timeouts = timeouts;
-        self.peer_pool = PeerConnectionPool::new(timeouts);
+        self.peer_pool = PeerConnectionPool::new(timeouts, Arc::clone(&self.signing_key));
         self
     }
 
-    /// Configura os limites de sockets TCP simultâneos (global e por endereço IP).
-    pub fn with_connection_limits(
-        mut self,
-        max_total_connections: usize,
-        max_connections_per_ip: usize,
-    ) -> Self {
-        self.connection_semaphore = Arc::new(Semaphore::new(max_total_connections.max(1)));
-        self.ip_connections = IpConnectionTracker::new(max_connections_per_ip);
+    /// Configura o limite máximo de conexões TCP concorrentes por endereço IP.
+    pub fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
+        self.ip_limiter = IpConnectionLimiter::new(max_per_ip, DEFAULT_MAX_TOTAL_CONNECTIONS);
         self
+    }
+
+    /// Configura o intervalo da rotina periódica de poda TTL de `replay_entries`.
+    pub fn with_replay_prune_interval(mut self, interval: Duration) -> Self {
+        self.replay_prune_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Retorna o número de permissões livres no `worker_pool` de processamento autenticado.
+    pub fn worker_pool_available_permits(&self) -> usize {
+        self.worker_pool.available_permits()
+    }
+
+    /// Executa poda TTL de `replay_entries` expiradas no armazenamento SQLite no instante atual.
+    pub fn prune_expired_replay_entries(&self) -> Result<usize, ConsensusStateError> {
+        self.prune_expired_replay_entries_at(Self::now_unix_secs())
+    }
+
+    /// Executa poda TTL de `replay_entries` expiradas considerando o instante `now_secs`.
+    pub fn prune_expired_replay_entries_at(
+        &self,
+        now_secs: u64,
+    ) -> Result<usize, ConsensusStateError> {
+        let cutoff_secs = now_secs.saturating_sub(self.replay_policy.max_age_secs);
+        self.state_store.prune_replay_entries(cutoff_secs)
     }
 
     /// Retorna referência ao pool persistente de conexões com peers.
@@ -999,7 +965,6 @@ impl MysticetiConsensusEngine {
             SqliteConsensusStateStore::in_memory().map_err(|_| ConsensusError::InvalidCommittee)?,
         );
         let _ = store.save_committee(&validators);
-        let _ = store.save_node_block_keypair(&node_id, &block_keypair);
         let mut engine = Self::new(node_id);
         engine.block_keypair = Arc::new(block_keypair);
         engine.dag = Arc::new(Mutex::new(dag));
@@ -1182,6 +1147,18 @@ impl MysticetiConsensusEngine {
         timestamp_secs: u64,
         now_secs: u64,
     ) -> Result<[u8; 32], ConsensusAdmissionError> {
+        let msg_id = self.validate_submitter_frame_in_memory(frame, timestamp_secs, now_secs)?;
+        self.state_store
+            .record_replay_entry(frame.sender_pubkey, msg_id, timestamp_secs)?;
+        Ok(msg_id)
+    }
+
+    fn validate_submitter_frame_in_memory(
+        &self,
+        frame: &SignedP2pFrame,
+        timestamp_secs: u64,
+        now_secs: u64,
+    ) -> Result<[u8; 32], ConsensusAdmissionError> {
         if !self.is_authorized_submitter(&frame.sender_pubkey) {
             return Err(ConsensusAdmissionError::UnauthorizedSubmitter);
         }
@@ -1194,9 +1171,39 @@ impl MysticetiConsensusEngine {
             .lock()
             .map_err(|_| ConsensusAdmissionError::LockPoisoned("replay_guard"))?;
         guard.validate_and_record(frame.sender_pubkey, msg_id, timestamp_secs, now_secs)?;
-        self.state_store
-            .record_replay_entry(frame.sender_pubkey, msg_id, timestamp_secs)?;
         Ok(msg_id)
+    }
+
+    async fn validate_submitter_frame_async(
+        &self,
+        frame: &SignedP2pFrame,
+        timestamp_secs: u64,
+        now_secs: u64,
+    ) -> Result<[u8; 32], ConsensusAdmissionError> {
+        let msg_id = self.validate_submitter_frame_in_memory(frame, timestamp_secs, now_secs)?;
+        let store = Arc::clone(&self.state_store);
+        let sender_pubkey = frame.sender_pubkey;
+        tokio::task::spawn_blocking(move || {
+            store.record_replay_entry(sender_pubkey, msg_id, timestamp_secs)
+        })
+        .await
+        .map_err(|err| {
+            ConsensusStateError::Persistence(format!(
+                "tarefa bloqueante record_replay_entry interrompida: {err}"
+            ))
+        })??;
+        Ok(msg_id)
+    }
+
+    async fn persist_dag_block(&self, block: DagBlock) -> Result<(), ConsensusStateError> {
+        let store = Arc::clone(&self.state_store);
+        tokio::task::spawn_blocking(move || store.append_dag_block(&block))
+            .await
+            .map_err(|err| {
+                ConsensusStateError::Persistence(format!(
+                    "tarefa bloqueante append_dag_block interrompida: {err}"
+                ))
+            })?
     }
 
     fn verify_anchor_payload(&self, anchor: &AnchorPayload) -> Result<(), String> {
@@ -1235,33 +1242,53 @@ impl MysticetiConsensusEngine {
         }
     }
 
-    fn record_anchored_root(
+    async fn record_anchored_root(
         &self,
         anchor: &AnchorPayload,
         block_hash: Digest32,
     ) -> Result<(), ConsensusAdmissionError> {
+        let store = Arc::clone(&self.state_store);
         match anchor {
             AnchorPayload::AfirReceipt(receipt) => {
-                self.state_store
-                    .put_anchored_afir_root(receipt.inference_root, block_hash)?;
+                let inference_root = receipt.inference_root;
+                tokio::task::spawn_blocking(move || {
+                    store.put_anchored_afir_root(inference_root, block_hash)
+                })
+                .await
+                .map_err(|err| {
+                    ConsensusStateError::Persistence(format!(
+                        "tarefa bloqueante put_anchored_afir_root interrompida: {err}"
+                    ))
+                })??;
                 self.anchored_afir_roots
                     .lock()
                     .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_afir_roots"))?
-                    .insert(receipt.inference_root, block_hash);
+                    .insert(inference_root, block_hash);
             }
             AnchorPayload::MmrRoot(commitment) => {
-                self.state_store
-                    .put_anchored_mmr_root(commitment.bagged_peak_hash, block_hash)?;
+                let bagged_peak_hash = commitment.bagged_peak_hash;
+                tokio::task::spawn_blocking(move || {
+                    store.put_anchored_mmr_root(bagged_peak_hash, block_hash)
+                })
+                .await
+                .map_err(|err| {
+                    ConsensusStateError::Persistence(format!(
+                        "tarefa bloqueante put_anchored_mmr_root interrompida: {err}"
+                    ))
+                })??;
                 self.anchored_mmr_roots
                     .lock()
                     .map_err(|_| ConsensusAdmissionError::LockPoisoned("anchored_mmr_roots"))?
-                    .insert(commitment.bagged_peak_hash, block_hash);
+                    .insert(bagged_peak_hash, block_hash);
             }
         }
         Ok(())
     }
 
-    fn create_and_insert_anchor_block(&self, anchor: &AnchorPayload) -> Result<DagBlock, String> {
+    async fn create_and_insert_anchor_block(
+        &self,
+        anchor: &AnchorPayload,
+    ) -> Result<DagBlock, String> {
         let payload_bytes = serde_json::to_vec(anchor)
             .map_err(|err| format!("falha ao serializar AnchorPayload: {err}"))?;
 
@@ -1311,13 +1338,14 @@ impl MysticetiConsensusEngine {
             );
             dag.insert_block(block.clone())
                 .map_err(|err| err.to_string())?;
-            self.state_store
-                .append_dag_block(&block)
-                .map_err(|err| err.to_string())?;
             block
         };
 
+        self.persist_dag_block(block.clone())
+            .await
+            .map_err(|err| err.to_string())?;
         self.record_anchored_root(anchor, block.block_hash)
+            .await
             .map_err(|err| err.to_string())?;
         Ok(block)
     }
@@ -1326,20 +1354,20 @@ impl MysticetiConsensusEngine {
         if let Err(reason) = self.verify_anchor_payload(&anchor) {
             return HyperspaceResponse::Rejected { reason };
         }
-        let block = match self.create_and_insert_anchor_block(&anchor) {
+        let block = match self.create_and_insert_anchor_block(&anchor).await {
             Ok(b) => b,
             Err(reason) => return HyperspaceResponse::Rejected { reason },
         };
-        let block_hash = block.block_hash;
-        let round = block.round;
         let replay_snapshot = match self.replay_snapshot() {
-            Ok(snapshot) => snapshot,
+            Ok(snap) => snap,
             Err(err) => {
                 return HyperspaceResponse::Rejected {
                     reason: err.to_string(),
                 };
             }
         };
+        let block_hash = block.block_hash;
+        let round = block.round;
         let peer_acks = match self
             .broadcast_to_peers(&block, &anchor, &replay_snapshot)
             .await
@@ -1356,62 +1384,22 @@ impl MysticetiConsensusEngine {
         }
     }
 
-    async fn execute_on_worker_pool(
-        &self,
-        frame: SignedP2pFrame,
-        now_secs: u64,
-    ) -> HyperspaceResponse {
-        let (tx, rx) = oneshot::channel();
-        let engine = self.clone();
-        match self.worker_pool.try_spawn(async move {
-            let response = engine.process_authenticated_frame(&frame, now_secs).await;
-            let _ = tx.send(response);
-        }) {
-            Ok(_handle) => match rx.await {
-                Ok(response) => response,
-                Err(_) => HyperspaceResponse::Rejected {
-                    reason: "worker de consenso interrompido antes de concluir".into(),
-                },
-            },
-            Err(err) => HyperspaceResponse::Rejected {
-                reason: err.to_string(),
-            },
-        }
-    }
-
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
         let _ = stream.set_nodelay(true);
         let timeouts = self.p2p_timeouts;
-        let mut authenticated = false;
 
-        loop {
-            let read_timeout = if authenticated {
-                timeouts.idle
-            } else {
-                timeouts.handshake
-            };
-            let max_frame_bytes = if authenticated {
-                MAX_P2P_FRAME_BYTES
-            } else {
-                MAX_UNAUTHENTICATED_FRAME_BYTES
-            };
-            let frame = match tokio::time::timeout(
-                read_timeout,
-                read_frame_with_admission(&mut stream, max_frame_bytes, |candidate| {
-                    if !self.is_authorized_submitter(&candidate.sender_pubkey) {
-                        return Err(P2pError::UnauthorizedSender(candidate.sender_id.clone()));
-                    }
-                    if !self
-                        .rate_limiter
-                        .check_and_consume(&candidate.sender_pubkey)
-                    {
-                        return Err(P2pError::RateLimited(candidate.sender_id.clone()));
-                    }
-                    Ok(())
-                }),
-            )
+        // Fase 1: Handshake binário P2P v2 de tamanho fixo (128 bytes <= 256 bytes) sob timeout de 2s.
+        // Nenhum frame JSON de 4 MiB é alocado e nenhum slot de `worker_pool` é consumido antes
+        // de autenticação Ed25519, ACL fail-closed e rate limit.
+        let handshake = tokio::time::timeout(timeouts.handshake, read_handshake_v2(&mut stream))
             .await
-            {
+            .map_err(|_| P2pError::Handshake(HandshakeError::Timeout(timeouts.handshake)))??;
+        let authenticated_pubkey = self.validate_handshake(&handshake, Self::now_unix_secs())?;
+
+        // Fase 2: Loop autenticado de frames JSON (até 4 MiB), adquirindo `worker_pool`
+        // exclusivamente durante `process_authenticated_frame`.
+        loop {
+            let frame = match tokio::time::timeout(timeouts.idle, read_frame(&mut stream)).await {
                 Ok(Ok(f)) => f,
                 Ok(Err(P2pError::Io(io_err)))
                     if matches!(
@@ -1422,9 +1410,6 @@ impl MysticetiConsensusEngine {
                     ) =>
                 {
                     return Ok(());
-                }
-                Ok(Err(err @ P2pError::FrameTooLarge { .. })) if !authenticated => {
-                    return Err(err);
                 }
                 Ok(Err(err)) => {
                     let now = Self::now_unix_secs();
@@ -1442,9 +1427,28 @@ impl MysticetiConsensusEngine {
                 }
             };
 
-            authenticated = true;
+            if frame.sender_pubkey != authenticated_pubkey {
+                return Err(P2pError::PeerIdentityMismatch);
+            }
+
             let now = Self::now_unix_secs();
-            let response = self.execute_on_worker_pool(frame, now).await;
+            let (tx, rx) = oneshot::channel();
+            let work_engine = self.clone();
+            let response = match self.worker_pool.try_spawn(async move {
+                let resp = work_engine.process_authenticated_frame(&frame, now).await;
+                let _ = tx.send(resp);
+            }) {
+                Ok(_task) => match rx.await {
+                    Ok(resp) => resp,
+                    Err(_) => HyperspaceResponse::Rejected {
+                        reason: "tarefa de processamento de frame interrompida".into(),
+                    },
+                },
+                Err(_) => HyperspaceResponse::Rejected {
+                    reason: "pool de workers P2P saturado".into(),
+                },
+            };
+
             let payload = serde_json::to_vec(&response)?;
             let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload, now);
             tokio::time::timeout(timeouts.write, write_frame(&mut stream, &resp_frame))
@@ -1640,8 +1644,9 @@ impl MysticetiConsensusEngine {
                 }
             }
             HyperspaceMessage::SubmitAfirAnchor { receipt } => {
-                if let Err(err) =
-                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                if let Err(err) = self
+                    .validate_submitter_frame_async(frame, frame.timestamp_secs, now_secs)
+                    .await
                 {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
@@ -1652,8 +1657,9 @@ impl MysticetiConsensusEngine {
                 }
             }
             HyperspaceMessage::SubmitMmrAnchor { commitment } => {
-                if let Err(err) =
-                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                if let Err(err) = self
+                    .validate_submitter_frame_async(frame, frame.timestamp_secs, now_secs)
+                    .await
                 {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
@@ -1668,8 +1674,9 @@ impl MysticetiConsensusEngine {
                     HyperspaceResponse::Rejected {
                         reason: "peer não autorizado na ACL fail-closed".into(),
                     }
-                } else if let Err(err) =
-                    self.validate_submitter_frame(frame, frame.timestamp_secs, now_secs)
+                } else if let Err(err) = self
+                    .validate_submitter_frame_async(frame, frame.timestamp_secs, now_secs)
+                    .await
                 {
                     HyperspaceResponse::Rejected {
                         reason: err.to_string(),
@@ -1692,39 +1699,38 @@ impl MysticetiConsensusEngine {
                             } else {
                                 let block_hash = block.block_hash;
                                 let round = block.round;
-                                match self
-                                    .dag
-                                    .lock()
-                                    .map_err(|_| ConsensusAdmissionError::LockPoisoned("dag"))
-                                {
-                                    Ok(mut dag) => match dag.insert_block(block.clone()) {
-                                        Ok(()) => {
-                                            if let Err(err) =
-                                                self.state_store.append_dag_block(&block)
+                                let insert_result =
+                                    {
+                                        match self.dag.lock().map_err(|_| {
+                                            ConsensusAdmissionError::LockPoisoned("dag")
+                                        }) {
+                                            Ok(mut dag) => dag
+                                                .insert_block(block.clone())
+                                                .map_err(|err| err.to_string()),
+                                            Err(err) => Err(err.to_string()),
+                                        }
+                                    };
+                                match insert_result {
+                                    Ok(()) => {
+                                        if let Err(err) = self.persist_dag_block(block).await {
+                                            HyperspaceResponse::Rejected {
+                                                reason: err.to_string(),
+                                            }
+                                        } else {
+                                            match self
+                                                .record_anchored_root(&anchor, block_hash)
+                                                .await
                                             {
-                                                HyperspaceResponse::Rejected {
+                                                Ok(()) => {
+                                                    HyperspaceResponse::Ack { block_hash, round }
+                                                }
+                                                Err(err) => HyperspaceResponse::Rejected {
                                                     reason: err.to_string(),
-                                                }
-                                            } else {
-                                                match self.record_anchored_root(&anchor, block_hash)
-                                                {
-                                                    Ok(()) => HyperspaceResponse::Ack {
-                                                        block_hash,
-                                                        round,
-                                                    },
-                                                    Err(err) => HyperspaceResponse::Rejected {
-                                                        reason: err.to_string(),
-                                                    },
-                                                }
+                                                },
                                             }
                                         }
-                                        Err(err) => HyperspaceResponse::Rejected {
-                                            reason: err.to_string(),
-                                        },
-                                    },
-                                    Err(err) => HyperspaceResponse::Rejected {
-                                        reason: err.to_string(),
-                                    },
+                                    }
+                                    Err(reason) => HyperspaceResponse::Rejected { reason },
                                 }
                             }
                         }
@@ -1796,6 +1802,9 @@ impl MysticetiConsensusEngine {
             let _guard = exit_guard;
             let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
             heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut replay_prune_ticker = tokio::time::interval(engine.replay_prune_interval);
+            replay_prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            replay_prune_ticker.reset();
             tokio::pin!(shutdown);
 
             loop {
@@ -1806,36 +1815,42 @@ impl MysticetiConsensusEngine {
                     _ = heartbeat_ticker.tick() => {
                         health.beat();
                     }
+                    _ = replay_prune_ticker.tick() => {
+                        let prune_engine = engine.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            prune_engine.prune_expired_replay_entries()
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    service = "hyperspace-node",
+                                    node_id = %engine.node_id,
+                                    error = %err,
+                                    "Falha na poda periódica TTL de replay_entries"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    service = "hyperspace-node",
+                                    node_id = %engine.node_id,
+                                    error = %err,
+                                    "Tarefa bloqueante de poda periódica TTL de replay_entries interrompida"
+                                );
+                            }
+                        }
+                    }
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, remote)) => {
                                 health.beat();
-                                let Ok(conn_permit) =
-                                    engine.connection_semaphore.clone().try_acquire_owned()
-                                else {
-                                    tracing::warn!(
-                                        service = "hyperspace-node",
-                                        node_id = %engine.node_id,
-                                        remote_ip = %remote.ip(),
-                                        "Conexão TCP rejeitada: limite global de sockets simultâneos atingido"
-                                    );
-                                    drop(stream);
-                                    continue;
-                                };
-                                let Some(ip_guard) = engine.ip_connections.try_acquire(remote.ip()) else {
-                                    tracing::warn!(
-                                        service = "hyperspace-node",
-                                        node_id = %engine.node_id,
-                                        remote_ip = %remote.ip(),
-                                        "Conexão TCP rejeitada: limite de sockets simultâneos por IP atingido"
-                                    );
-                                    drop(conn_permit);
+                                let Some(ip_guard) = engine.ip_limiter.try_acquire(remote.ip()) else {
                                     drop(stream);
                                     continue;
                                 };
                                 let conn_engine = engine.clone();
                                 tokio::spawn(async move {
-                                    let _conn_permit = conn_permit;
                                     let _ip_guard = ip_guard;
                                     let _ = conn_engine.handle_connection(stream).await;
                                 });
@@ -1956,8 +1971,7 @@ impl MysticetiConsensusEngine {
 mod tests {
     use super::*;
     use crate::p2p::{
-        read_frame, send_authenticated_request, send_signed_frame_on_stream, verify_frame,
-        AnchorPayload, MmrAnchorCommitment,
+        send_authenticated_request, verify_frame, AnchorPayload, MmrAnchorCommitment,
     };
     use arkhe_afir::{AfirReceipt, AfirSigner};
     use arkhe_crypto::{
@@ -2448,6 +2462,20 @@ mod tests {
                     } else {
                         let _ = stream.set_nodelay(true);
                         let timeouts = conn_engine.p2p_timeouts;
+                        let Ok(Ok(handshake)) = tokio::time::timeout(
+                            timeouts.handshake,
+                            read_handshake_v2(&mut stream),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let Ok(authenticated_pubkey) = conn_engine.validate_handshake(
+                            &handshake,
+                            MysticetiConsensusEngine::now_unix_secs(),
+                        ) else {
+                            return;
+                        };
                         loop {
                             let read_res = tokio::select! {
                                 res = tokio::time::timeout(timeouts.idle, read_frame(&mut stream)) => res,
@@ -2457,6 +2485,9 @@ mod tests {
                                 Ok(Ok(f)) => f,
                                 _ => return,
                             };
+                            if frame.sender_pubkey != authenticated_pubkey {
+                                return;
+                            }
                             tokio::time::sleep(delay).await;
                             let now = MysticetiConsensusEngine::now_unix_secs();
                             let resp = conn_engine.process_authenticated_frame(&frame, now).await;
@@ -2844,7 +2875,9 @@ mod tests {
                 accepts_bg.fetch_add(1, Ordering::SeqCst);
                 let frames_conn = Arc::clone(&frames_bg);
                 let handle = tokio::spawn(async move {
-                    if read_frame(&mut stream).await.is_ok() {
+                    if read_handshake_v2(&mut stream).await.is_ok()
+                        && read_frame(&mut stream).await.is_ok()
+                    {
                         frames_conn.fetch_add(1, Ordering::SeqCst);
                         // Mantém o socket aberto sem responder para provocar read timeout no cliente.
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2854,13 +2887,16 @@ mod tests {
             }
         });
 
-        let pool = PeerConnectionPool::new(P2pTimeouts {
-            connect: Duration::from_millis(150),
-            handshake: Duration::from_millis(150),
-            write: Duration::from_millis(150),
-            read: Duration::from_millis(120),
-            idle: Duration::from_secs(5),
-        });
+        let pool = PeerConnectionPool::new(
+            P2pTimeouts {
+                connect: Duration::from_millis(150),
+                handshake: Duration::from_millis(150),
+                write: Duration::from_millis(150),
+                read: Duration::from_millis(120),
+                idle: Duration::from_secs(5),
+            },
+            Arc::new(client_key.clone()),
+        );
         let key = PeerPoolKey {
             pubkey: server_pubkey,
             addr,
@@ -3338,16 +3374,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_anchor_and_broadcast_fails_closed_without_quorum_using_peer_pool() {
-        let kp1 = MlDsa65KeyPair::generate();
-        let kp2 = MlDsa65KeyPair::generate();
-        let kp3 = MlDsa65KeyPair::generate();
-        let kp4 = MlDsa65KeyPair::generate();
+    async fn test_anchor_and_broadcast_enforces_quorum_after_legacy_removal() {
+        let node1_pqc = MlDsa65KeyPair::generate();
+        let peer2_pqc = MlDsa65KeyPair::generate();
+        let peer3_pqc = MlDsa65KeyPair::generate();
         let mut validators = BTreeMap::new();
-        validators.insert("quorum-1".to_string(), kp1.public.clone());
-        validators.insert("quorum-2".to_string(), kp2.public.clone());
-        validators.insert("quorum-3".to_string(), kp3.public.clone());
-        validators.insert("quorum-4".to_string(), kp4.public.clone());
+        validators.insert("quorum-node-1".to_string(), node1_pqc.public.clone());
+        validators.insert("quorum-peer-2".to_string(), peer2_pqc.public.clone());
+        validators.insert("quorum-peer-3".to_string(), peer3_pqc.public.clone());
 
         let timeouts = P2pTimeouts {
             connect: Duration::from_millis(200),
@@ -3356,361 +3390,199 @@ mod tests {
             read: Duration::from_millis(200),
             idle: Duration::from_secs(5),
         };
-
-        let n1 =
-            MysticetiConsensusEngine::with_validators("quorum-1".into(), kp1, validators.clone())
-                .unwrap()
-                .with_p2p_timeouts(timeouts);
-        let n2 =
-            MysticetiConsensusEngine::with_validators("quorum-2".into(), kp2, validators.clone())
-                .unwrap()
-                .with_p2p_timeouts(timeouts);
-        let n3 =
-            MysticetiConsensusEngine::with_validators("quorum-3".into(), kp3, validators.clone())
-                .unwrap()
-                .with_p2p_timeouts(timeouts);
-        let n4 = MysticetiConsensusEngine::with_validators("quorum-4".into(), kp4, validators)
-            .unwrap()
-            .with_p2p_timeouts(timeouts);
-
-        let afir_kp = MlDsa65KeyPair::generate();
-        let afir_pk = afir_kp.public.clone();
-        let afir_signer = AfirSigner::new(afir_kp);
-        for node in [&n1, &n2, &n3, &n4] {
-            node.add_trusted_afir_key(afir_pk.clone()).unwrap();
-        }
-
-        let (addr1, h1) = n1
-            .bind_and_serve("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let (addr2, h2) = n2
-            .bind_and_serve("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let (addr3, h3) = n3
-            .bind_and_serve("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let (addr4, h4) = n4
-            .bind_and_serve("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-
-        let ep1 = PeerEndpoint {
-            node_id: "quorum-1".into(),
-            addr: addr1,
-            pubkey: n1.public_key_bytes(),
-        };
-        for peer in [&n2, &n3, &n4] {
-            peer.add_peer(ep1.clone()).unwrap();
-        }
-        n1.add_peer(PeerEndpoint {
-            node_id: "quorum-2".into(),
-            addr: addr2,
-            pubkey: n2.public_key_bytes(),
-        })
-        .unwrap();
-        n1.add_peer(PeerEndpoint {
-            node_id: "quorum-3".into(),
-            addr: addr3,
-            pubkey: n3.public_key_bytes(),
-        })
-        .unwrap();
-        n1.add_peer(PeerEndpoint {
-            node_id: "quorum-4".into(),
-            addr: addr4,
-            pubkey: n4.public_key_bytes(),
-        })
-        .unwrap();
-
-        let client_sk = SigningKey::generate(&mut OsRng);
-        n1.allow_client(client_sk.verifying_key().to_bytes());
-        let now = MysticetiConsensusEngine::now_unix_secs();
-
-        // 1. Com todos os 3 peers ativos, SubmitAfirAnchor atinge quórum (>=2 acks) e popula o PeerConnectionPool.
-        let receipt_ok = afir_signer
-            .issue_receipt(
-                "sess-quorum-ok",
-                1,
-                now,
-                [0x41; 16],
-                "bafk2-weights-quorum",
-                arkhe_core::hash_blake3(b"in-quorum-ok"),
-                arkhe_core::hash_blake3(b"out-quorum-ok"),
-                arkhe_core::hash_blake3(b"root-quorum-ok"),
-            )
-            .unwrap();
-        let ok_resp: HyperspaceResponse = send_authenticated_request(
-            addr1,
-            Some(n1.public_key_bytes()),
-            "client-quorum",
-            &client_sk,
-            &HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(receipt_ok),
-            },
+        let engine = MysticetiConsensusEngine::with_validators(
+            "quorum-node-1".into(),
+            node1_pqc,
+            validators,
         )
-        .await
-        .unwrap();
-        match ok_resp {
-            HyperspaceResponse::Anchored { peer_acks, .. } => {
-                assert!(
-                    peer_acks >= 2,
-                    "quórum de 3 peers exige >= 2 acks, obtido {peer_acks}"
-                );
-            }
-            other => panic!("esperava Anchored com quórum saudável, obteve {other:?}"),
-        }
+        .expect("comitê válido")
+        .with_p2p_timeouts(timeouts);
 
-        let peer2_key = PeerPoolKey {
-            pubkey: n2.public_key_bytes(),
-            addr: addr2,
-        };
-        let peer3_key = PeerPoolKey {
-            pubkey: n3.public_key_bytes(),
-            addr: addr3,
-        };
-        let peer4_key = PeerPoolKey {
-            pubkey: n4.public_key_bytes(),
-            addr: addr4,
-        };
-        let pooled_count = usize::from(n1.peer_pool().has_cached_stream(&peer2_key).await)
-            + usize::from(n1.peer_pool().has_cached_stream(&peer3_key).await)
-            + usize::from(n1.peer_pool().has_cached_stream(&peer4_key).await);
-        assert!(
-            pooled_count >= 2,
-            "anchor_and_broadcast deve reutilizar PeerConnectionPool (conexões em cache: {pooled_count})"
-        );
+        // Registra 2 peers inacessíveis (portas fechadas) para simular ausência de quórum.
+        let closed_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr_a = closed_listener_a.local_addr().unwrap();
+        drop(closed_listener_a);
+        let closed_listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr_b = closed_listener_b.local_addr().unwrap();
+        drop(closed_listener_b);
 
-        // 2. Derruba a maioria dos peers (quorum-3 e quorum-4) e limpa conexões cacheadas deles;
-        // com apenas 1 peer de 3 ativo (< 2 necessários), SubmitAfirAnchor deve falhar fechado (Rejected).
-        h3.abort();
-        h4.abort();
-        let _ = h3.await;
-        let _ = h4.await;
-        n1.peer_pool().evict(&peer3_key).await;
-        n1.peer_pool().evict(&peer4_key).await;
-
-        let receipt_no_quorum = afir_signer
-            .issue_receipt(
-                "sess-quorum-fail",
-                2,
-                now,
-                [0x42; 16],
-                "bafk2-weights-quorum",
-                arkhe_core::hash_blake3(b"in-quorum-fail"),
-                arkhe_core::hash_blake3(b"out-quorum-fail"),
-                arkhe_core::hash_blake3(b"root-quorum-fail"),
-            )
+        let peer2_sk = SigningKey::generate(&mut OsRng);
+        let peer3_sk = SigningKey::generate(&mut OsRng);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "quorum-peer-2".into(),
+                addr: closed_addr_a,
+                pubkey: peer2_sk.verifying_key().to_bytes(),
+            })
             .unwrap();
-        let rejected_resp: HyperspaceResponse = send_authenticated_request(
-            addr1,
-            Some(n1.public_key_bytes()),
-            "client-quorum",
-            &client_sk,
-            &HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(receipt_no_quorum),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(rejected_resp, HyperspaceResponse::Rejected { .. }),
-            "sem quórum de peers, anchor_and_broadcast deve retornar Rejected e nunca Anchored com zero/sub-quórum acks: {rejected_resp:?}"
-        );
-
-        h1.abort();
-        h2.abort();
-    }
-
-    #[tokio::test]
-    async fn test_slowloris_idle_connections_do_not_starve_authenticated_submitter() {
-        use std::net::Ipv4Addr;
-        use tokio::net::TcpSocket;
-
-        let timeouts = P2pTimeouts {
-            connect: Duration::from_secs(2),
-            handshake: Duration::from_millis(400),
-            write: Duration::from_secs(2),
-            read: Duration::from_secs(2),
-            idle: Duration::from_secs(30),
-        };
-        let engine = MysticetiConsensusEngine::new("node-slowloris".into())
-            .with_p2p_timeouts(timeouts)
-            .with_connection_limits(64, 8);
+        engine
+            .add_peer(PeerEndpoint {
+                node_id: "quorum-peer-3".into(),
+                addr: closed_addr_b,
+                pubkey: peer3_sk.verifying_key().to_bytes(),
+            })
+            .unwrap();
 
         let client_sk = SigningKey::generate(&mut OsRng);
         engine.allow_client(client_sk.verifying_key().to_bytes());
+
         let afir_kp = MlDsa65KeyPair::generate();
         engine.add_trusted_afir_key(afir_kp.public.clone()).unwrap();
-        let afir_signer = AfirSigner::new(afir_kp);
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let receipt = make_afir_receipt(afir_kp, "sess-quorum-fail", 1, 0x77, b"quorum-fail-root");
+        let msg = HyperspaceMessage::SubmitAfirAnchor {
+            receipt: Box::new(receipt),
+        };
+        let frame = sign_frame(
+            "client-quorum",
+            &client_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            now,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now).await;
+        match resp {
+            HyperspaceResponse::Rejected { reason } => {
+                assert!(
+                    reason.contains("Quórum"),
+                    "esperava motivo de falha de quórum, obteve: {reason}"
+                );
+            }
+            other => panic!(
+                "SubmitAfirAnchor sem quórum disponível deve retornar Rejected (fail-closed), obteve: {other:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v2_handshake_rejects_oversized_unauthenticated_frame_before_alloc() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let engine = MysticetiConsensusEngine::new("node-v2-edge".into())
+            .with_max_connections_per_ip(4)
+            .with_p2p_timeouts(P2pTimeouts {
+                connect: Duration::from_secs(2),
+                handshake: Duration::from_millis(300),
+                write: Duration::from_secs(2),
+                read: Duration::from_secs(2),
+                idle: Duration::from_secs(5),
+            });
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+        let initial_permits = engine.worker_pool_available_permits();
 
         let (addr, handle) = engine
             .bind_and_serve("127.0.0.1:0".parse().unwrap())
             .await
             .expect("bind loopback");
 
-        // Abre 20 conexões TCP ociosas simultâneas de 127.0.0.1 (acima dos 16 slots do worker_pool).
-        let mut slowloris_sockets = Vec::with_capacity(20);
-        for _ in 0..20 {
-            if let Ok(stream) = TcpStream::connect(addr).await {
-                slowloris_sockets.push(stream);
+        // 1. Envia cabeçalho de frame legado anunciando 4 MiB (> 256 bytes) sem handshake v2.
+        // O servidor deve rejeitar imediatamente nos primeiros 4 bytes e fechar o socket sem
+        // responder JSON nem consumir worker_pool.
+        let mut attacker = TcpStream::connect(addr).await.unwrap();
+        let legacy_4mib_prefix = (4u32 * 1024 * 1024).to_be_bytes();
+        let mut oversized_probe = Vec::with_capacity(512);
+        oversized_probe.extend_from_slice(&legacy_4mib_prefix);
+        oversized_probe.extend_from_slice(&[b'A'; 508]);
+        let _ = attacker.write_all(&oversized_probe).await;
+        let _ = attacker.flush().await;
+
+        let mut resp_buf = [0u8; 64];
+        let read_res =
+            tokio::time::timeout(Duration::from_millis(500), attacker.read(&mut resp_buf))
+                .await
+                .expect("servidor deve encerrar conexão inválida imediatamente");
+        match read_res {
+            Ok(0) => {} // EOF imediato (socket fechado sem resposta JSON)
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => {
+                panic!("esperava encerramento imediato do socket sem payload, obteve {other:?}")
             }
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
-
         assert_eq!(
-            engine.worker_pool.available_permits(),
-            engine.worker_pool.max_concurrency(),
-            "conexões TCP ociosas nunca podem reter permits do worker_pool"
-        );
-        let active_attacker = engine
-            .ip_connections
-            .active_for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert!(
-            active_attacker <= 8,
-            "limite por IP deve conter rajada Slowloris em <= 8 sockets simultâneos, obtido {active_attacker}"
+            engine.worker_pool_available_permits(),
+            initial_permits,
+            "conexão não autenticada não pode reter slot de worker_pool"
         );
 
-        // Submitter autenticado em IP distinto (127.0.0.2 no loopback) conclui QueryStatus e
-        // SubmitAfirAnchor dentro do SLA mesmo com as 20 conexões ociosas abertas.
-        let sla_start = Instant::now();
-        let submitter_socket = TcpSocket::new_v4().unwrap();
-        submitter_socket
-            .bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0))
-            .unwrap();
-        let mut submitter_stream = submitter_socket.connect(addr).await.unwrap();
-        let now = MysticetiConsensusEngine::now_unix_secs();
-
-        let status_frame = sign_frame(
-            "auth-client",
-            &client_sk,
-            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
-            now,
-        );
-        let status_resp: HyperspaceResponse = send_signed_frame_on_stream(
-            &mut submitter_stream,
-            &status_frame,
-            Some(engine.public_key_bytes()),
-            timeouts,
-        )
-        .await
-        .expect("QueryStatus autenticado deve concluir sob Slowloris");
+        // 2. Abre 4 conexões ociosas simultâneas do mesmo IP (atingindo o teto por IP = 4).
+        // A 5ª conexão do mesmo IP deve ser descartada imediatamente pelo IpConnectionLimiter,
+        // enquanto worker_pool permanece 100% livre (desacoplado de conexões ociosas).
+        let mut idle_conns = Vec::new();
+        for _ in 0..4 {
+            let s = TcpStream::connect(addr).await.unwrap();
+            idle_conns.push(s);
+        }
         assert!(
-            matches!(status_resp, HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-slowloris"),
-            "esperado Status, obtido {status_resp:?}"
-        );
-
-        let receipt = afir_signer
-            .issue_receipt(
-                "sess-slowloris",
-                1,
-                now,
-                [0x77; 16],
-                "bafk2-weights-slowloris",
-                arkhe_core::hash_blake3(b"in-slowloris"),
-                arkhe_core::hash_blake3(b"out-slowloris"),
-                arkhe_core::hash_blake3(b"root-slowloris"),
-            )
-            .unwrap();
-        let anchor_frame = sign_frame(
-            "auth-client",
-            &client_sk,
-            serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
-                receipt: Box::new(receipt),
-            })
-            .unwrap(),
-            now,
-        );
-        let anchor_resp: HyperspaceResponse = send_signed_frame_on_stream(
-            &mut submitter_stream,
-            &anchor_frame,
-            Some(engine.public_key_bytes()),
-            timeouts,
-        )
-        .await
-        .expect("SubmitAfirAnchor autenticado deve concluir sob Slowloris");
-        assert!(
-            matches!(anchor_resp, HyperspaceResponse::Anchored { round: 1, .. }),
-            "esperado Anchored(round=1), obtido {anchor_resp:?}"
-        );
-        assert!(
-            sla_start.elapsed() < Duration::from_secs(2),
-            "submitter autenticado excedeu SLA sob Slowloris: {:?}",
-            sla_start.elapsed()
-        );
-        assert_eq!(
-            engine.worker_pool.available_permits(),
-            engine.worker_pool.max_concurrency(),
-            "permit do worker_pool deve ser liberado após processar cada frame"
-        );
-
-        // Após o timeout de handshake (400ms), as conexões ociosas de 127.0.0.1 são encerradas e liberadas pelo RAII.
-        assert!(
-            wait_until(Duration::from_secs(2), || {
+            wait_until(Duration::from_millis(300), || {
                 engine
-                    .ip_connections
-                    .active_for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .ip_limiter
+                    .active_for_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+                    == 4
+            })
+            .await,
+            "deveria registrar 4 conexões ativas para 127.0.0.1"
+        );
+        assert_eq!(
+            engine.worker_pool_available_permits(),
+            initial_permits,
+            "conexões ociosas não devem ocupar slots de worker_pool"
+        );
+
+        let mut blocked = TcpStream::connect(addr).await.unwrap();
+        let mut probe = [0u8; 16];
+        let blocked_read =
+            tokio::time::timeout(Duration::from_millis(300), blocked.read(&mut probe))
+                .await
+                .expect("5ª conexão do mesmo IP deve ser fechada imediatamente");
+        assert!(
+            matches!(blocked_read, Ok(0)) || blocked_read.is_err(),
+            "conexão excedente por IP deve ser rejeitada imediatamente: {blocked_read:?}"
+        );
+
+        // 3. Libera conexões ociosas e confirma que peer legítimo completa handshake v2 e recebe Status.
+        drop(idle_conns);
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                engine
+                    .ip_limiter
+                    .active_for_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
                     == 0
             })
             .await,
-            "conexões anônimas ociosas devem expirar no timeout curto de handshake"
+            "slots por IP devem ser liberados após encerramento das conexões"
         );
 
-        drop(slowloris_sockets);
-        drop(submitter_stream);
-        handle.abort();
-    }
-
-    #[tokio::test]
-    async fn test_unauthenticated_oversized_frame_rejected_before_4mib_alloc() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let engine = MysticetiConsensusEngine::new("node-prealloc".into());
-        let (addr, handle) = engine
-            .bind_and_serve("127.0.0.1:0".parse().unwrap())
-            .await
-            .expect("bind loopback");
-
-        let mut anon_stream = TcpStream::connect(addr).await.unwrap();
-        // Envia apenas o cabeçalho de 4 bytes anunciando 4 MiB (> MAX_UNAUTHENTICATED_FRAME_BYTES)
-        // sem enviar corpo: se não houver checagem pré-alocação, o servidor alocaria 4 MiB e ficaria bloqueado.
-        let oversized_len = (MAX_P2P_FRAME_BYTES as u32).to_be_bytes();
-        anon_stream.write_all(&oversized_len).await.unwrap();
-        anon_stream.flush().await.unwrap();
-
-        let mut probe = [0u8; 16];
-        let read_res = tokio::time::timeout(
-            Duration::from_millis(500),
-            anon_stream.read(&mut probe),
+        let status_resp: HyperspaceResponse = send_authenticated_request(
+            addr,
+            Some(engine.public_key_bytes()),
+            "legit-client",
+            &client_sk,
+            &HyperspaceMessage::QueryStatus,
         )
         .await
-        .expect(
-            "servidor deve fechar imediatamente socket anônimo com frame acima do teto pré-auth",
-        );
-        match read_res {
-            Ok(0) => {}
-            Err(io_err)
-                if matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-                ) => {}
-            other => panic!("esperado fechamento imediato do socket anônimo, obtido {other:?}"),
-        }
-
-        assert_eq!(
-            engine.worker_pool.available_permits(),
-            engine.worker_pool.max_concurrency(),
-            "frame anônimo rejeitado antes da alocação não pode consumir worker_pool"
-        );
+        .expect("cliente legítimo com handshake v2 deve ter sucesso");
+        assert!(matches!(
+            status_resp,
+            HyperspaceResponse::Status { ref node_id, .. } if node_id == "node-v2-edge"
+        ));
+        assert_eq!(engine.worker_pool_available_permits(), initial_permits);
 
         handle.abort();
     }
 
     #[tokio::test]
-    async fn test_restart_preserves_block_keypair_and_prunes_expired_replay_entries() {
+    async fn test_validator_key_provider_reloads_identity_and_prunes_replay_ttl() {
+        use crate::keystore::{FileValidatorKeyProvider, StaticValidatorKeyProvider};
+
         let dir = std::env::temp_dir().join(format!(
-            "arkhe-hyperspace-restart-keystore-{}-{}",
+            "arkhe-hyperspace-keystore-ttl-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -3718,126 +3590,407 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let state_path = dir.join("hyperspace_keystore.db");
+        let state_path = dir.join("consensus.db");
+        let key_path = dir.join("validator_external.key");
 
         let client_sk = SigningKey::generate(&mut OsRng);
         let client_pk = client_sk.verifying_key().to_bytes();
         let afir_kp = MlDsa65KeyPair::generate();
         let afir_pk = afir_kp.public.clone();
         let afir_signer = AfirSigner::new(afir_kp);
+
         let now = MysticetiConsensusEngine::now_unix_secs();
+        let policy = AfirReplayPolicy {
+            max_entries: 64,
+            max_age_secs: 60,
+            max_future_skew_secs: 30,
+        };
 
-        let original_block_pk = {
-            let engine1 = MysticetiConsensusEngine::open("node-keystore-1".into(), &state_path)
-                .expect("abrir motor inicial com SQLite WAL");
-            engine1.allow_client(client_pk);
-            engine1.add_trusted_afir_key(afir_pk.clone()).unwrap();
+        // 1. Boot #1: cria chave externa 0600 fora do SQLite, ancora bloco #1 e registra
+        // uma entrada de replay expirada e uma entrada fresca no SQLite.
+        let original_pubkey = {
+            let store = Arc::new(SqliteConsensusStateStore::open(&state_path).unwrap());
+            let provider: Arc<dyn ValidatorKeyProvider> =
+                Arc::new(FileValidatorKeyProvider::new(&key_path));
+            let engine = MysticetiConsensusEngine::with_state_store_and_key_provider(
+                "val-restart-1".into(),
+                SigningKey::generate(&mut OsRng),
+                policy.clone(),
+                None,
+                Arc::clone(&store) as Arc<dyn ConsensusStateStore>,
+                provider,
+            )
+            .expect("boot #1 com FileValidatorKeyProvider");
 
-            let receipt1 = afir_signer
+            engine.allow_client(client_pk);
+            engine.add_trusted_afir_key(afir_pk.clone()).unwrap();
+
+            let r1 = afir_signer
                 .issue_receipt(
-                    "sess-ks-1",
+                    "sess-ks",
                     1,
                     now,
-                    [0x81; 16],
+                    [0x11; 16],
                     "bafk2-weights-ks",
-                    arkhe_core::hash_blake3(b"in-ks-1"),
-                    arkhe_core::hash_blake3(b"out-ks-1"),
+                    arkhe_core::hash_blake3(b"in-1"),
+                    arkhe_core::hash_blake3(b"out-1"),
                     arkhe_core::hash_blake3(b"root-ks-1"),
                 )
                 .unwrap();
-            let frame1 = sign_frame(
+            let f1 = sign_frame(
                 "client-ks",
                 &client_sk,
                 serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
-                    receipt: Box::new(receipt1),
+                    receipt: Box::new(r1),
                 })
                 .unwrap(),
                 now,
             );
-            let resp1 = engine1.process_authenticated_frame(&frame1, now).await;
+            let resp1 = engine.process_authenticated_frame(&f1, now).await;
             assert!(
                 matches!(resp1, HyperspaceResponse::Anchored { round: 1, .. }),
-                "primeiro bloco antes do restart deve ser ancorado: {resp1:?}"
+                "boot #1 deve ancorar bloco 1, obteve {resp1:?}"
             );
-            engine1.block_public_key().clone()
+
+            // Insere entrada expirada (timestamp muito antigo) diretamente no SQLite.
+            store
+                .record_replay_entry([0xAA; 32], [0xBB; 32], now.saturating_sub(600))
+                .unwrap();
+
+            engine.block_public_key().clone()
         };
 
-        // Injeta uma entrada expirada em replay_entries diretamente no SQLite WAL.
-        let expired_msg_id = [0xEE; 32];
+        // Verifica isolamento: arquivo externo existe com 0600 e SQLite não armazena chave privada.
+        assert!(key_path.exists());
+        #[cfg(unix)]
         {
-            let store = SqliteConsensusStateStore::open(&state_path).unwrap();
-            store
-                .record_replay_entry(client_pk, expired_msg_id, now.saturating_sub(3_600))
-                .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
-
-        // Reabre no mesmo SQLite WAL: deve preservar block_keypair, inserir novo bloco sem UntrustedValidator
-        // e podar a entrada expirada de replay_entries.
-        {
-            let engine2 = MysticetiConsensusEngine::open("node-keystore-1".into(), &state_path)
-                .expect("reabrir motor no mesmo SQLite WAL");
-            assert_eq!(
-                engine2.block_public_key(),
-                &original_block_pk,
-                "block_keypair ML-DSA-65 deve ser preservado entre reinicializações"
-            );
-
-            engine2.allow_client(client_pk);
-            engine2.add_trusted_afir_key(afir_pk).unwrap();
-
-            let receipt2 = afir_signer
-                .issue_receipt(
-                    "sess-ks-2",
-                    2,
-                    now,
-                    [0x82; 16],
-                    "bafk2-weights-ks",
-                    arkhe_core::hash_blake3(b"in-ks-2"),
-                    arkhe_core::hash_blake3(b"out-ks-2"),
-                    arkhe_core::hash_blake3(b"root-ks-2"),
-                )
-                .unwrap();
-            let frame2 = sign_frame(
-                "client-ks",
-                &client_sk,
-                serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
-                    receipt: Box::new(receipt2),
-                })
-                .unwrap(),
-                now,
-            );
-            let resp2 = engine2.process_authenticated_frame(&frame2, now).await;
-            assert!(
-                matches!(resp2, HyperspaceResponse::Anchored { round: 2, .. }),
-                "novo bloco pós-restart deve ser inserido sem erro UntrustedValidator: {resp2:?}"
-            );
-        }
-
-        let store_after = SqliteConsensusStateStore::open(&state_path).unwrap();
-        let snap_after = store_after.load_snapshot().unwrap();
+        let secret_bytes = fs::read(&key_path).unwrap();
+        let db_bytes = fs::read(&state_path).unwrap();
         assert!(
-            !snap_after
+            !db_bytes.windows(32).any(|w| w == &secret_bytes[0..32]),
+            "bytes secretos da chave ML-DSA-65 não podem existir no arquivo SQLite"
+        );
+
+        // 2. Reabertura com chave divergente deve falhar fechado contra dag_committee.
+        let wrong_provider: Arc<dyn ValidatorKeyProvider> = Arc::new(
+            StaticValidatorKeyProvider::from_keypair(&MlDsa65KeyPair::generate()),
+        );
+        let wrong_boot = MysticetiConsensusEngine::open_with_key_provider(
+            "val-restart-1".into(),
+            &state_path,
+            wrong_provider,
+        );
+        assert!(
+            wrong_boot.is_err(),
+            "reinício com chave divergente de dag_committee deve falhar fechado"
+        );
+
+        // 3. Boot #2: reinicia com FileValidatorKeyProvider apontando para a chave externa.
+        // Deve podar a entrada expirada, preservar a fresca e assinar bloco #2 sem UntrustedValidator.
+        let store2 = Arc::new(SqliteConsensusStateStore::open(&state_path).unwrap());
+        let provider2: Arc<dyn ValidatorKeyProvider> =
+            Arc::new(FileValidatorKeyProvider::new(&key_path));
+        let engine2 = MysticetiConsensusEngine::with_state_store_and_key_provider(
+            "val-restart-1".into(),
+            SigningKey::generate(&mut OsRng),
+            policy,
+            None,
+            Arc::clone(&store2) as Arc<dyn ConsensusStateStore>,
+            provider2,
+        )
+        .expect("boot #2 com FileValidatorKeyProvider")
+        .with_replay_prune_interval(Duration::from_millis(25));
+
+        assert_eq!(engine2.block_public_key(), &original_pubkey);
+        let snap_after_boot = store2.load_snapshot().unwrap();
+        assert!(
+            snap_after_boot
                 .replay_entries
                 .iter()
-                .any(|(_, msg_id, _)| *msg_id == expired_msg_id),
-            "entrada expirada em replay_entries deve ter sido podada no boot"
+                .all(|(s, m, _)| !(*s == [0xAA; 32] && *m == [0xBB; 32])),
+            "entrada de replay expirada deve ter sido podada no boot"
         );
-        assert!(
-            snap_after.replay_entries.len() >= 2,
-            "entradas válidas dentro da janela de replay devem ser preservadas"
+        assert_eq!(
+            snap_after_boot.replay_entries.len(),
+            1,
+            "apenas a entrada fresca do boot #1 deve permanecer"
         );
 
-        // Validação fail-closed: se dag_committee divergir da chave persistida em node_identity, boot falha.
-        let rogue_kp = MlDsa65KeyPair::generate();
-        let mut tampered_committee = BTreeMap::new();
-        tampered_committee.insert("node-keystore-1".to_string(), rogue_kp.public);
-        store_after.save_committee(&tampered_committee).unwrap();
-        let mismatch_err = MysticetiConsensusEngine::open("node-keystore-1".into(), &state_path);
+        engine2.allow_client(client_pk);
+        engine2.add_trusted_afir_key(afir_pk).unwrap();
+
+        let r2 = afir_signer
+            .issue_receipt(
+                "sess-ks",
+                2,
+                now + 1,
+                [0x22; 16],
+                "bafk2-weights-ks",
+                arkhe_core::hash_blake3(b"in-2"),
+                arkhe_core::hash_blake3(b"out-2"),
+                arkhe_core::hash_blake3(b"root-ks-2"),
+            )
+            .unwrap();
+        let f2 = sign_frame(
+            "client-ks",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(r2),
+            })
+            .unwrap(),
+            now + 1,
+        );
+        let resp2 = engine2.process_authenticated_frame(&f2, now + 1).await;
         assert!(
-            matches!(mismatch_err, Err(ConsensusStateError::Persistence(_))),
-            "divergência entre node_identity e dag_committee deve falhar fechado no boot"
+            matches!(resp2, HyperspaceResponse::Anchored { round: 2, .. }),
+            "boot #2 deve assinar e inserir novo bloco DAG sem UntrustedValidator, obteve {resp2:?}"
+        );
+
+        // 4. Verifica poda periódica em execução durante o ciclo de vida do listener.
+        let (_addr, listener_handle) = engine2
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind loopback");
+        store2
+            .record_replay_entry([0xCC; 32], [0xDD; 32], now.saturating_sub(900))
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_millis(400), || {
+                store2
+                    .load_snapshot()
+                    .unwrap()
+                    .replay_entries
+                    .iter()
+                    .all(|(s, m, _)| !(*s == [0xCC; 32] && *m == [0xDD; 32]))
+            })
+            .await,
+            "rotina periódica do listener deve podar replay_entries expiradas"
+        );
+
+        listener_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sqlite_durability_mode_configures_synchronous_pragma() {
+        let dir = std::env::temp_dir().join(format!(
+            "arkhe-hyperspace-durability-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let full_path = dir.join("full.db");
+        let full_store = SqliteConsensusStateStore::open(&full_path).unwrap();
+        assert_eq!(full_store.durability_mode(), SqliteDurabilityMode::Full);
+        let full_sync: i64 = full_store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            full_sync, 2,
+            "modo Full deve configurar synchronous = FULL (2)"
+        );
+
+        let normal_path = dir.join("wal_normal.db");
+        let normal_store = SqliteConsensusStateStore::open_with_durability(
+            &normal_path,
+            SqliteDurabilityMode::WalNormal,
+        )
+        .unwrap();
+        assert_eq!(
+            normal_store.durability_mode(),
+            SqliteDurabilityMode::WalNormal
+        );
+        let normal_sync: i64 = normal_store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            normal_sync, 1,
+            "modo WalNormal deve configurar synchronous = NORMAL (1)"
+        );
+
+        let mem_normal =
+            SqliteConsensusStateStore::in_memory_with_durability(SqliteDurabilityMode::WalNormal)
+                .unwrap();
+        assert_eq!(
+            mem_normal.durability_mode(),
+            SqliteDurabilityMode::WalNormal
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_async_state_store_writes_release_locks_and_use_spawn_blocking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+
+        struct SpyStateStore {
+            inner: SqliteConsensusStateStore,
+            worker_thread: ThreadId,
+            dag_lock: Mutex<Option<Arc<Mutex<MysticetiDagState>>>>,
+            replay_lock: Mutex<Option<Arc<Mutex<AfirReplayGuard>>>>,
+            blocking_calls: AtomicUsize,
+        }
+
+        impl SpyStateStore {
+            fn assert_offloaded_and_locks_released(&self, op: &str) {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.worker_thread,
+                    "{op} deve executar em pool spawn_blocking fora da thread worker Tokio"
+                );
+                if let Some(dag) = self.dag_lock.lock().unwrap().as_ref() {
+                    assert!(
+                        dag.try_lock().is_ok(),
+                        "self.dag não pode permanecer bloqueado durante {op}"
+                    );
+                }
+                if let Some(replay) = self.replay_lock.lock().unwrap().as_ref() {
+                    assert!(
+                        replay.try_lock().is_ok(),
+                        "self.replay_guard não pode permanecer bloqueado durante {op}"
+                    );
+                }
+                self.blocking_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        impl ConsensusStateStore for SpyStateStore {
+            fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError> {
+                self.inner.load_snapshot()
+            }
+
+            fn save_committee(
+                &self,
+                committee: &BTreeMap<String, MlDsa65PublicKey>,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.save_committee(committee)
+            }
+
+            fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("append_dag_block");
+                self.inner.append_dag_block(block)
+            }
+
+            fn record_replay_entry(
+                &self,
+                sender: [u8; 32],
+                message_id: [u8; 32],
+                timestamp_secs: u64,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("record_replay_entry");
+                self.inner
+                    .record_replay_entry(sender, message_id, timestamp_secs)
+            }
+
+            fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+                self.inner.prune_replay_entries(cutoff_secs)
+            }
+
+            fn put_anchored_afir_root(
+                &self,
+                inference_root: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("put_anchored_afir_root");
+                self.inner
+                    .put_anchored_afir_root(inference_root, block_hash)
+            }
+
+            fn put_anchored_mmr_root(
+                &self,
+                bagged_peak_hash: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.assert_offloaded_and_locks_released("put_anchored_mmr_root");
+                self.inner
+                    .put_anchored_mmr_root(bagged_peak_hash, block_hash)
+            }
+
+            fn put_admitted_proposal(
+                &self,
+                proposal: &SelfImprovementProposal,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.put_admitted_proposal(proposal)
+            }
+
+            fn health_check(&self) -> Result<(), ConsensusStateError> {
+                self.inner.health_check()
+            }
+        }
+
+        let spy = Arc::new(SpyStateStore {
+            inner: SqliteConsensusStateStore::in_memory_with_durability(
+                SqliteDurabilityMode::WalNormal,
+            )
+            .unwrap(),
+            worker_thread: std::thread::current().id(),
+            dag_lock: Mutex::new(None),
+            replay_lock: Mutex::new(None),
+            blocking_calls: AtomicUsize::new(0),
+        });
+
+        let engine = MysticetiConsensusEngine::with_state_store(
+            "node-blocking-check".into(),
+            SigningKey::generate(&mut OsRng),
+            AfirReplayPolicy::default(),
+            None,
+            Arc::clone(&spy) as Arc<dyn ConsensusStateStore>,
+        )
+        .unwrap();
+        *spy.dag_lock.lock().unwrap() = Some(Arc::clone(&engine.dag));
+        *spy.replay_lock.lock().unwrap() = Some(Arc::clone(&engine.replay_guard));
+
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+        let mmr_pqc = MlDsa65KeyPair::generate();
+        let mmr_ed = SigningKey::generate(&mut OsRng);
+        engine
+            .add_trusted_mmr_keys(mmr_pqc.public.clone(), mmr_ed.verifying_key().to_bytes())
+            .unwrap();
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let peak = arkhe_core::hash_blake3(b"peak-spawn-blocking");
+        let msg = HyperspaceMessage::SubmitMmrAnchor {
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-blocking".into(),
+                1,
+                peak,
+                8,
+                &mmr_pqc,
+                &mmr_ed,
+            ),
+        };
+        let frame = sign_frame(
+            "client-blocking",
+            &client_sk,
+            serde_json::to_vec(&msg).unwrap(),
+            now,
+        );
+
+        let resp = engine.process_authenticated_frame(&frame, now).await;
+        assert!(
+            matches!(resp, HyperspaceResponse::Anchored { round: 1, .. }),
+            "SubmitMmrAnchor deve ancorar via spawn_blocking sem segurar locks, obteve {resp:?}"
+        );
+        assert_eq!(
+            spy.blocking_calls.load(Ordering::SeqCst),
+            3,
+            "esperadas 3 escritas SQLite em spawn_blocking (record_replay_entry, append_dag_block, put_anchored_mmr_root)"
+        );
     }
 }

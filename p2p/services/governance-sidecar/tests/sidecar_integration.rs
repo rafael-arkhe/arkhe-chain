@@ -548,7 +548,11 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
 
     // 9. Verify hash-chained audit ledger
     let ledger_resp = client
-        .send(&IpcRequest::GetAuditLedger { verify_full: false })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        })
         .await
         .unwrap();
     match ledger_resp {
@@ -1040,7 +1044,11 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
 
     // 7. Verify hash-chained audit ledger covers all decisions
     match client
-        .send(&IpcRequest::GetAuditLedger { verify_full: false })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        })
         .await
         .unwrap()
     {
@@ -1245,7 +1253,11 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
 
     // 8. Unified AuditLedger contains both L4 and WeightGateDecision entries with valid chain
     let ledger_resp = client
-        .send(&IpcRequest::GetAuditLedger { verify_full: false })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        })
         .await
         .unwrap();
     match ledger_resp {

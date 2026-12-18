@@ -100,6 +100,7 @@ fn build_fixture(
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: "exec-1".into(),
+        formal_invariant_proof: None,
     };
     let worker_digest = worker.digest();
 
@@ -144,6 +145,7 @@ fn build_fixture(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "review-1".into(),
+        formal_invariant_proof: None,
     };
     let human_att_digest = human_attestation.digest();
 

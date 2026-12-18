@@ -12,23 +12,25 @@ export function RepresentationDeclaration({
   onRecorded: (id: string) => void;
 }) {
   const { data } = useEnterprise();
-  const [capacity, setCapacity] = useState('administrator');
+  const [kind, setKind] = useState<'ECnpj' | 'PowerOfAttorney'>('ECnpj');
+  const [capacity, setCapacity] = useState<'administrator' | 'director' | 'attorney'>('administrator');
   const [files, setFiles] = useState<Record<string, File>>({});
+  const [certificateFile, setCertificateFile] = useState<File | null>(null);
+  const [intermediateFiles, setIntermediateFiles] = useState<File[]>([]);
   const [key, setKey] = useState<File | null>(null);
   const [accepted, setAccepted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recorded, setRecorded] = useState(false);
   const policy = data.representationPolicy;
-  const supported = policy.phase === 'internal' && preview.configuration.sectorId === 'generic';
+  const supported = Boolean(
+    policy.gatewayConfigured && policy.custodyConfigured && policy.powersVerified,
+  );
   const required = [
     'constitution',
     'identity',
-    ...(capacity === 'director'
-      ? ['election']
-      : capacity === 'attorney'
-        ? ['power-of-attorney']
-        : []),
+    ...(capacity === 'director' ? ['election'] : []),
+    ...(capacity === 'attorney' || kind === 'PowerOfAttorney' ? ['power-of-attorney'] : []),
   ];
   const names: Record<string, string> = {
     constitution: 'Contrato social ou estatuto',
@@ -41,17 +43,43 @@ export function RepresentationDeclaration({
     setBusy(true);
     setError('');
     try {
-      if (!key || !accepted || required.some(kind => !files[kind])) {
-        throw new Error('Selecione todos os documentos, sua chave e confirme a declaração.');
+      if (!supported) {
+        throw new Error(
+          'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
+        );
       }
+      if (!key || !certificateFile || !accepted || required.some(docKind => !files[docKind])) {
+        throw new Error(
+          'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
+        );
+      }
+      if (certificateFile.size === 0 || certificateFile.size > 65536) {
+        throw new Error('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.');
+      }
+      const certificatePem = (await certificateFile.text()).trim();
+      if (!certificatePem.includes('-----BEGIN CERTIFICATE-----')) {
+        throw new Error('Certificado ICP-Brasil deve estar em formato PEM válido.');
+      }
+      const intermediatePems = await Promise.all(
+        intermediateFiles.map(async file => {
+          if (file.size === 0 || file.size > 65536) {
+            throw new Error('Cada certificado intermediário PEM deve ter entre 1 byte e 64 KiB.');
+          }
+          const pem = (await file.text()).trim();
+          if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
+            throw new Error('Cada certificado intermediário deve estar em formato PEM válido.');
+          }
+          return pem;
+        }),
+      );
       const documents = await Promise.all(
-        required.map(async kind => {
-          if (files[kind].size === 0 || files[kind].size > 20 * 1024 * 1024) {
+        required.map(async docKind => {
+          if (files[docKind].size === 0 || files[docKind].size > 20 * 1024 * 1024) {
             throw new Error('Cada documento deve ter entre 1 byte e 20 MiB.');
           }
-          const digest = await crypto.subtle.digest('SHA-256', await files[kind].arrayBuffer());
+          const digest = await crypto.subtle.digest('SHA-256', await files[docKind].arrayBuffer());
           return {
-            kind,
+            kind: docKind,
             sha256: [...new Uint8Array(digest)]
               .map(byte => byte.toString(16).padStart(2, '0'))
               .join(''),
@@ -60,17 +88,21 @@ export function RepresentationDeclaration({
       );
       const challenge = await api<{ id: string; statement: string }>(
         'enterprise/representation/challenge',
-        { previewHash: preview.previewHash, capacity, documents },
+        { previewHash: preview.previewHash, kind, capacity, documents },
       );
       if (key.size > 16384) throw new Error('Chave inválida.');
       const signature = await signLocally(await key.text(), challenge.statement);
       const result = await api<{ id: string }>('enterprise/representation/record', {
         challengeId: challenge.id,
         signature,
+        certificatePem,
+        ...(intermediatePems.length ? { intermediatePems } : {}),
       });
       onRecorded(result.id);
       setRecorded(true);
       setKey(null);
+      setCertificateFile(null);
+      setIntermediateFiles([]);
       setFiles({});
     } catch (failure) {
       setError((failure as Error).message);
@@ -83,32 +115,50 @@ export function RepresentationDeclaration({
     <section className="ent-panel">
       <h3>Base de representação do signatário</h3>
       <p className="ent-muted">
-        Cadastro CNPJ e poderes de representação são verificações distintas.
+        Cadastro CNPJ e poderes de representação ICP-Brasil são verificações distintas.
       </p>
       {!supported ? (
         <p className="ent-info">
-          {['finance', 'health', 'government'].includes(preview.configuration.sectorId)
-            ? 'Este setor regulado exige procuração com escopo verificado ou e-CNPJ e análise dos poderes.'
-            : 'Autodeclaração está disponível somente para perfil genérico em piloto interno explicitamente habilitado no servidor.'}{' '}
-          Os verificadores e-CAC/e-CNPJ ainda não estão integrados. A confirmação permanece
-          bloqueada.
+          A verificação de representação ICP-Brasil está indisponível nesta instalação porque os
+          serviços obrigatórios do servidor não estão configurados (
+          {[
+            !policy.gatewayConfigured ? 'verificador ICP-Brasil (arkhe-pix-gateway)' : null,
+            !policy.custodyConfigured ? 'carimbo de tempo RFC 3161 (arkhe-custody)' : null,
+          ]
+            .filter(Boolean)
+            .join(' e ') || 'política de verificação de poderes'}
+          ). A confirmação do perfil permanece desabilitada.
         </p>
       ) : recorded ? (
         <p className="ent-info" role="status">
-          Declaração e hashes registrados no WormGraph local. Poderes legais não verificados; sem
-          carimbo de tempo externo.
+          Representação ICP-Brasil ({kind === 'ECnpj' ? 'e-CNPJ' : 'Procuração'}) verificada pelo
+          servidor e selada com carimbo do tempo externo RFC 3161.
         </p>
       ) : (
         <>
           <p className="ent-muted">
-            Somente os hashes dos anexos são enviados. Guarde os documentos originais para
-            auditoria. A chave privada permanece no navegador.
+            Somente os hashes SHA-256 dos documentos anexos são enviados. O certificado ICP-Brasil é
+            validado pelo servidor e apenas o resumo criptográfico recebe carimbo do tempo RFC 3161.
+            A chave privada Ed25519 permanece no navegador.
           </p>
+          <label>
+            Modalidade de comprovação ICP-Brasil
+            <select
+              value={kind}
+              onChange={event => setKind(event.target.value as 'ECnpj' | 'PowerOfAttorney')}
+              disabled={busy}
+            >
+              <option value="ECnpj">e-CNPJ ICP-Brasil</option>
+              <option value="PowerOfAttorney">Procuração com escopo verificado (ICP-Brasil)</option>
+            </select>
+          </label>
           <label>
             Condição declarada
             <select
               value={capacity}
-              onChange={event => setCapacity(event.target.value)}
+              onChange={event =>
+                setCapacity(event.target.value as 'administrator' | 'director' | 'attorney')
+              }
               disabled={busy}
             >
               <option value="administrator">Sócio-administrador</option>
@@ -116,19 +166,40 @@ export function RepresentationDeclaration({
               <option value="attorney">Procurador</option>
             </select>
           </label>
-          {required.map(kind => (
-            <label key={kind}>
-              {names[kind]}
+          {required.map(docKind => (
+            <label key={docKind}>
+              {names[docKind]}
               <input
                 type="file"
                 disabled={busy}
                 onChange={event => {
                   const file = event.target.files?.[0];
-                  if (file) setFiles(values => ({ ...values, [kind]: file }));
+                  if (file) setFiles(values => ({ ...values, [docKind]: file }));
                 }}
               />
             </label>
           ))}
+          <label>
+            Certificado ICP-Brasil (.pem)
+            <input
+              type="file"
+              accept=".pem,.crt,.cer"
+              disabled={busy}
+              onChange={event => setCertificateFile(event.target.files?.[0] || null)}
+            />
+          </label>
+          <label>
+            Certificados intermediários ICP-Brasil (.pem, opcional)
+            <input
+              type="file"
+              accept=".pem,.crt,.cer"
+              multiple
+              disabled={busy}
+              onChange={event =>
+                setIntermediateFiles(event.target.files ? Array.from(event.target.files) : [])
+              }
+            />
+          </label>
           <label>
             Chave Ed25519 da sua conta (.pem)
             <input
@@ -146,8 +217,8 @@ export function RepresentationDeclaration({
               disabled={busy}
             />
             <span>
-              Declaro representar a empresa na condição indicada, conforme os documentos listados.
-              Entendo que este registro local não comprova meus poderes legais.
+              Declaro representar a organização na condição indicada e autorizo a verificação da
+              cadeia ICP-Brasil e a selagem do resumo com carimbo do tempo RFC 3161.
             </span>
           </label>
           <button
@@ -156,7 +227,7 @@ export function RepresentationDeclaration({
             disabled={busy}
             onClick={() => void record()}
           >
-            {busy ? 'Assinando e registrando…' : 'Assinar declaração e registrar hashes'}
+            {busy ? 'Verificando e selando…' : 'Verificar representação ICP-Brasil e selar RFC 3161'}
           </button>
         </>
       )}

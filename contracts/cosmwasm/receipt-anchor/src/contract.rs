@@ -2042,6 +2042,138 @@ mod tests {
         assert_eq!(state.latest_receipt_hash, hash_gmp);
     }
 
+    fn unescape_bash_printf_q(escaped: &str) -> String {
+        let mut out = String::with_capacity(escaped.len());
+        let mut chars = escaped.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deploy_script_dry_run_instantiate_msg_deserializes() {
+        #[derive(cosmwasm_schema::serde::Deserialize)]
+        #[serde(crate = "cosmwasm_schema::serde")]
+        struct TrustManifestView {
+            axelar_gmp_profile: TrustManifestProfile,
+            reason_codes: Vec<String>,
+        }
+
+        #[derive(cosmwasm_schema::serde::Deserialize)]
+        #[serde(crate = "cosmwasm_schema::serde")]
+        struct TrustManifestProfile {
+            activation_procedure: Vec<String>,
+        }
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script_path = manifest_dir.join("scripts/deploy_juno_feepay.sh");
+
+        let output = std::process::Command::new("bash")
+            .arg(&script_path)
+            .arg("--dry-run")
+            .output()
+            .expect("falha ao executar deploy_juno_feepay.sh --dry-run");
+        assert!(
+            output.status.success(),
+            "deploy_juno_feepay.sh --dry-run falhou: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8(output.stdout).expect("saída UTF-8 inválida");
+        let instantiate_line = stdout
+            .lines()
+            .find(|line| line.starts_with("[dry-run] junod tx wasm instantiate "))
+            .expect("linha de instantiate não encontrada na saída do --dry-run");
+
+        let tokens: Vec<&str> = instantiate_line.split_whitespace().collect();
+        // [dry-run] junod tx wasm instantiate <code_id> <INIT_MSG> --from ...
+        assert!(
+            tokens.len() > 6,
+            "formato inesperado da linha instantiate: {instantiate_line}"
+        );
+        let init_msg_json = unescape_bash_printf_q(tokens[6]);
+        let parsed: InstantiateMsg = from_json(init_msg_json.as_bytes()).unwrap_or_else(|err| {
+            panic!("INIT_MSG emitido pelo script não desserializa em InstantiateMsg: {err}\nJSON: {init_msg_json}")
+        });
+        assert_eq!(
+            parsed.rate_limit,
+            Some(RateLimitConfig {
+                max_receipts_per_epoch: 100,
+                epoch_duration_secs: 3600,
+            })
+        );
+        assert!(!parsed.allowed_relayers.is_empty());
+        assert!(!parsed.emitter_addresses.is_empty());
+
+        let trust_manifest_raw =
+            std::fs::read_to_string(manifest_dir.join("axelar-trust-declaration.v1.json"))
+                .expect("falha ao ler axelar-trust-declaration.v1.json");
+        let trust_schema_raw =
+            std::fs::read_to_string(manifest_dir.join("axelar-trust-declaration.schema.json"))
+                .expect("falha ao ler axelar-trust-declaration.schema.json");
+
+        for stale in [
+            "AddAllowedRelayer",
+            "ConfigureGmpReceiver",
+            "REJECTED_GMP_INACTIVE",
+        ] {
+            assert!(
+                !trust_manifest_raw.contains(stale),
+                "axelar-trust-declaration.v1.json ainda contém identificador obsoleto: {stale}"
+            );
+            assert!(
+                !trust_schema_raw.contains(stale),
+                "axelar-trust-declaration.schema.json ainda contém identificador obsoleto: {stale}"
+            );
+        }
+
+        let manifest: TrustManifestView = from_json(trust_manifest_raw.as_bytes())
+            .expect("falha ao desserializar axelar-trust-declaration.v1.json");
+        let procedure_joined = manifest.axelar_gmp_profile.activation_procedure.join("\n");
+        assert!(procedure_joined.contains("UpdateAllowedRelayers"));
+        assert!(procedure_joined.contains("UpdateAxelarConfig"));
+
+        let contract_error_prefixes = [
+            ContractError::HighSSignature {
+                emitter_address: "e".to_string(),
+            }
+            .to_string(),
+            ContractError::RateLimitExceeded {
+                emitter_address: "e".to_string(),
+                limit: 1,
+                epoch: 0,
+            }
+            .to_string(),
+            ContractError::UnauthorizedRelayer {
+                sender: "s".to_string(),
+            }
+            .to_string(),
+            ContractError::AxelarNotConfigured {}.to_string(),
+        ];
+
+        assert!(manifest
+            .reason_codes
+            .iter()
+            .any(|code| code == "REJECTED_AXELAR_NOT_CONFIGURED"));
+        for code in &manifest.reason_codes {
+            let matches_contract_error = contract_error_prefixes
+                .iter()
+                .any(|err_str| err_str.starts_with(code.as_str()));
+            let is_operational_feepay_code = code == "REJECTED_SPONSOR_EXHAUSTED";
+            assert!(
+                matches_contract_error || is_operational_feepay_code,
+                "reason_code '{code}' em axelar-trust-declaration.v1.json não corresponde a ContractError nem a REJECTED_SPONSOR_EXHAUSTED"
+            );
+        }
+    }
+
     #[test]
     fn deploy_script_dry_run_matches_cosmwasm_schema() {
         use std::path::Path;

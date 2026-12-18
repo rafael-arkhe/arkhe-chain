@@ -55,7 +55,7 @@ def _tx_hash(seed: int) -> str:
 
 def test_default_instantiation_succeeds_without_errors() -> None:
     planner = HierarchicalPlanner()
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(require_authority_token=False)
     report = cycle.step(NOMINAL)
     assert planner is not None
     assert report["halted"] is False
@@ -203,6 +203,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         body=SimulatedBody(),
         episodic_memory=memory,
         action_gate_client=evm_client,
+        require_authority_token=False,
     )
     r_evm = cycle_evm.step(NOMINAL, external_goal="COMPETENCE")
     assert evm_calls == 1
@@ -219,6 +220,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         wormgraph_client=InMemoryWormGraphClient(),
         action_gate_client=wg_client,
         strict_onchain_finality=False,
+        require_authority_token=False,
     )
     r_wg = cycle_wg.step(CRITICAL, external_goal="VIABILITY")
     assert len(wg_client.history) == 1
@@ -238,6 +240,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         body=gated_body,
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
+        require_authority_token=False,
     )
     assert gated_body.require_actuation_grant is True
     # Chamada direta sem grant falha fechado
@@ -277,7 +280,11 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing() -> 
 
     # 1. action_gate_client=None -> G_FAIL, actuation_allowed=False, 0 chamadas em body.apply
     body_none = SimulatedBody()
-    cycle_none = AgenticCognitiveCycle(body=body_none, action_gate_client=None)
+    cycle_none = AgenticCognitiveCycle(
+        body=body_none,
+        action_gate_client=None,
+        require_authority_token=False,
+    )
     step_before = cycle_none.step_index
     with mock.patch.object(body_none, "apply", wraps=body_none.apply) as apply_spy:
         r_none = cycle_none.step(NOMINAL, external_goal="COMPETENCE")
@@ -297,6 +304,7 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing() -> 
         body=body_evm,
         episodic_memory=EpisodicMemoryAdapter(transport=sim_no_s7.rpc_transport),
         action_gate_client=evm_client_no_s7,
+        require_authority_token=False,
     )
     with mock.patch.object(body_evm, "apply", wraps=body_evm.apply) as apply_spy_evm:
         r_evm = cycle_evm.step(NOMINAL, external_goal="COMPETENCE")
@@ -314,6 +322,7 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing() -> 
         body=body_ok,
         episodic_memory=EpisodicMemoryAdapter(transport=sim_ok.rpc_transport),
         action_gate_client=evm_client_ok,
+        require_authority_token=False,
     )
     with mock.patch.object(body_ok, "apply", wraps=body_ok.apply) as apply_spy_ok:
         r_ok = cycle_ok.step(NOMINAL, external_goal="COMPETENCE")
@@ -516,6 +525,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
             body=ok_body,
             action_gate_client=ok_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
         with (
             mock.patch.object(
@@ -559,6 +569,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
                 body=body,
                 action_gate_client=client,
                 strict_onchain_finality=True,
+                require_authority_token=False,
             )
             with (
                 mock.patch.object(
@@ -597,6 +608,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
             body=unbound_body,
             action_gate_client=unbound_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
         with (
             mock.patch.object(

@@ -1253,6 +1253,7 @@ mod tests {
             confidence_bps: Some(9000),
             uncertainty_note: None,
             execution_id: "e1".into(),
+            formal_invariant_proof: None,
         };
         let policy = PolicyBinding {
             policy_id: "p1".into(),

@@ -144,13 +144,28 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(tp["status"], "OPEN")
 
         self.assertTrue(ga["claims_production_readiness"])
-        self.assertIn("podman_runtime_qualification", ga["required_gates"])
-        self.assertIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
+        self.assertIn("podman_runtime_containment", ga["required_gates"])
+        self.assertIn("podman_runtime_containment", ga["external_evidence"]["blocking_gates"])
+        self.assertNotIn("podman_runtime_qualification", ga["required_gates"])
+        self.assertNotIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
         self.assertEqual(ga["onprem_signoffs"]["completed_count"], 0)
         self.assertEqual(ga["onprem_signoffs"]["status"], "OPEN")
         self.assertFalse(ga["eligible"])
         self.assertEqual(ga["status"], "OPEN")
+
+    def test_commercial_ga_gates_have_no_duplicates(self) -> None:
+        manifest = rg.build_release_gate_manifest(ROOT)
+        ga = manifest["release_tier"]["commercial_ga"]
+        required_gates = ga["required_gates"]
+        blocking_gates = ga["external_evidence"]["blocking_gates"]
+
+        self.assertEqual(len(required_gates), len(set(required_gates)), msg=required_gates)
+        self.assertEqual(len(blocking_gates), len(set(blocking_gates)), msg=blocking_gates)
+        self.assertEqual(required_gates.count("windows_signed_release"), 1)
+        self.assertEqual(required_gates.count("podman_runtime_containment"), 1)
+        self.assertNotIn("podman_runtime_qualification", required_gates)
+        self.assertNotIn("podman_runtime_qualification", blocking_gates)
 
     def test_freshness_check_fails_when_release_workflow_changes_without_status_md_update(
         self,
@@ -428,6 +443,93 @@ class ReleaseGatesTests(unittest.TestCase):
             rg.sync_status_md(repo, manifest)
             _, errors_after = rg.run_all_checks(repo)
             self.assertEqual(errors_after, [], msg=errors_after)
+
+    def test_arkhe_verify_release_sbom_and_compose_context(self) -> None:
+        workflow_text = (ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL).read_text(encoding="utf-8")
+        sbom_match = re.search(
+            r"bash\s+scripts/generate-sbom\.sh\s+\\\n\s+[^\n]+\\\n\s+[^\n]+\\\n\s+(\S+)",
+            workflow_text,
+        )
+        self.assertIsNotNone(
+            sbom_match,
+            msg="arkhe-verify-release.yml must invoke bash scripts/generate-sbom.sh with PROJECT_DIR",
+        )
+        project_dir_arg = sbom_match.group(1)
+        self.assertEqual(
+            project_dir_arg,
+            ".",
+            msg=(
+                "arkhe-verify-release.yml must pass '.' (repository root) as PROJECT_DIR "
+                f"to scripts/generate-sbom.sh, got {project_dir_arg!r}"
+            ),
+        )
+        self.assertTrue((ROOT / project_dir_arg / "Cargo.toml").is_file())
+
+        compose_path = ROOT / "packaging/core/deploy/compose.yaml"
+        compose_text = compose_path.read_text(encoding="utf-8")
+        self.assertIn("context: ../../..", compose_text)
+        self.assertIn("dockerfile: packaging/core/deploy/Dockerfile", compose_text)
+        self.assertTrue((compose_path.parent / "../../.." / "Cargo.toml").resolve().is_file())
+        self.assertTrue(
+            (compose_path.parent / "../../.." / "packaging/core/deploy/Dockerfile")
+            .resolve()
+            .is_file()
+        )
+        self.assertIn("/docker-entrypoint-initdb.d:ro", compose_text)
+
+        cloud_validator_dir = str(ROOT / "packaging/core/deploy/cloud")
+        if cloud_validator_dir not in sys.path:
+            sys.path.insert(0, cloud_validator_dir)
+        import validate_cloud_manifests as vcm  # noqa: E402
+
+        self.assertEqual(vcm.check_compose_initdb(compose_path), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_deploy = Path(td) / "deploy"
+            tmp_deploy.mkdir(parents=True, exist_ok=True)
+
+            # Removing /docker-entrypoint-initdb.d mount must fail validation
+            no_mount_compose = tmp_deploy / "compose.yaml"
+            no_mount_compose.write_text(
+                "\n".join(
+                    line
+                    for line in compose_text.splitlines()
+                    if "/docker-entrypoint-initdb.d" not in line
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            no_mount_errors = vcm.check_compose_initdb(no_mount_compose)
+            self.assertTrue(
+                any("/docker-entrypoint-initdb.d" in err for err in no_mount_errors),
+                msg=no_mount_errors,
+            )
+
+            # Duplicate numeric migration prefixes must fail validation
+            dup_dir = tmp_deploy / "initdb"
+            dup_dir.mkdir(parents=True, exist_ok=True)
+            (dup_dir / "20261217000001_first.sql").write_text(
+                "CREATE TABLE revoked_tokens ();\n", encoding="utf-8"
+            )
+            (dup_dir / "20261217000001_second.sql").write_text(
+                "CREATE FUNCTION arkhe_list_active_revoked_tokens() RETURNS void LANGUAGE sql AS $$ $$;",
+                encoding="utf-8",
+            )
+            dup_compose = tmp_deploy / "compose_dup.yaml"
+            dup_compose.write_text(
+                "services:\n"
+                "  postgres:\n"
+                "    image: postgres:16\n"
+                "    volumes:\n"
+                "      - pg:/var/lib/postgresql/data\n"
+                "      - ./initdb:/docker-entrypoint-initdb.d:ro\n",
+                encoding="utf-8",
+            )
+            dup_errors = vcm.check_compose_initdb(dup_compose)
+            self.assertTrue(
+                any("duplicate migration numeric prefix" in err for err in dup_errors),
+                msg=dup_errors,
+            )
 
 
 if __name__ == "__main__":

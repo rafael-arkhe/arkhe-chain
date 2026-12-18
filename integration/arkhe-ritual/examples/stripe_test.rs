@@ -92,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "stripe-demo".into(),
+        formal_invariant_proof: None,
     };
     let operation =
         std::env::var("STRIPE_TEST_OPERATION").unwrap_or_else(|_| "stripe-sandbox-demo-v1".into());

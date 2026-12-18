@@ -291,6 +291,7 @@ fn make_work_case(
         confidence_bps: Some(9_900),
         uncertainty_note: None,
         execution_id: format!("bench-exec-{id}"),
+        formal_invariant_proof: None,
     };
     let env = EvidenceEnvelope {
         record_hash: Digest32::blake3(b"bench-env", &nonce),

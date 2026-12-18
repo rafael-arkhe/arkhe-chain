@@ -243,6 +243,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-async-e2e-1".into(),
+        formal_invariant_proof: None,
     };
     store.commit_verified_worker(&worker).await.unwrap();
 
@@ -307,6 +308,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-review-async-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&human_attestation)
@@ -363,6 +365,10 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        calibration: None,
+        cognition_orchestrator: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state.clone());
     let telem_attestation = SignedHostTelemetryBundle::sign(

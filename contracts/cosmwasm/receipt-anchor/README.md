@@ -5,9 +5,9 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
 - Patrocínio de taxas via módulo nativo `x/feepay` com `wallet_limit = 100` (aplicado via `junod tx feepay update-wallet-limit`).
 - Verificação explícita `is_low_s` (`s <= SECP256K1_HALF_N`) estritamente antes de `deps.api.secp256k1_verify`, rejeitando assinaturas maleáveis com `REJECTED_HIGH_S_SIGNATURE`.
 - Allowlist de relayers gerenciada por governança (`allowed_relayers`), rejeitando remetentes não listados com `REJECTED_UNAUTHORIZED_RELAYER`.
-- Limites de taxa por emissor em janelas de época fixas (`rate_limit`), por bloco (`max_anchors_per_block`) e por dia UTC (`max_anchors_per_day`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
+- Limite de taxa por emissor em janelas de época fixas (`rate_limit`, padrão `100` recibos por época de `3600s`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
 - Sequência monotônica, encadeamento por `parent_hash`, imutabilidade WORM contra duplicatas e raiz MMR determinística (`keccak256`) compatível com `contracts/agievm/src/WormGraphReceiptAnchor.sol`.
-- Handler Axelar GMP (`ExecuteMsg::ExecuteAxelarGmp`) com allowlist de cadeia/endereço de origem e declaração explícita de confiança (`trust-declaration.json`) especificando **50 validadores Axelar** (**48 ativos**), **votação quadrática (`quadratic_voting`)** e **quórum de 2/3**.
+- Handler Axelar GMP (`ExecuteMsg::ExecuteAxelarGmp`) com allowlist de cadeia/endereço de origem e declaração explícita de confiança (`axelar-trust-declaration.v1.json`) especificando **50 validadores Axelar** (**48 ativos**), **votação quadrática (`quadratic_voting`)** e **quórum de 2/3**.
 
 ## Arquitetura e Interface do Contrato
 
@@ -24,8 +24,6 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
     "max_receipts_per_epoch": 100,
     "epoch_duration_secs": 3600
   },
-  "max_anchors_per_block": 10,
-  "max_anchors_per_day": 1000,
   "axelar_gmp": {
     "ibc_receiver": "juno1axelaribc...",
     "allowed_source_chains": ["arbitrum"],
@@ -45,8 +43,6 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
 - `allowed_relayers`: allowlist de endereços de relayers autorizados via `x/feepay` e receptor Axelar GMP (validados e deduplicados; falha fechado com `REJECTED_EMPTY_ALLOWLIST` se vazia).
 - `emitter_addresses`: allowlist de emissores `ActionGate` autorizados (chave pública secp256k1 comprimida de 33 bytes ou não comprimida de 65 bytes em hex, prefixo `0x` opcional).
 - `rate_limit` (opcional, padrão `100` recibos por época de `3600s`): cota por emissor em janelas de época fixas.
-- `max_anchors_per_block` (opcional, padrão `10`): limite máximo de ancoragens por emissor em um mesmo bloco.
-- `max_anchors_per_day` (opcional, padrão `1000`): limite máximo de ancoragens por emissor em um mesmo dia UTC (`env.block.time.seconds() / 86_400`).
 - `axelar_gmp` (opcional): configuração do receptor IBC Axelar GMP, allowlists de cadeia/contrato de origem e declaração de confiança.
 
 ### `ExecuteMsg`
@@ -57,17 +53,16 @@ Contrato CosmWasm responsável por ancorar recibos imutáveis de execução do `
   - `UpdateAllowedRelayers { allowed_relayers }`
   - `UpdateEmitterAddresses { emitter_addresses }`
   - `UpdateRateLimit { rate_limit }`
-  - `UpdateRateLimits { max_anchors_per_block, max_anchors_per_day }`
   - `UpdateAxelarConfig { axelar_gmp }`
 
 #### Ordem Exata de Verificação em `execute_anchor` (Fail-Closed)
 1. **Allowlist de relayers (`allowed_relayers`)**: rejeita remetentes não listados com `REJECTED_UNAUTHORIZED_RELAYER`.
 2. **Allowlist de emissores (`emitter_addresses`)**: rejeita emissores desconhecidos com `REJECTED_UNKNOWN_EMITTER`.
-3. **Verificação explícita low-`s` (`is_low_s`) estritamente antes de `secp256k1_verify`**: exige assinatura compacta de 64 bytes (`REJECTED_INVALID_SIGNATURE`) e rejeita `s > SECP256K1_HALF_N` com `REJECTED_HIGH_S_SIGNATURE`.
-4. **Validação de fundos e campos obrigatórios**: rejeita fundos anexados (`REJECTED_UNEXPECTED_FUNDS`) ou campos vazios (`REJECTED_INVALID_INPUT`).
-5. **Verificação criptográfica `ECDSA_SECP256K1` (`secp256k1_verify`)**: valida `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` contra a chave pública do emissor (`REJECTED_INVALID_SIGNATURE`).
-6. **Limites de taxa por emissor**: verifica cota por época (`ISSUER_EPOCH_COUNTS`), por bloco (`EMITTER_BLOCK_COUNTS`) e por dia UTC (`EMITTER_DAY_COUNTS`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
-7. **Imutabilidade WORM, sequência monotônica e MMR**: rejeita duplicatas (`REJECTED_DUPLICATE_RECEIPT`), atualiza `sequence`, `parent_hash` e `mmr_root`, persiste o recibo e incrementa os contadores.
+3. **Validação de fundos e campos obrigatórios**: rejeita fundos anexados (`REJECTED_UNEXPECTED_FUNDS`) ou campos vazios (`REJECTED_INVALID_INPUT`).
+4. **Limite de taxa por emissor**: verifica cota por época (`ISSUER_EPOCH_COUNTS`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED`.
+5. **Verificação explícita low-`s` (`is_low_s`) estritamente antes de `secp256k1_verify`**: exige assinatura compacta de 64 bytes (`REJECTED_INVALID_SIGNATURE`) e rejeita `s > SECP256K1_HALF_N` com `REJECTED_HIGH_S_SIGNATURE`.
+6. **Verificação criptográfica `ECDSA_SECP256K1` (`secp256k1_verify`)**: valida `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` contra a chave pública do emissor (`REJECTED_INVALID_SIGNATURE`).
+7. **Imutabilidade WORM, sequência monotônica e MMR**: rejeita duplicatas (`REJECTED_DUPLICATE_RECEIPT`), atualiza `sequence`, `parent_hash` e `mmr_root`, persiste o recibo e incrementa o contador da época.
 
 ### `QueryMsg`
 
@@ -113,15 +108,16 @@ EMITTER_PUBKEY_HEX="0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b
 ./scripts/deploy_juno_feepay.sh
 ```
 
-Comandos individuais de atualização do limite por carteira e execução patrocinada:
+Comandos individuais de instanciação, atualização do limite por carteira e execução patrocinada:
 
-# Instanciar definindo admin, allowlist de relayers e allowlist de emissores ActionGate
+```bash
+# Instanciar definindo admin, allowlist de relayers, allowlist de emissores ActionGate e rate_limit
 export CODE_ID="<CODE_ID_RETORNADO>"
 junod tx wasm instantiate "$CODE_ID" \
-  "{\"admin\":\"$ADMIN_ADDR\",\"allowed_relayers\":[\"$RELAYER_ADDR\"],\"emitter_addresses\":[\"$EMITTER_PUBKEY_HEX\"]}" \
+  "{\"admin\":\"$ADMIN_ADDR\",\"allowed_relayers\":[\"$RELAYER_ADDR\"],\"emitter_addresses\":[\"$EMITTER_PUBKEY_HEX\"],\"rate_limit\":{\"max_receipts_per_epoch\":100,\"epoch_duration_secs\":3600}}" \
   --from "$ADMIN_KEY" \
   --admin "$ADMIN_ADDR" \
-  --label "arkhe-receipt-anchor-v1-3" \
+  --label "arkhe-receipt-anchor" \
   --chain-id "$JUNO_CHAIN_ID" \
   --node "$JUNO_NODE" \
   --gas auto --gas-adjustment 1.3 --gas-prices 0.025ujunox -y
@@ -129,7 +125,7 @@ junod tx wasm instantiate "$CODE_ID" \
 export CONTRACT_ADDR="<ENDERECO_DO_CONTRATO>"
 ```
 
-Utilize o manifesto versionado `deploy/feepay-config.json` e o script `deploy/deploy_juno_feepay.sh`:
+Para atualização direta do limite por carteira e execução patrocinada (equivalente aos passos automatizados em `scripts/deploy_juno_feepay.sh`):
 
 ```bash
 # Imposição explícita de wallet_limit = 100 em testnet (uni-7) e mainnet (juno-1)
@@ -162,8 +158,8 @@ junod tx wasm execute "$CONTRACT_ADDR" \
 - O relayer atua exclusivamente como transportador patrocinado e **não** é confiável como notário de hashes.
 - Após aprovar o relayer, `execute_anchor` exige que `emitter_address` pertença à allowlist `emitter_addresses` (`REJECTED_UNKNOWN_EMITTER`), aplica explicitamente `is_low_s` antes de `secp256k1_verify` para bloquear assinaturas maleáveis `(r, N - s)` com `REJECTED_HIGH_S_SIGNATURE`, e verifica a assinatura compacta de 64 bytes sobre `SHA-256("{source_chain}:{receipt_hash}:{timestamp}")` via `deps.api.secp256k1_verify` (`REJECTED_INVALID_SIGNATURE`).
 
-### 3. Limites de Taxa por Emissor (Configuráveis pelo `admin`) e `wallet_limit` no `x/feepay`
-- **Rate limit on-chain por emissor**: `ReceiptAnchor` limita ancoragens por emissor por época (`rate_limit`, padrão `100` por `3600s`), por bloco (`max_anchors_per_block`, padrão `10`) e por dia UTC (`max_anchors_per_day`, padrão `1000`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED` e permitindo ajuste exclusivo pelo `admin` via `ExecuteMsg::UpdateRateLimit` e `ExecuteMsg::UpdateRateLimits`.
+### 3. Limite de Taxa por Emissor (Configurável pelo `admin`) e `wallet_limit` no `x/feepay`
+- **Rate limit on-chain por emissor**: `ReceiptAnchor` limita ancoragens por emissor por época (`rate_limit`, padrão `100` por `3600s`), rejeitando excessos com `REJECTED_RATE_LIMIT_EXCEEDED` e permitindo ajuste exclusivo pelo `admin` via `ExecuteMsg::UpdateRateLimit`.
 - **Comando e semântica de `wallet_limit` no `x/feepay`**: utilize `junod tx feepay update-wallet-limit [contract_address] [wallet_limit]` (ou o valor inicial no `junod tx feepay register`) com o valor operacional recomendado **`wallet_limit = 100`**.
 - **`0` desabilita o `fee-pay` para o contrato**: configurar `wallet_limit = 0` desabilita explicitamente o patrocínio de taxas (`fee-pay`) para o contrato no módulo `x/feepay`, interrompendo o fluxo gasless.
 - **Sem limite superior rígido de `1.000.000` no módulo**: não existe limite superior rígido de `1.000.000` (`1,000,000`) imposto pelo próprio módulo `x/feepay`. Escolher um valor finito baixo como **`100`** é uma **escolha operacional de defesa em profundidade** ao lado da allowlist de relayers (`allowed_relayers`, defesa primária) e do rate limit por emissor.
@@ -178,6 +174,5 @@ junod tx wasm execute "$CONTRACT_ADDR" \
 - O **valor em risco no piloto é limitado em conformidade** com essa premissa de confiança (*value at risk* mantido estritamente acotado ao perfil de segurança desse conjunto de validadores e aos tetos operacionais do piloto).
 
 ### 6. Fronteira Criptográfica Pós-Quântica (PQC) e Governança
-- **Verificação on-chain na Juno (`secp256k1_verify` + `PqHashStark`)**: o contrato `ReceiptAnchor` executa verificação criptográfica clássica on-chain via `deps.api.secp256k1_verify` (com normalização obrigatória low-`s`), complementada pela camada de provas pós-quânticas baseadas em hash `PqHashStark` no ecossistema Arkhe. Este contrato **não** promete verificação nativa de assinaturas PQC on-chain dentro do runtime CosmWasm atual.
-- **Trilha PQC canônica de chaves de governança (`ML-DSA-65` e contingência `SLH-DSA`)**: a governança e a proveniência off-chain dos artefatos e recibos Arkhe seguem a trilha pós-quântica canônica baseada em **ML-DSA-65** (FIPS 204), com **SLH-DSA** (FIPS 205) como trilha de contingência baseada em hash.
-
+- **Verificação on-chain na Juno (`secp256k1_verify` + `PqHashStark`)**: o contrato `ReceiptAnchor` executa verificação criptográfica clássica on-chain via `deps.api.secp256k1_verify` (ECDSA compacta low-`s` após `is_low_s`), complementada pela camada de provas pós-quânticas baseadas em hash `PqHashStark` e raízes MMR determinísticas (`keccak256`) no ecossistema Arkhe. Este contrato **não** promete verificação nativa de assinaturas PQC on-chain dentro do runtime CosmWasm atual.
+- **Trilha PQC canônica de chaves de governança (`ML-DSA-65` e contingência `SLH-DSA`)**: a governança e a proveniência off-chain dos artefatos e recibos Arkhe seguem a trilha pós-quântica canônica baseada em **`ML-DSA-65`** (FIPS 204), com **`SLH-DSA`** (FIPS 205, baseado em hash sem estado) como trilha de contingência para rotação e recuperação de governança.

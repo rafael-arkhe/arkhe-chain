@@ -13,15 +13,22 @@ axum.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
 reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = "0.26"
+tower = { version = "0.5", features = ["util"] }
 tracing.workspace = true
+x509-parser = "0.16"
 
 [dev-dependencies]
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
+rcgen = "0.14"
