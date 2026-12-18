@@ -57,7 +57,6 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(vm.addr(ANVIL_DEFAULT_PK), ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
@@ -68,6 +67,7 @@ contract DeployLocal is Script {
         registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
         gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(vm.addr(ANVIL_DEFAULT_PK), ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         receiptAnchor = new WormGraphReceiptAnchor(address(gate));
         gate.setReceiptAnchor(receiptAnchor);
         checkpointAnchor = new WormGraphCheckpointAnchor(vm.addr(ANVIL_DEFAULT_PK));

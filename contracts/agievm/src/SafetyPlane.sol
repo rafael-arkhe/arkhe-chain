@@ -97,6 +97,11 @@ contract SafetyPlane is ISafetyPlane {
     bytes32 public constant RECOVERY_UNPAUSE_MODEL = keccak256("UNPAUSE_MODEL");
     bytes32 public constant RECOVERY_RELEASE_HOLD = keccak256("RELEASE_HOLD");
     bytes32 public constant RECOVERY_ROTATE_WARDEN = keccak256("ROTATE_WARDEN");
+    bytes32 public constant RECOVERY_SET_GUARDIAN_AI = keccak256("SET_GUARDIAN_AI");
+    bytes32 public constant RECOVERY_SET_AUTHORIZED_GATE = keccak256("SET_AUTHORIZED_GATE");
+    bytes32 public constant RECOVERY_SET_SIGNATURE_VERIFIER = keccak256("SET_SIGNATURE_VERIFIER");
+    bytes32 public constant RECOVERY_SET_ACTIVE_POLICY = keccak256("SET_ACTIVE_POLICY");
+    bytes32 public constant RECOVERY_SET_HEARTBEAT_CONFIG = keccak256("SET_HEARTBEAT_CONFIG");
 
     struct RecoveryApprovalState {
         uint64 round;
@@ -171,14 +176,30 @@ contract SafetyPlane is ISafetyPlane {
         _;
     }
 
-    modifier onlyGuardianOrWarden() {
-        if (!isGuardianOrWarden(msg.sender)) revert Unauthorized();
+    modifier onlyAdminDuringBootstrapOrWarden() {
+        if (!triumvirateConfigured) {
+            if (msg.sender != admin) revert Unauthorized();
+        } else {
+            if (!isWarden(msg.sender)) revert Unauthorized();
+        }
+        _;
+    }
+
+    modifier onlyDomainGuardianOrWarden(ContainmentDomain domain) {
+        if (!canPerformContainment(msg.sender, domain)) revert Unauthorized();
         _;
     }
 
     /// @notice Configura ou atualiza o endereço de um Guardian AI tipado (`ALPHA`, `BETA` ou `GAMMA`).
-    function setGuardianAi(GuardianRole role, address account) external onlyAdmin {
+    /// @dev No bootstrap (`!triumvirateConfigured`), exige `admin`; pós-bootstrap, exige `onlyWarden` e quórum 2-de-3.
+    function setGuardianAi(GuardianRole role, address account) external onlyAdminDuringBootstrapOrWarden {
         if (account == address(0)) revert ZeroAddress();
+        if (role != GuardianRole.ALPHA && role != GuardianRole.BETA && role != GuardianRole.GAMMA) {
+            revert InvalidGuardianRole(role);
+        }
+        if (triumvirateConfigured) {
+            _consumeRecoveryQuorum(RECOVERY_SET_GUARDIAN_AI, keccak256(abi.encode(role, account)));
+        }
         address previous;
         if (role == GuardianRole.ALPHA) {
             previous = guardianAlpha;
@@ -186,11 +207,9 @@ contract SafetyPlane is ISafetyPlane {
         } else if (role == GuardianRole.BETA) {
             previous = guardianBeta;
             guardianBeta = account;
-        } else if (role == GuardianRole.GAMMA) {
+        } else {
             previous = guardianGamma;
             guardianGamma = account;
-        } else {
-            revert InvalidGuardianRole(role);
         }
         emit GuardianAiUpdated(role, previous, account);
     }
@@ -245,6 +264,22 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @inheritdoc IGuardianHierarchy
+    function canPerformContainment(address account, ContainmentDomain domain) public view override returns (bool) {
+        if (account == address(0)) return false;
+        if (isWarden(account)) return true;
+        if (domain == ContainmentDomain.EXECUTION_AND_MODEL) {
+            return account == guardianAlpha;
+        }
+        if (domain == ContainmentDomain.PROPOSAL_AND_ATTENDANT) {
+            return account == guardianBeta;
+        }
+        if (domain == ContainmentDomain.CONSENT_COMPLIANCE) {
+            return account == guardianGamma;
+        }
+        return false;
+    }
+
+    /// @inheritdoc IGuardianHierarchy
     function getProposalHoldState(bytes32 proposalHash) external view override returns (ProposalHoldState) {
         return _proposalHoldState[proposalHash];
     }
@@ -268,8 +303,11 @@ contract SafetyPlane is ISafetyPlane {
         emit AuthorizedAttendantUpdated(attendant, allowed);
     }
 
-    /// @notice Revoga imediatamente um atendente humano sob autoridade de contenção L7 (fail-closed).
-    function revokeAuthorizedAttendant(address attendant) external onlyGuardianOrWarden {
+    /// @notice Revoga imediatamente um atendente humano sob autoridade de contenção L7 (`PROPOSAL_AND_ATTENDANT`).
+    function revokeAuthorizedAttendant(address attendant)
+        external
+        onlyDomainGuardianOrWarden(ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+    {
         if (attendant == address(0)) revert ZeroAddress();
         authorizedAttendants[attendant] = false;
         emit AuthorizedAttendantUpdated(attendant, false);
@@ -281,24 +319,36 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.
-    function setAuthorizedGate(address gate) external onlyAdmin {
+    /// @dev No bootstrap (`!triumvirateConfigured`), exige `admin`; pós-bootstrap, exige `onlyWarden` e quórum 2-de-3.
+    function setAuthorizedGate(address gate) external onlyAdminDuringBootstrapOrWarden {
         if (gate == address(0)) revert ZeroAddress();
+        if (triumvirateConfigured) {
+            _consumeRecoveryQuorum(RECOVERY_SET_AUTHORIZED_GATE, keccak256(abi.encode(gate)));
+        }
         authorizedGate = gate;
         emit AuthorizedGateUpdated(gate);
     }
 
     /// @notice Configura o contrato ISignatureVerifier usado para validar vetos assinados irreversíveis.
-    function setSignatureVerifier(ISignatureVerifier verifier) external onlyAdmin {
+    /// @dev No bootstrap (`!triumvirateConfigured`), exige `admin`; pós-bootstrap, exige `onlyWarden` e quórum 2-de-3.
+    function setSignatureVerifier(ISignatureVerifier verifier) external onlyAdminDuringBootstrapOrWarden {
         if (address(verifier) == address(0)) revert ZeroAddress();
+        if (triumvirateConfigured) {
+            _consumeRecoveryQuorum(RECOVERY_SET_SIGNATURE_VERIFIER, keccak256(abi.encode(address(verifier))));
+        }
         signatureVerifier = verifier;
         emit SignatureVerifierUpdated(address(verifier));
     }
 
     /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
-    function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
+    /// @dev No bootstrap (`!triumvirateConfigured`), exige `admin`; pós-bootstrap, exige `onlyWarden` e quórum 2-de-3.
+    function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdminDuringBootstrapOrWarden {
         (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
         if (!active) {
             revert PolicyNotActive(reasonCode);
+        }
+        if (triumvirateConfigured) {
+            _consumeRecoveryQuorum(RECOVERY_SET_ACTIVE_POLICY, keccak256(abi.encode(policyId, version)));
         }
         activePolicyId = policyId;
         activePolicyVersion = version;
@@ -312,22 +362,30 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Aciona imediatamente o disjuntor global (fail-closed) sem exigir quórum prévio.
-    function tripCircuitBreaker() external override onlyGuardianOrWarden {
+    /// @notice Aciona imediatamente o disjuntor global (fail-closed) no domínio `EXECUTION_AND_MODEL`.
+    function tripCircuitBreaker() external override onlyDomainGuardianOrWarden(ContainmentDomain.EXECUTION_AND_MODEL) {
         circuitBreakerTripped = true;
         emit CircuitBreakerUpdated(true, msg.sender);
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Pausa imediatamente um `modelId` específico (fail-closed) sem exigir quórum prévio.
-    function pauseModel(bytes32 modelId) external override onlyGuardianOrWarden {
+    /// @notice Pausa imediatamente um `modelId` específico (fail-closed) no domínio `EXECUTION_AND_MODEL`.
+    function pauseModel(bytes32 modelId)
+        external
+        override
+        onlyDomainGuardianOrWarden(ContainmentDomain.EXECUTION_AND_MODEL)
+    {
         pausedModel[modelId] = true;
         emit ModelPausedUpdated(modelId, true, msg.sender);
     }
 
     /// @inheritdoc IGuardianHierarchy
-    /// @notice Coloca imediatamente uma proposta em estado `HOLD` (fail-closed) sem exigir quórum prévio.
-    function placeProposalHold(bytes32 proposalHash, bytes32 reasonCode) external override onlyGuardianOrWarden {
+    /// @notice Coloca imediatamente uma proposta em estado `HOLD` (fail-closed) no domínio `PROPOSAL_AND_ATTENDANT`.
+    function placeProposalHold(bytes32 proposalHash, bytes32 reasonCode)
+        external
+        override
+        onlyDomainGuardianOrWarden(ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+    {
         if (proposalHash == bytes32(0)) revert InvalidProposalHash();
         if (permanentSafetyVeto[proposalHash] || _proposalHoldState[proposalHash] == ProposalHoldState.ESCALATED_VETO) {
             revert SignedVetoIrreversible(proposalHash);
@@ -528,7 +586,11 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @notice Habilita ou desabilita a exigência fail-closed de heartbeat Juno x/clock v2 e seu TTL em segundos.
     /// @dev Quando `enforced == true` e `ttlSeconds == 0`, `isActionAllowed` falha fechado com `REJECTED_INDETERMINATE`.
-    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyAdmin {
+    ///      No bootstrap (`!triumvirateConfigured`), exige `admin`; pós-bootstrap, exige `onlyWarden` e quórum 2-de-3.
+    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyAdminDuringBootstrapOrWarden {
+        if (triumvirateConfigured) {
+            _consumeRecoveryQuorum(RECOVERY_SET_HEARTBEAT_CONFIG, keccak256(abi.encode(enforced, ttlSeconds)));
+        }
         heartbeatEnforced = enforced;
         heartbeatTtlSeconds = ttlSeconds;
         emit HeartbeatConfigUpdated(enforced, ttlSeconds);
@@ -744,8 +806,11 @@ contract SafetyPlane is ISafetyPlane {
         emit ConsentScopeRegistered(scope, true, allowsPii, expiresAt, purposeHash);
     }
 
-    /// @notice Revoga imediatamente um `consentScope` sob autoridade de contenção L7 (fail-closed).
-    function revokeConsentScope(bytes32 scope) external onlyGuardianOrWarden {
+    /// @notice Revoga imediatamente um `consentScope` sob autoridade de contenção L7 (`CONSENT_COMPLIANCE`).
+    function revokeConsentScope(bytes32 scope)
+        external
+        onlyDomainGuardianOrWarden(ContainmentDomain.CONSENT_COMPLIANCE)
+    {
         ConsentScopePolicy storage policy = _consentScopes[scope];
         policy.registered = true;
         policy.active = false;

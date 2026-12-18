@@ -75,7 +75,6 @@ contract DeployStage3 {
         safetyPlane = new SafetyPlane(policyRegistry);
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
@@ -90,6 +89,7 @@ contract DeployStage3 {
         gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         gate.setPolicyRegistry(policyRegistry);
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
 
         if (stylusP256Verifier != address(0)) {
             gate.setP256StylusVerifier(stylusP256Verifier);

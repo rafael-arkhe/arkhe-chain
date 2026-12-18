@@ -125,6 +125,39 @@ pub fn encode_record_heartbeat_calldata(
     out
 }
 
+/// Codifica calldata ABI para `SafetyPlane.sol::placeProposalHold(bytes32,bytes32)`.
+pub fn encode_place_proposal_hold_calldata(
+    proposal_hash: [u8; 32],
+    reason_code: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 2);
+    out.extend_from_slice(&solidity_selector("placeProposalHold(bytes32,bytes32)"));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&reason_code);
+    out
+}
+
+/// Codifica calldata ABI para `SafetyPlane.sol::approveRecoveryAction(bytes32)`.
+pub fn encode_approve_recovery_action_calldata(action_hash: [u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&solidity_selector("approveRecoveryAction(bytes32)"));
+    out.extend_from_slice(&action_hash);
+    out
+}
+
+/// Codifica calldata ABI para `SafetyPlane.sol::releaseProposalHold(bytes32)`.
+pub fn encode_release_proposal_hold_calldata(proposal_hash: [u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&solidity_selector("releaseProposalHold(bytes32)"));
+    out.extend_from_slice(&proposal_hash);
+    out
+}
+
+/// Codifica calldata ABI para `SafetyPlane.sol::disarmCircuitBreaker()`.
+pub fn encode_disarm_circuit_breaker_calldata() -> Vec<u8> {
+    solidity_selector("disarmCircuitBreaker()").to_vec()
+}
+
 /// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
 pub struct CosmWasmXClockObserver {
     client: reqwest::Client,
@@ -257,6 +290,46 @@ impl EvmJsonRpcSafetyPlaneClient {
         arr.copy_from_slice(&bytes[24..32]);
         Ok(u64::from_be_bytes(arr))
     }
+
+    async fn send_transaction(
+        &self,
+        method_label: &str,
+        calldata: Vec<u8>,
+    ) -> Result<String, DistributorError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendTransaction",
+            "params": [
+                {
+                    "from": self.relayer_from,
+                    "to": self.contract_address,
+                    "data": format!("0x{}", hex::encode(calldata)),
+                }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!(
+                "{method_label} tx failed: {err}"
+            )));
+        }
+        Ok(val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x")
+            .to_string())
+    }
 }
 
 #[async_trait]
@@ -296,39 +369,39 @@ impl SafetyPlaneEvmClient for EvmJsonRpcSafetyPlaneClient {
         proof_hash: [u8; 32],
     ) -> Result<String, DistributorError> {
         let calldata = encode_record_heartbeat_calldata(juno_height, juno_timestamp, proof_hash);
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_sendTransaction",
-            "params": [
-                {
-                    "from": self.relayer_from,
-                    "to": self.contract_address,
-                    "data": format!("0x{}", hex::encode(calldata)),
-                }
-            ]
-        });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
-            .send()
+        self.send_transaction("recordHeartbeat", calldata).await
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_place_proposal_hold_calldata(proposal_hash, reason_code);
+        self.send_transaction("placeProposalHold", calldata).await
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_approve_recovery_action_calldata(action_hash);
+        self.send_transaction("approveRecoveryAction", calldata)
             .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        let val: serde_json::Value = resp
-            .json()
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_release_proposal_hold_calldata(proposal_hash);
+        self.send_transaction("releaseProposalHold", calldata).await
+    }
+
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+        let calldata = encode_disarm_circuit_breaker_calldata();
+        self.send_transaction("disarmCircuitBreaker", calldata)
             .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        if let Some(err) = val.get("error") {
-            return Err(DistributorError::Evm(format!(
-                "recordHeartbeat tx failed: {err}"
-            )));
-        }
-        Ok(val
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x")
-            .to_string())
     }
 }
 
