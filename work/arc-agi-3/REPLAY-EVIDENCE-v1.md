@@ -1,92 +1,108 @@
-# Replay evidence and statistical scope
+# Evidência de replay e escopo estatístico
 
-The attachment's proposal must separate three kinds of evidence:
+A proposta do anexo deve separar três tipos de evidência:
 
-1. A fitted model executes on a stored training input and matches its recorded
-   target. This is model replay consistency, not a new environment observation.
-2. A frozen model predicts a future transition before seeing that target. This
-   is forward validation, scoped to the target representation and data split.
-3. The environment is reset, a path is executed again, and the starting state,
-   actual actions and outcomes match. This is a controlled environment replay,
-   and every RESET/navigation/probe dispatch must consume the action budget.
+1. Um modelo ajustado executa sobre uma entrada de treino armazenada e coincide com
+   seu alvo registrado. Isso é consistência de replay do modelo, não uma nova
+   observação do ambiente.
+2. Um modelo congelado prevê uma transição futura antes de ver esse alvo. Isso é
+   validação prospectiva, delimitada pela representação do alvo e pela divisão de
+   dados.
+3. O ambiente é reiniciado, um caminho é executado novamente e o estado inicial, as
+   ações reais e os desfechos coincidem. Isso é um replay controlado do ambiente, e
+   todo despacho de `RESET`, navegação ou sonda deve consumir o orçamento de ações.
 
-`ModelEvidence` in `replay_evidence_audit.py` records model replay and frozen
-future counters separately. Controlled environment replay remains NOT_PERFORMED.
-No generic `confirmed` Boolean or causal confirmation is derived from a model
-replaying its own training data. Observations remain recorded even if a model
-cannot explain them. A failed model replay does not invalidate the observation.
-No new policy, action budget, gate or live recorder behavior was introduced.
+`ModelEvidence` em `replay_evidence_audit.py` registra separadamente os contadores
+de replay de modelo e de futuro congelado. O replay controlado de ambiente permanece
+`NOT_PERFORMED`. Nenhum booleano genérico `confirmed` nem confirmação causal é
+derivado de um modelo reproduzindo seus próprios dados de treino. Observações
+permanecem registradas mesmo que um modelo não consiga explicá-las. Uma falha no
+replay de modelo não invalida a observação. Nenhuma nova política, orçamento de
+ações, portão ou comportamento do gravador ativo foi introduzido.
 
-## Actual execution
+## Execução real
 
-The audit fits each trace's lookup on prefix 2500 and freezes it for suffix 2500,
-using four seed-0 5000-action traces. It compares all-frame input identity with
-border-2 input identity, each against retained and full last-render targets.
-This is a retrospective public-development diagnostic, not a blind holdout.
+A auditoria ajusta a tabela de consulta de cada trilha no prefixo 2500 e a congela
+para o sufixo 2500, usando quatro trilhas de 5000 ações da semente 0. Ela compara
+a identidade de entrada de todos os quadros com a identidade de entrada border-2,
+cada uma contra alvos retidos e completos da última renderização. Trata-se de um
+diagnóstico público retrospectivo de desenvolvimento, não de um conjunto retido
+cego.
 
-All unmasked lookups reproduce every non-reset training target: 2481/2481 in
-each ls20 trace and 2452/2452 in each vc33 trace. None predicts a raw pair absent
-from its training prefix. Thus perfect fitted replay is compatible with zero
-unseen-pair prediction coverage. Synthetic tests additionally demonstrate that
-perfect replay can coexist with a wrong subsequent prediction.
+Todas as consultas sem máscara reproduzem cada alvo de treino sem reset: 2481/2481
+em cada trilha de ls20 e 2452/2452 em cada trilha de vc33. Nenhuma prevê um par
+bruto ausente de seu prefixo de treino. Assim, replay ajustado perfeito é compatível
+com cobertura zero de previsão em pares não vistos. Testes sintéticos demonstram
+adicionalmente que replay perfeito pode coexistir com uma previsão subsequente
+errada.
 
-For masked vc33, replay of the retained target abstains on 264/2452 observations
-in the frontier trace and 175/2452 in the random trace. Training contains
-conflicting retained outcomes, so the deterministic masked lookup cannot
-reproduce every training transition. Both the retained and full-target replay
-checks fail. The earlier retained-target future success is therefore partial
-predictive utility, not a globally validated state or fully consistent model.
-No candidate predicts an abstract state/action pair absent from its own prefix.
+Para vc33 mascarado, o replay do alvo retido abstém-se em 264/2452 observações na
+trilha frontier e em 175/2452 na trilha random. O treino contém desfechos retidos
+conflitantes, de modo que a tabela mascarada determinística não consegue reproduzir
+todas as transições de treino. Tanto a verificação de replay do alvo retido quanto
+a do alvo completo falham. O sucesso futuro anterior no alvo retido é, portanto,
+utilidade preditiva parcial, não um estado validado globalmente nem um modelo
+totalmente consistente. Nenhum candidato prevê um par abstrato estado/ação ausente
+de seu próprio prefixo.
 
-## Statistical follow-up
+## Acompanhamento estatístico
 
-`paired_seed_analysis.py` analyzes the existing five policy seeds at cap 200.
-It resamples entire seed vectors across both fixed games and both policies,
-rather than treating individual transitions or duplicated episodes as independent.
-All 5^5=3125 ordinary bootstrap draws are enumerated. The observed mean paired
-difference is +0.10 completed levels per game, with descriptive percentile
-interval [-0.20,+0.40]. This is post-hoc and assumes exchangeable policy-seed
-blocks. It is not population inference across games, equivalence evidence or
-a retrospective preregistration. With only two games, no game-cluster robust
-standard error is reported. Engine seeds were not independently controlled.
+`paired_seed_analysis.py` analisa as cinco sementes de política existentes no teto
+de 200. Ele reamostra vetores inteiros de sementes entre os dois jogos fixos e ambas
+as políticas, em vez de tratar transições individuais ou episódios duplicados como
+independentes. Todos os `5^5=3125` sorteios bootstrap ordinários são enumerados. A
+diferença média pareada observada é `+0.10` níveis concluídos por jogo, com
+intervalo descritivo de percentis `[-0.20,+0.40]`. Isso é post-hoc e pressupõe
+blocos permutáveis de sementes de política. Não é inferência populacional entre
+jogos, evidência de equivalência nem pré-registro retrospectivo. Com apenas dois
+jogos, nenhum erro padrão robusto por agrupamento de jogo é reportado. As sementes
+do motor não foram controladas de forma independente.
 
-The attachment alternates between twenty episodes in total and twenty per seed.
-Neither count is a universal statistical rule. Two hits across two seeds are not
-an inferential test or a sufficient acceptance criterion. Sample size, effect
-size, dependence, multiple candidate testing and target population must be stated.
+O anexo alterna entre vinte episódios no total e vinte por semente. Nenhuma dessas
+contagens é uma regra estatística universal. Dois acertos em duas sementes não são
+um teste inferencial nem critério suficiente de aceitação. Tamanho amostral, tamanho
+de efeito, dependência, testes múltiplos de candidatos e população-alvo devem ser
+declarados.
 
-## Source checks
+## Verificações de fontes
 
-- Saadati's author page lists the non-LLM novelty/case-memory poster. The linked
-  PDF could not be fetched here, so its detailed UI-separation and performance
-  claims were not independently verified from the poster.
+- A página de autor de Saadati lista o pôster não-LLM de novidade e memória de
+  casos. O PDF vinculado não pôde ser obtido aqui, portanto suas alegações
+  detalhadas de separação de UI e desempenho não foram verificadas de forma
+  independente a partir do pôster.
   https://mohammadsaadati80.github.io/
-- A separate graph-exploration paper is by Rudakov, Shock and Cowley and reports
-  a median 30/52 levels on six preview games. It must not be relabelled as
-  Saadati's work or directly compared with the current 25-game benchmark.
+- Um artigo separado de exploração de grafos é de Rudakov, Shock e Cowley e reporta
+  mediana de 30/52 níveis em seis jogos de prévia. Ele não deve ser reetiquetado
+  como trabalho de Saadati nem comparado diretamente com o benchmark atual de 25
+  jogos.
   https://arxiv.org/abs/2512.24156
-- Occam's 57.60% and 17/25 claims appeared in a secondary post. The cited GitHub
-  endpoint returned 404 and the Zenodo record was inaccessible through the web
-  tool. These numbers remain unverified here, not disproved. No Occam code was
-  installed, executed or adopted as an established local baseline.
-- The ztare repository was found, but the supplied exact replay/holdout quote
-  and v600 statistical protocol were not located in accessible primary content.
-  A project's rule would in any case not be a universal statistical standard.
+- As alegações de 57,60% e 17/25 do Occam apareceram em uma publicação secundária.
+  O endpoint do GitHub citado retornou 404 e o registro no Zenodo estava inacessível
+  pela ferramenta web. Esses números permanecem não verificados aqui, não refutados.
+  Nenhum código do Occam foi instalado, executado ou adotado como linha de base
+  local estabelecida.
+- O repositório ztare foi encontrado, mas a citação exata fornecida sobre
+  replay/holdout e o protocolo estatístico v600 não foram localizados no conteúdo
+  primário acessível. A regra de um projeto não constituiria, de todo modo, um
+  padrão estatístico universal.
   https://github.com/sparckix/ztare
 
-The existing native API remains Allow/Reject with a reason string and a working
-emergency-stop path. All current native rejections are terminal in this adapter;
-the proposed `Reject(_) => continue` would weaken that contract. Missing enum
-spelling is not a compilation failure or absence of emergency-stop behavior.
+A API nativa existente permanece `Allow`/`Reject` com uma string de motivo e um
+caminho funcional de parada de emergência. Todas as rejeições nativas atuais são
+terminais neste adaptador; o proposto `Reject(_) => continue` enfraqueceria esse
+contrato. Grafia ausente de enum não é falha de compilação nem ausência de
+comportamento de parada de emergência.
 
-## Artifacts
+## Artefatos
 
 - `output/arc3-replay-evidence-20261027/report.json`
 - `output/arc3-five-seeds-200-20261027/paired-seed-analysis.json`
-- `next-policy-protocol-draft.json`: prospective design, not execution-ready or
-  externally preregistered. Candidate implementation and sample-size reasoning
-  remain unresolved. No new environment episodes or Kaggle actions were taken.
+- `next-policy-protocol-draft.json`: desenho prospectivo, ainda não pronto para
+  execução nem pré-registrado externamente. Implementação candidata e justificativa
+  de tamanho amostral permanecem em aberto. Nenhum novo episódio de ambiente nem
+  ação no Kaggle foi executado.
 
-Thirty-five Python tests pass. New tests distinguish fitted replay from future
-error, abstention from successful verification, event counts from pair counts,
-seed-block resampling from transition resampling, and missing/duplicate episodes.
+Trinta e cinco testes Python passam. Novos testes distinguem replay ajustado de
+erro futuro, abstenção de verificação bem-sucedida, contagens de eventos de
+contagens de pares, reamostragem por bloco de semente de reamostragem por transição,
+além de episódios ausentes ou duplicados.

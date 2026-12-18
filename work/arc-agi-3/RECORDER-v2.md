@@ -1,157 +1,176 @@
-# ARC3 recorder v2: implemented contract
+# Gravador ARC3 v2: contrato implementado
 
-This profile is public development validation, not AGI evidence or a hidden-game
-evaluation. The native bridge still uses DevPolicyResolver, unsigned WER and
-ephemeral WormGraph. No durable anchor or production signature was added.
+Este perfil representa validação pública de desenvolvimento, não evidência de AGI
+nem avaliação em jogos ocultos. A ponte nativa ainda usa `DevPolicyResolver`, WER
+não assinado e WormGraph efêmero. Nenhuma âncora durável nem assinatura de produção
+foi adicionada.
 
-## Separation and ordering
+## Separação e ordenação
 
-`ExplorationPolicy` selects a legal candidate using `StateGraph`. It never calls
-the gate or environment. `StateGraph` predicts only previously observed,
-non-contradictory exact transitions; conflicting edges cause abstention.
-`TransitionRecorder` accumulates event counters and has no selection authority.
-The runtime freezes a prediction, archives the source snapshot, obtains native
-preflight approval, writes a proposal journal, and dispatches the action. It then
-archives the outcome, obtains native record evidence, assesses the frozen
-prediction, and updates the recorder and graph. A current outcome cannot enter
-its own pre-dispatch prediction through this path.
+`ExplorationPolicy` seleciona um candidato válido usando `StateGraph`. Ela nunca
+chama o portão nem o ambiente. `StateGraph` prevê apenas transições exatas
+previamente observadas e não contraditórias; arestas conflitantes causam abstenção.
+`TransitionRecorder` acumula contadores de eventos e não possui autoridade de
+seleção. O runtime congela uma previsão, arquiva o snapshot de origem, obtém
+aprovação nativa de preflight, grava um diário de proposta e despacha a ação. Em
+seguida, arquiva o desfecho, obtém a evidência nativa de registro, avalia a
+previsão congelada e atualiza o gravador e o grafo. Um desfecho atual não consegue
+entrar em sua própria previsão pré-despacho por esse caminho.
 
-Native preflight binds the prediction in the observation payload. The subsequent
-WER binds the same intent and the host-reported outcome. The binding probe
-demonstrates that changing a prediction changes the native intent digest. This
-does not attest the host's clock, ordering, environment or observations.
+O preflight nativo vincula a previsão na carga útil de observação. O WER
+subsequente vincula a mesma intenção e o desfecho reportado pelo host. A sonda de
+vinculação demonstra que alterar uma previsão altera o digest nativo de intenção.
+Isso não atesta o relógio, a ordenação, o ambiente nem as observações do host.
 
-Preflight failure is fatal and logged as an operational event, not a transition.
-`ARKHE_ARC_EMERGENCY_STOP=1` is passed to the native gate; no alternate-action loop
-bypasses a rejection. The actual AuthorizationDecision API has Allow/Reject;
-the proposed `gate.authorize(action,state)` and Escalate branch were pseudocode,
-not the repository's native API. With native mode off, native authorization is
-explicitly absent; this mode is used equally for both policy comparison arms.
+Falha no preflight é fatal e registrada como evento operacional, não como transição.
+`ARKHE_ARC_EMERGENCY_STOP=1` é passado ao portão nativo; nenhum laço de ação
+alternativa contorna uma rejeição. A API real `AuthorizationDecision` possui
+`Allow`/`Reject`; o proposto `gate.authorize(action,state)` e o ramo `Escalate`
+eram pseudocódigo, não a API nativa do repositório. Com o modo nativo desligado, a
+autorização nativa está explicitamente ausente; esse modo é usado igualmente nos
+dois braços de comparação de políticas.
 
-## Data and metrics
+## Dados e métricas
 
-All action identities include click coordinates. Before/after snapshots contain
-all visible frame layers, game state, level count and advertised legal actions.
-They are canonical JSON compressed with gzip in `frames/<sha256>.json.gz`.
-The SHA-256 covers uncompressed bytes. Traces reference these snapshots and
-include the frozen prediction and prediction assessment. Proposal journals and
-outcome hash chains are unsigned host files.
+Todas as identidades de ação incluem coordenadas de clique. Snapshots antes/depois
+contêm todas as camadas visíveis de quadro, estado do jogo, contagem de níveis e
+ações legais anunciadas. Eles são JSON canônico comprimido com gzip em
+`frames/<sha256>.json.gz`. O SHA-256 cobre os bytes descomprimidos. As trilhas
+referenciam esses snapshots e incluem a previsão congelada e a avaliação da
+previsão. Diários de proposta e cadeias de hash de desfechos são arquivos de host
+não assinados.
 
-Metrics count prediction events rather than unique predicted pairs. Exploration
-ratios exclude RESET; level efficiency counts all successful dispatches, including
-RESET, and records the initial level count rather than assuming cumulative levels
-are progress. Zero predictions produce prediction coverage 0 and error null;
-no observed actions produce undefined ratios, not fabricated evidence of success.
-The recorder measures repeated pairs, same-outcome repeated triples, source-state
-coverage, pair novelty, prediction coverage/error and levels normalized per 100
-dispatches. `stuck_repeat_ratio` remains null: duplicate transitions cannot alone
-identify a useless loop. Same-outcome repeats are a subset of pair repeats, and
-pair novelty is the complement of pair repetition under the same denominator.
+As métricas contabilizam eventos de previsão em vez de pares únicos previstos. As
+razões de exploração excluem `RESET`; a eficiência de nível contabiliza todos os
+despachos bem-sucedidos, incluindo `RESET`, e registra a contagem inicial de níveis
+em vez de presumir que níveis cumulativos são progresso. Zero previsões produzem
+cobertura de previsão 0 e erro nulo; nenhuma ação observada produz razões
+indefinidas, não evidência fabricada de sucesso. O gravador mede pares repetidos,
+triplas repetidas com mesmo desfecho, cobertura de estado de origem, novidade de
+pares, cobertura/erro de previsão e níveis normalizados por 100 despachos.
+`stuck_repeat_ratio` permanece nulo: transições duplicadas não conseguem, por si
+sós, identificar um laço inútil. Repetições com mesmo desfecho são um subconjunto
+de repetições de pares, e a novidade de pares é o complemento da repetição de pares
+sob o mesmo denominador.
 
-Prediction coverage alone does not distinguish generalization from memorization.
-A lookup model can predict every revisited pair perfectly and still predict no
-unseen pair. This implementation explicitly labels generalization unestablished.
-No objects, semantic state abstraction or inferred goal model was implemented.
+A cobertura de previsão por si só não distingue generalização de memorização. Um
+modelo de tabela de consulta pode prever perfeitamente cada par revisitado e ainda
+não prever nenhum par não visto. Esta implementação rotula explicitamente a
+generalização como não estabelecida. Nenhum objeto, abstração semântica de estado
+nem modelo inferido de objetivo foi implementado.
 
-## Validation artifacts
+## Artefatos de validação
 
-- `output/arc3-recorder-native-20261027`: six 80-action runs with/without native
-  mode, snapshots, proposal journals, trace verification and prediction-binding
-  probe. The on/off frontier trajectories match in both games.
-- `output/arc3-budget-matrix-20261027/plan.json`: declared budgets 80/200/1000/5000,
-  seed 0, ls20/vc33, random/frontier, native mode off for both. All actual counts,
-  levels, metrics, errors and wall time are retained in the corresponding reports.
-- `submission-native-recorder-v2`: prepared offline CPU notebook only. The
-  previously validated Kaggle notebook remains version 1 of the older agent.
+- `output/arc3-recorder-native-20261027`: seis execuções de 80 ações com/sem modo
+  nativo, snapshots, diários de proposta, verificação de trilha e sonda de
+  vinculação de previsão. As trajetórias de frontier com/sem modo nativo coincidem
+  nos dois jogos.
+- `output/arc3-budget-matrix-20261027/plan.json`: orçamentos declarados de
+  80/200/1000/5000, semente 0, ls20/vc33, random/frontier, modo nativo desligado
+  para ambos. Todas as contagens reais, níveis, métricas, erros e tempo de parede
+  são mantidos nos relatórios correspondentes.
+- `submission-native-recorder-v2`: apenas notebook CPU preparado offline. O
+  notebook validado anteriormente no Kaggle continua sendo a versão 1 do agente
+  antigo.
 
-The budget sweep tests the same policy under different caps; it does not isolate
-why a policy succeeds or fails. Clearing a level does not by itself validate a
-world model; failing at 5000 does not prove that budget cannot be relevant.
-Model support must come from frozen predictions assessed against future outcomes,
-with separate tests for previously unseen transitions and any state abstraction.
+A varredura de orçamento testa a mesma política sob tetos diferentes; ela não isola
+por que uma política tem sucesso ou falha. Concluir um nível não valida por si só
+um modelo de mundo; falhar em 5000 não prova que o orçamento seja irrelevante. O
+suporte de modelo deve vir de previsões congeladas avaliadas contra desfechos
+futuros, com testes separados para transições não vistas e qualquer abstração de
+estado.
 
-## Completed seed-0 budget matrix
+## Matriz de orçamento concluída para a semente 0
 
-All 16 runs completed with their exact requested action counts, totalling 25,120
-dispatches. Each cell below is the final number of levels completed, not RHAE.
+Todas as 16 execuções concluíram com suas contagens exatas de ações solicitadas,
+totalizando 25.120 despachos. Cada célula abaixo é o número final de níveis
+concluídos, não RHAE.
 
-| Action cap | ls20 random | ls20 frontier | vc33 random | vc33 frontier |
+| Teto de ações | ls20 random | ls20 frontier | vc33 random | vc33 frontier |
 |---|---:|---:|---:|---:|
 | 80 | 0 | 0 | 1 | 0 |
 | 200 | 0 | 0 | 1 | 1 |
 | 1000 | 0 | 0 | 1 | 1 |
 | 5000 | 0 | 0 | 1 | 1 |
 
-These are fresh runs at each cap with the same policy seed. They are not multiple
-independent seeds, and no significance or generalization claim follows. The
-native observer was tested separately at 80 actions on both games; no 5000-action
-native cost comparison was performed. Sixteen Python tests pass, including
-prediction-event counting, pre-dispatch journal ordering, snapshot tampering,
-proposal tampering, exact action limits and no dispatch after gate rejection.
+São execuções novas em cada teto com a mesma semente de política. Não são múltiplas
+sementes independentes, e nenhuma alegação de significância ou generalização decorre
+disso. O observador nativo foi testado separadamente em 80 ações nos dois jogos;
+nenhuma comparação de custo nativo em 5000 ações foi realizada. Dezesseis testes
+Python passam, incluindo contagem de eventos de previsão, ordenação do diário
+pré-despacho, adulteração de snapshot, adulteração de proposta, limites exatos de
+ações e ausência de despacho após rejeição do portão.
 
-All 16 matrix traces passed internal hash/snapshot/proposal checks. The current
-agent source hash still matches the declared matrix plan. All six v2 80-action
-trajectories also match the historical v1 trajectories exactly, confirming no
-observed policy change from this instrumentation on those runs.
+Todas as 16 trilhas da matriz passaram nas verificações internas de hash, snapshot
+e proposta. O hash atual do código-fonte do agente ainda corresponde ao plano
+declarado da matriz. Todas as seis trajetórias v2 de 80 ações também correspondem
+exatamente às trajetórias históricas v1, confirmando ausência de mudança observada
+de política decorrente dessa instrumentação nessas execuções.
 
-At 5000 actions, exact prediction coverage is 20.37%/15.17% for random ls20/vc33,
-and 3.81%/1.33% for frontier. Error on issued predictions is zero in these runs.
-These are predictions of previously observed exact pairs: correct replay and
-coverage do not establish unseen-transition generalization or goal inference.
-The random policy's greater lookup coverage does not make it a better world model.
+Em 5000 ações, a cobertura exata de previsão é 20,37%/15,17% para random ls20/vc33
+e 3,81%/1,33% para frontier. O erro sobre previsões emitidas é zero nessas execuções.
+Trata-se de previsões de pares exatos observados anteriormente: replay correto e
+cobertura não estabelecem generalização para transições não vistas nem inferência
+de objetivos. A maior cobertura de consulta da política random não a torna um
+modelo de mundo melhor.
 
-## Prediction scope audit and causal limits
+## Auditoria de escopo de previsão e limites causais
 
-`analyze_prediction_scope.py` separates the frequency of issued predictions over
-successful non-reset queries from coverage of distinct visited state/action pairs.
-It reads the frozen recorded forecasts, without refitting a model. At 5000 actions,
-frontier frequency is 3.81%/1.33% on ls20/vc33, while visited-pair coverage is
-0.88%/0.062%. No first-visit pair received a prediction in any matrix trace.
-Coverage of the entire unknown state/action space is undefined. The live recorder
-now exposes both explicit metric names; historical `prediction_coverage` remains
-a documented alias for frequency. Older reports and prepared notebooks retain
-their original source hashes and are not relabelled as the newer implementation.
+`analyze_prediction_scope.py` separa a frequência de previsões emitidas sobre
+consultas bem-sucedidas sem reset da cobertura de pares distintos visitados de
+estado/ação. Ele lê as previsões gravadas e congeladas, sem reajustar modelo. Em
+5000 ações, a frequência de frontier é 3,81%/1,33% em ls20/vc33, enquanto a
+cobertura de pares visitados é 0,88%/0,062%. Nenhum par de primeira visita recebeu
+previsão em qualquer trilha da matriz. A cobertura de todo o espaço desconhecido de
+estado/ação é indefinida. O gravador ativo agora expõe ambos os nomes explícitos de
+métrica; o campo histórico `prediction_coverage` permanece como alias documentado
+para frequência. Relatórios mais antigos e notebooks preparados mantêm seus hashes
+originais de fonte e não são reetiquetados como a implementação mais nova.
 
-`fragmentation_rate = distinct_hashes / logical_states` cannot be measured from
-these snapshots without independently justified logical-state labels. Different
-pixels may encode relevant dynamics; merging them is a hypothesis, not proof of
-redundancy. The audit reports logical-state count and fragmentation rate as null.
-No UI mask, object abstraction or causal root cause has been validated. A mask
-must be evaluated for false merges and future prediction quality, not chosen by
-an unsupported threshold such as 2--3 versus 50--100 hashes per logical state.
+`fragmentation_rate = distinct_hashes / logical_states` não pode ser medido a partir
+desses snapshots sem rótulos de estado lógico justificados de forma independente.
+Pixels diferentes podem codificar dinâmicas relevantes; mesclá-los é uma hipótese,
+não prova de redundância. A auditoria reporta contagem de estados lógicos e taxa de
+fragmentação como nulas. Nenhuma máscara de UI, abstração de objeto ou causa-raiz
+causal foi validada. Uma máscara deve ser avaliada quanto a mesclagens falsas e
+qualidade de previsão futura, não escolhida por um limiar sem suporte como 2--3
+versus 50--100 hashes por estado lógico.
 
-The existing native API is `AuthorizationDecision::Reject { reason: String }`,
-with an implemented emergency-stop branch. No missing EmergencyStop enum variant
-prevents compilation. The bridge's two native tests passed again on 2026-10-27.
-Typed rejection reasons are an optional API change, not required by the current
-fail-closed adapter. Existing frontier routing and least-visit fallback already
-consult the graph; an untried action has no known successor in this lookup model.
+A API nativa existente é `AuthorizationDecision::Reject { reason: String }`, com
+ramo de parada de emergência implementado. Nenhuma variante ausente `EmergencyStop`
+no enum impede compilação. Os dois testes nativos da ponte passaram novamente em
+2026-10-27. Motivos tipados de rejeição são uma alteração opcional de API, não
+exigida pelo adaptador fail-closed atual. O roteamento frontier existente e o
+fallback por menor número de visitas já consultam o grafo; uma ação não tentada
+não tem sucessor conhecido neste modelo de consulta.
 
-The local maturity label is LEMMA under `docs/MATURITY-CRITERIA.md`, not THEOREM.
-Observed trajectory parity is restricted to the tested games, seed and 80-action
-cap; native overhead was measured and can matter under wall-clock limits.
-The observed negative result neither identifies a unique cause nor refutes a
-statistical alternative. At least five seeds are a sampling choice, not a theorem
-or a guarantee of adequate statistical power.
+O rótulo local de maturidade é `LEMMA` segundo `docs/MATURITY-CRITERIA.md`, não
+`THEOREM`. A paridade observada de trajetórias restringe-se aos jogos, semente e
+teto de 80 ações testados; a sobrecarga nativa foi medida e pode importar sob
+limites de tempo de parede. O resultado negativo observado nem identifica uma causa
+única nem refuta uma alternativa estatística. Pelo menos cinco sementes são uma
+escolha de amostragem, não um teorema nem garantia de poder estatístico adequado.
 
-## Five-seed follow-up at a fixed 200-action cap
+## Acompanhamento de cinco sementes com teto fixo de 200 ações
 
-Seeds 0/1/2/3/4 were declared before the run in
-`output/arc3-five-seeds-200-20261027/plan.json`. Twenty runs completed without
-failure, totaling 4000 dispatches, with the native gate off equally for both
-policies. Five seeds were evaluated only at cap 200; the other action caps still
-have the earlier single-seed evidence. SDK engine seeds were not independently
-controlled. A stale descriptive sentence in the run harness referred to a single
-seed; its correction is recorded in metadata without changing the declared seed
-array, measured results or agent hash.
+As sementes 0/1/2/3/4 foram declaradas antes da execução em
+`output/arc3-five-seeds-200-20261027/plan.json`. Vinte execuções foram concluídas
+sem falha, totalizando 4000 despachos, com o portão nativo desligado igualmente
+para ambas as políticas. Cinco sementes foram avaliadas apenas no teto de 200; os
+outros tetos de ações ainda possuem apenas a evidência anterior de semente única.
+As sementes do motor SDK não foram controladas de forma independente. Uma frase
+descritiva desatualizada no harness de execução mencionava uma única semente; sua
+correção foi registrada em metadados sem alterar o vetor declarado de sementes, os
+resultados medidos nem o hash do agente.
 
-| Game | Random seeds reaching >=1 level | Frontier seeds reaching >=1 level |
+| Jogo | Sementes random atingindo >=1 nível | Sementes frontier atingindo >=1 nível |
 |---|---:|---:|
 | ls20 | 0/5 | 0/5 |
 | vc33 | 3/5 | 4/5 |
 
-On vc33 the paired level counts give frontier 2 wins, 2 ties and 1 loss. This
-small descriptive difference does not establish population superiority, identify
-the causal bottleneck or validate a state abstraction. The primary artifacts are
-`five-seed-summary.json`, `trace-verification.json` and `prediction-scope-audit.json`
-in that output directory. No new Kaggle execution or submission was performed.
+Em vc33, as contagens pareadas de níveis dão a frontier 2 vitórias, 2 empates e
+1 derrota. Essa pequena diferença descritiva não estabelece superioridade
+populacional, não identifica o gargalo causal nem valida uma abstração de estado.
+Os artefatos primários são `five-seed-summary.json`, `trace-verification.json` e
+`prediction-scope-audit.json` nesse diretório de saída. Nenhuma nova execução ou
+submissão no Kaggle foi realizada.

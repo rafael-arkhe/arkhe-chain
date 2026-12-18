@@ -1,102 +1,115 @@
-# V2: grouped OOF evaluation with fixed targets
+# V2: avaliação OOF agrupada com alvos fixos
 
-`mask_diagnostic_v2.py` adapts the second supplied script without modifying the
-v1 script, live agent, gate or Kaggle notebook. It reuses v1 input validation,
-coordinate-safe actions, explicit archive transitions and boundary filtering.
+`mask_diagnostic_v2.py` adapta o segundo script fornecido sem modificar o script v1,
+o agente ativo, o portão nem o notebook do Kaggle. Ele reutiliza a validação de
+entrada da v1, ações seguras para coordenadas, transições explícitas do arquivo e
+filtragem de fronteira.
 
-## Target correction and controls
+## Correção de alvos e controles
 
-A common target is necessary for comparing feature masks, but an intersection
-learned from the training set can delete the phenomenon being predicted. It also
-varies across folds. Therefore two targets are fixed before evaluation and held
-constant across feature masks and folds:
+Um alvo comum é necessário para comparar máscaras de atributos, mas uma interseção
+aprendida no conjunto de treino pode apagar o fenômeno previsto. Além disso, ela
+varia entre folds. Por isso, dois alvos são fixados antes da avaliação e mantidos
+constantes entre máscaras de atributos e folds:
 
-- Full last render plus supplied visible context.
-- Central 56 rows (rows 4..59), with the same visible context.
+- Última renderização completa acrescida do contexto visível fornecido.
+- 56 linhas centrais (linhas 4..59), com o mesmo contexto visível.
 
-The learned intersection is retained only as an auxiliary per-fold diagnostic.
-Its hash and kept-cell count are recorded. Its errors are never pooled into a
-single fixed-target bootstrap. The fixed central area is a coordinate projection,
-not an annotation of gameplay or a guarantee that removed rows contain only UI.
+A interseção aprendida é mantida apenas como diagnóstico auxiliar por fold. Seu
+hash e a contagem de células mantidas são registrados. Seus erros nunca são
+agregados em um único bootstrap de alvo fixo. A área central fixa é uma projeção
+de coordenadas, não uma anotação de jogabilidade nem garantia de que as linhas
+removidas contenham apenas UI.
 
-The independent-HUD synthetic control uses six episodes and two levels. In
-three-fold episode OOF evaluation, border-2 and border-4 predict all 708 fixed-core
-targets correctly. Raw lookup finds no matching held-out inputs. Masked lookup
-does not correctly reproduce the full held-out frames with different HUD colors.
+O controle sintético de HUD independente usa seis episódios e dois níveis. Na
+avaliação OOF de episódios em três folds, border-2 e border-4 preveem corretamente
+todos os 708 alvos de núcleo fixo. A consulta bruta não encontra entradas retidas
+correspondentes. A consulta mascarada não reproduz corretamente os quadros retidos
+completos com cores diferentes de HUD.
 
-The negative control encodes a direction-inverting flag in row 0. With the
-unmasked input, fixed-core prediction is 354/354 correct. Border masking loses
-the flag and gives 234/354: 33.90% error. The training-derived intersection
-nevertheless gives apparent zero error for that same border-masked predictor,
-because it deletes the actor's changing pixels. Its 3578 kept cells do not make
-it semantically adequate. This demonstrates why nonempty common intersections
-must not be treated automatically as a fair or useful prediction target.
+O controle negativo codifica um sinalizador de inversão de direção na linha 0. Com
+a entrada não mascarada, a previsão do núcleo fixo acerta 354/354. O mascaramento de
+borda perde o sinalizador e resulta em 234/354: erro de 33,90%. Ainda assim, a
+interseção derivada do treino exibe erro aparente zero para esse mesmo preditor com
+borda mascarada, porque apaga os pixels mutáveis do ator. Suas 3578 células mantidas
+não a tornam semanticamente adequada. Isso demonstra por que interseções comuns não
+vazias não devem ser tratadas automaticamente como alvo justo ou útil de previsão.
 
-These assertions are executed by `--selftest`, including exact full/core target
-separation. They validate the diagnostic on known synthetic mechanisms, not ARC
-generalization or a latent-state abstraction.
+Essas asserções são executadas por `--selftest`, incluindo a separação exata entre
+alvo completo e alvo de núcleo. Elas validam o diagnóstico em mecanismos sintéticos
+conhecidos, não a generalização ARC nem uma abstração de estado latente.
 
-## Splits, inputs and uncertainty
+## Divisões, entradas e incerteza
 
-- Episode IDs are namespaced by input filename by default. Explicit
-  `--merge-file-episodes` permits chunked episodes, while duplicate steps still
-  fail. Original string IDs are preserved rather than coerced to integers.
-- Both frame and next_frame are validated. Explicit and inferred outcomes may
-  coexist, but inferred successors must be consecutive within the same unit.
-- `--split level` means level ordinal across episodes, not episode/level instance.
-  Cross-level boundary outcomes are removed, preserving the v1 leakage guard.
-- Grouped K-fold assigns each group to exactly one test fold and never includes
-  it in that fold's training. Insufficient or empty folds are reported, not
-  discarded. Masks and lookups are fitted only on each fold's training data.
-- Per-mask model hashes are checked unchanged on test. Training metrics remain
-  per-fold descriptive values; their fold variance is not reported as an SE.
-- Observed conflict-support classes preserve raw source AND action. They are not
-  interpreted as physical randomness or a causal decomposition of aliasing.
-- Empirical-mode lookup and conflict-abstaining lookup are both reported.
-  Bootstrap draws resample the same episode-group IDs for all masks, producing
-  paired correct-coverage contrasts. Undefined error draws and their counts are
-  explicit. A zero prediction denominator never becomes zero error.
+- Os IDs de episódio recebem namespace pelo nome do arquivo de entrada por padrão.
+  A flag explícita `--merge-file-episodes` permite episódios fragmentados, enquanto
+  passos duplicados continuam falhando. IDs originais em string são preservados em
+  vez de convertidos para inteiros.
+- Tanto `frame` quanto `next_frame` são validados. Desfechos explícitos e inferidos
+  podem coexistir, mas sucessores inferidos devem ser consecutivos dentro da mesma
+  unidade.
+- `--split level` significa ordinal de nível entre episódios, não instância
+  episódio/nível. Desfechos de fronteira entre níveis são removidos, preservando a
+  proteção contra vazamento da v1.
+- O K-fold agrupado atribui cada grupo a exatamente um fold de teste e nunca o
+  inclui no treino desse fold. Folds insuficientes ou vazios são reportados, não
+  descartados. Máscaras e tabelas de consulta são ajustadas apenas nos dados de
+  treino de cada fold.
+- Os hashes de modelo por máscara são verificados como inalterados no teste. As
+  métricas de treino permanecem valores descritivos por fold; sua variância entre
+  folds não é reportada como erro padrão (SE).
+- Classes observadas de suporte de conflito preservam origem bruta E ação. Elas não
+  são interpretadas como aleatoriedade física nem decomposição causal de aliasing.
+- Tanto a consulta por moda empírica quanto a consulta com abstenção em conflito são
+  reportadas. As amostras bootstrap reamostram os mesmos IDs de grupo de episódio
+  para todas as máscaras, produzindo contrastes pareados de cobertura correta.
+  Sorteios de erro indefinido e suas contagens são explícitos. Denominador de
+  previsão igual a zero nunca vira erro zero.
 
-Bootstrap intervals are conditional descriptive intervals on the fitted OOF
-predictions. Models and masks are not refitted inside bootstrap; training-set
-uncertainty and dependence from overlapping fold training are not fully modeled.
-Five groups per policy/game remain a small sample. The fewer-than-20 warning is
-a heuristic warning, not a power calculation or an acceptance threshold. Results
-do not imply population inference over unseen games or official RHAE gains.
+Os intervalos bootstrap são intervalos descritivos condicionais sobre as previsões
+OOF ajustadas. Modelos e máscaras não são reajustados dentro do bootstrap; a
+incerteza do conjunto de treino e a dependência de treinos sobrepostos entre folds
+não são totalmente modeladas. Cinco grupos por política/jogo continuam sendo uma
+amostra pequena. O alerta de menos de 20 grupos é um aviso heurístico, não um
+cálculo de poder estatístico nem um limiar de aceitação. Os resultados não implicam
+inferência populacional sobre jogos não vistos nem ganhos oficiais de RHAE.
 
-## Actual five-fold archive result
+## Resultado real de cinco folds no arquivo
 
-The existing five policy seeds at cap 200 are reused, with no new ARC actions.
-There are 4000 input rows and 3960 non-reset transitions. Each transition is
-evaluated once OOF. Four policy/game groups complete all five episode folds.
-Variance threshold is fixed at .5, bootstrap draws at 1000 and split seed at 0.
+As cinco sementes de política existentes no teto de 200 são reutilizadas, sem novas
+ações ARC. São 4000 linhas de entrada e 3960 transições sem reset. Cada transição é
+avaliada uma vez em OOF. Quatro grupos política/jogo completam todos os cinco folds
+de episódio. O limiar de variância é fixado em .5, as amostras bootstrap em 1000 e
+a semente de divisão em 0.
 
-For empirical-mode lookup, counts are correct predictions divided by all queries
-(abstentions do not disappear from this denominator):
+Para a consulta por moda empírica, as contagens são previsões corretas divididas por
+todas as consultas (abstenções não desaparecem desse denominador):
 
-| vc33 policy | Queries | Fixed core, raw | Fixed core, border-2 | Full target, raw | Full target, border-2 |
+| Política vc33 | Consultas | Núcleo fixo, bruto | Núcleo fixo, border-2 | Alvo completo, bruto | Alvo completo, border-2 |
 |---|---:|---:|---:|---:|---:|
 | frontier | 985 | 66 | 683 | 66 | 31 |
 | random | 985 | 58 | 574 | 58 | 26 |
 
-Border-2 boosts fixed-core correct coverage by 62.64 and 52.39 percentage points,
-but lowers full-target correct coverage by 3.55 and 3.25 points. Conditional
-full-target error on its issued predictions is about 95.5%. These are different
-targets and must not be substituted for each other. Border-2 does not change the
-ls20 counts: 103/995 for frontier and 106/995 for random under either target.
+Border-2 eleva a cobertura correta de núcleo fixo em 62,64 e 52,39 pontos percentuais,
+mas reduz a cobertura correta de alvo completo em 3,55 e 3,25 pontos. O erro
+condicional de alvo completo sobre suas previsões emitidas é de cerca de 95,5%.
+Trata-se de alvos distintos que não devem ser substituídos um pelo outro. Border-2
+não altera as contagens de ls20: 103/995 para frontier e 106/995 para random em
+qualquer um dos alvos.
 
-The result supports a limited visual projection in vc33, not a full world model,
-semantic equivalence, improved action selection or automatic mask promotion.
-The model remains lookup on trained abstract pairs; no unseen abstract transition
-rule is synthesized. Logical fragmentation_rate remains undefined.
+O resultado sustenta uma projeção visual limitada em vc33, não um modelo completo de
+mundo, equivalência semântica, seleção de ação melhorada nem promoção automática de
+máscara. O modelo continua sendo tabela de consulta sobre pares abstratos treinados;
+nenhuma regra de transição abstrata não vista é sintetizada. A taxa lógica
+`fragmentation_rate` permanece indefinida.
 
-## Artifacts
+## Artefatos
 
-`output/arc3-mask-diagnostic-v2-20261027/` contains synthetic assertions, the full
-episode OOF report and the summary. The original user script is retained under
-`references/user-mask-diagnostic-v2/`, unexecuted. Source, helper and input hashes
-are recorded. Fifty-two Python tests pass; no new environment or Kaggle run was
-performed.
+`output/arc3-mask-diagnostic-v2-20261027/` contém as asserções sintéticas, o
+relatório OOF completo de episódios e o resumo. O script original do usuário é
+mantido em `references/user-mask-diagnostic-v2/`, sem execução. Os hashes de fonte,
+auxiliares e entradas são registrados. Cinquenta e dois testes Python passam;
+nenhuma nova execução de ambiente ou Kaggle foi realizada.
 
 ```powershell
 .\work\arc-agi-3\.venv\Scripts\python.exe work/arc-agi-3/mask_diagnostic_v2.py --selftest --out output/new-v2-selftest.json

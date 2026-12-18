@@ -1,109 +1,122 @@
-# Border-mask ablation: implementation and evidence
+# Ablação de máscara de borda: implementação e evidências
 
-This is an offline public-development diagnostic. It reads the archived visible
-frames and never executes an environment, external notebook or game source.
-Neither the live agent nor the gate was changed. No mask was promoted.
+Este é um diagnóstico offline de desenvolvimento público. Ele lê apenas os quadros
+visíveis arquivados e nunca executa um ambiente, notebook externo ou código-fonte
+de jogo. Nem o agente ativo nem o portão foram alterados. Nenhuma máscara foi
+promovida.
 
-## Primary-source checks
+## Verificações de fontes primárias
 
-- OPINE-World reports 20/25 public games and score 78.4. Its programmatic object
-  rules depend on observable context; color/shape plus action is not its full
-  model. The paper describes heuristic, potentially ambiguous object pairing.
-  Sources: https://arxiv.org/abs/2607.01531 and
+- O OPINE-World reporta 20/25 jogos públicos e pontuação 78,4. Suas regras
+  programáticas de objeto dependem de contexto observável; cor/forma mais ação
+  não constituem seu modelo completo. O artigo descreve pareamento heurístico e
+  potencialmente ambíguo de objetos.
+  Fontes: https://arxiv.org/abs/2607.01531 e
   https://david-courtis.github.io/opine-world/
-- The downloaded URAD 0.6 notebook contains `stable_picture_key`, which zeros
-  the first/last two rows on 64-row boards. This verifies the implementation of
-  the heuristic, not an ablation proving its efficacy or safety on Arkhe.
-  The notebook was not executed or copied into the agent. Source bytes/hash and
-  extracted helper are retained under `references/urad06/`.
-  Source: https://www.kaggle.com/code/boristown/arc-agi-3-urad-0-6-candidate
-- Twin reports replay validation and 179/183 levels. Replay consistency is a
-  model acceptance check, not proof of correctness on an unseen transition.
-  Source: https://arxiv.org/abs/2608.14490
-- AnyGoal studies recombinations of factors within marginal training support.
-  A new raw pixel hash alone does not establish compositional generalization.
-  Source: https://arxiv.org/abs/2610.26844
+- O notebook URAD 0.6 baixado contém `stable_picture_key`, que zera as duas
+  primeiras e as duas últimas linhas em tabuleiros de 64 linhas. Isso verifica a
+  implementação da heurística, não uma ablação que comprove sua eficácia ou
+  segurança no Arkhe. O notebook não foi executado nem copiado para o agente.
+  Os bytes/hash da fonte e o auxiliar extraído são mantidos em `references/urad06/`.
+  Fonte: https://www.kaggle.com/code/boristown/arc-agi-3-urad-0-6-candidate
+- O Twin reporta validação de replay e 179/183 níveis. A consistência de replay
+  é uma verificação de aceitação de modelo, não prova de correção em uma
+  transição não vista.
+  Fonte: https://arxiv.org/abs/2608.14490
+- O AnyGoal estuda recombinações de fatores dentro do suporte marginal de treino.
+  Um novo hash de pixels brutos por si só não estabelece generalização composicional.
+  Fonte: https://arxiv.org/abs/2610.26844
 
-These are external public results under their own configurations. They do not
-establish transfer to this agent, private-game performance or AGI. The Grid-JEPA
-and Tycho claims were not needed for this probe and were not independently
-verified here. No architecture was adopted merely from a paper's headline score.
+Esses são resultados públicos externos sob suas próprias configurações. Eles não
+estabelecem transferência para este agente, desempenho em jogos privados nem AGI.
+As alegações do Grid-JEPA e do Tycho não foram necessárias para esta sonda e não
+foram verificadas de forma independente aqui. Nenhuma arquitetura foi adotada
+apenas com base na pontuação de manchete de um artigo.
 
-## Protocol
+## Protocolo
 
-Six declared identities are compared: all-frame identity, last frame alone, and
-zeroing 1/2/4/8 rows at both ends of the last frame. State, completed-level count
-and available actions remain in the key. Click coordinates remain absolute.
-These are candidate border masks, not ground-truth HUD annotations.
+Seis identidades declaradas são comparadas: identidade de todos os quadros,
+apenas o último quadro e zeramento de 1/2/4/8 linhas em ambas as extremidades do
+último quadro. Estado, contagem de níveis concluídos e ações disponíveis permanecem
+na chave. Coordenadas de clique permanecem absolutas. Essas são máscaras candidatas
+de borda, não anotações de verdade-base de HUD.
 
-Each trace has its own training-prefix lookup. Training observations with
-conflicting targets cause abstention. The fitted maps are frozen during the test
-suffix, and their hashes are checked afterwards. This is a retrospective
-chronological split, not a blind or private holdout. Predictions are evaluated
-against two targets: the retained/masked next render with state metadata, and
-the entire unmasked next render with metadata.
+Cada trilha tem sua própria tabela de consulta construída no prefixo de treino.
+Observações de treino com alvos conflitantes causam abstenção. Os mapas ajustados
+são congelados durante o sufixo de teste e seus hashes são verificados ao final.
+Trata-se de uma divisão cronológica retrospectiva, não de um conjunto retido cego
+ou privado. As previsões são avaliadas contra dois alvos: a próxima renderização
+retida/mascarada com metadados de estado e a próxima renderização completa não
+mascarada com metadados.
 
-The reports distinguish issued-prediction frequency, accuracy on issued
-predictions and correct predictions divided by all eligible unseen-pair queries.
-Raw unseen pairs are partitioned further into cases whose raw state and action
-were both separately seen during training. Every lookup prediction still uses
-an abstract state/action pair observed during training: there is no newly
-synthesized transition rule or prediction on an unseen abstract pair.
+Os relatórios distinguem frequência de previsões emitidas, acurácia sobre
+previsões emitidas e previsões corretas divididas por todas as consultas elegíveis
+de pares não vistos. Pares brutos não vistos são particionados ainda em casos cujo
+estado bruto e cuja ação foram vistos separadamente no treino. Toda previsão por
+tabela de consulta ainda usa um par estado/ação abstrato observado no treino: não
+há regra de transição recém-sintetizada nem previsão para um par abstrato não visto.
 
-Hash compression is reported as distinct raw source hashes per abstract training
-group, with alias-group and next-target-conflict counts. This is not logical
-fragmentation. Logical-state count and fragmentation_rate remain null because
-no independently validated logical-state equivalence exists. Thresholds such as
-2, 3 or 10 hashes per logical state are not adopted without justification.
+A compressão de hashes é reportada como hashes distintos de origem bruta por grupo
+abstrato de treino, com contagens de grupos de alias e conflitos de próximo alvo.
+Isso não é fragmentação lógica. A contagem de estados lógicos e `fragmentation_rate`
+permanecem nulas porque não existe equivalência de estado lógico validada de forma
+independente. Limiares como 2, 3 ou 10 hashes por estado lógico não são adotados
+sem justificativa.
 
-The large diagnostic uses the four seed-0 5000-action traces, prefix 2500 and
-suffix 2500. A separate follow-up uses all 20 five-seed 200-action traces with
-prefix/suffix 100. These are two scopes, not five seeds at 5000 actions.
+O diagnóstico grande usa as quatro trilhas de 5000 ações da semente 0, com prefixo
+2500 e sufixo 2500. Um acompanhamento separado usa todas as 20 trilhas de cinco
+sementes e 200 ações com prefixo/sufixo 100. São dois escopos distintos, não cinco
+sementes em 5000 ações.
 
-## Seed-0 5000-action findings for border-2
+## Achados de 5000 ações na semente 0 para border-2
 
-| Trace | Raw source hashes | Masked source hashes | Correct coverage on unseen raw pairs, retained target | Full target |
+| Trilha | Hashes de origem bruta | Hashes de origem mascarada | Cobertura correta em pares brutos não vistos, alvo retido | Alvo completo |
 |---|---:|---:|---:|---:|
 | frontier ls20 | 1804 | 1798 | 1/2348 (0.043%) | 1/2348 |
 | random ls20 | 1704 | 1697 | 0/1896 | 0/1896 |
 | frontier vc33 | 879 | 36 | 1810/2402 (75.35%) | 0/2402 |
 | random vc33 | 906 | 37 | 1643/2041 (80.50%) | 0/2041 |
 
-On unseen raw vc33 pairs where the masked lookup issued predictions, accuracy
-is 97.89% (frontier) and 97.68% (random). Persistence on those exact same queries
-is 86.37% and 85.97%. The model correctly predicts 216/252 and 199/236 issued
-queries with observed retained-target changes, so the conditional improvement
-is not only from unchanged renders. Persistence nevertheless predicts on all
-queries, whereas lookup abstains; full population coverage and conditional
-accuracy must not be interchanged.
+Em pares brutos não vistos de vc33 nos quais a tabela mascarada emitiu previsões,
+a acurácia é de 97,89% (frontier) e 97,68% (random). A persistência exatamente
+nessas mesmas consultas é de 86,37% e 85,97%. O modelo prevê corretamente 216/252
+e 199/236 consultas emitidas com mudanças observadas no alvo retido, portanto o
+ganho condicional não decorre apenas de renderizações inalteradas. Ainda assim, a
+persistência prevê em todas as consultas, enquanto a tabela de consulta se abstém;
+cobertura sobre a população completa e acurácia condicional não devem ser trocadas
+uma pela outra.
 
-The mask merges training groups with conflicting retained outcomes (37/36 in the
-vc33 traces; see the report for exact counts), and many more conflicting full
-outcomes. Masking therefore does not prove harmless information removal or a
-sufficient Markov state. For ls20, the two-row mask barely changes state counts.
-The experiment does not show that a generic HUD mask fixes the observed agent.
+A máscara mescla grupos de treino com desfechos retidos conflitantes (37/36 nas
+trilhas vc33; consulte o relatório para as contagens exatas) e muito mais desfechos
+completos conflitantes. O mascaramento, portanto, não prova remoção inofensiva de
+informação nem estado de Markov suficiente. Para ls20, a máscara de duas linhas
+quase não altera a contagem de estados. O experimento não mostra que uma máscara
+genérica de HUD corrija o agente observado.
 
-## Artifacts and limits
+## Artefatos e limites
 
-- `output/arc3-border-mask-probe-v1-20261027/`: declared plan, frozen-model
-  diagnostics and same-query persistence control.
-- `output/arc3-border-mask-five-seeds-20261027/`: short-run follow-up.
-- `border_mask_probe.py` and `compare_mask_persistence.py`: analysis only.
-- Thirty Python tests pass, including border behavior, retained metadata,
-  conflict abstention, frozen predictions and the earlier recorder/model tests.
+- `output/arc3-border-mask-probe-v1-20261027/`: plano declarado, diagnósticos de
+  modelo congelado e controle de persistência nas mesmas consultas.
+- `output/arc3-border-mask-five-seeds-20261027/`: acompanhamento de execução curta.
+- `border_mask_probe.py` e `compare_mask_persistence.py`: somente análise.
+- Trinta testes Python passam, incluindo comportamento de borda, metadados retidos,
+  abstenção por conflito, previsões congeladas e os testes anteriores do gravador
+  e do modelo.
 
-The next gate for adoption is a policy comparison preserving access to omitted
-resource/goal information, with a fixed mask choice and a distinct validation
-set. Compression and masked-render accuracy alone do not establish better
-planning, completed levels, full dynamics, safety or private generalization.
+O próximo portão para adoção é uma comparação de políticas que preserve acesso às
+informações omitidas de recurso/objetivo, com escolha fixa de máscara e conjunto de
+validação distinto. Compressão e acurácia em renderização mascarada por si sós não
+estabelecem melhor planejamento, níveis concluídos, dinâmica completa, segurança ou
+generalização privada.
 
-## Five-seed short-trace follow-up
+## Acompanhamento de cinco sementes em trilhas curtas
 
-All 20 traces completed all six configurations (120 trace/configuration results).
-For border-2, pooled suffix counts yield correct retained-target coverage on
-unseen raw pairs of 120/490 (24.49%) for frontier vc33 and 129/484 (26.65%) for
-random vc33. Both ls20 policies have zero correct retained-target predictions on
-their unseen raw pairs. Full-target correct coverage is zero in all four groups.
-These pooled query counts are not independent episodes or a significance test.
-They are five policy seeds at a 200-action cap with prefix/suffix 100, distinct
-from the seed-0 prefix/suffix 2500 result above.
+Todas as 20 trilhas concluíram as seis configurações (120 resultados trilha/configuração).
+Para border-2, as contagens agregadas de sufixo resultam em cobertura correta de
+alvo retido em pares brutos não vistos de 120/490 (24,49%) para frontier vc33 e
+129/484 (26,65%) para random vc33. Ambas as políticas de ls20 têm zero previsões
+corretas de alvo retido em seus pares brutos não vistos. A cobertura correta de
+alvo completo é zero nos quatro grupos. Essas contagens agregadas de consultas não
+constituem episódios independentes nem teste de significância. São cinco sementes
+de política com teto de 200 ações e prefixo/sufixo 100, distintas do resultado de
+semente 0 com prefixo/sufixo 2500 acima.
