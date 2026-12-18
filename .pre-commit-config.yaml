@@ -217,6 +217,12 @@ repos:
         language: system
         files: '^plugins/paybox/'
         pass_filenames: false
+      - id: lint-p2p
+        name: Turborepo lint (p2p)
+        entry: pnpm --dir p2p run lint
+        language: system
+        files: '^p2p/'
+        pass_filenames: false
       - id: foundry-fmt-agievm
         name: Foundry format check (contracts/agievm)
         entry: bash -c 'cd contracts/agievm && forge fmt --check'
@@ -277,9 +283,27 @@ repos:
         language: system
         files: '^integrations/afir-anchor-evm/.*\.sol$'
         pass_filenames: false
+      - id: foundry-fmt-bridges
+        name: Foundry format check (contracts/bridges)
+        entry: bash -c 'cd contracts/bridges && forge fmt --check'
+        language: system
+        files: '^contracts/bridges/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-bridges
+        name: Solhint static analysis (contracts/bridges)
+        entry: bash -c 'cd contracts/bridges && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "test/**/*.sol"'
+        language: system
+        files: '^contracts/bridges/.*\.sol$'
+        pass_filenames: false
       - id: foundry-fmt-p2p
         name: Foundry format check (contracts/p2p)
         entry: bash -c 'cd contracts/p2p && forge fmt --check'
+        language: system
+        files: '^contracts/p2p/.*\.sol$'
+        pass_filenames: false
+      - id: solhint-p2p
+        name: Solhint static analysis (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && npx --yes solhint@6.2.5 --max-warnings 0 "*.sol" "test/**/*.sol" "script/**/*.sol"'
         language: system
         files: '^contracts/p2p/.*\.sol$'
         pass_filenames: false
