@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -242,6 +243,32 @@ class SyncAgiParamsTests(unittest.TestCase):
             (upstream / "agi_params.json").write_bytes(tampered)
             with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: divergência entre upstream"):
                 sync_agi_params.verify_upstream_arkhe_parity(upstream, lock)
+
+    def test_build_manifest_source_hashes_match_repository(self) -> None:
+        lean_dir = ROOT / "formal" / "lean-llm-agi"
+        manifest_path = lean_dir / "build-manifest.json"
+        self.assertTrue(manifest_path.is_file(), msg=f"Manifesto ausente: {manifest_path}")
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        sources = manifest.get("sources")
+        self.assertIsInstance(sources, dict)
+        self.assertTrue(sources, msg="Mapa 'sources' vazio em build-manifest.json")
+
+        for rel, meta in sources.items():
+            source_path = lean_dir / rel
+            self.assertTrue(
+                source_path.is_file(),
+                msg=f"Fonte ausente listada em build-manifest.json: {rel}",
+            )
+            actual_sha256 = hashlib.sha256(source_path.read_bytes()).hexdigest()
+            self.assertEqual(
+                actual_sha256,
+                meta["sha256"],
+                msg=(
+                    f"Divergência de SHA-256 em build-manifest.json para {rel}: "
+                    f"esperado {meta['sha256']}, obtido {actual_sha256}"
+                ),
+            )
 
 
 if __name__ == "__main__":
