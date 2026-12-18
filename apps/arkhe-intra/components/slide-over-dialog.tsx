@@ -52,7 +52,10 @@ export function SlideOverDialog({
               return;
             }
             const target = returnFocusTo?.current;
-            if (target?.isConnected) {
+            if (
+              target?.isConnected &&
+              !(target instanceof HTMLButtonElement && target.disabled)
+            ) {
               event.preventDefault();
               target.focus();
             }
