@@ -388,6 +388,15 @@ pub trait CustodyReceiptStore: Send + Sync {
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String>;
 
+    /// Mark a batch of pending custody receipts as sealed (or anchored) in a single
+    /// bulk update operation.
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<(), String>;
+
     async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String>;
 
     async fn mark_batch_anchored(
@@ -460,9 +469,84 @@ impl BatchSealerConfig {
     }
 }
 
+/// Service contract for sealing pending custody receipts into local MMR checkpoints.
+#[async_trait]
+pub trait BatchSealerService: Send + Sync {
+    async fn seal_pending_batches(
+        &self,
+        now_unix: u64,
+    ) -> Result<Option<SealedBatchSummary>, String>;
+}
+
+/// Service contract for polling OpenTimestamps calendars and upgrading pending OTS proofs.
+#[async_trait]
+pub trait OtsProofUpgraderService: Send + Sync {
+    async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String>;
+}
+
+/// Dedicated background service that polls OpenTimestamps calendars and upgrades
+/// pending sealed batches with Bitcoin block header attestations.
+pub struct OtsProofUpgrader {
+    store: Arc<dyn CustodyReceiptStore>,
+    ots_client: Option<Arc<dyn OtsCalendarClient>>,
+}
+
+impl OtsProofUpgrader {
+    pub fn new(
+        store: Arc<dyn CustodyReceiptStore>,
+        ots_client: Option<Arc<dyn OtsCalendarClient>>,
+    ) -> Self {
+        Self { store, ots_client }
+    }
+
+    /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
+    /// Bitcoin block header attestations once confirmed by the calendar server.
+    pub async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String> {
+        let Some(ref ots) = self.ots_client else {
+            return Ok(0);
+        };
+        let batches = self.store.list_pending_ots_batches(32).await?;
+        let mut upgraded_count = 0usize;
+        for batch in batches {
+            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
+                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
+            let Some(upgraded_ops) = ots
+                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
+                .await?
+            else {
+                continue;
+            };
+            let existing_ots = hex::decode(&batch.ots_proof_hex)
+                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
+            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
+            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
+            let Some((height, merkle_root)) = verified.first_bitcoin() else {
+                continue;
+            };
+            self.store
+                .mark_batch_anchored(
+                    &batch.batch_id,
+                    &hex::encode(&upgraded_ots),
+                    height,
+                    &hex::encode(merkle_root),
+                )
+                .await?;
+            upgraded_count += 1;
+        }
+        Ok(upgraded_count)
+    }
+}
+
+#[async_trait]
+impl OtsProofUpgraderService for OtsProofUpgrader {
+    async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String> {
+        OtsProofUpgrader::upgrade_pending_ots_proofs(self).await
+    }
+}
+
 /// Background sealer that groups pending retrieval proofs into a single MMR checkpoint,
-/// signs it through KMS, obtains one RFC 3161 CMS token per batch, submits the 32-byte
-/// imprint to OpenTimestamps calendars, and upgrades pending OTS proofs to Bitcoin blocks.
+/// signs it through KMS, obtains one RFC 3161 CMS token per batch, and submits the 32-byte
+/// imprint to OpenTimestamps calendars.
 pub struct BatchSealer {
     store: Arc<dyn CustodyReceiptStore>,
     custody: Arc<AskCustodyConfig>,
@@ -490,6 +574,11 @@ impl BatchSealer {
     pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor_submitter = Some(rekor);
         self
+    }
+
+    /// Build a decoupled [`OtsProofUpgrader`] sharing this sealer's store and OTS client.
+    pub fn ots_upgrader(&self) -> OtsProofUpgrader {
+        OtsProofUpgrader::new(Arc::clone(&self.store), self.ots_client.clone())
     }
 
     /// Seal up to `batch_max_size` pending receipts into a single KMS-signed,
@@ -632,38 +721,17 @@ impl BatchSealer {
     /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
     /// Bitcoin block header attestations once confirmed by the calendar server.
     pub async fn upgrade_pending_ots_once(&self) -> Result<usize, String> {
-        let Some(ref ots) = self.ots_client else {
-            return Ok(0);
-        };
-        let batches = self.store.list_pending_ots_batches(32).await?;
-        let mut upgraded_count = 0usize;
-        for batch in batches {
-            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
-                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
-            let Some(upgraded_ops) = ots
-                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
-                .await?
-            else {
-                continue;
-            };
-            let existing_ots = hex::decode(&batch.ots_proof_hex)
-                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
-            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
-            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
-            let Some((height, merkle_root)) = verified.first_bitcoin() else {
-                continue;
-            };
-            self.store
-                .mark_batch_anchored(
-                    &batch.batch_id,
-                    &hex::encode(&upgraded_ots),
-                    height,
-                    &hex::encode(merkle_root),
-                )
-                .await?;
-            upgraded_count += 1;
-        }
-        Ok(upgraded_count)
+        self.ots_upgrader().upgrade_pending_ots_proofs().await
+    }
+}
+
+#[async_trait]
+impl BatchSealerService for BatchSealer {
+    async fn seal_pending_batches(
+        &self,
+        now_unix: u64,
+    ) -> Result<Option<SealedBatchSummary>, String> {
+        self.seal_pending_batch(now_unix).await
     }
 }
 
@@ -899,19 +967,37 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
         batch: &CustodyBatchRecord,
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String> {
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| "custody store lock poisoned".to_string())?;
+            guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        }
+        self.mark_events_sealed_batch(&batch.batch_id, batch.status, updates)
+            .await
+    }
+
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<(), String> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| "custody store lock poisoned".to_string())?;
-        guard.batches.insert(batch.batch_id.clone(), batch.clone());
         for upd in updates {
             if let Some(row) = guard.receipts.get_mut(&upd.receipt_id) {
-                row.status = batch.status;
-                row.envelope = upd.envelope.clone();
-                row.batch_id = Some(batch.batch_id.clone());
-                row.leaf_index = Some(upd.leaf_index);
-                row.leaf_count = Some(upd.leaf_count);
-                row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                if row.status == ReceiptStatus::Pending {
+                    row.status = status;
+                    row.envelope = upd.envelope.clone();
+                    row.batch_id = Some(batch_id.to_string());
+                    row.leaf_index = Some(upd.leaf_index);
+                    row.leaf_count = Some(upd.leaf_count);
+                    row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                }
             }
         }
         Ok(())

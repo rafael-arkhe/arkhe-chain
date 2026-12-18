@@ -3439,6 +3439,42 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         Ok(())
     }
 
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        updates: &[crate::custody::SealedReceiptUpdate],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_custody_worker().await?;
+        for update in updates {
+            let env_json = serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?;
+            let steps_json =
+                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?;
+            sqlx::query(
+                "UPDATE ask_custody_receipts \
+                 SET status = $2, envelope = $3, batch_id = $4, \
+                     leaf_index = $5, leaf_count = $6, mmr_inclusion_steps = $7, \
+                     sealed_at = now() \
+                 WHERE receipt_id = $1 AND status = 'pending'",
+            )
+            .bind(&update.receipt_id)
+            .bind(status.as_str())
+            .bind(env_json)
+            .bind(batch_id)
+            .bind(update.leaf_index as i64)
+            .bind(update.leaf_count as i64)
+            .bind(steps_json)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn list_pending_ots_batches(
         &self,
         limit: usize,
