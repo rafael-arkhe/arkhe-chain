@@ -47,6 +47,10 @@ pub trait CorrelatedAuditSink: Send + Sync {
     /// Appends a signed [`CorrelatedAuditRecord`] durably. Returns an error on persistence failure
     /// so callers fail closed without silent drops.
     async fn append_record(&self, record: CorrelatedAuditRecord) -> Result<(), String>;
+
+    /// Recovers the latest persisted `(logical_clock, canonical_digest)` for `instance_id`,
+    /// returning `Ok(None)` when no records exist yet for that instance.
+    async fn latest_tail(&self, instance_id: &str) -> Result<Option<(u64, [u8; 32])>, String>;
 }
 
 /// Fail-closed aggregator evaluating composite [`EffectVector`]s across multiple fleet instances
@@ -142,7 +146,12 @@ impl NdjsonCorrelatedAuditSink {
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|e| format!("failed to open correlated audit sink {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to open correlated audit sink {}: {e}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
@@ -192,6 +201,33 @@ impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
         file.sync_data()
             .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
         Ok(())
+    }
+
+    async fn latest_tail(&self, instance_id: &str) -> Result<Option<(u64, [u8; 32])>, String> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        if instance_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: instance_id is required for tail recovery".into());
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        let records = read_correlated_audit_log(&self.path)?;
+        let mut latest: Option<(u64, [u8; 32])> = None;
+        for rec in records.into_iter().filter(|r| r.instance_id == instance_id) {
+            let digest: [u8; 32] = rec.canonical_digest.try_into().map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: corrupted canonical_digest length for instance '{instance_id}'"
+                )
+            })?;
+            match latest {
+                Some((prev_clock, _)) if rec.logical_clock < prev_clock => {}
+                _ => latest = Some((rec.logical_clock, digest)),
+            }
+        }
+        Ok(latest)
     }
 }
 
@@ -286,6 +322,32 @@ impl CorrelatedAuditSink for InMemoryCorrelatedAuditSink {
             .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
         guard.push(record);
         Ok(())
+    }
+
+    async fn latest_tail(&self, instance_id: &str) -> Result<Option<(u64, [u8; 32])>, String> {
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        if instance_id.trim().is_empty() {
+            return Err("FAIL_CLOSED: instance_id is required for tail recovery".into());
+        }
+        let guard = self
+            .records
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        let mut latest: Option<(u64, [u8; 32])> = None;
+        for rec in guard.iter().filter(|r| r.instance_id == instance_id) {
+            let digest: [u8; 32] = rec.canonical_digest.as_slice().try_into().map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: corrupted canonical_digest length for instance '{instance_id}'"
+                )
+            })?;
+            match latest {
+                Some((prev_clock, _)) if rec.logical_clock < prev_clock => {}
+                _ => latest = Some((rec.logical_clock, digest)),
+            }
+        }
+        Ok(latest)
     }
 }
 
@@ -410,5 +472,80 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
             contributing_instances: instances.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_federation_proto::{sign_correlated_audit_record, PROTOCOL_VERSION};
+    use ed25519_dalek::SigningKey;
+
+    fn sample_record(
+        instance_id: &str,
+        logical_clock: u64,
+        prev_hash: [u8; 32],
+        signing_key: &SigningKey,
+    ) -> (CorrelatedAuditRecord, [u8; 32]) {
+        let mut record = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: instance_id.into(),
+            region_id: "us-east-1".into(),
+            correlation_id: format!("corr-{instance_id}-{logical_clock}"),
+            logical_clock,
+            source_component: "arkhe-runtime".into(),
+            stage: "federated_execution".into(),
+            intent_digest: vec![0x11; 32],
+            error_code: String::new(),
+            payload_digest: vec![0x22; 32],
+            prev_hash: prev_hash.to_vec(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        let digest = sign_correlated_audit_record(&mut record, signing_key);
+        (record, digest)
+    }
+
+    #[tokio::test]
+    async fn in_memory_sink_latest_tail_tracks_per_instance_head() {
+        let sink = InMemoryCorrelatedAuditSink::new();
+        assert_eq!(sink.latest_tail("inst-a").await.unwrap(), None);
+
+        let key_a = SigningKey::from_bytes(&[7u8; 32]);
+        let key_b = SigningKey::from_bytes(&[9u8; 32]);
+        let (r1, d1) = sample_record("inst-a", 1, [0u8; 32], &key_a);
+        let (r2, d2) = sample_record("inst-a", 2, d1, &key_a);
+        let (rb1, db1) = sample_record("inst-b", 1, [0u8; 32], &key_b);
+
+        sink.append_record(r1).await.unwrap();
+        sink.append_record(rb1).await.unwrap();
+        sink.append_record(r2).await.unwrap();
+
+        assert_eq!(sink.latest_tail("inst-a").await.unwrap(), Some((2, d2)));
+        assert_eq!(sink.latest_tail("inst-b").await.unwrap(), Some((1, db1)));
+        assert_eq!(sink.latest_tail("inst-c").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ndjson_sink_latest_tail_recovers_after_reopen() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-ndjson-tail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = tmp_dir.join("audit.ndjson");
+        let sink1 = NdjsonCorrelatedAuditSink::open(path.clone()).unwrap();
+        assert_eq!(sink1.latest_tail("inst-a").await.unwrap(), None);
+
+        let key_a = SigningKey::from_bytes(&[13u8; 32]);
+        let (r1, d1) = sample_record("inst-a", 1, [0u8; 32], &key_a);
+        let (r2, d2) = sample_record("inst-a", 2, d1, &key_a);
+        sink1.append_record(r1).await.unwrap();
+        sink1.append_record(r2).await.unwrap();
+
+        let sink2 = NdjsonCorrelatedAuditSink::open(path).unwrap();
+        assert_eq!(sink2.latest_tail("inst-a").await.unwrap(), Some((2, d2)));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1415,8 +1415,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<VerifyProposalResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1463,8 +1467,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<ProposeVerdictResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1916,10 +1924,7 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     };
     use std::collections::HashMap;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "arkhe-fed-audit-corr-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-fed-audit-corr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");
@@ -1992,4 +1997,113 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(feature = "postgres-integration")]
+#[tokio::test]
+async fn pg_correlated_audit_schema_and_rls_contract() {
+    use sqlx::{PgPool, Row};
+
+    let admin_url = std::env::var("ARKHE_TEST_ADMIN_DATABASE_URL")
+        .or_else(|_| std::env::var("ARKHE_TEST_PREVIEW_ADMIN_DATABASE_URL"))
+        .expect("ARKHE_TEST_ADMIN_DATABASE_URL must be set for postgres-integration schema contract test");
+    let pool = PgPool::connect(&admin_url)
+        .await
+        .expect("connect to PostgreSQL admin database");
+
+    let rls_row = sqlx::query(
+        "SELECT relrowsecurity, relforcerowsecurity
+         FROM pg_class
+         WHERE relname = 'federation_correlated_audit_records'
+           AND relnamespace = 'public'::regnamespace",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("federation_correlated_audit_records table must exist");
+    assert!(
+        rls_row.get::<bool, _>("relrowsecurity"),
+        "RLS must be enabled on federation_correlated_audit_records"
+    );
+    assert!(
+        rls_row.get::<bool, _>("relforcerowsecurity"),
+        "FORCE RLS must be enabled on federation_correlated_audit_records"
+    );
+
+    let policy_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+         FROM pg_policies
+         WHERE schemaname = 'public'
+           AND tablename = 'federation_correlated_audit_records'
+           AND policyname = 'tenant_isolation_federation_correlated_audit_records'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query pg_policies");
+    assert_eq!(policy_count, 1, "tenant isolation policy must exist");
+
+    let unique_constraint_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+         FROM pg_constraint
+         WHERE conrelid = 'public.federation_correlated_audit_records'::regclass
+           AND contype = 'u'
+           AND conname = 'federation_correlated_audit_records_tenant_instance_clock_key'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query pg_constraint");
+    assert_eq!(
+        unique_constraint_count, 1,
+        "unique constraint on (tenant_id, instance_id, logical_clock) must exist"
+    );
+
+    let trigger_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)
+         FROM pg_trigger
+         WHERE tgrelid = 'public.federation_correlated_audit_records'::regclass
+           AND tgname = 'federation_correlated_audit_records_no_update_delete'
+           AND NOT tgisinternal",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query pg_trigger");
+    assert_eq!(trigger_count, 1, "append-only mutation trigger must exist");
+
+    let append_can_insert: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_append', 'federation_correlated_audit_records', 'INSERT')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let append_can_update: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_append', 'federation_correlated_audit_records', 'UPDATE')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let append_can_delete: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_append', 'federation_correlated_audit_records', 'DELETE')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let read_can_select: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_read', 'federation_correlated_audit_records', 'SELECT')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let read_can_insert: bool = sqlx::query_scalar(
+        "SELECT has_table_privilege('arkhe_read', 'federation_correlated_audit_records', 'INSERT')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert!(append_can_insert, "arkhe_append must have INSERT");
+    assert!(!append_can_update, "arkhe_append must NOT have UPDATE");
+    assert!(!append_can_delete, "arkhe_append must NOT have DELETE");
+    assert!(read_can_select, "arkhe_read must have SELECT");
+    assert!(!read_can_insert, "arkhe_read must NOT have INSERT");
+
+    pool.close().await;
 }
