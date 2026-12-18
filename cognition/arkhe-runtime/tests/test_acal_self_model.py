@@ -174,17 +174,15 @@ def test_self_model_process_lesion_and_rollback_snapshot() -> None:
 
 
 def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
-    """Valida exportação IPC `acal_telemetry` (τ=CONFIRMADO) e lesões read-only."""
+    """Valida exportação IPC `acal_telemetry` (τ=DERIVADO), chaves reais e lesões read-only."""
     payload = {
         "op": "propose",
         "intent": {"id": "acal-test", "type": "publish"},
         "telemetry": {
-            "energy_pct": 78.0,
-            "load_avg": 0.45,
-            "thermal_c": 46.0,
-            "memory_pressure": 0.25,
-            "network_ok": True,
-            "uptime_s": 300,
+            "cpu_usage": 62.0,
+            "network_latency": 180.0,
+            "active_connections": 240.0,
+            "memory_usage": 54.0,
         },
         "deadline_ms": int((time.time() + 10.0) * 1000),
     }
@@ -193,18 +191,105 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
     assert "action" in coupled_resp
     acal = coupled_resp["acal_telemetry"]
     assert acal["schema_version"] == ACAL_IPC_SCHEMA_VERSION
-    assert acal["tau_status"] == "CONFIRMADO"
+    assert acal["tau_status"] == "DERIVADO"
     assert acal["modeling_scope"] == "ProcessDynamics"
     assert acal["self_report"]["schema_active"] is True
     assert acal["broadcast_event"]["metacognition_active"] is True
+
+    # Verifica que o worker realmente lê as chaves de telemetria (não equivale a telemetria vazia).
+    empty_resp = handle_request(dict(payload, telemetry={}))
+    assert (
+        acal["broadcast_event"]["effective_noise"]
+        > empty_resp["acal_telemetry"]["broadcast_event"]["effective_noise"]
+    )
 
     lesioned_payload = dict(payload, acal_lesion="metacognition")
     lesioned_resp = handle_request(lesioned_payload)
     assert "action" in lesioned_resp
     lesioned_acal = lesioned_resp["acal_telemetry"]
-    assert lesioned_acal["tau_status"] == "CONFIRMADO"
+    assert lesioned_acal["tau_status"] == "DERIVADO"
     assert lesioned_acal["broadcast_event"]["metacognition_active"] is False
     assert (
         lesioned_acal["broadcast_event"]["effective_noise"]
         > acal["broadcast_event"]["effective_noise"]
     )
+
+
+def test_bridge_worker_rsi_jax_emits_derived_acal_and_honors_lesion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Falha se o backend `rsi_jax` omitir `acal_telemetry`, emitir CONFIRMADO ou ignorar `acal_lesion`."""
+    import sys
+    import types
+
+    class _FakeForecast:
+        scenario_digest = "a" * 64
+        forecast_digest = "b" * 64
+        uncertainty_bps = 1250
+
+    fake_bridge = types.ModuleType("arkhe_chain_bridge")
+    fake_bridge.world_model_simulate = lambda scenario_bytes: (  # type: ignore[attr-defined]
+        _FakeForecast(),
+        {"digest": "c" * 64, "input_len": len(scenario_bytes)},
+    )
+    fake_handoff = types.ModuleType("arkhe_chain_handoff")
+    fake_handoff.build_worker_execution_record = lambda **kwargs: {  # type: ignore[attr-defined]
+        "record_type": "rsi_jax_worker",
+        **kwargs,
+    }
+    monkeypatch.setitem(sys.modules, "arkhe_chain_bridge", fake_bridge)
+    monkeypatch.setitem(sys.modules, "arkhe_chain_handoff", fake_handoff)
+
+    base_payload = {
+        "op": "propose",
+        "backend": "rsi_jax",
+        "telemetry": {
+            "cpu_usage": 58.0,
+            "network_latency": 120.0,
+            "active_connections": 180.0,
+            "memory_usage": 48.0,
+        },
+        "external_goal": "VIABILITY",
+    }
+
+    coupled_resp = handle_request(base_payload)
+    assert coupled_resp["backend"] == "rsi_jax"
+    assert "acal_telemetry" in coupled_resp
+    coupled_acal = coupled_resp["acal_telemetry"]
+    assert coupled_acal["schema_version"] == ACAL_IPC_SCHEMA_VERSION
+    assert coupled_acal["tau_status"] == "DERIVADO"
+    assert coupled_acal["modeling_scope"] == "ProcessDynamics"
+    assert coupled_acal["broadcast_event"]["metacognition_active"] is True
+    assert coupled_acal["self_report"]["schema_active"] is True
+
+    meta_lesioned = handle_request(dict(base_payload, acal_lesion="metacognition"))
+    meta_acal = meta_lesioned["acal_telemetry"]
+    assert meta_acal["tau_status"] == "DERIVADO"
+    assert meta_acal["broadcast_event"]["metacognition_active"] is False
+    assert (
+        meta_acal["broadcast_event"]["effective_noise"]
+        > coupled_acal["broadcast_event"]["effective_noise"]
+    )
+
+    ast_lesioned = handle_request(dict(base_payload, acal_lesion="attention_schema"))
+    ast_acal = ast_lesioned["acal_telemetry"]
+    assert ast_acal["tau_status"] == "DERIVADO"
+    assert ast_acal["self_report"]["schema_active"] is False
+    assert ast_acal["self_report"]["process_confidence_bps"] is None
+    assert ast_lesioned["action"] == coupled_resp["action"]
+
+
+def test_export_acal_telemetry_rejects_unattested_confirmado() -> None:
+    """Controle negativo: `export_acal_telemetry` deve rejeitar CONFIRMADO sem atestação de hardware."""
+    model = SelfModel()
+    broadcast_out = model.broadcast(
+        [
+            {"kind": "cpu", "value": "55.0", "salience": 0.8, "noise_level": 0.1},
+            {"kind": "mem", "value": "45.0", "salience": 0.4, "noise_level": 0.12},
+        ]
+    )
+    assert broadcast_out["acal_telemetry"]["tau_status"] == "DERIVADO"
+    assert model.export_acal_telemetry()["tau_status"] == "DERIVADO"
+
+    with pytest.raises(ValueError, match="CONFIRMADO"):
+        model.export_acal_telemetry(tau_status="CONFIRMADO")

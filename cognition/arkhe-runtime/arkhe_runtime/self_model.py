@@ -366,7 +366,7 @@ class SelfModel:
             "focus_transitions_tracked": self.focus_transitions_tracked,
             "observation": copy.deepcopy(observation),
             "self_report": self_report,
-            "acal_telemetry": self.export_acal_telemetry(tau_status="CONFIRMADO"),
+            "acal_telemetry": self.export_acal_telemetry(tau_status="DERIVADO"),
         }
 
     def metacognitive_self_report(self) -> AcalSelfReportPayload:
@@ -386,9 +386,13 @@ class SelfModel:
             "reported_dwell_steps": self.focus_dwell_steps,
         }
 
-    def export_acal_telemetry(self, *, tau_status: str = "CONFIRMADO") -> AcalTelemetryPayload:
+    def export_acal_telemetry(self, *, tau_status: str = "DERIVADO") -> AcalTelemetryPayload:
         if tau_status not in TAU_STATUS_VALUES:
             raise ValueError(f"invalid tau_status: {tau_status!r}")
+        if tau_status == "CONFIRMADO":
+            raise ValueError(
+                "tau_status='CONFIRMADO' é proibido para telemetria simulada em memória sem atestação de hardware"
+            )
         if self._last_observation is None or self._last_broadcast_event is None:
             fallback_id = hashlib.sha256(b"uninitialized").hexdigest()
             observation: AcalProcessObservationPayload = {
