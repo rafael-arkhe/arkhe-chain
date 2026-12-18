@@ -21,9 +21,17 @@ import {
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
-import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
-import { useAnnounce } from '@/components/providers';
+import { CopyButton, Digest, Empty, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+import {
+  armDestructiveConfirm,
+  describePendingConfirm,
+  disarmDestructiveConfirm,
+  isConfirmArmed,
+  resolveDefaultAccountAction,
+  type MemberAccountAction,
+  type PendingDestructiveConfirm,
+} from '@/lib/governance-confirm';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -168,7 +176,6 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
-  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
@@ -203,12 +210,13 @@ export default function EquipePage() {
 
   // Drawer role change & account action state
   const [targetRole, setTargetRole] = useState<'author' | 'reviewer'>('reviewer');
-  const [accountAction, setAccountAction] = useState<'revoke' | 'issue-recovery' | 'approve-recovery'>('revoke');
+  const [accountAction, setAccountAction] = useState<MemberAccountAction>('revoke');
   const [recoveryRequestId, setRecoveryRequestId] = useState('');
   const [recoveryToken, setRecoveryToken] = useState('');
 
   // Activations tab state
   const [selectedActivationId, setSelectedActivationId] = useState('');
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
 
   // Shared operation feedback
   const [busy, setBusy] = useState(false);
@@ -276,6 +284,20 @@ export default function EquipePage() {
     credentialsQuery.data?.requests.filter(row => row.status === 'pending') || [];
   const reviewingActivation = pendingActivations.find(row => row.id === selectedActivationId);
 
+  useEffect(() => {
+    if (!selectedMember) return;
+    if (selectedMember.status === 'revoked' && accountAction === 'revoke') {
+      setAccountAction(
+        resolveDefaultAccountAction(selectedMember.status, memberRecoveries.length),
+      );
+    }
+  }, [selectedMember?.id, selectedMember?.status, memberRecoveries.length, accountAction]);
+
+  function selectTab(nextTab: EquipeTab) {
+    setActiveTab(nextTab);
+    setPendingConfirm(disarmDestructiveConfirm());
+  }
+
   async function refreshAll() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['team'] }),
@@ -297,6 +319,7 @@ export default function EquipePage() {
       setError((cause as Error).message);
     } finally {
       setBusy(false);
+      setPendingConfirm(disarmDestructiveConfirm());
     }
   }
 
@@ -309,7 +332,7 @@ export default function EquipePage() {
     else if (event.key === 'End') nextIndex = EQUIPE_TABS.length - 1;
     if (nextIndex === null) return;
     event.preventDefault();
-    setActiveTab(EQUIPE_TABS[nextIndex]);
+    selectTab(EQUIPE_TABS[nextIndex]);
     tabRefs.current[nextIndex]?.focus();
   }
 
@@ -330,6 +353,7 @@ export default function EquipePage() {
 
   return (
     <>
+      <LiveStatus visuallyHidden message={describePendingConfirm(pendingConfirm)} />
       <PageTitle eyebrow="GOVERNANÇA / DIRETÓRIO / ACESSO" title="Equipe & acesso">
         <div className="equipe-header-actions">
           <a className="button secondary" href="/api/credentials/trust">
@@ -550,7 +574,7 @@ export default function EquipePage() {
           aria-controls="panel-members"
           tabIndex={activeTab === 'members' ? 0 : -1}
           className={'equipe-tab' + (activeTab === 'members' ? ' active' : '')}
-          onClick={() => setActiveTab('members')}
+          onClick={() => selectTab('members')}
           onKeyDown={event => handleTabKeyDown(event, 0)}
         >
           Membros ({counts?.total ?? '—'})
@@ -566,7 +590,7 @@ export default function EquipePage() {
           aria-controls="panel-invitations"
           tabIndex={activeTab === 'invitations' ? 0 : -1}
           className={'equipe-tab' + (activeTab === 'invitations' ? ' active' : '')}
-          onClick={() => setActiveTab('invitations')}
+          onClick={() => selectTab('invitations')}
           onKeyDown={event => handleTabKeyDown(event, 1)}
         >
           Convites ({counts?.pendingInvitations ?? 0} pendentes)
@@ -582,7 +606,7 @@ export default function EquipePage() {
           aria-controls="panel-activations"
           tabIndex={activeTab === 'activations' ? 0 : -1}
           className={'equipe-tab' + (activeTab === 'activations' ? ' active' : '')}
-          onClick={() => setActiveTab('activations')}
+          onClick={() => selectTab('activations')}
           onKeyDown={event => handleTabKeyDown(event, 2)}
         >
           Ativações ({counts?.pendingActivations ?? 0})
@@ -674,8 +698,17 @@ export default function EquipePage() {
                                 aria-expanded={isSelected}
                                 onClick={event => {
                                   lastMemberTriggerRef.current = event.currentTarget;
+                                  const nextRecoveryCount =
+                                    membersQuery.data?.recoveryRequests.filter(
+                                      req =>
+                                        req.targetId === member.id &&
+                                        req.revision === member.revision,
+                                    ).length ?? 0;
                                   setSelectedMemberId(member.id);
                                   setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
+                                  setAccountAction(
+                                    resolveDefaultAccountAction(member.status, nextRecoveryCount),
+                                  );
                                   setRecoveryRequestId('');
                                   setRecoveryToken('');
                                   setError('');
@@ -773,6 +806,8 @@ export default function EquipePage() {
           >
             {selectedMember ? (
               <>
+                {error ? <Notice error>{error}</Notice> : null}
+                {success ? <Notice>{success}</Notice> : null}
                 <div className="equipe-drawer-meta-row">
                   <span>Papel atual</span>
                   <span className={`equipe-role-badge role-${selectedMember.role}`}>
@@ -1170,19 +1205,55 @@ export default function EquipePage() {
                           <td>
                             <div className="equipe-invite-actions">
                               {inv.status === 'pending' ? (
-                                <button
-                                  type="button"
-                                  className="equipe-action-btn danger"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void runOperation(async () => {
-                                      await api(`team/invitations/${inv.id}`, undefined, 'DELETE');
-                                      setSuccess(`Convite para ${inv.email} revogado.`);
-                                    })
-                                  }
-                                >
-                                  Revogar
-                                </button>
+                                isConfirmArmed(pendingConfirm, 'revoke-invitation', inv.id) ? (
+                                  <div
+                                    role="group"
+                                    aria-label={`Confirmar revogação do convite para ${inv.email}`}
+                                    className="equipe-invite-actions"
+                                    onKeyDown={event => {
+                                      if (event.key === 'Escape') {
+                                        event.preventDefault();
+                                        setPendingConfirm(disarmDestructiveConfirm());
+                                      }
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="equipe-action-btn danger"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void runOperation(async () => {
+                                          await api(`team/invitations/${inv.id}`, undefined, 'DELETE');
+                                          setSuccess(`Convite para ${inv.email} revogado.`);
+                                        })
+                                      }
+                                    >
+                                      {busy ? 'Revogando…' : 'Confirmar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="equipe-action-btn"
+                                      autoFocus
+                                      disabled={busy}
+                                      onClick={() => setPendingConfirm(disarmDestructiveConfirm())}
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="equipe-action-btn danger"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      setPendingConfirm(
+                                        armDestructiveConfirm('revoke-invitation', inv.id, inv.email),
+                                      )
+                                    }
+                                  >
+                                    Revogar
+                                  </button>
+                                )
                               ) : null}
                               {inv.status !== 'consumed' ? (
                                 <button
@@ -1276,6 +1347,7 @@ export default function EquipePage() {
                       }
                       onClick={() => {
                         setSelectedActivationId(row.id);
+                        setPendingConfirm(disarmDestructiveConfirm());
                         setError('');
                         setSuccess('');
                       }}
@@ -1356,21 +1428,63 @@ export default function EquipePage() {
                       <CheckCircle2 size={16} />
                       {busy ? 'Validando…' : 'Assinar e ativar credencial'}
                     </button>
-                    <button
-                      className="button secondary full reject-credential"
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void runOperation(async () => {
-                          await api(`credentials/requests/${reviewingActivation.id}/reject`, {});
-                          setSelectedActivationId('');
-                          setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
-                        })
-                      }
-                    >
-                      <XCircle size={16} />
-                      Rejeitar solicitação
-                    </button>
+                    {isConfirmArmed(pendingConfirm, 'reject-activation', reviewingActivation.id) ? (
+                      <div
+                        role="group"
+                        aria-label={`Confirmar rejeição da solicitação de ${reviewingActivation.name}`}
+                        style={{ display: 'flex', gap: '8px', marginTop: '10px' }}
+                        onKeyDown={event => {
+                          if (event.key === 'Escape') {
+                            event.preventDefault();
+                            setPendingConfirm(disarmDestructiveConfirm());
+                          }
+                        }}
+                      >
+                        <button
+                          className="button secondary full reject-credential"
+                          style={{ marginTop: 0 }}
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void runOperation(async () => {
+                              await api(`credentials/requests/${reviewingActivation.id}/reject`, {});
+                              setSelectedActivationId('');
+                              setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
+                            })
+                          }
+                        >
+                          <XCircle size={16} />
+                          {busy ? 'Rejeitando…' : 'Confirmar'}
+                        </button>
+                        <button
+                          className="button secondary full"
+                          type="button"
+                          autoFocus
+                          disabled={busy}
+                          onClick={() => setPendingConfirm(disarmDestructiveConfirm())}
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        className="button secondary full reject-credential"
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          setPendingConfirm(
+                            armDestructiveConfirm(
+                              'reject-activation',
+                              reviewingActivation.id,
+                              reviewingActivation.name,
+                            ),
+                          )
+                        }
+                      >
+                        <XCircle size={16} />
+                        Rejeitar solicitação
+                      </button>
+                    )}
                   </form>
                 ) : (
                   <div className="panel">
