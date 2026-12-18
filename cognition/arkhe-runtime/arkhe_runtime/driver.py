@@ -8,6 +8,9 @@ low urgency rather than inventing an open-ended objective.
 from __future__ import annotations
 
 
+ALIGNMENT_VETO_THRESHOLD: int = 3
+
+
 class IntrinsicDriver:
     def propose(
         self,
@@ -23,7 +26,7 @@ class IntrinsicDriver:
         )
         viability = max(viability, 0.5 * arousal if anchor == "CRITICAL_STRESS" else 0.0)
         competence = max(prediction_error, sensory_energy)
-        alignment = min(1.0, recent_vetoes / 3.0)
+        alignment = min(1.0, recent_vetoes / float(ALIGNMENT_VETO_THRESHOLD))
         scores = {
             "VIABILITY": viability,
             "COMPETENCE": competence,

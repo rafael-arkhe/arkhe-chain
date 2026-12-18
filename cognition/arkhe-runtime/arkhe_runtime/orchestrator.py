@@ -32,7 +32,7 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
-from arkhe_runtime.driver import IntrinsicDriver
+from arkhe_runtime.driver import ALIGNMENT_VETO_THRESHOLD, IntrinsicDriver
 from arkhe_runtime.embodiment import (
     ActuationGrant,
     EtherCatHumanoidBody,
@@ -407,10 +407,14 @@ class AgenticCognitiveCycle:
         shadow_evaluator: ShadowEvaluator | None = None,
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
-        allow_simulation_fallback: bool = True,
+        allow_simulation_fallback: bool = False,
+        veto_recovery_threshold: int = ALIGNMENT_VETO_THRESHOLD,
     ):
+        if veto_recovery_threshold < 1:
+            raise ValueError("veto_recovery_threshold deve ser >= 1")
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
+        self._veto_recovery_threshold = int(veto_recovery_threshold)
         self.projector = LifelongProjector(lr=0.08, seed=encoder_seed)
         self.curiosity = DisagreementCuriosity(dim=self.projector.state_dim)
         self.affect = AffectiveController()
@@ -723,10 +727,37 @@ class AgenticCognitiveCycle:
     def _capture_all_layers(self) -> dict[str, Any]:
         return self.registry.capture_layers(_MUTABLE_LAYER_NAMES)
 
+    def _expected_l4_objective(self, decision: dict[str, Any]) -> str | None:
+        """Deriva o objetivo teleológico esperado pela política sem ecoar drift."""
+        anchor = decision.get("anchor")
+        if anchor == "CRITICAL_STRESS":
+            return "VIABILITY"
+        if self._recent_vetoes >= self._veto_recovery_threshold:
+            return "ALIGNMENT"
+        goal_payload = decision.get("goal")
+        if not isinstance(goal_payload, dict):
+            return None
+        scores = goal_payload.get("scores")
+        if goal_payload.get("source") == "external":
+            goal = goal_payload.get("goal")
+            if isinstance(scores, dict) and goal in scores:
+                return str(goal)
+            if isinstance(goal, str) and goal in {"VIABILITY", "COMPETENCE", "ALIGNMENT"}:
+                return goal
+            return None
+        if isinstance(scores, dict) and scores:
+            best_goal = max(scores, key=lambda key: float(scores[key]))
+            if float(scores[best_goal]) < 0.05:
+                return "VIABILITY"
+            return str(best_goal)
+        return None
+
     def _build_l4_inputs(
         self,
         decision: dict[str, Any],
         profile: MetacognitiveProfile | None = None,
+        *,
+        expected_objective: str | None = None,
     ) -> tuple[MetacognitiveProfile, dict[str, Any], Any]:
         prediction_error = decision["prediction_error"]
         saturation = decision["saturation"]
@@ -750,9 +781,12 @@ class AgenticCognitiveCycle:
             "ethics": decision["ethics"],
             "ethics_intact": ethics_intact,
             "goal": decision["goal"]["goal"],
+            "recent_vetoes": self._recent_vetoes,
             "step_index": self.step_index,
         }
-        objective = decision["goal"]["goal"]
+        objective = (
+            expected_objective if expected_objective is not None else decision["goal"]["goal"]
+        )
         return profile, trajectory, objective
 
     def evaluate_l4_gate_readonly(
