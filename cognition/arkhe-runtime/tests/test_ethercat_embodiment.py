@@ -412,6 +412,7 @@ class EtherCatEmbodimentTests(unittest.TestCase):
         cycle = AgenticCognitiveCycle(
             action_gate_client=LocalActionGateClient(),
             strict_onchain_finality=False,
+            require_authority_token=False,
         )
         self.assertIsInstance(cycle.body, EtherCatHumanoidBody)
         self.assertEqual(cycle.body.backend, "rust-ethercat-bridge")
