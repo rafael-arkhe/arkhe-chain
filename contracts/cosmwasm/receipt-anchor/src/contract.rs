@@ -30,6 +30,103 @@ const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ZERO_BYTES32_HEX: &str =
     "0x0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Palavras-chave fenomenais proibidas em metadados de ancoragem (disciplina ACAL / `τ`).
+const PHENOMENAL_CLAIM_KEYWORDS: &[&str] = &[
+    "sentien",
+    "sencien",
+    "senciênc",
+    "qualia",
+    "phenomenal",
+    "fenomenal",
+    "conscious",
+    "consciênc",
+    "conscienc",
+    "subjective_experience",
+    "experiência subjetiva",
+    "phi_claim",
+    "integrated_information",
+];
+
+fn reject_phenomenal_metadata(field: &str, value: &str) -> Result<(), ContractError> {
+    let lowered = value.to_lowercase();
+    for keyword in PHENOMENAL_CLAIM_KEYWORDS {
+        if lowered.contains(keyword) {
+            return Err(ContractError::UnverifiedEvidence {
+                reason: format!(
+                    "alegação fenomenal proibida detectada no campo '{field}' (marcador '{keyword}')"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Valida em modo fail-closed a referência estruturada de evidência funcional ACAL e disciplina `τ`
+/// (alinhada ao contrato `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).
+pub fn validate_functional_evidence(evidence: &FunctionalEvidenceRef) -> Result<(), ContractError> {
+    reject_phenomenal_metadata("functional_evidence.evidence_digest", &evidence.evidence_digest)?;
+    reject_phenomenal_metadata("functional_evidence.provenance", &evidence.provenance)?;
+    reject_phenomenal_metadata("functional_evidence.tau_label", &evidence.tau_label)?;
+
+    let provenance = evidence.provenance.trim();
+    if provenance != "hardware_attested" && provenance != "in_memory_simulation" {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: format!(
+                "provenance inválida '{}'; esperado 'hardware_attested' ou 'in_memory_simulation'",
+                evidence.provenance
+            ),
+        });
+    }
+
+    let tau_label = evidence.tau_label.trim();
+    if !matches!(
+        tau_label,
+        "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE" | "NÃO ENCONTRADO"
+    ) {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: format!("tau_label inválido '{}'", evidence.tau_label),
+        });
+    }
+
+    let normalized_digest = normalize_hex(&evidence.evidence_digest);
+    if normalized_digest.len() != 64 {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: format!(
+                "evidence_digest deve conter exatamente 32 bytes em hex (64 dígitos); obtido {}",
+                normalized_digest.len()
+            ),
+        });
+    }
+    let decoded = decode_hex(&normalized_digest).map_err(|reason| {
+        ContractError::UnverifiedEvidence {
+            reason: format!("evidence_digest hexadecimal inválido: {reason}"),
+        }
+    })?;
+    if decoded.len() != 32 || decoded.iter().all(|&b| b == 0) {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: "evidence_digest não pode ser nulo (32 bytes zero)".to_string(),
+        });
+    }
+
+    if tau_label == "CONFIRMADO" && provenance != "hardware_attested" {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: format!(
+                "tau_label 'CONFIRMADO' exige provenance 'hardware_attested'; obtido '{provenance}'"
+            ),
+        });
+    }
+
+    if provenance == "in_memory_simulation" && !matches!(tau_label, "DERIVADO" | "HIPÓTESE") {
+        return Err(ContractError::UnverifiedEvidence {
+            reason: format!(
+                "provenance 'in_memory_simulation' permite apenas DERIVADO ou HIPÓTESE; obtido '{tau_label}'"
+            ),
+        });
+    }
+
+    Ok(())
+}
+
 struct AnchorReceiptInput {
     source_chain: String,
     receipt_hash: String,
@@ -668,6 +765,17 @@ fn execute_anchor(
         });
     }
 
+    // 2b. Disciplina epistêmica `τ` e bloqueio fail-closed de alegações fenomenais e evidência ACAL inválida.
+    if let Some(ref model_id) = input.model_id {
+        reject_phenomenal_metadata("model_id", model_id)?;
+    }
+    if let Some(ref chat_seed) = input.chat_seed {
+        reject_phenomenal_metadata("chat_seed", chat_seed)?;
+    }
+    if let Some(ref evidence) = input.functional_evidence {
+        validate_functional_evidence(evidence)?;
+    }
+
     // 3. Verificar limite de taxa por emissor na época atual (fail-closed).
     let anchored_at = env.block.time.seconds();
     let epoch = anchored_at / config.rate_limit.epoch_duration_secs;
@@ -787,6 +895,12 @@ fn execute_anchor(
 
     if let Some(axelar_src) = input.axelar_source_address {
         resp = resp.add_attribute("axelar_source_address", axelar_src);
+    }
+    if let Some(evidence) = input.functional_evidence {
+        resp = resp
+            .add_attribute("evidence_digest", normalize_hex(&evidence.evidence_digest))
+            .add_attribute("evidence_provenance", evidence.provenance)
+            .add_attribute("tau_label", evidence.tau_label);
     }
 
     Ok(resp)
@@ -2308,5 +2422,150 @@ mod tests {
                 .expect("axelar-trust-declaration.schema.json deve existir");
         assert!(!trust_schema_raw.contains("REJECTED_GMP_INACTIVE"));
         assert!(trust_schema_raw.contains("REJECTED_AXELAR_NOT_CONFIGURED"));
+    }
+
+    #[test]
+    fn test_anchor_rejects_confirmado_without_hardware_attestation() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let env = mock_env();
+
+        let source_chain = "arbitrum".to_string();
+        let receipt_hash =
+            "0x1111111111111111111111111111111111111111111111111111111111111111".to_string();
+        let timestamp = 1_765_100_000u64;
+        let (emitter_hex, sig) =
+            sign_canonical_payload(21, &source_chain, &receipt_hash, timestamp);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string()],
+                emitter_addresses: vec![emitter_hex.clone()],
+                rate_limit: None,
+                axelar_gmp: None,
+            },
+        )
+        .unwrap();
+
+        let valid_digest =
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+
+        // 1. CONFIRMADO com in_memory_simulation deve falhar fechado com REJECTED_UNVERIFIED_EVIDENCE.
+        let err_sim = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: sig.clone(),
+                model_id: Some("arkhe-model-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: valid_digest.clone(),
+                    provenance: "in_memory_simulation".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_sim.to_string().contains("REJECTED_UNVERIFIED_EVIDENCE"),
+            "esperado REJECTED_UNVERIFIED_EVIDENCE, obtido: {err_sim}"
+        );
+
+        // 2. CONFIRMADO com evidence_digest nulo (32 bytes zero) deve falhar fechado.
+        let err_zero = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: sig.clone(),
+                model_id: Some("arkhe-model-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: ZERO_BYTES32_HEX.to_string(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(err_zero.to_string().contains("REJECTED_UNVERIFIED_EVIDENCE"));
+
+        // 3. Alegação fenomenal em metadados deve falhar fechado com REJECTED_UNVERIFIED_EVIDENCE.
+        let err_phenom = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex.clone(),
+                signature: sig.clone(),
+                model_id: Some("sentient-qualia-model".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: valid_digest.clone(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(err_phenom
+            .to_string()
+            .contains("REJECTED_UNVERIFIED_EVIDENCE"));
+
+        // 4. CONFIRMADO com hardware_attested e digest 32 bytes não nulo deve ancorar e persistir.
+        let ok_resp = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain,
+                receipt_hash: receipt_hash.clone(),
+                timestamp,
+                emitter_address: emitter_hex,
+                signature: sig,
+                model_id: Some("arkhe-model-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: valid_digest.clone(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+        assert!(ok_resp
+            .attributes
+            .iter()
+            .any(|a| a.key == "tau_label" && a.value == "CONFIRMADO"));
+
+        let stored = query_get_receipt(deps.as_ref(), receipt_hash)
+            .unwrap()
+            .receipt
+            .expect("recibo ancorado deve existir");
+        assert_eq!(
+            stored.functional_evidence,
+            Some(FunctionalEvidenceRef {
+                evidence_digest: valid_digest,
+                provenance: "hardware_attested".to_string(),
+                tau_label: "CONFIRMADO".to_string(),
+            })
+        );
     }
 }

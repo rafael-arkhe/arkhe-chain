@@ -414,7 +414,10 @@ contract ActionGate {
         bytes32 evidenceDigest,
         uint8 tauLabel
     ) external onlyDeployer {
-        if (signerKey == bytes32(0) || lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp) {
+        if (
+            signerKey == bytes32(0) || lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp
+                || tauLabel > TAU_NAO_ENCONTRADO || (trustEnforcementEnabled && evidenceDigest == bytes32(0))
+        ) {
             revert InvalidTrustAttestation();
         }
         agentTrust[signerKey] = TrustAttestation({
@@ -480,6 +483,12 @@ contract ActionGate {
     function getEffectiveTrust(bytes32 signerKey) external view returns (uint256) {
         TrustAttestation storage att = agentTrust[signerKey];
         if (!att.attested || att.lastVerifiedAt == 0 || att.lastVerifiedAt > block.timestamp) {
+            return 0;
+        }
+        if (
+            trustEnforcementEnabled
+                && (att.evidenceDigest == bytes32(0) || att.tauLabel == TAU_HIPOTESE || att.tauLabel >= TAU_NAO_ENCONTRADO)
+        ) {
             return 0;
         }
         uint256 elapsedDays = (block.timestamp - att.lastVerifiedAt) / 1 days;
@@ -1014,7 +1023,10 @@ contract ActionGate {
             return (true, ReasonCodes.APPROVED);
         }
         TrustAttestation storage att = agentTrust[signerKey];
-        if (!att.attested) {
+        if (
+            !att.attested || att.evidenceDigest == bytes32(0) || att.tauLabel == TAU_HIPOTESE
+                || att.tauLabel >= TAU_NAO_ENCONTRADO
+        ) {
             return (false, ReasonCodes.REJECTED_LOW_TRUST);
         }
         return _evaluateTrustScore(att.trustScore, att.lastVerifiedAt);

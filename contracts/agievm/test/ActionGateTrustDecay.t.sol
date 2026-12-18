@@ -503,4 +503,108 @@ contract ActionGateTrustDecayTest is Test {
             assertEq(gate.lastNonce(signerKey), 0);
         }
     }
+
+    /// 9. Falsificador consumidor ACAL: confiança elevada sem `evidenceDigest` válido ou com `tauLabel`
+    ///    não verificável falha fechado com `REJECTED_LOW_TRUST` (e heartbeat expirado preserva `REJECTED_INDETERMINATE`).
+    function test_action_gate_rejects_high_trust_without_evidence_digest() public {
+        uint8 tauConfirmado = gate.TAU_CONFIRMADO();
+        uint8 tauHipotese = gate.TAU_HIPOTESE();
+        uint8 tauNaoEncontrado = gate.TAU_NAO_ENCONTRADO();
+        uint64 nowTs = uint64(block.timestamp);
+
+        // 9a. Atestação registrada antes de ativar enforcement com evidenceDigest nulo e confiança máxima.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, bytes32(0), tauConfirmado);
+        gate.setTrustDecayConfig(LAMBDA_0_1, 500_000, true);
+        assertEq(gate.getEffectiveTrust(signerKey), 0);
+
+        // Apenas a execução válida 9d pode invocar IChatModel.chat(); nenhuma rejeição (9a/9c/9e) pode invocá-lo.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        bytes32 propZeroDigest = keccak256("prop-zero-evidence-digest");
+        bytes memory sigZeroDigest = _signAction(propZeroDigest, MODEL_ID, 1);
+        ActionGate.GateResult memory resZero = gate.executeAction(
+            propZeroDigest, MODEL_ID, 1, PROMPT, sigZeroDigest, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resZero.approved);
+        assertEq(resZero.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 9b. Com trustEnforcementEnabled == true, setAgentTrustAttestation rejeita bytes32(0) e tauLabel fora do enum.
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, bytes32(0), tauConfirmado);
+
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauNaoEncontrado + 1);
+
+        // 9c. Rótulos epistêmicos HIPÓTESE e NÃO ENCONTRADO falham fechado mesmo com evidenceDigest preenchido.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauHipotese);
+        ActionGate.GateResult memory resHyp = gate.executeAction(
+            keccak256("prop-tau-hipotese"),
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(keccak256("prop-tau-hipotese"), MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resHyp.approved);
+        assertEq(resHyp.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauNaoEncontrado);
+        ActionGate.GateResult memory resNotFound = gate.executeAction(
+            keccak256("prop-tau-nao-encontrado"),
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(keccak256("prop-tau-nao-encontrado"), MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resNotFound.approved);
+        assertEq(resNotFound.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 9d. Com evidenceDigest válido e TAU_CONFIRMADO, aprova normalmente e computeTrustAttestationDigest vincula os novos campos.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauConfirmado);
+        bytes32 digestA = gate.computeTrustAttestationDigest(
+            signerKey, 1_000_000, nowTs, nowTs + 1 days, EVIDENCE_DIGEST, tauConfirmado
+        );
+        bytes32 digestB = gate.computeTrustAttestationDigest(
+            signerKey, 1_000_000, nowTs, nowTs + 1 days, keccak256("other-evidence"), tauConfirmado
+        );
+        assertTrue(digestA != digestB);
+
+        bytes32 propOk = keccak256("prop-valid-evidence");
+        ActionGate.GateResult memory resOk = gate.executeAction(
+            propOk,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(propOk, MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 9e. Heartbeat expirado no SafetyPlane continua curto-circuitando com REJECTED_INDETERMINATE antes do trust check.
+        safetyPlane.setHeartbeatRelayer(address(this));
+        safetyPlane.setHeartbeatConfig(true, 60);
+        safetyPlane.recordHeartbeat(1, uint64(block.timestamp), keccak256("juno-xclock-hb-1"));
+        vm.warp(block.timestamp + 120);
+        bytes32 propStaleHb = keccak256("prop-stale-heartbeat");
+        ActionGate.GateResult memory resStale = gate.executeAction(
+            propStaleHb,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _signAction(propStaleHb, MODEL_ID, 2),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resStale.approved);
+        assertEq(resStale.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 1);
+    }
 }
