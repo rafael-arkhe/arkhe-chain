@@ -9,8 +9,9 @@ use arkhe_runtime::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
     },
+    emergent_aggregator::NdjsonCorrelatedAuditSink,
     exec_dispatch::ExecAdapterCapabilityExecutor,
-    federation::{FederationConfig, FederationCoordinator},
+    federation::{FederationAuditSinkMode, FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -242,18 +243,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|v| v.trim().as_bytes().to_vec())
         .filter(|b| !b.is_empty());
-    let federation = FederationConfig::from_env(&tenant_id)
-        .map_err(std::io::Error::other)?
-        .map(FederationCoordinator::try_new)
-        .transpose()
-        .map_err(std::io::Error::other)?
-        .map(Arc::new);
-    if federation.is_some() {
-        tracing::info!(
-            tenant = %tenant_id,
-            "mTLS gRPC federation coordinator initialized fail-closed from environment"
-        );
-    }
+    let federation = match FederationConfig::from_env(&tenant_id).map_err(std::io::Error::other)? {
+        Some(cfg) => {
+            let audit_mode = cfg.audit_sink_mode().map_err(std::io::Error::other)?;
+            let coord = FederationCoordinator::try_new(cfg).map_err(std::io::Error::other)?;
+            let coord = match audit_mode {
+                FederationAuditSinkMode::Ndjson(ref path) => {
+                    let sink = Arc::new(
+                        NdjsonCorrelatedAuditSink::open(path.clone())
+                            .map_err(std::io::Error::other)?,
+                    );
+                    let coord = coord
+                        .try_with_audit_sink(sink)
+                        .map_err(std::io::Error::other)?;
+                    tracing::info!(
+                        tenant = %tenant_id,
+                        audit_log_path = %path.display(),
+                        "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON correlated audit sink"
+                    );
+                    coord
+                }
+                FederationAuditSinkMode::InMemoryDevOverride => {
+                    tracing::warn!(
+                        tenant = %tenant_id,
+                        "ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true: mTLS gRPC federation coordinator initialized with non-production in-memory audit sink"
+                    );
+                    coord
+                }
+            };
+            Some(Arc::new(coord))
+        }
+        None => None,
+    };
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
