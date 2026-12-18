@@ -986,7 +986,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         aud: "arkhe-runtime".into(),
         scope: "cognition calibration".into(),
         iat: now - 5,
-        exp: now + 300,
+        exp: now + 240,
         jti: format!("jti-{}", uuid::Uuid::new_v4()),
     };
     let delegated_token = sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
