@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import { App } from './app';
 import { AudioPlayerBar } from './components/audio-player-bar';
 import { CalibrationView } from './components/calibration-view';
+import { CaseHero } from './components/case-hero';
 import { CUSTOM_BENCHMARK_DIALOG_TITLE_ID, CustomBenchmarkModal } from './components/custom-benchmark-modal';
 import { Header } from './components/header';
 import { MelodicContourD3 } from './components/melodic-contour-d3';
@@ -474,50 +475,66 @@ describe('Melodic Lab Accessibility', () => {
     });
   });
 
-  describe('Heading hierarchy', () => {
+  describe('Sequential heading hierarchy (WCAG 2.2 SC 1.3.1)', () => {
+    function assertNoSkippedHeadingLevels(root: HTMLElement, initialLevel = 0): void {
+      const headings = Array.from(root.querySelectorAll<HTMLHeadingElement>('h1, h2, h3, h4, h5, h6'));
+      let maxSeenLevel = initialLevel;
+      for (const heading of headings) {
+        const level = Number(heading.tagName.slice(1));
+        expect(
+          level,
+          `Heading <${heading.tagName.toLowerCase()}> ("${heading.textContent?.trim()}") skipped a level after h${maxSeenLevel}`,
+        ).toBeLessThanOrEqual(maxSeenLevel + 1);
+        if (level > maxSeenLevel) {
+          maxSeenLevel = level;
+        }
+      }
+    }
+
     it('maintains sequential h1 to h2 to h3 heading hierarchy across CaseHero, tab panels, and modals', async () => {
-      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-        new Response('def smith_waterman():\n  pass', { status: 200 }),
-      );
       await TestBed.configureTestingModule({
-        imports: [App, ScriptViewerModal, CustomBenchmarkModal],
+        imports: [App, CaseHero, ScriptViewerModal, CustomBenchmarkModal],
         providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
       }).compileComponents();
 
+      // CaseHero: h1 for case title, h2 for Target A & Target B cards
+      const heroFixture = TestBed.createComponent(CaseHero);
+      heroFixture.detectChanges();
+      const heroEl = heroFixture.nativeElement as HTMLElement;
+      expect(heroEl.querySelectorAll('h1').length).toBe(1);
+      expect(heroEl.querySelectorAll('h2').length).toBe(2);
+      expect(heroEl.querySelectorAll('h3').length).toBe(0);
+      assertNoSkippedHeadingLevels(heroEl);
+
+      // App tabs: calibration, cases, and youtube (custom session)
       const appFixture = TestBed.createComponent(App);
       appFixture.detectChanges();
       const appEl = appFixture.nativeElement as HTMLElement;
 
-      // CaseHero: h1 followed by h2 target cards (no h3)
-      const caseHero = appEl.querySelector('app-case-hero');
-      expect(caseHero?.querySelectorAll('h1').length).toBe(1);
-      expect(caseHero?.querySelectorAll('h2').length).toBe(2);
-      expect(caseHero?.querySelectorAll('h3').length).toBe(0);
-
-      // Calibration tab panel: empirical benchmark section uses h2
+      // Calibration tab panel
       appFixture.componentInstance.selectTab('calibration');
       appFixture.detectChanges();
-      const calibrationH2 = Array.from(
-        appEl.querySelectorAll<HTMLHeadingElement>('#melodic-tabpanel-calibration h2'),
-      ).find((h) => h.textContent?.includes('Pares Empíricos de Benchmark de Calibração'));
-      expect(calibrationH2).toBeTruthy();
+      const calibrationPanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-calibration');
+      expect(calibrationPanel).toBeTruthy();
+      expect(calibrationPanel!.querySelector('h2')?.textContent).toContain('Pares Empíricos de Benchmark');
+      assertNoSkippedHeadingLevels(appEl);
 
-      // Cases tab panel: section title uses h2 and preset cards use h3 (no h4)
+      // Cases tab panel: h2 section heading and h3 preset cards (zero h4)
       await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
       appFixture.componentInstance.selectTab('cases');
       appFixture.detectChanges();
-      const casesPanel = appEl.querySelector('#melodic-tabpanel-cases');
-      const casesH2 = Array.from(casesPanel?.querySelectorAll<HTMLHeadingElement>('h2') ?? []).find((h) =>
-        h.textContent?.includes('Precedentes Históricos de Musicologia e Direitos Autorais'),
-      );
-      expect(casesH2).toBeTruthy();
-      expect(casesPanel?.querySelectorAll('h3').length).toBeGreaterThan(0);
-      expect(casesPanel?.querySelectorAll('h4').length).toBe(0);
+      const casesPanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-cases');
+      expect(casesPanel).toBeTruthy();
+      expect(casesPanel!.querySelector('h2')?.textContent).toContain('Precedentes Históricos');
+      expect(casesPanel!.querySelectorAll('h3').length).toBeGreaterThan(0);
+      expect(casesPanel!.querySelectorAll('h4').length).toBe(0);
+      assertNoSkippedHeadingLevels(appEl);
 
-      // YouTube tab panel in custom session: notice heading uses h2
-      const targetA = appFixture.componentInstance.pipeline.createCustomTarget({
+      // YouTube tab panel in custom session mode
+      const pipeline = appFixture.componentInstance.pipeline;
+      const customTargetA = pipeline.createCustomTarget({
         id: 'A',
-        title: 'Tema A',
+        title: 'Custom A',
         artist: 'Autor A',
         notes: [
           { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
@@ -527,40 +544,44 @@ describe('Melodic Lab Accessibility', () => {
         inputMode: 'manual',
         source: 'provided_notes',
       });
-      const targetB = appFixture.componentInstance.pipeline.createCustomTarget({
+      const customTargetB = pipeline.createCustomTarget({
         id: 'B',
-        title: 'Tema B',
+        title: 'Custom B',
         artist: 'Autor B',
         notes: [
           { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
-          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+          { pitch: 64, pitchName: 'E4', onset: 0.5, duration: 0.5 },
         ],
         bpm: 120,
         inputMode: 'manual',
         source: 'provided_notes',
       });
-      appFixture.componentInstance.pipeline.applyCustomTargets(targetA, targetB);
+      pipeline.applyCustomTargets(customTargetA, customTargetB);
       appFixture.componentInstance.selectTab('youtube');
       appFixture.detectChanges();
-      const youtubeNotice = appEl.querySelector('[data-testid="youtube-custom-session-notice"]');
-      expect(youtubeNotice?.querySelector('h2')?.textContent).toContain('Provas oficiais do YouTube Music');
-      expect(youtubeNotice?.querySelector('h3')).toBeNull();
+      const youtubePanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-youtube');
+      expect(youtubePanel).toBeTruthy();
+      expect(youtubePanel!.querySelector('h2')?.textContent).toContain('Provas oficiais do YouTube Music');
+      assertNoSkippedHeadingLevels(appEl);
 
-      // ScriptViewerModal title uses h2
+      // ScriptViewerModal title renders as h2 with titleId
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('def smith_waterman():\n  pass', { status: 200 }));
       const scriptFixture = TestBed.createComponent(ScriptViewerModal);
       scriptFixture.detectChanges();
       const scriptTitle = (scriptFixture.nativeElement as HTMLElement).querySelector(
-        `#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`,
+        `h2#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`,
       );
-      expect(scriptTitle?.tagName).toBe('H2');
+      expect(scriptTitle).toBeTruthy();
+      expect(scriptTitle?.textContent).toContain('arkhe_melodic_pipeline.py');
 
-      // CustomBenchmarkModal title uses h2
-      const customFixture = TestBed.createComponent(CustomBenchmarkModal);
-      customFixture.detectChanges();
-      const customTitle = (customFixture.nativeElement as HTMLElement).querySelector(
-        `#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`,
+      // CustomBenchmarkModal title renders as h2 with titleId
+      const customModalFixture = TestBed.createComponent(CustomBenchmarkModal);
+      customModalFixture.detectChanges();
+      const customTitle = (customModalFixture.nativeElement as HTMLElement).querySelector(
+        `h2#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`,
       );
-      expect(customTitle?.tagName).toBe('H2');
+      expect(customTitle).toBeTruthy();
+      expect(customTitle?.textContent).toContain('Comparador Melódico Personalizado');
     });
   });
 });

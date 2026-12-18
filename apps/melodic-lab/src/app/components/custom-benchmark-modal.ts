@@ -108,7 +108,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
         <button
           type="button"
           (click)="dialogRef.close()"
-          class="px-4 py-2 rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
+          class="px-4 py-2 rounded-lg border melodic-control-border bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
         >
           Cancelar
         </button>
