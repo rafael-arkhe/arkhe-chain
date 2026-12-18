@@ -27,6 +27,7 @@ contract ActionGateTrustDecayTest is Test {
     bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
+    bytes32 private constant EVIDENCE_DIGEST = keccak256("acal-functional-evidence-v2-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
 
     uint256 private constant WAD = 1e18;
@@ -175,7 +176,9 @@ contract ActionGateTrustDecayTest is Test {
     /// 4. Falsificador de não-relaxamento: confiança máxima com days == 0 NUNCA contorna SafetyPlane.
     function test_max_trust_days_zero_never_relaxes_safety_plane() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 500_000, true);
-        gate.setAgentTrustAttestation(signerKey, type(uint256).max, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, type(uint256).max, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         // 4a. SAFETY_VETO assinado permanente bloqueia mesmo com confiança máxima e days == 0.
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
@@ -276,7 +279,7 @@ contract ActionGateTrustDecayTest is Test {
         // dia 6 -> 1_000_000 * exp(-0.6) ~= 548_811 (< 600_000, rejeita!)
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
         uint64 verifiedAt = uint64(block.timestamp);
-        gate.setAgentTrustAttestation(signerKey, initialTrust, verifiedAt);
+        gate.setAgentTrustAttestation(signerKey, initialTrust, verifiedAt, EVIDENCE_DIGEST, gate.TAU_CONFIRMADO());
 
         bytes32 propDay0 = keccak256("prop-day-0");
         ActionGate.GateResult memory okRes = gate.executeAction(
@@ -315,12 +318,13 @@ contract ActionGateTrustDecayTest is Test {
         gate.setTrustAttestor(trustAttestor);
 
         // Timestamp futuro ou nulo em setAgentTrustAttestation reverte com InvalidTrustAttestation.
+        uint8 tauConfirmado = gate.TAU_CONFIRMADO();
         uint64 futureTs = uint64(block.timestamp + 1 hours);
         vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs, EVIDENCE_DIGEST, tauConfirmado);
 
         vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0, EVIDENCE_DIGEST, tauConfirmado);
 
         // Signatário sem atestação on-chain rejeita fail-closed sem consumir nonce nem invocar chat().
         bytes32 propUnattested = keccak256("prop-unattested");
@@ -345,7 +349,9 @@ contract ActionGateTrustDecayTest is Test {
         policyRegistry.pinSkill(skillId, skillHash);
 
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, 1_000_000, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         ActionGate.ActionRequestV2 memory req0;
         req0.proposalHash = keccak256("prop-skill-day-0");
@@ -393,7 +399,9 @@ contract ActionGateTrustDecayTest is Test {
     function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, initialTrust, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         bytes32 propDay0 = keccak256("prop-typed-day-0");
         ActionGate.ActionRequestV2 memory reqDay0 = _buildSignedRequestV2(

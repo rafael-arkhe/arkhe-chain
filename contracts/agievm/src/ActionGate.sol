@@ -61,6 +61,8 @@ contract ActionGate {
         uint256 trustScore;
         uint64 lastVerifiedAt;
         bool attested;
+        bytes32 evidenceDigest;
+        uint8 tauLabel;
     }
 
     struct ActionRequestV2 {
@@ -144,7 +146,9 @@ contract ActionGate {
     event P256StylusVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event Rip7212EnabledUpdated(bool enabled);
     event TrustDecayConfigUpdated(uint256 lambdaWad, uint256 minEffectiveTrust, bool enabled);
-    event AgentTrustAttested(bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt);
+    event AgentTrustAttested(
+        bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt, bytes32 evidenceDigest, uint8 tauLabel
+    );
     event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
@@ -158,6 +162,13 @@ contract ActionGate {
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
     bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
+
+    // Rótulos epistêmicos `τ` alinhados ao enum `AcalTauLabel` em `cognition/arkhe-cognition-bridge/src/acal.rs`.
+    uint8 public constant TAU_CONFIRMADO = 0;
+    uint8 public constant TAU_REPORTADO = 1;
+    uint8 public constant TAU_DERIVADO = 2;
+    uint8 public constant TAU_HIPOTESE = 3;
+    uint8 public constant TAU_NAO_ENCONTRADO = 4;
 
     bytes4 internal constant EIP1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 internal constant EIP1271_GAS_CAP = 100_000;
@@ -395,17 +406,25 @@ contract ActionGate {
         emit TrustAttestorUpdated(previous, attestor_);
     }
 
-    /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`) para um signatário.
-    function setAgentTrustAttestation(bytes32 signerKey, uint256 trustScore, uint64 lastVerifiedAt)
-        external
-        onlyDeployer
-    {
+    /// @notice Registra metadados atestados de confiança (`trustScore`, `lastVerifiedAt`, `evidenceDigest`, `tauLabel`) para um signatário.
+    function setAgentTrustAttestation(
+        bytes32 signerKey,
+        uint256 trustScore,
+        uint64 lastVerifiedAt,
+        bytes32 evidenceDigest,
+        uint8 tauLabel
+    ) external onlyDeployer {
         if (signerKey == bytes32(0) || lastVerifiedAt == 0 || lastVerifiedAt > block.timestamp) {
             revert InvalidTrustAttestation();
         }
-        agentTrust[signerKey] =
-            TrustAttestation({trustScore: trustScore, lastVerifiedAt: lastVerifiedAt, attested: true});
-        emit AgentTrustAttested(signerKey, trustScore, lastVerifiedAt);
+        agentTrust[signerKey] = TrustAttestation({
+            trustScore: trustScore,
+            lastVerifiedAt: lastVerifiedAt,
+            attested: true,
+            evidenceDigest: evidenceDigest,
+            tauLabel: tauLabel
+        });
+        emit AgentTrustAttested(signerKey, trustScore, lastVerifiedAt, evidenceDigest, tauLabel);
     }
 
     /// @notice Calcula `exp(-x)` em aritmética determinística de ponto fixo (escala 1e18).
@@ -472,11 +491,21 @@ contract ActionGate {
         bytes32 signerKey,
         uint256 trustScore,
         uint64 lastVerifiedAt,
-        uint64 expiresAt
+        uint64 expiresAt,
+        bytes32 evidenceDigest,
+        uint8 tauLabel
     ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
-                TRUST_ATTESTATION_DOMAIN, block.chainid, address(this), signerKey, trustScore, lastVerifiedAt, expiresAt
+                TRUST_ATTESTATION_DOMAIN,
+                block.chainid,
+                address(this),
+                signerKey,
+                trustScore,
+                lastVerifiedAt,
+                expiresAt,
+                evidenceDigest,
+                tauLabel
             )
         );
     }

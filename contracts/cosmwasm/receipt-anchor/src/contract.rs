@@ -16,10 +16,11 @@ use crate::msg::{
     InstantiateMsg, IssuerRateLimitResponse, QueryMsg, ReceiptResponse, TrustDeclarationResponse,
 };
 use crate::state::{
-    AnchorState, AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, Config, RateLimitConfig,
-    ANCHOR_STATE, CONFIG, ISSUER_EPOCH_COUNTS, MMR_PEAKS, RECEIPTS, RECEIPTS_BY_SEQUENCE,
-    REQUIRED_AXELAR_QUORUM_DENOMINATOR, REQUIRED_AXELAR_QUORUM_NUMERATOR,
-    REQUIRED_AXELAR_VALIDATOR_SET_SIZE, REQUIRED_AXELAR_VOTING_MODEL,
+    AnchorState, AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, Config,
+    FunctionalEvidenceRef, RateLimitConfig, ANCHOR_STATE, CONFIG, ISSUER_EPOCH_COUNTS, MMR_PEAKS,
+    RECEIPTS, RECEIPTS_BY_SEQUENCE, REQUIRED_AXELAR_QUORUM_DENOMINATOR,
+    REQUIRED_AXELAR_QUORUM_NUMERATOR, REQUIRED_AXELAR_VALIDATOR_SET_SIZE,
+    REQUIRED_AXELAR_VOTING_MODEL,
 };
 
 const CONTRACT_NAME: &str = "crates.io:receipt-anchor";
@@ -38,6 +39,7 @@ struct AnchorReceiptInput {
     model_id: Option<String>,
     chat_seed: Option<String>,
     axelar_source_address: Option<String>,
+    functional_evidence: Option<FunctionalEvidenceRef>,
 }
 
 /// Normaliza uma representação textual hexadecimal removendo espaços, prefixo `0x`/`0X` opcional
@@ -433,6 +435,7 @@ pub fn execute(
             signature,
             model_id,
             chat_seed,
+            functional_evidence,
         } => execute_anchor(
             deps,
             env,
@@ -446,6 +449,7 @@ pub fn execute(
                 model_id,
                 chat_seed,
                 axelar_source_address: None,
+                functional_evidence,
             },
         ),
         ExecuteMsg::ExecuteAxelarGmp {
@@ -620,6 +624,7 @@ fn execute_axelar_gmp(
             model_id: decoded.model_id,
             chat_seed: decoded.chat_seed,
             axelar_source_address: Some(normalized_source_addr),
+            functional_evidence: decoded.functional_evidence,
         },
     )
 }
@@ -757,6 +762,7 @@ fn execute_anchor(
         model_id: input.model_id,
         chat_seed: input.chat_seed,
         axelar_source_address: input.axelar_source_address.clone(),
+        functional_evidence: input.functional_evidence.clone(),
     };
 
     RECEIPTS.save(deps.storage, input.receipt_hash.as_str(), &record)?;
@@ -1128,6 +1134,7 @@ mod tests {
                 signature: high_s_sig,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap_err();
@@ -1155,6 +1162,7 @@ mod tests {
                 signature: valid_sig,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1301,6 +1309,7 @@ mod tests {
                 signature: sig1,
                 model_id: Some("0x".to_string() + &"aa".repeat(32)),
                 chat_seed: Some("0x".to_string() + &"bb".repeat(32)),
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1338,6 +1347,7 @@ mod tests {
                 signature: sig2,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1365,6 +1375,7 @@ mod tests {
                 signature: sig3,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1434,6 +1445,7 @@ mod tests {
                     signature: sig,
                     model_id: None,
                     chat_seed: None,
+                    functional_evidence: None,
                 },
             )
             .unwrap();
@@ -1454,6 +1466,7 @@ mod tests {
                 signature: sig_3.clone(),
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap_err();
@@ -1479,6 +1492,7 @@ mod tests {
                 signature: sig_b,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1497,6 +1511,7 @@ mod tests {
                 signature: sig_3,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1636,6 +1651,7 @@ mod tests {
             signature: valid_sig.clone(),
             model_id: None,
             chat_seed: None,
+            functional_evidence: None,
         })
         .unwrap();
 
@@ -1780,6 +1796,7 @@ mod tests {
                 signature: signature.clone(),
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap_err();
@@ -1797,6 +1814,7 @@ mod tests {
                 signature: signature.clone(),
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap_err();
@@ -1819,6 +1837,7 @@ mod tests {
                 signature,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap();
@@ -1836,6 +1855,7 @@ mod tests {
                 signature: sig_dup,
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
         )
         .unwrap_err();
@@ -1903,6 +1923,7 @@ mod tests {
                 signature: signature.clone(),
                 model_id: None,
                 chat_seed: None,
+                functional_evidence: None,
             },
             &[],
         )
@@ -1939,6 +1960,7 @@ mod tests {
                     signature: to_high_s_signature(&valid_sig_2),
                     model_id: None,
                     chat_seed: None,
+                    functional_evidence: None,
                 },
                 &[],
             )
@@ -1968,6 +1990,7 @@ mod tests {
                     signature: unauth_sig,
                     model_id: None,
                     chat_seed: None,
+                    functional_evidence: None,
                 },
                 &[],
             )
@@ -1991,6 +2014,7 @@ mod tests {
             signature: sig_gmp,
             model_id: None,
             chat_seed: None,
+            functional_evidence: None,
         })
         .unwrap();
         app.execute_contract(
@@ -2022,6 +2046,7 @@ mod tests {
                     signature: sig_over_limit,
                     model_id: None,
                     chat_seed: None,
+                    functional_evidence: None,
                 },
                 &[],
             )
