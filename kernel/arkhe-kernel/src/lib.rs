@@ -55,10 +55,10 @@ pub use safety_client::{
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 pub use safety_lease::{
-    derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
-    SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, SAFETY_EPOCH_LEASE_DOMAIN,
-    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+    derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,
+    SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
+    SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
 use std::collections::BTreeMap;
 use std::{
@@ -2461,53 +2461,73 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         } else {
             None
         };
-        let formal_digest =
-            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
-                use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
-                let proof = match evidence.formal_proof(worker.digest()).await {
-                    Ok(Some(p)) => p,
-                    _ => return reject("required formal proof unavailable"),
-                };
-                let checked = match (&spec, &proof) {
-                    (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
-                        arkhe_verify_core::license::verify(
-                            proof,
-                            spec,
-                            policy.policy_digest,
-                            intent,
-                            worker,
-                        )
-                    }
-                    (
-                        FormalPredicate::PaymentMandate(spec),
-                        ProofCarryingOutput::PaymentMandate(proof),
-                    ) => arkhe_verify_core::payment::verify(
+        let formal_digest = if let Some(spec) =
+            self.resolver.required_formal_predicate(intent, policy)
+        {
+            use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
+            let proof = match evidence.formal_proof(worker.digest()).await {
+                Ok(Some(p)) => p,
+                _ => return reject("required formal proof unavailable"),
+            };
+            let checked = match (&spec, &proof) {
+                (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
+                    arkhe_verify_core::license::verify(
                         proof,
                         spec,
                         policy.policy_digest,
                         intent,
                         worker,
-                    ),
-                    _ => Err("formal proof kind does not match required predicate"),
-                };
-                if let Err(reason) = checked {
-                    return reject(reason);
+                    )
                 }
-                let digest = proof.digest();
-                match evidence.get(digest).await {
-                    Ok(Some(e))
-                        if e.record_hash == digest
-                            && e.payload_digest == digest
-                            && e.kind == "FormalProof"
-                            && e.subject == worker.digest()
-                            && e.policy_digest == Some(policy.policy_digest)
-                            && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
-                    _ => return reject("formal proof not admitted with expected provenance"),
+                (
+                    FormalPredicate::PaymentMandate(spec),
+                    ProofCarryingOutput::PaymentMandate(proof),
+                ) => arkhe_verify_core::payment::verify(
+                    proof,
+                    spec,
+                    policy.policy_digest,
+                    intent,
+                    worker,
+                ),
+                (
+                    FormalPredicate::Lean4Refinement(spec),
+                    ProofCarryingOutput::Lean4Refinement(proof),
+                ) => {
+                    if proof.kernel_mode != "lean4-ffi" || spec.required_kernel_mode != "lean4-ffi"
+                    {
+                        Err("Lean 4 refinement requires lean4-ffi kernel_mode")
+                    } else if !proof.approved || proof.verdict_code != 0 {
+                        Err("Lean 4 refinement verdict rejected")
+                    } else if proof.valid_quorum_signatures < spec.quorum_threshold.max(1) {
+                        Err("Lean 4 refinement quorum threshold not met")
+                    } else if proof.policy_digest != policy.policy_digest
+                        || spec.policy_digest != policy.policy_digest
+                    {
+                        Err("Lean 4 refinement policy digest mismatch")
+                    } else {
+                        Ok(())
+                    }
                 }
-                Some((spec.digest(), digest))
-            } else {
-                None
+                _ => Err("formal proof kind does not match required predicate"),
             };
+            if let Err(reason) = checked {
+                return reject(reason);
+            }
+            let digest = proof.digest();
+            match evidence.get(digest).await {
+                Ok(Some(e))
+                    if e.record_hash == digest
+                        && e.payload_digest == digest
+                        && e.kind == "FormalProof"
+                        && e.subject == worker.digest()
+                        && e.policy_digest == Some(policy.policy_digest)
+                        && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
+                _ => return reject("formal proof not admitted with expected provenance"),
+            }
+            Some((spec.digest(), digest))
+        } else {
+            None
+        };
         let result = self.authorize_checked_with_receipt(
             intent,
             Some(worker),

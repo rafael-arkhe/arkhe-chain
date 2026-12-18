@@ -347,12 +347,65 @@ pub struct LicenseProof {
     pub tee_receipt: Option<TeeSpdxReceipt>,
 }
 
+/// Política formal de refinamento Lean 4 (`lean4-ffi`) exigida para emissão de [`AuthorityToken`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lean4RefinementPolicy {
+    pub required_kernel_mode: String,
+    pub quorum_threshold: u32,
+    pub total_verifiers: u32,
+    pub policy_digest: Digest32,
+}
+
+/// Prova de refinamento formal emitida pelo quórum Lean 4 (`lean4-ffi`) vinculada ao relógio lógico.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lean4RefinementProof {
+    pub intent_digest: Digest32,
+    pub proposal_digest: Digest32,
+    pub verdict_digest: Digest32,
+    pub commit_certificate_digest: Digest32,
+    pub policy_digest: Digest32,
+    pub kernel_mode: String,
+    pub verdict_code: i32,
+    pub approved: bool,
+    pub commit_lamport: u64,
+    pub valid_quorum_signatures: u32,
+}
+impl Lean4RefinementProof {
+    pub fn digest(&self) -> Digest32 {
+        commitment(b"AKG:LEAN4:REFINEMENT:v1\0", self)
+    }
+}
+
+/// Token tipado de autoridade (L8/L9) condicionado à aprovação formal em `lean4-ffi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityToken {
+    pub token_id: String,
+    pub intent_digest: Digest32,
+    pub proposal_digest: Digest32,
+    pub verdict_digest: Digest32,
+    pub commit_certificate_digest: Digest32,
+    pub policy_digest: Digest32,
+    pub kernel_mode: String,
+    pub issued_lamport: u64,
+    pub signer_public_key: [u8; 32],
+    pub signature: Vec<u8>,
+}
+impl AuthorityToken {
+    pub fn digest(&self) -> Digest32 {
+        commitment(b"AKG:AUTHORITY:TOKEN:v1\0", self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "spec", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum FormalPredicate {
     License(LicensePolicy),
     PaymentMandate(PaymentPolicy),
+    Lean4Refinement(Lean4RefinementPolicy),
 }
 impl FormalPredicate {
     pub fn digest(&self) -> Digest32 {
@@ -365,6 +418,7 @@ impl FormalPredicate {
 pub enum ProofCarryingOutput {
     License(Box<LicenseProof>),
     PaymentMandate(Box<PaymentProof>),
+    Lean4Refinement(Box<Lean4RefinementProof>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

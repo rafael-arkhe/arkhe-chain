@@ -437,24 +437,20 @@ fn test_gateway_sqlite_wal_blocks_concurrent_multi_worker_replay() {
 struct SlowSignKeystore {
     inner: IsolatedGatewayKeystore,
     sign_delay: Duration,
-    in_flight: Arc<AtomicUsize>,
-    entered: Arc<AtomicUsize>,
+    active_signers: Arc<AtomicUsize>,
+    peak_signers: Arc<AtomicUsize>,
+    entered_signers: Arc<AtomicUsize>,
 }
 
 impl SlowSignKeystore {
-    fn new(gateway_id: &str, sign_delay: Duration) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(AtomicUsize::new(0));
-        (
-            Self {
-                inner: IsolatedGatewayKeystore::generate(gateway_id),
-                sign_delay,
-                in_flight: Arc::clone(&in_flight),
-                entered: Arc::clone(&entered),
-            },
-            in_flight,
-            entered,
-        )
+    fn new(gateway_id: &str, sign_delay: Duration) -> Self {
+        Self {
+            inner: IsolatedGatewayKeystore::generate(gateway_id),
+            sign_delay,
+            active_signers: Arc::new(AtomicUsize::new(0)),
+            peak_signers: Arc::new(AtomicUsize::new(0)),
+            entered_signers: Arc::new(AtomicUsize::new(0)),
+        }
     }
 }
 
@@ -481,10 +477,11 @@ impl GatewayKeyProvider for SlowSignKeystore {
         manifest_digest: Digest32,
         issued_at: u64,
     ) -> Result<RsiAdmissionCertificate, CryptoError> {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        self.entered.fetch_add(1, Ordering::AcqRel);
+        self.entered_signers.fetch_add(1, Ordering::AcqRel);
+        let current = self.active_signers.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.peak_signers.fetch_max(current, Ordering::AcqRel);
         std::thread::sleep(self.sign_delay);
-        let res = self.inner.issue_certificate(
+        let result = self.inner.issue_certificate(
             proposal_id,
             final_accumulator_hash,
             delta_bundle_digest,
@@ -493,8 +490,8 @@ impl GatewayKeyProvider for SlowSignKeystore {
             manifest_digest,
             issued_at,
         );
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        res
+        self.active_signers.fetch_sub(1, Ordering::AcqRel);
+        result
     }
 }
 
@@ -633,7 +630,7 @@ async fn send_raw_http_get(addr: std::net::SocketAddr, path: &str) -> (u16, Stri
 async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
     use tokio::net::TcpListener;
 
-    let store_path = temp_store_path("concurrent_probe_starvation");
+    let store_path = temp_store_path("concurrent_probe_starvation").with_extension("sqlite");
     let mut bundles = Vec::with_capacity(4);
     let mut pubkeys = Vec::with_capacity(4);
     for idx in 0..4 {
@@ -642,12 +639,12 @@ async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
         pubkeys.push(pubkey);
     }
 
-    let (keystore, _in_flight, entered) =
-        SlowSignKeystore::new("gw-slow-sign", Duration::from_millis(400));
+    let keystore = SlowSignKeystore::new("gw-slow-sign", Duration::from_millis(400));
+    let entered = Arc::clone(&keystore.entered_signers);
     let policy = RsiVerificationPolicy::with_training_defaults(pubkeys);
     let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
     let app = build_router(HttpGatewayState::with_concurrency(
-        service,
+        Arc::clone(&service),
         "probe-starvation-token".to_string(),
         4,
     ));
@@ -723,21 +720,97 @@ async fn test_concurrent_ingest_does_not_starve_health_and_readiness_probes() {
             "ingestão concorrente falhou com status {status}: {body}"
         );
     }
+    assert_eq!(service.verified_event_count(), 4);
 
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_concurrent_ingest_overlaps_signing_with_journal_commits() {
+    use tokio::net::TcpListener;
+
+    let store_path = temp_store_path("overlap_signing").with_extension("sqlite");
+    let mut bundles = Vec::with_capacity(4);
+    let mut pubkeys = Vec::with_capacity(4);
+    for idx in 0..4 {
+        let (bundle, pubkey) = build_distinct_signed_bundle(20 + idx);
+        bundles.push(bundle);
+        pubkeys.push(pubkey);
+    }
+
+    let keystore = SlowSignKeystore::new("gw-overlap-sign", Duration::from_millis(250));
+    let peak_signers = Arc::clone(&keystore.peak_signers);
+    let policy = RsiVerificationPolicy::with_training_defaults(pubkeys);
+    let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
+
+    let app = build_router(HttpGatewayState::with_concurrency(
+        Arc::clone(&service),
+        "overlap-token".to_string(),
+        4,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let batch_start = Instant::now();
+    let mut ingest_tasks = Vec::with_capacity(4);
+    for (idx, bundle) in bundles.into_iter().enumerate() {
+        let body = serde_json::to_string(&IngestRsiRequest {
+            bundle,
+            proposer_id: format!("trainer-overlap-{idx}"),
+            description: format!("overlap ingest {idx}"),
+            new_weights_cid: format!("bafk2-blake3-overlap-{idx}"),
+            scope: ProposalScope::ProtectedWeights,
+            artifact_manifest: None,
+        })
+        .unwrap();
+        ingest_tasks.push(tokio::spawn(async move {
+            send_raw_http_post(addr, "/v2/rsi/ingest", Some("overlap-token"), &body).await
+        }));
+    }
+
+    for task in ingest_tasks {
+        let (status, body) = task.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "ingestão concorrente falhou com status {status}: {body}"
+        );
+    }
+    let batch_elapsed = batch_start.elapsed();
+    let peak = peak_signers.load(Ordering::Acquire);
+
+    assert_eq!(service.verified_event_count(), 4);
+    assert!(
+        peak >= 2,
+        "esperado paralelismo de assinatura >= 2 sem contenção de mutex, obtido {peak}"
+    );
+    assert!(
+        batch_elapsed < Duration::from_millis(850),
+        "lote de 4 assinaturas de 250ms deveria sobrepor em paralelo (< 850ms), levou {batch_elapsed:?}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ingest_backpressure_timeout_and_unauthenticated_bypass() {
     use tokio::net::TcpListener;
 
-    let store_path = temp_store_path("backpressure_timeout");
+    let store_path = temp_store_path("backpressure_timeout").with_extension("sqlite");
     let (bundle1, pubkey1) = build_distinct_signed_bundle(10);
     let (bundle2, pubkey2) = build_distinct_signed_bundle(11);
 
-    let (keystore, _in_flight, entered) =
-        SlowSignKeystore::new("gw-backpressure", Duration::from_millis(400));
+    let keystore = SlowSignKeystore::new("gw-backpressure", Duration::from_millis(400));
+    let entered = Arc::clone(&keystore.entered_signers);
     let policy = RsiVerificationPolicy::with_training_defaults(vec![pubkey1, pubkey2]);
     let service = Arc::new(L4GatewayService::new(keystore, policy, &store_path).unwrap());
     let app = build_router(
@@ -816,6 +889,8 @@ async fn test_ingest_backpressure_timeout_and_unauthenticated_bypass() {
 
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(store_path.with_extension("sqlite-shm"));
 }
 
 #[test]

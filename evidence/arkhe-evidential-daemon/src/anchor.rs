@@ -218,10 +218,18 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
         let mut retained: Vec<&str> = Vec::with_capacity(total);
         let mut reconciled_orphans: u64 = 0;
 
+        let tip_record_hash_hex = tip.record_hash.map(|h| h.to_hex());
+
         for (idx, line) in non_empty.iter().enumerate() {
             match serde_json::from_str::<AnchorProof>(line) {
                 Ok(proof) => {
-                    if proof.leaf_count <= tip.wal_sequence {
+                    let mismatched_tip_hash = match &tip_record_hash_hex {
+                        Some(tip_hash) if proof.leaf_count == tip.wal_sequence => {
+                            proof.record_hash_hex.trim().to_ascii_lowercase() != *tip_hash
+                        }
+                        _ => false,
+                    };
+                    if proof.leaf_count <= tip.wal_sequence && !mismatched_tip_hash {
                         retained.push(line);
                     } else {
                         reconciled_orphans = reconciled_orphans.saturating_add(1);

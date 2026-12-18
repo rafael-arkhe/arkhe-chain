@@ -107,16 +107,24 @@ pub enum EvidentialError {
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
 /// recém-criados ou substituídos atomicamente.
 fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let dir_path = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let dir = File::open(dir_path)?;
-    dir.sync_all()
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Contrato de persistência de âncora executada obrigatoriamente antes do commit no SQLite WAL.
