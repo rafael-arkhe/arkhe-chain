@@ -1,7 +1,7 @@
 """Governança RSI local via `arkhe_ann_py` e ponte IPC cognitiva do `arkhe-chain`.
 
 Substitui a dependência arquivada `agi-core` por:
-- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`.
 - Consulta read-only isolada ao contrato IPC JSON stdin/stdout de
   `arkhe_runtime.bridge_worker` (sem sockets de rede nem credenciais de host).
 - Delegação de checkpoints e rollback ao coordenador Rust/SQLite WAL via tokens
@@ -660,18 +660,31 @@ def _serialize_policy_ceiling_for_ipc(policy_ceiling: Any) -> dict[str, int] | N
     )
 
 
-def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
-    """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
-    if bounds is None:
+def _normalize_policy_ceiling_for_local(policy_ceiling: Any, ann_module: Any) -> Any:
+    """Normaliza `policy_ceiling` (Mapping ou `ConvergenceBounds`) para `arkhe_ann_py` local."""
+    if policy_ceiling is None:
         return None
-    if isinstance(bounds, Mapping):
-        return {str(k): int(v) for k, v in bounds.items()}
-    required = ("max_weight_norm_fp", "max_loss_delta_fp", "min_entropy_fp", "max_entropy_fp")
-    if all(hasattr(bounds, attr) for attr in required):
-        return {attr: int(getattr(bounds, attr)) for attr in required}
-    raise GovernanceLeaseError(
-        "Objeto bounds inválido para delegação de verificação RSI via bridge_worker IPC."
-    )
+    bounds_cls = getattr(ann_module, "ConvergenceBounds", None)
+    if bounds_cls is not None and isinstance(policy_ceiling, bounds_cls):
+        return policy_ceiling
+    serialized = _serialize_policy_ceiling_for_ipc(policy_ceiling)
+    if serialized is None:
+        return None
+    if bounds_cls is None:
+        raise GovernanceLeaseError(
+            "Módulo arkhe_ann_py não expõe ConvergenceBounds para aplicar policy_ceiling."
+        )
+    try:
+        return bounds_cls(
+            max_weight_norm_fp=serialized["max_weight_norm_fp"],
+            max_loss_delta_fp=serialized["max_loss_delta_fp"],
+            min_entropy_fp=serialized["min_entropy_fp"],
+            max_entropy_fp=serialized["max_entropy_fp"],
+        )
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"policy_ceiling rejeitado por arkhe_ann_py.ConvergenceBounds: {exc}"
+        ) from exc
 
 
 def _verify_rsi_evidence_via_ipc(
@@ -679,7 +692,6 @@ def _verify_rsi_evidence_via_ipc(
     *,
     trusted_pubkeys: Sequence[str],
     policy_ceiling: Any = None,
-    bounds: Any = None,
     config: CognitionBridgeConfig,
 ) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
@@ -707,9 +719,6 @@ def _verify_rsi_evidence_via_ipc(
     serialized_ceiling = _serialize_policy_ceiling_for_ipc(policy_ceiling)
     if serialized_ceiling is not None:
         payload["policy_ceiling"] = serialized_ceiling
-    serialized_bounds = _serialize_bounds_for_ipc(bounds)
-    if serialized_bounds is not None:
-        payload["bounds"] = serialized_bounds
 
     # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
     isolated_env = {
@@ -781,6 +790,11 @@ def verify_rsi_evidence(
     vazia ou malformada, ou caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam
     disponíveis ou o verificador canônico em `arkhe-chain` rejeite o pacote.
     """
+    if bounds is not None:
+        raise GovernanceLeaseError(
+            "Parâmetro legado 'bounds' não é aceito sem teto de política; "
+            "utilize 'policy_ceiling' explícito."
+        )
     resolved_pubkeys = _resolve_trusted_pubkeys(trusted_pubkeys, bridge_config)
     effective_policy_ceiling = (
         policy_ceiling
@@ -793,11 +807,13 @@ def verify_rsi_evidence(
             if isinstance(bundle, str)
             else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
         )
+        py_ceiling = _normalize_policy_ceiling_for_local(effective_policy_ceiling, arkhe_ann_py)
         try:
-            if bounds is not None:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
-            else:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                bundle_json,
+                list(resolved_pubkeys),
+                policy_ceiling=py_ceiling,
+            )
         except Exception as exc:
             raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
@@ -813,7 +829,6 @@ def verify_rsi_evidence(
             bundle,
             trusted_pubkeys=resolved_pubkeys,
             policy_ceiling=effective_policy_ceiling,
-            bounds=bounds,
             config=cfg,
         )
 
@@ -1059,6 +1074,8 @@ class CognitionBridgeClient:
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
         evidence_bundle: Mapping[str, Any],
+        trusted_pubkeys: Sequence[str] | None = None,
+        policy_ceiling: Any = None,
         rollback_coordinator: CheckpointCoordinator | None = None,
         checkpoint_id: str | None = None,
         telemetry: Mapping[str, float] | None = None,
@@ -1101,10 +1118,21 @@ class CognitionBridgeClient:
             )
 
         try:
-            if "bridge_config" in inspect.signature(verify_rsi_evidence).parameters:
-                verified = verify_rsi_evidence(evidence_bundle, bridge_config=self.config)
-            else:
-                verified = verify_rsi_evidence(evidence_bundle)
+            sig_params = inspect.signature(verify_rsi_evidence).parameters
+            verify_kwargs: dict[str, Any] = {}
+            if "trusted_pubkeys" in sig_params:
+                verify_kwargs["trusted_pubkeys"] = (
+                    trusted_pubkeys
+                    if trusted_pubkeys is not None
+                    else (self.config.trusted_nostr_pubkeys or None)
+                )
+            if "policy_ceiling" in sig_params:
+                verify_kwargs["policy_ceiling"] = (
+                    policy_ceiling if policy_ceiling is not None else self.config.policy_ceiling
+                )
+            if "bridge_config" in sig_params:
+                verify_kwargs["bridge_config"] = self.config
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover

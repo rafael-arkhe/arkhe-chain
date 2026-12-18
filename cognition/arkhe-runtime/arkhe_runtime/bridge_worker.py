@@ -371,7 +371,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     except ImportError as exc:
         raise RuntimeError(
             "arkhe_ann_py is unavailable in arkhe-runtime; build "
-            "rafael-arkhe/quadratic-agi/crates/arkhe-ann-py"
+            "p2p/crates/l4-governance/arkhe-ann-py"
         ) from exc
 
     bundle = payload.get("bundle")
@@ -382,22 +382,29 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     else:
         raise ValueError("bundle must be a JSON object or string")
 
-    _validate_trusted_pubkeys(payload.get("trusted_pubkeys"))
-    _validate_policy_ceiling(payload.get("policy_ceiling"))
-
-    bounds = payload.get("bounds")
-    if bounds is not None:
-        if not isinstance(bounds, dict):
-            raise ValueError("bounds must be a JSON object or null")
-        py_bounds = arkhe_ann_py.ConvergenceBounds(
-            max_weight_norm_fp=int(bounds["max_weight_norm_fp"]),
-            max_loss_delta_fp=int(bounds["max_loss_delta_fp"]),
-            min_entropy_fp=int(bounds["min_entropy_fp"]),
-            max_entropy_fp=int(bounds["max_entropy_fp"]),
+    if payload.get("bounds") is not None:
+        raise ValueError(
+            "legacy 'bounds' payload field is not allowed; provide 'policy_ceiling' instead"
         )
-        state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, py_bounds)
-    else:
-        state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+
+    trusted_pubkeys = _validate_trusted_pubkeys(payload.get("trusted_pubkeys"))
+    parsed_ceiling = _validate_policy_ceiling(payload.get("policy_ceiling"))
+    py_ceiling = (
+        arkhe_ann_py.ConvergenceBounds(
+            max_weight_norm_fp=parsed_ceiling["max_weight_norm_fp"],
+            max_loss_delta_fp=parsed_ceiling["max_loss_delta_fp"],
+            min_entropy_fp=parsed_ceiling["min_entropy_fp"],
+            max_entropy_fp=parsed_ceiling["max_entropy_fp"],
+        )
+        if parsed_ceiling is not None
+        else None
+    )
+
+    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+        bundle_json,
+        trusted_pubkeys,
+        policy_ceiling=py_ceiling,
+    )
 
     return {
         "verified": True,
