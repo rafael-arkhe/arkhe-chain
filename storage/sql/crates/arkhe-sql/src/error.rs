@@ -13,4 +13,7 @@ pub enum ArkheSqlError {
 
     #[error("invalid MMR checkpoint: {0}")]
     InvalidMmrCheckpoint(String),
+
+    #[error("invalid SQL identifier: {0}")]
+    InvalidIdentifier(String),
 }

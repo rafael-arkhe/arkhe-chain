@@ -1,5 +1,38 @@
 use crate::error::ArkheSqlError;
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+
+/// Validates a PostgreSQL role or function identifier against a strict ASCII allowlist.
+pub fn validate_sql_identifier(ident: &str) -> Result<&str, ArkheSqlError> {
+    let _ = ident;
+    Err(ArkheSqlError::InvalidIdentifier(
+        "unimplemented".to_string(),
+    ))
+}
+
+/// Starts a transaction scoped to a restricted PostgreSQL role via `SET LOCAL ROLE`.
+pub async fn begin_role_tx<'a>(
+    pool: &'a PgPool,
+    role: &str,
+) -> Result<Transaction<'a, Postgres>, ArkheSqlError> {
+    let _ = (pool, role);
+    Err(ArkheSqlError::InvalidIdentifier(
+        "unimplemented".to_string(),
+    ))
+}
+
+/// Starts a transaction scoped to a restricted PostgreSQL role and tenant GUC (`app.tenant_id`),
+/// immediately invoking the suite's tenant assertion function.
+pub async fn begin_tenant_tx<'a>(
+    pool: &'a PgPool,
+    role: &str,
+    tenant_id: &str,
+    assert_fn: &str,
+) -> Result<Transaction<'a, Postgres>, ArkheSqlError> {
+    let _ = (pool, role, tenant_id, assert_fn);
+    Err(ArkheSqlError::InvalidIdentifier(
+        "unimplemented".to_string(),
+    ))
+}
 
 /// Tenant context must be transaction-local.
 /// Using `set_config(..., true)` avoids leaking tenant identity through pooled connections.

@@ -1310,6 +1310,104 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 f"{rel_wf} deve declarar 'sparse-checkout-cone-mode: false' no checkout de .architecture-registry-guard",
             )
 
+    def test_migration_manifest_rejects_empty_rls_roles(self) -> None:
+        import hashlib
+        import check_architecture as arch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mig_dir = root / "integration/demo-suite/migrations"
+            mig_dir.mkdir(parents=True)
+            sql_file = mig_dir / "20261218000001_init.sql"
+            sql_bytes = b"SELECT 1;\n"
+            sql_file.write_bytes(sql_bytes)
+
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  postgres-migration-matrix:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        suite:\n"
+                "          - demo-suite\n",
+                encoding="utf-8",
+            )
+
+            (root / "config").mkdir()
+            manifest = {
+                "schema_version": 2,
+                "default_suite": "demo-suite",
+                "suites": {
+                    "demo-suite": {
+                        "directory": "integration/demo-suite/migrations",
+                        "rls_roles": [],
+                        "rls_tables": ["demo_table"],
+                        "rls_exempt_tables": [],
+                        "append_only_roles": [],
+                        "migrations": {
+                            "20261218000001_init.sql": hashlib.sha256(sql_bytes).hexdigest()
+                        },
+                    }
+                },
+            }
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+
+            # 1. Empty rls_roles must be rejected.
+            errors, _ = arch.check_migration_manifest(root)
+            self.assertTrue(
+                any("rls_roles" in e and "demo-suite" in e for e in errors),
+                errors,
+            )
+
+            # 2. Both rls_tables and rls_exempt_tables empty must be rejected.
+            manifest["suites"]["demo-suite"]["rls_roles"] = ["demo_app"]
+            manifest["suites"]["demo-suite"]["rls_tables"] = []
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            errors, _ = arch.check_migration_manifest(root)
+            self.assertTrue(
+                any("rls_tables" in e and "rls_exempt_tables" in e and "demo-suite" in e for e in errors),
+                errors,
+            )
+
+            # 3. Suite missing from postgres-migration-matrix in ci.yml must be rejected.
+            manifest["suites"]["demo-suite"]["rls_tables"] = ["demo_table"]
+            (root / "config/migrations.lock.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  postgres-migration-matrix:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        suite:\n"
+                "          - storage-sql\n",
+                encoding="utf-8",
+            )
+            errors, _ = arch.check_migration_manifest(root)
+            self.assertTrue(
+                any("postgres-migration-matrix" in e and "demo-suite" in e for e in errors),
+                errors,
+            )
+
+            # 4. Complete suite with rls_roles, rls_tables, and CI matrix coverage passes.
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  postgres-migration-matrix:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        suite:\n"
+                "          - demo-suite\n",
+                encoding="utf-8",
+            )
+            errors, total = arch.check_migration_manifest(root)
+            self.assertEqual(errors, [], errors)
+            self.assertEqual(total, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

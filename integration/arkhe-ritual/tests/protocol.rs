@@ -760,3 +760,278 @@ async fn confirmed_effect_not_reauthorized_by_fresh_challenge(pool: PgPool) {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+fn build_restricted_url(admin_url: &str, user: &str, pass: &str) -> String {
+    let rest = admin_url
+        .strip_prefix("postgresql://")
+        .or_else(|| admin_url.strip_prefix("postgres://"))
+        .expect("DATABASE_URL must start with postgres:// or postgresql://");
+    let host_and_path = match rest.split_once('@') {
+        Some((_, rhs)) => rhs,
+        None => rest,
+    };
+    format!("postgresql://{user}:{pass}@{host_and_path}")
+}
+
+#[tokio::test]
+async fn ritual_store_enforces_force_rls_and_tenant_isolation() {
+    use arkhe_sql::tenant::{begin_role_tx, begin_tenant_tx};
+    use sqlx::postgres::PgPoolOptions;
+
+    let preprovisioned = std::env::var("ARKHE_RITUAL_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let admin_url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+
+    let restricted_url = match (preprovisioned, admin_url) {
+        (Some(url), _) => url,
+        (None, Some(admin_url)) => {
+            let admin_pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&admin_url)
+                .await
+                .expect("connect postgres as admin");
+            sqlx::migrate!("./migrations")
+                .run(&admin_pool)
+                .await
+                .expect("apply arkhe-ritual migrations");
+            sqlx::raw_sql(
+                r#"
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'arkhe_ritual_test_login') THEN
+                    CREATE ROLE arkhe_ritual_test_login
+                      LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT
+                      PASSWORD 'arkhe_ritual_test_pw';
+                  END IF;
+                END $$;
+                GRANT arkhe_ritual_app, arkhe_ritual_worker, arkhe_ritual_admin TO arkhe_ritual_test_login;
+                "#,
+            )
+            .execute(&admin_pool)
+            .await
+            .expect("provision restricted ritual login role");
+            build_restricted_url(
+                &admin_url,
+                "arkhe_ritual_test_login",
+                "arkhe_ritual_test_pw",
+            )
+        }
+        (None, None) => {
+            eprintln!("skipping ritual_store_enforces_force_rls_and_tenant_isolation (DATABASE_URL not set)");
+            return;
+        }
+    };
+
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&restricted_url)
+        .await
+        .expect("connect postgres as restricted ritual role");
+
+    // 1. Verify strictly NOSUPERUSER + NOBYPASSRLS.
+    let (rolsuper, rolbypassrls): (bool, bool) =
+        sqlx::query_as("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect current_user role flags");
+    assert!(
+        !rolsuper && !rolbypassrls,
+        "ritual runtime role must be NOSUPERUSER NOBYPASSRLS"
+    );
+
+    // 2. Direct query without SET LOCAL ROLE fails closed under NOINHERIT.
+    let unroled: std::result::Result<(i64,), _> =
+        sqlx::query_as("SELECT count(*) FROM ritual_effects")
+            .fetch_one(&pool)
+            .await;
+    assert!(
+        unroled.is_err(),
+        "querying ritual_effects without SET LOCAL ROLE must fail closed"
+    );
+
+    // 3. Query under arkhe_ritual_app without app.tenant_id fails closed under FORCE RLS.
+    let mut no_tenant_tx = begin_role_tx(&pool, "arkhe_ritual_app")
+        .await
+        .expect("begin arkhe_ritual_app role tx");
+    let unguarded: std::result::Result<(i64,), _> =
+        sqlx::query_as("SELECT count(*) FROM ritual_effects")
+            .fetch_one(&mut *no_tenant_tx)
+            .await;
+    assert!(
+        unguarded.is_err(),
+        "querying ritual_effects under arkhe_ritual_app without app.tenant_id must fail closed"
+    );
+    no_tenant_tx.rollback().await.unwrap();
+
+    // 4. Exercise Store + DatabaseDestination under restricted roles for two distinct tenants.
+    let vendor = SigningKey::from_bytes(&[1; 32]);
+    let app = SigningKey::from_bytes(&[2; 32]);
+    let issuer = GateIssuer::new(SigningKey::from_bytes(&[3; 32]));
+    let dest_key = SigningKey::from_bytes(&[11; 32]);
+    let store = Store::new(
+        pool.clone(),
+        issuer.public_key(),
+        SigningKey::from_bytes(&[4; 32]),
+    )
+    .with_simulated_fee(5)
+    .unwrap();
+    let dest_name = format!("rls-dest-{}", Uuid::new_v4());
+    store
+        .register_destination(&dest_name, &dest_key.verifying_key())
+        .await
+        .expect("register_destination under arkhe_ritual_admin");
+
+    let policy = [0x42u8; 32];
+    store
+        .set_policy(policy, true)
+        .await
+        .expect("set_policy under arkhe_ritual_admin");
+
+    let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
+    store
+        .set_simulated_balance(tenant_a, 100)
+        .await
+        .expect("fund tenant A");
+    store
+        .set_simulated_balance(tenant_b, 100)
+        .await
+        .expect("fund tenant B");
+
+    let verifier = MockPlatformVerifier::new(vendor.verifying_key(), [[10; 32]], true);
+    let mut effects = Vec::new();
+    for (idx, tenant) in [tenant_a, tenant_b].into_iter().enumerate() {
+        let payload = format!("payload-{idx}").into_bytes();
+        let request = Request {
+            tenant,
+            operation: [5; 32],
+            intent: [6; 32],
+            parameters: [7; 32],
+            input: [8; 32],
+            policy,
+            effect_index: idx as u32,
+            destination: dest_name.clone(),
+            payload_digest: hash(b"AKG:RITUAL:PAYLOAD:v1\0", &payload),
+        };
+        let challenge = store
+            .issue_challenge(tenant, &request, 300)
+            .await
+            .expect("issue_challenge under arkhe_ritual_app");
+        let bundle = make_bundle(&vendor, &app, &request, &challenge);
+        let now = store.now().await.unwrap();
+        let verified = verifier
+            .verify(&bundle, &challenge, &request, &payload, now)
+            .unwrap();
+        let auth = issuer
+            .issue(&Rule(true), &verified, &challenge, now, 300)
+            .await
+            .unwrap();
+        let accepted = store
+            .accept(
+                tenant, &request, &payload, &challenge, &bundle, &verifier, &auth,
+            )
+            .await
+            .expect("accept under arkhe_ritual_app");
+        let Accepted::New(effect) = accepted else {
+            panic!("expected Accepted::New");
+        };
+        effects.push((tenant, effect, request, payload));
+    }
+
+    // 5. Verify FORCE RLS tenant isolation on ritual_effects, ritual_authorizations,
+    //    ritual_outbox, and ritual_fee_accounts.
+    let (_ta, effect_a, _req_a, _pay_a) = &effects[0];
+    let (_tb, effect_b, _req_b, _pay_b) = &effects[1];
+
+    let mut tx_a = begin_tenant_tx(
+        &pool,
+        "arkhe_ritual_app",
+        &tenant_a.to_string(),
+        "ritual_assert_tenant",
+    )
+    .await
+    .expect("begin tenant A tx");
+
+    let own_effects: i64 = sqlx::query_scalar("SELECT count(*) FROM ritual_effects WHERE id = $1")
+        .bind(effect_a.as_slice())
+        .fetch_one(&mut *tx_a)
+        .await
+        .expect("query own effect");
+    assert_eq!(own_effects, 1, "tenant A must see its own effect");
+
+    let leaked_effects: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_effects WHERE id = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("query foreign effect");
+    assert_eq!(
+        leaked_effects, 0,
+        "FORCE RLS must hide tenant B's effect from tenant A"
+    );
+
+    let leaked_auths: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_authorizations WHERE effect = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("query foreign authorization");
+    assert_eq!(
+        leaked_auths, 0,
+        "FORCE RLS must hide tenant B's authorization from tenant A"
+    );
+
+    let leaked_outbox: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_outbox WHERE effect = $1")
+            .bind(effect_b.as_slice())
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("query foreign outbox");
+    assert_eq!(
+        leaked_outbox, 0,
+        "FORCE RLS must hide tenant B's outbox row from tenant A"
+    );
+
+    let leaked_fees: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ritual_fee_accounts WHERE tenant = $1")
+            .bind(tenant_b)
+            .fetch_one(&mut *tx_a)
+            .await
+            .expect("query foreign fee account");
+    assert_eq!(
+        leaked_fees, 0,
+        "FORCE RLS must hide tenant B's fee account from tenant A"
+    );
+
+    let cross_update = sqlx::query("UPDATE ritual_effects SET state = 'cancelled' WHERE id = $1")
+        .bind(effect_b.as_slice())
+        .execute(&mut *tx_a)
+        .await
+        .expect("cross-tenant update check");
+    assert_eq!(
+        cross_update.rows_affected(),
+        0,
+        "FORCE RLS must block tenant A from updating tenant B's effect"
+    );
+    tx_a.commit().await.unwrap();
+
+    // 6. Verify worker dispatch + destination delivery + confirmation work under arkhe_ritual_worker.
+    let acquired = store
+        .acquire("rls-worker", 30)
+        .await
+        .expect("acquire under arkhe_ritual_worker")
+        .expect("must acquire an enqueued effect");
+    let dest = DatabaseDestination::new(pool.clone(), dest_name, dest_key);
+    let evidence = dest
+        .deliver(&acquired.request, &acquired.payload)
+        .await
+        .expect("destination deliver under arkhe_ritual_worker");
+    store
+        .confirm(&acquired, &evidence, &dest.public_key())
+        .await
+        .expect("confirm under arkhe_ritual_worker");
+}

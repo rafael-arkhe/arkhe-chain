@@ -2619,6 +2619,7 @@ dependencies = [
  "arkhe-core",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-sql",
  "arkhe-verify-core",
  "arkhe-wormgraph",
  "async-trait",
