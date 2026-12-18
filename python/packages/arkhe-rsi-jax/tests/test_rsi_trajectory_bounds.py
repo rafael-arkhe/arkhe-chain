@@ -3,22 +3,14 @@
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_rsi_jax import agi_params, rsi_evidence
+from arkhe_rsi_jax import arkhe_rsi_v3_1 as v31
+from arkhe_rsi_jax import arkhe_rsi_v3_3 as v33
+from arkhe_rsi_jax import validate_rsi_artifacts as validator
 from jax import random
-
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import agi_params  # noqa: E402
-import arkhe_rsi_v3_1 as v31  # noqa: E402
-import arkhe_rsi_v3_3 as v33  # noqa: E402
-import rsi_evidence  # noqa: E402
-import validate_rsi_artifacts as validator  # noqa: E402
 
 
 def _build_bundle(mod, state, hist, *, mode: str, dim: int, n_samples: int, seed: int) -> dict:

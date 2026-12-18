@@ -78,10 +78,14 @@ pub enum AuditVerifyError {
     EmptyJournal,
 }
 
-/// Persisted BLAKE3 hash-chained and Ed25519-signed containment audit record.
+/// Persisted BLAKE3 hash-chained and Ed25519-signed cross-instance correlated containment audit record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedAuditRecord {
     pub seq: u64,
+    pub instance_id: String,
+    pub region_id: String,
+    pub correlation_id: String,
+    pub logical_clock: u64,
     pub prev_hash_hex: String,
     pub event: SafetyAuditEvent,
     pub entry_hash_hex: String,
@@ -90,7 +94,7 @@ pub struct SignedAuditRecord {
 }
 
 impl SignedAuditRecord {
-    /// Computes the canonical BLAKE3 digest over `(domain, seq, prev_hash_bytes, canonical_event_json)`.
+    /// Computes the canonical BLAKE3 digest over `(domain, seq, instance_id, region_id, correlation_id, logical_clock, prev_hash_bytes, canonical_event_json)`.
     pub fn compute_entry_hash(
         seq: u64,
         prev_hash: &[u8; 32],
@@ -100,12 +104,19 @@ impl SignedAuditRecord {
         let mut hasher = blake3::Hasher::new();
         hasher.update(SAFETY_AUDIT_DOMAIN);
         hasher.update(&seq.to_le_bytes());
+        hasher.update(&(event.instance_id.len() as u32).to_le_bytes());
+        hasher.update(event.instance_id.as_bytes());
+        hasher.update(&(event.region_id.len() as u32).to_le_bytes());
+        hasher.update(event.region_id.as_bytes());
+        hasher.update(&(event.correlation_id.len() as u32).to_le_bytes());
+        hasher.update(event.correlation_id.as_bytes());
+        hasher.update(&event.logical_clock.to_le_bytes());
         hasher.update(prev_hash);
         hasher.update(&canonical_event);
         Ok(*hasher.finalize().as_bytes())
     }
 
-    /// Constructs and signs a new chained record.
+    /// Constructs and signs a new chained correlated audit record.
     pub fn seal(
         seq: u64,
         prev_hash: &[u8; 32],
@@ -116,6 +127,10 @@ impl SignedAuditRecord {
         let signature = signing_key.sign(&entry_hash);
         let record = Self {
             seq,
+            instance_id: event.instance_id.clone(),
+            region_id: event.region_id.clone(),
+            correlation_id: event.correlation_id.clone(),
+            logical_clock: event.logical_clock,
             prev_hash_hex: hex::encode(prev_hash),
             event,
             entry_hash_hex: hex::encode(entry_hash),
@@ -430,6 +445,14 @@ pub fn verify_audit_journal(
             return Err(AuditVerifyError::VerifyingKeyMismatch { line: line_no });
         }
 
+        if record.instance_id != record.event.instance_id
+            || record.region_id != record.event.region_id
+            || record.correlation_id != record.event.correlation_id
+            || record.logical_clock != record.event.logical_clock
+        {
+            return Err(AuditVerifyError::EntryHashMismatch { line: line_no });
+        }
+
         let recomputed_hash =
             SignedAuditRecord::compute_entry_hash(record.seq, &prev_hash, &record.event).map_err(
                 |detail| AuditVerifyError::InvalidJson {
@@ -498,6 +521,10 @@ mod tests {
 
     fn sample_event(ns: u64, action: &str) -> SafetyAuditEvent {
         SafetyAuditEvent {
+            instance_id: "safety-daemon-unit".into(),
+            region_id: "us-east-1".into(),
+            correlation_id: format!("corr-{ns}"),
+            logical_clock: ns / 100,
             monotonic_ns: ns,
             peer_uid: 1000,
             peer_pid: Some(42),

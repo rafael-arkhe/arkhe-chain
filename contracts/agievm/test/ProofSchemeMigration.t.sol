@@ -17,6 +17,7 @@ import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifie
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {
     ArkheValidityBridge,
@@ -45,6 +46,9 @@ contract ProofSchemeMigrationTest is Test {
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-high-value-001");
     bytes private constant PROMPT = bytes("executar liquidacao de alto valor");
     bytes32 private constant ENCLAVE_MEASUREMENT = keccak256("arkhe-wavs-sgx-enclave-v1");
+    bytes32 private constant ENCLAVE_SIGNER = keccak256("arkhe-wavs-sgx-signer-v1");
+    bytes32 private constant TCB_UP_TO_DATE = keccak256("UpToDate");
+    bytes private constant SAMPLE_DCAP_QUOTE = hex"03000200000000000102030405060708";
 
     bytes32 private constant BLS_IMAGE_ID = 0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
@@ -118,8 +122,9 @@ contract ProofSchemeMigrationTest is Test {
         );
 
         teeVerifier = new WavsSgxTeeVerifier(address(this), 3600);
-        teeVerifier.setDcapQuoteVerifier(address(0), false);
-        teeVerifier.setPinnedMeasurement(ENCLAVE_MEASUREMENT, true);
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, TCB_UP_TO_DATE);
+        teeVerifier.setDcapQuoteVerifier(address(mockDcap), true);
+        teeVerifier.setPinnedMeasurement(ENCLAVE_MEASUREMENT, ENCLAVE_SIGNER, true);
         teeVerifier.setAuthorizedAttestor(teeAttestor, true);
 
         gate.setProofSchemeRouter(router);
@@ -267,10 +272,15 @@ contract ProofSchemeMigrationTest is Test {
         returns (bytes memory)
     {
         bytes32 reportData = teeVerifier.computeReportDataDigest(proofSchemeId, actionDigest, proofDigest);
-        bytes32 digest = teeVerifier.computeAttestationDigest(ENCLAVE_MEASUREMENT, reportData, issuedAt);
+        bytes32 digest = teeVerifier.computeCoAttestationDigestV2(
+            ENCLAVE_MEASUREMENT, ENCLAVE_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
+        );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(TEE_ATTESTOR_PK, digest);
         bytes memory sig = abi.encodePacked(r, s, v);
-        return abi.encode(ENCLAVE_MEASUREMENT, reportData, issuedAt, sig);
+        return
+            abi.encode(
+                ENCLAVE_MEASUREMENT, ENCLAVE_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE, sig, SAMPLE_DCAP_QUOTE
+            );
     }
 
     function _signAction(bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig, bytes32 messageHash) {
@@ -501,6 +511,13 @@ contract ProofSchemeMigrationTest is Test {
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, initialSunset, false
         );
 
+        gate.setDualFactorVerifiers(address(groth16), address(teeVerifier));
+        bytes32 unboundModel = keccak256("model-unbound-sunset-drill");
+        registry.setModel(unboundModel, address(modelBn254));
+        bridge.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ArkheValidityBridge.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
         vm.warp(initialSunset);
         (ActionGate.ActionRequestV2 memory expiredReq, bytes32 messageHash) = _buildProofEnvelopeRequestV2(
             MODEL_BN254, 1, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
@@ -517,6 +534,60 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(expiredRes.approved);
         assertEq(expiredRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
         assertEq(registry.resolve(MODEL_BN254), address(modelBn254));
+
+        // Caminho legado CAP_DUAL_FACTOR_BN254_TEE em ActionGate também deve respeitar sunsetTimestamp.
+        (ActionGate.ActionRequestV2 memory expiredDfReq,) = _buildProofEnvelopeRequestV2(
+            unboundModel,
+            1,
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            gate.CAP_DUAL_FACTOR_BN254_TEE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        expiredDfReq.dualFactor.teeAttestation = validTee;
+        ActionGate.GateResult memory expiredDfRes = gate.executeRequestV2(expiredDfReq);
+        assertFalse(expiredDfRes.approved);
+        assertEq(expiredDfRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        // Caminho legado settleBlockWithProof em ArkheValidityBridge deve reverter após sunsetTimestamp.
+        uint256[2] memory dummyA;
+        uint256[2][2] memory dummyB;
+        uint256[2] memory dummyC;
+        uint256[2] memory dummyInputs;
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.DeprecatedProofScheme.selector,
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                bridge.REJECTED_DEPRECATED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(
+            99,
+            keccak256("sunset-state-root"),
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            dummyA,
+            dummyB,
+            dummyC,
+            dummyInputs,
+            validTee
+        );
+
+        // Esquema ativo não-BN254 não pode liquidar via settleBlockWithProof.
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ArkheValidityBridge.SettlementRejected.selector, bridge.REJECTED_UNSUPPORTED_PROOF_SCHEME()
+            )
+        );
+        bridge.settleBlockWithProof(
+            99,
+            keccak256("sunset-state-root"),
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            dummyA,
+            dummyB,
+            dummyC,
+            dummyInputs,
+            validTee
+        );
     }
 
     // -------------------------------------------------------------------------

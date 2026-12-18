@@ -13,11 +13,75 @@ import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 
 /// @notice Mock de ISafetyPlane que reverte para testar modo fail-closed em G2.
 contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
+    function getGuardianRole(address) external pure override returns (GuardianRole) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function getGuardianAi(GuardianRole) external pure override returns (address) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function getWardenTriumvirate() external pure override returns (address[3] memory) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function isWarden(address) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function isGuardianOrWarden(address) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function getProposalHoldState(bytes32) external pure override returns (ProposalHoldState) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function computeRecoveryActionHash(bytes32, bytes32, uint256) external pure override returns (bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function tripCircuitBreaker() external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function pauseModel(bytes32) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function placeProposalHold(bytes32, bytes32) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function approveRecoveryAction(bytes32) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function disarmCircuitBreaker() external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function unpauseModel(bytes32) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function releaseProposalHold(bytes32) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function rotateWarden(uint8, address) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
     function isActionAllowed(bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
     function evaluateAction(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function consumeActionBudget(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
@@ -144,7 +208,7 @@ contract ActionGateFailClosedTest is Test {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setGuardian(guardian, true);
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
         safetyPlane.setModelAllowed(modelId, true);
 

@@ -1044,6 +1044,269 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 blocked_errors,
             )
 
+    def test_compare_repo_nested_inside_repo_root_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            chain_root = workspace / "arkhe-chain"
+            _write_minimal_arkhe_chain(chain_root)
+
+            nested_arkhe = chain_root / ".cross-repo-arkhe"
+            nested_arkhe.mkdir(parents=True, exist_ok=True)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                rc = guard.main(
+                    [
+                        "--repo-root",
+                        str(chain_root),
+                        "--repo",
+                        "rafael-arkhe/arkhe-chain",
+                        "--compare-repo",
+                        f"rafael-arkhe/arkhe={nested_arkhe}",
+                        "--registry",
+                        str(self.registry_path),
+                        "--constitutional-manifest",
+                        str(ROOT / "formal/constitutional_invariants.json"),
+                    ]
+                )
+            self.assertEqual(rc, 1, msg=stdout.getvalue() + stderr.getvalue())
+            self.assertIn("sobreposto", stderr.getvalue())
+
+    def test_architecture_registry_guard_workflow_wiring(self) -> None:
+        import re
+
+        workflow_path = ROOT / ".github/workflows/architecture-registry-guard.yml"
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+        def extract_job_block(job_name: str) -> list[str]:
+            header = f"  {job_name}:"
+            start = next(
+                (idx for idx, line in enumerate(lines) if line.rstrip() == header),
+                None,
+            )
+            self.assertIsNotNone(start, f"Job {job_name!r} não encontrado em {workflow_path}")
+            block: list[str] = []
+            for line in lines[start + 1 :]:
+                if line and not line.startswith("    ") and not line.startswith("      "):
+                    break
+                block.append(line)
+            return block
+
+        def parse_steps(job_lines: list[str]) -> list[dict[str, object]]:
+            steps_idx = next(
+                (idx for idx, line in enumerate(job_lines) if line.strip() == "steps:"),
+                None,
+            )
+            self.assertIsNotNone(steps_idx, "Seção steps: ausente no job")
+            steps: list[dict[str, object]] = []
+            current: dict[str, object] | None = None
+            in_with = False
+            in_run = False
+            run_indent = 0
+
+            for line in job_lines[steps_idx + 1 :]:
+                if in_run:
+                    if line.strip() == "" or (len(line) - len(line.lstrip(" "))) >= run_indent:
+                        current["run"] = f"{current['run']}{line[run_indent:]}\n"  # type: ignore[index]
+                        continue
+                    in_run = False
+
+                if line.startswith("      - "):
+                    if current is not None:
+                        steps.append(current)
+                    current = {"with": {}, "run": ""}
+                    in_with = False
+                    rest = line[len("      - ") :]
+                    if ":" in rest:
+                        k, v = rest.split(":", 1)
+                        current[k.strip()] = v.strip()
+                    continue
+
+                if current is None or not line.strip() or line.lstrip().startswith("#"):
+                    continue
+
+                indent = len(line) - len(line.lstrip(" "))
+                stripped = line.strip()
+                if indent == 8:
+                    in_with = False
+                    if stripped == "with:":
+                        in_with = True
+                    elif stripped.startswith("run:"):
+                        val = stripped[len("run:") :].strip()
+                        if val in ("|", ">", "|-", ">-"):
+                            in_run = True
+                            run_indent = 10
+                            current["run"] = ""
+                        else:
+                            current["run"] = val
+                    elif ":" in stripped:
+                        k, v = stripped.split(":", 1)
+                        current[k.strip()] = v.strip()
+                elif indent == 10 and in_with and ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    current["with"][k.strip()] = v.strip()  # type: ignore[index]
+
+            if current is not None:
+                steps.append(current)
+            return steps
+
+        # 1. canonical-registry-guard deve expandir extra_args na chamada a check_architecture_registry.py
+        canonical_steps = parse_steps(extract_job_block("canonical-registry-guard"))
+        guard_run_steps = [
+            str(step.get("run", ""))
+            for step in canonical_steps
+            if re.search(r"python3\s+\S*check_architecture_registry\.py", str(step.get("run", "")))
+        ]
+        self.assertEqual(len(guard_run_steps), 1, "Esperado 1 passo invocando o validador")
+        canonical_run = guard_run_steps[0]
+        self.assertIn("--check-frozen-diff", canonical_run)
+        self.assertIn("--freeze-waiver", canonical_run)
+
+        joined_canonical = re.sub(r"\\\n\s*", " ", canonical_run)
+        python_invocations = [
+            cmd.strip()
+            for cmd in joined_canonical.splitlines()
+            if re.search(r"python3\s+\S*check_architecture_registry\.py", cmd)
+        ]
+        self.assertEqual(len(python_invocations), 1, python_invocations)
+        self.assertTrue(
+            '${extra_args[@]+"${extra_args[@]}"}' in python_invocations[0]
+            or '"${extra_args[@]}"' in python_invocations[0],
+            f"extra_args não é passado ao validador: {python_invocations[0]}",
+        )
+
+        # 2. cross-repo-registry-guard deve usar fetch-depth: 0 e diretórios irmãos não aninhados
+        cross_steps = parse_steps(extract_job_block("cross-repo-registry-guard"))
+        checkout_steps = [
+            step
+            for step in cross_steps
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        self.assertEqual(len(checkout_steps), 2, f"Esperados 2 checkouts: {checkout_steps}")
+
+        checkout_paths: list[Path] = []
+        workspace = Path("/workspace")
+        for step in checkout_steps:
+            with_cfg = step["with"]
+            assert isinstance(with_cfg, dict)
+            self.assertEqual(
+                with_cfg.get("fetch-depth"),
+                "0",
+                f"Checkout sem fetch-depth: 0 em cross-repo-registry-guard: {step}",
+            )
+            self.assertEqual(
+                with_cfg.get("persist-credentials"),
+                "false",
+                f"Checkout sem persist-credentials: false: {step}",
+            )
+            raw_path = with_cfg.get("path", "")
+            self.assertTrue(
+                raw_path and raw_path != ".cross-repo-arkhe",
+                f"Caminho de checkout inválido/aninhado: {raw_path!r}",
+            )
+            checkout_paths.append((workspace / raw_path).resolve())
+
+        self.assertFalse(
+            checkout_paths[0].is_relative_to(checkout_paths[1])
+            or checkout_paths[1].is_relative_to(checkout_paths[0]),
+            f"Checkouts aninhados detectados: {checkout_paths}",
+        )
+
+        cross_run_steps = [
+            str(step.get("run", ""))
+            for step in cross_steps
+            if "check_architecture_registry.py" in str(step.get("run", ""))
+        ]
+        self.assertEqual(len(cross_run_steps), 1, cross_run_steps)
+        joined_cross = re.sub(r"\\\n\s*", " ", cross_run_steps[0])
+        self.assertNotIn(".cross-repo-arkhe", joined_cross)
+
+        repo_root_match = re.search(r'--repo-root\s+"?([^\s"]+)"?', joined_cross)
+        compare_match = re.search(
+            r'--compare-repo\s+"?rafael-arkhe/arkhe=([^\s"]+)"?', joined_cross
+        )
+        self.assertIsNotNone(repo_root_match, joined_cross)
+        self.assertIsNotNone(compare_match, joined_cross)
+        assert repo_root_match is not None and compare_match is not None
+
+        cli_repo_root = (workspace / repo_root_match.group(1)).resolve()
+        cli_compare_path = (workspace / compare_match.group(1)).resolve()
+        self.assertFalse(
+            cli_compare_path.is_relative_to(cli_repo_root)
+            or cli_repo_root.is_relative_to(cli_compare_path),
+            f"--compare-repo aninhado em --repo-root: {cli_repo_root} vs {cli_compare_path}",
+        )
+        self.assertEqual({cli_repo_root, cli_compare_path}, set(checkout_paths))
+        self.assertIn('--registry "arkhe-chain/architecture-registry.toml"', joined_cross)
+        self.assertIn(
+            '--constitutional-manifest "arkhe-chain/formal/constitutional_invariants.json"',
+            joined_cross,
+        )
+
+    def test_ignores_architecture_registry_guard_dir_and_disables_sparse_cone_mode(self) -> None:
+        import re
+
+        # 1. Repositório satélite com .architecture-registry-guard/Cargo.toml não deve disparar
+        # falso positivo de workspace Cargo não registrado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-solana-billing"]\n',
+                encoding="utf-8",
+            )
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            # Simula artefato vazado pelo checkout do guarda em .architecture-registry-guard/
+            guard_checkout = root / ".architecture-registry-guard"
+            guard_checkout.mkdir(parents=True)
+            (guard_checkout / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core"]\n',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(guard.scan_cargo_workspaces(root), ["."])
+            registry = guard.load_registry(self.registry_path)
+            ws_errors = guard.validate_workspaces(root, "rafael-arkhe/arkhe-solana", registry)
+            self.assertEqual(ws_errors, [], ws_errors)
+
+            repo_errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertEqual(repo_errors, [], repo_errors)
+
+        # 2. Workflows reutilizáveis devem declarar sparse-checkout-cone-mode: false
+        # no step de checkout de .architecture-registry-guard.
+        for rel_wf in (
+            ".github/workflows/reusable-architecture-guard.yml",
+            ".github/workflows/architecture-registry-guard.yml",
+        ):
+            wf_text = (ROOT / rel_wf).read_text(encoding="utf-8")
+            match = re.search(
+                r"path:\s*\.architecture-registry-guard\b.*?(?=\n\s*-\s+name:|\Z)",
+                wf_text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(
+                match,
+                f"Step de checkout em .architecture-registry-guard ausente em {rel_wf}",
+            )
+            assert match is not None
+            step_block = match.group(0)
+            self.assertRegex(
+                step_block,
+                r"(?m)^\s*sparse-checkout-cone-mode:\s*false\s*$",
+                f"{rel_wf} deve declarar 'sparse-checkout-cone-mode: false' no checkout de .architecture-registry-guard",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

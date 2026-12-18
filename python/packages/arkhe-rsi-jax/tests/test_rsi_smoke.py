@@ -5,20 +5,13 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
+from arkhe_rsi_jax import arkhe_rsi_v3_1 as v31
+from arkhe_rsi_jax import arkhe_rsi_v3_3 as v33
+from arkhe_rsi_jax import rsi_core, rsi_evidence
 from jax import random
-
-RSI_DIR = Path(__file__).resolve().parents[1]
-if str(RSI_DIR) not in sys.path:
-    sys.path.insert(0, str(RSI_DIR))
-
-import arkhe_rsi_v3_1 as v31  # noqa: E402
-import arkhe_rsi_v3_3 as v33  # noqa: E402
-import rsi_core  # noqa: E402
-import rsi_evidence  # noqa: E402
 
 SHARED_CORE_SYMBOLS = (
     "DEFAULT_DIM",
@@ -171,18 +164,19 @@ def test_v3_3_deterministic_replay(mode):
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    "script,expected_version",
+    "module_name,expected_version",
     [
-        ("arkhe_rsi_v3_1.py", "RSI-v3.1"),
-        ("arkhe_rsi_v3_3.py", "RSI-v3.3"),
+        ("arkhe_rsi_v3_1", "RSI-v3.1"),
+        ("arkhe_rsi_v3_3", "RSI-v3.3"),
     ],
 )
-def test_cli_emits_valid_canonical_evidence_bundle(tmp_path, script, expected_version):
+def test_cli_emits_valid_canonical_evidence_bundle(tmp_path, module_name, expected_version):
     """CLI --no-plot --nostr --evidence-out writes a schema-valid canonical evidence bundle."""
-    evidence_path = tmp_path / f"{Path(script).stem}_evidence.json"
+    evidence_path = tmp_path / f"{module_name}_evidence.json"
     cmd = [
         sys.executable,
-        str(RSI_DIR / script),
+        "-m",
+        f"arkhe_rsi_jax.{module_name}",
         "--mode",
         "sharp",
         "--steps",

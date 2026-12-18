@@ -261,6 +261,7 @@
   "http.error.SWAP_ZEROX_NOT_CONFIGURED": "Cliente upstream 0x não está configurado neste gateway (defina ZEROX_API_KEY).",
   "http.error.SWAP_ZEROX_UPSTREAM_FAILED": "Falha ao consultar o serviço upstream 0x.",
   "http.error.TASK_EXCLUDED": "Tarefa excluída pela política de admissão ou invariante.",
+  "http.error.TELEMETRY_ATTESTATION_REQUIRED": "Atestação de telemetria assinada via Ed25519 é obrigatória quando a chave de verificação do host está configurada; operação bloqueada em modo fail-closed.",
   "invariant.INV-ARKHE-01.description": "A autoridade de execução reside exclusivamente no kernel determinístico em Rust; saídas neurais não são confiáveis por padrão.",
   "invariant.INV-ARKHE-01.title": "Autoridade Determinística do Kernel",
   "invariant.INV-ARKHE-02.description": "As decisões de contenção são estritamente discretas (Pass, Fail, Inconclusive); pontuações contínuas de confiança em ponto flutuante são proibidas na autorização.",

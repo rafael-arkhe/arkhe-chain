@@ -6,6 +6,7 @@ on:
       - 'ops/verification/kubernetes/admission-policy/**'
       - 'evidence/arkhe-wormgraph/**'
       - 'firmware/arkhe-safety-mcu/**'
+      - 'firmware/arkhe-safety-mcu-stm32h7-hal/**'
       - 'governance/arkhe-governance/**'
       - 'kernel/arkhe-core/**'
       - 'kernel/arkhe-safety-core/**'
