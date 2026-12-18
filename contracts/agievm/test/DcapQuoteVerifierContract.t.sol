@@ -4,7 +4,6 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {DeployStage3} from "../script/DeployStage3.s.sol";
 import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
-import {AutomataDcapQuoteVerifierAdapter} from "../src/AutomataDcapQuoteVerifierAdapter.sol";
 import {IAutomataDcapAttestation} from "../src/IAutomataDcapAttestation.sol";
 import {IDcapQuoteVerifier} from "../src/IDcapQuoteVerifier.sol";
 import {MockAutomataDcapAttestation} from "./mocks/MockAutomataDcapAttestation.sol";
@@ -433,15 +432,15 @@ contract StubAutomataDcapAttestation is IAutomataDcapAttestation {
     }
 }
 
-/// @title DcapQuoteVerifierContractTest
+/// @title AutomataDcapQuoteAdapterStubContractTest
 /// @notice Suíte parametrizada de contrato `IDcapQuoteVerifier` validando invariantes fail-closed
-///         sobre `MockDcapQuoteVerifier` e `AutomataDcapQuoteVerifierAdapter` com vetores dourados SGX/TDX.
-contract AutomataDcapQuoteVerifierAdapterContractTest is Test {
+///         sobre `MockDcapQuoteVerifier` e o contrato canônico `AutomataDcapQuoteAdapter` com vetores dourados SGX/TDX.
+contract AutomataDcapQuoteAdapterStubContractTest is Test {
     bytes32 internal constant REPORT_DATA_HEAD = keccak256("arkhe-dcap-report-data-head-v1");
     bytes32 internal constant SGX_MR_ENCLAVE = keccak256("arkhe-sgx-mrenclave-v1");
     bytes32 internal constant SGX_MR_SIGNER = keccak256("arkhe-sgx-mrsigner-v1");
     bytes32 internal constant TCB_UP_TO_DATE = keccak256("UpToDate");
-    bytes32 internal constant TCB_SW_HARDENING = keccak256("SwHardeningNeeded");
+    bytes32 internal constant TCB_SW_HARDENING = keccak256("SWHardeningNeeded");
     bytes32 internal constant TCB_REVOKED = keccak256("Revoked");
     bytes internal constant SAMPLE_QUOTE = hex"03000200000000000102030405060708";
 
@@ -478,8 +477,8 @@ contract AutomataDcapQuoteVerifierAdapterContractTest is Test {
         output = new bytes(13 + 584);
         output[0] = 0x00;
         output[1] = 0x04; // Quote V4
-        // teeType = 0x00000081 (TDX)
-        output[5] = 0x81;
+        // teeType = 0x81000000 (TDX canônico)
+        output[2] = 0x81;
         output[6] = bytes1(tcbStatus);
         output[7] = 0x50;
         output[8] = 0x80;
@@ -585,21 +584,25 @@ contract AutomataDcapQuoteVerifierAdapterContractTest is Test {
     }
 
     function test_automata_adapter_constructor_rejects_zero_address() public {
-        vm.expectRevert(AutomataDcapQuoteVerifierAdapter.ZeroAddress.selector);
-        new AutomataDcapQuoteVerifierAdapter(address(0));
+        vm.expectRevert(AutomataDcapQuoteAdapter.ZeroAddress.selector);
+        new AutomataDcapQuoteAdapter(address(this), address(0), address(0), 0, false);
+
+        vm.expectRevert(AutomataDcapQuoteAdapter.ZeroAddress.selector);
+        new AutomataDcapQuoteAdapter(address(0), address(0x1234), address(0), 0, false);
     }
 
     function test_automata_adapter_sgx_v3_and_v4_golden_vectors_and_1bit_mutations() public {
         bytes memory sgxV3Output = _buildSgxVerifiedOutput(3, 0, SGX_MR_ENCLAVE, SGX_MR_SIGNER, REPORT_DATA_HEAD);
         StubAutomataDcapAttestation automata = new StubAutomataDcapAttestation(true, sgxV3Output);
-        AutomataDcapQuoteVerifierAdapter adapter = new AutomataDcapQuoteVerifierAdapter(address(automata));
+        AutomataDcapQuoteAdapter adapter =
+            new AutomataDcapQuoteAdapter(address(this), address(automata), address(0), 0, false);
 
         _assertRejectsEmptyQuote(adapter);
         _assertRejectsZeroExpectedFields(adapter, SAMPLE_QUOTE);
         _assertAcceptsValidQuote(adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, SGX_MR_ENCLAVE, SGX_MR_SIGNER, TCB_UP_TO_DATE);
         _assertRejects1BitMutations(adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, SGX_MR_ENCLAVE, SGX_MR_SIGNER);
 
-        // SGX V4 com SwHardeningNeeded (status 1) e Revoked (status 6).
+        // SGX V4 com SWHardeningNeeded (status 1) e Revoked (status 6).
         bytes memory sgxV4Sw = _buildSgxVerifiedOutput(4, 1, SGX_MR_ENCLAVE, SGX_MR_SIGNER, REPORT_DATA_HEAD);
         automata.setResponse(true, sgxV4Sw, false);
         _assertAcceptsValidQuote(
@@ -638,7 +641,8 @@ contract AutomataDcapQuoteVerifierAdapterContractTest is Test {
 
         bytes memory tdxOutput = _buildTdxVerifiedOutput(0, mrTd48, mrSignerSeam48, REPORT_DATA_HEAD);
         StubAutomataDcapAttestation automata = new StubAutomataDcapAttestation(true, tdxOutput);
-        AutomataDcapQuoteVerifierAdapter adapter = new AutomataDcapQuoteVerifierAdapter(address(automata));
+        AutomataDcapQuoteAdapter adapter =
+            new AutomataDcapQuoteAdapter(address(this), address(automata), address(0), 0, false);
 
         _assertAcceptsValidQuote(
             adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, expectedMrTdDigest, expectedMrSignerSeamDigest, TCB_UP_TO_DATE
