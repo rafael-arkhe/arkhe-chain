@@ -26,6 +26,7 @@ async fn postgres_admissions_use_database_time_and_module_id() {
                 confidence_bps: None,
                 uncertainty_note: None,
                 execution_id: id.into(),
+                formal_invariant_proof: None,
             })
             .await
             .unwrap();

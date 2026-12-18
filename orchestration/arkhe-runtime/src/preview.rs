@@ -133,6 +133,7 @@ impl PreviewRequest {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: self.review.operation_id.to_hex(),
+            formal_invariant_proof: None,
         }
     }
     /// Context is deterministic and contains no caller-selected admission aliases.

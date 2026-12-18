@@ -69,9 +69,17 @@ try {
   await page.getByRole('heading', { name: 'O primeiro registro começa aqui' }).waitFor();
   await screenshot(page, 'enterprise-empty-desktop');
   const initialState = await (await context.request.get(`${origin}/api/enterprise`)).json();
-  assert.equal(initialState.profile, null); assert.equal(initialState.registryConfigured, false);
+  assert.equal(initialState.profile, null);
+  assert.equal(initialState.registryConfigured, false);
+  assert.equal(initialState.onboardingReadiness.canCommit, false);
+  assert.equal(initialState.onboardingReadiness.mode, 'preview_only');
+  assert.deepEqual(
+    initialState.onboardingReadiness.blockers.map(item => item.code),
+    ['serpro_unconfigured', 'gateway_unconfigured', 'custody_unconfigured'],
+  );
   assert.equal(initialState.sectors.length, 13);
-  report.checks.push('UI login and authenticated Enterprise navigation; real empty database; 12 sectors plus generic');
+  await page.getByText('Arkhe Enterprise · Evidência verificável · A visualização se adapta ao seu perfil.', { exact: true }).waitFor();
+  report.checks.push('UI login and authenticated Enterprise navigation; real empty database; onboardingReadiness contract exposed; 12 sectors plus generic');
 
   const authorContext = await browser.newContext({ baseURL: origin });
   const author = credentials.find(item => item.email.startsWith('author@'));
@@ -101,12 +109,13 @@ try {
   report.checks.push('Department preferences persist and persona switch renders executive view');
 
   await page.goto(`${origin}/enterprise/onboarding`);
+  await page.getByRole('heading', { name: 'Confirmação da organização indisponível neste servidor', exact: true }).waitFor();
+  await page.getByText('Consulta cadastral Receita Federal (Serpro)', { exact: true }).waitFor();
+  await page.getByText('Verificação ICP-Brasil (arkhe-pix-gateway)', { exact: true }).waitFor();
+  await page.getByText('Carimbo do tempo RFC 3161 (arkhe-custody)', { exact: true }).waitFor();
+  await screenshot(page, 'enterprise-onboarding-preflight-desktop');
+  await page.getByRole('button', { name: 'Continuar em modo de pré-visualização', exact: true }).click();
   await page.getByLabel('Razão social', { exact: true }).waitFor();
-  const readinessBanner = page.getByRole('status', { name: 'Prontidão do servidor para confirmação' });
-  await readinessBanner.getByText('Modo somente pré-visualização', { exact: true }).waitFor();
-  await readinessBanner.getByText('Serpro', { exact: false }).waitFor();
-  await readinessBanner.getByText('arkhe-pix-gateway', { exact: false }).waitFor();
-  await readinessBanner.getByText('arkhe-custody', { exact: false }).waitFor();
   await screenshot(page, 'enterprise-onboarding-desktop');
   await page.getByLabel('Razão social', { exact: true }).fill('Empresa de teste');
   await page.getByLabel('CNPJ numérico ou alfanumérico', { exact: true }).fill('12.abc.345/01de-35');
@@ -120,38 +129,43 @@ try {
   await page.getByRole('button', { name: 'Continuar', exact: true }).click();
   await page.getByRole('button', { name: 'Gerar preview', exact: true }).click();
   await page.getByText('CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256)', { exact: true }).waitFor();
+  await page.getByText('Requisitos pendentes para confirmar', { exact: true }).waitFor();
   await page.getByText('A verificação de representação ICP-Brasil está indisponível', { exact: false }).waitFor();
   await page.getByRole('checkbox', { name: /Revisei o preview/ }).check();
-  const confirmButton = page.getByRole('button', { name: 'Confirmar perfil', exact: true });
-  assert.equal(await confirmButton.isDisabled(), true, 'Confirmar perfil must stay disabled when server prerequisites are missing');
+  assert.equal(await page.getByRole('button', { name: 'Confirmar perfil', exact: true }).isDisabled(), true);
   await screenshot(page, 'enterprise-onboarding-blocked-commit');
-  const pendingState = await (await context.request.get(`${origin}/api/enterprise`)).json();
-  assert.ok(pendingState.pendingPreview?.previewHash, 'Server must hold an active preview before direct commit guard check');
-  const blockedCommit = await context.request.post('/api/enterprise/commit', {
+  const bodyText = await page.locator('body').innerText();
+  for (const forbidden of ['ADR-010', 'ADR-008', 'CATÁLOGO NÃO ASSINADO', 'O commit']) {
+    assert.equal(bodyText.includes(forbidden), false, `Forbidden internal jargon visible: ${forbidden}`);
+  }
+  const previewState = await (await context.request.get(`${origin}/api/enterprise`)).json();
+  assert.ok(previewState.pendingPreview?.previewHash, 'Expected server pendingPreview hash for direct API 503 verification');
+  const directCommit = await context.request.post(`${origin}/api/enterprise/commit`, {
     headers: { Origin: origin },
-    data: { previewHash: pendingState.pendingPreview.previewHash, representationId: '', confirm: true },
+    data: { previewHash: previewState.pendingPreview.previewHash, confirm: true },
   });
-  assert.equal(blockedCommit.status(), 503);
+  assert.equal(directCommit.status(), 503);
   assert.equal((await (await context.request.get(`${origin}/api/enterprise`)).json()).profile, null);
-  report.checks.push('Step 0 surfaces preview-only readiness banner; plain pt-BR preview heading renders; Step 5 keeps Confirmar perfil disabled; direct API commit returns HTTP 503 and leaves profile empty');
-  report.expectedApiFailures.push('POST enterprise/commit 503: server prerequisites not configured');
+  report.checks.push('Preflight gate blocks unready onboarding until preview-only opt-in; Step 5 keeps Confirmar perfil disabled with inline blockers; direct API commit fails closed with HTTP 503');
+  report.expectedApiFailures.push('POST enterprise/commit 503: server services not configured');
 
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [path, heading, name] of [
     ['/enterprise', 'Visão de governança', 'enterprise-mobile'],
     ['/enterprise/perfis', 'Meus departamentos', 'enterprise-perfis-mobile'],
-    ['/enterprise/onboarding', 'Um ambiente que fala sua linguagem.', 'enterprise-onboarding-mobile'],
+    ['/enterprise/onboarding', 'Confirmação da organização indisponível neste servidor', 'enterprise-onboarding-mobile'],
   ]) {
     await page.goto(origin + path);
     await page.getByRole('heading', { name: heading, exact: true }).waitFor();
     await screenshot(page, name);
   }
+  await page.getByRole('button', { name: 'Continuar em modo de pré-visualização', exact: true }).click();
   await page.getByLabel('Razão social', { exact: true }).fill('Empresa de teste');
   await page.getByLabel('CNPJ numérico ou alfanumérico', { exact: true }).fill('12.abc.345/01de-35');
   await page.getByLabel('CNAE principal', { exact: true }).fill('9999-9/99');
   await page.getByRole('button', { name: 'Continuar', exact: true }).click();
   await page.getByRole('button', { name: 'Usar sugestão: Genérico / Não classificado' }).waitFor();
-  report.checks.push('Mobile routes render without horizontal page overflow; unknown CNAE suggests generic');
+  report.checks.push('Mobile routes render preflight gate and wizard without horizontal page overflow; unknown CNAE suggests generic');
 
   await page.route('**/api/enterprise', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Indisponibilidade simulada para testar a interface.' }) }));
   await page.goto(`${origin}/enterprise`);

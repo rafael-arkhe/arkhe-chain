@@ -89,6 +89,7 @@ pub fn fixture(now: i64) -> (PreviewRequest, PreviewTrust, Baseline) {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: intent.operation_id().to_hex(),
+        formal_invariant_proof: None,
     };
     let review = HumanReviewRecord {
         requested_by: intent.requested_by.clone(),

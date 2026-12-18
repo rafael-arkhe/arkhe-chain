@@ -448,6 +448,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
@@ -467,6 +468,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-publish-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&analysis_worker)
@@ -512,6 +514,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-review-exec-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&human_attestation)
@@ -973,6 +976,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: Some(calibration_service.clone()),
         cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),

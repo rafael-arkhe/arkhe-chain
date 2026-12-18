@@ -50,6 +50,7 @@ fn package(
         confidence_bps: None,
         uncertainty_note: Some("Captured RPC transfer; SYNTHETIC invoice and off-chain reference; no authentic obligation or source consensus proof".into()),
         execution_id: target.to_hex(),
+        formal_invariant_proof: None,
     };
     let record = Record {
         intent,

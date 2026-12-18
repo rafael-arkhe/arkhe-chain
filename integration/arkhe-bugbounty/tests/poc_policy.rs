@@ -82,6 +82,7 @@ fn worker(p: &ResolvedPocPolicy, i: &WorkIntent, m: &PocMeasurement) -> WorkerEx
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: i.operation_id().to_hex(),
+        formal_invariant_proof: None,
     }
 }
 fn context(i: &mut WorkIntent, p: &ResolvedPocPolicy, w: &WorkerExecutionRecord) {

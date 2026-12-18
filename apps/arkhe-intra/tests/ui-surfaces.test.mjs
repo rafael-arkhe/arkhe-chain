@@ -216,6 +216,79 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
   assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
 });
 
+test('Faturamento: QueryPanelState, reconciliação refresh=true, gráfico mensal SVG, alertas e barra de cota', () => {
+  // 1. Remoção de faturamento.css órfão e importação única de ./auditoria.css em layout.tsx
+  assert.equal(
+    existsSync(join(root, 'app/faturamento/faturamento.css')),
+    false,
+    'apps/arkhe-intra/app/faturamento/faturamento.css órfão deve permanecer removido',
+  );
+  const layoutSrc = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.equal(
+    (layoutSrc.match(/import\s+['"]\.\/auditoria\.css['"]/g) || []).length,
+    1,
+    'app/layout.tsx deve importar ./auditoria.css exatamente uma vez',
+  );
+
+  // 2. Componente compartilhado QueryPanelState em components/ui.tsx
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.ok(uiSrc.includes('export interface QueryPanelStateProps'), 'components/ui.tsx deve exportar QueryPanelStateProps');
+  assert.ok(uiSrc.includes('export function QueryPanelState'), 'components/ui.tsx deve exportar QueryPanelState');
+  assert.ok(uiSrc.includes('<LoadingCards />'), 'QueryPanelState deve renderizar LoadingCards quando pendente');
+  assert.ok(uiSrc.includes('<Notice error>'), 'QueryPanelState deve renderizar Notice error em caso de falha');
+  assert.ok(uiSrc.includes('Tentar novamente'), 'QueryPanelState deve oferecer botão Tentar novamente em pt-BR');
+
+  // 3. Contratos da página /faturamento
+  const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+  assert.ok(billingPage.includes('QueryPanelState'), '/faturamento deve importar e usar QueryPanelState');
+  assert.ok(
+    (billingPage.match(/<QueryPanelState\b/g) || []).length >= 4,
+    '/faturamento deve envolver cota, gráfico, faturas e alertas em QueryPanelState',
+  );
+  assert.ok(
+    billingPage.includes('granularity=${apiGranularity}'),
+    '/faturamento deve repassar granularity na consulta de uso e na reconciliação',
+  );
+  assert.ok(
+    billingPage.includes('&refresh=true'),
+    'handleReconcileNow deve enviar refresh=true ao BFF',
+  );
+  assert.equal(
+    billingPage.includes('refresh=1'),
+    false,
+    'handleReconcileNow não deve enviar refresh=1',
+  );
+  assert.ok(
+    billingPage.includes('setReconcileError(') && billingPage.includes('{reconcileError ? <Notice error>{reconcileError}</Notice> : null}'),
+    'handleReconcileNow deve capturar erros e exibir Notice de erro inline',
+  );
+  assert.ok(
+    billingPage.includes('!alertsQuery.isSuccess') && billingPage.includes('clearAll: alertRows.length === 0 && confirmClearAlerts'),
+    'formulário de alertas deve bloquear envio antes de alertsQuery.isSuccess resolver e encaminhar clearAll explícito',
+  );
+
+  // 4. UsageChart sem fatia de 3 pontos, rótulos YYYY-MM e segmentos SVG iniciando com M
+  assert.equal(
+    billingPage.includes('Math.floor(series.length / 2)'),
+    false,
+    'UsageChart não deve fatiar a série mensal para três pontos',
+  );
+  assert.ok(
+    billingPage.includes("if (parts.length === 2) return formatPeriodLabel(isoDate);"),
+    'formatShortDate deve formatar períodos YYYY-MM usando formatPeriodLabel',
+  );
+  assert.ok(
+    billingPage.includes('buildStripePath(plotted, xFor, yFor)'),
+    'UsageChart deve montar stripePath via buildStripePath iniciando cada segmento contíguo não-nulo com M',
+  );
+
+  // 5. Normalização da barra de progresso em excesso contra Math.max(100, rawPct)
+  assert.ok(
+    billingPage.includes('computeQuotaBarSegments(rawPct)'),
+    '/faturamento deve normalizar segmentos da barra de cota via computeQuotaBarSegments',
+  );
+});
+
 test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessible controls, and no orphan .card classes', () => {
   const comparatorSrc = readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8');
   const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');

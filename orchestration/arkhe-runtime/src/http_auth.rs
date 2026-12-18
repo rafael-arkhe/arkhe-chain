@@ -1,9 +1,10 @@
-//! Autenticação HTTP compartilhada e middleware Axum do `arkhe-runtime`.
+//! Autenticação HTTP compartilhada, cache anti-replay de `jti` e middleware Axum do `arkhe-runtime`.
 //!
 //! Suporta verificação em tempo constante de tokens `Bearer` estáticos (quando
 //! explicitamente habilitados via `allow_static_dev_token`) e verificação de
-//! tokens delegados `v1.` assinados com HMAC-SHA256 (`delegation_key`), injetando
-//! `Extension<AuthenticatedActor>` nas rotas protegidas.
+//! tokens delegados `v1.` assinados com HMAC-SHA256 (`delegation_key`), com
+//! proteção anti-replay de `jti` e injeção de `Extension<AuthenticatedActor>`
+//! nas rotas protegidas.
 
 use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_l10n::Locale;
@@ -13,9 +14,85 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+/// Capacidade padrão máxima de entradas ativas no cache em memória de `jti`.
+pub const DEFAULT_JTI_REPLAY_CACHE_CAPACITY: usize = 16_384;
+
+/// Cache limitado em memória de identificadores `jti` com expiração por TTL para
+/// mitigar ataques de replay de tokens delegados dentro da janela de validade.
+#[derive(Debug)]
+pub struct JtiReplayCache {
+    inner: Mutex<HashMap<String, i64>>,
+    max_entries: usize,
+}
+
+impl Default for JtiReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_JTI_REPLAY_CACHE_CAPACITY)
+    }
+}
+
+impl JtiReplayCache {
+    /// Cria um novo cache anti-replay com teto explícito de entradas.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Verifica se `jti` já foi consumido e, caso inédito, registra-o até `exp_unix`.
+    pub fn check_and_insert(
+        &self,
+        jti: &str,
+        exp_unix: i64,
+        now_unix: i64,
+    ) -> Result<(), &'static str> {
+        let normalized = jti.trim();
+        if normalized.is_empty() {
+            return Err("jti do token delegado não pode ser vazio");
+        }
+        if exp_unix <= now_unix {
+            return Err("token delegado expirado");
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "cache anti-replay de jti indisponível")?;
+        guard.retain(|_, exp| *exp > now_unix);
+        if guard.contains_key(normalized) {
+            return Err("replay de jti detectado dentro da janela de TTL");
+        }
+        if guard.len() >= self.max_entries {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(normalized.to_owned(), exp_unix);
+        Ok(())
+    }
+
+    /// Retorna o número atual de identificadores armazenados no cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Indica se o cache está vazio.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Ator autenticado após validação HMAC delegada (`v1.*`) ou fallback estático de desenvolvimento,
 /// injetado como `Extension<AuthenticatedActor>` pelo middleware Axum.
@@ -59,6 +136,7 @@ pub struct DelegatedAuthPolicy<'a> {
     pub allow_static_dev_token: bool,
     pub static_token: &'a str,
     pub static_actor: &'a str,
+    pub jti_replay_cache: Option<&'a JtiReplayCache>,
 }
 
 /// Política de autenticação HTTP aplicada pelo middleware Axum.
@@ -71,6 +149,7 @@ pub struct HttpAuthConfig {
     pub static_actor: String,
     pub allow_static_dev_token: bool,
     pub delegation_key: Option<Vec<u8>>,
+    pub jti_replay_cache: Arc<JtiReplayCache>,
 }
 
 impl HttpAuthConfig {
@@ -81,6 +160,7 @@ impl HttpAuthConfig {
             static_actor: actor.into(),
             allow_static_dev_token: true,
             delegation_key: None,
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
         }
     }
 }
@@ -160,6 +240,11 @@ pub fn authenticate_delegated_bearer(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        if let Some(cache) = policy.jti_replay_cache {
+            cache
+                .check_and_insert(&claims.jti, claims.exp, now)
+                .map_err(|_| unauthorized())?;
+        }
         let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
@@ -172,7 +257,10 @@ pub fn authenticate_delegated_bearer(
     if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
         return Ok(AuthenticatedActor {
             actor: policy.static_actor.to_string(),
-            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            scopes: vec![
+                arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+                arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            ],
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),
         });
@@ -194,6 +282,7 @@ pub fn authenticate_headers(
             allow_static_dev_token: config.allow_static_dev_token,
             static_token: &config.static_token,
             static_actor: &config.static_actor,
+            jti_replay_cache: Some(&config.jti_replay_cache),
         },
         locale,
     )
@@ -220,7 +309,7 @@ pub async fn auth_middleware(
 mod tests {
     use super::{
         auth_middleware, authenticate_headers, verify_bearer_token, AuthenticatedActor,
-        HttpAuthConfig,
+        HttpAuthConfig, JtiReplayCache,
     };
     use arkhe_l10n::Locale;
     use axum::{
@@ -290,6 +379,32 @@ mod tests {
     }
 
     #[test]
+    fn jti_replay_cache_rejects_replay_evicts_expired_and_enforces_capacity() {
+        let cache = JtiReplayCache::new(2);
+        let now = 1_700_000_000;
+
+        assert!(cache.check_and_insert("jti-1", now + 60, now).is_ok());
+        assert!(
+            cache.check_and_insert("jti-1", now + 60, now + 10).is_err(),
+            "replay do mesmo jti antes de exp deve ser rejeitado"
+        );
+        assert!(
+            cache.check_and_insert("   ", now + 60, now).is_err(),
+            "jti vazio deve ser rejeitado"
+        );
+
+        // Após a expiração de jti-1, entradas expiradas são removidas e o cache aceita novos itens
+        assert!(cache.check_and_insert("jti-2", now + 120, now + 61).is_ok());
+        assert_eq!(cache.len(), 1);
+
+        // Teto de capacidade = 2 impede crescimento ilimitado de memória
+        assert!(cache.check_and_insert("jti-3", now + 130, now + 62).is_ok());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.check_and_insert("jti-4", now + 140, now + 63).is_ok());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
     fn delegated_auth_accepts_valid_hmac_and_rejects_static_when_disabled() {
         use super::{authenticate_delegated_bearer, DelegatedAuthPolicy};
         use arkhe_l10n::Locale;
@@ -317,6 +432,7 @@ mod tests {
             allow_static_dev_token: false,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
+            jti_replay_cache: None,
         };
         let actor = authenticate_delegated_bearer(
             &headers_with_auth(&format!("Bearer {token}")),
@@ -343,6 +459,7 @@ mod tests {
             allow_static_dev_token: false,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
+            jti_replay_cache: None,
         };
         assert!(authenticate_delegated_bearer(
             &headers_with_auth(&format!("Bearer {token}")),
@@ -357,6 +474,7 @@ mod tests {
             allow_static_dev_token: true,
             static_token: "static-dev-token",
             static_actor: "dev-actor",
+            jti_replay_cache: None,
         };
         let dev_actor = authenticate_delegated_bearer(
             &headers_with_auth("Bearer static-dev-token"),
@@ -375,6 +493,7 @@ mod tests {
             static_actor: "dev-actor".into(),
             allow_static_dev_token: false,
             delegation_key: Some(delegation_key.clone()),
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
         });
 
         let app = Router::new()
@@ -443,8 +562,21 @@ mod tests {
             .require_scope("evidence:read", Locale::PtBr)
             .is_ok());
 
-        // 5. require_scope rejeita escopo ausente com 403 INSUFFICIENT_SCOPE
-        let v1_headers = headers_with_auth(&format!("Bearer {token}"));
+        // 5. Replay do mesmo jti é rejeitado com 401 AUTH_REQUIRED e novo jti valida require_scope
+        let replay_headers = headers_with_auth(&format!("Bearer {token}"));
+        let replay_err = authenticate_headers(&replay_headers, &config, Locale::PtBr)
+            .expect_err("replay do mesmo jti deve ser rejeitado");
+        assert_eq!(replay_err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(replay_err.code, "AUTH_REQUIRED");
+
+        let fresh_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            jti: "jti-middleware-43".into(),
+            ..claims
+        };
+        let fresh_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&fresh_claims, &delegation_key)
+                .unwrap();
+        let v1_headers = headers_with_auth(&format!("Bearer {fresh_token}"));
         let delegated_auth = authenticate_headers(&v1_headers, &config, Locale::PtBr)
             .expect("valid v1 delegated token must authenticate");
         assert!(delegated_auth

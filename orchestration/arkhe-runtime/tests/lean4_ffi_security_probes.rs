@@ -400,6 +400,7 @@ fn routed_fixture() -> (
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "probe11-exec-1".into(),
+        formal_invariant_proof: None,
     };
     let worker_hash = worker.digest();
     let route = ReviewDecision {
@@ -450,6 +451,7 @@ fn routed_fixture() -> (
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "probe11-human-1".into(),
+        formal_invariant_proof: None,
     };
     let human_hash = human_att.digest();
     context.push(ContextEntry {

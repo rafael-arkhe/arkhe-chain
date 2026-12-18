@@ -131,6 +131,7 @@ pub struct TaskRouterConfig {
     pub safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
     pub allow_static_dev_token: bool,
     pub delegation_key: Option<Vec<u8>>,
+    pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
 }
 
 impl Default for TaskRouterConfig {
@@ -143,6 +144,7 @@ impl Default for TaskRouterConfig {
             safety_plane_client: None,
             allow_static_dev_token: true,
             delegation_key: None,
+            jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
         }
     }
 }
@@ -167,6 +169,7 @@ where
         static_actor: endpoint.actor.clone(),
         allow_static_dev_token: config.allow_static_dev_token,
         delegation_key: config.delegation_key,
+        jti_replay_cache: config.jti_replay_cache,
     });
     Router::new()
         .route("/v1/tasks", post(propose))
