@@ -250,6 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?;
     let (quarantine_shutdown_tx, quarantine_shutdown_rx) = tokio::sync::watch::channel(false);
     let quarantine_server = if let Some(ref coord) = federation {
+        let prewarm = coord.prewarm_hub_clients().await;
         let spawned = coord
             .spawn_quarantine_grpc_server(quarantine_shutdown_rx)
             .await
@@ -264,6 +265,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(
             tenant = %tenant_id,
             audit_path = ?coord.config().correlated_audit_path,
+            total_endpoints = prewarm.total_endpoints,
+            warmed_endpoints = prewarm.warmed_endpoints,
+            failed_endpoints = prewarm.failed_endpoints.len(),
             "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit and FleetEmergentEffectAggregator"
         );
         spawned
