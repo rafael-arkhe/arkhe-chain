@@ -74,12 +74,32 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Identidade de certificado cliente X.509 verificada criptograficamente pelo handshake TLS.
+///
+/// Construída exclusivamente pelo aceitador TLS nativo do crate, nunca a partir
+/// de cabeçalhos HTTP enviados pelo cliente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedClientIdentity {
+    subject: String,
+}
+
+impl VerifiedClientIdentity {
+    pub(crate) fn from_verified_subject(subject: String) -> Self {
+        Self { subject }
+    }
+
+    /// Retorna o Distinguished Name (DN) do sujeito verificado no certificado cliente.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+}
+
 /// Política de autenticação do gateway (fail-closed).
 #[derive(Debug, Clone)]
 pub struct GatewayAuth {
     /// Tokens Bearer válidos (comparação em tempo constante).
     pub bearer_tokens: Vec<String>,
-    /// Lista opcional de DNs de certificado cliente mTLS aceitos (via proxy TLS reverso confiável).
+    /// Lista opcional de DNs de certificado cliente mTLS aceitos (TLS nativo ou proxy reverso confiável com HMAC).
     pub allowed_mtls_subjects: Vec<String>,
     /// Lista explícita de endereços IP de proxies reversos confiáveis autorizados a encaminhar cabeçalhos mTLS.
     pub trusted_proxy_ips: Vec<IpAddr>,
@@ -88,14 +108,17 @@ pub struct GatewayAuth {
 }
 
 impl GatewayAuth {
-    /// Autentica uma requisição por token Bearer ou por asserção mTLS de proxy reverso confiável.
+    /// Autentica uma requisição por token Bearer, identidade mTLS verificada pelo transporte TLS
+    /// nativo ou asserção mTLS de proxy reverso confiável com HMAC-SHA256.
     ///
-    /// Falha fechado caso `allowed_mtls_subjects` seja verificado sem `peer_ip` confiável e
-    /// cabeçalhos HMAC-SHA256 válidos (`x-arkhe-proxy-sig` + `x-arkhe-proxy-ts`).
+    /// Falha fechado caso `allowed_mtls_subjects` seja verificado sem `VerifiedClientIdentity`
+    /// do handshake TLS e sem `peer_ip` confiável + cabeçalhos HMAC-SHA256 válidos
+    /// (`x-arkhe-proxy-sig` + `x-arkhe-proxy-ts`).
     pub fn authenticate(
         &self,
         peer_ip: Option<IpAddr>,
         headers: &HeaderMap,
+        client_identity: Option<&VerifiedClientIdentity>,
     ) -> Result<(), GatewayError> {
         if self.bearer_tokens.is_empty() && self.allowed_mtls_subjects.is_empty() {
             return Err(GatewayError::Unauthorized(
@@ -119,12 +142,24 @@ impl GatewayAuth {
         }
 
         if !self.allowed_mtls_subjects.is_empty() {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if self.verify_trusted_proxy_mtls(peer_ip, headers, now_secs) {
-                return Ok(());
+            if let Some(identity) = client_identity {
+                let subject_bytes = identity.subject().as_bytes();
+                let matched = self.allowed_mtls_subjects.iter().any(|allowed| {
+                    let allowed_bytes = allowed.as_bytes();
+                    allowed_bytes.len() == subject_bytes.len()
+                        && bool::from(allowed_bytes.ct_eq(subject_bytes))
+                });
+                if matched {
+                    return Ok(());
+                }
+            } else {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if self.verify_trusted_proxy_mtls(peer_ip, headers, now_secs) {
+                    return Ok(());
+                }
             }
         }
 
@@ -242,7 +277,10 @@ async fn handle_anchor(
     let peer_ip = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    state.auth.authenticate(peer_ip, &headers)?;
+    let client_identity = extensions.get::<VerifiedClientIdentity>();
+    state
+        .auth
+        .authenticate(peer_ip, &headers, client_identity)?;
     let req: AnchorRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let attestation = state.gateway.anchor(req).await?;
@@ -258,7 +296,10 @@ async fn handle_timestamp_and_cosign(
     let peer_ip = extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(addr)| addr.ip());
-    state.auth.authenticate(peer_ip, &headers)?;
+    let client_identity = extensions.get::<VerifiedClientIdentity>();
+    state
+        .auth
+        .authenticate(peer_ip, &headers, client_identity)?;
     let req: CheckpointCosignRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;

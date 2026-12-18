@@ -160,6 +160,77 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
         manifest_errors = vlmc.verify_canonical_agi_kernel(pkg_dir, ROOT, require_manifest=True)
         self.assertEqual(manifest_errors, [], msg="\n".join(manifest_errors))
 
+    def test_transitive_local_import_is_covered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            (pkg_dir / "lakefile.toml").write_text(
+                'name = "demo"\n'
+                'defaultTargets = ["Top"]\n\n'
+                "[[lean_lib]]\n"
+                'name = "Top"\n\n'
+                "[[lean_lib]]\n"
+                'name = "Helper"\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "Helper.lean").write_text("def helper : Nat := 1\n", encoding="utf-8")
+            (pkg_dir / "Top.lean").write_text(
+                "import Helper\ndef top : Nat := helper\n", encoding="utf-8"
+            )
+
+            planned = vlmc.resolve_toml_module_plan(pkg_dir)
+            errors, covered, total = vlmc.verify_package_module_coverage(
+                pkg_dir, pkg_dir, planned_modules=planned
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual((covered, total), (2, 2))
+
+    def test_nested_lake_package_and_dot_lake_are_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            (pkg_dir / ".lake" / "packages" / "dep").mkdir(parents=True)
+            (pkg_dir / "nested").mkdir(parents=True)
+            (pkg_dir / "lakefile.toml").write_text(
+                'name = "demo"\ndefaultTargets = ["MainMod"]\n\n[[lean_lib]]\nname = "MainMod"\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "MainMod.lean").write_text("def mainMod : Nat := 1\n", encoding="utf-8")
+            (pkg_dir / ".lake" / "packages" / "dep" / "Dep.lean").write_text(
+                "def dep : Nat := 0\n", encoding="utf-8"
+            )
+            (pkg_dir / "nested" / "lakefile.toml").write_text('name = "nested"\n', encoding="utf-8")
+            (pkg_dir / "nested" / "Sub.lean").write_text("def sub : Nat := 0\n", encoding="utf-8")
+
+            discovered = vlmc.discover_package_lean_files(pkg_dir)
+            self.assertEqual(discovered, [(pkg_dir / "MainMod.lean").resolve()])
+
+    def test_workflows_wire_coverage_gate_and_expanded_axiom_checks(self) -> None:
+        formal_yml = (ROOT / ".github" / "workflows" / "formal.yml").read_text(encoding="utf-8")
+        monorepo_yml = (ROOT / ".github" / "workflows" / "monorepo-ci.yml").read_text(
+            encoding="utf-8"
+        )
+
+        gate_cmd = (
+            "scripts/verify_lake_module_coverage.py --package . "
+            "--require-lean --require-canonical-manifest"
+        )
+        for workflow_text in (formal_yml, monorepo_yml):
+            self.assertIn(gate_cmd, workflow_text)
+            self.assertLess(workflow_text.index(gate_cmd), workflow_text.index("lake build"))
+            for module_import in (
+                "import Boundary",
+                "import LLM",
+                "import Percolation",
+                "import AGI",
+                "import AGIKernel",
+            ):
+                self.assertIn(module_import, workflow_text)
+            self.assertIn(
+                "#print axioms Boundary.BoundarySystem.cycle_reduces_stress", workflow_text
+            )
+            self.assertIn("#print axioms LLM.contract_embedding_idempotent", workflow_text)
+            self.assertIn("#print axioms Percolation.zeno_measure_step_refinement", workflow_text)
+            self.assertIn("sorryAx", workflow_text)
+
 
 if __name__ == "__main__":
     unittest.main()

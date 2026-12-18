@@ -33,7 +33,7 @@ on:
         default: 20
 
 concurrency:
-  group: reusable-foundry-ci-${{ github.workflow }}-${{ github.ref }}
+  group: reusable-foundry-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.working_directory }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

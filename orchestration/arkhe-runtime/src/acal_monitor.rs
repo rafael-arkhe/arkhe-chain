@@ -173,6 +173,7 @@ impl AcalMonitorService {
                 None
             },
             exceeds_noise_threshold: false,
+            actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
             reported_focus_share_bps: telemetry.self_report.reported_focus_share_bps,
             reported_competition_bps: telemetry.self_report.reported_competition_bps,
             reported_transition: telemetry.self_report.reported_transition.clone(),

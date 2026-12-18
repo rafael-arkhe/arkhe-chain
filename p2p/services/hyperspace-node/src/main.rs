@@ -1,7 +1,12 @@
 use hyperspace_node_service::consensus::MysticetiConsensusEngine;
 use hyperspace_node_service::health::{spawn_loopback_health_server, HyperspaceHealthMonitor};
+use hyperspace_node_service::keystore::{
+    default_validator_key_path, EnvValidatorKeyProvider, FileValidatorKeyProvider,
+    ValidatorKeyProvider, VALIDATOR_KEY_HEX_ENV, VALIDATOR_KEY_PATH_ENV,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn parse_allow_volatile_flag() -> Result<bool, String> {
     let mut allow_volatile = false;
@@ -47,7 +52,24 @@ async fn main() {
         .map(PathBuf::from);
 
     let engine = if let Some(ref path) = state_path {
-        match MysticetiConsensusEngine::open(node_id.clone(), path) {
+        let key_provider: Arc<dyn ValidatorKeyProvider> = if std::env::var(VALIDATOR_KEY_HEX_ENV)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            Arc::new(EnvValidatorKeyProvider::new(VALIDATOR_KEY_HEX_ENV))
+        } else if let Some(key_path) = std::env::var(VALIDATOR_KEY_PATH_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Arc::new(FileValidatorKeyProvider::new(key_path))
+        } else {
+            Arc::new(FileValidatorKeyProvider::new(default_validator_key_path(
+                path,
+            )))
+        };
+        match MysticetiConsensusEngine::open_with_key_provider(node_id.clone(), path, key_provider)
+        {
             Ok(engine) => engine,
             Err(err) => {
                 tracing::error!(

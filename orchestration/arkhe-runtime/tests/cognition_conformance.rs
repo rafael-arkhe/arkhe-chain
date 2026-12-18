@@ -790,6 +790,8 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         separation.coupled_process_confidence_mean_bps
             > separation.lesioned_ast_process_confidence_mean_bps
     );
+    assert!(separation.ast_focus_error_separation.p_value_upper_bound < 0.05);
+    assert!(separation.mean_ast_lesioned_focus_error_bps > separation.mean_coupled_focus_error_bps);
 
     // 2. Controle negativo consumer-failing: um adaptador no-op que ignora lesões DEVE falhar.
     struct NoOpAcalAdapter;
@@ -807,7 +809,8 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
                 effective_noise: telemetry.broadcast_event.noise_level,
                 calibrated_confidence_bps: telemetry.broadcast_event.calibrated_confidence_bps,
                 exceeds_noise_threshold: false,
-                reported_focus_share_bps: telemetry.self_report.reported_focus_share_bps,
+                actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
+                reported_focus_share_bps: telemetry.observation.actual_focus_share_bps,
                 reported_competition_bps: telemetry.self_report.reported_competition_bps,
                 reported_transition: telemetry.self_report.reported_transition.clone(),
                 process_confidence_bps: telemetry.self_report.process_confidence_bps,
@@ -1010,7 +1013,20 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     ));
     assert_eq!(service.snapshot(), initial_snapshot);
 
-    // 4. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + `CONFIRMADO`).
+    // 4. Rejeita `effective_noise` NaN sem mutar estado.
+    let mut bad_noise = make_payload(
+        ACAL_IPC_SCHEMA_VERSION,
+        AcalProvenance::InMemorySimulation,
+        AcalTauLabel::Derivado,
+    );
+    bad_noise.broadcast_event.effective_noise = f64::NAN;
+    let noise_err = service
+        .ingest_acal_telemetry(&bad_noise)
+        .expect_err("effective_noise NaN deve ser rejeitado");
+    assert!(matches!(noise_err, AcalSchemaError::MalformedField(_)));
+    assert_eq!(service.snapshot(), initial_snapshot);
+
+    // 5. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + `CONFIRMADO`).
     let attested_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {

@@ -316,6 +316,8 @@ pub struct AcalBridgeIngestReport {
     pub effective_noise: f64,
     pub calibrated_confidence_bps: Option<u16>,
     pub exceeds_noise_threshold: bool,
+    #[serde(default)]
+    pub actual_focus_share_bps: u16,
     pub reported_focus_share_bps: u16,
     pub reported_competition_bps: u16,
     pub reported_transition: String,

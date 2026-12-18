@@ -84,7 +84,7 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("relógio do sistema após UNIX_EPOCH")
         .as_secs();
     let afir_kp = MlDsa65KeyPair::generate();
     let afir_pubkey = afir_kp.public.clone();

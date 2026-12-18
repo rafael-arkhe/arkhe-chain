@@ -53,8 +53,8 @@ async fn send_http(
         .unwrap()
         .parse()
         .unwrap();
-    let json_val: Value = serde_json::from_str(body_str.trim())
-        .unwrap_or_else(|_| json!({ "raw": body_str.trim() }));
+    let json_val: Value =
+        serde_json::from_str(body_str.trim()).unwrap_or_else(|_| json!({ "raw": body_str.trim() }));
     (status, json_val)
 }
 
@@ -66,9 +66,7 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         serde_json::from_str(include_str!("../../../fixtures/gate0/trust.json")).unwrap();
 
     let mut other_trust = fixture_trust.clone();
-    other_trust
-        .keys
-        .insert("flow".to_string(), "ff".repeat(32));
+    other_trust.keys.insert("flow".to_string(), "ff".repeat(32));
 
     let mut tenants = BTreeMap::new();
     tenants.insert("gate0".to_string(), vec![fixture_trust.clone()]);
@@ -99,7 +97,8 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
-        pqc_envelope: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
     };
 
     // 1. Tenant não corresponde ao tenant do recibo de admissão
@@ -119,9 +118,13 @@ fn judge_with_rosters_emits_pt_br_multi_tenant_notes() {
     // 2. Roster divergente para o tenant registrado ('gate0')
     let v_mismatch = judge_with_rosters(&make_req(Some("gate0"), other_trust), Some(&rosters));
     assert!(
-        v_mismatch.notes.iter().any(|n| (n.contains("lista de confiança")
-            || n.contains("catálogo de confiança"))
-            && n.contains("tenant 'gate0'")),
+        v_mismatch
+            .notes
+            .iter()
+            .any(
+                |n| (n.contains("lista de confiança") || n.contains("catálogo de confiança"))
+                    && n.contains("tenant 'gate0'")
+            ),
         "esperado nota pt-BR de divergência de lista de confiança, obtido: {:?}",
         v_mismatch.notes
     );
@@ -277,7 +280,9 @@ async fn verify_http_and_cloud_endpoints_return_pt_br_errors() {
     assert_eq!(status, 501, "body={body}");
     let err = body["error"].as_str().unwrap_or("");
     assert!(
-        err.contains("revogação") || err.contains("não está habilitada") || err.contains("configurad"),
+        err.contains("revogação")
+            || err.contains("não está habilitada")
+            || err.contains("configurad"),
         "esperado erro 501 pt-BR em /v1/auth/revoke, obtido: {body}"
     );
 }
