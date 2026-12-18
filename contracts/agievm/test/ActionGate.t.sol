@@ -9,7 +9,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
-import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -54,8 +54,17 @@ contract RevertingOpenACVerifier is IOpenACVerifier {
     }
 }
 
-contract ApprovingProofSchemeStub is IProofSchemeVerifier {
+contract ApprovingProofSchemeStub is IBoundProofSchemeVerifier {
     function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    function verifyBoundProofEnvelope(bytes32, bytes32, bytes32, bytes calldata, bytes32[] calldata)
         external
         pure
         override
@@ -65,8 +74,17 @@ contract ApprovingProofSchemeStub is IProofSchemeVerifier {
     }
 }
 
-contract AlwaysValidProofVerifier is IProofSchemeVerifier {
+contract AlwaysValidProofVerifier is IBoundProofSchemeVerifier {
     function verifyProofEnvelope(bytes32, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
+        return (true, ReasonCodes.APPROVED);
+    }
+
+    function verifyBoundProofEnvelope(bytes32, bytes32, bytes32, bytes calldata, bytes32[] calldata)
         external
         pure
         override
@@ -826,6 +844,7 @@ contract ActionGateTest is Test {
         bytes memory proofEnvelope = abi.encode(bytes32(uint256(1)));
         bytes32[] memory proofInputs = new bytes32[](1);
         proofInputs[0] = bytes32(uint256(1));
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, proofInputs));
         uint64 nowTs = uint64(block.timestamp);
 
         ActionGate.ActionRequestV2 memory v2Req;
@@ -849,7 +868,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             sampleQuote
@@ -869,9 +888,8 @@ contract ActionGateTest is Test {
         tee.setDcapQuoteVerifier(address(mockDcap), true);
 
         {
-            bytes32 rdLegacy = tee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, keccak256(proofEnvelope)
-            );
+            bytes32 rdLegacy =
+                tee.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, proofDigest);
             bytes32 legacyDigest = tee.computeAttestationDigest(mrEnclave, rdLegacy, nowTs);
             (uint8 lv, bytes32 lr, bytes32 ls) = vm.sign(attestorPk, legacyDigest);
             v2Req.teeAttestation = abi.encode(mrEnclave, rdLegacy, nowTs, abi.encodePacked(lr, ls, lv));
@@ -890,7 +908,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             ""
@@ -908,7 +926,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbRevoked,
             sampleQuote
@@ -926,7 +944,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             sampleQuote

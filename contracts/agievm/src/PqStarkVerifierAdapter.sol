@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title PqStarkVerifierAdapter
 /// @notice Verificador STARK pós-quântico baseado em hash (`PROOF_SCHEME_PQ_STARK_HASH`) atrás da
-///         interface `IProofSchemeVerifier`.
+///         interface `IBoundProofSchemeVerifier`.
 /// @dev Executa verificação algébrica completa sobre o corpo primo Stark de 251 bits
 ///      (`p = 2^251 + 17 * 2^192 + 1`):
 ///      1. Compromissos Merkle do trace de execução (`traceRoot`) e do polinômio de composição (`compRoot`).
@@ -14,7 +14,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      3. Verificação out-of-domain (OOD) de `T(z)`, `T(omega * z)` e `H(z)` sob Fiat-Shamir.
 ///      4. Composição DEEP e múltiplas rodadas de dobramento FRI (`friRoots`) até o polinômio final.
 ///      Suporta delegação opcional sob governança para um verificador externo (ex.: Arbitrum Stylus).
-contract PqStarkVerifierAdapter is IProofSchemeVerifier {
+contract PqStarkVerifierAdapter is IBoundProofSchemeVerifier {
     bytes32 public constant PQ_STARK_DOMAIN = keccak256("ARKHE-PQ-STARK-HASH-V1");
 
     /// @notice Corpo primo Stark de 251 bits: p = 2^251 + 17 * 2^192 + 1 (subgrupo suave 2^192).
@@ -139,6 +139,34 @@ contract PqStarkVerifierAdapter is IProofSchemeVerifier {
         external
         view
         override
+        returns (bool valid, bytes32 reasonCode)
+    {
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    /// @inheritdoc IBoundProofSchemeVerifier
+    function verifyBoundProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 modelId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (
+            publicInputs.length != 2 || uint256(publicInputs[0]) != uint256(actionDigest) % STARK_P
+                || uint256(publicInputs[1]) != uint256(modelId) % STARK_P
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    function _verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        internal
+        view
         returns (bool valid, bytes32 reasonCode)
     {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {

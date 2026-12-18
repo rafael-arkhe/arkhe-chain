@@ -156,6 +156,50 @@
           "type": "bytes32"
         },
         {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "proofEnvelope",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32[]",
+          "name": "publicInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "name": "verifyBoundProofEnvelope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "valid",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "bytes",
           "name": "proofEnvelope",
           "type": "bytes"
@@ -201,7 +245,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
+  "abi_sha256": "d1e70ecb8b2bab19799020dc1ea450075d90008da7e394009cf14f7ec75083c2",
   "contract": "Bls12381VerifierAdapter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

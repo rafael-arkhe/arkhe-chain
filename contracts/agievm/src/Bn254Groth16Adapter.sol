@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 interface IGroth16Verifier {
@@ -14,9 +14,13 @@ interface IGroth16Verifier {
 }
 
 /// @title Bn254Groth16Adapter
-/// @notice Adaptador plugável `IProofSchemeVerifier` para o verificador Groth16 BN254 transicional
+/// @notice Adaptador plugável `IBoundProofSchemeVerifier` para o verificador Groth16 BN254 transicional
 ///         (Juno v30/v31, ~187k gas) sob o identificador `PROOF_SCHEME_BN254_GROTH16`.
-contract Bn254Groth16Adapter is IProofSchemeVerifier {
+contract Bn254Groth16Adapter is IBoundProofSchemeVerifier {
+    /// @notice Ordem do subgrupo escalar F_r de BN254 (alt_bn128).
+    uint256 public constant BN254_SCALAR_FIELD =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+
     error ZeroAddress();
 
     IGroth16Verifier public immutable verifier;
@@ -33,6 +37,34 @@ contract Bn254Groth16Adapter is IProofSchemeVerifier {
         external
         view
         override
+        returns (bool valid, bytes32 reasonCode)
+    {
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    /// @inheritdoc IBoundProofSchemeVerifier
+    function verifyBoundProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 modelId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BN254_GROTH16) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (
+            publicInputs.length != 2 || uint256(publicInputs[0]) != uint256(actionDigest) % BN254_SCALAR_FIELD
+                || uint256(publicInputs[1]) != uint256(modelId) % BN254_SCALAR_FIELD
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    function _verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        internal
+        view
         returns (bool valid, bytes32 reasonCode)
     {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BN254_GROTH16) {

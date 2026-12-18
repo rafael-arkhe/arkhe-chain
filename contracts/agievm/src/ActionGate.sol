@@ -8,7 +8,7 @@ import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorV
 import {IERC1271} from "./IERC1271.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
-import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
@@ -852,12 +852,23 @@ contract ActionGate {
         if (address(teeAttestationVerifier) == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION, bytes32(0));
         }
-        (bool proofOk, bytes32 proofReason) =
-            proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
+        bool proofOk;
+        bytes32 proofReason;
+        try IBoundProofSchemeVerifier(address(proofSchemeRouter))
+            .verifyBoundProofEnvelope(
+                req.proofSchemeId, messageHash, req.modelId, req.proofEnvelope, req.proofPublicInputs
+            ) returns (
+            bool okResult, bytes32 reasonResult
+        ) {
+            proofOk = okResult;
+            proofReason = reasonResult;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
         if (!proofOk) {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
-        proofDigest = keccak256(req.proofEnvelope);
+        proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
         (bool teeOk, bytes32 teeReason) =
             teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
         if (!teeOk) {

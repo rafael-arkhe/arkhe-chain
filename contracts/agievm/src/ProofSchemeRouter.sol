@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title ProofSchemeRouter
@@ -10,7 +10,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///         e PQ STARK baseado em hash) em modo fail-closed, com política de ciclo de vida
 ///         alinhada ao roteador CosmWasm (`Active`/`Deprecated`/`Revoked`, `sunsetTimestamp`,
 ///         `requiresTeeCoAttestation`).
-contract ProofSchemeRouter is IProofSchemeVerifier {
+contract ProofSchemeRouter is IBoundProofSchemeVerifier {
     enum ProofSchemeStatus {
         UNREGISTERED,
         ACTIVE,
@@ -154,19 +154,9 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         override
         returns (bool valid, bytes32 reasonCode)
     {
-        if (proofSchemeId == bytes32(0)) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        (bool policyActive, bytes32 policyReason,) = evaluateSchemePolicy(proofSchemeId);
-        if (!policyActive) {
-            return (false, policyReason);
-        }
-        address verifier = _verifiers[proofSchemeId];
-        if (verifier == address(0) || verifier.code.length == 0) {
-            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
-        }
-        if (proofEnvelope.length == 0) {
-            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        (bool resolved, bytes32 resolveReason, address verifier) = _resolveActiveVerifier(proofSchemeId, proofEnvelope);
+        if (!resolved) {
+            return (false, resolveReason);
         }
 
         try IProofSchemeVerifier(verifier).verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs) returns (
@@ -179,5 +169,53 @@ contract ProofSchemeRouter is IProofSchemeVerifier {
         } catch {
             return (false, ReasonCodes.REJECTED_INVALID_PROOF);
         }
+    }
+
+    /// @inheritdoc IBoundProofSchemeVerifier
+    function verifyBoundProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 modelId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        (bool resolved, bytes32 resolveReason, address verifier) = _resolveActiveVerifier(proofSchemeId, proofEnvelope);
+        if (!resolved) {
+            return (false, resolveReason);
+        }
+
+        try IBoundProofSchemeVerifier(verifier)
+            .verifyBoundProofEnvelope(proofSchemeId, actionDigest, modelId, proofEnvelope, publicInputs) returns (
+            bool ok, bytes32 code
+        ) {
+            if (!ok) {
+                return (false, code == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : code);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+    }
+
+    function _resolveActiveVerifier(bytes32 proofSchemeId, bytes calldata proofEnvelope)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode, address verifier)
+    {
+        if (proofSchemeId == bytes32(0)) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, address(0));
+        }
+        (bool policyActive, bytes32 policyReason,) = evaluateSchemePolicy(proofSchemeId);
+        if (!policyActive) {
+            return (false, policyReason, address(0));
+        }
+        verifier = _verifiers[proofSchemeId];
+        if (verifier == address(0) || verifier.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, address(0));
+        }
+        if (proofEnvelope.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF, address(0));
+        }
+        return (true, ReasonCodes.APPROVED, verifier);
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
-import {IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
+import {IBoundProofSchemeVerifier, IProofSchemeVerifier} from "./IProofSchemeVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title Bls12381VerifierAdapter
@@ -13,7 +13,7 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      onde `vk_x = IC[0] + sum_i (publicInputs[i] * IC[i + 1])`.
 ///      Opera estritamente em modo fail-closed diante de escalares >= r, coordenadas >= p,
 ///      pontos degenerados ou falha/ausência de pré-compilado EIP-2537.
-contract Bls12381VerifierAdapter is IProofSchemeVerifier {
+contract Bls12381VerifierAdapter is IBoundProofSchemeVerifier {
     /// @notice Endereços canônicos dos pré-compilados EIP-2537 (Pectra/Prague).
     address public constant EIP2537_G1ADD_PRECOMPILE = address(0x0b);
     address public constant EIP2537_G1MSM_PRECOMPILE = address(0x0c);
@@ -104,6 +104,34 @@ contract Bls12381VerifierAdapter is IProofSchemeVerifier {
         external
         view
         override
+        returns (bool valid, bytes32 reasonCode)
+    {
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    /// @inheritdoc IBoundProofSchemeVerifier
+    function verifyBoundProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 modelId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        if (
+            publicInputs.length != 2 || uint256(publicInputs[0]) != uint256(actionDigest) % BLS12_381_R
+                || uint256(publicInputs[1]) != uint256(modelId) % BLS12_381_R
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+        return _verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs);
+    }
+
+    function _verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata proofEnvelope, bytes32[] calldata publicInputs)
+        internal
+        view
         returns (bool valid, bytes32 reasonCode)
     {
         if (proofSchemeId != ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {

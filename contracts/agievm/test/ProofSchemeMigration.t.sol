@@ -51,6 +51,18 @@ contract ProofSchemeMigrationTest is Test {
     bytes32 private constant BLS_IMAGE_ID = 0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
 
+    uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant INV_17_BN254 = 0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
+    uint256 private constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 private constant INV_17_BLS12 = 0x1b46fa31af7059b6a2a432d4b6f8e788c868db4bffff9d2cf0f0f0f0b4b4b4b5;
+
+    bytes private constant BLS12_G1_GEN = hex"0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+        hex"0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1";
+    bytes private constant BLS12_G2_GEN = hex"00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
+        hex"0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e"
+        hex"000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801"
+        hex"000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be";
+
     SafetyPlaneStub private safetyPlane;
     ECDSAVerifier private sigVerifier;
     ModelRegistry private registry;
@@ -863,16 +875,435 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
+    // Provers determinísticos on-chain vinculados a (actionDigest, modelId)
+    // -------------------------------------------------------------------------
+
+    function _deployBoundBn254Adapter() internal returns (Bn254Groth16Adapter) {
+        Groth16Verifier boundGroth16 = new Groth16Verifier(address(this));
+        uint256[2] memory alpha1 = [
+            uint256(0x17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe078),
+            uint256(0x168ada6cd130dd52017bb54bfa19377aadfe3bf05d18f41b77809f7f60d4af9e)
+        ];
+        uint256[2][2] memory beta2 = [
+            [
+                uint256(0x228b515a17f28b89920873207477f8c7fc05582debaf3184febf1cfdedc5ce88),
+                uint256(0x12bb1156a9f6b360fcb2614e15d8a3ff07f2c699dc69ca830b20d2df91fe9cd3)
+            ],
+            [
+                uint256(0x2b15dc62a5c9e36597914ddbbfde48806a8eabe45c8d3cccf9578ad08e058f92),
+                uint256(0x02a4fd764f52470e2fcfff325fb9692f55d6b8b077eefeaa04e07152b4d1fa94)
+            ]
+        ];
+        uint256[2][2] memory gamma2 = [
+            [
+                uint256(0x009edaf0698a8c56f51139588acc094cee3c37d427bb6d2eab830aae529097d1),
+                uint256(0x23ad66f3a7cca9dc75049635faebd124316244b91de5fb2764cd151572a905f7)
+            ],
+            [
+                uint256(0x2700e8a29b7bb45f3022a18a07bdc66d0254559e17cce64e3b4ad21578fcf410),
+                uint256(0x1ad4f87d3b4375a39988ac099b042b1e7c0c715678e4c2bea8905f607cf950f8)
+            ]
+        ];
+        uint256[2][2] memory delta2 = [
+            [
+                uint256(0x227071bba5ff3b47ed8b504bb5b215bc701d7a3259b933bff1a4164eae499c2c),
+                uint256(0x0c51a367b61d3119677b29739ddccbb78002b5558d8f49ff16e299c1b41f8098)
+            ],
+            [
+                uint256(0x08bb188b2a6187bb1e87834c85a6a917763d65b98febf2c45ea339dd77fac415),
+                uint256(0x18fd2fd13be8494c39e8a91325d1ef3ba7d1a205d10788e38bc9e09d9be87769)
+            ]
+        ];
+        uint256[2][3] memory ic = [
+            [
+                uint256(0x15514de6a136158ef7b2bc22bed59866743bc401edd63ae857d44f4c71edc28d),
+                uint256(0x095e28f5ba5d73440c0e504b624afabfedb9387320817b62e9168b6868d8952e)
+            ],
+            [
+                uint256(0x1e28260f0ee971dec1e84cf81ff2776ad314d2cfb9ef81d4c970620c29b811f1),
+                uint256(0x28fc8a72d4ff12654c3c39dab54eaef9638d28de738959779fcd3e7ac918b396)
+            ],
+            [
+                uint256(0x1605ffc1ea2e1aef15d774d3207176420c5cc454b19b55558562b0c7ddf00a7d),
+                uint256(0x0cf605873faa8028df38ec2d0800d5ddc67f1776338d675491fe87f6bb7354b3)
+            ]
+        ];
+        boundGroth16.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
+        return new Bn254Groth16Adapter(address(boundGroth16));
+    }
+
+    function _makeBoundBn254Proof(bytes32 actionDigest, bytes32 modelId)
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        uint256 in0 = uint256(actionDigest) % BN254_R;
+        uint256 in1 = uint256(modelId) % BN254_R;
+        uint256[2] memory a = [
+            uint256(0x24f253a56d4badbe5f105ae102f14cf23ecb3a3892640ed1edb49c9d9e45d063),
+            uint256(0x1392ab50e020ade3c6069f16bf09d1ac4ebe686a3063ce392a0ea2b7ec03f6b1)
+        ];
+        uint256[2][2] memory b = [
+            [
+                uint256(0x112481cb92f08c33f3b41dd04d01cccc74ea26dd31f17f3da66b624dd5ccc074),
+                uint256(0x14550237c376595b16cb8a6107729731c341634464ba1a15c239e2047f0cc083)
+            ],
+            [
+                uint256(0x2d6a1707745972d09054b5098b7abe2433d727e336a1f9933f9aa14748ad594e),
+                uint256(0x255420d4a7200beb753a7ea90439f5790e06d7082c75c77ea40771acdc81643e)
+            ]
+        ];
+        uint256 vkXS = addmod(19, addmod(mulmod(23, in0, BN254_R), mulmod(29, in1, BN254_R), BN254_R), BN254_R);
+        uint256 rhs = addmod(77, mulmod(vkXS, 13, BN254_R), BN254_R);
+        uint256 diff = addmod(37 * 41, BN254_R - rhs, BN254_R);
+        uint256 cScalar = mulmod(diff, INV_17_BN254, BN254_R);
+
+        uint256[2] memory c;
+        uint256[3] memory mulIn = [uint256(1), uint256(2), cScalar];
+        bool ok;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), 0x07, mulIn, 0x60, c, 0x40)
+        }
+        require(ok, "bn254 ecMul failed");
+
+        proofEnvelope = abi.encode(a, b, c);
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = bytes32(in0);
+        publicInputs[1] = bytes32(in1);
+    }
+
+    function _bls12G1Mul(uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(BLS12_G1_GEN, bytes32(scalar));
+        out = new bytes(128);
+        bool ok;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), 0x0c, add(input, 0x20), mload(input), add(out, 0x20), 128)
+        }
+        require(ok, "bls12 g1 msm failed");
+    }
+
+    function _bls12G2Mul(uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(BLS12_G2_GEN, bytes32(scalar));
+        out = new bytes(256);
+        bool ok;
+        assembly ("memory-safe") {
+            ok := staticcall(gas(), 0x0e, add(input, 0x20), mload(input), add(out, 0x20), 256)
+        }
+        require(ok, "bls12 g2 msm failed");
+    }
+
+    function _deployBoundBls12381Adapter() internal returns (Bls12381VerifierAdapter) {
+        bytes memory alpha1 = _bls12G1Mul(7);
+        bytes memory beta2 = _bls12G2Mul(11);
+        bytes memory gamma2 = _bls12G2Mul(13);
+        bytes memory delta2 = _bls12G2Mul(17);
+        bytes[] memory ic = new bytes[](3);
+        ic[0] = _bls12G1Mul(19);
+        ic[1] = _bls12G1Mul(23);
+        ic[2] = _bls12G1Mul(29);
+        return new Bls12381VerifierAdapter(BLS_IMAGE_ID, alpha1, beta2, gamma2, delta2, ic);
+    }
+
+    function _makeBoundBls12381Proof(bytes32 actionDigest, bytes32 modelId)
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        uint256 in0 = uint256(actionDigest) % BLS12_381_R;
+        uint256 in1 = uint256(modelId) % BLS12_381_R;
+        bytes memory proofA = _bls12G1Mul(37);
+        bytes memory proofB = _bls12G2Mul(41);
+
+        uint256 vkXS =
+            addmod(19, addmod(mulmod(23, in0, BLS12_381_R), mulmod(29, in1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
+        uint256 rhs = addmod(77, mulmod(vkXS, 13, BLS12_381_R), BLS12_381_R);
+        uint256 diff = addmod(37 * 41, BLS12_381_R - rhs, BLS12_381_R);
+        uint256 cScalar = mulmod(diff, INV_17_BLS12, BLS12_381_R);
+        bytes memory proofC = _bls12G1Mul(cScalar);
+
+        proofEnvelope = abi.encode(BLS_IMAGE_ID, proofA, proofB, proofC);
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = bytes32(in0);
+        publicInputs[1] = bytes32(in1);
+    }
+
+    function _evalStarkPoly(uint256[] memory coeffs, uint256 x, uint256 p) internal pure returns (uint256 acc) {
+        uint256 i = coeffs.length;
+        while (i > 0) {
+            unchecked {
+                --i;
+            }
+            acc = addmod(mulmod(acc, x, p), coeffs[i], p);
+        }
+    }
+
+    struct BoundStarkCtx {
+        uint256 p;
+        uint256 inv2;
+        uint32 traceLen;
+        uint32 blowup;
+        uint256 domainSize;
+        uint256 numLayers;
+        uint256 numQueries;
+        uint256 omega;
+        uint256 eta;
+        uint256 lastStep;
+        uint256 x0;
+        uint256 cStep;
+        uint256 kImg;
+        uint256 finalState;
+        uint256 z;
+        uint256 wz;
+        uint256 oodTraceZ;
+        uint256 oodTraceGz;
+        uint256 oodCompZ;
+        bytes32 transcript;
+    }
+
+    function _makeBoundPqStarkProof(PqStarkVerifierAdapter adapter, bytes32 actionDigest, bytes32 modelId)
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        BoundStarkCtx memory ctx;
+        ctx.p = adapter.STARK_P();
+        ctx.inv2 = (ctx.p + 1) / 2;
+        ctx.traceLen = adapter.traceLength();
+        ctx.blowup = adapter.blowupFactor();
+        ctx.domainSize = uint256(ctx.traceLen) * uint256(ctx.blowup);
+        ctx.numLayers = adapter.minFriLayers();
+        ctx.numQueries = adapter.minQueries();
+        ctx.omega = adapter.traceGenerator();
+        ctx.eta = adapter.domainGenerator();
+        ctx.lastStep = adapter.lastStepPoint();
+
+        ctx.x0 = uint256(actionDigest) % ctx.p;
+        ctx.cStep = uint256(modelId) % ctx.p;
+        ctx.kImg = uint256(PQ_IMAGE_ID) % ctx.p;
+
+        uint256[] memory trace = new uint256[](ctx.traceLen);
+        trace[0] = ctx.x0;
+        for (uint256 i = 0; i < uint256(ctx.traceLen) - 1; i++) {
+            uint256 s = trace[i];
+            uint256 s3 = mulmod(mulmod(s, s, ctx.p), s, ctx.p);
+            trace[i + 1] = addmod(addmod(s3, mulmod(ctx.cStep, s, ctx.p), ctx.p), ctx.kImg, ctx.p);
+        }
+        ctx.finalState = trace[uint256(ctx.traceLen) - 1];
+
+        uint256[] memory traceCoeffs = _interpolateCosetPoly(trace, 1, ctx.omega, ctx.p);
+        uint256[] memory traceLde = new uint256[](ctx.domainSize);
+        bytes32[] memory traceLeaves = new bytes32[](ctx.domainSize);
+        {
+            uint256 x = 3;
+            for (uint256 j = 0; j < ctx.domainSize; j++) {
+                uint256 tv = _evalStarkPoly(traceCoeffs, x, ctx.p);
+                traceLde[j] = tv;
+                traceLeaves[j] = keccak256(abi.encodePacked(tv));
+                x = mulmod(x, ctx.eta, ctx.p);
+            }
+        }
+        bytes32[][] memory traceTree = _buildMerkleTree(traceLeaves);
+        bytes32 traceRoot = traceTree[traceTree.length - 1][0];
+
+        ctx.transcript = keccak256(
+            abi.encode(
+                adapter.PQ_STARK_DOMAIN(),
+                PQ_IMAGE_ID,
+                ctx.x0,
+                ctx.cStep,
+                ctx.finalState,
+                ctx.traceLen,
+                ctx.blowup,
+                traceRoot
+            )
+        );
+        uint256[3] memory alphas = [
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(0)))) % ctx.p,
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(1)))) % ctx.p,
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(2)))) % ctx.p
+        ];
+
+        uint256[] memory compLde = new uint256[](ctx.domainSize);
+        bytes32[] memory compLeaves = new bytes32[](ctx.domainSize);
+        {
+            uint256 x = 3;
+            for (uint256 j = 0; j < ctx.domainSize; j++) {
+                uint256 tv = traceLde[j];
+                uint256 tvNext = traceLde[(j + ctx.blowup) % ctx.domainSize];
+                uint256 b0 = mulmod(_starkSub(tv, ctx.x0, ctx.p), _starkModInv(_starkSub(x, 1, ctx.p), ctx.p), ctx.p);
+                uint256 xMinusLast = _starkSub(x, ctx.lastStep, ctx.p);
+                uint256 b1 = mulmod(_starkSub(tv, ctx.finalState, ctx.p), _starkModInv(xMinusLast, ctx.p), ctx.p);
+                uint256 tv3 = mulmod(mulmod(tv, tv, ctx.p), tv, ctx.p);
+                uint256 expectedNext = addmod(addmod(tv3, mulmod(ctx.cStep, tv, ctx.p), ctx.p), ctx.kImg, ctx.p);
+                uint256 trans = _starkSub(tvNext, expectedNext, ctx.p);
+                uint256 xPowN = _starkModExp(x, ctx.traceLen, ctx.p);
+                uint256 qTrans =
+                    mulmod(mulmod(trans, xMinusLast, ctx.p), _starkModInv(_starkSub(xPowN, 1, ctx.p), ctx.p), ctx.p);
+                uint256 hv = addmod(
+                    addmod(mulmod(alphas[0], b0, ctx.p), mulmod(alphas[1], b1, ctx.p), ctx.p),
+                    mulmod(alphas[2], qTrans, ctx.p),
+                    ctx.p
+                );
+                compLde[j] = hv;
+                compLeaves[j] = keccak256(abi.encodePacked(hv));
+                x = mulmod(x, ctx.eta, ctx.p);
+            }
+        }
+        bytes32[][] memory compTree = _buildMerkleTree(compLeaves);
+        bytes32 compRoot = compTree[compTree.length - 1][0];
+
+        ctx.transcript = keccak256(abi.encode(ctx.transcript, compRoot));
+        ctx.z = uint256(keccak256(abi.encode(ctx.transcript, bytes32("OOD_Z")))) % ctx.p;
+        ctx.wz = mulmod(ctx.omega, ctx.z, ctx.p);
+        ctx.oodTraceZ = _evalStarkPoly(traceCoeffs, ctx.z, ctx.p);
+        ctx.oodTraceGz = _evalStarkPoly(traceCoeffs, ctx.wz, ctx.p);
+        {
+            uint256 zMinusLast = _starkSub(ctx.z, ctx.lastStep, ctx.p);
+            uint256 b0 =
+                mulmod(_starkSub(ctx.oodTraceZ, ctx.x0, ctx.p), _starkModInv(_starkSub(ctx.z, 1, ctx.p), ctx.p), ctx.p);
+            uint256 b1 = mulmod(_starkSub(ctx.oodTraceZ, ctx.finalState, ctx.p), _starkModInv(zMinusLast, ctx.p), ctx.p);
+            uint256 tz = ctx.oodTraceZ;
+            uint256 tz3 = mulmod(mulmod(tz, tz, ctx.p), tz, ctx.p);
+            uint256 expectedNext = addmod(addmod(tz3, mulmod(ctx.cStep, tz, ctx.p), ctx.p), ctx.kImg, ctx.p);
+            uint256 trans = _starkSub(ctx.oodTraceGz, expectedNext, ctx.p);
+            uint256 zPowN = _starkModExp(ctx.z, ctx.traceLen, ctx.p);
+            uint256 qTrans =
+                mulmod(mulmod(trans, zMinusLast, ctx.p), _starkModInv(_starkSub(zPowN, 1, ctx.p), ctx.p), ctx.p);
+            ctx.oodCompZ = addmod(
+                addmod(mulmod(alphas[0], b0, ctx.p), mulmod(alphas[1], b1, ctx.p), ctx.p),
+                mulmod(alphas[2], qTrans, ctx.p),
+                ctx.p
+            );
+        }
+
+        ctx.transcript = keccak256(abi.encode(ctx.transcript, ctx.oodTraceZ, ctx.oodTraceGz, ctx.oodCompZ));
+        uint256[3] memory gammas = [
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(10)))) % ctx.p,
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(11)))) % ctx.p,
+            uint256(keccak256(abi.encode(ctx.transcript, uint256(12)))) % ctx.p
+        ];
+
+        uint256[][] memory friEvals = new uint256[][](ctx.numLayers + 1);
+        friEvals[0] = new uint256[](ctx.domainSize);
+        {
+            uint256 x = 3;
+            for (uint256 j = 0; j < ctx.domainSize; j++) {
+                uint256 invXZ = _starkModInv(_starkSub(x, ctx.z, ctx.p), ctx.p);
+                uint256 invXWz = _starkModInv(_starkSub(x, ctx.wz, ctx.p), ctx.p);
+                uint256 d0 = mulmod(_starkSub(traceLde[j], ctx.oodTraceZ, ctx.p), invXZ, ctx.p);
+                uint256 d1 = mulmod(_starkSub(traceLde[j], ctx.oodTraceGz, ctx.p), invXWz, ctx.p);
+                uint256 d2 = mulmod(_starkSub(compLde[j], ctx.oodCompZ, ctx.p), invXZ, ctx.p);
+                friEvals[0][j] = addmod(
+                    addmod(mulmod(gammas[0], d0, ctx.p), mulmod(gammas[1], d1, ctx.p), ctx.p),
+                    mulmod(gammas[2], d2, ctx.p),
+                    ctx.p
+                );
+                x = mulmod(x, ctx.eta, ctx.p);
+            }
+        }
+
+        bytes32[] memory friRoots = new bytes32[](ctx.numLayers);
+        bytes32[][][] memory friTrees = new bytes32[][][](ctx.numLayers);
+        uint256 curOffset = 3;
+        uint256 curEta = ctx.eta;
+        uint256 curSize = ctx.domainSize;
+
+        for (uint256 layer = 0; layer < ctx.numLayers; layer++) {
+            uint256 half = curSize >> 1;
+            bytes32[] memory pairLeaves = new bytes32[](half);
+            for (uint256 i = 0; i < half; i++) {
+                pairLeaves[i] = keccak256(abi.encodePacked(friEvals[layer][i], friEvals[layer][i + half]));
+            }
+            friTrees[layer] = _buildMerkleTree(pairLeaves);
+            friRoots[layer] = friTrees[layer][friTrees[layer].length - 1][0];
+
+            ctx.transcript = keccak256(abi.encode(ctx.transcript, friRoots[layer]));
+            uint256 beta = uint256(keccak256(abi.encode(ctx.transcript, bytes32("FRI_BETA"), layer))) % ctx.p;
+
+            friEvals[layer + 1] = new uint256[](half);
+            uint256 curX = curOffset;
+            for (uint256 i = 0; i < half; i++) {
+                uint256 fPos = friEvals[layer][i];
+                uint256 fNeg = friEvals[layer][i + half];
+                uint256 evenPart = mulmod(addmod(fPos, fNeg, ctx.p), ctx.inv2, ctx.p);
+                uint256 oddPart =
+                    mulmod(mulmod(_starkSub(fPos, fNeg, ctx.p), ctx.inv2, ctx.p), _starkModInv(curX, ctx.p), ctx.p);
+                friEvals[layer + 1][i] = addmod(evenPart, mulmod(beta, oddPart, ctx.p), ctx.p);
+                curX = mulmod(curX, curEta, ctx.p);
+            }
+
+            curOffset = mulmod(curOffset, curOffset, ctx.p);
+            curEta = mulmod(curEta, curEta, ctx.p);
+            curSize = half;
+        }
+
+        uint256[] memory fullFinalCoeffs = _interpolateCosetPoly(friEvals[ctx.numLayers], curOffset, curEta, ctx.p);
+        uint256 maxLen = adapter.maxFinalPolyLength(ctx.numLayers);
+        uint256[] memory finalPoly = new uint256[](maxLen);
+        for (uint256 i = 0; i < maxLen; i++) {
+            finalPoly[i] = fullFinalCoeffs[i];
+        }
+        ctx.transcript = keccak256(abi.encode(ctx.transcript, keccak256(abi.encodePacked(finalPoly))));
+
+        PqStarkVerifierAdapter.QueryOpening[] memory queries = new PqStarkVerifierAdapter.QueryOpening[](ctx.numQueries);
+        for (uint256 q = 0; q < ctx.numQueries; q++) {
+            uint256 idx = uint256(keccak256(abi.encode(ctx.transcript, bytes32("QUERY"), q))) % ctx.domainSize;
+            uint256[] memory siblingVals = new uint256[](ctx.numLayers);
+            bytes32[][] memory friBranches = new bytes32[][](ctx.numLayers);
+            uint256 curIdx = idx;
+            uint256 layerSize = ctx.domainSize;
+            for (uint256 layer = 0; layer < ctx.numLayers; layer++) {
+                uint256 half = layerSize >> 1;
+                uint256 pairIdx = curIdx % half;
+                siblingVals[layer] = curIdx < half ? friEvals[layer][pairIdx + half] : friEvals[layer][pairIdx];
+                friBranches[layer] = _openMerkleBranch(friTrees[layer], pairIdx);
+                curIdx = pairIdx;
+                layerSize = half;
+            }
+            queries[q] = PqStarkVerifierAdapter.QueryOpening({
+                traceVal: traceLde[idx],
+                traceBranch: _openMerkleBranch(traceTree, idx),
+                compVal: compLde[idx],
+                compBranch: _openMerkleBranch(compTree, idx),
+                friSiblingVals: siblingVals,
+                friBranches: friBranches
+            });
+        }
+
+        PqStarkVerifierAdapter.StarkProof memory starkProof = PqStarkVerifierAdapter.StarkProof({
+            imageId: PQ_IMAGE_ID,
+            finalState: ctx.finalState,
+            traceRoot: traceRoot,
+            compRoot: compRoot,
+            oodTraceZ: ctx.oodTraceZ,
+            oodTraceGz: ctx.oodTraceGz,
+            oodCompZ: ctx.oodCompZ,
+            friRoots: friRoots,
+            finalPoly: finalPoly,
+            queries: queries
+        });
+
+        proofEnvelope = abi.encode(starkProof);
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = bytes32(ctx.x0);
+        publicInputs[1] = bytes32(ctx.cStep);
+    }
+
+    // -------------------------------------------------------------------------
     // Fase 2: Co-atestacao obrigatoria ZK + WAVS/SGX TEE em ActionGate
     // -------------------------------------------------------------------------
 
     function test_phase2_action_gate_and_bridge_require_both_zk_and_tee() public {
+        Bn254Groth16Adapter boundBn254Adapter = _deployBoundBn254Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(boundBn254Adapter));
+
         (ActionGate.ActionRequestV2 memory baseReq, bytes32 messageHash) = _buildProofEnvelopeRequestV2(
             MODEL_BN254, 1, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBn254Proof();
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeBoundBn254Proof(messageHash, MODEL_BN254);
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, publicInputs));
         bytes memory validTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, proofDigest, uint64(block.timestamp)
         );
 
         // 1. Apenas ZK (sem TEE) falha fechado com REJECTED_MISSING_TEE_ATTESTATION.
@@ -994,7 +1425,8 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase4_staged_bls12_381_and_pq_stark_cutover_drill() public {
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        Bls12381VerifierAdapter boundBlsAdapter = _deployBoundBls12381Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(boundBlsAdapter));
         router.setSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
         );
@@ -1014,7 +1446,7 @@ contract ProofSchemeMigrationTest is Test {
 
         registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
-        // 1. Modelo migrado para BLS12-381 executa com prova real + co-atestacao TEE.
+        // 1. Modelo migrado para BLS12-381 executa com prova real vinculada a (msgBls, MODEL_BLS12) + TEE.
         (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             1,
@@ -1023,9 +1455,12 @@ contract ProofSchemeMigrationTest is Test {
             bytes32(0),
             bytes32(0)
         );
-        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeBoundBls12381Proof(msgBls, MODEL_BLS12);
         bytes memory blsTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msgBls,
+            keccak256(abi.encode(blsEnvelope, blsInputs)),
+            uint64(block.timestamp)
         );
         blsReq.proofEnvelope = blsEnvelope;
         blsReq.proofPublicInputs = blsInputs;
@@ -1035,14 +1470,16 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 2. Modelo PQ STARK executa com prova FRI real + co-atestacao TEE.
+        // 2. Modelo PQ STARK executa com prova FRI real vinculada a (msgPq, MODEL_PQ) + TEE.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (PqStarkVerifierAdapter.StarkProof memory pqProof, bytes32[] memory pqInputs) = _loadRealPqStarkProofStruct();
-        bytes memory pqEnvelope = abi.encode(pqProof);
+        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _makeBoundPqStarkProof(pqAdapter, msgPq, MODEL_PQ);
         bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgPq,
+            keccak256(abi.encode(pqEnvelope, pqInputs)),
+            uint64(block.timestamp)
         );
         pqReq.proofEnvelope = pqEnvelope;
         pqReq.proofPublicInputs = pqInputs;
@@ -1058,7 +1495,10 @@ contract ProofSchemeMigrationTest is Test {
         );
         (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
         bytes memory bnTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            msgBn,
+            keccak256(abi.encode(bnEnvelope, bnInputs)),
+            uint64(block.timestamp)
         );
         bnReq.proofEnvelope = bnEnvelope;
         bnReq.proofPublicInputs = bnInputs;
@@ -1066,6 +1506,182 @@ contract ProofSchemeMigrationTest is Test {
         ActionGate.GateResult memory bnRes = gate.executeRequestV2(bnReq);
         assertFalse(bnRes.approved);
         assertEq(bnRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+    }
+
+    /// @notice Garante que `ProofSchemeRouter.verifyBoundProofEnvelope` e `ActionGate._verifyProofEnvelopeCapability`
+    ///         rejeitam replay cross-action, replay cross-model e vetores estáticos desvinculados com
+    ///         `ReasonCodes.REJECTED_INVALID_PROOF` para BN254, BLS12-381 e PQ-STARK.
+    function test_router_bound_envelope_rejects_cross_action_replay() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        // 1. Verificação vinculada direta no roteador para os 3 adaptadores canônicos.
+        {
+            (bytes memory bnEnv, bytes32[] memory bnIn) = _loadRealBn254Proof();
+            (bool okBn, bytes32 rBn) =
+                router.verifyBoundProofEnvelope(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bnIn[0], bnIn[1], bnEnv, bnIn);
+            assertTrue(okBn);
+            assertEq(rBn, ReasonCodes.APPROVED);
+
+            (bool okBnReplayAction, bytes32 rBnReplayAction) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, keccak256("other-action"), bnIn[1], bnEnv, bnIn
+            );
+            assertFalse(okBnReplayAction);
+            assertEq(rBnReplayAction, ReasonCodes.REJECTED_INVALID_PROOF);
+
+            (bool okBnReplayModel, bytes32 rBnReplayModel) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, bnIn[0], keccak256("other-model"), bnEnv, bnIn
+            );
+            assertFalse(okBnReplayModel);
+            assertEq(rBnReplayModel, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+
+        {
+            (bytes memory blsEnv, bytes32[] memory blsIn) = _loadRealBls12381Proof();
+            (bool okBls, bytes32 rBls) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsIn[0], blsIn[1], blsEnv, blsIn
+            );
+            assertTrue(okBls);
+            assertEq(rBls, ReasonCodes.APPROVED);
+
+            (bool okBlsReplayAction, bytes32 rBlsReplayAction) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, keccak256("other-action"), blsIn[1], blsEnv, blsIn
+            );
+            assertFalse(okBlsReplayAction);
+            assertEq(rBlsReplayAction, ReasonCodes.REJECTED_INVALID_PROOF);
+
+            (bool okBlsReplayModel, bytes32 rBlsReplayModel) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsIn[0], keccak256("other-model"), blsEnv, blsIn
+            );
+            assertFalse(okBlsReplayModel);
+            assertEq(rBlsReplayModel, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+
+        {
+            (PqStarkVerifierAdapter.StarkProof memory pqProof, bytes32[] memory pqIn) = _loadRealPqStarkProofStruct();
+            bytes memory pqEnv = abi.encode(pqProof);
+            (bool okPq, bytes32 rPq) =
+                router.verifyBoundProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqIn[0], pqIn[1], pqEnv, pqIn);
+            assertTrue(okPq);
+            assertEq(rPq, ReasonCodes.APPROVED);
+
+            (bool okPqReplayAction, bytes32 rPqReplayAction) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, keccak256("other-action"), pqIn[1], pqEnv, pqIn
+            );
+            assertFalse(okPqReplayAction);
+            assertEq(rPqReplayAction, ReasonCodes.REJECTED_INVALID_PROOF);
+
+            (bool okPqReplayModel, bytes32 rPqReplayModel) = router.verifyBoundProofEnvelope(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqIn[0], keccak256("other-model"), pqEnv, pqIn
+            );
+            assertFalse(okPqReplayModel);
+            assertEq(rPqReplayModel, ReasonCodes.REJECTED_INVALID_PROOF);
+        }
+
+        // 2. Consumidor ActionGate: rejeita vetores estáticos e replay cross-action/cross-model fail-closed.
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+
+        // 2a. Vetor estático PQ-STARK desvinculado de (msgStatic, MODEL_PQ) é rejeitado no ActionGate.
+        {
+            (ActionGate.ActionRequestV2 memory staticReq, bytes32 msgStatic) = _buildProofEnvelopeRequestV2(
+                MODEL_PQ, 1, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+            );
+            (PqStarkVerifierAdapter.StarkProof memory staticProof, bytes32[] memory staticInputs) =
+                _loadRealPqStarkProofStruct();
+            bytes memory staticEnv = abi.encode(staticProof);
+            staticReq.proofEnvelope = staticEnv;
+            staticReq.proofPublicInputs = staticInputs;
+            staticReq.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                msgStatic,
+                keccak256(abi.encode(staticEnv, staticInputs)),
+                uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory staticRes = gate.executeRequestV2(staticReq);
+            assertFalse(staticRes.approved, "vetor PQ-STARK estatico desvinculado deve falhar no ActionGate");
+            assertEq(staticRes.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 0);
+        }
+
+        // 2b. Prova PQ-STARK vinculada à Ação 1 aprova na Ação 1, mas replay na Ação 2 (nonce 2) é rejeitado.
+        (ActionGate.ActionRequestV2 memory action1Req, bytes32 msgAction1) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 1, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        (bytes memory action1Env, bytes32[] memory action1Inputs) =
+            _makeBoundPqStarkProof(pqAdapter, msgAction1, MODEL_PQ);
+        action1Req.proofEnvelope = action1Env;
+        action1Req.proofPublicInputs = action1Inputs;
+        action1Req.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgAction1,
+            keccak256(abi.encode(action1Env, action1Inputs)),
+            uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory action1Res = gate.executeRequestV2(action1Req);
+        assertTrue(action1Res.approved);
+        assertEq(action1Res.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        (ActionGate.ActionRequestV2 memory action2Req, bytes32 msgAction2) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        action2Req.proofEnvelope = action1Env;
+        action2Req.proofPublicInputs = action1Inputs;
+        action2Req.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgAction2,
+            keccak256(abi.encode(action1Env, action1Inputs)),
+            uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory action2Res = gate.executeRequestV2(action2Req);
+        assertFalse(action2Res.approved, "replay cross-action de prova PQ-STARK deve falhar fechado");
+        assertEq(action2Res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 2c. Prova BLS12-381 vinculada a MODEL_BLS12 rejeitada ao ser reexecutada para MODEL_BLS12_ALT.
+        Bls12381VerifierAdapter boundBlsAdapter = _deployBoundBls12381Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(boundBlsAdapter));
+        bytes32 modelBlsAlt = keccak256("model-bls12-381-alt");
+        registry.setModel(modelBlsAlt, address(modelBls12));
+        registry.bindModelProofScheme(modelBlsAlt, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+
+        (ActionGate.ActionRequestV2 memory crossModelReq, bytes32 msgCrossModel) = _buildProofEnvelopeRequestV2(
+            modelBlsAlt,
+            2,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        (bytes memory wrongModelEnv, bytes32[] memory wrongModelInputs) =
+            _makeBoundBls12381Proof(msgCrossModel, MODEL_BLS12);
+        crossModelReq.proofEnvelope = wrongModelEnv;
+        crossModelReq.proofPublicInputs = wrongModelInputs;
+        crossModelReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msgCrossModel,
+            keccak256(abi.encode(wrongModelEnv, wrongModelInputs)),
+            uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory crossModelRes = gate.executeRequestV2(crossModelReq);
+        assertFalse(crossModelRes.approved, "replay cross-model de prova BLS12-381 deve falhar fechado");
+        assertEq(crossModelRes.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(gate.lastNonce(signerKey), 1);
     }
 
     /// @notice Verifica paridade byte-a-byte de `ARKHE-TEE-COATTEST-V2` (SHA-256) entre

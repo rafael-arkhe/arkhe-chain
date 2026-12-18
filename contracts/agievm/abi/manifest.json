@@ -21,14 +21,14 @@
       "file_sha256": "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c"
     },
     "Bls12381VerifierAdapter": {
-      "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
+      "abi_sha256": "d1e70ecb8b2bab19799020dc1ea450075d90008da7e394009cf14f7ec75083c2",
       "file": "Bls12381VerifierAdapter.json",
-      "file_sha256": "2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8"
+      "file_sha256": "7ee8f36b08109f1a138c7a93d7afedd1c0b6c4b57609773cb55cccebd05680a5"
     },
     "Bn254Groth16Adapter": {
-      "abi_sha256": "e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55",
+      "abi_sha256": "4ab12f108dbbd2577a76b8064a95bfa695e5a87951d66249574e5604531ac665",
       "file": "Bn254Groth16Adapter.json",
-      "file_sha256": "1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35"
+      "file_sha256": "0697a2b8dc371d712a4222544629576f08970295e50a08893d94323732d36972"
     },
     "IChatModel": {
       "abi_sha256": "e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b",
@@ -56,14 +56,14 @@
       "file_sha256": "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
+      "abi_sha256": "7fd61e16ba6be42558a0374a504abadedfa2ad4cc6eb7b59aabee455b6f2c118",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
+      "file_sha256": "843dd2e4085bde835466a97533f65500c26b2e39c5b03dfbffa8f71eba8d5b5b"
     },
     "ProofSchemeRouter": {
-      "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
+      "abi_sha256": "b189ec4819c579037da9a2a575518be05c0ae83c87b51989cdcc0f94a05e0634",
       "file": "ProofSchemeRouter.json",
-      "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
+      "file_sha256": "b008247064e593d2864a36cedee55f84a1c29ac876e04c4e001e607a06480663"
     },
     "SafetyPlane": {
       "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",

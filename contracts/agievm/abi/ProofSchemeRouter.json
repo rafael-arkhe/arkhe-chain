@@ -214,6 +214,50 @@
           "type": "bytes32"
         },
         {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes",
+          "name": "proofEnvelope",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32[]",
+          "name": "publicInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "name": "verifyBoundProofEnvelope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "valid",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proofSchemeId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "bytes",
           "name": "proofEnvelope",
           "type": "bytes"
@@ -349,7 +393,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
+  "abi_sha256": "b189ec4819c579037da9a2a575518be05c0ae83c87b51989cdcc0f94a05e0634",
   "contract": "ProofSchemeRouter",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
