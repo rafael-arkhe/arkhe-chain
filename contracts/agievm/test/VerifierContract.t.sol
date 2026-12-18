@@ -7,6 +7,7 @@ import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 
 /// @title VerifierContractTest
 /// @notice Suíte parametrizada de contrato `IProofSchemeVerifier` executada sobre os adaptadores
@@ -91,5 +92,16 @@ contract VerifierContractTest is Test {
         );
         assertFalse(ok);
         assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // Com verificador externo Winterfell configurado, payloads não registrados falham fechado com REJECTED_INVALID_PROOF.
+        MockWinterfellStarkVerifier mockWinterfell = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        adapter.setExternalVerifier(address(mockWinterfell));
+        _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
+        _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
+        (bool okForged, bytes32 reasonForged) = adapter.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encodePacked(PQ_IMAGE_ID, bytes16(uint128(1))), inputs
+        );
+        assertFalse(okForged);
+        assertEq(reasonForged, ReasonCodes.REJECTED_INVALID_PROOF);
     }
 }

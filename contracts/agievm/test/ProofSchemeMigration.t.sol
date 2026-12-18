@@ -17,6 +17,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 import {Groth16Verifier} from "@root-contracts/Groth16Verifier.sol";
 import {
     ArkheValidityBridge,
@@ -29,7 +30,7 @@ import {
 ///         geradas por provadores (`circuits/schemes/test_vectors.json` e `bls12_381_groth16.json`):
 ///         - BN254 Groth16 (pré-compilados 0x06, 0x07, 0x08)
 ///         - BLS12-381 Groth16 (pré-compilados nativos EIP-2537 0x0b, 0x0c, 0x0f na EVM Prague/Pectra)
-///         - PQ STARK FRI sobre corpo primo Stark251 (AIR + OOD + DEEP + FRI + Merkle)
+///         - PQ STARK FRI Winterfell (envelope canônico unificado delegado a `IWinterfellStarkVerifier`)
 ///         - Co-atestação TEE WAVS/SGX obrigatória, política de sunset e testes adversariais de forja.
 contract ProofSchemeMigrationTest is Test {
     using stdJson for string;
@@ -64,6 +65,7 @@ contract ProofSchemeMigrationTest is Test {
     Bn254Groth16Adapter private bn254Adapter;
     Bls12381VerifierAdapter private blsAdapter;
     PqStarkVerifierAdapter private pqAdapter;
+    MockWinterfellStarkVerifier private mockWinterfell;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
     ArkheValidityBridge private bridge;
@@ -108,8 +110,11 @@ contract ProofSchemeMigrationTest is Test {
         // 2. BLS12-381 Groth16 imutável (SSTORE2) apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
         blsAdapter = _deployBls12381AdapterFromScheme();
 
-        // 3. PQ STARK fail-closed sem verificador externo Winterfell configurado.
+        // 3. PQ STARK fail-closed sem verificador externo Winterfell configurado (mock preparado para testes de cutover).
         pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(0));
+        mockWinterfell = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        (bytes memory canonicalPqEnvelope, bytes32[] memory canonicalPqInputs) = _loadRealPqStarkProof();
+        mockWinterfell.registerCanonicalProof(canonicalPqEnvelope, canonicalPqInputs);
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -615,9 +620,15 @@ contract ProofSchemeMigrationTest is Test {
         pqReq.proofPublicInputs = pqInputs;
         pqReq.teeAttestation = pqTee;
 
-        ActionGate.GateResult memory pqRes = gate.executeRequestV2(pqReq);
-        assertFalse(pqRes.approved);
-        assertEq(pqRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        ActionGate.GateResult memory pqResUnconfigured = gate.executeRequestV2(pqReq);
+        assertFalse(pqResUnconfigured.approved);
+        assertEq(pqResUnconfigured.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 2b. Após configurar o verificador externo Winterfell auditado, o envelope canônico é aprovado.
+        pqAdapter.setExternalVerifier(address(mockWinterfell));
+        ActionGate.GateResult memory pqResConfigured = gate.executeRequestV2(pqReq);
+        assertTrue(pqResConfigured.approved);
+        assertEq(pqResConfigured.reasonCode, ReasonCodes.APPROVED);
 
         // 3. Submissao BN254 apos cutover falha fechado com REJECTED_DEPRECATED_PROOF_SCHEME.
         (ActionGate.ActionRequestV2 memory bnReq, bytes32 msgBn) = _buildProofEnvelopeRequestV2(
@@ -792,6 +803,7 @@ contract ProofSchemeMigrationTest is Test {
     /// @notice Verifica que um envelope PQ STARK forjado pelo chamador (ramo Merkle Keccak-256 + querySeal)
     ///         é rejeitado com `REJECTED_INVALID_PROOF` em `ActionGate.executeHighValueAction`.
     function test_negative_forged_pq_stark_merkle_branch_rejected() public {
+        pqAdapter.setExternalVerifier(address(mockWinterfell));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
         router.setSchemePolicy(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
@@ -840,7 +852,7 @@ contract ProofSchemeMigrationTest is Test {
 
         ActionGate.GateResult memory res = gate.executeRequestV2(pqReq);
         assertFalse(res.approved, "ramo Merkle Keccak-256 forjado pelo chamador deve ser rejeitado");
-        assertEq(res.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
     }
 
     /// @notice Verifica que `ArkheValidityBridge.settleBlockWithCoAttestedProof` rejeita provas válidas

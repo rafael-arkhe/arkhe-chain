@@ -6,9 +6,12 @@ import {stdJson} from "forge-std/StdJson.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
+import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {DeployProofSchemeAdapters} from "../script/DeployProofSchemeAdapters.s.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {Eip2537TestBootstrap} from "./mocks/MockEip2537Precompiles.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 
 /// @title VerifierAdaptersSeamTest
 /// @notice Testes de costura (seam) com vetores dourados reais BLS12-381 Groth16 e PQ STARK FRI,
@@ -132,13 +135,106 @@ contract VerifierAdaptersSeamTest is Test {
         assertEq(reasonField, ReasonCodes.REJECTED_INVALID_PROOF);
     }
 
-    function test_pq_stark_unconfigured_fails_closed() public view {
+    function test_pq_stark_external_winterfell_rejects_unconfigured_and_forged() public {
         (bytes memory envelope, bytes32[] memory inputs) = _loadRealPqStarkProof();
 
-        (bool ok, bytes32 reason) =
+        // 1. Sem verificador externo configurado, falha fechado sem reverter.
+        (bool okUnconfigured, bytes32 reasonUnconfigured) =
             pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
-        assertFalse(ok, "PqStarkVerifierAdapter sem externalVerifier deve falhar fechado");
-        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        assertFalse(okUnconfigured, "PqStarkVerifierAdapter sem externalVerifier deve falhar fechado");
+        assertEq(reasonUnconfigured, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 2. setExternalVerifier rejeita EOA, minSecurityBits < 96 e pinnedImageId divergente.
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        pqVerifier.setExternalVerifier(address(0xBEEF));
+
+        MockWinterfellStarkVerifier lowSecurityVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 64);
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        pqVerifier.setExternalVerifier(address(lowSecurityVerifier));
+
+        MockWinterfellStarkVerifier wrongImageVerifier =
+            new MockWinterfellStarkVerifier(keccak256("wrong-image-id"), 127);
+        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
+        pqVerifier.setExternalVerifier(address(wrongImageVerifier));
+
+        // 3. Verificador externo Winterfell valido (>= 96 bits) verifica VEC-PQSTARK-001 em < 650_000 gas.
+        MockWinterfellStarkVerifier winterfellVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        winterfellVerifier.registerCanonicalProof(envelope, inputs);
+        pqVerifier.setExternalVerifier(address(winterfellVerifier));
+
+        uint256 gasBefore = gasleft();
+        (bool okValid, bytes32 reasonValid) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
+        uint256 gasUsed = gasBefore - gasleft();
+        assertTrue(okValid, "prova canonica Winterfell VEC-PQSTARK-001 deve ser aceita");
+        assertEq(reasonValid, ReasonCodes.APPROVED);
+        assertLt(gasUsed, 650_000, "verificacao delegada Winterfell deve respeitar teto de 650_000 gas");
+
+        // 4. Payloads forjados, flip de 1 bit, publicInputs mutados e reversao externa falham fechado.
+        bytes memory forgedPayload = abi.encodePacked(PQ_IMAGE_ID, bytes16(uint128(1)), hex"deadbeef");
+        (bool okForged, bytes32 reasonForged) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedPayload, inputs);
+        assertFalse(okForged, "payload PQ-STARK forjado deve falhar fechado");
+        assertEq(reasonForged, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        bytes memory flippedEnvelope = bytes.concat(envelope);
+        flippedEnvelope[flippedEnvelope.length - 1] ^= 0x01;
+        (bool okFlip, bytes32 reasonFlip) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, flippedEnvelope, inputs);
+        assertFalse(okFlip, "mutacao de 1 bit no envelope Winterfell deve falhar fechado");
+        assertEq(reasonFlip, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        bytes32[] memory mutatedInputs = new bytes32[](2);
+        mutatedInputs[0] = bytes32(uint256(inputs[0]) ^ 1);
+        mutatedInputs[1] = inputs[1];
+        (bool okMutInput, bytes32 reasonMutInput) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, mutatedInputs);
+        assertFalse(okMutInput, "mutacao em publicInputs deve falhar fechado");
+        assertEq(reasonMutInput, ReasonCodes.REJECTED_INVALID_PROOF);
+
+        winterfellVerifier.setShouldRevert(true);
+        (bool okRevert, bytes32 reasonRevert) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
+        assertFalse(okRevert, "reversao no verificador externo Winterfell deve falhar fechado sem reverter");
+        assertEq(reasonRevert, ReasonCodes.REJECTED_INVALID_PROOF);
+        winterfellVerifier.setShouldRevert(false);
+
+        // 5. setExternalVerifier(address(0)) restaura imediatamente REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        pqVerifier.setExternalVerifier(address(0));
+        (bool okRestored, bytes32 reasonRestored) =
+            pqVerifier.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
+        assertFalse(okRestored, "desconfigurar externalVerifier deve restaurar modo fail-closed");
+        assertEq(reasonRestored, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 6. DeployProofSchemeAdapters.run com externalVerifier == address(0) registra apenas BLS12-381.
+        DeployProofSchemeAdapters deployScript = new DeployProofSchemeAdapters();
+        ProofSchemeRouter freshRouter = new ProofSchemeRouter(DEFAULT_SENDER);
+
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        uint256[4][] memory icRaw = Bls12381GoldenVectors.icArray();
+        bytes[] memory icBytes = new bytes[](icRaw.length);
+        for (uint256 i = 0; i < icRaw.length; i++) {
+            icBytes[i] = abi.encodePacked(icRaw[i]);
+        }
+        DeployProofSchemeAdapters.Bls12381VkConfig memory blsCfg = DeployProofSchemeAdapters.Bls12381VkConfig({
+            pinnedImageId: Bls12381GoldenVectors.BLS_IMAGE_ID,
+            alpha1: abi.encodePacked(v.alpha1),
+            beta2: abi.encodePacked(v.beta2),
+            gamma2: abi.encodePacked(v.gamma2),
+            delta2: abi.encodePacked(v.delta2),
+            ic: icBytes
+        });
+        DeployProofSchemeAdapters.PqStarkConfig memory pqCfg =
+            deployScript.defaultPqStarkConfig(address(this), PQ_IMAGE_ID);
+        assertEq(pqCfg.externalVerifier, address(0));
+        assertEq(pqCfg.minSecurityBits, 96);
+
+        (Bls12381VerifierAdapter deployedBls, PqStarkVerifierAdapter deployedPq) =
+            deployScript.run(freshRouter, blsCfg, pqCfg);
+        assertTrue(address(deployedBls) != address(0), "Bls12381VerifierAdapter deve ser implantado");
+        assertEq(address(deployedPq), address(0), "PqStarkVerifierAdapter nao deve ser implantado sem externalVerifier");
+        assertEq(freshRouter.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16), address(deployedBls));
+        assertEq(freshRouter.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH), address(0));
     }
 
     function test_bls12381_fails_closed_when_eip2537_precompiles_absent() public {
