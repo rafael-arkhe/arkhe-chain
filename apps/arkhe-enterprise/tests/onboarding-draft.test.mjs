@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -49,6 +49,8 @@ test('onboarding draft persists Steps 0-4 metadata, excludes Step 5 secrets, and
       files: { constitution: { name: 'contrato.pdf' } },
       representationId: 'rep-123',
       confirmed: true,
+      certificatePem: '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+      intermediatePems: ['-----BEGIN CERTIFICATE-----\nINTER\n-----END CERTIFICATE-----'],
     },
     storage,
   );
@@ -62,6 +64,8 @@ test('onboarding draft persists Steps 0-4 metadata, excludes Step 5 secrets, and
   assert.equal('files' in parsedStored, false);
   assert.equal('representationId' in parsedStored, false);
   assert.equal('confirmed' in parsedStored, false);
+  assert.equal('certificatePem' in parsedStored, false);
+  assert.equal('intermediatePems' in parsedStored, false);
 
   const loaded = loadOnboardingDraft(storage);
   assert.deepEqual(loaded, baseDraft);
@@ -151,4 +155,68 @@ test('onboarding draft persists Steps 0-4 metadata, excludes Step 5 secrets, and
     clearIndex < queryClearIndex,
     'clearOnboardingDraft() must run before queryClient.clear() on logout',
   );
+});
+
+test('onboarding preflight gate, Step 5 readiness/representation guards, and plain pt-BR copy', () => {
+  const onboardingSource = readFileSync(
+    join(root, 'components/enterprise-onboarding.tsx'),
+    'utf8',
+  );
+  const representationSource = readFileSync(
+    join(root, 'components/enterprise-representation.tsx'),
+    'utf8',
+  );
+  const contextSource = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
+
+  // Preflight gate driven by server onboardingReadiness with session-local preview-only opt-in.
+  assert.match(onboardingSource, /const readiness = data\.onboardingReadiness/);
+  assert.match(onboardingSource, /if \(!readiness\.canCommit && !previewOnlyAccepted\)/);
+  assert.match(onboardingSource, /Continuar em modo de pré-visualização/);
+  assert.match(onboardingSource, /readiness\.blockers\.map/);
+
+  // Step 5 submit guard and disabled Confirmar perfil button require readiness.canCommit + representationId.
+  assert.match(
+    onboardingSource,
+    /if \(!readiness\.canCommit \|\| !representationId \|\| !preview \|\| !confirmed \|\| isPreviewExpired\(preview\) \|\| busy\) return;/,
+  );
+  assert.match(
+    onboardingSource,
+    /\(step === 5 && \(!readiness\.canCommit \|\| !representationId \|\| !confirmed \|\| previewExpired\)\)/,
+  );
+
+  // Plain pt-BR copy in onboarding and footer.
+  assert.match(onboardingSource, /PRÉ-VISUALIZAÇÃO OBRIGATÓRIA/);
+  assert.match(onboardingSource, /CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO \(SHA-256\)/);
+  assert.match(
+    onboardingSource,
+    /A confirmação exige consulta cadastral ativa na Receita Federal \(Serpro\) com dados coincidentes\./,
+  );
+  assert.match(
+    contextSource,
+    /Arkhe Enterprise · Evidência verificável · A visualização se adapta ao seu perfil\./,
+  );
+
+  // Representation UI removes legacy phase/generic gating and supports ICP-Brasil ECnpj + PowerOfAttorney.
+  assert.equal(representationSource.includes("policy.phase === 'internal'"), false);
+  assert.equal(representationSource.includes("sectorId === 'generic'"), false);
+  assert.match(representationSource, /const supported = policy\.powersVerified/);
+  assert.match(representationSource, /'ECnpj'/);
+  assert.match(representationSource, /'PowerOfAttorney'/);
+  assert.match(representationSource, /certificatePem/);
+  assert.match(representationSource, /intermediatePems/);
+  assert.match(representationSource, /RFC 3161/);
+
+  // Zero internal jargon across all enterprise UI components.
+  const componentsDir = join(root, 'components');
+  for (const entry of readdirSync(componentsDir)) {
+    if (!entry.endsWith('.tsx') && !entry.endsWith('.ts')) continue;
+    const source = readFileSync(join(componentsDir, entry), 'utf8');
+    for (const forbidden of ['ADR-010', 'ADR-008', 'CATÁLOGO NÃO ASSINADO', 'O commit']) {
+      assert.equal(
+        source.includes(forbidden),
+        false,
+        `${entry} must not contain user-facing internal jargon: ${forbidden}`,
+      );
+    }
+  }
 });
