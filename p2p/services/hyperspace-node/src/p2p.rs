@@ -629,4 +629,42 @@ mod tests {
             Err(P2pError::InvalidSignature)
         ));
     }
+
+    #[tokio::test]
+    async fn test_read_frame_with_admission_checks_size_and_acl_before_ed25519() {
+        // 1. Frame acima do limite pré-auth é rejeitado antes de tentar ler o corpo.
+        let oversized_header = ((MAX_UNAUTHENTICATED_FRAME_BYTES as u32) + 1).to_be_bytes();
+        let mut cursor = std::io::Cursor::new(oversized_header.to_vec());
+        let err = read_frame_with_limit(&mut cursor, MAX_UNAUTHENTICATED_FRAME_BYTES)
+            .await
+            .expect_err("frame acima do limite deve falhar antes da alocação");
+        assert!(matches!(
+            err,
+            P2pError::FrameTooLarge { size, max }
+                if size == MAX_UNAUTHENTICATED_FRAME_BYTES + 1
+                    && max == MAX_UNAUTHENTICATED_FRAME_BYTES
+        ));
+
+        // 2. Frame com assinatura Ed25519 inválida deve retornar UnauthorizedSender (e não InvalidSignature)
+        // comprovando que a admissão (ACL/rate limit) executa antes da verificação Ed25519.
+        let sk = SigningKey::generate(&mut OsRng);
+        let mut bad_sig_frame = sign_frame("rogue-peer", &sk, b"payload".to_vec(), 1_700_000_000);
+        bad_sig_frame.signature = vec![0u8; 64];
+        let encoded = serde_json::to_vec(&bad_sig_frame).unwrap();
+        let mut wire = Vec::with_capacity(4 + encoded.len());
+        wire.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&encoded);
+
+        let mut reader = std::io::Cursor::new(wire);
+        let acl_err =
+            read_frame_with_admission(&mut reader, MAX_UNAUTHENTICATED_FRAME_BYTES, |candidate| {
+                Err(P2pError::UnauthorizedSender(candidate.sender_id.clone()))
+            })
+            .await
+            .expect_err("ACL deve rejeitar antes de verify_frame");
+        assert!(
+            matches!(acl_err, P2pError::UnauthorizedSender(ref id) if id == "rogue-peer"),
+            "esperado UnauthorizedSender antes de InvalidSignature, obtido {acl_err:?}"
+        );
+    }
 }
