@@ -349,6 +349,25 @@
       "type": "function"
     },
     {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "authorizedGates",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [],
       "name": "circuitBreakerTripped",
       "outputs": [
@@ -1477,6 +1496,24 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "gate",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedGateStatus",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "role",
           "type": "uint8"
@@ -1785,6 +1822,25 @@
         }
       ],
       "name": "AuthorizedAttendantUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "gate",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedGateStatusUpdated",
       "type": "event"
     },
     {
@@ -2557,7 +2613,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+  "abi_sha256": "4142b49e1cae434e5dce1999eee969f7e9cd41d642e49222c9a1c4c2bcbc448c",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
