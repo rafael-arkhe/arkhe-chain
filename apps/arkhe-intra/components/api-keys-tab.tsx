@@ -106,6 +106,7 @@ export function ApiKeysTab() {
   const actionDialogRef = useRef<HTMLDialogElement | null>(null);
   const actionTriggerRef = useRef<HTMLElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const newKeyButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const keys = keysQuery.data?.keys ?? [];
 
@@ -123,6 +124,7 @@ export function ApiKeysTab() {
   function closeActionDialog() {
     setPendingAction(null);
     setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
+    setError('');
   }
 
   useEffect(() => {
@@ -137,7 +139,11 @@ export function ApiKeysTab() {
       if (element.open) {
         element.close();
       }
-      if (previous instanceof HTMLElement) {
+      if (
+        previous instanceof HTMLElement &&
+        previous.isConnected &&
+        !(previous instanceof HTMLButtonElement && previous.disabled)
+      ) {
         previous.focus();
       }
     };
@@ -184,7 +190,7 @@ export function ApiKeysTab() {
       setSecretVisible(false);
       setCopied(false);
       setCopiedCurl(false);
-      setCopyAnnouncement('');
+      setCopyAnnouncement(`Chave de API ${created.key.name} criada. Copie o segredo agora.`);
       setName('');
       setShowCreate(false);
       await refresh();
@@ -212,7 +218,7 @@ export function ApiKeysTab() {
       setSecretVisible(false);
       setCopied(false);
       setCopiedCurl(false);
-      setCopyAnnouncement('');
+      setCopyAnnouncement(`Chave de API ${rotated.key.name} rotacionada. Copie o novo segredo agora.`);
       closeActionDialog();
       await refresh();
     } catch (cause) {
@@ -225,14 +231,22 @@ export function ApiKeysTab() {
   async function handleRevoke(item: ApiKeyItem) {
     setBusy(true);
     setError('');
+    let revoked = false;
     try {
       await api(`credentials/api-keys/${item.id}`, undefined, 'DELETE');
+      revoked = true;
+      setCopyAnnouncement(`Chave de API ${item.name} revogada.`);
       closeActionDialog();
       await refresh();
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
       setBusy(false);
+      if (revoked) {
+        requestAnimationFrame(() => {
+          newKeyButtonRef.current?.focus();
+        });
+      }
     }
   }
 
@@ -282,16 +296,16 @@ export function ApiKeysTab() {
       >
         {copyAnnouncement}
       </span>
-      {error ? <Notice error>{error}</Notice> : null}
+      {error && !pendingAction ? <Notice error>{error}</Notice> : null}
 
       {reveal ? (
-        <section className="api-key-reveal-banner" role="status" aria-live="polite">
+        <section className="api-key-reveal-banner" aria-labelledby="api-key-reveal-title">
           <div className="api-key-reveal-info">
             <span className="api-key-reveal-icon" aria-hidden="true">
               <CheckCircle2 size={18} />
             </span>
             <div>
-              <h2>
+              <h2 id="api-key-reveal-title">
                 {reveal.action === 'created' ? 'Chave criada: ' : 'Chave rotacionada: '}
                 {reveal.name}
               </h2>
@@ -448,8 +462,8 @@ export function ApiKeysTab() {
                   </select>
                 </label>
               </div>
-              <div className="api-key-scopes-fieldset">
-                <span className="api-key-scopes-label">Escopos autorizados</span>
+              <fieldset className="api-key-scopes-fieldset">
+                <legend className="api-key-scopes-label">Escopos autorizados</legend>
                 <div className="api-key-scopes-options">
                   {AVAILABLE_SCOPES.map(scope => (
                     <label key={scope.id} className="api-key-scope-check">
@@ -462,7 +476,7 @@ export function ApiKeysTab() {
                     </label>
                   ))}
                 </div>
-              </div>
+              </fieldset>
               <div className="api-key-form-actions">
                 <button type="submit" className="button" disabled={busy || !scopes.length}>
                   <Plus size={16} />
@@ -478,6 +492,7 @@ export function ApiKeysTab() {
         <div className="api-keys-card-header">
           <h2>Chaves de API do tenant</h2>
           <button
+            ref={newKeyButtonRef}
             type="button"
             className="button api-key-new-btn"
             onClick={() => {
@@ -611,6 +626,8 @@ export function ApiKeysTab() {
               <X size={16} />
             </button>
           </div>
+
+          {error ? <Notice error>{error}</Notice> : null}
 
           <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>

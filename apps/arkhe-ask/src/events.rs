@@ -435,6 +435,71 @@ impl VerifiedEvent {
     }
 }
 
+/// Compact MMR anchor head resolved in `O(1)` from the latest indexed
+/// checkpoint in `ask_proof_anchors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorHead {
+    pub leaf_count: u64,
+    pub root: Digest32,
+    pub peaks: Vec<Digest32>,
+    pub last_event_id: Option<String>,
+}
+
+impl AnchorHead {
+    /// Empty anchor head representing a chain with zero anchored leaves.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Validate fail-closed MMR peak-count and lineage invariants for this head.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.leaf_count == 0 {
+            if !self.peaks.is_empty() || self.root != Digest32::ZERO || self.last_event_id.is_some()
+            {
+                return Err(
+                    "invalid empty anchor head: expected zero root, no peaks, and no last_event_id"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.peaks.len() != self.leaf_count.count_ones() as usize {
+            return Err(format!(
+                "anchor head peak count mismatch: leaf_count={} expects {} peaks, got {}",
+                self.leaf_count,
+                self.leaf_count.count_ones(),
+                self.peaks.len()
+            ));
+        }
+        if self
+            .last_event_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("invalid non-empty anchor head: missing last_event_id".into());
+        }
+        Ok(())
+    }
+
+    /// Construct a validated [`AnchorHead`] from a persisted event ID and signed checkpoint.
+    pub fn from_checkpoint(
+        event_id: String,
+        checkpoint: &SignedCheckpoint,
+    ) -> Result<Self, String> {
+        if checkpoint.leaf_count == 0 {
+            return Err("anchor checkpoint leaf_count must be >= 1".into());
+        }
+        let head = Self {
+            leaf_count: checkpoint.leaf_count,
+            root: Digest32(checkpoint.root),
+            peaks: checkpoint.peaks.iter().copied().map(Digest32).collect(),
+            last_event_id: Some(event_id),
+        };
+        head.validate()?;
+        Ok(head)
+    }
+}
+
 /// Cryptographic custody proof persisted alongside each `ask_proof_anchors` row:
 /// binds `policy_digest`, the anchored `EvidenceEnvelope.record_hash`, and a
 /// KMS-signed `SignedCheckpoint` carrying an external RFC 3161 CMS `TimeStampToken`.
@@ -624,19 +689,21 @@ impl AskCustodyConfig {
     }
 
     /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed,
-    /// RFC 3161 CMS-timestamped retrieval checkpoint over `existing_hashes + [envelope.record_hash]`.
+    /// RFC 3161 CMS-timestamped retrieval checkpoint by incrementally advancing
+    /// `head` with `envelope.record_hash` in `O(log N)` time.
     ///
-    /// Fails closed if KMS signing, RFC 3161 TSA timestamping, or offline verification fails.
+    /// Fails closed if `head` violates MMR peak continuity, or if KMS signing,
+    /// RFC 3161 TSA timestamping, or offline verification fails.
     /// Never transmits raw query, answer, or claim text outside `arkhe-ask`.
     pub fn seal_event(
         &self,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        head: &AnchorHead,
         issued_at: u64,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         self.seal_event_with_timeout(
             event,
-            existing_hashes,
+            head,
             issued_at,
             external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
         )
@@ -647,19 +714,12 @@ impl AskCustodyConfig {
     pub fn seal_event_with_timeout(
         &self,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        head: &AnchorHead,
         issued_at: u64,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
-        let mut prev_leaf_count = 0u64;
-        let mut prev_peaks: Vec<Digest32> = Vec::new();
-        for &hash in existing_hashes {
-            let snap = advance_peaks(prev_leaf_count, &prev_peaks, hash)
-                .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
-            prev_leaf_count = snap.leaf_count;
-            prev_peaks = snap.peaks;
-        }
-        self.seal_event_from_peaks(event, prev_leaf_count, &prev_peaks, issued_at, timeout)
+        head.validate()?;
+        self.seal_event_from_peaks(event, head.leaf_count, &head.peaks, issued_at, timeout)
     }
 
     /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed, RFC 3161 CMS-timestamped
@@ -676,6 +736,11 @@ impl AskCustodyConfig {
         let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
         let mmr = advance_peaks(prev_leaf_count, prev_peaks, envelope.record_hash)
             .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
+        if mmr.leaf_count != prev_leaf_count + 1
+            || mmr.peaks.len() != mmr.leaf_count.count_ones() as usize
+        {
+            return Err("MMR advance_peaks continuity violation".into());
+        }
         let profile_digest = Digest32(
             hex::decode(PROFILE_DIGEST_HEX)
                 .map_err(|e| e.to_string())?
@@ -778,6 +843,13 @@ impl AskCustodyConfig {
         {
             return Err("replayed anchor rejected: custody_proof envelope hash mismatch".into());
         }
+        if proof.checkpoint.leaf_count == 0
+            || proof.checkpoint.peaks.len() != proof.checkpoint.leaf_count.count_ones() as usize
+        {
+            return Err(
+                "replayed anchor rejected: checkpoint leaf_count/peaks continuity mismatch".into(),
+            );
+        }
         proof
             .checkpoint
             .verify(&proof.checkpoint.binding(), &self.trust)
@@ -822,7 +894,7 @@ pub trait ProofJournal: Send + Sync {
 pub struct InMemoryCustodyJournal {
     custody: Arc<AskCustodyConfig>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
-    frontier: tokio::sync::Mutex<AnchorFrontier>,
+    head: tokio::sync::Mutex<AnchorHead>,
 }
 
 impl InMemoryCustodyJournal {
@@ -830,7 +902,7 @@ impl InMemoryCustodyJournal {
         Self {
             custody,
             rekor: None,
-            frontier: tokio::sync::Mutex::new(AnchorFrontier::default()),
+            head: tokio::sync::Mutex::new(AnchorHead::empty()),
         }
     }
 
@@ -845,19 +917,12 @@ impl InMemoryCustodyJournal {
     ) -> Result<(String, AskAnchorCustodyProof), String> {
         let event = VerifiedEvent::new(proof.clone());
         let event_id = event.event_id.clone();
-        let mut frontier = self.frontier.lock().await;
+        let mut head = self.head.lock().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let timeout = external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS");
-        let (_envelope, mut custody_proof) = self.custody.seal_event_from_peaks(
-            &event,
-            frontier.leaf_count,
-            &frontier.peaks,
-            now,
-            timeout,
-        )?;
+        let (_envelope, mut custody_proof) = self.custody.seal_event(&event, &head, now)?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
             let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
@@ -867,15 +932,7 @@ impl InMemoryCustodyJournal {
                 .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
             custody_proof.rekor_witness = Some(witness);
         }
-        frontier.leaf_count = custody_proof.checkpoint.leaf_count;
-        frontier.peaks = custody_proof
-            .checkpoint
-            .peaks
-            .iter()
-            .copied()
-            .map(Digest32)
-            .collect();
-        frontier.last_event_id = Some(event_id.clone());
+        *head = AnchorHead::from_checkpoint(event_id.clone(), &custody_proof.checkpoint)?;
         Ok((event_id, custody_proof))
     }
 }
@@ -934,19 +991,21 @@ impl PgProofJournal {
             serde_json::Value,
             Option<String>,
             Option<serde_json::Value>,
+            Option<i64>,
         );
         let mut tx = pool.begin_system().await?;
         let rows: Vec<ReplayAnchorRow> = sqlx::query_as(
-            "SELECT event_id, anchored_at, envelope, policy_digest, custody_proof \
+            "SELECT event_id, anchored_at, envelope, policy_digest, custody_proof, leaf_count \
              FROM ask_proof_anchors \
-             ORDER BY anchored_at ASC, event_id ASC",
+             ORDER BY leaf_count ASC NULLS LAST, anchored_at ASC, event_id ASC",
         )
         .fetch_all(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await?;
         let mut frontier = AnchorFrontier::default();
-        for (event_id, anchored_at, value, policy_col, proof_val) in rows {
+        let mut expected_leaf_count: u64 = 1;
+        for (event_id, anchored_at, value, policy_col, proof_val, leaf_count_col) in rows {
             let envelope: EvidenceEnvelope =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             let parsed_proof: Option<AskAnchorCustodyProof> = proof_val
@@ -959,6 +1018,27 @@ impl PgProofJournal {
                     policy_col.as_deref(),
                     parsed_proof.as_ref(),
                 )?;
+                let col_lc = leaf_count_col
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or_else(|| {
+                        "replayed anchor rejected: missing or invalid leaf_count column".to_string()
+                    })?;
+                let cp = &parsed_proof
+                    .as_ref()
+                    .expect("verify_replayed_anchor requires custody_proof")
+                    .checkpoint;
+                if col_lc != expected_leaf_count
+                    || cp.leaf_count != col_lc
+                    || cp.peaks.len() != col_lc.count_ones() as usize
+                {
+                    return Err(format!(
+                        "replayed anchor sequence gap detected: expected leaf_count={}, got col={} checkpoint={}",
+                        expected_leaf_count, col_lc, cp.leaf_count
+                    ));
+                }
+                expected_leaf_count = expected_leaf_count
+                    .checked_add(1)
+                    .ok_or_else(|| "anchor leaf_count overflow on replay".to_string())?;
             }
             let snap = advance_peaks(frontier.leaf_count, &frontier.peaks, envelope.record_hash)
                 .map_err(|e| format!("MMR replay advance_peaks failed: {e:?}"))?;
@@ -1056,6 +1136,44 @@ impl PgProofJournal {
         }
     }
 
+    /// Resolve the latest indexed MMR anchor head in `O(1)` via
+    /// `ORDER BY leaf_count DESC LIMIT 1`.
+    ///
+    /// Fails closed if the latest row is missing `custody_proof`, has a
+    /// mismatched `leaf_count`, or violates `peaks.len() == leaf_count.count_ones()`.
+    pub async fn load_latest_anchor_head(conn: &mut PgConnection) -> Result<AnchorHead, String> {
+        let latest: Option<(String, i64, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT event_id, leaf_count, custody_proof \
+             FROM ask_proof_anchors \
+             WHERE leaf_count IS NOT NULL \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
+        )
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let Some((event_id, leaf_count_raw, proof_val)) = latest else {
+            return Ok(AnchorHead::empty());
+        };
+        let leaf_count = u64::try_from(leaf_count_raw)
+            .map_err(|_| format!("invalid negative anchor leaf_count: {leaf_count_raw}"))?;
+        if leaf_count == 0 {
+            return Err("anchor head leaf_count must be >= 1".into());
+        }
+        let proof_json =
+            proof_val.ok_or_else(|| "anchor head row missing custody_proof payload".to_string())?;
+        let custody_proof: AskAnchorCustodyProof = serde_json::from_value(proof_json)
+            .map_err(|e| format!("malformed custody_proof JSON at anchor head: {e}"))?;
+        if custody_proof.checkpoint.leaf_count != leaf_count {
+            return Err(format!(
+                "anchor head leaf_count mismatch: column={} checkpoint={}",
+                leaf_count, custody_proof.checkpoint.leaf_count
+            ));
+        }
+        AnchorHead::from_checkpoint(event_id, &custody_proof.checkpoint)
+    }
+
     async fn check_anchor_head_fence(
         conn: &mut PgConnection,
         cfg: &AskCustodyConfig,
@@ -1063,36 +1181,54 @@ impl PgProofJournal {
     ) -> Result<HeadFenceCheck, String> {
         let head: Option<(
             String,
+            i64,
             sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
             Option<serde_json::Value>,
         )> = sqlx::query_as(
-            "SELECT event_id, anchored_at, custody_proof \
+            "SELECT event_id, leaf_count, anchored_at, custody_proof \
              FROM ask_proof_anchors \
-             ORDER BY anchored_at DESC, event_id DESC \
+             WHERE leaf_count IS NOT NULL \
+             ORDER BY leaf_count DESC \
              LIMIT 1",
         )
         .fetch_optional(conn)
         .await
         .map_err(|e| e.to_string())?;
 
-        let (head_event_id, head_anchored_at, proof_val) = match head {
-            Some((id, ts, proof)) => (Some(id), Some(ts), proof),
-            None => (None, None, None),
+        let Some((event_id, leaf_count_raw, anchored_at, proof_val)) = head else {
+            if expected.leaf_count == 0
+                && expected.last_event_id.is_none()
+                && expected.last_anchored_at.is_none()
+            {
+                return Ok(HeadFenceCheck::Matched);
+            }
+            return Ok(HeadFenceCheck::Diverged(AnchorFrontier::default()));
         };
 
-        if head_event_id == expected.last_event_id && head_anchored_at == expected.last_anchored_at
+        let leaf_count = u64::try_from(leaf_count_raw)
+            .map_err(|_| format!("invalid negative anchor leaf_count: {leaf_count_raw}"))?;
+        if leaf_count == 0 {
+            return Err("anchor head leaf_count must be >= 1".into());
+        }
+
+        if expected.leaf_count == leaf_count
+            && expected.last_event_id.as_deref() == Some(event_id.as_str())
+            && expected.last_anchored_at == Some(anchored_at)
         {
             return Ok(HeadFenceCheck::Matched);
         }
 
-        let Some((event_id, anchored_at)) = head_event_id.zip(head_anchored_at) else {
-            return Ok(HeadFenceCheck::Diverged(AnchorFrontier::default()));
-        };
         let proof_val = proof_val.ok_or_else(|| {
             "head anchor row missing custody_proof in production custody mode".to_string()
         })?;
         let proof: AskAnchorCustodyProof = serde_json::from_value(proof_val)
             .map_err(|e| format!("malformed head custody_proof JSON: {e}"))?;
+        if proof.checkpoint.leaf_count != leaf_count {
+            return Err(format!(
+                "anchor head leaf_count mismatch: column={} checkpoint={}",
+                leaf_count, proof.checkpoint.leaf_count
+            ));
+        }
         proof
             .checkpoint
             .verify(&proof.checkpoint.binding(), &cfg.trust)
@@ -1184,6 +1320,18 @@ impl PgProofJournal {
                 custody_proof.rekor_witness = Some(witness);
             }
 
+            let next_leaf_count = expected_frontier
+                .leaf_count
+                .checked_add(1)
+                .ok_or_else(|| "anchor leaf_count overflow".to_string())?;
+            if custody_proof.checkpoint.leaf_count != next_leaf_count
+                || custody_proof.checkpoint.peaks.len() != next_leaf_count.count_ones() as usize
+            {
+                return Err("sealed checkpoint violates strict sequential continuity".into());
+            }
+            let leaf_count_i64 = i64::try_from(next_leaf_count)
+                .map_err(|_| "anchor leaf_count exceeds BIGINT range".to_string())?;
+
             let policy_hex = cfg.policy_digest.to_hex();
             let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
             let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
@@ -1204,8 +1352,8 @@ impl PgProofJournal {
             }
             let anchored_at: Option<(sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,)> =
                 sqlx::query_as(
-                    "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                     VALUES($1,$2,$3,$4,$5) \
+                    "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof,leaf_count) \
+                     VALUES($1,$2,$3,$4,$5,$6) \
                      ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
                      WHERE ask_proof_anchors.payload=EXCLUDED.payload \
                        AND ask_proof_anchors.envelope=EXCLUDED.envelope \
@@ -1217,6 +1365,7 @@ impl PgProofJournal {
                 .bind(&env_json)
                 .bind(&policy_hex)
                 .bind(&proof_json)
+                .bind(leaf_count_i64)
                 .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1627,6 +1776,7 @@ impl PgProofJournal {
                             .await
                             .map_err(ConsumeRecordError::Transient)?
                     {
+                        // Check in O(1) via PK whether this event was already anchored concurrently.
                         let policy_hex = cfg.policy_digest.to_hex();
                         let already_anchored: Option<(
                             serde_json::Value,
@@ -1675,6 +1825,23 @@ impl PgProofJournal {
                             continue;
                         }
                     } else {
+                        let next_leaf_count =
+                            expected_frontier.leaf_count.checked_add(1).ok_or_else(|| {
+                                ConsumeRecordError::Transient("anchor leaf_count overflow".into())
+                            })?;
+                        if custody_proof.checkpoint.leaf_count != next_leaf_count
+                            || custody_proof.checkpoint.peaks.len()
+                                != next_leaf_count.count_ones() as usize
+                        {
+                            return Err(ConsumeRecordError::Transient(
+                                "sealed checkpoint violates strict sequential continuity".into(),
+                            ));
+                        }
+                        let leaf_count_i64 = i64::try_from(next_leaf_count).map_err(|_| {
+                            ConsumeRecordError::Transient(
+                                "anchor leaf_count exceeds BIGINT range".into(),
+                            )
+                        })?;
                         let policy_hex = cfg.policy_digest.to_hex();
                         let env_json = serde_json::to_value(envelope)
                             .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
@@ -1683,8 +1850,8 @@ impl PgProofJournal {
                         let anchored_at: Option<(
                             sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
                         )> = sqlx::query_as(
-                            "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                             VALUES($1,$2,$3,$4,$5) \
+                            "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof,leaf_count) \
+                             VALUES($1,$2,$3,$4,$5,$6) \
                              ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
                              WHERE ask_proof_anchors.payload=EXCLUDED.payload \
                                AND ask_proof_anchors.envelope=EXCLUDED.envelope \
@@ -1696,6 +1863,7 @@ impl PgProofJournal {
                         .bind(env_json)
                         .bind(policy_hex)
                         .bind(proof_json)
+                        .bind(leaf_count_i64)
                         .fetch_optional(tx.conn())
                         .await
                         .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
