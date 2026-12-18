@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
+import { App } from './app';
 import { AudioPlayerBar } from './components/audio-player-bar';
 import { CalibrationView } from './components/calibration-view';
 import { CustomBenchmarkModal } from './components/custom-benchmark-modal';
@@ -264,5 +265,114 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(innerBar!.classList.contains('flex-wrap')).toBe(true);
     expect(innerBar!.classList.contains('gap-2')).toBe(true);
     expect(innerBar!.classList.contains('py-2')).toBe(true);
+  });
+
+  it('uses border-slate-500 on Melodic Lab dark-theme interactive buttons, toggles, and preset cards', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('def smith_waterman():\n  pass', { status: 200 }),
+    );
+    await TestBed.configureTestingModule({
+      imports: [App, Header, MelodicContourD3, ScriptViewerModal, CustomBenchmarkModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    // App: Custom Comparator button and inactive case preset cards
+    const appFixture = TestBed.createComponent(App);
+    appFixture.detectChanges();
+    await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
+    appFixture.componentInstance.selectTab('cases');
+    appFixture.detectChanges();
+
+    const appEl = appFixture.nativeElement as HTMLElement;
+    const customBtn = appEl.querySelector<HTMLButtonElement>(
+      'button[aria-label="Abrir Comparador de Entrada Personalizada"]',
+    );
+    expect(customBtn).toBeTruthy();
+    expect(customBtn!.className).toContain('border-slate-500');
+    expect(customBtn!.className).not.toContain('border-slate-800');
+    expect(customBtn!.className).not.toContain('border-slate-700');
+
+    const presetButtons = Array.from(
+      appEl.querySelectorAll<HTMLButtonElement>('#melodic-tabpanel-cases button[type="button"]'),
+    ).filter((btn) => !btn.textContent?.includes('ATIVO'));
+    expect(presetButtons.length).toBeGreaterThan(0);
+    for (const card of presetButtons) {
+      expect(card.className).toContain('border-slate-500');
+      expect(card.className).not.toContain('border-slate-800');
+      expect(card.className).not.toContain('border-slate-700');
+    }
+
+    // Header: arkhe_pipeline.py button
+    const headerFixture = TestBed.createComponent(Header);
+    headerFixture.detectChanges();
+    const scriptBtn = Array.from(
+      (headerFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('arkhe_pipeline.py'));
+    expect(scriptBtn).toBeTruthy();
+    expect(scriptBtn!.className).toContain('border-slate-500');
+    expect(scriptBtn!.className).not.toContain('border-slate-800');
+
+    // MelodicContourD3: view mode toggle group, Curva em Degrau button, Tabela de Dados button
+    const contourFixture = TestBed.createComponent(MelodicContourD3);
+    contourFixture.detectChanges();
+    const contourEl = contourFixture.nativeElement as HTMLElement;
+    const modeGroup = contourEl.querySelector<HTMLElement>(
+      '[role="group"][aria-label="Modo de visualização do contorno"]',
+    );
+    expect(modeGroup).toBeTruthy();
+    expect(modeGroup!.className).toContain('border-slate-500');
+    expect(modeGroup!.className).not.toContain('border-slate-700');
+
+    const curveBtn = Array.from(contourEl.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Curva em Degrau'),
+    );
+    expect(curveBtn).toBeTruthy();
+    expect(curveBtn!.className).toContain('border-slate-500');
+    expect(curveBtn!.className).not.toContain('border-slate-700');
+
+    const tableBtn = contourEl.querySelector<HTMLButtonElement>(
+      'button[aria-controls="melodic-contour-data-table"]',
+    );
+    expect(tableBtn).toBeTruthy();
+    expect(tableBtn!.className).toContain('border-slate-500');
+    expect(tableBtn!.className).not.toContain('border-slate-700');
+
+    // ScriptViewerModal: Copiar Script button
+    const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+    scriptFixture.detectChanges();
+    const copyBtn = Array.from(
+      (scriptFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.includes('Copiar Script'));
+    expect(copyBtn).toBeTruthy();
+    expect(copyBtn!.className).toContain('border-slate-500');
+    expect(copyBtn!.className).not.toContain('border-slate-700');
+
+    // CustomBenchmarkModal: Cancelar button
+    const customModalFixture = TestBed.createComponent(CustomBenchmarkModal);
+    customModalFixture.detectChanges();
+    const cancelBtn = Array.from(
+      (customModalFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
+    ).find((btn) => btn.textContent?.trim() === 'Cancelar');
+    expect(cancelBtn).toBeTruthy();
+    expect(cancelBtn!.className).toContain('border-slate-500');
+    expect(cancelBtn!.className).not.toContain('border-slate-700');
+  });
+
+  it('preserves visible focus indicator on dialog.melodic-dialog fallback focus', () => {
+    const nodeProcess = (
+      globalThis as unknown as {
+        process?: {
+          cwd: () => string;
+          getBuiltinModule?: (id: string) => { readFileSync: (path: string, encoding: string) => string };
+        };
+      }
+    ).process;
+    const fs = nodeProcess?.getBuiltinModule?.('node:fs');
+    expect(fs).toBeTruthy();
+    const stylesCss = fs!.readFileSync(`${nodeProcess!.cwd()}/src/styles.css`, 'utf-8');
+    const dialogBlockMatch = stylesCss.match(/dialog\.melodic-dialog,\s*\.melodic-dialog-panel\s*\{[\s\S]*?\}/);
+    expect(dialogBlockMatch).toBeTruthy();
+    expect(dialogBlockMatch![0]).not.toContain('outline: none');
+    expect(stylesCss).toMatch(/dialog\.melodic-dialog:focus-visible\s*\{[\s\S]*?outline:\s*2px\s+solid\s+#22d3ee/);
   });
 });

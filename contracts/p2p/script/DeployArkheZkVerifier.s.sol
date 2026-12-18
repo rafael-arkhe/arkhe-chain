@@ -17,8 +17,7 @@ interface VmDeploy {
  *         de produção BN254 Groth16 do SP1 v5.0.0 (`Sp1Groth16VerifyingKey.sp1V5VerifyingKey()`).
  */
 contract DeployArkheZkVerifier {
-    VmDeploy internal constant vm =
-        VmDeploy(address(uint160(uint256(keccak256("hevm cheat code")))));
+    VmDeploy internal constant vm = VmDeploy(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     /// @notice `programVKey` determinístico do ELF `arkhe-zkvm-guest` compilado com SP1 v5.2.4.
     bytes32 public constant DEFAULT_ARKHE_GUEST_VKEY =

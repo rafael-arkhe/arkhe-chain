@@ -46,7 +46,7 @@ interface KeyFunctionChip {
           </div>
           <div>
             <div class="flex items-center space-x-2">
-              <h3 [id]="titleId" class="text-base font-bold text-white font-mono">arkhe_melodic_pipeline.py</h3>
+              <h2 [id]="titleId" class="text-base font-bold text-white font-mono">arkhe_melodic_pipeline.py</h2>
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
                 v11 · Motor Forense
               </span>
@@ -63,7 +63,7 @@ interface KeyFunctionChip {
             data-testid="copy-script-button"
             [disabled]="!canCopy()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -96,6 +96,9 @@ interface KeyFunctionChip {
           >{{ fn.name }}()</button>
         }
       </div>
+
+      <!-- Mounted polite live region for copy and function-jump announcements -->
+      <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="script-viewer-status">{{ statusAnnouncement() }}</p>
 
       @if (copyErrorState()) {
         <div class="shrink-0 px-4 pt-3 bg-slate-950">
@@ -158,6 +161,7 @@ export class ScriptViewerModal {
   readonly copyError = signal<string | null>(null);
   readonly pythonCode = signal('');
   readonly loadError = signal<string | null>(null);
+  readonly statusAnnouncement = signal<string>('');
   readonly scriptLoaded = computed(() => this.loadState() === 'ready');
   readonly canCopy = computed(() => this.loadState() === 'ready' && this.pythonCode().length > 0);
   readonly copyErrorState = computed<AsyncStatusState | null>(() => {
@@ -215,6 +219,7 @@ export class ScriptViewerModal {
     const lineNumber = lineIndex + 1;
     this.highlightedLine.set(lineNumber);
     this.activeFunction.set(name);
+    this.statusAnnouncement.set(`Função ${name} destacada na linha ${lineNumber}.`);
 
     const lineEl = this.codeContainer()?.nativeElement.querySelector<HTMLElement>(
       `[data-line-number="${lineNumber}"]`,
@@ -231,10 +236,11 @@ export class ScriptViewerModal {
       }
       await navigator.clipboard.writeText(this.pythonCode());
       this.copied.set(true);
+      this.statusAnnouncement.set('Código arkhe_melodic_pipeline.py copiado para a área de transferência.');
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
       this.copied.set(false);
-      this.copyError.set('Não foi possível copiar o script. Tente novamente.');
+      this.copyError.set('Não foi possível copiar o script para a área de transferência.');
     }
   }
 }
