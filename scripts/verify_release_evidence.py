@@ -7,7 +7,7 @@ Validates versioned JSON evidence bundles against:
 - schemas/release-evidence/salesforce-sandbox-run.v1.schema.json
 - schemas/release-evidence/onprem-rehearsals.v1.schema.json
 - schemas/release-evidence/windows-signed-release.v1.schema.json
-- schemas/release-evidence/podman-runtime-qualification.v1.schema.json
+- schemas/release-evidence/podman-containment.v1.schema.json
 - schemas/release-evidence/signature-envelope.v1.schema.json
 
 Operates 100% offline using Python standard library only (no DATABASE_URL, no private keys).
@@ -51,29 +51,6 @@ SUPPORTED_SCHEMAS = {
 TIER_TECHNICAL_PREVIEW = "technical_preview"
 TIER_COMMERCIAL_GA = "commercial_ga"
 
-TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
-    TIER_TECHNICAL_PREVIEW: (
-        "M1",
-        "windows_signed_release",
-    ),
-    TIER_COMMERCIAL_GA: (
-        "M1",
-        "M4",
-        "salesforce_crm_bridge",
-        "onprem_production_profile",
-        "windows_signed_release",
-        "podman_runtime_qualification",
-    ),
-}
-
-REQUIRED_RELEASE_GATES = TIER_REQUIRED_GATES[TIER_COMMERCIAL_GA]
-
-PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
-PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
-PODMAN_REQUIRED_VECTORS = 22
-PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
-SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
-
 TECHNICAL_PREVIEW_GATES = ("M1",)
 
 COMMERCIAL_GA_GATES = (
@@ -86,6 +63,22 @@ COMMERCIAL_GA_GATES = (
 )
 
 ALL_LEDGER_GATES = COMMERCIAL_GA_GATES + ("onprem_staging_rehearsal",)
+
+TIER_REQUIRED_GATES: dict[str, tuple[str, ...]] = {
+    TIER_TECHNICAL_PREVIEW: (
+        "M1",
+        "windows_signed_release",
+    ),
+    TIER_COMMERCIAL_GA: COMMERCIAL_GA_GATES,
+}
+
+REQUIRED_RELEASE_GATES = TIER_REQUIRED_GATES[TIER_COMMERCIAL_GA]
+
+PODMAN_CONTRACT_REF = "config/runtime-executor-contract.json"
+PODMAN_VECTORS_CATALOG_REF = "config/runtime-containment-vectors.json"
+PODMAN_REQUIRED_VECTORS = 22
+PODMAN_PINNED_SECCOMP_SHA256 = "fa5338973b097190125cea4b489f88698df74365085f734d7c462e9381359a2f"
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 
 REQUIRED_ONPREM_REHEARSALS = (
     "ci_postgres_tests",
