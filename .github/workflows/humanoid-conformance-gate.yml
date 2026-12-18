@@ -160,6 +160,7 @@ jobs:
         run: |
           cargo test --locked --release -p arkhe-kernel --features sqlite-broker --test authorized_action_executor -- --nocapture
           cargo test --locked --release -p arkhe-kernel --features "sqlite-broker ethercat-dispatch test-utils" --test ethercat_dispatch -- --nocapture
+          cargo test --locked --release -p arkhe-kernel --features "sqlite-broker test-utils" --test acal_realtime_ablation -- --nocapture
 
       - name: Test Rust SafetyPlane Wave 1 blockers and no_std MCU core (CG-2..CG-7)
         run: cargo test --locked -p arkhe-safety-core -p arkhe-safety-mcu -p arkhe-gate -- --nocapture

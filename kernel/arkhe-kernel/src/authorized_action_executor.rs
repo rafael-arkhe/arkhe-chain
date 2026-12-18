@@ -3152,6 +3152,86 @@ impl RealtimeMetacognitiveProbe for FailClosedMetacognitiveProbeStub {
     }
 }
 
+/// Adaptador concorrente e ablatável de [`RealtimeMetacognitiveProbe`] sobre qualquer
+/// monitor que implemente [`BroadcastToMetacognition`] (ex.: `MetacognitiveGate`).
+///
+/// Em caso de lock envenenado, falha fechado reportando `anomaly_detected = true` e
+/// `TauEpistemicStatus::NaoEncontrado`.
+pub struct BroadcastMetacognitiveProbe<M: BroadcastToMetacognition + Send> {
+    monitor: Mutex<M>,
+    last_telemetry: Mutex<Option<RealtimeMetacognitiveTelemetry>>,
+}
+
+impl<M: BroadcastToMetacognition + Send> BroadcastMetacognitiveProbe<M> {
+    /// Cria uma nova sonda ablatável envolvendo um monitor [`BroadcastToMetacognition`].
+    pub fn new(monitor: M) -> Self {
+        Self {
+            monitor: Mutex::new(monitor),
+            last_telemetry: Mutex::new(None),
+        }
+    }
+}
+
+impl<M: BroadcastToMetacognition + Send> RealtimeMetacognitiveProbe
+    for BroadcastMetacognitiveProbe<M>
+{
+    fn observe_broadcast(
+        &self,
+        event: &BroadcastEvent,
+        source_tau_status: TauEpistemicStatus,
+    ) -> RealtimeMetacognitiveTelemetry {
+        let Ok(mut monitor) = self.monitor.lock() else {
+            return FailClosedMetacognitiveProbeStub.observe_broadcast(event, source_tau_status);
+        };
+        let access_marker = monitor.on_broadcast(event);
+        let attended_status = monitor.attended_status();
+        let anomaly_detected = match &access_marker {
+            Some(marker) => {
+                marker.exceeds_noise_threshold
+                    || marker.calibrated_confidence_bps.is_none()
+                    || !attended_status.metacognition_active
+            }
+            None => true,
+        };
+        let telemetry = RealtimeMetacognitiveTelemetry {
+            access_marker,
+            attended_status,
+            anomaly_detected,
+            tau_status: source_tau_status,
+            tau_label: source_tau_status.as_tau_label().to_owned(),
+        };
+        if let Ok(mut last) = self.last_telemetry.lock() {
+            *last = Some(telemetry.clone());
+        }
+        telemetry
+    }
+
+    fn attended_status(&self) -> AttendedStatus {
+        match self.monitor.lock() {
+            Ok(monitor) => monitor.attended_status(),
+            Err(_) => FailClosedMetacognitiveProbeStub.attended_status(),
+        }
+    }
+
+    fn lesion_metacognition(&self) -> LesionReport {
+        match self.monitor.lock() {
+            Ok(mut monitor) => monitor.lesion_metacognition(),
+            Err(_) => FailClosedMetacognitiveProbeStub.lesion_metacognition(),
+        }
+    }
+
+    fn lesion_broadcast(&self) -> LesionReport {
+        match self.monitor.lock() {
+            Ok(mut monitor) => monitor.lesion_broadcast(),
+            Err(_) => FailClosedMetacognitiveProbeStub.lesion_broadcast(),
+        }
+    }
+
+    fn last_telemetry(&self) -> Option<RealtimeMetacognitiveTelemetry> {
+        self.last_telemetry.lock().ok().and_then(|g| g.clone())
+    }
+}
+
 /// Executor híbrido de ações autorizadas (`AuthorizedActionExecutor`).
 ///
 /// Conecta-se à `SafetyPlane` isolada via [`SafetyPlaneClient`] (`McuSafetyPlaneClient` por padrão)
@@ -3355,6 +3435,29 @@ impl<
     /// Retorna a referência opcional para a sonda metacognitiva ablatável acoplada.
     pub fn metacognitive_probe(&self) -> Option<&Arc<dyn RealtimeMetacognitiveProbe>> {
         self.metacognitive_probe.as_ref()
+    }
+
+    /// Executa o pipeline normativo `safety (MCU) -> token -> nonce -> dispatch` e, em seguida,
+    /// encaminha o [`BroadcastEvent`] oriundo de `PerceptionCore` à sonda metacognitiva acoplada.
+    ///
+    /// A ordem `safety -> token -> execução` é preservada integralmente mesmo sob
+    /// `lesion_metacognition()` ou ausência da sonda; a telemetria metacognitiva nunca
+    /// concede bypass ou autoridade de atuação.
+    pub fn execute_with_perception_broadcast(
+        &self,
+        proposal: &ActionProposal,
+        token: &AuthorizationToken,
+        observed_state_hash: Digest32,
+        now_ns: i64,
+        broadcast_event: &BroadcastEvent,
+        source_tau_status: TauEpistemicStatus,
+    ) -> (ExecutionDecision, Option<RealtimeMetacognitiveTelemetry>) {
+        let decision = self.execute(proposal, token, observed_state_hash, now_ns);
+        let telemetry = self
+            .metacognitive_probe
+            .as_ref()
+            .map(|probe| probe.observe_broadcast(broadcast_event, source_tau_status));
+        (decision, telemetry)
     }
 
     /// Engaja o kill switch global de forma persistente e atômica.

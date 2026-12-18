@@ -30,7 +30,8 @@ pub use encoder::{
 pub use engine::DualTierPerceptionEngine;
 pub use engine::{
     default_realtime_pacer, DualTierConfig, EngineRunMetrics, FusedPerceptionSnapshot,
-    HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, MCU_RING_CAPACITY,
+    HybridSpinPacer, PacerProfile, PosixRealTimePacer, RealTimePacer, SensoryAnomalySignal,
+    MCU_RING_CAPACITY,
 };
 pub use lockfree::{AtomicSnapshotBus, FixedWords, McuStateRing};
 #[cfg(any(test, feature = "test-utils"))]
@@ -362,9 +363,7 @@ fn build_valid_observation(
             utility_e6: (structured.quality_bps as u64)
                 .saturating_mul(100)
                 .clamp(500_000, 1_000_000),
-            capability_e6: (feature_count as u64)
-                .saturating_mul(10_000)
-                .min(1_000_000),
+            capability_e6: (feature_count as u64).saturating_mul(10_000).min(1_000_000),
         },
     )
     .ok();
