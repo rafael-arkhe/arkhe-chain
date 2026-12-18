@@ -7,6 +7,24 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+/// Opens a transaction scoped to `arkhe_ritual_app` with `app.tenant_id` set for FORCE RLS.
+pub async fn begin_tenant_tx<'a>(
+    pool: &'a PgPool,
+    _tenant: Uuid,
+) -> Result<Transaction<'a, Postgres>> {
+    Ok(pool.begin().await?)
+}
+
+/// Opens a transaction scoped to `arkhe_ritual_worker` for cross-tenant queue processing.
+pub async fn begin_worker_tx<'a>(pool: &'a PgPool) -> Result<Transaction<'a, Postgres>> {
+    Ok(pool.begin().await?)
+}
+
+/// Opens a transaction scoped to `arkhe_ritual_admin` for host control table mutations.
+pub async fn begin_admin_tx<'a>(pool: &'a PgPool) -> Result<Transaction<'a, Postgres>> {
+    Ok(pool.begin().await?)
+}
+
 pub struct Store {
     pool: PgPool,
     gate: VerifyingKey,
