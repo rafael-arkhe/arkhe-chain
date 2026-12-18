@@ -177,13 +177,49 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         assertTrue(modelRegistry.getVersionRecord(MODEL_NAME, MODEL_V1).promoted);
     }
 
-    /// 2. Falsificador de rollback atômico: se `requirePinBeforePromote == true` e a versão não
-    ///    estiver pinada, `ModelRegistry` e `MetacognitiveGate` revertem completamente.
+    /// 2. Falsificador de rollback atômico: se `ModelRegistry` reverter ao promover uma versão
+    ///    inválida (alias mutável `"latest"`), `ModelRegistry` e `MetacognitiveGate` revertem completamente.
     function test_revert_in_version_registry_rolls_back_model_registry_completely() public {
+        string memory invalidAlias = "latest";
+        bytes32 modelAliasId = modelRegistry.computeModelId(MODEL_NAME, invalidAlias);
+        bytes32 propId = keccak256("prop-atomic-invalid-alias-revert");
+
+        MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
+            proposalId: propId,
+            newModelId: modelAliasId,
+            newModelAddress: address(modelV2),
+            modelHashBefore: initialHash,
+            modelHashAfter: hashV2,
+            deltaNorm: 1_000_000,
+            recomputedDeltaNorm: 1_000_000,
+            budgetRatio: 200_000,
+            forgettingEstimate: 10_000,
+            targetScope: "lifelong_projector.encoder",
+            weightsBeforePacked: weightsV0,
+            weightsAfterPacked: weightsV2
+        });
+
+        _issueDualMandate(propId, modelAliasId, hashV2);
+        bytes memory sig = _sign(p);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, invalidAlias));
+        gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, invalidAlias);
+
+        assertEq(modelRegistry.activeModelId(), bytes32(0));
+        assertEq(modelRegistry.resolve(modelAliasId), address(0));
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), "");
+        assertEq(gate.activeModelHash(), initialHash);
+        assertFalse(gate.consumedProposalIds(propId));
+    }
+
+    /// 2b. Promoção com pin atômico: com `requirePinBeforePromote == true`,
+    ///    `gate.evaluateAndRegisterWithPromotion` registra, aplica pin atômico e promove com eventos consistentes.
+    function test_evaluate_and_register_with_promotion_succeeds_when_require_pin_before_promote_enabled() public {
         modelRegistry.setRequirePinBeforePromote(true);
+        assertTrue(modelRegistry.requirePinBeforePromote());
 
         bytes32 modelV2Id = modelRegistry.computeModelId(MODEL_NAME, MODEL_V2);
-        bytes32 propId = keccak256("prop-atomic-unpinned-revert");
+        bytes32 propId = keccak256("prop-atomic-pin-v2");
 
         MetacognitiveGate.Proposal memory p = MetacognitiveGate.Proposal({
             proposalId: propId,
@@ -203,14 +239,26 @@ contract ModelVersionRegistryMandatePromoteTest is Test {
         _issueDualMandate(propId, modelV2Id, hashV2);
         bytes memory sig = _sign(p);
 
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelVersionNotPinned.selector, MODEL_NAME, MODEL_V2));
-        gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V2);
+        vm.expectEmit(true, true, false, true, address(modelRegistry));
+        emit ModelRegistry.ModelVersionRegistered(modelV2Id, MODEL_NAME, MODEL_V2, address(modelV2));
+        vm.expectEmit(true, true, false, true, address(modelRegistry));
+        emit ModelRegistry.ModelVersionPinned(modelV2Id, MODEL_NAME, MODEL_V2, address(modelV2));
+        vm.expectEmit(true, true, true, true, address(modelRegistry));
+        emit ModelRegistry.ActiveModelUpdated(modelV2Id, modelV2Id, address(modelV2));
+        vm.expectEmit(true, true, false, true, address(modelRegistry));
+        emit ModelRegistry.ModelVersionPromoted(modelV2Id, MODEL_NAME, MODEL_V2, address(modelV2));
 
-        assertEq(modelRegistry.activeModelId(), bytes32(0));
-        assertEq(modelRegistry.resolve(modelV2Id), address(0));
-        assertEq(modelRegistry.activeVersion(MODEL_NAME), "");
-        assertEq(gate.activeModelHash(), initialHash);
-        assertFalse(gate.consumedProposalIds(propId));
+        MetacognitiveGate.GateDecision memory d =
+            gate.evaluateAndRegisterWithPromotion(p, sig, TRAINER_PUBKEY, MODEL_NAME, MODEL_V2);
+
+        assertTrue(d.approved);
+        assertEq(d.status, ReasonCodes.AUTHORIZED_FOR_INTEGRATION);
+        assertEq(modelRegistry.activeModelId(), modelV2Id);
+        assertEq(modelRegistry.resolve(modelV2Id), address(modelV2));
+        assertTrue(modelRegistry.isPinned(MODEL_NAME, MODEL_V2));
+        assertEq(modelRegistry.pinnedVersion(MODEL_NAME), MODEL_V2);
+        assertEq(modelRegistry.activeVersion(MODEL_NAME), MODEL_V2);
+        assertTrue(modelRegistry.getVersionRecord(MODEL_NAME, MODEL_V2).promoted);
     }
 
     /// 3. Falsificador de promoção não autorizada: chamada direta a `ModelRegistry.promote` ou
