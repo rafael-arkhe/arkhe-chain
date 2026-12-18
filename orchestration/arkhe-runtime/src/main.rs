@@ -83,8 +83,182 @@ fn load_optional_verifying_key_from_env(
     }
 }
 
+/// Subcomando efêmero estritamente em loopback (`127.0.0.1`) para validação HTTP
+/// do protocolo ACAL (acoplado, lesionado e controle negativo anti-mimetismo)
+/// sem dependência de PostgreSQL e com autoridade estritamente observacional.
+async fn run_acal_loopback() -> Result<(), Box<dyn std::error::Error>> {
+    use arkhe_cognition_bridge::AcalTelemetryIpc;
+    use arkhe_runtime::acal_monitor::AcalMonitorService;
+    use axum::{
+        extract::State,
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::io::Write;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    #[derive(serde::Deserialize)]
+    struct LesionRequest {
+        target: String,
+    }
+
+    struct LoopbackAcalState {
+        monitor: Mutex<Arc<AcalMonitorService>>,
+    }
+
+    impl LoopbackAcalState {
+        fn current(&self) -> Arc<AcalMonitorService> {
+            Arc::clone(&self.monitor.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+
+        fn reset(&self) -> Arc<AcalMonitorService> {
+            let fresh = Arc::new(AcalMonitorService::new());
+            let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Arc::clone(&fresh);
+            fresh
+        }
+    }
+
+    let listen_raw = env::var("ARKHE_LISTEN").unwrap_or_else(|_| "127.0.0.1:0".into());
+    let listen_addr: SocketAddr = listen_raw
+        .parse()
+        .map_err(|err| format!("ARKHE_LISTEN inválido '{listen_raw}': {err}"))?;
+    if !listen_addr.ip().is_loopback() {
+        return Err(format!(
+            "fail-closed: acal-loopback aceita apenas endereço loopback (recebido {listen_addr})"
+        )
+        .into());
+    }
+
+    let state = Arc::new(LoopbackAcalState {
+        monitor: Mutex::new(Arc::new(AcalMonitorService::new())),
+    });
+
+    let app = Router::new()
+        .route(
+            "/healthz",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "mode": "acal_loopback",
+                    "authority": "observational_only",
+                }))
+            }),
+        )
+        .route(
+            "/v1/acal/snapshot",
+            get(|State(s): State<Arc<LoopbackAcalState>>| async move {
+                let snapshot = s.current().snapshot();
+                Json(json!(snapshot))
+            }),
+        )
+        .route(
+            "/v1/acal/evaluate",
+            post(
+                |State(s): State<Arc<LoopbackAcalState>>,
+                 Json(telemetry): Json<AcalTelemetryIpc>| async move {
+                    let monitor = s.current();
+                    match monitor.ingest_acal_telemetry(&telemetry) {
+                        Ok(report) => {
+                            let canonical_tau_status = report.provenance.canonical_tau_status();
+                            let snapshot = monitor.snapshot();
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "acal_evaluation": report,
+                                    "acal_snapshot": snapshot,
+                                    "canonical_tau_status": canonical_tau_status,
+                                    "authority": "observational_only",
+                                })),
+                            )
+                                .into_response()
+                        }
+                        Err(err) => (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({
+                                "error_code": "ACAL_SCHEMA_INVALID",
+                                "reason": err.to_string(),
+                                "authority": "observational_only",
+                            })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/v1/acal/lesion",
+            post(
+                |State(s): State<Arc<LoopbackAcalState>>, Json(req): Json<LesionRequest>| async move {
+                    let monitor = s.current();
+                    let applied = match req.target.as_str() {
+                        "none" => false,
+                        "metacognition" | "lesion_metacognition" => monitor.lesion_metacognition(),
+                        "broadcast" | "lesion_broadcast" => monitor.lesion_broadcast(),
+                        "attention_schema" | "lesion_attention_schema" => {
+                            monitor.lesion_attention_schema()
+                        }
+                        "process_self_model" | "lesion_process_self_model" => {
+                            monitor.lesion_process_self_model()
+                        }
+                        other => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error_code": "ACAL_LESION_TARGET_INVALID",
+                                    "reason": format!("alvo de lesão desconhecido: '{other}'"),
+                                    "authority": "observational_only",
+                                })),
+                            )
+                                .into_response();
+                        }
+                    };
+                    let snapshot = monitor.snapshot();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "target": req.target,
+                            "applied": applied,
+                            "acal_snapshot": snapshot,
+                            "authority": "observational_only",
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/acal/reset",
+            post(|State(s): State<Arc<LoopbackAcalState>>| async move {
+                let monitor = s.reset();
+                let snapshot = monitor.snapshot();
+                Json(json!({
+                    "reset": true,
+                    "acal_snapshot": snapshot,
+                    "authority": "observational_only",
+                }))
+            }),
+        )
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+    let bound_addr = listener.local_addr()?;
+    println!("ARKHE_ACAL_LOOPBACK_ADDR={bound_addr}");
+    std::io::stdout().flush()?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
+        .await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if env::args().nth(1).as_deref() == Some("acal-loopback") {
+        return run_acal_loopback().await;
+    }
     if env::args().nth(1).as_deref() == Some("migrate") {
         let telemetry = arkhe_telemetry::init("arkhe-runtime", "info,arkhe_runtime=info")
             .await
