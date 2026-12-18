@@ -107,10 +107,30 @@ pub struct BarrierQualification {
 
 impl BarrierQualification {
     pub fn signing_bytes(&self) -> Vec<u8> {
+        fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let sorted: BTreeMap<String, serde_json::Value> = map
+                        .into_iter()
+                        .map(|(k, v)| (k, canonicalize_json(v)))
+                        .collect();
+                    let mut out = serde_json::Map::new();
+                    for (k, v) in sorted {
+                        out.insert(k, v);
+                    }
+                    serde_json::Value::Object(out)
+                }
+                serde_json::Value::Array(arr) => {
+                    serde_json::Value::Array(arr.into_iter().map(canonicalize_json).collect())
+                }
+                other => other,
+            }
+        }
         let mut unsigned = serde_json::to_value(self).expect("serializable qualification");
         unsigned.as_object_mut().unwrap().remove("signature");
+        let canonical = canonicalize_json(unsigned);
         let mut bytes = b"AKG:BARRIER:QUALIFICATION:v1\0".to_vec();
-        bytes.extend(serde_json::to_vec(&unsigned).expect("canonical json"));
+        bytes.extend(serde_json::to_vec(&canonical).expect("canonical json"));
         bytes
     }
 
