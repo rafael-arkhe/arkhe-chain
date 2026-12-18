@@ -1,5 +1,19 @@
 'use client';
 
+import type { ReactNode } from 'react';
+
+export interface QueryPanelStateProps {
+  isPending: boolean;
+  isError: boolean;
+  error?: unknown;
+  errorMessage?: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+  isEmpty?: boolean;
+  emptyMessage?: string;
+  children: ReactNode;
+}
+
 export {
   Badge,
   Digest,

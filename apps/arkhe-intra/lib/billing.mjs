@@ -1192,6 +1192,35 @@ export function billingAlerts() {
   };
 }
 
+/**
+ * @typedef {{
+ *   thresholdPercent: number;
+ *   enabled?: boolean;
+ *   channel?: 'email' | 'webhook';
+ *   destination?: string;
+ * }} BillingAlertThresholdInput
+ *
+ * @typedef {{
+ *   tenantId?: string;
+ *   channel?: 'email' | 'webhook';
+ *   destination?: string;
+ *   thresholds: BillingAlertThresholdInput[];
+ *   clearAll?: boolean;
+ * }} SaveBillingAlertsInput
+ */
+
+export const BILLING_ALERTS_SAVE_CONTRACT = Object.freeze({
+  maxThresholds: 20,
+  requireClearAllForEmpty: true,
+});
+
+/**
+ * Persiste regras de alerta de cota do tenant.
+ * Requer `clearAll: true` quando `thresholds` estiver vazio.
+ *
+ * @param {SaveBillingAlertsInput} input
+ * @param {{ role?: string }} user
+ */
 export function saveBillingAlerts(input, user) {
   check(user?.role === 'owner', 403, 'Alertas de cota exigem o responsável pela governança.');
   const id = tenant();
