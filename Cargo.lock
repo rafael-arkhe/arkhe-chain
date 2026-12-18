@@ -1903,6 +1903,7 @@ dependencies = [
  "arkhe-ethercat-types",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-metacognition",
  "arkhe-safety-core",
  "arkhe-safety-lease-core",
  "arkhe-safety-mcu",

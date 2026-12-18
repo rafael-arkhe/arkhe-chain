@@ -39,6 +39,10 @@ pub use arkhe_gate::{
     SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlane, SafetyRejection, WatchdogStage,
     REJECTED_AUTHORITY_VIOLATION,
 };
+pub use arkhe_metacognition::{
+    AccessMarker, AttendedStatus, BroadcastEvent, BroadcastToMetacognition, LesionReport,
+    TauEpistemicStatus, NOISE_THRESHOLD,
+};
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
@@ -3037,6 +3041,117 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
     Ok(out)
 }
 
+/// Rastro observacional emitido pela sonda metacognitiva em tempo real durante a execução.
+///
+/// Estritamente observacional: nunca concede autoridade de execução nem sobrepõe
+/// a ordem normativa `safety (MCU) -> token -> nonce -> dispatch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeMetacognitiveTelemetry {
+    /// Marcador de acesso emitido pelo acoplamento GWT ↔ HOT (`None` se broadcast lesionado).
+    pub access_marker: Option<AccessMarker>,
+    /// Estado observável do canal GWT ↔ HOT imediatamente após a observação.
+    pub attended_status: AttendedStatus,
+    /// Indica se a sonda detectou anomalia ou perda de calibração metacognitiva.
+    pub anomaly_detected: bool,
+    /// Classificação epistemológica τ do sinal observado.
+    pub tau_status: TauEpistemicStatus,
+    /// Rótulo textual canônico da disciplina epistemológica τ.
+    pub tau_label: String,
+}
+
+/// Contrato ablatável de telemetria metacognitiva acoplado ao [`AuthorizedActionExecutor`].
+///
+/// Reutiliza [`BroadcastToMetacognition`] e [`TauEpistemicStatus`] sem conceder
+/// autoridade de bypass sobre a `SafetyPlane` ou `ContainmentGate`.
+pub trait RealtimeMetacognitiveProbe: Send + Sync {
+    /// Encaminha um [`BroadcastEvent`] sensorial/motor para o monitor metacognitivo.
+    fn observe_broadcast(
+        &self,
+        event: &BroadcastEvent,
+        source_tau_status: TauEpistemicStatus,
+    ) -> RealtimeMetacognitiveTelemetry;
+
+    /// Retorna o estado observável atual do acoplamento GWT ↔ HOT.
+    fn attended_status(&self) -> AttendedStatus;
+
+    /// Abla (lesiona) o monitor metacognitivo (HOT) para testes diferenciais ACAL.
+    fn lesion_metacognition(&self) -> LesionReport;
+
+    /// Abla (lesiona) o canal de broadcast (GWT) para testes diferenciais ACAL.
+    fn lesion_broadcast(&self) -> LesionReport;
+
+    /// Retorna o último rastro observacional emitido pela sonda, se houver.
+    fn last_telemetry(&self) -> Option<RealtimeMetacognitiveTelemetry>;
+}
+
+/// Stub fail-closed padrão de [`RealtimeMetacognitiveProbe`].
+///
+/// Reporta anomalia ativa, ruído acima do limiar e status epistemológico `NÃO ENCONTRADO`
+/// até que um monitor ablatável real ([`BroadcastToMetacognition`]) seja acoplado.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailClosedMetacognitiveProbeStub;
+
+impl FailClosedMetacognitiveProbeStub {
+    fn fail_closed_status() -> AttendedStatus {
+        AttendedStatus {
+            broadcast_active: false,
+            metacognition_active: false,
+            calibration_active: false,
+            monitored_events: 0,
+            access_markers_emitted: 0,
+            last_broadcast_id: None,
+            last_effective_noise: NOISE_THRESHOLD + 1.0,
+            noise_threshold: NOISE_THRESHOLD,
+            noise_amplified: true,
+        }
+    }
+}
+
+impl RealtimeMetacognitiveProbe for FailClosedMetacognitiveProbeStub {
+    fn observe_broadcast(
+        &self,
+        _event: &BroadcastEvent,
+        _source_tau_status: TauEpistemicStatus,
+    ) -> RealtimeMetacognitiveTelemetry {
+        let tau_status = TauEpistemicStatus::NaoEncontrado;
+        RealtimeMetacognitiveTelemetry {
+            access_marker: None,
+            attended_status: Self::fail_closed_status(),
+            anomaly_detected: true,
+            tau_status,
+            tau_label: tau_status.as_tau_label().to_owned(),
+        }
+    }
+
+    fn attended_status(&self) -> AttendedStatus {
+        Self::fail_closed_status()
+    }
+
+    fn lesion_metacognition(&self) -> LesionReport {
+        LesionReport {
+            applied: false,
+            previous_active: false,
+            active_now: false,
+            effective_noise_after: NOISE_THRESHOLD + 1.0,
+            monitored_events: 0,
+        }
+    }
+
+    fn lesion_broadcast(&self) -> LesionReport {
+        LesionReport {
+            applied: false,
+            previous_active: false,
+            active_now: false,
+            effective_noise_after: NOISE_THRESHOLD + 1.0,
+            monitored_events: 0,
+        }
+    }
+
+    fn last_telemetry(&self) -> Option<RealtimeMetacognitiveTelemetry> {
+        None
+    }
+}
+
 /// Executor híbrido de ações autorizadas (`AuthorizedActionExecutor`).
 ///
 /// Conecta-se à `SafetyPlane` isolada via [`SafetyPlaneClient`] (`McuSafetyPlaneClient` por padrão)
@@ -3059,6 +3174,7 @@ pub struct AuthorizedActionExecutor<
     kill_switch_shm: KillSwitchShm,
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
+    metacognitive_probe: Option<Arc<dyn RealtimeMetacognitiveProbe>>,
 }
 
 impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
@@ -3171,6 +3287,7 @@ impl<
             kill_switch_shm,
             nonce_db_path: config.nonce_db_path,
             journal_path,
+            metacognitive_probe: None,
         })
     }
 
@@ -3224,6 +3341,20 @@ impl<
 
     pub fn dispatcher(&self) -> &D {
         &self.dispatcher
+    }
+
+    /// Acopla uma sonda metacognitiva ablatável ([`RealtimeMetacognitiveProbe`]) ao executor.
+    ///
+    /// A sonda opera de forma estritamente observacional e nunca sobrepõe a ordem normativa
+    /// `fail-closed watchdog/kill switch -> safety (MCU) -> token -> nonce -> dispatch`.
+    pub fn with_metacognitive_probe(mut self, probe: Arc<dyn RealtimeMetacognitiveProbe>) -> Self {
+        self.metacognitive_probe = Some(probe);
+        self
+    }
+
+    /// Retorna a referência opcional para a sonda metacognitiva ablatável acoplada.
+    pub fn metacognitive_probe(&self) -> Option<&Arc<dyn RealtimeMetacognitiveProbe>> {
+        self.metacognitive_probe.as_ref()
     }
 
     /// Engaja o kill switch global de forma persistente e atômica.
