@@ -207,7 +207,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
           {children}
         </main>
         <ArkheFooter
-          left="Arkhe Enterprise · Evidência antes da autoridade · ADR-008: a persona adapta a apresentação."
+          left="Arkhe Enterprise · Evidência verificável · A visualização se adapta ao seu perfil."
           right={<a href={`${urls.core}/verificar`}>Verificador offline</a>}
         />
       </div>

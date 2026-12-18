@@ -1405,12 +1405,17 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(el.textContent).not.toContain('0.042');
     expect(el.textContent).not.toContain('0.912');
 
-    // Tampering immediately switches audioMetrics to unmeasured
+    // Tampering immediately switches audioMetrics to analyzing, then unmeasured if Web Audio API is unavailable
     app.tamperAudio('A');
-    expect(app.audioMetrics().source).toBe('unmeasured');
+    expect(app.audioMetrics().source).toBe('analyzing');
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
+    expect(el.textContent).not.toContain('0.8872');
+    await vi.waitFor(() => {
+      expect(app.audioMetrics().source).toBe('unmeasured');
+    });
     fixture.detectChanges();
     expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeTruthy();
-    expect(el.textContent).not.toContain('0.8872');
 
     // Restoring default audio returns to ledger metrics
     app.setAudioToMatchTarget('A');
@@ -1419,7 +1424,7 @@ describe('App (Arkhe Preflight Studio)', () => {
     });
     expect(app.audioMetrics().clapCosine).toBe('0.8872');
 
-    // Local audio upload transitions to unmeasured
+    // Local audio upload transitions through analyzing then unmeasured when decode fails
     const localBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x10, 0x20, 0x30, 0x40]);
     const localFile = {
       name: 'local_take.wav',
@@ -1427,7 +1432,9 @@ describe('App (Arkhe Preflight Studio)', () => {
       arrayBuffer: async () => localBytes.buffer.slice(0),
     } as unknown as File;
     await app.loadLocalAudioFile('B', localFile);
-    expect(app.audioMetrics().source).toBe('unmeasured');
+    await vi.waitFor(() => {
+      expect(app.audioMetrics().source).toBe('unmeasured');
+    });
     expect(app.audioMetrics().reason).toContain('Deck B');
   });
 
@@ -1549,5 +1556,178 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(toggleB.getAttribute('aria-expanded')).toBe('true');
     expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeTruthy();
     expect(el.querySelector('[data-testid="c2pa-manifest-json-B"]')).toBeTruthy();
+  });
+
+  it('routes sequential single-file drops to Target A then Target B, rejects files above 25 MB, and preserves MIME type on download', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/health') {
+        return new Response(JSON.stringify({status: 'ok', version: '23', releaseDate: '2026-10-11'}), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        });
+      }
+      return new Response(JSON.stringify({available: false}), {
+        status: 503,
+        headers: {'Content-Type': 'application/json'},
+      });
+    });
+
+    const mp3Payload = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02]);
+    const flacPayload = new Uint8Array([0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x03, 0x04]);
+
+    const makeChannel = (len: number, amp: number) => {
+      const data = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        data[i] = Math.sin((2 * Math.PI * 440 * i) / 48000) * amp;
+      }
+      return data;
+    };
+
+    const decodeAudioData = vi.fn(async (buf: ArrayBuffer) => {
+      const view = new Uint8Array(buf);
+      if (view[0] === 0x49 && view[1] === 0x44 && view[2] === 0x33) {
+        const samples = makeChannel(2048, 0.75);
+        return {
+          sampleRate: 48000,
+          duration: 10.5,
+          length: samples.length,
+          numberOfChannels: 2,
+          getChannelData: () => samples,
+        } as unknown as AudioBuffer;
+      }
+      if (view[0] === 0x66 && view[1] === 0x4c && view[2] === 0x61 && view[3] === 0x43) {
+        const samples = makeChannel(2048, 0.5);
+        return {
+          sampleRate: 96000,
+          duration: 6.2,
+          length: samples.length,
+          numberOfChannels: 2,
+          getChannelData: () => samples,
+        } as unknown as AudioBuffer;
+      }
+      const demoSamples = makeChannel(1024, 0.25);
+      return {
+        sampleRate: 44100,
+        duration: 3.2,
+        length: demoSamples.length,
+        numberOfChannels: 1,
+        getChannelData: () => demoSamples,
+      } as unknown as AudioBuffer;
+    });
+
+    const originalAudioContext = (window as unknown as {AudioContext?: unknown}).AudioContext;
+    (window as unknown as {AudioContext?: unknown}).AudioContext = function MockAudioContext() {
+      return {
+        state: 'running',
+        decodeAudioData,
+      };
+    };
+
+    try {
+      await TestBed.configureTestingModule({
+        imports: [App],
+      }).compileComponents();
+
+      const fixture = TestBed.createComponent(App);
+      const app = fixture.componentInstance;
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        expect(app.isVerifying()).toBe(false);
+      });
+
+      const mp3File = {
+        name: 'session_a.mp3',
+        type: 'audio/mpeg',
+        size: mp3Payload.byteLength,
+        arrayBuffer: async () => mp3Payload.buffer.slice(0),
+      } as unknown as File;
+
+      const flacFile = {
+        name: 'session_b.flac',
+        type: 'audio/flac',
+        size: flacPayload.byteLength,
+        arrayBuffer: async () => flacPayload.buffer.slice(0),
+      } as unknown as File;
+
+      // 1) First single-file drop populates Target A and flips intakeAudioTarget to B
+      expect(app.intakeAudioTarget()).toBe('A');
+      await app.handleIntakeFiles([mp3File]);
+      expect(app.audioAName()).toBe('session_a.mp3');
+      expect(app.audioAIsLocalUpload()).toBe(true);
+      expect(app.intakeAudioTarget()).toBe('B');
+
+      await vi.waitFor(() => {
+        expect(app.audioAMeta().sampleRate).toBe(48000);
+        expect(app.audioAMeta().durationSec).toBe(10.5);
+        expect(app.audioAMeta().channels).toBe(2);
+      });
+      expect(Math.max(...app.audioAWaveformPoints())).toBeGreaterThan(20);
+
+      // 2) Second single-file drop populates Target B without overwriting Target A
+      await app.handleIntakeFiles([flacFile]);
+      expect(app.audioAName()).toBe('session_a.mp3');
+      expect(app.audioBName()).toBe('session_b.flac');
+      expect(app.audioBIsLocalUpload()).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(app.audioBMeta().sampleRate).toBe(96000);
+        expect(app.audioBMeta().durationSec).toBe(6.2);
+        expect(app.audioBMeta().channels).toBe(2);
+        expect(app.audioMetrics().source).toBe('browser_dsp');
+      });
+      expect(Math.max(...app.audioBWaveformPoints())).toBeGreaterThan(15);
+
+      // 3) downloadAudio preserves each deck's original MIME type and filename
+      const downloadedBlobs: Blob[] = [];
+      vi.spyOn(URL, 'createObjectURL').mockImplementation(obj => {
+        downloadedBlobs.push(obj as Blob);
+        return `blob:audio-${downloadedBlobs.length}`;
+      });
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const createdAnchors: HTMLAnchorElement[] = [];
+      const origCreateElement = document.createElement.bind(document);
+      vi.spyOn(document, 'createElement').mockImplementation(((tagName: string, options?: ElementCreationOptions) => {
+        const el = origCreateElement(tagName, options);
+        if (tagName.toLowerCase() === 'a') {
+          createdAnchors.push(el as HTMLAnchorElement);
+        }
+        return el;
+      }) as typeof document.createElement);
+
+      app.downloadAudio('A');
+      app.downloadAudio('B');
+
+      expect(clickSpy).toHaveBeenCalledTimes(2);
+      expect(downloadedBlobs[0].type).toBe('audio/mpeg');
+      expect(downloadedBlobs[1].type).toBe('audio/flac');
+      expect(createdAnchors[0].download).toBe('session_a.mp3');
+      expect(createdAnchors[1].download).toBe('session_b.flac');
+
+      // 4) Files above 25 MB fail fast before arrayBuffer(), decoding, or C2PA inspection
+      const inspectCallsBefore = fetchSpy.mock.calls.filter(([url]) => String(url) === '/api/c2pa/inspect').length;
+      const decodeCallsBefore = decodeAudioData.mock.calls.length;
+      const oversizedArrayBuffer = vi.fn(async () => new ArrayBuffer(8));
+      const oversizedFile = {
+        name: 'huge_master.flac',
+        type: 'audio/flac',
+        size: 26 * 1024 * 1024,
+        arrayBuffer: oversizedArrayBuffer,
+      } as unknown as File;
+
+      const loaded = await app.loadLocalAudioFile('A', oversizedFile);
+      expect(loaded).toBe(false);
+      expect(oversizedArrayBuffer).not.toHaveBeenCalled();
+      expect(decodeAudioData.mock.calls.length).toBe(decodeCallsBefore);
+      expect(fetchSpy.mock.calls.filter(([url]) => String(url) === '/api/c2pa/inspect').length).toBe(inspectCallsBefore);
+      expect(app.dropzoneError()).toContain('25 MB');
+      expect(app.notifications.toasts().some(t => t.severity === 'error' && t.message.includes('25 MB'))).toBe(true);
+
+      // 5) Restoring Target A resets intakeAudioTarget back to A
+      app.setAudioToMatchTarget('A');
+      expect(app.intakeAudioTarget()).toBe('A');
+    } finally {
+      (window as unknown as {AudioContext?: unknown}).AudioContext = originalAudioContext;
+    }
   });
 });

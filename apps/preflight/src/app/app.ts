@@ -13,6 +13,7 @@ import {
 } from './models/arkhe.types';
 import {
   AudioComparativeMetricsView,
+  AudioDeckMetadata,
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
@@ -65,6 +66,14 @@ export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
 const DSP_TARGET_SAMPLE_RATE = 16000;
 const DSP_MAX_DURATION_SEC = 30;
 const DSP_MAX_SAMPLES = DSP_TARGET_SAMPLE_RATE * DSP_MAX_DURATION_SEC;
+const WAVEFORM_BAR_COUNT = 64;
+const DEFAULT_WAVEFORM_POINTS: readonly number[] = Array<number>(WAVEFORM_BAR_COUNT).fill(10);
+const DEMO_AUDIO_METADATA: AudioDeckMetadata = {
+  mimeType: 'audio/wav',
+  sampleRate: 44100,
+  durationSec: 3.2,
+  channels: 1,
+};
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -147,6 +156,8 @@ export class App {
   readonly audioBName = signal<string>(this.scenarios()[0].audioBName);
   readonly audioABytes = signal<Uint8Array | null>(this.scenarios()[0].audioABytes);
   readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
+  readonly audioAMeta = signal<AudioDeckMetadata>(DEMO_AUDIO_METADATA);
+  readonly audioBMeta = signal<AudioDeckMetadata>(DEMO_AUDIO_METADATA);
   readonly audioAComputedSha = signal<string>('—');
   readonly audioBComputedSha = signal<string>('—');
   readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
@@ -434,14 +445,9 @@ export class App {
     return {nodes, edges, width: Math.max(760, currentX + 60), height: 320};
   });
 
-  // Audio waveforms computed points
-  readonly audioAWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioABytes());
-  });
-
-  readonly audioBWaveformPoints = computed(() => {
-    return this.generateWaveformPoints(this.audioBBytes());
-  });
+  // Audio waveforms decoded PCM peak bars
+  readonly audioAWaveformPoints = signal<readonly number[]>(DEFAULT_WAVEFORM_POINTS);
+  readonly audioBWaveformPoints = signal<readonly number[]>(DEFAULT_WAVEFORM_POINTS);
 
   private verificationRequestId = 0;
   private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -534,9 +540,9 @@ export class App {
         return localView;
       }
       return {
-        source: 'unmeasured',
+        source: 'analyzing',
         badgeLabel: 'Analisando PCM Local…',
-        sourceLabel: 'Não medido',
+        sourceLabel: 'Analisando',
         reason: deckReason,
         clapCosine: 'Não medido',
         pitchContourDtw: 'Não medido',
@@ -747,10 +753,15 @@ export class App {
     this.audioBBytes.set(found.audioBBytes);
     this.audioAName.set(found.audioAName);
     this.audioBName.set(found.audioBName);
+    this.audioAMeta.set(DEMO_AUDIO_METADATA);
+    this.audioBMeta.set(DEMO_AUDIO_METADATA);
+    this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
+    this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
     this.audioAIsLocalUpload.set(false);
     this.audioBIsLocalUpload.set(false);
     this.audioATampered.set(false);
     this.audioBTampered.set(false);
+    this.intakeAudioTarget.set('A');
     this.audioMetricsSeq++;
     this.browserAudioMetrics.set(null);
     this.audioAJumbfScan.set(null);
@@ -900,14 +911,16 @@ export class App {
     this.audioPlayProgress.set(0);
   }
 
-  downloadWav(target: 'A' | 'B') {
+  downloadAudio(target: 'A' | 'B') {
     const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
     const name = target === 'A' ? this.audioAName() : this.audioBName();
+    const meta = target === 'A' ? this.audioAMeta() : this.audioBMeta();
     if (!bytes) return;
 
+    const mimeType = meta.mimeType || 'application/octet-stream';
     const arrayBuffer = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(arrayBuffer).set(bytes);
-    const blob = new Blob([arrayBuffer], {type: 'audio/wav'});
+    const blob = new Blob([arrayBuffer], {type: mimeType});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -952,10 +965,15 @@ export class App {
     }
 
     if (audioFiles.length === 1) {
-      await this.loadLocalAudioFile(this.intakeAudioTarget(), audioFiles[0]);
+      const target = this.intakeAudioTarget();
+      const loaded = await this.loadLocalAudioFile(target, audioFiles[0]);
+      if (loaded && target === 'A') {
+        this.intakeAudioTarget.set('B');
+      }
     } else if (audioFiles.length >= 2) {
       await this.loadLocalAudioFile('A', audioFiles[0]);
       await this.loadLocalAudioFile('B', audioFiles[1]);
+      this.intakeAudioTarget.set('A');
       if (audioFiles.length > 2) {
         const ignoredNames = audioFiles.slice(2).map(f => f.name || 'arquivo sem nome');
         const ignoredList = ignoredNames.join(', ');
@@ -1013,17 +1031,34 @@ export class App {
     }
   }
 
-  async loadLocalAudioFile(target: 'A' | 'B', file: File) {
+  async loadLocalAudioFile(target: 'A' | 'B', file: File): Promise<boolean> {
+    if (file.size > MAX_AUDIO_UPLOAD_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      const msg = `Arquivo "${file.name}" (${sizeMb} MB) excede o limite de 25 MB.`;
+      this.dropzoneError.set(msg);
+      this.notifications.error(msg);
+      return false;
+    }
+
+    this.browserAudioMetrics.set(null);
     const arrayBuffer = await file.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
 
     this.dropzoneError.set(null);
+    const initialMeta: AudioDeckMetadata = {
+      mimeType: this.inferAudioMimeType(file),
+      sampleRate: null,
+      durationSec: null,
+      channels: null,
+    };
 
     if (target === 'A') {
       this.userUploadedA = true;
       this.audioASource.set('local');
       this.audioABytes.set(bytes);
       this.audioAName.set(file.name);
+      this.audioAMeta.set(initialMeta);
+      this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
       this.audioAIsLocalUpload.set(true);
       this.audioAJumbfScan.set(null);
     } else {
@@ -1031,6 +1066,8 @@ export class App {
       this.audioBSource.set('local');
       this.audioBBytes.set(bytes);
       this.audioBName.set(file.name);
+      this.audioBMeta.set(initialMeta);
+      this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
       this.audioBIsLocalUpload.set(true);
       this.audioBJumbfScan.set(null);
     }
@@ -1047,6 +1084,7 @@ export class App {
     }
     void this.computeLocalAudioMetrics();
     void this.executeVerification();
+    return true;
   }
 
   setAudioToMatchTarget(target: 'A' | 'B') {
@@ -1058,16 +1096,21 @@ export class App {
         this.audioASeq++;
         this.audioASource.set('demo');
         this.audioABytes.set(bytes);
+        this.audioAMeta.set(DEMO_AUDIO_METADATA);
+        this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
         this.audioAIsLocalUpload.set(false);
         this.audioATampered.set(false);
         this.audioAJumbfScan.set(null);
         this.audioAName.set(scn.audioAName);
+        this.intakeAudioTarget.set('A');
         this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
         this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
       } else {
         this.audioBSeq++;
         this.audioBSource.set('demo');
         this.audioBBytes.set(bytes);
+        this.audioBMeta.set(DEMO_AUDIO_METADATA);
+        this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
         this.audioBIsLocalUpload.set(false);
         this.audioBTampered.set(false);
         this.audioBJumbfScan.set(null);
@@ -1084,6 +1127,7 @@ export class App {
         this.audioMetricsSeq++;
         this.browserAudioMetrics.set(null);
       } else {
+        this.browserAudioMetrics.set(null);
         void this.computeLocalAudioMetrics();
       }
       void this.executeVerification();
@@ -1094,6 +1138,7 @@ export class App {
   tamperAudio(target: 'A' | 'B') {
     const existing = target === 'A' ? this.audioABytes() : this.audioBBytes();
     if (!existing) return;
+    this.browserAudioMetrics.set(null);
     const tampered = new Uint8Array(existing.length + 4);
     tampered.set(existing, 0);
     tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
@@ -1351,13 +1396,41 @@ export class App {
     }
 
     try {
-      const [pcmA, pcmB] = await Promise.all([
+      const [resultA, resultB] = await Promise.allSettled([
         this.decodeToDownsampledMonoPcm(bytesA),
         this.decodeToDownsampledMonoPcm(bytesB),
       ]);
       if (seq !== this.audioMetricsSeq) return;
 
-      const metrics = await this.verifier.computeAudioMetrics(pcmA, pcmB, DSP_TARGET_SAMPLE_RATE);
+      if (resultA.status === 'fulfilled') {
+        const decA = resultA.value;
+        this.audioAMeta.update(prev => ({
+          ...prev,
+          sampleRate: decA.sampleRate,
+          durationSec: decA.durationSec,
+          channels: decA.channels,
+        }));
+        this.audioAWaveformPoints.set(decA.waveformPoints);
+      }
+      if (resultB.status === 'fulfilled') {
+        const decB = resultB.value;
+        this.audioBMeta.update(prev => ({
+          ...prev,
+          sampleRate: decB.sampleRate,
+          durationSec: decB.durationSec,
+          channels: decB.channels,
+        }));
+        this.audioBWaveformPoints.set(decB.waveformPoints);
+      }
+
+      if (resultA.status === 'rejected') throw resultA.reason;
+      if (resultB.status === 'rejected') throw resultB.reason;
+
+      const metrics = await this.verifier.computeAudioMetrics(
+        resultA.value.pcm,
+        resultB.value.pcm,
+        DSP_TARGET_SAMPLE_RATE
+      );
       if (seq !== this.audioMetricsSeq) return;
 
       this.browserAudioMetrics.set(this.buildBrowserDspAudioMetricsView(metrics));
@@ -1652,24 +1725,35 @@ export class App {
     }
   }
 
-  private generateWaveformPoints(bytes: Uint8Array | null): number[] {
-    if (!bytes || bytes.length <= 44) {
-      return Array(64).fill(10);
+  private inferAudioMimeType(file: File): string {
+    const rawType = (file.type || '').trim();
+    if (rawType) return rawType;
+    const lower = (file.name || '').toLowerCase();
+    if (lower.endsWith('.wav')) return 'audio/wav';
+    if (lower.endsWith('.mp3')) return 'audio/mpeg';
+    if (lower.endsWith('.flac')) return 'audio/flac';
+    if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
+    if (lower.endsWith('.ogg')) return 'audio/ogg';
+    if (lower.endsWith('.opus')) return 'audio/opus';
+    if (lower.endsWith('.aac')) return 'audio/aac';
+    return 'application/octet-stream';
+  }
+
+  private computeWaveformBarsFromPcm(pcm: Float32Array): number[] {
+    if (pcm.length === 0) {
+      return [...DEFAULT_WAVEFORM_POINTS];
     }
     const points: number[] = [];
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const numSamples = Math.floor((bytes.length - 44) / 2);
-    const step = Math.max(1, Math.floor(numSamples / 64));
-
-    for (let i = 0; i < 64; i++) {
+    const step = Math.max(1, Math.floor(pcm.length / WAVEFORM_BAR_COUNT));
+    for (let i = 0; i < WAVEFORM_BAR_COUNT; i++) {
+      const start = i * step;
+      const end = i === WAVEFORM_BAR_COUNT - 1 ? pcm.length : Math.min(pcm.length, start + step);
       let maxAmp = 0;
-      const start = 44 + i * step * 2;
-      for (let s = 0; s < step && start + s * 2 + 1 < bytes.length; s += 4) {
-        const val = Math.abs(view.getInt16(start + s * 2, true));
-        if (val > maxAmp) maxAmp = val;
+      for (let s = start; s < end; s++) {
+        const amp = Math.abs(pcm[s]);
+        if (amp > maxAmp) maxAmp = amp;
       }
-      const normalizedHeight = Math.max(4, Math.min(48, Math.round((maxAmp / 32768) * 48)));
-      points.push(normalizedHeight);
+      points.push(Math.max(4, Math.min(48, Math.round(maxAmp * 48))));
     }
     return points;
   }
@@ -1810,7 +1894,13 @@ export class App {
     };
   }
 
-  private async decodeToDownsampledMonoPcm(bytes: Uint8Array): Promise<Float32Array> {
+  private async decodeToDownsampledMonoPcm(bytes: Uint8Array): Promise<{
+    pcm: Float32Array;
+    sampleRate: number;
+    durationSec: number;
+    channels: number;
+    waveformPoints: number[];
+  }> {
     if (typeof window === 'undefined') {
       throw new Error('Ambiente sem suporte a Web Audio API.');
     }
@@ -1830,6 +1920,10 @@ export class App {
 
     const srcRate = decoded.sampleRate > 0 ? decoded.sampleRate : DSP_TARGET_SAMPLE_RATE;
     const channelCount = Math.max(1, decoded.numberOfChannels || 1);
+    const durationSec =
+      Number.isFinite(decoded.duration) && decoded.duration > 0
+        ? decoded.duration
+        : decoded.length / srcRate;
     const maxSrcSamples = Math.min(decoded.length, Math.floor(srcRate * DSP_MAX_DURATION_SEC));
 
     const mono = new Float32Array(maxSrcSamples);
@@ -1843,23 +1937,34 @@ export class App {
       }
     }
 
+    const waveformPoints = this.computeWaveformBarsFromPcm(mono);
+
+    let pcm: Float32Array;
     if (srcRate === DSP_TARGET_SAMPLE_RATE) {
-      return mono.length > DSP_MAX_SAMPLES ? mono.subarray(0, DSP_MAX_SAMPLES) : mono;
+      pcm = mono.length > DSP_MAX_SAMPLES ? mono.subarray(0, DSP_MAX_SAMPLES) : mono;
+    } else {
+      const targetLen = Math.min(
+        DSP_MAX_SAMPLES,
+        Math.max(1, Math.floor((mono.length * DSP_TARGET_SAMPLE_RATE) / srcRate))
+      );
+      const ratio = srcRate / DSP_TARGET_SAMPLE_RATE;
+      const resampled = new Float32Array(targetLen);
+      for (let i = 0; i < targetLen; i++) {
+        const srcIdx = i * ratio;
+        const idx0 = Math.floor(srcIdx);
+        const idx1 = Math.min(mono.length - 1, idx0 + 1);
+        const frac = srcIdx - idx0;
+        resampled[i] = mono[idx0] * (1 - frac) + mono[idx1] * frac;
+      }
+      pcm = resampled;
     }
 
-    const targetLen = Math.min(
-      DSP_MAX_SAMPLES,
-      Math.max(1, Math.floor((mono.length * DSP_TARGET_SAMPLE_RATE) / srcRate))
-    );
-    const ratio = srcRate / DSP_TARGET_SAMPLE_RATE;
-    const resampled = new Float32Array(targetLen);
-    for (let i = 0; i < targetLen; i++) {
-      const srcIdx = i * ratio;
-      const idx0 = Math.floor(srcIdx);
-      const idx1 = Math.min(mono.length - 1, idx0 + 1);
-      const frac = srcIdx - idx0;
-      resampled[i] = mono[idx0] * (1 - frac) + mono[idx1] * frac;
-    }
-    return resampled;
+    return {
+      pcm,
+      sampleRate: srcRate,
+      durationSec,
+      channels: channelCount,
+      waveformPoints,
+    };
   }
 }

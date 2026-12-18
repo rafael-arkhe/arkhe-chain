@@ -367,4 +367,66 @@ contract CircleGatewayTest is Test {
             keccak256("paused")
         );
     }
+
+    function test_completeRoyaltySettlement_succeedsAfterPermissionlessFrontRun() public {
+        uint256 amount = 3_000_000;
+        bytes32 frontRunNonce = keccak256("circle-cctp-v2-frontrun-nonce");
+        bytes32 sourceTxHash = keccak256("solana-burn-frontrun-tx");
+        bytes memory cctpMessage = _buildCctpV2Message(
+            SOLANA_DOMAIN, frontRunNonce, creator, amount, TRUSTED_REMOTE_GATEWAY, WORK_ID, PROVENANCE_HASH, SPLITS_HASH
+        );
+
+        // Permissionless third party front-runs MessageTransmitter.receiveMessage directly.
+        vm.prank(unauthorized);
+        bool delivered = messageTransmitter.receiveMessage(cctpMessage, ATTESTATION);
+        assertTrue(delivered);
+        assertEq(usdc.balanceOf(creator), amount);
+
+        bytes32 sourceAndNonce = keccak256(abi.encode(SOLANA_DOMAIN, frontRunNonce));
+        assertEq(messageTransmitter.usedNonces(sourceAndNonce), 1);
+
+        bytes32 expectedReceiptId =
+            gateway.computeReceiptId(WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, frontRunNonce, sourceTxHash);
+
+        // Relayer completes settlement: must NOT revert on used nonce, must NOT double-mint, and MUST record inboundReceipts.
+        vm.expectEmit(true, true, true, true, address(gateway));
+        emit CircleArkheRoyaltyGateway.RoyaltySettlementCompleted(
+            expectedReceiptId, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, frontRunNonce, sourceTxHash, relayer
+        );
+
+        vm.prank(relayer);
+        bytes32 receiptId = gateway.completeRoyaltySettlement(
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, frontRunNonce, sourceTxHash
+        );
+
+        assertEq(receiptId, expectedReceiptId);
+        assertEq(usdc.balanceOf(creator), amount);
+        assertTrue(gateway.processedReceipts(receiptId));
+
+        (
+            bytes32 storedReceiptId,
+            bytes32 storedWorkId,
+            bytes32 storedProvenanceHash,
+            bytes32 storedSourceTxHash,
+            uint32 storedSourceDomain,
+            bytes32 storedSourceNonce,
+            address storedRelayer,
+            uint64 settledAt
+        ) = gateway.inboundReceipts(receiptId);
+        assertEq(storedReceiptId, expectedReceiptId);
+        assertEq(storedWorkId, WORK_ID);
+        assertEq(storedProvenanceHash, PROVENANCE_HASH);
+        assertEq(storedSourceTxHash, sourceTxHash);
+        assertEq(storedSourceDomain, SOLANA_DOMAIN);
+        assertEq(storedSourceNonce, frontRunNonce);
+        assertEq(storedRelayer, relayer);
+        assertGt(settledAt, 0);
+
+        // Replay of the same receipt still reverts idempotently.
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(CircleArkheRoyaltyGateway.ReceiptAlreadyProcessed.selector, receiptId));
+        gateway.completeRoyaltySettlement(
+            cctpMessage, ATTESTATION, WORK_ID, PROVENANCE_HASH, SOLANA_DOMAIN, frontRunNonce, sourceTxHash
+        );
+    }
 }
