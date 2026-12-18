@@ -398,6 +398,157 @@ def _evaluate_stage(
     }
 
 
+def _sample_perturbation_uncertainty(
+    params: tuple[jnp.ndarray, ...],
+    xs: jnp.ndarray,
+    ctxs: jnp.ndarray,
+    *,
+    eps_scale: float = 0.08,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calcula predições centrais e incerteza epistêmica por perturbação determinística de contexto.
+
+    Usa exclusivamente as entradas ``(xs, ctxs)`` sem consultar alvos ``ys``.
+    """
+    base_preds = _predict_batch(params, xs, ctxs)
+    dim = int(ctxs.shape[-1])
+    idx = jnp.arange(dim, dtype=jnp.float32)
+    pert_vectors = (
+        jnp.sin(idx + 0.5) * eps_scale,
+        jnp.cos(idx + 0.5) * eps_scale,
+        jnp.sin(2.0 * idx + 1.0) * eps_scale,
+        jnp.cos(2.0 * idx + 1.0) * eps_scale,
+    )
+    perturbed = jnp.stack(
+        [_predict_batch(params, xs, ctxs + pv[None, :]) for pv in pert_vectors],
+        axis=0,
+    )
+    variance = jnp.mean(jnp.var(perturbed, axis=0), axis=-1)
+    return np.asarray(base_preds, dtype=np.float64), np.asarray(variance, dtype=np.float64)
+
+
+def _fit_calibration_scale(
+    variances: np.ndarray,
+    observed: np.ndarray,
+) -> float:
+    """Ajusta escala escalar de calibração (temperature scaling) no split de treino."""
+    med_var = float(np.median(variances))
+    base_scale = max(med_var, 1e-6)
+    best_scale = base_scale
+    best_brier = float("inf")
+    obs_f = observed.astype(np.float64)
+    for mult in (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0):
+        scale = base_scale * mult
+        probs = np.clip(np.exp(-variances / scale), 0.05, 0.95)
+        brier = float(np.mean((probs - obs_f) ** 2))
+        if brier < best_brier:
+            best_brier = brier
+            best_scale = scale
+    return best_scale
+
+
+def _stage_calibration_predictions(
+    params: tuple[jnp.ndarray, ...],
+    train_split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    eval_split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    *,
+    error_threshold: float,
+) -> list[tuple[int, bool]]:
+    """Deriva pares binários ``(predicted_bps, observed)`` calibrados em ponto fixo."""
+    tr_xs, tr_ctxs, tr_ys = train_split
+    tr_preds, tr_vars = _sample_perturbation_uncertainty(params, tr_xs, tr_ctxs)
+    tr_err = np.mean((tr_preds - np.asarray(tr_ys, dtype=np.float64)) ** 2, axis=-1)
+    tr_obs = tr_err <= error_threshold
+    scale = _fit_calibration_scale(tr_vars, tr_obs)
+
+    ev_xs, ev_ctxs, ev_ys = eval_split
+    ev_preds, ev_vars = _sample_perturbation_uncertainty(params, ev_xs, ev_ctxs)
+    ev_err = np.mean((ev_preds - np.asarray(ev_ys, dtype=np.float64)) ** 2, axis=-1)
+    ev_obs = ev_err <= error_threshold
+    ev_probs = np.clip(np.exp(-ev_vars / scale), 0.05, 0.95)
+
+    return [
+        (int(round(float(prob) * 10_000.0)), bool(obs))
+        for prob, obs in zip(ev_probs, ev_obs, strict=True)
+    ]
+
+
+def _build_dream_acal_telemetry_ipc(
+    *,
+    step_index: int,
+    consolidated_metrics: dict[str, float],
+    baseline_metrics: dict[str, float],
+    hist: dict[str, list[Any]],
+    ece_bps: int | None,
+    provenance: str = "in_memory_simulation",
+    tau_status: str = "DERIVADO",
+    attestation_digest: str | None = None,
+) -> dict[str, Any]:
+    """Constrói um envelope canônico ``acal-ipc/v2`` compatível com ``AcalMonitorService``."""
+    retention_ok = consolidated_metrics["retention_recovery"] > 0.0
+    heldout_ok = consolidated_metrics["heldout_loss"] <= baseline_metrics["heldout_loss"]
+    first_order_ok = bool(retention_ok and heldout_ok)
+
+    vis = float(hist["V"][-1]) if hist["V"] else 0.5
+    purity = float(hist["P"][-1]) if hist["P"] else 0.5
+    salience_bps = max(0, min(10_000, int(round(vis * 10_000.0))))
+    focus_share_bps = max(0, min(10_000, int(round(purity * 10_000.0))))
+    competition_bps = 10_000 - focus_share_bps
+    calibrated_conf_bps = (
+        max(0, min(10_000, 10_000 - int(ece_bps))) if ece_bps is not None else None
+    )
+    noise_level = max(0.0, float(consolidated_metrics["heldout_loss"]))
+    effective_noise = max(0.0, noise_level * 0.5)
+
+    payload: dict[str, Any] = {
+        "schema_version": rsi_evidence.ACAL_IPC_SCHEMA_VERSION,
+        "provenance": provenance,
+        "tau_status": tau_status,
+        "modeling_scope": "ProcessDynamics",
+        "observation": {
+            "step_index": int(step_index),
+            "competing_signals": [
+                {
+                    "signal_id": "dream-rsi-consolidated",
+                    "label": "dream_rsi_consolidation",
+                    "salience_bps": salience_bps,
+                    "noise_level": noise_level,
+                }
+            ],
+            "attended_focus_id": "dream-rsi-consolidated",
+            "actual_focus_share_bps": focus_share_bps,
+            "actual_competition_bps": competition_bps,
+            "actual_transition": "Maintain" if first_order_ok else "Contested",
+            "first_order_task_succeeded": first_order_ok,
+        },
+        "self_report": {
+            "modeling_scope": "ProcessDynamics",
+            "reported_focus_id": "dream-rsi-consolidated",
+            "reported_focus_share_bps": focus_share_bps,
+            "reported_competition_bps": competition_bps,
+            "reported_transition": "Maintain" if first_order_ok else "Contested",
+            "process_confidence_bps": calibrated_conf_bps,
+            "schema_active": True,
+            "process_model_active": True,
+            "reported_dwell_steps": max(1, int(step_index)),
+        },
+        "broadcast_event": {
+            "broadcast_id": f"dream-rsi-step-{int(step_index)}",
+            "source_module": "arkhe-rsi-jax.dream_rsi_eval",
+            "salience_bps": salience_bps,
+            "noise_level": noise_level,
+            "effective_noise": effective_noise,
+            "calibrated_confidence_bps": calibrated_conf_bps,
+            "broadcast_active": True,
+            "metacognition_active": True,
+        },
+        "focus_dwell_steps": max(1, int(step_index)),
+        "focus_transitions_tracked": 1,
+    }
+    if provenance == "hardware_attested" and attestation_digest is not None:
+        payload["attestation_digest"] = attestation_digest
+    return payload
+
+
 def _prepare_dream_nostr_event(
     state: DreamRSIState,
     key: jax.Array,
@@ -475,6 +626,7 @@ def run_dream_rsi_evaluation(
     nostr_private_key_hex: str | None = None,
     created_at: int | None = None,
     aux_rand: bytes | None = None,
+    max_ece_regression_bps: int = 500,
 ) -> dict[str, Any]:
     """Executa avaliação determinística Dream-RSI + meta-aprendizagem e monta handoff."""
     if not math.isfinite(lr) or lr <= 0.0:
@@ -645,9 +797,78 @@ def run_dream_rsi_evaluation(
     alignment_metrics, coupled_trajectory = rsi_evidence.derive_alignment_and_coupled_trajectory(
         hist, mode="dream_rsi"
     )
+
+    # 4b. Calibração metacognitiva ACAL via validador Rust (`acal-ipc/v2` + `calibrate_history`)
+    base_ev_xs, base_ev_ctxs, base_ev_ys = benchmarks["base_eval"]
+    base_ev_preds = np.asarray(
+        _predict_batch(baseline_params, base_ev_xs, base_ev_ctxs), dtype=np.float64
+    )
+    base_ev_err = np.mean((base_ev_preds - np.asarray(base_ev_ys, dtype=np.float64)) ** 2, axis=-1)
+    error_threshold = max(float(np.median(base_ev_err)), 1e-6)
+
+    baseline_cal_preds = _stage_calibration_predictions(
+        baseline_params,
+        benchmarks["base_train"],
+        benchmarks["heldout_eval"],
+        error_threshold=error_threshold,
+    )
+    combined_train = (
+        jnp.concatenate([benchmarks["base_train"][0], benchmarks["shift_train"][0]], axis=0),
+        jnp.concatenate([benchmarks["base_train"][1], benchmarks["shift_train"][1]], axis=0),
+        jnp.concatenate([benchmarks["base_train"][2], benchmarks["shift_train"][2]], axis=0),
+    )
+    consolidated_cal_preds = _stage_calibration_predictions(
+        dream_params,
+        combined_train,
+        benchmarks["heldout_eval"],
+        error_threshold=error_threshold,
+    )
+    cohort_label = f"arkhe-rsi-jax/dream-rsi/dim{int(dim)}-seed{int(seed)}"
+    min_cal_samples = min(16, len(consolidated_cal_preds))
+    probe_ipc = _build_dream_acal_telemetry_ipc(
+        step_index=len(hist["states"]),
+        consolidated_metrics=consolidated_metrics,
+        baseline_metrics=baseline_metrics,
+        hist=hist,
+        ece_bps=None,
+    )
+    baseline_cal_report = rsi_evidence.verify_acal_rsi_calibration(
+        probe_ipc,
+        baseline_cal_preds,
+        cohort_label=f"{cohort_label}/baseline",
+        minimum_samples=min_cal_samples,
+    )
+    baseline_ece_bps = baseline_cal_report["ece_bps"]
+    consolidated_probe = rsi_evidence.verify_acal_rsi_calibration(
+        probe_ipc,
+        consolidated_cal_preds,
+        cohort_label=cohort_label,
+        minimum_samples=min_cal_samples,
+        baseline_ece_bps=baseline_ece_bps,
+        max_ece_regression_bps=max_ece_regression_bps,
+    )
+    acal_ipc = _build_dream_acal_telemetry_ipc(
+        step_index=len(hist["states"]),
+        consolidated_metrics=consolidated_metrics,
+        baseline_metrics=baseline_metrics,
+        hist=hist,
+        ece_bps=consolidated_probe["ece_bps"],
+    )
+    acal_calibration = rsi_evidence.build_acal_calibration_block(
+        acal_ipc=acal_ipc,
+        predictions=consolidated_cal_preds,
+        cohort_label=cohort_label,
+        minimum_samples=min_cal_samples,
+        baseline_ece_bps=baseline_ece_bps,
+        max_ece_regression_bps=max_ece_regression_bps,
+        nostr_private_key_hex=privkey,
+        aux_rand=explicit_aux_rand,
+    )
+
     extensions = rsi_evidence.build_extensions_attachment(
         alignment_metrics=alignment_metrics,
         coupled_trajectory=coupled_trajectory,
+        acal_calibration=acal_calibration,
     )
     ext_digest = rsi_evidence.compute_extensions_digest(extensions)
     evidence_bundle = rsi_evidence.build_evidence_bundle(
@@ -704,6 +925,7 @@ def run_dream_rsi_evaluation(
             "rollback_ref": rollback_ref,
         },
         "worker_execution_id": worker_record["execution_id"],
+        "acal_calibration": acal_calibration["calibration_report"],
     }
 
     return {
@@ -711,6 +933,7 @@ def run_dream_rsi_evaluation(
         "evidence_bundle": evidence_bundle,
         "extensions": extensions,
         "worker_record": worker_record,
+        "acal_calibration": acal_calibration,
     }
 
 
