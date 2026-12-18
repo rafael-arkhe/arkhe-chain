@@ -126,7 +126,6 @@ contract Governance {
     error EmergencyEnvelopeAlreadyConsumed();
     error EmergencyRotationEpochAlreadyConsumed();
     error EmergencyValidatorSetMismatch();
-    error SlhDsaStarkVerificationDeferredToPhase2();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -579,21 +578,6 @@ contract Governance {
         bytes32 previous = slhDsaQuorumRoot;
         slhDsaQuorumRoot = newSlhDsaQuorumRoot;
         emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
-    }
-
-    /**
-     * @notice Explicit Phase 2 hook for trustless on-chain PQ-STARK verification over `slhDsaQuorumRoot`.
-     * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
-     *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
-     */
-    function rotateEmergencyAuthorityWithSlhDsaStark(
-        bytes32,
-        uint64,
-        uint256,
-        bytes calldata,
-        bytes calldata
-    ) external pure {
-        revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
     function _createProposal(

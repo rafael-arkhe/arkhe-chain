@@ -414,16 +414,6 @@ contract GovernanceTest is ZkTestHelper {
         vm.expectRevert(Governance.OnlySelf.selector);
         governance.setEmergencySlhDsaQuorumRoot(slhRoot);
 
-        // Phase 2 STARK rotation hook must remain fail-closed (no fake/stubbed verifier in Phase 1).
-        vm.expectRevert(Governance.SlhDsaStarkVerificationDeferredToPhase2.selector);
-        governance.rotateEmergencyAuthorityWithSlhDsaStark(
-            keccak256("next-valset"),
-            INITIAL_EPOCH + 1,
-            INITIAL_TOTAL_WEIGHT,
-            "",
-            ""
-        );
-
         bytes memory callData = abi.encodeCall(Governance.setEmergencySlhDsaQuorumRoot, (slhRoot));
         bytes32 actionId = governance.createActionProposal(
             keccak256("anchor-slh-dsa-quorum-root-phase1"),
