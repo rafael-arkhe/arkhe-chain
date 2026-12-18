@@ -57,6 +57,38 @@ pub const fn tau_status_label(status: TauEpistemicStatus) -> &'static str {
     status.as_tau_label()
 }
 
+/// Comparação cabeça-a-cabeça entre o regime ACAL acoplado (`coupled`) e o
+/// baseline sem automonitoramento (`lesioned` / `unmonitored`) sob o mesmo orçamento.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalBaselineComparison {
+    /// Rótulo do baseline comparado (ex.: `"unmonitored_lesioned"` ou `"noop_negative_control"`).
+    pub baseline_label: String,
+    /// Orçamento fixo de passos aplicado igualmente a ambos os regimes.
+    pub budget_steps: u32,
+    /// Brier score em ppm no regime acoplado (`coupled`).
+    pub coupled_brier_score_ppm: u32,
+    /// Brier score em ppm no baseline sem automonitoramento.
+    pub baseline_brier_score_ppm: u32,
+    /// ECE em bps no regime acoplado (`coupled`).
+    pub coupled_ece_bps: u16,
+    /// ECE em bps no baseline sem automonitoramento.
+    pub baseline_ece_bps: u16,
+    /// Risco seletivo (AURC) em bps no regime acoplado (`coupled`).
+    pub coupled_selective_risk_bps: u16,
+    /// Risco seletivo (AURC) em bps no baseline sem automonitoramento.
+    pub baseline_selective_risk_bps: u16,
+    /// Taxa de recuperação de erro em bps no regime acoplado (`coupled`).
+    pub coupled_error_recovery_rate_bps: u16,
+    /// Taxa de recuperação de erro em bps no baseline sem automonitoramento.
+    pub baseline_error_recovery_rate_bps: u16,
+    /// Latência determinística média por episódio (unidades de custo) no regime acoplado.
+    pub coupled_latency_units: u32,
+    /// Latência determinística média por episódio (unidades de custo) no baseline.
+    pub baseline_latency_units: u32,
+    /// Verdadeiro quando `coupled` iguala ou supera o baseline em calibração e recuperação sob mesmo orçamento.
+    pub parity_passed: bool,
+}
+
 /// Contrato versionado de entrada para um caso do domínio `acal_ablation` em `cognition-bench/v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcalBenchmarkCase {
@@ -73,6 +105,12 @@ pub struct AcalBenchmarkCase {
     /// Passos por episódio (usado no protocolo `attention_schema`).
     #[serde(default)]
     pub steps_per_seed: Option<usize>,
+    /// Orçamento fixo de passos por episódio para avaliação comparativa de calibração e recuperação de erro.
+    #[serde(default)]
+    pub budget_steps: Option<u32>,
+    /// Quando `true`, executa cenário multi-step dedicado de recuperação de erro de ferramenta sob orçamento fixo.
+    #[serde(default)]
+    pub error_recovery_scenario: bool,
     /// Quando `true`, o caso espera rejeição fail-closed (ex.: controle negativo no-op ou `n < 20`).
     #[serde(default)]
     pub expect_fail_closed: bool,
@@ -115,6 +153,24 @@ pub struct AcalCaseReport {
     pub lesioned_mean: Option<f64>,
     /// Deriva absoluta de primeira ordem entre acoplado e lesionado (protocolo AST).
     pub first_order_abs_drift: Option<f64>,
+    /// Brier score (em ppm, 0..=1_000_000) derivado do `CalibrationReport` no regime acoplado.
+    #[serde(default)]
+    pub brier_score_ppm: Option<u32>,
+    /// Expected Calibration Error (em bps, 0..=10_000) derivado do `CalibrationReport` no regime acoplado.
+    #[serde(default)]
+    pub ece_bps: Option<u16>,
+    /// Risco seletivo residual (AURC em bps, 0..=10_000) sob abstenção guiada por `confidence_bps`.
+    #[serde(default)]
+    pub selective_risk_bps: Option<u16>,
+    /// Taxa de recuperação de erro de ferramenta (em bps, 0..=10_000) sob orçamento fixo.
+    #[serde(default)]
+    pub error_recovery_rate_bps: Option<u16>,
+    /// Orçamento fixo de passos por episódio aplicado igualmente a `coupled` e ao baseline.
+    #[serde(default)]
+    pub budget_steps: Option<u32>,
+    /// Comparação cabeça-a-cabeça entre `coupled` e o baseline sem automonitoramento sob mesmo orçamento.
+    #[serde(default)]
+    pub baseline_comparison: Option<AcalBaselineComparison>,
     /// Indica se o caso esperava rejeição fail-closed.
     pub expect_fail_closed: bool,
     /// Indica se o modo fail-closed foi efetivamente acionado.
