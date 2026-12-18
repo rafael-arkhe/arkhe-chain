@@ -101,6 +101,7 @@ jobs:
       - run: python scripts/record_gate.py static -- make verify-static
       - run: python scripts/record_gate.py artifact-vectors -- python verification/scripts/verify-vectors.py
       - run: python scripts/record_gate.py agi-params-sync -- python scripts/sync_agi_params.py --check
+      - run: python scripts/record_gate.py lean-bridge-verdict-parity -- python3 scripts/check_lean_bridge_verdict_parity.py
       - run: python scripts/record_gate.py format -- cargo fmt --all --check
       - run: python scripts/record_gate.py lockfile-integrity -- cargo metadata --format-version 1 --locked
       - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates

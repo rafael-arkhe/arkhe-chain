@@ -122,7 +122,9 @@ def load_bundle_verdict_codes(
             or not isinstance(py_const, str)
             or not py_const
         ):
-            raise ValueError(f"FAIL_CLOSED: metadados de veredito inválidos em {ABI_FILENAME}: {entry!r}")
+            raise ValueError(
+                f"FAIL_CLOSED: metadados de veredito inválidos em {ABI_FILENAME}: {entry!r}"
+            )
         if raw_num in codes:
             raise ValueError(f"FAIL_CLOSED: código duplicado {raw_num} em {ABI_FILENAME}")
         codes[raw_num] = label
@@ -209,7 +211,11 @@ def parse_python_agi_validators(py_path: Path) -> tuple[dict[str, int], dict[int
         target_name: str | None = None
         value_node: ast.expr | None = None
 
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
             target_name = node.targets[0].id
             value_node = node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -242,7 +248,9 @@ def parse_python_agi_validators(py_path: Path) -> tuple[dict[str, int], dict[int
     for key_node, val_node in zip(verdict_names_node.keys, verdict_names_node.values, strict=True):
         if isinstance(key_node, ast.Name):
             if key_node.id not in constants:
-                raise ValueError(f"chave desconhecida {key_node.id!r} em VERDICT_NAMES de {py_path}")
+                raise ValueError(
+                    f"chave desconhecida {key_node.id!r} em VERDICT_NAMES de {py_path}"
+                )
             code = constants[key_node.id]
         elif (
             isinstance(key_node, ast.Constant)
@@ -317,9 +325,7 @@ def check_python_parity(
         for code, expected_label in sorted(expected_codes.items()):
             expected_const = py_consts_map[code]
             if expected_const not in constants:
-                errors.append(
-                    f"{py_path}: constante {expected_const} (código {code}) ausente"
-                )
+                errors.append(f"{py_path}: constante {expected_const} (código {code}) ausente")
             elif constants[expected_const] != code:
                 errors.append(
                     f"{py_path}: constante {expected_const} = {constants[expected_const]}, "
@@ -390,8 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.bridge_paths is None:
         sibling_bridge = (
-            repo_root.parent
-            / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs"
+            repo_root.parent / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs"
         )
         if sibling_bridge.is_file():
             bridge_paths.insert(0, sibling_bridge)
@@ -412,9 +417,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         errors = check_parity(expected_codes, bridge_paths)
-        errors.extend(
-            check_python_parity(expected_codes, py_validator_paths, expected_py_consts)
-        )
+        errors.extend(check_python_parity(expected_codes, py_validator_paths, expected_py_consts))
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

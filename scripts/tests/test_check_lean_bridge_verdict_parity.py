@@ -85,9 +85,7 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
 
         swapped = original.replace(
             "AGI_ERR_SPECTRAL_NORM = 18", "AGI_ERR_SPECTRAL_NORM = 23", 1
-        ).replace(
-            "AGI_ERR_TRAJECTORY_EMPTY = 23", "AGI_ERR_TRAJECTORY_EMPTY = 18", 1
-        )
+        ).replace("AGI_ERR_TRAJECTORY_EMPTY = 23", "AGI_ERR_TRAJECTORY_EMPTY = 18", 1)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_py = Path(tmpdir) / "agi_validators.py"
             tmp_py.write_text(swapped, encoding="utf-8")

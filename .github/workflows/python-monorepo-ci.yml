@@ -41,6 +41,10 @@ jobs:
             cognition/arkhe-runtime/**
             integrations/arkhe-python-runtime/**
             scripts/sync_agi_params.py
+            scripts/check_lean_bridge_verdict_parity.py
+            orchestration/arkhe-runtime/src/lean_bridge.rs
+            formal/bundle.lock.json
+            formal/vendor/arkhe-formal-bundle-v2.0.0.tar.gz
             .github/workflows/python-monorepo-ci.yml
 
   uv-workspace-and-native:
@@ -132,6 +136,9 @@ jobs:
       - name: Verify arkhe-rsi-jax artifact hygiene
         run: uv run --no-sync python python/packages/arkhe-rsi-jax/check_rsi_hygiene.py
 
+      - name: Verify Lean/Rust/Python AGI verdict code parity (0..=26)
+        run: python3 scripts/check_lean_bridge_verdict_parity.py
+
       - name: Verify arkhe-vectors CLI backed by arkhe-native
         run: |
           uv run --frozen --no-sync arkhe-vectors --profile all --counts 1,3,4,5,7 --output /tmp/arkhe-vectors.json
@@ -188,6 +195,7 @@ jobs:
         run: |
           uv run --no-sync python python/packages/arkhe-rsi-jax/check_rsi_hygiene.py
           python3 scripts/sync_agi_params.py --check
+          python3 scripts/check_lean_bridge_verdict_parity.py
 
       - name: Ruff lint check on arkhe-rsi-jax
         run: uv run --no-sync ruff check python/packages/arkhe-rsi-jax

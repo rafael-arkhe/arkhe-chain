@@ -197,6 +197,8 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Verify formal/bundle.lock.json, agi_params.rs, and WASM bundle digest
         run: python3 scripts/sync_agi_params.py --check
+      - name: Verify Lean/Rust/Python AGI verdict code parity (0..=26)
+        run: python3 scripts/check_lean_bridge_verdict_parity.py
       - name: Rebuild pure WASM invariant module and verify SHA-256 parity
         run: |
           set -euo pipefail
