@@ -55,10 +55,10 @@ pub use safety_client::{
     SignedSafetyReceipt, UnixSocketSafetyPlaneClient,
 };
 pub use safety_lease::{
-    derive_evm_proof_hash, LeaseSignature, SafetyEpochLease, SafetyEpochLeaseVerifier,
-    SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
-    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, SAFETY_EPOCH_LEASE_DOMAIN,
-    SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
+    derive_evm_proof_hash, encode_canonical_signing_bytes_v2, LeaseSignature, SafetyEpochLease,
+    SafetyEpochLeaseVerifier, SafetyLeaseError, SharedMemoryLeaseBus, DEFAULT_MAX_CLOCK_SKEW_SECS,
+    DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN, GOLDEN_VECTORS_V2_JSON,
+    SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION, SAFETY_LEASE_BUS_PATH_ENV,
 };
 use std::collections::BTreeMap;
 use std::{
@@ -1286,11 +1286,19 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                         reason: format!("safety plane post-execution receipt failed: {err}"),
                     };
                 }
-                AuthorizationDecision::Allow {
-                    authorization_ref: receipt.authorization_ref,
-                }
+                Self::authorize_checked_with_proof(receipt)
             }
             Err(reject) => reject,
+        }
+    }
+
+    /// Único construtor verificado de [`AuthorizationDecision::Allow`], exigindo um
+    /// [`ConstitutionalAuthorizationReceipt`] já validado pelo núcleo.
+    fn authorize_checked_with_proof(
+        receipt: ConstitutionalAuthorizationReceipt,
+    ) -> AuthorizationDecision {
+        AuthorizationDecision::Allow {
+            authorization_ref: receipt.authorization_ref,
         }
     }
 
@@ -1304,9 +1312,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         metrics: &agi_gate::AgiAuthorizationMetrics,
     ) -> AuthorizationDecision {
         match self.authorize_with_receipt(intent, worker_record, policy, metrics) {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1499,9 +1505,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             .authorize_admitted_with_receipt(intent, worker, policy, evidence, metrics)
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1570,9 +1574,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1687,9 +1689,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -1907,9 +1907,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2018,9 +2016,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2140,9 +2136,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2255,9 +2249,7 @@ impl<R: PolicyResolver> ContainmentGate<R> {
             )
             .await
         {
-            Ok(receipt) => AuthorizationDecision::Allow {
-                authorization_ref: receipt.authorization_ref,
-            },
+            Ok(receipt) => Self::authorize_checked_with_proof(receipt),
             Err(reject) => reject,
         }
     }
@@ -2461,53 +2453,64 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         } else {
             None
         };
-        let formal_digest =
-            if let Some(spec) = self.resolver.required_formal_predicate(intent, policy) {
-                use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
-                let proof = match evidence.formal_proof(worker.digest()).await {
-                    Ok(Some(p)) => p,
-                    _ => return reject("required formal proof unavailable"),
-                };
-                let checked = match (&spec, &proof) {
-                    (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
-                        arkhe_verify_core::license::verify(
-                            proof,
-                            spec,
-                            policy.policy_digest,
-                            intent,
-                            worker,
-                        )
-                    }
-                    (
-                        FormalPredicate::PaymentMandate(spec),
-                        ProofCarryingOutput::PaymentMandate(proof),
-                    ) => arkhe_verify_core::payment::verify(
+        let formal_digest = if let Some(spec) =
+            self.resolver.required_formal_predicate(intent, policy)
+        {
+            use arkhe_core::formal_proof::{FormalPredicate, ProofCarryingOutput};
+            let proof = match evidence.formal_proof(worker.digest()).await {
+                Ok(Some(p)) => p,
+                _ => return reject("required formal proof unavailable"),
+            };
+            let checked = match (&spec, &proof) {
+                (FormalPredicate::License(spec), ProofCarryingOutput::License(proof)) => {
+                    arkhe_verify_core::license::verify(
                         proof,
                         spec,
                         policy.policy_digest,
                         intent,
                         worker,
-                    ),
-                    _ => Err("formal proof kind does not match required predicate"),
-                };
-                if let Err(reason) = checked {
-                    return reject(reason);
+                    )
                 }
-                let digest = proof.digest();
-                match evidence.get(digest).await {
-                    Ok(Some(e))
-                        if e.record_hash == digest
-                            && e.payload_digest == digest
-                            && e.kind == "FormalProof"
-                            && e.subject == worker.digest()
-                            && e.policy_digest == Some(policy.policy_digest)
-                            && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
-                    _ => return reject("formal proof not admitted with expected provenance"),
-                }
-                Some((spec.digest(), digest))
-            } else {
-                None
+                (
+                    FormalPredicate::PaymentMandate(spec),
+                    ProofCarryingOutput::PaymentMandate(proof),
+                ) => arkhe_verify_core::payment::verify(
+                    proof,
+                    spec,
+                    policy.policy_digest,
+                    intent,
+                    worker,
+                ),
+                (
+                    FormalPredicate::Lean4Refinement(spec),
+                    ProofCarryingOutput::Lean4Refinement(proof),
+                ) => arkhe_verify_core::lean4_refinement::verify(
+                    proof,
+                    spec,
+                    policy.policy_digest,
+                    intent,
+                    worker,
+                ),
+                _ => Err("formal proof kind does not match required predicate"),
             };
+            if let Err(reason) = checked {
+                return reject(reason);
+            }
+            let digest = proof.digest();
+            match evidence.get(digest).await {
+                Ok(Some(e))
+                    if e.record_hash == digest
+                        && e.payload_digest == digest
+                        && e.kind == "FormalProof"
+                        && e.subject == worker.digest()
+                        && e.policy_digest == Some(policy.policy_digest)
+                        && e.causal_parents == vec![worker.digest(), worker.input_digest] => {}
+                _ => return reject("formal proof not admitted with expected provenance"),
+            }
+            Some((spec.digest(), digest))
+        } else {
+            None
+        };
         let result = self.authorize_checked_with_receipt(
             intent,
             Some(worker),
@@ -3030,8 +3033,276 @@ mod agi_gate_containment_tests {
         });
         let allowed = gate.authorize_with_metrics(&intent, Some(&worker), &policy, &metrics);
         assert!(
-            matches!(allowed, AuthorizationDecision::Allow { .. }),
-            "expected Allow with explicit AgiAuthorizationMetrics, got {allowed:?}"
+            allowed.into_authorization_ref().is_ok(),
+            "expected Allow with explicit AgiAuthorizationMetrics"
         );
+    }
+
+    #[tokio::test]
+    async fn containment_gate_lean4_refinement_enforces_ed25519_quorum_and_causal_binding() {
+        use arkhe_core::evidence::{EvidenceEnvelope, EvidenceReader};
+        use arkhe_core::formal_proof::{
+            FormalPredicate, Lean4RefinementPolicy, Lean4RefinementProof, Lean4VerifierSignature,
+            ProofCarryingOutput,
+        };
+        use arkhe_core::work::{ContextEntry, ContextKind};
+        use async_trait::async_trait;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::collections::BTreeMap;
+
+        #[derive(Clone)]
+        struct Lean4PolicyResolver(FormalPredicate);
+        impl PolicyResolver for Lean4PolicyResolver {
+            fn required_formal_predicate(
+                &self,
+                _: &WorkIntent,
+                _: &PolicyBinding,
+            ) -> Option<FormalPredicate> {
+                Some(self.0.clone())
+            }
+            fn required_worker_evidence(
+                &self,
+                _: &WorkIntent,
+                _: &PolicyBinding,
+            ) -> Option<arkhe_governance::EvidenceKindRequirement> {
+                Some(arkhe_governance::EvidenceKindRequirement {
+                    allowed_modules: vec!["lean4-worker".into()],
+                    allowed_operations: vec![CognitiveOperation::Analyze],
+                })
+            }
+            fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+                PolicyVerdict::Allow
+            }
+        }
+
+        struct Lean4EvidenceStore {
+            worker: WorkerExecutionRecord,
+            proof: ProofCarryingOutput,
+            policy_digest: Digest32,
+        }
+        #[async_trait]
+        impl EvidenceReader for Lean4EvidenceStore {
+            async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+                if hash == self.worker.digest() {
+                    return Ok(Some(EvidenceEnvelope {
+                        record_hash: hash,
+                        kind: "WorkerExecutionRecord".into(),
+                        subject: self.worker.input_digest,
+                        payload_digest: hash,
+                        policy_digest: None,
+                        causal_parents: vec![],
+                    }));
+                }
+                if hash == self.proof.digest() {
+                    return Ok(Some(EvidenceEnvelope {
+                        record_hash: hash,
+                        kind: "FormalProof".into(),
+                        subject: self.worker.digest(),
+                        payload_digest: hash,
+                        policy_digest: Some(self.policy_digest),
+                        causal_parents: vec![self.worker.digest(), self.worker.input_digest],
+                    }));
+                }
+                Ok(None)
+            }
+            async fn formal_proof(
+                &self,
+                _: Digest32,
+            ) -> Result<Option<ProofCarryingOutput>, String> {
+                Ok(Some(self.proof.clone()))
+            }
+        }
+
+        let v1 = SigningKey::from_bytes(&[61u8; 32]);
+        let v2 = SigningKey::from_bytes(&[62u8; 32]);
+        let v3 = SigningKey::from_bytes(&[63u8; 32]);
+        let rogue = SigningKey::from_bytes(&[64u8; 32]);
+        let policy = PolicyBinding {
+            policy_id: "lean4-refinement-policy".into(),
+            version: 1,
+            policy_digest: Digest32([7u8; 32]),
+        };
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "lean4-worker".into(),
+            module_version: "1".into(),
+            input_digest: Digest32([10u8; 32]),
+            output_digest: Digest32([11u8; 32]),
+            evidence_refs: vec![],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+            execution_id: "lean4-exec-1".into(),
+        };
+        let intent = WorkIntent {
+            requested_by: "operator".into(),
+            intent_type: WorkIntentType::DraftDocument,
+            target: Digest32([12u8; 32]),
+            parameters_digest: worker.output_digest,
+            context: vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: worker.input_digest,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+            context_refs: vec![],
+            request_identity: RequestIdentity::new(b"lean4-intent-1"),
+            claimed_created_at: 100,
+        };
+        let mut metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        metrics.perturbed = Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: metrics.transition.next,
+            radius_e6: 50_000,
+        });
+        metrics.rsi_step_delta = Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        });
+        let spec = Lean4RefinementPolicy {
+            required_kernel_mode: "lean4-ffi".into(),
+            quorum_threshold: 2,
+            total_verifiers: 3,
+            policy_digest: policy.policy_digest,
+            trusted_verifiers: BTreeMap::from([
+                ("verifier-1".into(), v1.verifying_key().to_bytes()),
+                ("verifier-2".into(), v2.verifying_key().to_bytes()),
+                ("verifier-3".into(), v3.verifying_key().to_bytes()),
+            ]),
+        };
+        let gate = ContainmentGate::with_capability_gate(
+            Lean4PolicyResolver(FormalPredicate::Lean4Refinement(spec)),
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+        .with_safety_plane_client(Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ));
+
+        let sign_store = |mut proof: Lean4RefinementProof, signers: &[(&str, &SigningKey)]| {
+            let digest = proof.signing_digest();
+            proof.quorum_signatures = signers
+                .iter()
+                .map(|(id, key)| Lean4VerifierSignature {
+                    verifier_id: (*id).into(),
+                    signature: key.sign(&digest.0).to_bytes().to_vec(),
+                })
+                .collect();
+            Lean4EvidenceStore {
+                worker: worker.clone(),
+                proof: ProofCarryingOutput::Lean4Refinement(Box::new(proof)),
+                policy_digest: policy.policy_digest,
+            }
+        };
+
+        let base_proof = Lean4RefinementProof {
+            intent_digest: intent.digest(),
+            proposal_digest: worker.digest(),
+            verdict_digest: Digest32([21u8; 32]),
+            commit_certificate_digest: Digest32([22u8; 32]),
+            policy_digest: policy.policy_digest,
+            kernel_mode: "lean4-ffi".into(),
+            verdict_code: 0,
+            approved: true,
+            commit_lamport: 7,
+            quorum_signatures: vec![],
+        };
+
+        // Quórum 2-de-3 válido deve ser aprovado.
+        let valid_store = sign_store(
+            base_proof.clone(),
+            &[("verifier-1", &v1), ("verifier-2", &v2)],
+        );
+        let decision = gate
+            .authorize_admitted_with_metrics(&intent, &worker, &policy, &valid_store, &metrics)
+            .await;
+        assert!(
+            decision.into_authorization_ref().is_ok(),
+            "expected Allow for valid 2-of-3 quorum"
+        );
+
+        // Assinatura forjada deve ser rejeitada.
+        let mut forged_store = sign_store(
+            base_proof.clone(),
+            &[("verifier-1", &v1), ("verifier-2", &v2)],
+        );
+        if let ProofCarryingOutput::Lean4Refinement(proof) = &mut forged_store.proof {
+            proof.quorum_signatures[0].signature[0] ^= 0xFF;
+        }
+        assert!(matches!(
+            gate.authorize_admitted_with_metrics(&intent, &worker, &policy, &forged_store, &metrics)
+                .await,
+            AuthorizationDecision::Reject { ref reason }
+                if reason == "invalid Lean 4 refinement verifier signature"
+        ));
+
+        // Assinatura duplicada do mesmo verificador deve ser rejeitada.
+        let dup_store = sign_store(
+            base_proof.clone(),
+            &[("verifier-1", &v1), ("verifier-1", &v1)],
+        );
+        assert!(matches!(
+            gate.authorize_admitted_with_metrics(&intent, &worker, &policy, &dup_store, &metrics)
+                .await,
+            AuthorizationDecision::Reject { ref reason }
+                if reason == "duplicate Lean 4 refinement verifier signature"
+        ));
+
+        // Verificador fora da política deve ser rejeitado.
+        let untrusted_store = sign_store(
+            base_proof.clone(),
+            &[("verifier-1", &v1), ("rogue-verifier", &rogue)],
+        );
+        assert!(matches!(
+            gate.authorize_admitted_with_metrics(
+                &intent,
+                &worker,
+                &policy,
+                &untrusted_store,
+                &metrics
+            )
+            .await,
+            AuthorizationDecision::Reject { ref reason }
+                if reason == "untrusted Lean 4 refinement verifier signature"
+        ));
+
+        // Replay de intent_digest de outro WorkIntent deve ser rejeitado.
+        let mut other_intent = intent.clone();
+        other_intent.request_identity = RequestIdentity::new(b"lean4-intent-other");
+        let mut replayed = base_proof.clone();
+        replayed.intent_digest = other_intent.digest();
+        let replay_store = sign_store(replayed, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+        assert!(matches!(
+            gate.authorize_admitted_with_metrics(&intent, &worker, &policy, &replay_store, &metrics)
+                .await,
+            AuthorizationDecision::Reject { ref reason }
+                if reason == "Lean 4 refinement intent digest mismatch"
+        ));
+
+        // proposal_digest diferente de worker.digest() deve ser rejeitado.
+        let mut wrong_proposal = base_proof;
+        wrong_proposal.proposal_digest = Digest32([0xEEu8; 32]);
+        let wrong_proposal_store =
+            sign_store(wrong_proposal, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+        assert!(matches!(
+            gate.authorize_admitted_with_metrics(
+                &intent,
+                &worker,
+                &policy,
+                &wrong_proposal_store,
+                &metrics
+            )
+            .await,
+            AuthorizationDecision::Reject { ref reason }
+                if reason == "Lean 4 refinement proposal digest mismatch"
+        ));
     }
 }

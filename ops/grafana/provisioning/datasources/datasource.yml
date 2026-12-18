@@ -9,7 +9,7 @@ datasources:
   - name: Tempo
     uid: arkhe-tempo
     type: tempo
-    url: http://tempo:3200
+    url: ${ARKHE_TEMPO_URL:-http://tempo:3200}
     access: proxy
     isDefault: false
     jsonData:

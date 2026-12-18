@@ -1,20 +1,25 @@
 use crate::cid::CidV1;
 use arkhe_p2p::{EndpointPolicy, Limits};
-use arkhe_p2p_guard::{P2pGuardPolicy, TokenBucketRateLimiter};
+use arkhe_p2p_guard::{
+    connection_limits_behaviour, BoundedWorkerPool, P2pGuardPolicy, PeerAdmissionPolicy,
+    TokenBucketRateLimiter,
+};
 use futures::StreamExt;
-use libp2p_connection_limits::{self as connection_limits, ConnectionLimits};
+use libp2p_connection_limits as connection_limits;
 use libp2p_core::{upgrade, Multiaddr, Transport};
 use libp2p_identity::{Keypair, PeerId};
 use libp2p_noise as noise;
 use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::dial_opts::DialOpts;
 use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
 use libp2p_tcp as tcp;
 use libp2p_yamux as yamux;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 /// Protocolo libp2p request-response para recuperação de chunks endereçados por conteúdo.
@@ -149,17 +154,20 @@ impl BlossomHttpFetcher {
     }
 }
 
+/// Limite máximo de bytes por frame CBOR no protocolo `/arkhe/omninode/chunk/1.0.0`.
+pub const MAX_CHUNK_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChunkRequest {
-    cid: String,
+pub struct ChunkRequest {
+    pub cid: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChunkResponse {
-    data: Option<Vec<u8>>,
+pub struct ChunkResponse {
+    pub data: Option<Vec<u8>>,
 }
 
-mod chunk_server_behaviour {
+mod behaviour {
     #![allow(unreachable_code)]
     use super::*;
 
@@ -167,11 +175,19 @@ mod chunk_server_behaviour {
     #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
     pub(super) struct ChunkServerBehaviour {
         pub(super) connection_limits: connection_limits::Behaviour,
-        pub(super) request_response: request_response::cbor::Behaviour<ChunkRequest, ChunkResponse>,
+        pub(super) chunks: request_response::Behaviour<
+            request_response::cbor::codec::Codec<ChunkRequest, ChunkResponse>,
+        >,
     }
 }
 
-use chunk_server_behaviour::{ChunkServerBehaviour, ChunkServerBehaviourEvent};
+use behaviour::{ChunkServerBehaviour, ChunkServerBehaviourEvent};
+
+fn bounded_chunk_codec() -> request_response::cbor::codec::Codec<ChunkRequest, ChunkResponse> {
+    request_response::cbor::codec::Codec::<ChunkRequest, ChunkResponse>::default()
+        .set_request_size_maximum(MAX_CHUNK_FRAME_BYTES as u64)
+        .set_response_size_maximum(MAX_CHUNK_FRAME_BYTES as u64)
+}
 
 fn build_tcp_swarm<B: NetworkBehaviour>(
     identity: Keypair,
@@ -191,9 +207,9 @@ fn build_tcp_swarm<B: NetworkBehaviour>(
     Ok(Swarm::new(transport, behaviour, peer_id, config))
 }
 
-/// Servidor leve sobre `libp2p` (TCP + Noise + Yamux + request-response CBOR)
-/// blindado com `connection_limits::Behaviour`, identidade persistente, allowlist fail-closed
-/// de `PeerId` e `TokenBucketRateLimiter<PeerId>`.
+/// Servidor sobre `libp2p` (TCP + Noise + Yamux + request-response CBOR) com identidade
+/// persistente, `connection_limits::Behaviour`, política de admissão fail-closed,
+/// `TokenBucketRateLimiter<PeerId>` e `BoundedWorkerPool`.
 pub struct Libp2pChunkServer {
     peer_id: PeerId,
     listen_addr: Multiaddr,
@@ -203,36 +219,37 @@ pub struct Libp2pChunkServer {
 }
 
 impl Libp2pChunkServer {
-    /// Inicia um nó provedor `libp2p` escutando em `listen_addr` (ex.: `/ip4/127.0.0.1/tcp/0`)
-    /// com identidade persistente `identity`, política `P2pGuardPolicy` e allowlist fail-closed de `PeerId`.
+    /// Inicia um nó provedor `libp2p` com identidade persistente (`Keypair`), política de
+    /// admissão fail-closed (`PeerAdmissionPolicy`) e limites de recursos (`P2pGuardPolicy`).
     pub async fn start(
-        listen_addr: Multiaddr,
         identity: Keypair,
-        policy: P2pGuardPolicy,
-        allowed_peers: impl IntoIterator<Item = PeerId>,
+        listen_addr: Multiaddr,
+        admission_policy: Arc<dyn PeerAdmissionPolicy>,
+        guard_policy: P2pGuardPolicy,
     ) -> Result<Self, FetchError> {
-        let allowed_peers: HashSet<PeerId> = allowed_peers.into_iter().collect();
-        let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&policy);
-        let conn_limits = ConnectionLimits::default()
-            .with_max_established_incoming(Some(policy.max_established_incoming))
-            .with_max_established_outgoing(Some(policy.max_established_outgoing))
-            .with_max_established(Some(policy.max_established_total))
-            .with_max_established_per_peer(Some(policy.max_established_per_peer))
-            .with_max_pending_incoming(Some(policy.max_pending_incoming))
-            .with_max_pending_outgoing(Some(policy.max_pending_outgoing));
+        let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&guard_policy);
+        let worker_pool = BoundedWorkerPool::from_policy(&guard_policy);
+        let reply_capacity = guard_policy
+            .worker_pool_concurrency
+            .saturating_mul(4)
+            .max(16);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<(
+            request_response::ResponseChannel<ChunkResponse>,
+            ChunkResponse,
+        )>(reply_capacity);
 
         let mut swarm = build_tcp_swarm(
             identity,
             ChunkServerBehaviour {
-                connection_limits: connection_limits::Behaviour::new(conn_limits),
-                request_response:
-                    request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
-                        [(
-                            StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                            ProtocolSupport::Full,
-                        )],
-                        request_response::Config::default(),
-                    ),
+                connection_limits: connection_limits_behaviour(&guard_policy),
+                chunks: request_response::Behaviour::with_codec(
+                    bounded_chunk_codec(),
+                    [(
+                        StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+                        ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default(),
+                ),
             },
             Duration::from_secs(30),
         )?;
@@ -256,37 +273,54 @@ impl Libp2pChunkServer {
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some((channel, response)) = reply_rx.recv() => {
+                        let _ = swarm.behaviour_mut().chunks.send_response(channel, response);
+                    }
                     event = swarm.select_next_some() => {
-                        if let SwarmEvent::Behaviour(ChunkServerBehaviourEvent::RequestResponse(
-                            request_response::Event::Message {
-                                peer,
-                                message: request_response::Message::Request {
-                                    request,
-                                    channel,
+                        match event {
+                            SwarmEvent::ConnectionEstablished { peer_id: remote_peer, .. } => {
+                                if admission_policy.check_peer(&remote_peer).is_err() {
+                                    let _ = swarm.disconnect_peer_id(remote_peer);
+                                }
+                            }
+                            SwarmEvent::Behaviour(ChunkServerBehaviourEvent::Chunks(
+                                request_response::Event::Message {
+                                    peer,
+                                    message: request_response::Message::Request {
+                                        request,
+                                        channel,
+                                        ..
+                                    },
                                     ..
-                                },
-                                ..
-                            },
-                        )) = event
-                        {
-                            // Fail-closed: allowlist vazia ou PeerId não autorizado rejeita sem consultar storage
-                            if allowed_peers.is_empty() || !allowed_peers.contains(&peer) {
-                                drop(channel);
-                                let _ = swarm.disconnect_peer_id(peer);
-                                continue;
+                                }
+                            )) => {
+                                if admission_policy.check_peer(&peer).is_err() {
+                                    let _ = swarm.disconnect_peer_id(peer);
+                                    continue;
+                                }
+                                if !rate_limiter.check_and_consume(&peer) {
+                                    let _ = swarm
+                                        .behaviour_mut()
+                                        .chunks
+                                        .send_response(channel, ChunkResponse { data: None });
+                                    continue;
+                                }
+                                let storage_ref = Arc::clone(&task_storage);
+                                let tx = reply_tx.clone();
+                                if worker_pool
+                                    .try_spawn(async move {
+                                        let data = storage_ref
+                                            .read()
+                                            .ok()
+                                            .and_then(|map| map.get(&request.cid).cloned());
+                                        let _ = tx.send((channel, ChunkResponse { data })).await;
+                                    })
+                                    .is_err()
+                                {
+                                    // Pool saturado: falha fechada descartando a requisição sem bloquear o swarm.
+                                }
                             }
-                            if !rate_limiter.check_and_consume(&peer) {
-                                drop(channel);
-                                continue;
-                            }
-                            let data = task_storage
-                                .read()
-                                .ok()
-                                .and_then(|map| map.get(&request.cid).cloned());
-                            let _ = swarm
-                                .behaviour_mut()
-                                .request_response
-                                .send_response(channel, ChunkResponse { data });
+                            _ => {}
                         }
                     }
                 }
@@ -345,31 +379,37 @@ impl Drop for Libp2pChunkServer {
     }
 }
 
-/// Cliente real `ContentAddressedFetcher` baseado em `libp2p` (TCP + Noise + Yamux + CBOR).
-#[derive(Clone, Debug)]
+/// Cliente real `ContentAddressedFetcher` baseado em `libp2p` (TCP + Noise + Yamux + CBOR)
+/// com identidade persistente e autenticação mútua do `PeerId` remoto no handshake Noise.
+#[derive(Clone)]
 pub struct Libp2pContentFetcher {
-    peers: Vec<(PeerId, Multiaddr)>,
     identity: Keypair,
+    peers: Vec<(PeerId, Multiaddr)>,
     timeout: Duration,
 }
 
+impl fmt::Debug for Libp2pContentFetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Libp2pContentFetcher")
+            .field("local_peer_id", &self.local_peer_id())
+            .field("peers", &self.peers)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 impl Libp2pContentFetcher {
-    pub fn new(peers: Vec<(PeerId, Multiaddr)>) -> Self {
+    /// Cria um cliente `libp2p` com identidade persistente (`Keypair`) e lista de provedores autenticados.
+    pub fn new(identity: Keypair, peers: Vec<(PeerId, Multiaddr)>) -> Self {
         Self {
+            identity,
             peers,
-            identity: Keypair::generate_ed25519(),
             timeout: DEFAULT_FETCH_TIMEOUT,
         }
     }
 
-    /// Define uma identidade `libp2p` persistente para autenticação do cliente perante a allowlist.
-    pub fn with_identity(mut self, identity: Keypair) -> Self {
-        self.identity = identity;
-        self
-    }
-
-    /// Retorna o `PeerId` associado à identidade deste cliente.
-    pub fn peer_id(&self) -> PeerId {
+    /// Retorna o `PeerId` persistente deste cliente.
+    pub fn local_peer_id(&self) -> PeerId {
         self.identity.public().to_peer_id()
     }
 
@@ -415,7 +455,8 @@ impl Libp2pContentFetcher {
     ) -> Result<Vec<u8>, FetchError> {
         let mut swarm = build_tcp_swarm(
             self.identity.clone(),
-            request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
+            request_response::Behaviour::with_codec(
+                bounded_chunk_codec(),
                 [(
                     StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
                     ProtocolSupport::Outbound,
@@ -425,9 +466,9 @@ impl Libp2pContentFetcher {
             self.timeout,
         )?;
 
-        swarm.add_peer_address(peer_id, addr.clone());
+        let dial_opts = DialOpts::peer_id(peer_id).addresses(vec![addr]).build();
         swarm
-            .dial(addr)
+            .dial(dial_opts)
             .map_err(|e| FetchError::Transport(e.to_string()))?;
 
         let cid_str = cid.to_string_repr();
@@ -449,6 +490,13 @@ impl Libp2pContentFetcher {
                     }
                     SwarmEvent::OutgoingConnectionError { error, .. } => {
                         return Err(FetchError::Transport(format!("falha ao conectar: {error}")));
+                    }
+                    SwarmEvent::ConnectionClosed {
+                        peer_id: closed, ..
+                    } if closed == peer_id => {
+                        return Err(FetchError::Transport(
+                            "conexão encerrada pelo par remoto durante a busca".to_string(),
+                        ));
                     }
                     SwarmEvent::Behaviour(request_response::Event::Message {
                         message: request_response::Message::Response { response, .. },

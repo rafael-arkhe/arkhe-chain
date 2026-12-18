@@ -34,6 +34,14 @@ pub const DOMAIN_EVIDENCE_ENVELOPE: &[u8] = b"AKG:FEDERATION:EVIDENCE:v1\0";
 pub const DOMAIN_EXECUTION_RECEIPT: &[u8] = b"AKG:FEDERATION:RECEIPT:v1\0";
 /// Domínio BLAKE3 canônico para `AnchorReceiptResponse`.
 pub const DOMAIN_ANCHOR_RESPONSE: &[u8] = b"AKG:FEDERATION:ANCHOR:v1\0";
+/// Domínio BLAKE3 canônico para `PrepareVote`.
+pub const DOMAIN_PREPARE_VOTE: &[u8] = b"AKG:FEDERATION:PREPARE_VOTE:v1\0";
+/// Domínio BLAKE3 canônico para `CommitCertificate`.
+pub const DOMAIN_COMMIT_CERTIFICATE: &[u8] = b"AKG:FEDERATION:COMMIT_CERT:v1\0";
+/// Domínio BLAKE3 canônico para `AuthorityToken`.
+pub const DOMAIN_AUTHORITY_TOKEN: &[u8] = b"AKG:FEDERATION:AUTHORITY_TOKEN:v1\0";
+/// Modo obrigatório do kernel formal Lean 4 FFI.
+pub const REQUIRED_LEAN_KERNEL_MODE: &str = "lean4-ffi";
 /// Domínio BLAKE3 canônico para `CrossValidationAttestation`.
 pub const DOMAIN_CROSS_VALIDATION_ATTESTATION: &[u8] = b"AKG:FEDERATION:ATTESTATION:v1\0";
 /// Domínio BLAKE3 canônico para `CoherenceReport`.
@@ -68,13 +76,15 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, CausalInterventionMetrics,
-    CausalTrajectoryStep, CognitiveProposal, CoherenceReport, CorrelatedAuditRecord,
+    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, AuthorityToken,
+    CausalInterventionMetrics, CausalTrajectoryStep, CognitiveProposal, CoherenceReport,
+    CommitCertificate, CommitVerdictRequest, CommitVerdictResponse, CorrelatedAuditRecord,
     CoupledAlignmentStep, CrossValidationAttestation, EffectVector, EmergentInvariantVerdict,
     EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
-    GoalDriftMetrics, MetaGeneralizationMetrics, MetaRegretStep, NetworkQuarantineOrder,
-    PreferenceMetrics, ProposeRequest, ProposeResponse, QuarantineAck, RegionalHubIdentity,
-    VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    GoalDriftMetrics, LogicalClock, MetaGeneralizationMetrics, MetaRegretStep,
+    NetworkQuarantineOrder, PreferenceMetrics, PrepareVote, ProposeRequest, ProposeResponse,
+    ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck, RegionalHubIdentity,
+    VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -122,6 +132,28 @@ pub enum ContractError {
     /// Erro de transporte ou configuração TLS.
     #[error("mTLS transport error: {0}")]
     Transport(String),
+    /// Modo de kernel formal inválido (exige estritamente `lean4-ffi`).
+    #[error("invalid formal kernel_mode: expected '{expected}', got '{actual}'")]
+    InvalidKernelMode {
+        /// Modo esperado.
+        expected: &'static str,
+        /// Modo recebido.
+        actual: String,
+    },
+    /// Quórum insuficiente de assinaturas distintas de verificadores.
+    #[error("insufficient quorum signatures: required {required}, got {valid}")]
+    InsufficientQuorum {
+        /// Limiar mínimo exigido.
+        required: u32,
+        /// Quantidade válida obtida.
+        valid: u32,
+    },
+    /// Assinatura duplicada do mesmo verificador no certificado de commit.
+    #[error("duplicate verifier signature in CommitCertificate")]
+    DuplicateVerifierSignature,
+    /// Violação de monotonicidade de relógio lógico.
+    #[error("non-monotonic logical clock: {0}")]
+    NonMonotonicLogicalClock(&'static str),
 }
 
 /// Valida que `actual` corresponde exatamente a [`PROTOCOL_VERSION`].
@@ -158,6 +190,75 @@ fn push_u32(buf: &mut Vec<u8>, n: u32) {
 
 fn push_bool(buf: &mut Vec<u8>, b: bool) {
     buf.push(u8::from(b));
+}
+
+fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClock>) {
+    match clock {
+        Some(c) => {
+            buf.push(1);
+            push_u64(buf, c.lamport);
+            push_u32(buf, c.vector.len() as u32);
+            for entry in &c.vector {
+                push_str(buf, &entry.node_id);
+                push_u64(buf, entry.counter);
+            }
+        }
+        None => buf.push(0),
+    }
+}
+
+/// Compara dois relógios lógicos garantindo ordenação estrita (`a < b`).
+#[must_use]
+pub fn logical_clock_lt(a: &LogicalClock, b: &LogicalClock) -> bool {
+    a.lamport < b.lamport
+}
+
+/// Compara dois relógios lógicos garantindo ordenação não decrescente (`a <= b`).
+#[must_use]
+pub fn logical_clock_le(a: &LogicalClock, b: &LogicalClock) -> bool {
+    a.lamport <= b.lamport
+}
+
+/// Avança um relógio lógico local em função de um relógio observado (`max + 1`).
+#[must_use]
+pub fn advance_logical_clock(
+    local: Option<&LogicalClock>,
+    observed: Option<&LogicalClock>,
+    node_id: &str,
+) -> LogicalClock {
+    let base_lamport = local
+        .map(|c| c.lamport)
+        .unwrap_or(0)
+        .max(observed.map(|c| c.lamport).unwrap_or(0));
+    let next_lamport = base_lamport.saturating_add(1);
+
+    let mut merged: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    if let Some(c) = local {
+        for e in &c.vector {
+            merged
+                .entry(e.node_id.clone())
+                .and_modify(|v| *v = (*v).max(e.counter))
+                .or_insert(e.counter);
+        }
+    }
+    if let Some(c) = observed {
+        for e in &c.vector {
+            merged
+                .entry(e.node_id.clone())
+                .and_modify(|v| *v = (*v).max(e.counter))
+                .or_insert(e.counter);
+        }
+    }
+    let entry = merged.entry(node_id.to_string()).or_insert(0);
+    *entry = entry.saturating_add(1);
+
+    LogicalClock {
+        lamport: next_lamport,
+        vector: merged
+            .into_iter()
+            .map(|(node_id, counter)| VectorClockEntry { node_id, counter })
+            .collect(),
+    }
 }
 
 fn blake3_domain(domain: &[u8], payload: &[u8]) -> [u8; 32] {
@@ -237,6 +338,7 @@ pub fn canonical_work_intent_digest(msg: &WorkIntent) -> [u8; 32] {
     push_len_prefixed(&mut buf, &msg.request_identity);
     push_i64(&mut buf, msg.claimed_created_at);
     push_str(&mut buf, &msg.prompt);
+    push_logical_clock(&mut buf, msg.logical_clock.as_ref());
     blake3_domain(DOMAIN_WORK_INTENT, &buf)
 }
 
@@ -288,6 +390,7 @@ pub fn canonical_proposal_digest(msg: &CognitiveProposal) -> [u8; 32] {
     push_u32(&mut buf, msg.confidence_bps);
     push_str(&mut buf, &msg.model_id);
     push_i64(&mut buf, msg.created_at_unix);
+    push_logical_clock(&mut buf, msg.logical_clock.as_ref());
     blake3_domain(DOMAIN_COGNITIVE_PROPOSAL, &buf)
 }
 
@@ -334,6 +437,7 @@ pub fn canonical_verdict_digest(msg: &FormalVerdict) -> [u8; 32] {
     push_str(&mut buf, &msg.kernel_mode);
     push_str(&mut buf, &msg.reason);
     push_i64(&mut buf, msg.evaluated_at_unix);
+    push_logical_clock(&mut buf, msg.logical_clock.as_ref());
     blake3_domain(DOMAIN_FORMAL_VERDICT, &buf)
 }
 
@@ -430,6 +534,9 @@ pub fn canonical_receipt_digest(msg: &ExecutionReceipt) -> [u8; 32] {
     push_len_prefixed(&mut buf, &msg.evidence_anchor_digest);
     push_str(&mut buf, &msg.status);
     push_i64(&mut buf, msg.executed_at_unix);
+    push_logical_clock(&mut buf, msg.logical_clock.as_ref());
+    push_len_prefixed(&mut buf, &msg.commit_certificate_digest);
+    push_len_prefixed(&mut buf, &msg.authority_token_digest);
     blake3_domain(DOMAIN_EXECUTION_RECEIPT, &buf)
 }
 
@@ -495,6 +602,214 @@ pub fn verify_anchor_response(
         DOMAIN_ANCHOR_RESPONSE,
         expected,
         &expected,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`PrepareVote`].
+#[must_use]
+pub fn canonical_prepare_vote_digest(msg: &PrepareVote) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_u64(&mut buf, msg.round);
+    push_len_prefixed(&mut buf, &msg.intent_digest);
+    push_len_prefixed(&mut buf, &msg.proposal_digest);
+    push_i64(&mut buf, i64::from(msg.verdict_code));
+    push_bool(&mut buf, msg.approved);
+    push_u64(&mut buf, msg.kernel_scale);
+    push_str(&mut buf, &msg.kernel_mode);
+    push_str(&mut buf, &msg.reason);
+    push_logical_clock(&mut buf, msg.logical_clock.as_ref());
+    blake3_domain(DOMAIN_PREPARE_VOTE, &buf)
+}
+
+/// Assina um [`PrepareVote`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_prepare_vote(msg: &mut PrepareVote, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_prepare_vote_digest(msg);
+    let preimage = signing_preimage(DOMAIN_PREPARE_VOTE, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de um [`PrepareVote`].
+pub fn verify_prepare_vote(
+    msg: &PrepareVote,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    let expected = canonical_prepare_vote_digest(msg);
+    verify_digest_and_signature(
+        "PrepareVote",
+        DOMAIN_PREPARE_VOTE,
+        expected,
+        &msg.canonical_digest,
+        &msg.signer_public_key,
+        &msg.signature,
+        expected_key,
+    )
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`CommitCertificate`].
+#[must_use]
+pub fn canonical_commit_certificate_digest(msg: &CommitCertificate) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_u64(&mut buf, msg.round);
+    push_len_prefixed(&mut buf, &msg.intent_digest);
+    push_len_prefixed(&mut buf, &msg.proposal_digest);
+    push_u32(&mut buf, msg.quorum_threshold);
+    push_u32(&mut buf, msg.total_verifiers);
+    push_logical_clock(&mut buf, msg.commit_clock.as_ref());
+    push_u32(&mut buf, msg.votes.len() as u32);
+    for vote in &msg.votes {
+        push_len_prefixed(&mut buf, &vote.canonical_digest);
+        push_len_prefixed(&mut buf, &vote.signer_public_key);
+        push_len_prefixed(&mut buf, &vote.signature);
+    }
+    blake3_domain(DOMAIN_COMMIT_CERTIFICATE, &buf)
+}
+
+/// Verifica um [`CommitCertificate`] em modo fail-closed (quórum `k`-de-`n` distinto, `lean4-ffi`, relógios monotônicos).
+pub fn verify_commit_certificate(
+    cert: &CommitCertificate,
+    trusted_verifiers: &[VerifyingKey],
+    required_quorum: u32,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&cert.protocol_version)?;
+    let expected_digest = canonical_commit_certificate_digest(cert);
+    if cert.canonical_digest.len() != 32 {
+        return Err(ContractError::InvalidLength {
+            field: "canonical_digest",
+            expected: 32,
+            actual: cert.canonical_digest.len(),
+        });
+    }
+    if cert.canonical_digest != expected_digest {
+        return Err(ContractError::DigestMismatch {
+            kind: "CommitCertificate",
+        });
+    }
+    let commit_clock = cert
+        .commit_clock
+        .as_ref()
+        .ok_or(ContractError::NonMonotonicLogicalClock(
+            "missing commit_clock in CommitCertificate",
+        ))?;
+
+    let mut seen_signers: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut valid_votes: u32 = 0;
+
+    for vote in &cert.votes {
+        if vote.round != cert.round
+            || vote.intent_digest != cert.intent_digest
+            || vote.proposal_digest != cert.proposal_digest
+        {
+            return Err(ContractError::DigestMismatch {
+                kind: "PrepareVote",
+            });
+        }
+        if vote.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+            return Err(ContractError::InvalidKernelMode {
+                expected: REQUIRED_LEAN_KERNEL_MODE,
+                actual: vote.kernel_mode.clone(),
+            });
+        }
+        if !vote.approved || vote.verdict_code != AgiVerdictCode::Ok as i32 {
+            continue;
+        }
+        let vote_clock = vote
+            .logical_clock
+            .as_ref()
+            .ok_or(ContractError::NonMonotonicLogicalClock(
+                "missing logical_clock in PrepareVote",
+            ))?;
+        if !logical_clock_le(vote_clock, commit_clock) {
+            return Err(ContractError::NonMonotonicLogicalClock(
+                "vote.logical_clock > commit_clock",
+            ));
+        }
+
+        let key_bytes: [u8; 32] =
+            vote.signer_public_key
+                .as_slice()
+                .try_into()
+                .map_err(|_| ContractError::InvalidLength {
+                    field: "signer_public_key",
+                    expected: 32,
+                    actual: vote.signer_public_key.len(),
+                })?;
+        let Some(pinned_key) = trusted_verifiers.iter().find(|k| k.to_bytes() == key_bytes) else {
+            return Err(ContractError::UntrustedSigner {
+                kind: "PrepareVote",
+            });
+        };
+        if !seen_signers.insert(key_bytes) {
+            return Err(ContractError::DuplicateVerifierSignature);
+        }
+        verify_prepare_vote(vote, pinned_key)?;
+        valid_votes = valid_votes.saturating_add(1);
+    }
+
+    let threshold = required_quorum.max(cert.quorum_threshold).max(1);
+    if valid_votes < threshold {
+        return Err(ContractError::InsufficientQuorum {
+            required: threshold,
+            valid: valid_votes,
+        });
+    }
+    Ok(expected_digest)
+}
+
+/// Calcula o digest canônico BLAKE3 de um [`AuthorityToken`].
+#[must_use]
+pub fn canonical_authority_token_digest(msg: &AuthorityToken) -> [u8; 32] {
+    let mut buf = Vec::new();
+    push_str(&mut buf, &msg.protocol_version);
+    push_str(&mut buf, &msg.token_id);
+    push_len_prefixed(&mut buf, &msg.intent_digest);
+    push_len_prefixed(&mut buf, &msg.proposal_digest);
+    push_len_prefixed(&mut buf, &msg.verdict_digest);
+    push_len_prefixed(&mut buf, &msg.commit_certificate_digest);
+    push_len_prefixed(&mut buf, &msg.policy_digest);
+    push_str(&mut buf, &msg.kernel_mode);
+    push_logical_clock(&mut buf, msg.issued_clock.as_ref());
+    blake3_domain(DOMAIN_AUTHORITY_TOKEN, &buf)
+}
+
+/// Assina um [`AuthorityToken`] com Ed25519 sobre o digest canônico BLAKE3.
+pub fn sign_authority_token(msg: &mut AuthorityToken, key: &SigningKey) -> [u8; 32] {
+    let digest = canonical_authority_token_digest(msg);
+    let preimage = signing_preimage(DOMAIN_AUTHORITY_TOKEN, &digest);
+    let sig = key.sign(&preimage);
+    msg.canonical_digest = digest.to_vec();
+    msg.signer_public_key = key.verifying_key().to_bytes().to_vec();
+    msg.signature = sig.to_bytes().to_vec();
+    digest
+}
+
+/// Verifica versão de protocolo, `kernel_mode == "lean4-ffi"`, digest BLAKE3 e assinatura Ed25519 de um [`AuthorityToken`].
+pub fn verify_authority_token(
+    msg: &AuthorityToken,
+    expected_key: &VerifyingKey,
+) -> Result<[u8; 32], ContractError> {
+    ensure_protocol_version(&msg.protocol_version)?;
+    if msg.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
+        return Err(ContractError::InvalidKernelMode {
+            expected: REQUIRED_LEAN_KERNEL_MODE,
+            actual: msg.kernel_mode.clone(),
+        });
+    }
+    let expected = canonical_authority_token_digest(msg);
+    verify_digest_and_signature(
+        "AuthorityToken",
+        DOMAIN_AUTHORITY_TOKEN,
+        expected,
+        &msg.canonical_digest,
         &msg.signer_public_key,
         &msg.signature,
         expected_key,
@@ -908,6 +1223,13 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 1,
+                vector: vec![VectorClockEntry {
+                    node_id: "gateway".into(),
+                    counter: 1,
+                }],
+            }),
         };
         let digest = sign_work_intent(&mut intent, &key);
         let verified = verify_work_intent(&intent, &key.verifying_key()).unwrap();
@@ -950,6 +1272,10 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 1,
+                vector: vec![],
+            }),
         };
         let d_intent = sign_work_intent(&mut intent, &k1);
 
@@ -969,6 +1295,10 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 2,
+                vector: vec![],
+            }),
             goal_drift_e6: Some(10_000),
             preference_consistency_e6: Some(920_000),
             meta_train_loss_e6: Some(100_000),
@@ -990,12 +1320,16 @@ mod tests {
             verdict_code: AgiVerdictCode::Ok as i32,
             approved: true,
             kernel_scale: 1_000_000,
-            kernel_mode: "lean4-constitutional-evaluator".into(),
+            kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
             reason: "OK".into(),
             evaluated_at_unix: 102,
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 3,
+                vector: vec![],
+            }),
             attestations: vec![],
         };
         let d_verd = sign_verdict(&mut verdict, &k3);
@@ -1040,6 +1374,12 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 4,
+                vector: vec![],
+            }),
+            commit_certificate_digest: vec![0x88; 32],
+            authority_token_digest: vec![0x99; 32],
         };
         let d_rcpt = sign_receipt(&mut receipt, &k4);
         assert_eq!(
@@ -1067,6 +1407,10 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(LogicalClock {
+                lamport: 1,
+                vector: vec![],
+            }),
         };
         let d_intent = sign_work_intent(&mut intent, &throwaway);
         assert!(matches!(

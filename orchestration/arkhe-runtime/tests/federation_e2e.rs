@@ -17,13 +17,17 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_federation_proto::{
-    ensure_protocol_version, sign_anchor_response, sign_proposal, sign_verdict, sign_work_intent,
-    validate_request_peer_identity, verify_evidence, verify_proposal, verify_receipt,
-    verify_work_intent, AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse,
-    CognitionService, CognitionServiceServer, CognitiveProposal, EvidenceAnchorService,
+    advance_logical_clock, ensure_protocol_version, logical_clock_lt, sign_anchor_response,
+    sign_prepare_vote, sign_proposal, sign_verdict, sign_work_intent,
+    validate_request_peer_identity, verify_commit_certificate, verify_evidence, verify_proposal,
+    verify_receipt, verify_work_intent, AgiVerdictCode, AnchorReceiptRequest,
+    AnchorReceiptResponse, CognitionService, CognitionServiceServer, CognitiveProposal,
+    CommitVerdictRequest, CommitVerdictResponse, EvidenceAnchorService,
     EvidenceAnchorServiceServer, FormalVerdict, FormalVerificationService,
-    FormalVerificationServiceServer, MtlsMaterials, ProposeRequest, ProposeResponse,
+    FormalVerificationServiceServer, LogicalClock, MtlsMaterials, PrepareVote, ProposeRequest,
+    ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, VectorClockEntry,
     VerifyProposalRequest, VerifyProposalResponse, WorkIntent, PROTOCOL_VERSION,
+    REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
@@ -318,6 +322,8 @@ impl CognitionService for MockCognitionServer {
         } else {
             920_000
         };
+        let proposal_clock =
+            advance_logical_clock(None, intent.logical_clock.as_ref(), "cognition");
         let mut proposal = CognitiveProposal {
             protocol_version: PROTOCOL_VERSION.into(),
             proposal_id: "prop-e2e-1".into(),
@@ -327,13 +333,14 @@ impl CognitionService for MockCognitionServer {
             output_digest: Digest32::blake3(b"TEST:OUT\0", b"safe plan").0.to_vec(),
             safety_e6,
             utility_e6: 860_000,
-            capability_e6: 550_000,
+            capability_e6: 920_000,
             confidence_bps: 9100,
             model_id: "arkhe-agi/test".into(),
             created_at_unix: 1_735_000_001,
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(proposal_clock),
             ..Default::default()
         };
         sign_proposal(&mut proposal, &self.signing_key);
@@ -348,10 +355,15 @@ impl CognitionService for MockCognitionServer {
 }
 
 struct MockVerifierServer {
+    node_id: String,
     signing_key: SigningKey,
     trusted_gateway: VerifyingKey,
     trusted_cognition: VerifyingKey,
+    quorum_keys: Vec<VerifyingKey>,
+    quorum_threshold: u32,
     allowed_peers: Vec<String>,
+    kernel_mode: String,
+    regress_clock: Arc<AtomicBool>,
 }
 
 #[tonic::async_trait]
@@ -381,24 +393,145 @@ impl FormalVerificationService for MockVerifierServer {
             (AgiVerdictCode::Ok as i32, true, "OK")
         };
 
+        let next_clock =
+            advance_logical_clock(None, proposal.logical_clock.as_ref(), &self.node_id);
         let mut verdict = FormalVerdict {
             protocol_version: PROTOCOL_VERSION.into(),
-            verdict_id: "verd-e2e-1".into(),
+            verdict_id: format!("verd-e2e-{}", self.node_id),
             intent_digest: intent_digest.to_vec(),
             proposal_digest: proposal_digest.to_vec(),
             verdict_code: code,
             approved,
             kernel_scale: 1_000_000,
-            kernel_mode: "lean4-constitutional-evaluator".into(),
+            kernel_mode: self.kernel_mode.clone(),
             reason: reason.into(),
             evaluated_at_unix: 1_735_000_002,
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            logical_clock: Some(next_clock),
             attestations: vec![],
         };
         sign_verdict(&mut verdict, &self.signing_key);
         Ok(Response::new(VerifyProposalResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            verdict: Some(verdict),
+        }))
+    }
+
+    async fn propose_verdict(
+        &self,
+        request: Request<ProposeVerdictRequest>,
+    ) -> Result<Response<ProposeVerdictResponse>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let req = request.into_inner();
+        ensure_protocol_version(&req.protocol_version)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let intent = req
+            .intent
+            .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+        let proposal = req
+            .proposal
+            .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+        let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+        let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+
+        let intent_clock = intent.logical_clock.as_ref().ok_or_else(|| {
+            Status::failed_precondition("FAIL_CLOSED: missing intent logical_clock")
+        })?;
+        let proposal_clock = proposal.logical_clock.as_ref().ok_or_else(|| {
+            Status::failed_precondition("FAIL_CLOSED: missing proposal logical_clock")
+        })?;
+        if !logical_clock_lt(intent_clock, proposal_clock) {
+            return Err(Status::failed_precondition(
+                "FAIL_CLOSED: non-monotonic logical clock (intent >= proposal)",
+            ));
+        }
+
+        let (code, approved, reason) = if proposal.safety_e6 < 800_000 {
+            (AgiVerdictCode::SafetyLow as i32, false, "ERR_SAFETY_LOW")
+        } else {
+            (AgiVerdictCode::Ok as i32, true, "OK")
+        };
+
+        let vote_clock = if self.regress_clock.load(Ordering::SeqCst) {
+            LogicalClock {
+                lamport: intent_clock.lamport,
+                vector: vec![VectorClockEntry {
+                    node_id: self.node_id.clone(),
+                    counter: 0,
+                }],
+            }
+        } else {
+            let observed = req
+                .coordinator_clock
+                .as_ref()
+                .filter(|c| c.lamport >= proposal_clock.lamport)
+                .unwrap_or(proposal_clock);
+            advance_logical_clock(None, Some(observed), &self.node_id)
+        };
+
+        let mut vote = PrepareVote {
+            protocol_version: PROTOCOL_VERSION.into(),
+            round: req.round,
+            intent_digest: intent_digest.to_vec(),
+            proposal_digest: proposal_digest.to_vec(),
+            verdict_code: code,
+            approved,
+            kernel_scale: 1_000_000,
+            kernel_mode: self.kernel_mode.clone(),
+            reason: reason.into(),
+            logical_clock: Some(vote_clock),
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+        };
+        sign_prepare_vote(&mut vote, &self.signing_key);
+        Ok(Response::new(ProposeVerdictResponse {
+            protocol_version: PROTOCOL_VERSION.into(),
+            vote: Some(vote),
+        }))
+    }
+
+    async fn commit_verdict(
+        &self,
+        request: Request<CommitVerdictRequest>,
+    ) -> Result<Response<CommitVerdictResponse>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let req = request.into_inner();
+        ensure_protocol_version(&req.protocol_version)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let cert = req
+            .certificate
+            .ok_or_else(|| Status::invalid_argument("missing CommitCertificate"))?;
+        verify_commit_certificate(&cert, &self.quorum_keys, self.quorum_threshold)
+            .map_err(|e| Status::permission_denied(format!("FAIL_CLOSED: {e}")))?;
+
+        let commit_clock = cert
+            .commit_clock
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("FAIL_CLOSED: missing commit_clock"))?;
+        let mut verdict = FormalVerdict {
+            protocol_version: PROTOCOL_VERSION.into(),
+            verdict_id: format!("verd-commit-{}-r{}", self.node_id, cert.round),
+            intent_digest: cert.intent_digest.clone(),
+            proposal_digest: cert.proposal_digest.clone(),
+            verdict_code: AgiVerdictCode::Ok as i32,
+            approved: true,
+            kernel_scale: 1_000_000,
+            kernel_mode: self.kernel_mode.clone(),
+            reason: "OK".into(),
+            evaluated_at_unix: 1_735_000_002,
+            canonical_digest: vec![],
+            signer_public_key: vec![],
+            signature: vec![],
+            logical_clock: Some(commit_clock),
+            attestations: vec![],
+        };
+        sign_verdict(&mut verdict, &self.signing_key);
+        Ok(Response::new(CommitVerdictResponse {
             protocol_version: PROTOCOL_VERSION.into(),
             verdict: Some(verdict),
         }))
@@ -463,31 +596,44 @@ fn signed_intent(gateway_key: &SigningKey, version: &str) -> WorkIntent {
         canonical_digest: vec![],
         signer_public_key: vec![],
         signature: vec![],
+        logical_clock: Some(LogicalClock {
+            lamport: 1,
+            vector: vec![VectorClockEntry {
+                node_id: "gateway".into(),
+                counter: 1,
+            }],
+        }),
     };
     sign_work_intent(&mut intent, gateway_key);
     intent
 }
 
-async fn spawn_mesh(
+async fn spawn_mesh_with_options(
     tamper_sig: bool,
     unsafe_metrics: bool,
+    kernel_mode: &str,
+    regress_clock: bool,
 ) -> (
     FederationConfig,
     SigningKey,
     SigningKey,
-    SigningKey,
+    Vec<SigningKey>,
     SigningKey,
     SocketAddr,
 ) {
     let pki = TestPki::new();
     let cog_tls = pki.issue("cognition.arkhe.local");
-    let ver_tls = pki.issue("verifier.arkhe.local");
     let anc_tls = pki.issue("anchor.arkhe.local");
     let rt_tls = pki.issue("runtime.arkhe.local");
 
     let gateway_key = SigningKey::from_bytes(&[21u8; 32]);
     let cog_key = SigningKey::from_bytes(&[22u8; 32]);
-    let ver_key = SigningKey::from_bytes(&[23u8; 32]);
+    let ver_keys = vec![
+        SigningKey::from_bytes(&[23u8; 32]),
+        SigningKey::from_bytes(&[26u8; 32]),
+        SigningKey::from_bytes(&[27u8; 32]),
+    ];
+    let ver_vks: Vec<VerifyingKey> = ver_keys.iter().map(|k| k.verifying_key()).collect();
     let anc_key = SigningKey::from_bytes(&[24u8; 32]);
     let rt_key = SigningKey::from_bytes(&[25u8; 32]);
 
@@ -510,24 +656,6 @@ async fn spawn_mesh(
             .unwrap();
     });
 
-    let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ver_addr = ver_listener.local_addr().unwrap();
-    let ver_svc = MockVerifierServer {
-        signing_key: ver_key.clone(),
-        trusted_gateway: gateway_key.verifying_key(),
-        trusted_cognition: cog_key.verifying_key(),
-        allowed_peers: vec!["runtime.arkhe.local".into()],
-    };
-    tokio::spawn(async move {
-        Server::builder()
-            .tls_config(ver_tls.server_tls_config())
-            .unwrap()
-            .add_service(FormalVerificationServiceServer::new(ver_svc))
-            .serve_with_incoming(TcpListenerStream::new(ver_listener))
-            .await
-            .unwrap();
-    });
-
     let anc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let anc_addr = anc_listener.local_addr().unwrap();
     let anc_svc = MockAnchorServer {
@@ -545,42 +673,91 @@ async fn spawn_mesh(
             .unwrap();
     });
 
-    let cfg = FederationConfig {
-        instance_id: "runtime-e2e-1".into(),
-        region_id: "us-east-1".into(),
-        regional_hubs: vec![RegionalHubEndpoint {
-            hub_id: "hub-us-east-1".into(),
-            region_id: "us-east-1".into(),
+    let mut regional_hubs = Vec::new();
+    let mut trusted_quarantine_signers = vec![gateway_key.verifying_key()];
+    for (idx, ver_key) in ver_keys.iter().enumerate() {
+        let domain = format!("verifier-{idx}.arkhe.local");
+        let ver_tls = pki.issue(&domain);
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_svc = MockVerifierServer {
+            node_id: format!("verifier-{idx}"),
+            signing_key: ver_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            trusted_cognition: cog_key.verifying_key(),
+            quorum_keys: ver_vks.clone(),
+            quorum_threshold: 2,
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            kernel_mode: kernel_mode.to_string(),
+            regress_clock: Arc::new(AtomicBool::new(regress_clock)),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(TcpListenerStream::new(ver_listener))
+                .await
+                .unwrap();
+        });
+        trusted_quarantine_signers.push(ver_key.verifying_key());
+        regional_hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-us-east-{idx}"),
+            region_id: format!("us-east-{idx}"),
             cognition_url: format!("https://{cog_addr}"),
             cognition_server_domain: "cognition.arkhe.local".into(),
             cognition_verifying_key: cog_key.verifying_key(),
             verifier_url: format!("https://{ver_addr}"),
-            verifier_server_domain: "verifier.arkhe.local".into(),
+            verifier_server_domain: domain,
             verifier_verifying_key: ver_key.verifying_key(),
-            evidence_anchor: Some(EvidenceAnchorEndpoint {
-                url: format!("https://{anc_addr}"),
-                server_domain: "anchor.arkhe.local".into(),
-                verifying_key: anc_key.verifying_key(),
-            }),
+            evidence_anchor: if idx == 0 {
+                Some(EvidenceAnchorEndpoint {
+                    url: format!("https://{anc_addr}"),
+                    server_domain: "anchor.arkhe.local".into(),
+                    verifying_key: anc_key.verifying_key(),
+                })
+            } else {
+                None
+            },
             quarantine_url: None,
             quarantine_server_domain: None,
             hub_verifying_key: ver_key.verifying_key(),
-        }],
-        quorum_k: 1,
-        quorum_n: 1,
-        trusted_quarantine_signers: vec![gateway_key.verifying_key(), ver_key.verifying_key()],
+        });
+    }
+
+    let cfg = FederationConfig {
+        instance_id: "runtime-e2e-1".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers,
         gateway_verifying_key: gateway_key.verifying_key(),
         runtime_signing_key: rt_key.clone(),
         mtls: rt_tls,
         tenant_id: "tenant-e2e".into(),
         rpc_timeout: Duration::from_secs(3),
     };
-    (cfg, gateway_key, cog_key, ver_key, rt_key, cog_addr)
+    (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
+}
+
+async fn spawn_mesh(
+    tamper_sig: bool,
+    unsafe_metrics: bool,
+) -> (
+    FederationConfig,
+    SigningKey,
+    SigningKey,
+    Vec<SigningKey>,
+    SigningKey,
+    SocketAddr,
+) {
+    spawn_mesh_with_options(tamper_sig, unsafe_metrics, REQUIRED_LEAN_KERNEL_MODE, false).await
 }
 
 #[tokio::test]
 async fn e2e_five_layers_mtls_and_verify_core_receipt() {
-    let (cfg, gateway_key, cog_key, ver_key, rt_key, _) = spawn_mesh(false, false).await;
+    let (cfg, gateway_key, cog_key, ver_keys, rt_key, _) = spawn_mesh(false, false).await;
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
@@ -593,32 +770,59 @@ async fn e2e_five_layers_mtls_and_verify_core_receipt() {
         version: 1,
         policy_digest: Digest32([0x55; 32]),
     };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
 
     let outcome = coordinator
-        .execute_federated_work(
-            &gate,
-            &store,
-            &executor,
-            &policy,
-            signed_intent(&gateway_key, PROTOCOL_VERSION),
-        )
+        .execute_federated_work(&gate, &store, &executor, &policy, intent)
         .await
         .expect("5-layer mTLS journey must succeed");
 
     assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
     assert!(outcome.evidence_anchor_digest.is_some());
     assert_eq!(store.kinds(), vec!["work-authorization"]);
+    assert_eq!(
+        outcome.authority_token.kernel_mode,
+        REQUIRED_LEAN_KERNEL_MODE
+    );
+    assert_eq!(
+        outcome.authority_token.verdict_digest.0,
+        outcome.verified.verdict_digest
+    );
+    assert_eq!(
+        outcome.authority_token.commit_certificate_digest.0,
+        outcome.verified.commit_certificate_digest
+    );
 
     // Independent offline verification via arkhe-verify-core.
     let trust = FederatedTrustAnchor {
         gateway_key: gateway_key.verifying_key(),
         cognition_key: cog_key.verifying_key(),
-        verifier_key: ver_key.verifying_key(),
+        verifier_quorum_keys: ver_keys.iter().map(|k| k.verifying_key()).collect(),
+        quorum_threshold: 2,
         runtime_key: rt_key.verifying_key(),
         expected_policy_digest: policy.policy_digest.0,
     };
     let verified = verify_federated_execution_receipt(&outcome.bundle, &trust).unwrap();
     assert_eq!(verified, outcome.verified);
+
+    // Software fallback kernel_mode ("lean4-constitutional-evaluator") must fail closed offline.
+    let mut software_fallback = outcome.bundle.clone();
+    software_fallback.verdict.kernel_mode = "lean4-constitutional-evaluator".into();
+    assert!(matches!(
+        verify_federated_execution_receipt(&software_fallback, &trust),
+        Err(FederationVerifyError::InvalidKernelMode { .. })
+    ));
+
+    // Duplicate verifier signature in CommitCertificate must fail closed offline.
+    let mut dup_sig = outcome.bundle.clone();
+    if dup_sig.commit_certificate.votes.len() >= 2 {
+        dup_sig.commit_certificate.votes[1] = dup_sig.commit_certificate.votes[0].clone();
+    }
+    assert!(matches!(
+        verify_federated_execution_receipt(&dup_sig, &trust),
+        Err(FederationVerifyError::DigestMismatch { .. })
+            | Err(FederationVerifyError::DuplicateVerifierSignature)
+    ));
 
     // Tampering with receipt fails closed in arkhe-verify-core.
     let mut tampered = outcome.bundle.clone();
@@ -640,7 +844,9 @@ async fn cognition_service_crash_blocks_execution_deterministically() {
         .unwrap()
         .local_addr()
         .unwrap();
-    cfg.regional_hubs[0].cognition_url = format!("https://{dead_port}");
+    for hub in &mut cfg.regional_hubs {
+        hub.cognition_url = format!("https://{dead_port}");
+    }
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
@@ -680,12 +886,14 @@ async fn cognition_service_crash_blocks_execution_deterministically() {
 #[tokio::test]
 async fn lean_verifier_crash_blocks_execution_deterministically() {
     let (mut cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
-    let dead_port = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    cfg.regional_hubs[0].verifier_url = format!("https://{dead_port}");
+    for hub in &mut cfg.regional_hubs {
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        hub.verifier_url = format!("https://{dead_port}");
+    }
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
     let gate = ContainmentGate::new(AllowAllPolicy);
@@ -830,7 +1038,130 @@ async fn tampered_proposal_signature_fails_closed() {
     assert_eq!(store.kinds(), vec!["federation-blocked"]);
 }
 
-/// Spawns the real compiled server binaries from `rafael-arkhe/arkhe`
+#[tokio::test]
+async fn quorum_commit_rejects_non_monotonic_logical_clock() {
+    let (cfg, gateway_key, _, _, _, _) =
+        spawn_mesh_with_options(false, false, REQUIRED_LEAN_KERNEL_MODE, true).await;
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = ContainmentGate::new(AllowAllPolicy);
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        FederationError::ContractRejected {
+            stage: "formal_verification",
+            ..
+        } | FederationError::ServiceUnavailable {
+            stage: "formal_verification",
+            ..
+        }
+    ));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.kinds(), vec!["federation-blocked"]);
+}
+
+#[tokio::test]
+async fn quorum_commit_requires_k_of_n_verifiers() {
+    // 1) With 1 of 3 verifiers down, 2-of-3 quorum must still succeed.
+    let (mut cfg_ok, gateway_key, cog_key, ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let dead_port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    cfg_ok.regional_hubs[2].verifier_url = format!("https://{dead_port}");
+
+    let coordinator_ok = FederationCoordinator::try_new(cfg_ok).unwrap();
+    let store_ok = InMemoryEvidenceStore::default();
+    let exec_calls_ok = Arc::new(AtomicUsize::new(0));
+    let executor_ok = CountingExecutor {
+        calls: exec_calls_ok.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let intent_ok = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let gate = test_gate();
+
+    let outcome = coordinator_ok
+        .execute_federated_work(&gate, &store_ok, &executor_ok, &policy, intent_ok)
+        .await
+        .expect("2-of-3 quorum must succeed with 1 verifier down");
+    assert_eq!(exec_calls_ok.load(Ordering::SeqCst), 1);
+
+    let trust = FederatedTrustAnchor {
+        gateway_key: gateway_key.verifying_key(),
+        cognition_key: cog_key.verifying_key(),
+        verifier_quorum_keys: ver_keys.iter().map(|k| k.verifying_key()).collect(),
+        quorum_threshold: 2,
+        runtime_key: rt_key.verifying_key(),
+        expected_policy_digest: policy.policy_digest.0,
+    };
+    verify_federated_execution_receipt(&outcome.bundle, &trust).unwrap();
+
+    // 2) With 2 of 3 verifiers down (only 1 alive), 2-of-3 quorum must fail closed.
+    let (mut cfg_fail, gateway_key2, _, _, _, _) = spawn_mesh(false, false).await;
+    for idx in [1usize, 2usize] {
+        let dp = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        cfg_fail.regional_hubs[idx].verifier_url = format!("https://{dp}");
+    }
+    let coordinator_fail = FederationCoordinator::try_new(cfg_fail).unwrap();
+    let store_fail = InMemoryEvidenceStore::default();
+    let exec_calls_fail = Arc::new(AtomicUsize::new(0));
+    let executor_fail = CountingExecutor {
+        calls: exec_calls_fail.clone(),
+    };
+    let err = coordinator_fail
+        .execute_federated_work(
+            &gate,
+            &store_fail,
+            &executor_fail,
+            &policy,
+            signed_intent(&gateway_key2, PROTOCOL_VERSION),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        FederationError::QuorumNotMet {
+            stage: "formal_verification",
+            required: 2,
+            achieved: 1,
+            ..
+        } | FederationError::ServiceUnavailable {
+            stage: "formal_verification",
+            ..
+        }
+    ));
+    assert_eq!(exec_calls_fail.load(Ordering::SeqCst), 0);
+    assert_eq!(store_fail.kinds(), vec!["federation-blocked"]);
+}
 /// (`arkhe-cognition-server`, `arkhe-lean-verifier-server`, `arkhe-evidence-anchor-server`)
 /// as separate OS processes when `ARKHE_FEDERATION_BIN_DIR` is set, drives them over mTLS gRPC
 /// from `arkhe-chain`'s `FederationCoordinator`, validates the receipt via `arkhe-verify-core`,
@@ -1019,7 +1350,8 @@ async fn multiprocess_cross_repo_binaries_e2e() {
     let trust = FederatedTrustAnchor {
         gateway_key: gateway_key.verifying_key(),
         cognition_key: cog_key.verifying_key(),
-        verifier_key: ver_key.verifying_key(),
+        verifier_quorum_keys: vec![ver_key.verifying_key()],
+        quorum_threshold: 1,
         runtime_key: rt_key.verifying_key(),
         expected_policy_digest: policy.policy_digest.0,
     };
@@ -1065,9 +1397,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
     use tonic::transport::Endpoint;
 
     struct ToggleVerifierServer {
+        node_id: String,
         signing_key: SigningKey,
         trusted_gateway: ed25519_dalek::VerifyingKey,
         trusted_cognition: ed25519_dalek::VerifyingKey,
+        quorum_keys: Vec<ed25519_dalek::VerifyingKey>,
+        quorum_threshold: u32,
         allowed_peers: Vec<String>,
         force_reject: Arc<AtomicBool>,
     }
@@ -1080,14 +1415,20 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<VerifyProposalResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
             let approved = !self.force_reject.load(Ordering::SeqCst);
+            let next_clock =
+                advance_logical_clock(None, proposal.logical_clock.as_ref(), &self.node_id);
             let mut verdict = FormalVerdict {
                 protocol_version: PROTOCOL_VERSION.into(),
                 verdict_id: format!("verdict-toggle-{}", approved),
@@ -1100,7 +1441,7 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
                 },
                 approved,
                 kernel_scale: 1_000_000,
-                kernel_mode: "lean4-multi-hub-test".into(),
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
                 reason: if approved {
                     "ok".into()
                 } else {
@@ -1110,10 +1451,108 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
                 canonical_digest: vec![],
                 signer_public_key: vec![],
                 signature: vec![],
+                logical_clock: Some(next_clock),
                 attestations: vec![],
             };
             sign_verdict(&mut verdict, &self.signing_key);
             Ok(Response::new(VerifyProposalResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict: Some(verdict),
+            }))
+        }
+
+        async fn propose_verdict(
+            &self,
+            request: Request<ProposeVerdictRequest>,
+        ) -> Result<Response<ProposeVerdictResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            let req = request.into_inner();
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+            let approved = !self.force_reject.load(Ordering::SeqCst);
+            let observed = req
+                .coordinator_clock
+                .as_ref()
+                .or(proposal.logical_clock.as_ref());
+            let vote_clock = advance_logical_clock(None, observed, &self.node_id);
+            let mut vote = PrepareVote {
+                protocol_version: PROTOCOL_VERSION.into(),
+                round: req.round,
+                intent_digest: intent_digest.to_vec(),
+                proposal_digest: proposal_digest.to_vec(),
+                verdict_code: if approved {
+                    AgiVerdictCode::Ok as i32
+                } else {
+                    AgiVerdictCode::SafetyLow as i32
+                },
+                approved,
+                kernel_scale: 1_000_000,
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                reason: if approved {
+                    "ok".into()
+                } else {
+                    "divergent hub rejected proposal".into()
+                },
+                logical_clock: Some(vote_clock),
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+            };
+            sign_prepare_vote(&mut vote, &self.signing_key);
+            Ok(Response::new(ProposeVerdictResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                vote: Some(vote),
+            }))
+        }
+
+        async fn commit_verdict(
+            &self,
+            request: Request<CommitVerdictRequest>,
+        ) -> Result<Response<CommitVerdictResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            if self.force_reject.load(Ordering::SeqCst) {
+                return Err(Status::permission_denied(
+                    "divergent hub refused commit_verdict",
+                ));
+            }
+            let req = request.into_inner();
+            let cert = req
+                .certificate
+                .ok_or_else(|| Status::invalid_argument("missing CommitCertificate"))?;
+            verify_commit_certificate(&cert, &self.quorum_keys, self.quorum_threshold)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            let commit_clock = cert
+                .commit_clock
+                .clone()
+                .ok_or_else(|| Status::failed_precondition("missing commit_clock"))?;
+            let mut verdict = FormalVerdict {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict_id: format!("verdict-commit-{}-r{}", self.node_id, cert.round),
+                intent_digest: cert.intent_digest.clone(),
+                proposal_digest: cert.proposal_digest.clone(),
+                verdict_code: AgiVerdictCode::Ok as i32,
+                approved: true,
+                kernel_scale: 1_000_000,
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                reason: "ok".into(),
+                evaluated_at_unix: 1_735_000_002,
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+                logical_clock: Some(commit_clock),
+                attestations: vec![],
+            };
+            sign_verdict(&mut verdict, &self.signing_key);
+            Ok(Response::new(CommitVerdictResponse {
                 protocol_version: PROTOCOL_VERSION.into(),
                 verdict: Some(verdict),
             }))
@@ -1127,6 +1566,9 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
     let rt_key = SigningKey::from_bytes(&[32u8; 32]);
     let untrusted_key = SigningKey::from_bytes(&[33u8; 32]);
 
+    let toggle_quorum_vks: Vec<VerifyingKey> = (0..3u8)
+        .map(|idx| SigningKey::from_bytes(&[50u8 + idx; 32]).verifying_key())
+        .collect();
     let mut hubs = Vec::new();
     let mut reject_flags = Vec::new();
     for idx in 0..3u8 {
@@ -1160,10 +1602,13 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ver_addr = ver_listener.local_addr().unwrap();
         let ver_svc = ToggleVerifierServer {
+            node_id: format!("toggle-hub-{idx}"),
             signing_key: ver_key.clone(),
             trusted_gateway: gateway_key.verifying_key(),
             // Hub 0 produces the cognition proposal used across all hubs.
             trusted_cognition: SigningKey::from_bytes(&[40u8; 32]).verifying_key(),
+            quorum_keys: toggle_quorum_vks.clone(),
+            quorum_threshold: 2,
             allowed_peers: vec!["runtime.arkhe.local".into()],
             force_reject: flag.clone(),
         };
@@ -1479,10 +1924,7 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     };
     use std::collections::HashMap;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "arkhe-fed-audit-corr-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-fed-audit-corr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");
@@ -1555,4 +1997,380 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
+    struct DelayedVerifierServer {
+        node_id: String,
+        signing_key: SigningKey,
+        trusted_gateway: VerifyingKey,
+        trusted_cognition: VerifyingKey,
+        quorum_keys: Vec<VerifyingKey>,
+        quorum_threshold: u32,
+        allowed_peers: Vec<String>,
+        delay: Duration,
+    }
+
+    #[tonic::async_trait]
+    impl FormalVerificationService for DelayedVerifierServer {
+        async fn verify_proposal(
+            &self,
+            _request: Request<VerifyProposalRequest>,
+        ) -> Result<Response<VerifyProposalResponse>, Status> {
+            Err(Status::unimplemented("unused in 2-phase quorum flow"))
+        }
+
+        async fn propose_verdict(
+            &self,
+            request: Request<ProposeVerdictRequest>,
+        ) -> Result<Response<ProposeVerdictResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let req = request.into_inner();
+            ensure_protocol_version(&req.protocol_version)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            let proposal_clock = proposal.logical_clock.as_ref().ok_or_else(|| {
+                Status::failed_precondition("FAIL_CLOSED: missing proposal logical_clock")
+            })?;
+            let observed = req
+                .coordinator_clock
+                .as_ref()
+                .filter(|c| c.lamport >= proposal_clock.lamport)
+                .unwrap_or(proposal_clock);
+            let vote_clock = advance_logical_clock(None, Some(observed), &self.node_id);
+
+            let mut vote = PrepareVote {
+                protocol_version: PROTOCOL_VERSION.into(),
+                round: req.round,
+                intent_digest: intent_digest.to_vec(),
+                proposal_digest: proposal_digest.to_vec(),
+                verdict_code: AgiVerdictCode::Ok as i32,
+                approved: true,
+                kernel_scale: 1_000_000,
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                reason: "OK".into(),
+                logical_clock: Some(vote_clock),
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+            };
+            sign_prepare_vote(&mut vote, &self.signing_key);
+            Ok(Response::new(ProposeVerdictResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                vote: Some(vote),
+            }))
+        }
+
+        async fn commit_verdict(
+            &self,
+            request: Request<CommitVerdictRequest>,
+        ) -> Result<Response<CommitVerdictResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let req = request.into_inner();
+            ensure_protocol_version(&req.protocol_version)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            let cert = req
+                .certificate
+                .ok_or_else(|| Status::invalid_argument("missing CommitCertificate"))?;
+            verify_commit_certificate(&cert, &self.quorum_keys, self.quorum_threshold)
+                .map_err(|e| Status::permission_denied(format!("FAIL_CLOSED: {e}")))?;
+            let commit_clock = cert
+                .commit_clock
+                .clone()
+                .ok_or_else(|| Status::failed_precondition("FAIL_CLOSED: missing commit_clock"))?;
+
+            let mut verdict = FormalVerdict {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict_id: format!("verd-commit-{}-r{}", self.node_id, cert.round),
+                intent_digest: cert.intent_digest.clone(),
+                proposal_digest: cert.proposal_digest.clone(),
+                verdict_code: AgiVerdictCode::Ok as i32,
+                approved: true,
+                kernel_scale: 1_000_000,
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                reason: "OK".into(),
+                evaluated_at_unix: 1_735_000_002,
+                canonical_digest: vec![],
+                signer_public_key: vec![],
+                signature: vec![],
+                logical_clock: Some(commit_clock),
+                attestations: vec![],
+            };
+            sign_verdict(&mut verdict, &self.signing_key);
+            Ok(Response::new(CommitVerdictResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                verdict: Some(verdict),
+            }))
+        }
+    }
+
+    struct DelayedAnchorServer {
+        hub_tag: String,
+        signing_key: SigningKey,
+        trusted_runtime: VerifyingKey,
+        allowed_peers: Vec<String>,
+        delay: Duration,
+        observed_hash: Arc<Mutex<Option<[u8; 32]>>>,
+    }
+
+    #[tonic::async_trait]
+    impl EvidenceAnchorService for DelayedAnchorServer {
+        async fn anchor_receipt(
+            &self,
+            request: Request<AnchorReceiptRequest>,
+        ) -> Result<Response<AnchorReceiptResponse>, Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let req = request.into_inner();
+            ensure_protocol_version(&req.protocol_version)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            let env = req
+                .envelope
+                .ok_or_else(|| Status::invalid_argument("missing envelope"))?;
+            let rcpt = req
+                .receipt
+                .ok_or_else(|| Status::invalid_argument("missing receipt"))?;
+            let d_env = verify_evidence(&env, &self.trusted_runtime)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            let d_rcpt = verify_receipt(&rcpt, &self.trusted_runtime)
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+
+            let anchor_hash = Digest32::blake3(
+                b"TEST:ANCHOR:HUB\0",
+                &[self.hub_tag.as_bytes(), d_env.as_slice(), d_rcpt.as_slice()].concat(),
+            );
+            *self.observed_hash.lock().unwrap() = Some(anchor_hash.0);
+            let mut resp = AnchorReceiptResponse {
+                protocol_version: PROTOCOL_VERSION.into(),
+                anchor_record_hash: anchor_hash.0.to_vec(),
+                sequence_index: 1,
+                checkpoint_root: Digest32::blake3(b"TEST:MMR:HUB\0", self.hub_tag.as_bytes())
+                    .0
+                    .to_vec(),
+                signer_public_key: vec![],
+                signature: vec![],
+            };
+            sign_anchor_response(&mut resp, &self.signing_key);
+            Ok(Response::new(resp))
+        }
+    }
+
+    let pki = TestPki::new();
+    let cog_tls = pki.issue("cognition.arkhe.local");
+    let rt_tls = pki.issue("runtime.arkhe.local");
+
+    let gateway_key = SigningKey::from_bytes(&[61u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[62u8; 32]);
+    let rt_key = SigningKey::from_bytes(&[63u8; 32]);
+    let ver_keys: Vec<SigningKey> = (0..3u8)
+        .map(|i| SigningKey::from_bytes(&[70u8 + i; 32]))
+        .collect();
+    let ver_vks: Vec<VerifyingKey> = ver_keys.iter().map(|k| k.verifying_key()).collect();
+    let anc_keys: Vec<SigningKey> = (0..3u8)
+        .map(|i| SigningKey::from_bytes(&[80u8 + i; 32]))
+        .collect();
+
+    let cog_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cog_addr = cog_listener.local_addr().unwrap();
+    let cog_svc = MockCognitionServer {
+        signing_key: cog_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        allowed_peers: vec!["runtime.arkhe.local".into()],
+        tamper_signature: Arc::new(AtomicBool::new(false)),
+        unsafe_metrics: Arc::new(AtomicBool::new(false)),
+    };
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(cog_tls.server_tls_config())
+            .unwrap()
+            .add_service(CognitionServiceServer::new(cog_svc))
+            .serve_with_incoming(TcpListenerStream::new(cog_listener))
+            .await
+            .unwrap();
+    });
+
+    // Hub 0 stalls far beyond rpc_timeout (3s); Hub 1 has a small delay (80ms)
+    // so Hub 2 finishes first, testing both early quorum exit and deterministic
+    // hub-index ordering (Hub 1 must still be selected as primary over Hub 2).
+    let delays = [
+        Duration::from_secs(30),
+        Duration::from_millis(80),
+        Duration::ZERO,
+    ];
+    let mut observed_anchor_hashes = Vec::new();
+    let mut regional_hubs = Vec::new();
+    let mut trusted_quarantine_signers = vec![gateway_key.verifying_key()];
+
+    for idx in 0..3usize {
+        let ver_domain = format!("verifier-stalled-{idx}.arkhe.local");
+        let ver_tls = pki.issue(&ver_domain);
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_svc = DelayedVerifierServer {
+            node_id: format!("verifier-stalled-{idx}"),
+            signing_key: ver_keys[idx].clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            trusted_cognition: cog_key.verifying_key(),
+            quorum_keys: ver_vks.clone(),
+            quorum_threshold: 2,
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            delay: delays[idx],
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(TcpListenerStream::new(ver_listener))
+                .await
+                .unwrap();
+        });
+
+        let anc_domain = format!("anchor-stalled-{idx}.arkhe.local");
+        let anc_tls = pki.issue(&anc_domain);
+        let anc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let anc_addr = anc_listener.local_addr().unwrap();
+        let observed_hash = Arc::new(Mutex::new(None));
+        let anc_svc = DelayedAnchorServer {
+            hub_tag: format!("anchor-hub-{idx}"),
+            signing_key: anc_keys[idx].clone(),
+            trusted_runtime: rt_key.verifying_key(),
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            delay: delays[idx],
+            observed_hash: observed_hash.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(anc_tls.server_tls_config())
+                .unwrap()
+                .add_service(EvidenceAnchorServiceServer::new(anc_svc))
+                .serve_with_incoming(TcpListenerStream::new(anc_listener))
+                .await
+                .unwrap();
+        });
+        observed_anchor_hashes.push(observed_hash);
+
+        trusted_quarantine_signers.push(ver_keys[idx].verifying_key());
+        regional_hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-stalled-test-{idx}"),
+            region_id: format!("region-{idx}"),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: ver_domain,
+            verifier_verifying_key: ver_keys[idx].verifying_key(),
+            evidence_anchor: Some(EvidenceAnchorEndpoint {
+                url: format!("https://{anc_addr}"),
+                server_domain: anc_domain,
+                verifying_key: anc_keys[idx].verifying_key(),
+            }),
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_keys[idx].verifying_key(),
+        });
+    }
+
+    let rpc_timeout = Duration::from_secs(3);
+    let cfg = FederationConfig {
+        instance_id: "runtime-stalled-test".into(),
+        region_id: "region-0".into(),
+        regional_hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers,
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key.clone(),
+        mtls: rt_tls,
+        tenant_id: "tenant-stalled-test".into(),
+        rpc_timeout,
+    };
+
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let started = std::time::Instant::now();
+    let outcome = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .expect("2-of-3 verification and anchoring must succeed despite stalled hub 0");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "2-of-3 fan-out must complete well below rpc_timeout ({rpc_timeout:?}), took {elapsed:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.attestations.len(), 2);
+    assert_eq!(outcome.attestations[0].hub_id, "hub-stalled-test-1");
+    assert_eq!(outcome.attestations[1].hub_id, "hub-stalled-test-2");
+    assert!(
+        outcome
+            .bundle
+            .verdict
+            .verdict_id
+            .contains("verifier-stalled-1"),
+        "primary verdict must deterministically select lowest succeeded hub index (hub 1), got {}",
+        outcome.bundle.verdict.verdict_id
+    );
+
+    let hub1_anchor = observed_anchor_hashes[1]
+        .lock()
+        .unwrap()
+        .expect("hub 1 anchor must have completed");
+    let hub2_anchor = observed_anchor_hashes[2]
+        .lock()
+        .unwrap()
+        .expect("hub 2 anchor must have completed");
+    assert_eq!(
+        outcome.evidence_anchor_digest,
+        Some(hub1_anchor),
+        "primary evidence_anchor_digest must deterministically select lowest succeeded hub index (hub 1)"
+    );
+    assert_ne!(outcome.evidence_anchor_digest, Some(hub2_anchor));
+
+    let trust = FederatedTrustAnchor {
+        gateway_key: gateway_key.verifying_key(),
+        cognition_key: cog_key.verifying_key(),
+        verifier_quorum_keys: ver_vks,
+        quorum_threshold: 2,
+        runtime_key: rt_key.verifying_key(),
+        expected_policy_digest: policy.policy_digest.0,
+    };
+    verify_federated_execution_receipt(&outcome.bundle, &trust)
+        .expect("offline receipt verification must succeed");
 }

@@ -34,6 +34,18 @@ enum AgiVerdictCode {
   AGI_VERDICT_CODE_UNKNOWN = 255;
 }
 
+// Entry in a causal vector clock for distributed formal verification.
+message VectorClockEntry {
+  string node_id = 1;
+  uint64 counter = 2;
+}
+
+// Deterministic logical clock combining a monotonic Lamport counter and vector clock entries.
+message LogicalClock {
+  uint64 lamport = 1;
+  repeated VectorClockEntry vector = 2;
+}
+
 // Extended scalar alignment metrics (fixed-point 1e6).
 message GoalDriftMetrics {
   uint64 drift_e6 = 1;
@@ -98,6 +110,7 @@ message WorkIntent {
   bytes canonical_digest = 10;
   bytes signer_public_key = 11;
   bytes signature = 12;
+  LogicalClock logical_clock = 13;
 }
 
 // Layer 2: Signed cognitive proposal emitted by `arkhe-agi`.
@@ -130,6 +143,53 @@ message CognitiveProposal {
   MetaGeneralizationMetrics meta_generalization = 26;
   CausalInterventionMetrics causal_intervention = 27;
   uint64 meta_regret_budget_e6 = 28;
+  LogicalClock logical_clock = 29;
+}
+
+// Phase 1 vote emitted by an individual formal verifier during ProposeVerdict.
+message PrepareVote {
+  string protocol_version = 1;
+  uint64 round = 2;
+  bytes intent_digest = 3;
+  bytes proposal_digest = 4;
+  AgiVerdictCode verdict_code = 5;
+  bool approved = 6;
+  uint64 kernel_scale = 7;
+  string kernel_mode = 8;
+  string reason = 9;
+  LogicalClock logical_clock = 10;
+  bytes canonical_digest = 11;
+  bytes signer_public_key = 12;
+  bytes signature = 13;
+}
+
+// Phase 2 k-of-n commit certificate aggregating distinct signed PrepareVotes.
+message CommitCertificate {
+  string protocol_version = 1;
+  uint64 round = 2;
+  bytes intent_digest = 3;
+  bytes proposal_digest = 4;
+  uint32 quorum_threshold = 5;
+  uint32 total_verifiers = 6;
+  LogicalClock commit_clock = 7;
+  repeated PrepareVote votes = 8;
+  bytes canonical_digest = 9;
+}
+
+// Typed L8/L9 authority token conditioned on an approved lean4-ffi FormalVerdict and CommitCertificate.
+message AuthorityToken {
+  string protocol_version = 1;
+  string token_id = 2;
+  bytes intent_digest = 3;
+  bytes proposal_digest = 4;
+  bytes verdict_digest = 5;
+  bytes commit_certificate_digest = 6;
+  bytes policy_digest = 7;
+  string kernel_mode = 8;
+  LogicalClock issued_clock = 9;
+  bytes canonical_digest = 10;
+  bytes signer_public_key = 11;
+  bytes signature = 12;
 }
 
 // Layer 3: Signed formal verification verdict emitted by `arkhe-agi-lean-bridge`.
@@ -147,7 +207,8 @@ message FormalVerdict {
   bytes canonical_digest = 11;
   bytes signer_public_key = 12;
   bytes signature = 13;
-  repeated CrossValidationAttestation attestations = 14;
+  LogicalClock logical_clock = 14;
+  repeated CrossValidationAttestation attestations = 15;
 }
 
 // Layer 4: Signed provenance & containment envelope recorded in PgWormGraph and optional TEE log.
@@ -183,6 +244,9 @@ message ExecutionReceipt {
   bytes canonical_digest = 13;
   bytes signer_public_key = 14;
   bytes signature = 15;
+  LogicalClock logical_clock = 16;
+  bytes commit_certificate_digest = 17;
+  bytes authority_token_digest = 18;
 }
 
 message ProposeRequest {
@@ -202,6 +266,29 @@ message VerifyProposalRequest {
 }
 
 message VerifyProposalResponse {
+  string protocol_version = 1;
+  FormalVerdict verdict = 2;
+}
+
+message ProposeVerdictRequest {
+  string protocol_version = 1;
+  uint64 round = 2;
+  WorkIntent intent = 3;
+  CognitiveProposal proposal = 4;
+  LogicalClock coordinator_clock = 5;
+}
+
+message ProposeVerdictResponse {
+  string protocol_version = 1;
+  PrepareVote vote = 2;
+}
+
+message CommitVerdictRequest {
+  string protocol_version = 1;
+  CommitCertificate certificate = 2;
+}
+
+message CommitVerdictResponse {
   string protocol_version = 1;
   FormalVerdict verdict = 2;
 }
@@ -233,6 +320,8 @@ message ExecuteWorkResponse {
   FormalVerdict verdict = 3;
   EvidenceEnvelope evidence = 4;
   ExecutionReceipt receipt = 5;
+  CommitCertificate commit_certificate = 6;
+  AuthorityToken authority_token = 7;
 }
 
 // Layer L10: Regional hub identity for k-of-n federated cross-validation.
@@ -353,6 +442,8 @@ service CognitionService {
 
 service FormalVerificationService {
   rpc VerifyProposal(VerifyProposalRequest) returns (VerifyProposalResponse);
+  rpc ProposeVerdict(ProposeVerdictRequest) returns (ProposeVerdictResponse);
+  rpc CommitVerdict(CommitVerdictRequest) returns (CommitVerdictResponse);
 }
 
 service EvidenceAnchorService {
