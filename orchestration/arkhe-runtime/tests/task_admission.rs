@@ -832,7 +832,7 @@ async fn domain_evidence_bundle_admits_economic_effect_intent() {
     )
     .expect("domain evidence signing must succeed");
 
-    // 1. Sem domain_evidence -> 403 AUTHORIZATION_REJECTED (fail-closed no kernel)
+    // 1. Sem domain_evidence com chave configurada -> 403 DOMAIN_EVIDENCE_REQUIRED (fail-closed)
     let without_domain_payload = serde_json::json!({
         "intent_type": "ApproveExpense",
         "target": target.to_hex(),
@@ -858,7 +858,8 @@ async fn domain_evidence_bundle_admits_economic_effect_intent() {
     assert_eq!(res_missing.status(), StatusCode::FORBIDDEN);
     let body_missing: serde_json::Value =
         serde_json::from_slice(&to_bytes(res_missing.into_body(), 1 << 16).await.unwrap()).unwrap();
-    assert_eq!(body_missing["code"], "AUTHORIZATION_REJECTED");
+    assert_eq!(body_missing["code"], "DOMAIN_EVIDENCE_REQUIRED");
+    assert_eq!(body_missing["decision"], "EXCLUDED");
 
     // 2. Com telemetry_attestation + SignedDomainEvidenceBundle válidos -> 200 ADMITTED
     let with_domain_payload = serde_json::json!({
@@ -894,4 +895,367 @@ async fn domain_evidence_bundle_admits_economic_effect_intent() {
         .expect("constitutional_receipt.evaluations must be present");
     assert!(!evals.is_empty());
     assert!(evals.iter().all(|e| e["outcome"] == "Pass"), "{body_ok}");
+}
+
+#[tokio::test]
+async fn domain_evidence_required_when_key_configured_and_rejected_without_telemetry() {
+    use arkhe_kernel::{
+        agi_gate::AgiGateBinding, ConstitutionalDomainEvidence, DomainEvidencePayload,
+        SignedDomainEvidenceBundle,
+    };
+    use arkhe_runtime::task_admission::{router_with_config, TaskRouterConfig};
+    use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_LANGUAGE};
+    use ed25519_dalek::SigningKey;
+
+    let telemetry_sk = SigningKey::from_bytes(&[0x71; 32]);
+    let domain_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let target = Digest32::blake3(b"TEST:TARGET\0", b"domain-evidence-fail-closed-guards");
+    let claimed_created_at = 1_763_000_000;
+    let request_key = "req-domain-guard-0001";
+    let execution_id = "run-domain-guard-0001";
+
+    let build_endpoint = || {
+        Arc::new(TaskEndpoint {
+            store: Arc::new(InMemoryTaskStore::default()),
+            token: TOKEN.into(),
+            actor: "ops".into(),
+            registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-domain-guard".into(),
+                version: 1,
+                allowed: vec![(WorkIntentType::DraftDocument, INVARIANT.into())],
+            },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::Capability {
+                    principal: "ops".into(),
+                    action: "DraftDocument".into(),
+                    scope: "exec-adapter-domain-guard".into(),
+                    expires_at: 1_800_000_000,
+                }],
+            },
+            capability_checker: None,
+        })
+    };
+
+    let intent_digest = expected_intent_digest(
+        "ops",
+        WorkIntentType::DraftDocument,
+        target,
+        request_key,
+        claimed_created_at,
+        execution_id,
+        RELEASED,
+    )
+    .await;
+    let attestation = signed_host_telemetry(intent_digest, claimed_created_at, &telemetry_sk);
+    let domain_evidence = SignedDomainEvidenceBundle::sign(
+        DomainEvidencePayload {
+            intent_digest,
+            evidence: ConstitutionalDomainEvidence::default(),
+            issued_at: claimed_created_at,
+        },
+        &domain_sk,
+    )
+    .expect("domain evidence signing must succeed");
+
+    // Parte A: domain_evidence_verifying_key configurada + domain_evidence ausente -> 403 DOMAIN_EVIDENCE_REQUIRED
+    let app_with_domain_key = router_with_config(
+        build_endpoint(),
+        TaskRouterConfig {
+            agi_gate: AgiGateBinding::embedded_wasm(),
+            telemetry_verifying_key: Some(telemetry_sk.verifying_key()),
+            domain_evidence_verifying_key: Some(domain_sk.verifying_key()),
+            safety_plane_client: Some(Arc::new(NominalSafetyPlaneClient::new())),
+            ..TaskRouterConfig::default()
+        },
+    );
+
+    let missing_domain_payload = serde_json::json!({
+        "intent_type": "DraftDocument",
+        "target": target.to_hex(),
+        "invariant_id": INVARIANT,
+        "request_key": request_key,
+        "claimed_created_at": claimed_created_at,
+        "module_id": "claude.computer-use",
+        "module_version": "2026.11.18",
+        "execution_id": execution_id,
+        "output": hex::encode(RELEASED),
+        "agi_metrics": valid_agi_metrics_json(),
+        "telemetry_attestation": attestation,
+    })
+    .to_string();
+
+    let res_pt = app_with_domain_key
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .body(Body::from(missing_domain_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_pt.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res_pt
+            .headers()
+            .get(CONTENT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    let body_pt: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_pt.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(body_pt["code"], "DOMAIN_EVIDENCE_REQUIRED");
+    assert_eq!(body_pt["decision"], "EXCLUDED");
+    assert_eq!(body_pt["error"], body_pt["message"]);
+    assert!(body_pt["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Ed25519"));
+
+    let res_en = app_with_domain_key
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .header(ACCEPT_LANGUAGE, "en-US")
+                .body(Body::from(missing_domain_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_en.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res_en
+            .headers()
+            .get(CONTENT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("en-US")
+    );
+    let body_en: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_en.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(body_en["code"], "DOMAIN_EVIDENCE_REQUIRED");
+    assert_eq!(body_en["decision"], "EXCLUDED");
+    assert!(body_en["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("fail-closed"));
+
+    // Parte B: domain_evidence enviada sem telemetry_attestation (mesmo sem telemetry_verifying_key)
+    // nunca deve ser descartada silenciosamente -> 403 DOMAIN_EVIDENCE_REQUIRES_TELEMETRY
+    let app_without_telemetry_key = router_with_config(
+        build_endpoint(),
+        TaskRouterConfig {
+            agi_gate: AgiGateBinding::embedded_wasm(),
+            telemetry_verifying_key: None,
+            domain_evidence_verifying_key: None,
+            safety_plane_client: Some(Arc::new(NominalSafetyPlaneClient::new())),
+            ..TaskRouterConfig::default()
+        },
+    );
+
+    let domain_without_telemetry_payload = serde_json::json!({
+        "intent_type": "DraftDocument",
+        "target": target.to_hex(),
+        "invariant_id": INVARIANT,
+        "request_key": request_key,
+        "claimed_created_at": claimed_created_at,
+        "module_id": "claude.computer-use",
+        "module_version": "2026.11.18",
+        "execution_id": execution_id,
+        "output": hex::encode(RELEASED),
+        "agi_metrics": valid_agi_metrics_json(),
+        "domain_evidence": domain_evidence,
+    })
+    .to_string();
+
+    let res_no_tel_pt = app_without_telemetry_key
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .body(Body::from(domain_without_telemetry_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_no_tel_pt.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res_no_tel_pt
+            .headers()
+            .get(CONTENT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("pt-BR")
+    );
+    let body_no_tel_pt: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_no_tel_pt.into_body(), 1 << 16).await.unwrap())
+            .unwrap();
+    assert_eq!(body_no_tel_pt["code"], "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY");
+    assert_eq!(body_no_tel_pt["decision"], "EXCLUDED");
+
+    let res_no_tel_en = app_without_telemetry_key
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .header(ACCEPT_LANGUAGE, "en-US")
+                .body(Body::from(domain_without_telemetry_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_no_tel_en.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res_no_tel_en
+            .headers()
+            .get(CONTENT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("en-US")
+    );
+    let body_no_tel_en: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_no_tel_en.into_body(), 1 << 16).await.unwrap())
+            .unwrap();
+    assert_eq!(body_no_tel_en["code"], "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY");
+    assert_eq!(body_no_tel_en["decision"], "EXCLUDED");
+}
+
+#[tokio::test]
+async fn static_token_rejected_when_dev_mode_disabled_and_hmac_delegated_token_admitted() {
+    use arkhe_kernel::agi_gate::AgiGateBinding;
+    use arkhe_runtime::task_admission::{router_with_config, TaskRouterConfig};
+    use ed25519_dalek::SigningKey;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let telemetry_sk = SigningKey::from_bytes(&[0x73; 32]);
+    let delegation_key = b"task-admission-delegation-secret!".to_vec();
+    let delegated_tenant = "delegated-tenant-01";
+    let target = Digest32::blake3(b"TEST:TARGET\0", b"delegated-hmac-task-admission");
+    let claimed_created_at = 1_763_000_000;
+    let request_key = "req-delegated-0001";
+    let execution_id = "run-delegated-0001";
+
+    // A capacidade e a atestação Ed25519 são vinculadas exclusivamente ao tenant delegado
+    // (não ao `actor` estático "ops"), garantindo que `TaskSpec.requested_by` recebeu
+    // `claims.tenant_id`.
+    let app = router_with_config(
+        Arc::new(TaskEndpoint {
+            store: Arc::new(InMemoryTaskStore::default()),
+            token: TOKEN.into(),
+            actor: "ops".into(),
+            registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+            profile: InvariantProfile {
+                policy_id: "exec-adapter-delegated-test".into(),
+                version: 1,
+                allowed: vec![(WorkIntentType::DraftDocument, INVARIANT.into())],
+            },
+            capability_gate: arkhe_kernel::CapabilityGate {
+                capabilities: vec![arkhe_kernel::Capability {
+                    principal: delegated_tenant.into(),
+                    action: "DraftDocument".into(),
+                    scope: "exec-adapter-delegated-test".into(),
+                    expires_at: 1_800_000_000,
+                }],
+            },
+            capability_checker: None,
+        }),
+        TaskRouterConfig {
+            agi_gate: AgiGateBinding::embedded_wasm(),
+            telemetry_verifying_key: Some(telemetry_sk.verifying_key()),
+            safety_plane_client: Some(Arc::new(NominalSafetyPlaneClient::new())),
+            allow_static_dev_token: false,
+            delegation_key: Some(delegation_key.clone()),
+            ..TaskRouterConfig::default()
+        },
+    );
+
+    let intent_digest = expected_intent_digest(
+        delegated_tenant,
+        WorkIntentType::DraftDocument,
+        target,
+        request_key,
+        claimed_created_at,
+        execution_id,
+        RELEASED,
+    )
+    .await;
+    let attestation = signed_host_telemetry(intent_digest, claimed_created_at, &telemetry_sk);
+
+    let payload = serde_json::json!({
+        "intent_type": "DraftDocument",
+        "target": target.to_hex(),
+        "invariant_id": INVARIANT,
+        "request_key": request_key,
+        "claimed_created_at": claimed_created_at,
+        "module_id": "claude.computer-use",
+        "module_version": "2026.11.18",
+        "execution_id": execution_id,
+        "output": hex::encode(RELEASED),
+        "agi_metrics": valid_agi_metrics_json(),
+        "telemetry_attestation": attestation,
+    })
+    .to_string();
+
+    // 1. Token estático deve ser rejeitado com 401 AUTH_REQUIRED quando allow_static_dev_token=false
+    let res_static = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", bearer())
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_static.status(), StatusCode::UNAUTHORIZED);
+    let body_static: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_static.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(body_static["code"], "AUTH_REQUIRED");
+
+    // 2. Token delegado v1. HMAC-SHA256 válido deve ser admitido e gravar claims.tenant_id em requested_by
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+        tenant_id: delegated_tenant.into(),
+        iss: "arkhe-provenance-mcp".into(),
+        aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+        scope: "work:submit".into(),
+        iat: now - 5,
+        exp: now + 60,
+        jti: "jti-task-admission-01".into(),
+    };
+    let delegated_token =
+        arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+
+    let res_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/tasks")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {delegated_token}"))
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_ok = res_ok.status();
+    let body_ok: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_ok.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(status_ok, StatusCode::OK, "{body_ok}");
+    assert_eq!(body_ok["decision"], "ADMITTED");
 }

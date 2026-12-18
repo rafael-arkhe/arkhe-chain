@@ -180,4 +180,53 @@ mod tests {
         let tab_bearer = headers_with_auth("Bearer \t");
         assert!(!verify_bearer_token(&tab_bearer, "\t"));
     }
+
+    #[test]
+    fn authenticate_bearer_request_enforces_static_dev_policy_and_delegated_hmac() {
+        use super::{authenticate_bearer_request, current_unix_secs, RuntimeAuthPolicy};
+        use arkhe_l10n::Locale;
+        use axum::http::StatusCode;
+
+        let key = b"unit-test-delegation-secret-32b!";
+        let now = current_unix_secs(Locale::PtBr).unwrap();
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-unit-01".into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: "work:submit".into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-unit-1".into(),
+        };
+        let valid_v1 = arkhe_runtime_client::sign_delegated_runtime_token(&claims, key).unwrap();
+
+        let strict_policy = RuntimeAuthPolicy {
+            static_token: "dev-static-token",
+            default_actor: "dev-actor",
+            allow_static_dev_token: false,
+            delegation_key: Some(key),
+        };
+
+        // Static token rejected when allow_static_dev_token is false
+        let static_headers = headers_with_auth("Bearer dev-static-token");
+        let err = authenticate_bearer_request(&static_headers, &strict_policy, Locale::PtBr)
+            .expect_err("static token must be rejected when dev mode is disabled");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "AUTH_REQUIRED");
+
+        // Delegated v1. token accepted and yields tenant_id as actor
+        let v1_headers = headers_with_auth(&format!("Bearer {valid_v1}"));
+        let auth = authenticate_bearer_request(&v1_headers, &strict_policy, Locale::PtBr)
+            .expect("valid v1 delegated token must authenticate");
+        assert_eq!(auth.actor, "tenant-unit-01");
+
+        // Static token accepted when allow_static_dev_token is true
+        let dev_policy = RuntimeAuthPolicy {
+            allow_static_dev_token: true,
+            ..strict_policy
+        };
+        let dev_auth = authenticate_bearer_request(&static_headers, &dev_policy, Locale::PtBr)
+            .expect("static token must authenticate when dev mode is enabled");
+        assert_eq!(dev_auth.actor, "dev-actor");
+    }
 }

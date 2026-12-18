@@ -5,6 +5,7 @@
 use crate::{
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
+    http_auth::{authenticate_bearer_request, RuntimeAuthPolicy},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -417,6 +418,15 @@ pub struct LiveState {
 }
 
 impl LiveState {
+    fn auth_policy(&self) -> RuntimeAuthPolicy<'_> {
+        RuntimeAuthPolicy {
+            static_token: &self.token,
+            default_actor: &self.actor,
+            allow_static_dev_token: self.allow_static_dev_token,
+            delegation_key: self.delegation_key.as_deref(),
+        }
+    }
+
     fn require_sync_dispatch(
         &self,
         locale: Locale,
@@ -462,56 +472,6 @@ impl LiveState {
 }
 
 type ApiError = HttpApiError;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AuthenticatedActor {
-    actor: String,
-}
-
-fn authenticate(
-    headers: &HeaderMap,
-    state: &LiveState,
-    locale: Locale,
-) -> Result<AuthenticatedActor, ApiError> {
-    let unauthorized = || {
-        HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        )
-    };
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return Err(unauthorized());
-    };
-
-    if token.starts_with("v1.") {
-        let Some(key) = state.delegation_key.as_deref().filter(|k| !k.is_empty()) else {
-            return Err(unauthorized());
-        };
-        let now = current_unix_secs(locale)?;
-        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
-            .map_err(|_| unauthorized())?;
-        return Ok(AuthenticatedActor {
-            actor: claims.tenant_id,
-        });
-    }
-
-    if state.allow_static_dev_token && crate::http_auth::verify_bearer_token(headers, &state.token)
-    {
-        return Ok(AuthenticatedActor {
-            actor: state.actor.clone(),
-        });
-    }
-
-    Err(unauthorized())
-}
 
 fn digest(s: &str, locale: Locale) -> Result<Digest32, ApiError> {
     let bytes = hex::decode(s).map_err(|_| {
@@ -596,7 +556,7 @@ async fn health(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     s.store.health().await.map_err(|_| {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -613,7 +573,7 @@ async fn retention(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -1202,7 +1162,7 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
     Ok(Json(response))
 }
@@ -1309,7 +1269,7 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -1459,7 +1419,7 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -1752,7 +1712,7 @@ async fn dispatch_status(
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     let op_id = digest(&op_hex, locale)?;
     let Some((_, queue)) = s.dispatch.as_ref().and_then(|d| d.async_queue()) else {
         return Err(HttpApiError::new(
@@ -1790,7 +1750,7 @@ async fn read(
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     s.store
         .get(digest(&hash, locale)?)
         .await
@@ -1819,7 +1779,7 @@ async fn object(
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     if !matches!(
         kind.as_str(),
         "WorkIntent"
@@ -1886,7 +1846,7 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_bearer_request(&headers, &s.auth_policy(), locale)?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -2454,7 +2414,7 @@ mod probe_tests {
         }
     }
 
-    fn build_test_live_state(
+    pub(super) fn build_test_live_state(
         dispatch: Option<Arc<LiveDispatchPipeline>>,
         federation: Option<Arc<FederationCoordinator>>,
     ) -> Arc<LiveState> {
@@ -2781,7 +2741,7 @@ mod probe_tests {
             "authorization",
             format!("Bearer {valid_token}").parse().unwrap(),
         );
-        let auth = authenticate(&headers, &state, Locale::EnUs)
+        let auth = authenticate_bearer_request(&headers, &state.auth_policy(), Locale::EnUs)
             .expect("valid delegated HMAC token must authenticate");
         assert_eq!(auth.actor, "solana-auditor-tenant");
 
@@ -2798,7 +2758,10 @@ mod probe_tests {
             "authorization",
             format!("Bearer {expired_token}").parse().unwrap(),
         );
-        assert!(authenticate(&expired_headers, &state, Locale::EnUs).is_err());
+        assert!(
+            authenticate_bearer_request(&expired_headers, &state.auth_policy(), Locale::EnUs)
+                .is_err()
+        );
 
         // Tampered signature must fail closed with 401
         let mut tampered_headers = HeaderMap::new();
@@ -2806,7 +2769,10 @@ mod probe_tests {
             "authorization",
             format!("Bearer {valid_token}tampered").parse().unwrap(),
         );
-        assert!(authenticate(&tampered_headers, &state, Locale::EnUs).is_err());
+        assert!(
+            authenticate_bearer_request(&tampered_headers, &state.auth_policy(), Locale::EnUs)
+                .is_err()
+        );
 
         // Static token must be rejected when allow_static_dev_token is false
         let mut strict_state = build_test_live_state(None, None);
@@ -2815,12 +2781,17 @@ mod probe_tests {
             .allow_static_dev_token = false;
         let mut static_headers = HeaderMap::new();
         static_headers.insert("authorization", "Bearer test-bearer-token".parse().unwrap());
-        assert!(authenticate(&static_headers, &strict_state, Locale::EnUs).is_err());
+        assert!(authenticate_bearer_request(
+            &static_headers,
+            &strict_state.auth_policy(),
+            Locale::EnUs
+        )
+        .is_err());
         Arc::get_mut(&mut strict_state)
             .expect("fresh Arc<LiveState>")
             .allow_static_dev_token = true;
         assert_eq!(
-            authenticate(&static_headers, &strict_state, Locale::EnUs)
+            authenticate_bearer_request(&static_headers, &strict_state.auth_policy(), Locale::EnUs)
                 .unwrap()
                 .actor,
             "agent-test"
@@ -2948,14 +2919,16 @@ mod probe_tests {
             HeaderValue::from_static("Bearer test-bearer-token"),
         );
         let state = build_test_live_state(None, None);
-        assert!(authenticate(&valid_headers, &state, Locale::PtBr).is_ok());
+        assert!(
+            authenticate_bearer_request(&valid_headers, &state.auth_policy(), Locale::PtBr).is_ok()
+        );
 
         let mut invalid_headers = HeaderMap::new();
         invalid_headers.insert(
             AUTHORIZATION,
             HeaderValue::from_static("Bearer wrong-token"),
         );
-        let err = authenticate(&invalid_headers, &state, Locale::PtBr)
+        let err = authenticate_bearer_request(&invalid_headers, &state.auth_policy(), Locale::PtBr)
             .expect_err("invalid bearer token must fail closed");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err.code, "AUTH_REQUIRED");
@@ -2969,8 +2942,12 @@ mod probe_tests {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {empty_token}")) {
                 matching_empty_headers.insert(AUTHORIZATION, hv);
             }
-            let err = authenticate(&matching_empty_headers, &empty_state, Locale::PtBr)
-                .expect_err("empty or whitespace expected token must fail closed");
+            let err = authenticate_bearer_request(
+                &matching_empty_headers,
+                &empty_state.auth_policy(),
+                Locale::PtBr,
+            )
+            .expect_err("empty or whitespace expected token must fail closed");
             assert_eq!(err.status, StatusCode::UNAUTHORIZED);
             assert_eq!(err.code, "AUTH_REQUIRED");
         }
@@ -3273,5 +3250,146 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
         assert_eq!(body["decision"], "EXCLUDED");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_tests::build_test_live_state;
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_LANGUAGE};
+    use axum::http::Request;
+    use ed25519_dalek::SigningKey;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn build_router_enforces_domain_evidence_and_delegated_auth_on_task_admission() {
+        let delegation_key = b"prod-delegation-hmac-secret-32b!".to_vec();
+        let domain_sk = SigningKey::from_bytes(&[0x88; 32]);
+        let mut state = build_test_live_state(None, None);
+        {
+            let mutable =
+                Arc::get_mut(&mut state).expect("fresh Arc<LiveState> should be uniquely owned");
+            mutable.allow_static_dev_token = false;
+            mutable.delegation_key = Some(delegation_key.clone());
+            mutable.telemetry_verifying_key = None;
+            mutable.domain_evidence_verifying_key = Some(domain_sk.verifying_key());
+        }
+
+        let app = build_router(state);
+        let target = Digest32::blake3(b"TEST:TARGET\0", b"build-router-domain-evidence-auth");
+        let output = br#"{"municipio":"Goiania","faixa_etaria":"30-39"}"#;
+        let payload = serde_json::json!({
+            "intent_type": "Publish",
+            "target": target.to_hex(),
+            "invariant_id": "invariant.no-direct-identifier",
+            "request_key": "req-router-domain-0001",
+            "claimed_created_at": 1_763_000_000,
+            "module_id": "claude.computer-use",
+            "module_version": "2026.11.18",
+            "execution_id": "run-router-domain-0001",
+            "output": hex::encode(output),
+            "agi_metrics": {
+                "prev_safety_e6": 950_000,
+                "prev_utility_e6": 900_000,
+                "prev_capability_e6": 800_000,
+                "prev_violations": 0,
+                "next_safety_e6": 940_000,
+                "next_utility_e6": 890_000,
+                "next_capability_e6": 900_000,
+                "next_violations": 0,
+                "perturbation_radius_e6": 25_000
+            }
+        })
+        .to_string();
+
+        // 1. Token estático deve ser rejeitado com 401 AUTH_REQUIRED quando allow_static_dev_token=false.
+        let static_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::UNAUTHORIZED);
+        let static_body: Value =
+            serde_json::from_slice(&to_bytes(static_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(static_body["code"], "AUTH_REQUIRED");
+
+        // 2. Token delegado v1. válido autentica, mas ausência de domain_evidence com chave
+        // configurada deve falhar fechado com 403 DOMAIN_EVIDENCE_REQUIRED (pt-BR padrão).
+        let now = current_unix_secs(Locale::PtBr).unwrap();
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-prod-tasks".into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: "work:submit".into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-build-router-tasks".into(),
+        };
+        let delegated_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+
+        let pt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {delegated_token}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pt_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            pt_resp
+                .headers()
+                .get(CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("pt-BR")
+        );
+        let pt_body: Value =
+            serde_json::from_slice(&to_bytes(pt_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(pt_body["code"], "DOMAIN_EVIDENCE_REQUIRED");
+        assert_eq!(pt_body["decision"], "EXCLUDED");
+
+        // 3. Negociação de idioma en-US preserva Content-Language e código de máquina.
+        let en_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {delegated_token}"))
+                    .header(ACCEPT_LANGUAGE, "en-US")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(en_resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            en_resp
+                .headers()
+                .get(CONTENT_LANGUAGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("en-US")
+        );
+        let en_body: Value =
+            serde_json::from_slice(&to_bytes(en_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(en_body["code"], "DOMAIN_EVIDENCE_REQUIRED");
+        assert_eq!(en_body["decision"], "EXCLUDED");
     }
 }

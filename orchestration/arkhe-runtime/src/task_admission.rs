@@ -154,6 +154,8 @@ struct TaskRouteState<S> {
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
+    allow_static_dev_token: bool,
+    delegation_key: Option<Vec<u8>>,
 }
 
 /// Monta `POST /v1/tasks` a partir de uma configuração tipada com chaves opcionais de
@@ -171,6 +173,8 @@ where
             telemetry_verifying_key: config.telemetry_verifying_key,
             domain_evidence_verifying_key: config.domain_evidence_verifying_key,
             safety_plane_client: config.safety_plane_client,
+            allow_static_dev_token: config.allow_static_dev_token,
+            delegation_key: config.delegation_key,
         }))
 }
 
@@ -375,14 +379,16 @@ where
 {
     let e = &state.endpoint;
     let locale = resolve_locale(&headers);
-    if !crate::http_auth::verify_bearer_token(&headers, &e.token) {
-        return Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        ));
-    }
+    let auth = crate::http_auth::authenticate_bearer_request(
+        &headers,
+        &crate::http_auth::RuntimeAuthPolicy {
+            static_token: &e.token,
+            default_actor: &e.actor,
+            allow_static_dev_token: state.allow_static_dev_token,
+            delegation_key: state.delegation_key.as_deref(),
+        },
+        locale,
+    )?;
 
     let target = digest(&report.target).ok_or_else(|| {
         HttpApiError::new(
@@ -435,8 +441,32 @@ where
         .with_decision("EXCLUDED"));
     }
 
+    // Fail-closed: quando a chave de verificação de evidências de domínio está configurada no
+    // roteador, nenhuma proposta pode prosseguir sem pacote SignedDomainEvidenceBundle assinado.
+    if state.domain_evidence_verifying_key.is_some() && report.domain_evidence.is_none() {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DOMAIN_EVIDENCE_REQUIRED",
+            "http.error.DOMAIN_EVIDENCE_REQUIRED",
+        )
+        .with_decision("EXCLUDED"));
+    }
+
+    // Fail-closed: pacote de evidência de domínio exige atestação de telemetria do host na mesma
+    // requisição; nunca descartar silenciosamente antes de gravar evidências ou autorizar.
+    if report.telemetry_attestation.is_none() && report.domain_evidence.is_some() {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
+            "http.error.DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
+        )
+        .with_decision("EXCLUDED"));
+    }
+
     let spec = TaskSpec {
-        requested_by: e.actor.clone(),
+        requested_by: auth.actor,
         intent_type: report.intent_type.clone(),
         target,
         invariant_id: report.invariant_id.clone(),
@@ -539,7 +569,16 @@ where
             )
             .with_decision("EXCLUDED"));
         }
-        (false, None, _) => {
+        (false, None, Some(_)) => {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
+                "http.error.DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
+            )
+            .with_decision("EXCLUDED"));
+        }
+        (false, None, None) => {
             gate.authorize_admitted_with_receipt(
                 &admission.intent,
                 &admission.analysis,
