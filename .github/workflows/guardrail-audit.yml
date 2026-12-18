@@ -25,5 +25,5 @@ jobs:
       validate_agents_jobs: true
       validate_toml: true
       validate_cargo_metadata: true
-      validate_lint_coverage: false
+      validate_lint_coverage: true
       artifact_name: guardrail-audit-report-arkhe-chain
