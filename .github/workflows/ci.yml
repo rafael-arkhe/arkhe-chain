@@ -142,7 +142,7 @@ jobs:
           cargo check --locked -p arkhe-verify-core --no-default-features --features kernel-verifier,tee-tdx
           cargo check --locked -p arkhe-verify-core --no-default-features --features kernel-verifier
           cargo check --locked -p arkhe-verify-core
-          cargo check --locked -p arkhe-verify-core --features zk-prover
+          cargo check --locked --manifest-path prover/Cargo.toml -p arkhe-spdx-prover
           VERIFY_FEATURES="$(cargo tree --locked -p arkhe-kernel -e normal,features -i arkhe-verify-core)"
           echo "$VERIFY_FEATURES" | grep -q 'feature "kernel-verifier"'
           if echo "$VERIFY_FEATURES" | grep -qE 'feature "(full|zk-prover|c2pa-standard)"'; then

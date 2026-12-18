@@ -1,17 +1,23 @@
-//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante e
-//! política unificada de autenticação HTTP (token estático de desenvolvimento e
-//! tokens delegados `v1.` HMAC-SHA256).
+//! Autenticação HTTP compartilhada e middleware Axum do `arkhe-runtime`.
 //!
-//! Rejeita tokens esperados vazios ou compostos apenas por espaços em branco em modo
-//! fail-closed e compara os bytes do token usando `subtle::ConstantTimeEq`.
+//! Suporta verificação em tempo constante de tokens `Bearer` estáticos (quando
+//! explicitamente habilitados via `allow_static_dev_token`) e verificação de
+//! tokens delegados `v1.` assinados com HMAC-SHA256 (`delegation_key`), injetando
+//! `Extension<AuthenticatedActor>` nas rotas protegidas.
 
-use crate::http_error::HttpApiError;
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_l10n::Locale;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
-/// Ator autenticado extraído de uma requisição HTTP `Bearer`.
+/// Ator autenticado injetado como `Extension<AuthenticatedActor>` pelo middleware Axum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
@@ -21,126 +27,49 @@ pub struct AuthenticatedActor {
 }
 
 impl AuthenticatedActor {
-    /// Verifica se o ator possui exatamente o escopo exigido.
     pub fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
-}
 
-/// Política unificada de autenticação HTTP do `arkhe-runtime`.
-///
-/// Quando `allow_static_dev_token` é `false` (modo produção), tokens estáticos são
-/// sempre rejeitados em modo fail-closed e apenas tokens delegados `v1.` assinados
-/// com HMAC-SHA256 por `delegation_key` são aceitos.
-#[derive(Debug, Clone, Copy)]
-pub struct RuntimeAuthPolicy<'a> {
-    pub static_token: &'a str,
-    pub default_actor: &'a str,
-    pub allow_static_dev_token: bool,
-    pub delegation_key: Option<&'a [u8]>,
-}
-
-fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| {
-            HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
+    pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
+        if !self.has_scope(required_scope) {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
                 locale,
-                "CLOCK_UNAVAILABLE",
-                "http.error.CLOCK_UNAVAILABLE",
+                "INSUFFICIENT_SCOPE",
+                "http.error.AUTHORIZATION_REJECTED",
             )
-        })?
-        .as_secs();
-    i64::try_from(secs).map_err(|_| {
-        HttpApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            locale,
-            "CLOCK_OVERFLOW",
-            "http.error.CLOCK_OVERFLOW",
-        )
-    })
+            .with_field(
+                "required_scope",
+                serde_json::Value::String(required_scope.to_string()),
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// Autentica uma requisição HTTP `Authorization: Bearer <token>` seguindo [`RuntimeAuthPolicy`].
+/// Política de autenticação HTTP aplicada pelo middleware Axum.
 ///
-/// - Tokens com prefixo `v1.` são validados via HMAC-SHA256 usando `policy.delegation_key`
-///   e retornam `claims.tenant_id` como ator autenticado.
-/// - Demais tokens só são aceitos quando `policy.allow_static_dev_token` é `true` e
-///   correspondem em tempo constante a `policy.static_token`.
-pub fn authenticate_bearer_request(
-    headers: &HeaderMap,
-    policy: &RuntimeAuthPolicy<'_>,
-    locale: Locale,
-) -> Result<AuthenticatedActor, HttpApiError> {
-    let unauthorized = || {
-        HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        )
-    };
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return Err(unauthorized());
-    };
-
-    if token.starts_with("v1.") {
-        let Some(key) = policy.delegation_key.filter(|k| !k.is_empty()) else {
-            return Err(unauthorized());
-        };
-        let now = current_unix_secs(locale)?;
-        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
-            .map_err(|_| unauthorized())?;
-        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
-        return Ok(AuthenticatedActor {
-            actor: claims.tenant_id,
-            scopes,
-            issuer: claims.iss,
-            jti: claims.jti,
-        });
-    }
-
-    if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
-        return Ok(AuthenticatedActor {
-            actor: policy.default_actor.to_owned(),
-            scopes: vec!["work:submit".into(), "evidence:read".into()],
-            issuer: "static-dev-token".into(),
-            jti: "static-dev".into(),
-        });
-    }
-
-    Err(unauthorized())
+/// Rejeita em modo fail-closed quando `allow_static_dev_token` é `false` e nenhum
+/// token delegado `v1.` HMAC-SHA256 válido é fornecido.
+#[derive(Debug, Clone)]
+pub struct HttpAuthConfig {
+    pub static_token: String,
+    pub static_actor: String,
+    pub allow_static_dev_token: bool,
+    pub delegation_key: Option<Vec<u8>>,
 }
 
-/// Autentica uma requisição HTTP `Authorization: Bearer <token>` seguindo [`RuntimeAuthPolicy`]
-/// e exige que o ator possua `required_scope`, retornando `403 INSUFFICIENT_SCOPE` caso contrário.
-pub fn authenticate_bearer_request_with_scope(
-    headers: &HeaderMap,
-    policy: &RuntimeAuthPolicy<'_>,
-    locale: Locale,
-    required_scope: &str,
-) -> Result<AuthenticatedActor, HttpApiError> {
-    let auth = authenticate_bearer_request(headers, policy, locale)?;
-    if !auth.has_scope(required_scope) {
-        return Err(HttpApiError::new(
-            StatusCode::FORBIDDEN,
-            locale,
-            "INSUFFICIENT_SCOPE",
-            "http.error.AUTHORIZATION_REJECTED",
-        )
-        .with_field(
-            "required_scope",
-            serde_json::Value::String(required_scope.to_string()),
-        ));
+impl HttpAuthConfig {
+    /// Política padrão para rotas standalone em desenvolvimento/teste (permite token estático).
+    pub fn static_dev(token: impl Into<String>, actor: impl Into<String>) -> Self {
+        Self {
+            static_token: token.into(),
+            static_actor: actor.into(),
+            allow_static_dev_token: true,
+            delegation_key: None,
+        }
     }
-    Ok(auth)
 }
 
 /// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
@@ -164,11 +93,117 @@ pub fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
         && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
+fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "CLOCK_UNAVAILABLE",
+                "http.error.CLOCK_UNAVAILABLE",
+            )
+        })?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
+        )
+    })
+}
+
+/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e retorna o [`AuthenticatedActor`].
+pub fn authenticate_headers(
+    headers: &HeaderMap,
+    config: &HttpAuthConfig,
+    locale: Locale,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    let unauthorized = || {
+        HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+    };
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Err(unauthorized());
+    };
+
+    if token.starts_with("v1.") {
+        let Some(key) = config.delegation_key.as_deref().filter(|k| !k.is_empty()) else {
+            return Err(unauthorized());
+        };
+        let now = current_unix_secs(locale)?;
+        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
+            .map_err(|_| unauthorized())?;
+        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
+        return Ok(AuthenticatedActor {
+            actor: claims.tenant_id,
+            scopes,
+            issuer: claims.iss,
+            jti: claims.jti,
+        });
+    }
+
+    if config.allow_static_dev_token && verify_bearer_token(headers, &config.static_token) {
+        return Ok(AuthenticatedActor {
+            actor: config.static_actor.clone(),
+            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            issuer: "static-dev-token".into(),
+            jti: "static-dev".into(),
+        });
+    }
+
+    Err(unauthorized())
+}
+
+/// Middleware Axum que aplica `HttpAuthConfig`, rejeita credenciais inválidas em modo
+/// fail-closed e injeta `Extension<AuthenticatedActor>` na requisição.
+pub async fn auth_middleware(
+    State(config): State<Arc<HttpAuthConfig>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let locale = resolve_locale(request.headers());
+    match authenticate_headers(request.headers(), &config, locale) {
+        Ok(actor) => {
+            request.extensions_mut().insert(actor);
+            next.run(request).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::verify_bearer_token;
-    use axum::http::header::{HeaderValue, AUTHORIZATION};
-    use axum::http::HeaderMap;
+    use super::{
+        auth_middleware, authenticate_headers, verify_bearer_token, AuthenticatedActor,
+        HttpAuthConfig,
+    };
+    use arkhe_l10n::Locale;
+    use axum::{
+        body::{to_bytes, Body},
+        extract::Extension,
+        http::{
+            header::{HeaderValue, AUTHORIZATION},
+            HeaderMap, Request, StatusCode,
+        },
+        middleware::from_fn_with_state,
+        routing::get,
+        Router,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
     fn headers_with_auth(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -222,74 +257,93 @@ mod tests {
         assert!(!verify_bearer_token(&tab_bearer, "\t"));
     }
 
-    #[test]
-    fn authenticate_bearer_request_enforces_static_dev_policy_and_delegated_hmac() {
-        use super::{authenticate_bearer_request, current_unix_secs, RuntimeAuthPolicy};
-        use arkhe_l10n::Locale;
-        use axum::http::StatusCode;
+    #[tokio::test]
+    async fn middleware_blocks_static_token_when_disabled_and_injects_delegated_actor() {
+        let delegation_key = b"middleware-test-delegation-key-32b".to_vec();
+        let config = Arc::new(HttpAuthConfig {
+            static_token: "static-dev-secret".into(),
+            static_actor: "dev-actor".into(),
+            allow_static_dev_token: false,
+            delegation_key: Some(delegation_key.clone()),
+        });
 
-        let key = b"unit-test-delegation-secret-32b!";
-        let now = current_unix_secs(Locale::PtBr).unwrap();
+        let app = Router::new()
+            .route(
+                "/protected",
+                get(|Extension(auth): Extension<AuthenticatedActor>| async move { auth.actor }),
+            )
+            .layer(from_fn_with_state(config.clone(), auth_middleware));
+
+        // 1. Token estático bloqueado quando allow_static_dev_token == false
+        let static_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header(AUTHORIZATION, "Bearer static-dev-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::UNAUTHORIZED);
+        let static_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(static_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(static_body["code"], "AUTH_REQUIRED");
+
+        // 2. Token delegado v1. HMAC-SHA256 injeta tenant_id como AuthenticatedActor
+        let now = super::current_unix_secs(Locale::EnUs).unwrap();
         let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
-            tenant_id: "tenant-unit-01".into(),
+            tenant_id: "tenant-delegated-42".into(),
             iss: "arkhe-provenance-mcp".into(),
             aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
             scope: "work:submit".into(),
             iat: now - 5,
             exp: now + 60,
-            jti: "jti-unit-1".into(),
+            jti: "jti-middleware-42".into(),
         };
-        let valid_v1 = arkhe_runtime_client::sign_delegated_runtime_token(&claims, key).unwrap();
+        let token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+        let delegated_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delegated_resp.status(), StatusCode::OK);
+        let actor_body = to_bytes(delegated_resp.into_body(), 4096).await.unwrap();
+        assert_eq!(actor_body.as_ref(), b"tenant-delegated-42");
 
-        let strict_policy = RuntimeAuthPolicy {
-            static_token: "dev-static-token",
-            default_actor: "dev-actor",
-            allow_static_dev_token: false,
-            delegation_key: Some(key),
-        };
+        // 3. authenticate_headers direto mantém mesma política fail-closed
+        let static_headers = headers_with_auth("Bearer static-dev-secret");
+        assert!(authenticate_headers(&static_headers, &config, Locale::PtBr).is_err());
 
-        // Static token rejected when allow_static_dev_token is false
-        let static_headers = headers_with_auth("Bearer dev-static-token");
-        let err = authenticate_bearer_request(&static_headers, &strict_policy, Locale::PtBr)
-            .expect_err("static token must be rejected when dev mode is disabled");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-        assert_eq!(err.code, "AUTH_REQUIRED");
-
-        // Delegated v1. token accepted and yields tenant_id as actor
-        let v1_headers = headers_with_auth(&format!("Bearer {valid_v1}"));
-        let auth = authenticate_bearer_request(&v1_headers, &strict_policy, Locale::PtBr)
-            .expect("valid v1 delegated token must authenticate");
-        assert_eq!(auth.actor, "tenant-unit-01");
-
-        // Static token accepted when allow_static_dev_token is true
-        let dev_policy = RuntimeAuthPolicy {
-            allow_static_dev_token: true,
-            ..strict_policy
-        };
-        let dev_auth = authenticate_bearer_request(&static_headers, &dev_policy, Locale::PtBr)
+        // 4. Token estático é aceito quando allow_static_dev_token == true e possui escopos padrão
+        let dev_config = HttpAuthConfig::static_dev("static-dev-secret", "dev-actor");
+        let dev_auth = authenticate_headers(&static_headers, &dev_config, Locale::PtBr)
             .expect("static token must authenticate when dev mode is enabled");
         assert_eq!(dev_auth.actor, "dev-actor");
-        assert!(dev_auth.has_scope("work:submit"));
-        assert!(dev_auth.has_scope("evidence:read"));
+        assert!(dev_auth.require_scope("work:submit", Locale::PtBr).is_ok());
+        assert!(dev_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .is_ok());
 
-        // Scope enforcement rejects missing scope with 403 INSUFFICIENT_SCOPE
-        let scope_err = super::authenticate_bearer_request_with_scope(
-            &v1_headers,
-            &strict_policy,
-            Locale::PtBr,
-            "evidence:read",
-        )
-        .expect_err("work:submit token must be rejected for evidence:read");
+        // 5. require_scope rejeita escopo ausente com 403 INSUFFICIENT_SCOPE
+        let v1_headers = headers_with_auth(&format!("Bearer {token}"));
+        let delegated_auth = authenticate_headers(&v1_headers, &config, Locale::PtBr)
+            .expect("valid v1 delegated token must authenticate");
+        assert!(delegated_auth
+            .require_scope("work:submit", Locale::PtBr)
+            .is_ok());
+        let scope_err = delegated_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .expect_err("work:submit token must be rejected for evidence:read");
         assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
         assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
-
-        let scoped_auth = super::authenticate_bearer_request_with_scope(
-            &v1_headers,
-            &strict_policy,
-            Locale::PtBr,
-            "work:submit",
-        )
-        .expect("work:submit token must be accepted for work:submit");
-        assert_eq!(scoped_auth.actor, "tenant-unit-01");
     }
 }

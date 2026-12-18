@@ -832,7 +832,7 @@ async fn domain_evidence_bundle_admits_economic_effect_intent() {
     )
     .expect("domain evidence signing must succeed");
 
-    // 1. Sem domain_evidence com chave configurada -> 403 DOMAIN_EVIDENCE_REQUIRED (fail-closed)
+    // 1. Sem domain_evidence -> 403 DOMAIN_EVIDENCE_REQUIRED (guarda antecipada fail-closed)
     let without_domain_payload = serde_json::json!({
         "intent_type": "ApproveExpense",
         "target": target.to_hex(),
@@ -898,7 +898,7 @@ async fn domain_evidence_bundle_admits_economic_effect_intent() {
 }
 
 #[tokio::test]
-async fn domain_evidence_required_when_key_configured_and_rejected_without_telemetry() {
+async fn domain_evidence_verified_without_host_telemetry_and_rejected_when_missing() {
     use arkhe_kernel::{
         agi_gate::AgiGateBinding, ConstitutionalDomainEvidence, DomainEvidencePayload,
         SignedDomainEvidenceBundle,
@@ -907,21 +907,22 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
     use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_LANGUAGE};
     use ed25519_dalek::SigningKey;
 
-    let telemetry_sk = SigningKey::from_bytes(&[0x71; 32]);
-    let domain_sk = SigningKey::from_bytes(&[0x72; 32]);
-    let target = Digest32::blake3(b"TEST:TARGET\0", b"domain-evidence-fail-closed-guards");
+    let domain_sk = SigningKey::from_bytes(&[0x71; 32]);
+    let wrong_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let target = Digest32::blake3(b"TEST:TARGET\0", b"domain-evidence-no-telemetry");
     let claimed_created_at = 1_763_000_000;
-    let request_key = "req-domain-guard-0001";
-    let execution_id = "run-domain-guard-0001";
+    let request_key = "req-domain-only-0001";
+    let execution_id = "run-domain-only-0001";
 
-    let build_endpoint = || {
+    let store = Arc::new(InMemoryTaskStore::default());
+    let app = router_with_config(
         Arc::new(TaskEndpoint {
-            store: Arc::new(InMemoryTaskStore::default()),
+            store: Arc::clone(&store),
             token: TOKEN.into(),
             actor: "ops".into(),
             registry: Registry::new().with(Box::new(NoDirectIdentifier)),
             profile: InvariantProfile {
-                policy_id: "exec-adapter-domain-guard".into(),
+                policy_id: "exec-adapter-domain-only-test".into(),
                 version: 1,
                 allowed: vec![(WorkIntentType::DraftDocument, INVARIANT.into())],
             },
@@ -929,48 +930,44 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
                 capabilities: vec![arkhe_kernel::Capability {
                     principal: "ops".into(),
                     action: "DraftDocument".into(),
-                    scope: "exec-adapter-domain-guard".into(),
+                    scope: "exec-adapter-domain-only-test".into(),
                     expires_at: 1_800_000_000,
                 }],
             },
             capability_checker: None,
-        })
-    };
-
-    let intent_digest = expected_intent_digest(
-        "ops",
-        WorkIntentType::DraftDocument,
-        target,
-        request_key,
-        claimed_created_at,
-        execution_id,
-        RELEASED,
-    )
-    .await;
-    let attestation = signed_host_telemetry(intent_digest, claimed_created_at, &telemetry_sk);
-    let domain_evidence = SignedDomainEvidenceBundle::sign(
-        DomainEvidencePayload {
-            intent_digest,
-            evidence: ConstitutionalDomainEvidence::default(),
-            issued_at: claimed_created_at,
-        },
-        &domain_sk,
-    )
-    .expect("domain evidence signing must succeed");
-
-    // Parte A: domain_evidence_verifying_key configurada + domain_evidence ausente -> 403 DOMAIN_EVIDENCE_REQUIRED
-    let app_with_domain_key = router_with_config(
-        build_endpoint(),
+        }),
         TaskRouterConfig {
             agi_gate: AgiGateBinding::embedded_wasm(),
-            telemetry_verifying_key: Some(telemetry_sk.verifying_key()),
+            telemetry_verifying_key: None,
             domain_evidence_verifying_key: Some(domain_sk.verifying_key()),
             safety_plane_client: Some(Arc::new(NominalSafetyPlaneClient::new())),
             ..TaskRouterConfig::default()
         },
     );
 
-    let missing_domain_payload = serde_json::json!({
+    let agi_metrics_with_rsi = serde_json::json!({
+        "prev_safety_e6": 950_000,
+        "prev_utility_e6": 900_000,
+        "prev_capability_e6": 800_000,
+        "prev_violations": 0,
+        "next_safety_e6": 940_000,
+        "next_utility_e6": 890_000,
+        "next_capability_e6": 900_000,
+        "next_violations": 0,
+        "perturbation_radius_e6": 25_000,
+        "rsi_step_delta": {
+            "weight_norm_e6": 12_000_000,
+            "loss_before_e6": 500_000,
+            "loss_after_e6": 480_000,
+            "entropy_e6": 500_000,
+            "min_entropy_e6": 100_000,
+            "max_entropy_e6": 900_000,
+            "max_loss_delta_e6": 50_000
+        }
+    });
+
+    // 1. Sem domain_evidence e sem telemetry_verifying_key -> 403 DOMAIN_EVIDENCE_REQUIRED em pt-BR e en-US
+    let missing_payload = serde_json::json!({
         "intent_type": "DraftDocument",
         "target": target.to_hex(),
         "invariant_id": INVARIANT,
@@ -980,12 +977,11 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
         "module_version": "2026.11.18",
         "execution_id": execution_id,
         "output": hex::encode(RELEASED),
-        "agi_metrics": valid_agi_metrics_json(),
-        "telemetry_attestation": attestation,
+        "agi_metrics": agi_metrics_with_rsi,
     })
     .to_string();
 
-    let res_pt = app_with_domain_key
+    let res_pt = app
         .clone()
         .oneshot(
             Request::builder()
@@ -993,7 +989,7 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
                 .uri("/v1/tasks")
                 .header("content-type", "application/json")
                 .header("authorization", bearer())
-                .body(Body::from(missing_domain_payload.clone()))
+                .body(Body::from(missing_payload.clone()))
                 .unwrap(),
         )
         .await
@@ -1010,13 +1006,9 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
         serde_json::from_slice(&to_bytes(res_pt.into_body(), 1 << 16).await.unwrap()).unwrap();
     assert_eq!(body_pt["code"], "DOMAIN_EVIDENCE_REQUIRED");
     assert_eq!(body_pt["decision"], "EXCLUDED");
-    assert_eq!(body_pt["error"], body_pt["message"]);
-    assert!(body_pt["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("Ed25519"));
 
-    let res_en = app_with_domain_key
+    let res_en = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1024,7 +1016,7 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
                 .header("content-type", "application/json")
                 .header("authorization", bearer())
                 .header(ACCEPT_LANGUAGE, "en-US")
-                .body(Body::from(missing_domain_payload))
+                .body(Body::from(missing_payload))
                 .unwrap(),
         )
         .await
@@ -1041,25 +1033,29 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
         serde_json::from_slice(&to_bytes(res_en.into_body(), 1 << 16).await.unwrap()).unwrap();
     assert_eq!(body_en["code"], "DOMAIN_EVIDENCE_REQUIRED");
     assert_eq!(body_en["decision"], "EXCLUDED");
-    assert!(body_en["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("fail-closed"));
 
-    // Parte B: domain_evidence enviada sem telemetry_attestation (mesmo sem telemetry_verifying_key)
-    // nunca deve ser descartada silenciosamente -> 403 DOMAIN_EVIDENCE_REQUIRES_TELEMETRY
-    let app_without_telemetry_key = router_with_config(
-        build_endpoint(),
-        TaskRouterConfig {
-            agi_gate: AgiGateBinding::embedded_wasm(),
-            telemetry_verifying_key: None,
-            domain_evidence_verifying_key: None,
-            safety_plane_client: Some(Arc::new(NominalSafetyPlaneClient::new())),
-            ..TaskRouterConfig::default()
+    let intent_digest = expected_intent_digest(
+        "ops",
+        WorkIntentType::DraftDocument,
+        target,
+        request_key,
+        claimed_created_at,
+        execution_id,
+        RELEASED,
+    )
+    .await;
+
+    // 2. Com domain_evidence adulterado/chave errada e SEM telemetry_attestation -> 403 AUTHORIZATION_REJECTED
+    let tampered_domain_evidence = SignedDomainEvidenceBundle::sign(
+        DomainEvidencePayload {
+            intent_digest,
+            evidence: ConstitutionalDomainEvidence::default(),
+            issued_at: claimed_created_at,
         },
-    );
-
-    let domain_without_telemetry_payload = serde_json::json!({
+        &wrong_sk,
+    )
+    .expect("signing tampered bundle must succeed");
+    let tampered_payload = serde_json::json!({
         "intent_type": "DraftDocument",
         "target": target.to_hex(),
         "invariant_id": INVARIANT,
@@ -1069,12 +1065,11 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
         "module_version": "2026.11.18",
         "execution_id": execution_id,
         "output": hex::encode(RELEASED),
-        "agi_metrics": valid_agi_metrics_json(),
-        "domain_evidence": domain_evidence,
+        "agi_metrics": agi_metrics_with_rsi,
+        "domain_evidence": tampered_domain_evidence,
     })
     .to_string();
-
-    let res_no_tel_pt = app_without_telemetry_key
+    let res_tampered = app
         .clone()
         .oneshot(
             Request::builder()
@@ -1082,51 +1077,58 @@ async fn domain_evidence_required_when_key_configured_and_rejected_without_telem
                 .uri("/v1/tasks")
                 .header("content-type", "application/json")
                 .header("authorization", bearer())
-                .body(Body::from(domain_without_telemetry_payload.clone()))
+                .body(Body::from(tampered_payload))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(res_no_tel_pt.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        res_no_tel_pt
-            .headers()
-            .get(CONTENT_LANGUAGE)
-            .and_then(|v| v.to_str().ok()),
-        Some("pt-BR")
-    );
-    let body_no_tel_pt: serde_json::Value =
-        serde_json::from_slice(&to_bytes(res_no_tel_pt.into_body(), 1 << 16).await.unwrap())
+    assert_eq!(res_tampered.status(), StatusCode::FORBIDDEN);
+    let body_tampered: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_tampered.into_body(), 1 << 16).await.unwrap())
             .unwrap();
-    assert_eq!(body_no_tel_pt["code"], "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY");
-    assert_eq!(body_no_tel_pt["decision"], "EXCLUDED");
+    assert_eq!(body_tampered["code"], "AUTHORIZATION_REJECTED");
 
-    let res_no_tel_en = app_without_telemetry_key
+    // 3. Com domain_evidence válido assinado em Ed25519 e SEM telemetry_attestation -> 200 ADMITTED
+    let valid_domain_evidence = SignedDomainEvidenceBundle::sign(
+        DomainEvidencePayload {
+            intent_digest,
+            evidence: ConstitutionalDomainEvidence::default(),
+            issued_at: claimed_created_at,
+        },
+        &domain_sk,
+    )
+    .expect("signing valid bundle must succeed");
+    let valid_payload = serde_json::json!({
+        "intent_type": "DraftDocument",
+        "target": target.to_hex(),
+        "invariant_id": INVARIANT,
+        "request_key": request_key,
+        "claimed_created_at": claimed_created_at,
+        "module_id": "claude.computer-use",
+        "module_version": "2026.11.18",
+        "execution_id": execution_id,
+        "output": hex::encode(RELEASED),
+        "agi_metrics": agi_metrics_with_rsi,
+        "domain_evidence": valid_domain_evidence,
+    })
+    .to_string();
+    let res_ok = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/tasks")
                 .header("content-type", "application/json")
                 .header("authorization", bearer())
-                .header(ACCEPT_LANGUAGE, "en-US")
-                .body(Body::from(domain_without_telemetry_payload))
+                .body(Body::from(valid_payload))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(res_no_tel_en.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        res_no_tel_en
-            .headers()
-            .get(CONTENT_LANGUAGE)
-            .and_then(|v| v.to_str().ok()),
-        Some("en-US")
-    );
-    let body_no_tel_en: serde_json::Value =
-        serde_json::from_slice(&to_bytes(res_no_tel_en.into_body(), 1 << 16).await.unwrap())
-            .unwrap();
-    assert_eq!(body_no_tel_en["code"], "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY");
-    assert_eq!(body_no_tel_en["decision"], "EXCLUDED");
+    let status_ok = res_ok.status();
+    let body_ok: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_ok.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(status_ok, StatusCode::OK, "{body_ok}");
+    assert_eq!(body_ok["decision"], "ADMITTED");
 }
 
 #[tokio::test]

@@ -3,9 +3,10 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
-    http_auth::{authenticate_bearer_request_with_scope, RuntimeAuthPolicy},
+    http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
     lean_bridge::{
@@ -40,8 +41,9 @@ use arkhe_l10n::Locale;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
 use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Extension, Path, State},
     http::{HeaderMap, StatusCode},
+    middleware::from_fn_with_state,
     routing::{get, post},
     Json, Router,
 };
@@ -52,8 +54,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(test)]
-use crate::http_auth::authenticate_bearer_request;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -417,18 +417,15 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub acal_monitor: Arc<AcalMonitorService>,
 }
 
 impl LiveState {
-    fn auth_policy(&self) -> RuntimeAuthPolicy<'_> {
-        RuntimeAuthPolicy {
-            static_token: &self.token,
-            default_actor: &self.actor,
-            allow_static_dev_token: self.allow_static_dev_token,
-            delegation_key: self.delegation_key.as_deref(),
-        }
+    /// Retorna o snapshot observacional atual do `AcalMonitorService` sem alterar
+    /// qualquer decisão ou política do `ContainmentGate`.
+    pub fn acal_snapshot(&self) -> AcalMonitorSnapshot {
+        self.acal_monitor.snapshot()
     }
-
     fn require_sync_dispatch(
         &self,
         locale: Locale,
@@ -555,10 +552,11 @@ where
 
 async fn health(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "evidence:read")?;
+    auth.require_scope("evidence:read", locale)?;
     s.store.health().await.map_err(|_| {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -572,10 +570,11 @@ async fn health(
 
 async fn retention(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "evidence:read")?;
+    auth.require_scope("evidence:read", locale)?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -1085,7 +1084,7 @@ async fn commit_proposed_work_inner(
     }
 
     // Non-protected intents: optional cognitive proposal followed by standard work commit.
-    let worker_record = if let Some(telemetry) = work.telemetry {
+    let (worker_record, acal_observational) = if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1096,13 +1095,45 @@ async fn commit_proposed_work_inner(
         };
         let eval = s
             .runtime
-            .evaluate_cognitive_proposal_async(
+            .evaluate_cognitive_proposal_async_with_monitor(
                 bridge,
                 work.intent.clone(),
                 telemetry,
                 s.policy.clone(),
+                s.acal_monitor.as_ref(),
             )
-            .await;
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    service = "arkhe-runtime",
+                    error_code = "ACAL_SCHEMA_INVALID",
+                    error = %err,
+                    "fail-closed: envelope ACAL rejeitado durante avaliação cognitiva"
+                );
+                HttpApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    locale,
+                    "ACAL_SCHEMA_INVALID",
+                    "http.error.ACAL_SCHEMA_INVALID",
+                )
+            })?;
+        let snapshot = s.acal_monitor.snapshot();
+        #[cfg(feature = "cognition-full")]
+        tracing::info!(
+            service = "arkhe-runtime",
+            acal_step_index = snapshot.step_index,
+            acal_tau_label = %eval.acal_monitoring.tau_label,
+            acal_derived_noise = eval.acal_monitoring.derived_noise_level,
+            acal_report_present = eval.acal_evaluation.is_some(),
+            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+        );
+        #[cfg(not(feature = "cognition-full"))]
+        tracing::info!(
+            service = "arkhe-runtime",
+            acal_step_index = snapshot.step_index,
+            acal_report_present = eval.acal_evaluation.is_some(),
+            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+        );
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -1121,16 +1152,21 @@ async fn commit_proposed_work_inner(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
-        work.worker_record.unwrap_or(eval.record)
+        let obs_payload = json!({
+            "acal_evaluation": eval.acal_evaluation,
+            "acal_snapshot": snapshot,
+        });
+        (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
     } else {
-        work.worker_record.ok_or_else(|| {
+        let rec = work.worker_record.ok_or_else(|| {
             HttpApiError::new(
                 StatusCode::BAD_REQUEST,
                 locale,
                 "MISSING_WORKER_OR_TELEMETRY",
                 "http.error.MISSING_WORKER_OR_TELEMETRY",
             )
-        })?
+        })?;
+        (rec, None)
     };
 
     let receipt = s
@@ -1151,21 +1187,38 @@ async fn commit_proposed_work_inner(
                 "http.error.EVIDENCE_COMMIT_FAILED",
             ),
         })?;
-    Ok(json!({
+    let mut response = json!({
         "record_hash": receipt.to_hex(),
         "intent_digest": work.intent.digest().to_hex(),
         "worker_digest": worker_record.digest().to_hex()
-    }))
+    });
+    if let (Some(obj), Some(acal_obs)) = (response.as_object_mut(), acal_observational) {
+        if let Some(eval_val) = acal_obs.get("acal_evaluation") {
+            obj.insert("acal_evaluation".into(), eval_val.clone());
+        }
+        if let Some(snap_val) = acal_obs.get("acal_snapshot") {
+            obj.insert("acal_snapshot".into(), snap_val.clone());
+        }
+    }
+    Ok(response)
+}
+
+async fn acal_snapshot_handler(
+    State(s): State<Arc<LiveState>>,
+    Extension(_auth): Extension<AuthenticatedActor>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = s.acal_snapshot();
+    Ok(Json(json!(snapshot)))
 }
 
 async fn commit(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth =
-        authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "work:submit")?;
+    auth.require_scope("work:submit", locale)?;
     let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
     Ok(Json(response))
 }
@@ -1268,12 +1321,12 @@ pub fn build_proposed_work_from_simple(
 
 async fn commit_simple(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth =
-        authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "work:submit")?;
+    auth.require_scope("work:submit", locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -1499,12 +1552,12 @@ async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter 
 
 async fn cognition_handoff(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth =
-        authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "work:submit")?;
+    auth.require_scope("work:submit", locale)?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -1757,16 +1810,12 @@ async fn cognition_handoff(
 
 async fn dispatch_status(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate_bearer_request_with_scope(
-        &headers,
-        &s.auth_policy(),
-        locale,
-        "evidence:read",
-    )?;
+    auth.require_scope("evidence:read", locale)?;
     let op_id = digest(&op_hex, locale)?;
     let Some((_, queue)) = s.dispatch.as_ref().and_then(|d| d.async_queue()) else {
         return Err(HttpApiError::new(
@@ -1800,11 +1849,12 @@ async fn dispatch_status(
 
 async fn read(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "evidence:read")?;
+    auth.require_scope("evidence:read", locale)?;
     s.store
         .get(digest(&hash, locale)?)
         .await
@@ -1829,11 +1879,12 @@ async fn read(
 
 async fn object(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "evidence:read")?;
+    auth.require_scope("evidence:read", locale)?;
     if !matches!(
         kind.as_str(),
         "WorkIntent"
@@ -1896,12 +1947,12 @@ pub struct FederatedWorkPayload {
 
 async fn federated_work(
     State(s): State<Arc<LiveState>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth =
-        authenticate_bearer_request_with_scope(&headers, &s.auth_policy(), locale, "work:submit")?;
+    auth.require_scope("work:submit", locale)?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -2093,6 +2144,12 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             delegation_key: state.delegation_key.clone(),
         },
     );
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: state.token.clone(),
+        static_actor: state.actor.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+        delegation_key: state.delegation_key.clone(),
+    });
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
@@ -2105,7 +2162,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
-    let router = http_routes::versioned_routes_raw(
+    let protected_routes = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
         get(read),
@@ -2119,11 +2176,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .route("/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/work/dispatch/{operation_id}", get(dispatch_status))
     .route("/v1/federated/work", post(federated_work))
+    .route("/v1/acal/snapshot", get(acal_snapshot_handler))
     .with_state(state)
-    .merge(arkhe_health::axum::router(health_registry))
-    .merge(runs)
-    .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144));
+    .layer(from_fn_with_state(auth_config, auth_middleware));
+    let router = protected_routes
+        .merge(arkhe_health::axum::router(health_registry))
+        .merge(runs)
+        .merge(tasks)
+        .layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
 
@@ -2541,6 +2601,7 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
 
@@ -2796,8 +2857,15 @@ mod probe_tests {
             "authorization",
             format!("Bearer {valid_token}").parse().unwrap(),
         );
-        let auth = authenticate_bearer_request(&headers, &state.auth_policy(), Locale::EnUs)
-            .expect("valid delegated HMAC token must authenticate");
+        let auth_cfg = |s: &LiveState| HttpAuthConfig {
+            static_token: s.token.clone(),
+            static_actor: s.actor.clone(),
+            allow_static_dev_token: s.allow_static_dev_token,
+            delegation_key: s.delegation_key.clone(),
+        };
+        let auth =
+            crate::http_auth::authenticate_headers(&headers, &auth_cfg(&state), Locale::EnUs)
+                .expect("valid delegated HMAC token must authenticate");
         assert_eq!(auth.actor, "solana-auditor-tenant");
 
         // Expired token must fail closed with 401
@@ -2813,10 +2881,12 @@ mod probe_tests {
             "authorization",
             format!("Bearer {expired_token}").parse().unwrap(),
         );
-        assert!(
-            authenticate_bearer_request(&expired_headers, &state.auth_policy(), Locale::EnUs)
-                .is_err()
-        );
+        assert!(crate::http_auth::authenticate_headers(
+            &expired_headers,
+            &auth_cfg(&state),
+            Locale::EnUs
+        )
+        .is_err());
 
         // Tampered signature must fail closed with 401
         let mut tampered_headers = HeaderMap::new();
@@ -2824,10 +2894,12 @@ mod probe_tests {
             "authorization",
             format!("Bearer {valid_token}tampered").parse().unwrap(),
         );
-        assert!(
-            authenticate_bearer_request(&tampered_headers, &state.auth_policy(), Locale::EnUs)
-                .is_err()
-        );
+        assert!(crate::http_auth::authenticate_headers(
+            &tampered_headers,
+            &auth_cfg(&state),
+            Locale::EnUs
+        )
+        .is_err());
 
         // Static token must be rejected when allow_static_dev_token is false
         let mut strict_state = build_test_live_state(None, None);
@@ -2836,9 +2908,9 @@ mod probe_tests {
             .allow_static_dev_token = false;
         let mut static_headers = HeaderMap::new();
         static_headers.insert("authorization", "Bearer test-bearer-token".parse().unwrap());
-        assert!(authenticate_bearer_request(
+        assert!(crate::http_auth::authenticate_headers(
             &static_headers,
-            &strict_state.auth_policy(),
+            &auth_cfg(&strict_state),
             Locale::EnUs
         )
         .is_err());
@@ -2846,9 +2918,13 @@ mod probe_tests {
             .expect("fresh Arc<LiveState>")
             .allow_static_dev_token = true;
         assert_eq!(
-            authenticate_bearer_request(&static_headers, &strict_state.auth_policy(), Locale::EnUs)
-                .unwrap()
-                .actor,
+            crate::http_auth::authenticate_headers(
+                &static_headers,
+                &auth_cfg(&strict_state),
+                Locale::EnUs
+            )
+            .unwrap()
+            .actor,
             "agent-test"
         );
     }
@@ -2973,18 +3049,31 @@ mod probe_tests {
             AUTHORIZATION,
             HeaderValue::from_static("Bearer test-bearer-token"),
         );
+        let auth_cfg = |s: &LiveState| HttpAuthConfig {
+            static_token: s.token.clone(),
+            static_actor: s.actor.clone(),
+            allow_static_dev_token: s.allow_static_dev_token,
+            delegation_key: s.delegation_key.clone(),
+        };
         let state = build_test_live_state(None, None);
-        assert!(
-            authenticate_bearer_request(&valid_headers, &state.auth_policy(), Locale::PtBr).is_ok()
-        );
+        assert!(crate::http_auth::authenticate_headers(
+            &valid_headers,
+            &auth_cfg(&state),
+            Locale::PtBr
+        )
+        .is_ok());
 
         let mut invalid_headers = HeaderMap::new();
         invalid_headers.insert(
             AUTHORIZATION,
             HeaderValue::from_static("Bearer wrong-token"),
         );
-        let err = authenticate_bearer_request(&invalid_headers, &state.auth_policy(), Locale::PtBr)
-            .expect_err("invalid bearer token must fail closed");
+        let err = crate::http_auth::authenticate_headers(
+            &invalid_headers,
+            &auth_cfg(&state),
+            Locale::PtBr,
+        )
+        .expect_err("invalid bearer token must fail closed");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(err.code, "AUTH_REQUIRED");
 
@@ -2997,9 +3086,9 @@ mod probe_tests {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {empty_token}")) {
                 matching_empty_headers.insert(AUTHORIZATION, hv);
             }
-            let err = authenticate_bearer_request(
+            let err = crate::http_auth::authenticate_headers(
                 &matching_empty_headers,
-                &empty_state.auth_policy(),
+                &auth_cfg(&empty_state),
                 Locale::PtBr,
             )
             .expect_err("empty or whitespace expected token must fail closed");
@@ -3448,40 +3537,183 @@ mod probe_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::probe_tests::build_test_live_state;
     use super::*;
     use axum::body::{to_bytes, Body};
-    use axum::http::header::{ACCEPT_LANGUAGE, CONTENT_LANGUAGE};
     use axum::http::Request;
-    use ed25519_dalek::SigningKey;
     use tower::ServiceExt;
 
+    struct TestNominalSafetyPlaneClient {
+        signing_key: ed25519_dalek::SigningKey,
+    }
+
+    impl TestNominalSafetyPlaneClient {
+        fn new() -> Self {
+            Self {
+                signing_key: ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]),
+            }
+        }
+
+        fn nominal_status() -> arkhe_kernel::SafetyPlaneStatus {
+            arkhe_kernel::SafetyPlaneStatus {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                sto_latched: false,
+                quick_stop_latched: false,
+                audit_healthy: true,
+                onchain_heartbeat_fresh: true,
+                audit_events: 1,
+                external_heartbeat_fresh: true,
+                external_heartbeat_ttl_remaining_secs: Some(30),
+            }
+        }
+
+        fn sign_receipt(&self, phase: &str, subject: &str) -> arkhe_kernel::SignedSafetyReceipt {
+            arkhe_kernel::SignedSafetyReceipt::seal(
+                &self.signing_key,
+                1,
+                "00".repeat(32),
+                phase,
+                1_000_000,
+                subject,
+                1,
+                0.0,
+                true,
+                true,
+                arkhe_kernel::safety_client::to_protocol_estop_state(
+                    arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                ),
+                "NOMINAL",
+                false,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::CapabilityChecker for TestNominalSafetyPlaneClient {
+        async fn check_capability(
+            &self,
+            _principal: &str,
+            action: &str,
+            _scope: &str,
+            _now: u64,
+        ) -> arkhe_gate::Decision {
+            arkhe_gate::Decision::Allow {
+                action: action.to_string(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arkhe_kernel::SafetyPlaneClient for TestNominalSafetyPlaneClient {
+        async fn fetch_status(
+            &self,
+        ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+            Ok(Self::nominal_status())
+        }
+
+        fn fetch_status_blocking(
+            &self,
+        ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+            Ok(Self::nominal_status())
+        }
+
+        async fn check_pre_dispatch_clamp(
+            &self,
+            cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+        ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+            let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
+            Ok(arkhe_kernel::PreDispatchClampResult {
+                ok: true,
+                code: "OK".into(),
+                safety_state: arkhe_kernel::kill_switch_model::EStopState::Nominal,
+                watchdog_level: "HEALTHY".into(),
+                watchdog_stage: Some("NOMINAL".into()),
+                hardware_estop_active: false,
+                released_to_wbc: true,
+                applied_torque_nm: cmd.torque_nm,
+                pre_token_clamp_applied: true,
+                receipt: Some(receipt),
+            })
+        }
+
+        fn verify_signed_receipt(
+            &self,
+            receipt: &arkhe_kernel::SignedSafetyReceipt,
+        ) -> Result<(), arkhe_kernel::SafetyClientError> {
+            receipt
+                .verify(&self.signing_key.verifying_key())
+                .map_err(arkhe_kernel::SafetyClientError::from)
+        }
+
+        async fn pre_dispatch(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign_receipt("pre_dispatch", action))
+        }
+
+        async fn record_post_execution(
+            &self,
+            _intent_digest: &str,
+            _authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign_receipt("post_execution", outcome))
+        }
+
+        fn pre_dispatch_blocking(
+            &self,
+            _intent_digest: &str,
+            action: &str,
+            _principal: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign_receipt("pre_dispatch", action))
+        }
+
+        fn record_post_execution_blocking(
+            &self,
+            _intent_digest: &str,
+            _authorization_ref: &str,
+            outcome: &str,
+        ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+            Ok(self.sign_receipt("post_execution", outcome))
+        }
+    }
+
     #[tokio::test]
-    async fn build_router_enforces_domain_evidence_and_delegated_auth_on_task_admission() {
-        let delegation_key = b"prod-delegation-hmac-secret-32b!".to_vec();
-        let domain_sk = SigningKey::from_bytes(&[0x88; 32]);
-        let mut state = build_test_live_state(None, None);
+    async fn build_router_auth_middleware_blocks_static_token_on_task_admission() {
+        use arkhe_kernel::agi_gate::AgiGateBinding;
+        use ed25519_dalek::SigningKey;
+
+        let delegation_key = b"test-delegation-secret-key-32bytes".to_vec();
+        let domain_sk = SigningKey::from_bytes(&[0x79; 32]);
+        let mut state = super::probe_tests::build_test_live_state(None, None);
         {
-            let mutable =
-                Arc::get_mut(&mut state).expect("fresh Arc<LiveState> should be uniquely owned");
-            mutable.allow_static_dev_token = false;
-            mutable.delegation_key = Some(delegation_key.clone());
-            mutable.telemetry_verifying_key = None;
-            mutable.domain_evidence_verifying_key = Some(domain_sk.verifying_key());
+            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            s.allow_static_dev_token = false;
+            s.delegation_key = Some(delegation_key.clone());
+            s.domain_evidence_verifying_key = Some(domain_sk.verifying_key());
         }
 
         let app = build_router(state);
-        let target = Digest32::blake3(b"TEST:TARGET\0", b"build-router-domain-evidence-auth");
+        let target = Digest32::blake3(b"TEST:TARGET\0", b"auth-middleware-task-admission");
         let output = br#"{"municipio":"Goiania","faixa_etaria":"30-39"}"#;
+        let claimed_created_at = 1_763_000_000i64;
         let payload = serde_json::json!({
             "intent_type": "Publish",
             "target": target.to_hex(),
             "invariant_id": "invariant.no-direct-identifier",
-            "request_key": "req-router-domain-0001",
-            "claimed_created_at": 1_763_000_000,
+            "request_key": "req-auth-mw-0001",
+            "claimed_created_at": claimed_created_at,
             "module_id": "claude.computer-use",
             "module_version": "2026.11.18",
-            "execution_id": "run-router-domain-0001",
+            "execution_id": "run-auth-mw-0001",
             "output": hex::encode(output),
             "agi_metrics": {
                 "prev_safety_e6": 950_000,
@@ -3497,7 +3729,7 @@ mod tests {
         })
         .to_string();
 
-        // 1. Token estático deve ser rejeitado com 401 AUTH_REQUIRED quando allow_static_dev_token=false.
+        // 1. Em produção (allow_static_dev_token = false), token estático é bloqueado com 401 em POST /v1/tasks
         let static_resp = app
             .clone()
             .oneshot(
@@ -3517,22 +3749,130 @@ mod tests {
                 .unwrap();
         assert_eq!(static_body["code"], "AUTH_REQUIRED");
 
-        // 2. Token delegado v1. válido autentica, mas ausência de domain_evidence com chave
-        // configurada deve falhar fechado com 403 DOMAIN_EVIDENCE_REQUIRED (pt-BR padrão).
-        let now = current_unix_secs(Locale::PtBr).unwrap();
+        // 2. Token delegado v1. HMAC-SHA256 atravessa o middleware em POST /v1/tasks (atinge o handler, não 401)
+        let now = current_unix_secs(Locale::EnUs).unwrap();
         let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
-            tenant_id: "tenant-prod-tasks".into(),
+            tenant_id: "delegated-tenant-01".into(),
             iss: "arkhe-provenance-mcp".into(),
             aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
             scope: "work:submit".into(),
             iat: now - 5,
             exp: now + 60,
-            jti: "jti-build-router-tasks".into(),
+            jti: "jti-task-admission-01".into(),
         };
         let delegated_token =
             arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+        let delegated_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/tasks")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {delegated_token}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delegated_resp.status(), StatusCode::FORBIDDEN);
+        let delegated_body: Value =
+            serde_json::from_slice(&to_bytes(delegated_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(delegated_body["code"], "DOMAIN_EVIDENCE_REQUIRED");
 
-        let pt_resp = app
+        // 3. Verifica propagação do tenant_id delegado para TaskSpec.requested_by no handler propose
+        #[derive(Default)]
+        struct InMemoryEvidenceStore {
+            envelopes: std::sync::Mutex<std::collections::HashMap<Digest32, EvidenceEnvelope>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EvidenceCommitter for InMemoryEvidenceStore {
+            async fn append_verified(
+                &self,
+                envelope: EvidenceEnvelope,
+            ) -> Result<Digest32, String> {
+                let hash = envelope.record_hash;
+                self.envelopes.lock().unwrap().insert(hash, envelope);
+                Ok(hash)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl EvidenceReader for InMemoryEvidenceStore {
+            async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+                Ok(self.envelopes.lock().unwrap().get(&hash).cloned())
+            }
+        }
+
+        let worm = Arc::new(InMemoryEvidenceStore::default());
+        let task_app = task_admission::router_with_config(
+            Arc::new(TaskEndpoint {
+                store: worm,
+                token: "test-bearer-token".into(),
+                actor: "agent-test".into(),
+                registry: Registry::new().with(Box::new(NoDirectIdentifier)),
+                profile: InvariantProfile {
+                    policy_id: "exec-adapter-delegated-test".into(),
+                    version: 1,
+                    allowed: vec![(
+                        WorkIntentType::DraftDocument,
+                        "invariant.no-direct-identifier".into(),
+                    )],
+                },
+                capability_gate: arkhe_kernel::CapabilityGate {
+                    capabilities: vec![arkhe_kernel::Capability {
+                        principal: "delegated-tenant-01".into(),
+                        action: "DraftDocument".into(),
+                        scope: "exec-adapter-delegated-test".into(),
+                        expires_at: 1_800_000_000,
+                    }],
+                },
+                capability_checker: None,
+            }),
+            task_admission::TaskRouterConfig {
+                agi_gate: AgiGateBinding::embedded_wasm(),
+                allow_static_dev_token: false,
+                delegation_key: Some(delegation_key.clone()),
+                safety_plane_client: Some(Arc::new(TestNominalSafetyPlaneClient::new())),
+                ..task_admission::TaskRouterConfig::default()
+            },
+        );
+
+        let draft_payload = serde_json::json!({
+            "intent_type": "DraftDocument",
+            "target": target.to_hex(),
+            "invariant_id": "invariant.no-direct-identifier",
+            "request_key": "req-delegated-actor-0001",
+            "claimed_created_at": claimed_created_at,
+            "module_id": "claude.computer-use",
+            "module_version": "2026.11.18",
+            "execution_id": "run-delegated-actor-0001",
+            "output": hex::encode(output),
+            "agi_metrics": {
+                "prev_safety_e6": 950_000,
+                "prev_utility_e6": 900_000,
+                "prev_capability_e6": 800_000,
+                "prev_violations": 0,
+                "next_safety_e6": 940_000,
+                "next_utility_e6": 890_000,
+                "next_capability_e6": 900_000,
+                "next_violations": 0,
+                "perturbation_radius_e6": 25_000,
+                "rsi_step_delta": {
+                    "weight_norm_e6": 12_000_000,
+                    "loss_before_e6": 500_000,
+                    "loss_after_e6": 480_000,
+                    "entropy_e6": 500_000,
+                    "min_entropy_e6": 100_000,
+                    "max_entropy_e6": 900_000,
+                    "max_loss_delta_e6": 50_000
+                }
+            }
+        })
+        .to_string();
+
+        let admitted_resp = task_app
             .clone()
             .oneshot(
                 Request::builder()
@@ -3540,49 +3880,48 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {delegated_token}"))
-                    .body(Body::from(payload.clone()))
+                    .body(Body::from(draft_payload.clone()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(pt_resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            pt_resp
-                .headers()
-                .get(CONTENT_LANGUAGE)
-                .and_then(|v| v.to_str().ok()),
-            Some("pt-BR")
-        );
-        let pt_body: Value =
-            serde_json::from_slice(&to_bytes(pt_resp.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(pt_body["code"], "DOMAIN_EVIDENCE_REQUIRED");
-        assert_eq!(pt_body["decision"], "EXCLUDED");
+        let status = admitted_resp.status();
+        let admitted_body: Value =
+            serde_json::from_slice(&to_bytes(admitted_resp.into_body(), 1 << 16).await.unwrap())
+                .unwrap();
+        assert_eq!(status, StatusCode::OK, "{admitted_body}");
+        assert_eq!(admitted_body["decision"], "ADMITTED");
 
-        // 3. Negociação de idioma en-US preserva Content-Language e código de máquina.
-        let en_resp = app
+        // A capability só existe para "delegated-tenant-01" (não para "agent-test" nem outro tenant).
+        // Enviar um token delegado válido de outro tenant deve ser rejeitado com 403 pelo CapabilityGate,
+        // comprovando que TaskSpec.requested_by propaga claims.tenant_id.
+        let other_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "unauthorized-tenant-99".into(),
+            jti: "jti-task-admission-99".into(),
+            ..claims
+        };
+        let other_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&other_claims, &delegation_key)
+                .unwrap();
+        let unauthorized_tenant_resp = task_app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {delegated_token}"))
-                    .header(ACCEPT_LANGUAGE, "en-US")
-                    .body(Body::from(payload))
+                    .header("authorization", format!("Bearer {other_token}"))
+                    .body(Body::from(draft_payload))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(en_resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            en_resp
-                .headers()
-                .get(CONTENT_LANGUAGE)
-                .and_then(|v| v.to_str().ok()),
-            Some("en-US")
-        );
-        let en_body: Value =
-            serde_json::from_slice(&to_bytes(en_resp.into_body(), 4096).await.unwrap()).unwrap();
-        assert_eq!(en_body["code"], "DOMAIN_EVIDENCE_REQUIRED");
-        assert_eq!(en_body["decision"], "EXCLUDED");
+        assert_eq!(unauthorized_tenant_resp.status(), StatusCode::FORBIDDEN);
+        let unauthorized_body: Value = serde_json::from_slice(
+            &to_bytes(unauthorized_tenant_resp.into_body(), 1 << 16)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unauthorized_body["code"], "AUTHORIZATION_REJECTED");
     }
 }

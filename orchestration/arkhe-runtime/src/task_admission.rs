@@ -23,6 +23,7 @@
 //! - `401` no token or the wrong one. `422` malformed or unknown fields.
 //! - `503` evidence could not be committed. Not a verdict about the run.
 
+use crate::http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig};
 use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics, AgiTransitionMetrics,
@@ -42,8 +43,9 @@ use arkhe_kernel::{
     CapabilityChecker, CapabilityGate, ContainmentGate,
 };
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     http::{HeaderMap, StatusCode},
+    middleware::from_fn_with_state,
     routing::post,
     Json, Router,
 };
@@ -127,9 +129,7 @@ pub struct TaskRouterConfig {
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
-    /// Permite token estático de desenvolvimento (em produção `server.rs:build_router` propaga `LiveState.allow_static_dev_token`).
     pub allow_static_dev_token: bool,
-    /// Chave HMAC-SHA256 opcional para validação de tokens delegados `v1.`.
     pub delegation_key: Option<Vec<u8>>,
 }
 
@@ -154,16 +154,20 @@ struct TaskRouteState<S> {
     telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
-    allow_static_dev_token: bool,
-    delegation_key: Option<Vec<u8>>,
 }
 
 /// Monta `POST /v1/tasks` a partir de uma configuração tipada com chaves opcionais de
-/// telemetria do host e evidências de domínio.
+/// telemetria do host e evidências de domínio, anexando a camada de autenticação Axum.
 pub fn router_with_config<S>(endpoint: Arc<TaskEndpoint<S>>, config: TaskRouterConfig) -> Router
 where
     S: EvidenceCommitter + EvidenceReader + Send + Sync + 'static,
 {
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: endpoint.token.clone(),
+        static_actor: endpoint.actor.clone(),
+        allow_static_dev_token: config.allow_static_dev_token,
+        delegation_key: config.delegation_key,
+    });
     Router::new()
         .route("/v1/tasks", post(propose))
         .with_state(Arc::new(TaskRouteState {
@@ -173,9 +177,8 @@ where
             telemetry_verifying_key: config.telemetry_verifying_key,
             domain_evidence_verifying_key: config.domain_evidence_verifying_key,
             safety_plane_client: config.safety_plane_client,
-            allow_static_dev_token: config.allow_static_dev_token,
-            delegation_key: config.delegation_key,
         }))
+        .layer(from_fn_with_state(auth_config, auth_middleware))
 }
 
 /// Same bearer token as the other runtime routes.
@@ -371,6 +374,7 @@ fn agi_gate_error_to_http(err: AgiGateError, locale: arkhe_l10n::Locale) -> Http
 
 async fn propose<S>(
     State(state): State<Arc<TaskRouteState<S>>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(report): Json<TaskRunReport>,
 ) -> Result<Json<Value>, HttpApiError>
@@ -379,17 +383,7 @@ where
 {
     let e = &state.endpoint;
     let locale = resolve_locale(&headers);
-    let auth = crate::http_auth::authenticate_bearer_request_with_scope(
-        &headers,
-        &crate::http_auth::RuntimeAuthPolicy {
-            static_token: &e.token,
-            default_actor: &e.actor,
-            allow_static_dev_token: state.allow_static_dev_token,
-            delegation_key: state.delegation_key.as_deref(),
-        },
-        locale,
-        "work:submit",
-    )?;
+    auth.require_scope("work:submit", locale)?;
 
     let target = digest(&report.target).ok_or_else(|| {
         HttpApiError::new(
@@ -442,8 +436,8 @@ where
         .with_decision("EXCLUDED"));
     }
 
-    // Fail-closed: quando a chave de verificação de evidências de domínio está configurada no
-    // roteador, nenhuma proposta pode prosseguir sem pacote SignedDomainEvidenceBundle assinado.
+    // Fail-closed: quando a chave de verificação de evidências de domínio está configurada,
+    // rejeita antes de gravar qualquer evidência no WormGraph se domain_evidence for omitido.
     if state.domain_evidence_verifying_key.is_some() && report.domain_evidence.is_none() {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -454,20 +448,8 @@ where
         .with_decision("EXCLUDED"));
     }
 
-    // Fail-closed: pacote de evidência de domínio exige atestação de telemetria do host na mesma
-    // requisição; nunca descartar silenciosamente antes de gravar evidências ou autorizar.
-    if report.telemetry_attestation.is_none() && report.domain_evidence.is_some() {
-        return Err(HttpApiError::new(
-            StatusCode::FORBIDDEN,
-            locale,
-            "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
-            "http.error.DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
-        )
-        .with_decision("EXCLUDED"));
-    }
-
     let spec = TaskSpec {
-        requested_by: auth.actor,
+        requested_by: auth.actor.clone(),
         intent_type: report.intent_type.clone(),
         target,
         invariant_id: report.invariant_id.clone(),
@@ -535,61 +517,17 @@ where
     if let Some(domain_vk) = state.domain_evidence_verifying_key {
         gate = gate.with_domain_evidence_verifying_key(domain_vk);
     }
-    let receipt_result = match (
-        state.telemetry_verifying_key.is_some(),
-        report.telemetry_attestation.as_ref(),
-        report.domain_evidence.as_ref(),
-    ) {
-        (_, Some(attestation), Some(domain_evidence)) => {
-            gate.authorize_admitted_with_host_telemetry_domain_evidence_and_receipt(
-                &admission.intent,
-                &admission.analysis,
-                &binding,
-                e.store.as_ref(),
-                attestation,
-                domain_evidence,
-            )
-            .await
-        }
-        (_, Some(attestation), None) => {
-            gate.authorize_admitted_with_host_telemetry_and_receipt(
-                &admission.intent,
-                &admission.analysis,
-                &binding,
-                e.store.as_ref(),
-                attestation,
-            )
-            .await
-        }
-        (true, None, _) => {
-            return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "TELEMETRY_ATTESTATION_REQUIRED",
-                "http.error.TELEMETRY_ATTESTATION_REQUIRED",
-            )
-            .with_decision("EXCLUDED"));
-        }
-        (false, None, Some(_)) => {
-            return Err(HttpApiError::new(
-                StatusCode::FORBIDDEN,
-                locale,
-                "DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
-                "http.error.DOMAIN_EVIDENCE_REQUIRES_TELEMETRY",
-            )
-            .with_decision("EXCLUDED"));
-        }
-        (false, None, None) => {
-            gate.authorize_admitted_with_receipt(
-                &admission.intent,
-                &admission.analysis,
-                &binding,
-                e.store.as_ref(),
-                &agi_metrics,
-            )
-            .await
-        }
-    };
+    let receipt_result = gate
+        .authorize_admitted_with_evidence_and_receipt(
+            &admission.intent,
+            &admission.analysis,
+            &binding,
+            e.store.as_ref(),
+            report.telemetry_attestation.as_ref(),
+            report.domain_evidence.as_ref(),
+            &agi_metrics,
+        )
+        .await;
     match receipt_result {
         Ok(receipt) => Ok(Json(json!({
             "decision": "ADMITTED",

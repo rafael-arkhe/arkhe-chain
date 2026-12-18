@@ -15,7 +15,14 @@ export type OnboardingDraft = {
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 const PEM_BLOCK_PATTERN = /-----BEGIN\s+[A-Z0-9 ]+-----/i;
-const FORBIDDEN_SECRET_KEYS = new Set(['key', 'files', 'representationId', 'confirmed']);
+const FORBIDDEN_SECRET_KEYS = new Set([
+  'key',
+  'files',
+  'representationId',
+  'confirmed',
+  'certificatePem',
+  'intermediatePems',
+]);
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
   if (storage !== undefined) return storage;
