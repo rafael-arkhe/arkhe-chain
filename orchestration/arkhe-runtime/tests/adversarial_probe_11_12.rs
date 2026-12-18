@@ -15,9 +15,9 @@ use arkhe_agi_lean_bridge::{
     AgiTransitionMetrics,
 };
 use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
-use arkhe_cognition_sdk::EvidenceReader;
+use arkhe_cognition_sdk::EvidenceReader as ShadowEvidenceReader;
 use arkhe_core::{
-    evidence::{EvidenceCommitter, EvidenceEnvelope},
+    evidence::{EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
     Digest32,
@@ -27,7 +27,9 @@ use arkhe_kernel::{
     agi_gate::AgiAuthorizationMetrics,
     kill_switch_model::EStopState,
     wasm_verifier::{DEFAULT_WASM_FUEL, MAX_WASM_MEMORY_BYTES, PINNED_WASM_SHA256},
-    AuthorizationDecision, Capability, CapabilityGate, ContainmentGate,
+    AuthorizationDecision, Capability, CapabilityChecker, CapabilityGate, ContainmentGate,
+    GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
+    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
 };
 use arkhe_learning::dream_rsi::{
     evaluate_shadow_run, evaluate_shadow_traces, host_eval_signing_message,
@@ -44,8 +46,153 @@ use arkhe_runtime::{
     server::ProposedWork,
     Runtime,
 };
-use arkhe_wormgraph::WormGraph;
+use async_trait::async_trait;
+use ed25519_dalek::SigningKey;
 use serde_json::json;
+use std::{collections::HashMap, sync::Arc};
+
+struct MapEvidence(HashMap<Digest32, EvidenceEnvelope>);
+
+#[async_trait]
+impl EvidenceReader for MapEvidence {
+    async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+        Ok(self.0.get(&hash).cloned())
+    }
+}
+
+struct NominalSafetyPlane {
+    signing_key: SigningKey,
+}
+
+impl NominalSafetyPlane {
+    fn new() -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&[0x71u8; 32]),
+        }
+    }
+
+    fn sign_receipt(&self, phase: &str, subject: &str) -> SignedSafetyReceipt {
+        SignedSafetyReceipt::seal(
+            &self.signing_key,
+            1,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            phase,
+            1_000,
+            subject,
+            0,
+            0.0,
+            true,
+            true,
+            arkhe_kernel::to_protocol_estop_state(EStopState::Nominal),
+            "NOMINAL",
+            false,
+        )
+    }
+}
+
+#[async_trait]
+impl CapabilityChecker for NominalSafetyPlane {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> GateDecision {
+        GateDecision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneClient for NominalSafetyPlane {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        self.fetch_status_blocking()
+    }
+
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        receipt
+            .verify(&self.signing_key.verifying_key())
+            .map_err(SafetyClientError::from)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+}
 
 struct AllowAllPolicy;
 
@@ -238,14 +385,14 @@ fn probe_11_embedded_wasm_verifier_enforces_all_five_invariants() {
     );
 
     let mut bad_entropy = ok;
-    bad_entropy.rsi_step_delta.as_mut().unwrap().entropy_e6 = 50_000;
+    bad_entropy.rsi_step_delta.as_mut().unwrap().entropy_e6 = 100_000_001;
     assert_eq!(
         verifier.verify_authorization(&bad_entropy).unwrap(),
         AgiVerdictCode::EntropyOutOfBounds
     );
 
     let mut bad_loss = ok;
-    bad_loss.rsi_step_delta.as_mut().unwrap().loss_after_e6 = 560_000;
+    bad_loss.rsi_step_delta.as_mut().unwrap().loss_after_e6 = 600_001;
     assert_eq!(
         verifier.verify_authorization(&bad_loss).unwrap(),
         AgiVerdictCode::LossDeltaExceeded
@@ -266,6 +413,7 @@ fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
         fallback_used: true,
         fallback_reason: Some("bridge_timeout".into()),
         env_keys_seen: vec![],
+        acal_telemetry: None,
         proposal_digest: Digest32::blake3(b"PROBE11:PROP\0", b"p1"),
     };
     let telemetry = TelemetryInput {
@@ -297,37 +445,38 @@ fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
 
 #[tokio::test]
 async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed() {
-    let store = WormGraph::new();
+    let mut records = HashMap::new();
     let mut intent = sample_intent();
     let worker = sample_worker(&intent, Some(9_200));
     let policy = sample_policy();
 
-    // Admit source evidence and analysis record into WormGraph, and bind ContextKind::AnalysisRecord.
+    // Admit source evidence and analysis record, and bind ContextKind::AnalysisRecord.
     for ev_ref in &worker.evidence_refs {
-        store
-            .append_verified(EvidenceEnvelope {
+        records.insert(
+            *ev_ref,
+            EvidenceEnvelope {
                 record_hash: *ev_ref,
                 kind: "source-artifact".into(),
                 subject: intent.target,
                 payload_digest: *ev_ref,
                 policy_digest: Some(policy.policy_digest),
                 causal_parents: vec![],
-            })
-            .await
-            .unwrap();
+            },
+        );
     }
     let worker_hash = worker.digest();
-    store
-        .append_verified(EvidenceEnvelope {
+    records.insert(
+        worker_hash,
+        EvidenceEnvelope {
             record_hash: worker_hash,
             kind: "WorkerExecutionRecord".into(),
             subject: worker.evidence_refs[0],
             payload_digest: worker_hash,
             policy_digest: Some(policy.policy_digest),
             causal_parents: worker.evidence_refs.clone(),
-        })
-        .await
-        .unwrap();
+        },
+    );
+    let store = MapEvidence(records);
     intent.context.push(ContextEntry {
         kind: ContextKind::SourceReport,
         hash: worker.evidence_refs[0],
@@ -366,6 +515,7 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             capability_gate,
             EStopState::Nominal,
         )
+        .with_safety_plane_client(Arc::new(NominalSafetyPlane::new()))
         .with_telemetry_verifying_key(telemetry_signing_key.verifying_key()),
     };
     let ok_metrics = nominal_metrics();
@@ -536,7 +686,7 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
         .to_bytes()
         .to_vec();
 
-    let reader = EvidenceReader::from_snapshot(vec![
+    let reader = ShadowEvidenceReader::from_snapshot(vec![
         EvidenceEnvelope {
             record_hash: base_case_ref,
             kind: "arkhe/shadow-case/v1".into(),
@@ -612,6 +762,7 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
         &ShadowComparisonConfig::default(),
         &eval_pubkey,
         &reader,
+        None,
     )
     .unwrap_err();
     let err_msg = err.to_string();

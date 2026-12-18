@@ -72,7 +72,7 @@ async fn portable_wer_index_o1_tail_and_incremental_peaks_never_call_list_entrie
     let tenant = "tenant-no-scan";
     let stream = "stream-no-scan";
 
-    let mut leaves: Vec<Vec<u8>> = Vec::new();
+    let mut leaves: Vec<[u8; 32]> = Vec::new();
     for leaf_index in 0..32usize {
         let exec_id = format!("exec-{leaf_index}");
         assert!(
@@ -97,14 +97,14 @@ async fn portable_wer_index_o1_tail_and_incremental_peaks_never_call_list_entrie
 
         let mut record_hash = [0u8; 32];
         record_hash[24..].copy_from_slice(&(leaf_index as u64 + 1).to_be_bytes());
-        leaves.push(record_hash.to_vec());
+        leaves.push(record_hash);
 
         // Advance peaks incrementally and build inclusion proof in O(log N).
         let (inc_root, inc_proof) =
             build_append_root_and_proof_from_peaks(prev_count, &prev_peaks, &record_hash).unwrap();
         let mut full_mmr = Mmr::new();
         for leaf in &leaves {
-            full_mmr.append(leaf);
+            full_mmr.append(*leaf);
         }
         let (full_root, full_proof) = full_mmr.root_and_proof(leaf_index).unwrap();
         assert_eq!(inc_root, full_root, "root mismatch at leaf {leaf_index}");

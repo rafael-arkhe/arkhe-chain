@@ -23,7 +23,9 @@ use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
     capability_for_intent,
     kill_switch_model::EStopState,
-    AuthorizationDecision, CapabilityGate, ContainmentGate,
+    AuthorizationDecision, CapabilityChecker, CapabilityGate, ContainmentGate, GateDecision,
+    PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError, SafetyPlaneClient,
+    SafetyPlaneStatus, SignedSafetyReceipt,
 };
 use arkhe_runtime::{
     lean_bridge::{
@@ -34,10 +36,149 @@ use arkhe_runtime::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use std::{collections::HashMap, process::Command, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    process::Command,
+    sync::{Arc, OnceLock},
+};
+
+struct NominalSafetyPlane {
+    signing_key: SigningKey,
+}
+
+impl NominalSafetyPlane {
+    fn new() -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&[0x71u8; 32]),
+        }
+    }
+
+    fn sign_receipt(&self, phase: &str, subject: &str) -> SignedSafetyReceipt {
+        SignedSafetyReceipt::seal(
+            &self.signing_key,
+            1,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            phase,
+            1_000,
+            subject,
+            0,
+            0.0,
+            true,
+            true,
+            arkhe_kernel::to_protocol_estop_state(EStopState::Nominal),
+            "NOMINAL",
+            false,
+        )
+    }
+}
+
+#[async_trait]
+impl CapabilityChecker for NominalSafetyPlane {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> GateDecision {
+        GateDecision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl SafetyPlaneClient for NominalSafetyPlane {
+    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        self.fetch_status_blocking()
+    }
+
+    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
+        Ok(SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_healthy: true,
+            onchain_heartbeat_fresh: true,
+            audit_events: 1,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &PreDispatchActuatorCommand,
+    ) -> Result<PreDispatchClampResult, SafetyClientError> {
+        let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &SignedSafetyReceipt,
+    ) -> Result<(), SafetyClientError> {
+        receipt
+            .verify(&self.signing_key.verifying_key())
+            .map_err(SafetyClientError::from)
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
+        Ok(self.sign_receipt("post_execution", outcome))
+    }
+}
 
 const PROBE11_LEAN_ABI_C: &str = r#"
 #include <stdint.h>
+uint64_t arkhe_agi_abi_version(uint8_t u) { (void)u; return 2ULL; }
 uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
     if (s > 1000000000000ULL || u > 1000000000000ULL || c > 1000000000000ULL) return 1;
@@ -77,6 +218,14 @@ uint8_t arkhe_agi_validate_rsi_step_delta(
     if (lb + mld < la) return 13;
     return 0;
 }
+uint8_t arkhe_agi_validate_goal_drift(uint64_t a) { (void)a; return 0; }
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t a, uint64_t b, uint64_t c) { (void)a; (void)b; (void)c; return 0; }
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t a, uint64_t b) { (void)a; (void)b; return 0; }
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t a, uint64_t b, uint64_t c) { (void)a; (void)b; (void)c; return 0; }
+uint8_t arkhe_agi_validate_neural_cert(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return 0; }
+uint8_t arkhe_agi_validate_coupled_alignment_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return 0; }
+uint8_t arkhe_agi_validate_meta_regret_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0; }
+uint8_t arkhe_agi_validate_causal_trajectory_step(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0; }
 "#;
 
 fn live_lean_gate() -> AgiGateBinding {
@@ -292,7 +441,7 @@ fn base_valid_metrics() -> AgiAuthorizationMetrics {
             weight_norm_e6: 10_000_000,
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
-            entropy_e6: 2_000_000,
+            entropy_e6: 1_000_000,
         }),
     }
 }
@@ -437,11 +586,12 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         },
         EStopState::Nominal,
     )
+    .with_safety_plane_client(Arc::new(NominalSafetyPlane::new()))
     .with_agi_gate_binding(AgiGateBinding::FailedClosed("lean4 offline".into()))
     .with_telemetry_verifying_key(verifying_key);
     assert!(matches!(
         failed_closed_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -463,6 +613,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         },
         EStopState::Nominal,
     )
+    .with_safety_plane_client(Arc::new(NominalSafetyPlane::new()))
     .with_agi_gate_binding(live_lean_gate())
     .with_telemetry_verifying_key(verifying_key);
 
@@ -482,21 +633,22 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         AuthorizationDecision::Reject { .. }
     ));
 
-    assert!(matches!(
-        live_gate
-            .authorize_routed_admitted_with_attestation(
-                &intent,
-                &worker,
-                &pol,
-                &evidence,
-                &route,
-                Some(&human),
-                150,
-                &valid_bundle,
-            )
-            .await,
-        AuthorizationDecision::Allow { .. }
-    ));
+    let allow_decision = live_gate
+        .authorize_routed_admitted_with_host_telemetry(
+            &intent,
+            &worker,
+            &pol,
+            &evidence,
+            &route,
+            Some(&human),
+            150,
+            &valid_bundle,
+        )
+        .await;
+    assert!(
+        matches!(allow_decision, AuthorizationDecision::Allow { .. }),
+        "expected Allow for valid attested metrics, got {allow_decision:?}"
+    );
 
     // 3. Invalid state (safety below threshold) rejected via Lean 4 FFI.
     let mut bad_state = valid.clone();
@@ -504,7 +656,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_state_bundle = sign_metrics(&bad_state);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -524,7 +676,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_transition_bundle = sign_metrics(&bad_transition);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -545,7 +697,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_contraction_bundle = sign_metrics(&bad_contraction);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -568,7 +720,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let bad_perturbation_bundle = sign_metrics(&bad_perturbation);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
@@ -588,12 +740,12 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         weight_norm_e6: 30_000_000,
         loss_before_e6: 500_000,
         loss_after_e6: 480_000,
-        entropy_e6: 2_000_000,
+        entropy_e6: 1_000_000,
     });
     let bad_rsi_bundle = sign_metrics(&bad_rsi);
     assert!(matches!(
         live_gate
-            .authorize_routed_admitted_with_attestation(
+            .authorize_routed_admitted_with_host_telemetry(
                 &intent,
                 &worker,
                 &pol,
