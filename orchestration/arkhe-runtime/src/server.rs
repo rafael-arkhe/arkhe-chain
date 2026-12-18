@@ -1339,8 +1339,11 @@ async fn commit_proposed_work_inner(
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    Extension(_auth): Extension<AuthenticatedActor>,
+    Extension(auth): Extension<AuthenticatedActor>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    auth.require_scope(crate::http_auth::SCOPE_ACAL_READ, locale)?;
     let snapshot = s.acal_snapshot();
     Ok(Json(json!(snapshot)))
 }

@@ -9,7 +9,10 @@
 
 use crate::{
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
+    http_auth::{
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        SCOPE_COGNITION_EXECUTE,
+    },
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -36,7 +39,7 @@ use arkhe_rag::{
 };
 use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
 use axum::{
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -1084,13 +1087,31 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
     }
 }
 
+fn enforce_actor_binding(
+    auth: &AuthenticatedActor,
+    claimed_actor: &str,
+    field: &'static str,
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    if claimed_actor != auth.actor {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        )
+        .with_field("field", serde_json::Value::String(field.to_string())));
+    }
+    Ok(())
+}
+
 async fn require_cognition_auth(
     State(ep): State<Arc<CognitiveEndpoint>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    authenticate_delegated_bearer(
+    let auth = authenticate_delegated_bearer(
         request.headers(),
         DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1101,15 +1122,27 @@ async fn require_cognition_auth(
         },
         locale,
     )?;
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    request.extensions_mut().insert(auth);
     Ok(next.run(request).await)
 }
 
 async fn simulate_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1120,10 +1153,18 @@ async fn simulate_handler(
 
 async fn plan_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(
+        &auth,
+        &req.intent.requested_by,
+        "intent.requested_by",
+        locale,
+    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1134,10 +1175,20 @@ async fn plan_handler(
 
 async fn shadow_rsi_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1148,10 +1199,21 @@ async fn shadow_rsi_handler(
 
 async fn rag_ground_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(&auth, &req.tenant, "tenant", locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .ground_rag(req)
