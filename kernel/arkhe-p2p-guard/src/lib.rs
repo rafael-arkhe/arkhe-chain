@@ -17,6 +17,17 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+const DEFAULT_RATE_LIMIT_MAX_BUCKETS: usize = 16_384;
+const DEFAULT_MAX_SNAPSHOT_FUTURE_SKEW_SECS: u64 = 30;
+
+fn default_rate_limit_max_buckets() -> usize {
+    DEFAULT_RATE_LIMIT_MAX_BUCKETS
+}
+
+fn default_max_snapshot_future_skew_secs() -> u64 {
+    DEFAULT_MAX_SNAPSHOT_FUTURE_SKEW_SECS
+}
+
 /// Política unificada de proteção P2P aplicada em `arkhe-chain` e `hyperspace-node`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct P2pGuardPolicy {
@@ -28,6 +39,8 @@ pub struct P2pGuardPolicy {
     pub max_pending_outgoing: u32,
     pub rate_limit_capacity: u32,
     pub rate_limit_refill_per_sec: f64,
+    #[serde(default = "default_rate_limit_max_buckets")]
+    pub rate_limit_max_buckets: usize,
     pub worker_pool_concurrency: usize,
     pub replay_max_entries: usize,
     pub replay_max_age_secs: u64,
@@ -45,6 +58,7 @@ impl Default for P2pGuardPolicy {
             max_pending_outgoing: 32,
             rate_limit_capacity: 4_096,
             rate_limit_refill_per_sec: 1_024.0,
+            rate_limit_max_buckets: DEFAULT_RATE_LIMIT_MAX_BUCKETS,
             worker_pool_concurrency: 16,
             replay_max_entries: 10_000,
             replay_max_age_secs: 300,
@@ -138,6 +152,8 @@ pub enum PeerAdmissionError {
     MissingSnapshot,
     #[error("snapshot de stake ou reputação expirado (fail-closed)")]
     ExpiredSnapshot,
+    #[error("snapshot de stake ou reputação com timestamp futuro (fail-closed)")]
+    FutureSnapshot,
     #[error("raiz de estado de reputação divergente no snapshot (fail-closed)")]
     StateRootMismatch,
     #[error("par não registrado ou sem vínculo ativo de stake: {peer_id}")]
@@ -204,6 +220,9 @@ pub struct StakeAdmissionConfig {
     pub min_reputation_bps: u32,
     /// Idade máxima aceita (em segundos) para o snapshot de stake e reputação.
     pub max_snapshot_age_secs: u64,
+    /// Desvio futuro máximo aceito (em segundos) para o carimbo temporal do snapshot.
+    #[serde(default = "default_max_snapshot_future_skew_secs")]
+    pub max_snapshot_future_skew_secs: u64,
     /// Época atual usada para avaliar elegibilidade após período probatório.
     pub current_epoch: u64,
 }
@@ -214,6 +233,7 @@ impl Default for StakeAdmissionConfig {
             min_bonded_stake: 100_000,
             min_reputation_bps: 5_000,
             max_snapshot_age_secs: 300,
+            max_snapshot_future_skew_secs: DEFAULT_MAX_SNAPSHOT_FUTURE_SKEW_SECS,
             current_epoch: 0,
         }
     }
@@ -350,10 +370,16 @@ impl StakeAdmissionPolicy {
     }
 
     /// Atualiza o snapshot ativo de forma atômica.
-    pub fn update_snapshot(&self, snapshot: Option<StakeSnapshot>) {
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = snapshot;
-        }
+    pub fn update_snapshot(
+        &self,
+        snapshot: Option<StakeSnapshot>,
+    ) -> Result<(), PeerAdmissionError> {
+        let mut guard = self
+            .snapshot
+            .write()
+            .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
+        *guard = snapshot;
+        Ok(())
     }
 }
 
@@ -506,11 +532,16 @@ struct Bucket {
 pub struct TokenBucketRateLimiter<K: Eq + Hash + Clone> {
     capacity: f64,
     refill_per_sec: f64,
+    max_buckets: usize,
     buckets: Arc<Mutex<HashMap<K, Bucket>>>,
 }
 
 impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
     pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
+        Self::with_max_buckets(capacity, refill_per_sec, DEFAULT_RATE_LIMIT_MAX_BUCKETS)
+    }
+
+    pub fn with_max_buckets(capacity: u32, refill_per_sec: f64, max_buckets: usize) -> Self {
         let cap = f64::from(capacity.max(1));
         let rate = if refill_per_sec.is_finite() && refill_per_sec >= 0.0 {
             refill_per_sec
@@ -520,12 +551,29 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
         Self {
             capacity: cap,
             refill_per_sec: rate,
+            max_buckets: max_buckets.max(1),
             buckets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn from_policy(policy: &P2pGuardPolicy) -> Self {
-        Self::new(policy.rate_limit_capacity, policy.rate_limit_refill_per_sec)
+        Self::with_max_buckets(
+            policy.rate_limit_capacity,
+            policy.rate_limit_refill_per_sec,
+            policy.rate_limit_max_buckets,
+        )
+    }
+
+    pub fn max_buckets(&self) -> usize {
+        self.max_buckets
+    }
+
+    pub fn len(&self) -> usize {
+        self.buckets.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Consome 1 token para `key` no instante atual. Retorna `false` se o limite foi excedido.
@@ -862,6 +910,7 @@ mod tests {
             min_bonded_stake: 100_000,
             min_reputation_bps: 5_000,
             max_snapshot_age_secs: 60,
+            max_snapshot_future_skew_secs: 30,
             current_epoch: 2,
         };
 
