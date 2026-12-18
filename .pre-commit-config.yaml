@@ -278,8 +278,8 @@ repos:
         files: '^integrations/afir-anchor-evm/.*\.sol$'
         pass_filenames: false
       - id: foundry-fmt-p2p
-        name: Foundry format check (p2p/contracts)
-        entry: bash -c 'cd p2p/contracts && forge fmt --check'
+        name: Foundry format check (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && forge fmt --check'
         language: system
-        files: '^p2p/contracts/.*\.sol$'
+        files: '^contracts/p2p/.*\.sol$'
         pass_filenames: false
