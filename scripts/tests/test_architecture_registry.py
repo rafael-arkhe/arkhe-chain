@@ -1195,6 +1195,69 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             joined_cross,
         )
 
+    def test_ignores_architecture_registry_guard_dir_and_disables_sparse_cone_mode(self) -> None:
+        import re
+
+        # 1. Repositório satélite com .architecture-registry-guard/Cargo.toml não deve disparar
+        # falso positivo de workspace Cargo não registrado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/arkhe-solana-billing"]\n',
+                encoding="utf-8",
+            )
+            billing = root / "crates/arkhe-solana-billing"
+            billing.mkdir(parents=True)
+            (billing / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-solana-billing"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+
+            # Simula artefato vazado pelo checkout do guarda em .architecture-registry-guard/
+            guard_checkout = root / ".architecture-registry-guard"
+            guard_checkout.mkdir(parents=True)
+            (guard_checkout / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-core"]\n',
+                encoding="utf-8",
+            )
+
+            self.assertEqual(guard.scan_cargo_workspaces(root), ["."])
+            registry = guard.load_registry(self.registry_path)
+            ws_errors = guard.validate_workspaces(root, "rafael-arkhe/arkhe-solana", registry)
+            self.assertEqual(ws_errors, [], ws_errors)
+
+            repo_errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-solana", self.registry_path
+            )
+            self.assertEqual(repo_errors, [], repo_errors)
+
+        # 2. Workflows reutilizáveis devem declarar sparse-checkout-cone-mode: false
+        # no step de checkout de .architecture-registry-guard.
+        for rel_wf in (
+            ".github/workflows/reusable-architecture-guard.yml",
+            ".github/workflows/architecture-registry-guard.yml",
+        ):
+            wf_text = (ROOT / rel_wf).read_text(encoding="utf-8")
+            match = re.search(
+                r"path:\s*\.architecture-registry-guard\b.*?(?=\n\s*-\s+name:|\Z)",
+                wf_text,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(
+                match,
+                f"Step de checkout em .architecture-registry-guard ausente em {rel_wf}",
+            )
+            assert match is not None
+            step_block = match.group(0)
+            self.assertRegex(
+                step_block,
+                r"(?m)^\s*sparse-checkout-cone-mode:\s*false\s*$",
+                f"{rel_wf} deve declarar 'sparse-checkout-cone-mode: false' no checkout de .architecture-registry-guard",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

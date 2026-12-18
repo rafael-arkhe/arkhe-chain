@@ -65,48 +65,210 @@ fn sealed_qualification_digest_accepts_exact_match_and_rejects_tamper() {
     assert!(parse_sealed_digest_hex(&"00".repeat(32)).is_err());
 }
 
+fn sha256_prefixed(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(data)))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
-fn firecracker_microvm_fails_closed_even_when_dummy_binaries_exist() {
+fn firecracker_verifies_image_digests_probes_kvm_and_launches_jailer() {
     let tmp = std::env::temp_dir().join(format!("arkhe-fc-test-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
+
+    let args_log = tmp.join("jailer-args.log");
     let jailer = tmp.join("jailer");
     let vmm = tmp.join("firecracker");
-    fs::write(&jailer, b"#!/bin/sh\n").unwrap();
-    fs::write(&vmm, b"#!/bin/sh\n").unwrap();
+    let failing_jailer = tmp.join("failing-jailer");
+    fs::write(
+        &jailer,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&vmm, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&failing_jailer, b"#!/bin/sh\nexit 17\n").unwrap();
+    #[cfg(unix)]
+    {
+        make_executable(&jailer);
+        make_executable(&vmm);
+        make_executable(&failing_jailer);
+    }
 
-    let valid = HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
+    let kernel_bytes = b"arkhe-pinned-guest-vmlinux-v1";
+    let rootfs_bytes = b"arkhe-pinned-readonly-rootfs-v1";
+    let kernel_img = tmp.join("vmlinux.bin");
+    let rootfs_img = tmp.join("rootfs.ext4");
+    fs::write(&kernel_img, kernel_bytes).unwrap();
+    fs::write(&rootfs_img, rootfs_bytes).unwrap();
+
+    let mock_kvm = tmp.join("mock-kvm");
+    fs::write(&mock_kvm, b"kvm-ready").unwrap();
+
+    let fc = FirecrackerPolicy {
         jailer_binary: jailer.clone(),
         firecracker_binary: vmm.clone(),
-        kernel_image_sha256: format!("sha256:{}", "1".repeat(64)),
-        rootfs_sha256: format!("sha256:{}", "2".repeat(64)),
+        kernel_image_path: kernel_img.clone(),
+        kernel_image_sha256: sha256_prefixed(kernel_bytes),
+        rootfs_path: rootfs_img.clone(),
+        rootfs_sha256: sha256_prefixed(rootfs_bytes),
         uid: 10001,
         gid: 10001,
-        vcpu_count: 2,
-        mem_size_mib: 256,
+        vcpu_count: 1,
+        mem_size_mib: 128,
         seccomp_strict: true,
-    });
-    assert!(valid.validate().is_ok());
+    };
+    let policy = HostIsolationPolicy::FirecrackerMicroVm(fc.clone());
+    let policy_digest = policy.digest();
 
-    let err = enforce_host_isolation(&valid)
-        .expect_err("FirecrackerMicroVm MUST fail closed until real jailer launcher exists");
+    // 1. Tampered kernel image MUST fail closed before launch.
+    let mut tampered_kernel = fc.clone();
+    tampered_kernel.kernel_image_sha256 = format!("sha256:{}", "0".repeat(64));
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &tampered_kernel,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
     assert!(
-        err.contains("FAIL_CLOSED"),
-        "expected FAIL_CLOSED error for FirecrackerMicroVm, got: {err}"
+        err.contains("FAIL_CLOSED") && err.contains("SHA-256 digest mismatch"),
+        "expected kernel digest mismatch error, got: {err}"
     );
 
-    // Root UID fails closed in structural validation.
-    let mut root_uid = valid.clone();
-    if let HostIsolationPolicy::FirecrackerMicroVm(ref mut fc) = root_uid {
-        fc.uid = 0;
+    // 2. Tampered rootfs image MUST fail closed before launch.
+    let mut tampered_rootfs = fc.clone();
+    tampered_rootfs.rootfs_sha256 = format!("sha256:{}", "f".repeat(64));
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &tampered_rootfs,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("SHA-256 digest mismatch"),
+        "expected rootfs digest mismatch error, got: {err}"
+    );
+
+    // 3. Missing /dev/kvm MUST fail closed before launch.
+    let missing_kvm = tmp.join("no-such-kvm");
+    let err =
+        arkhe_barrier::enforce_firecracker_with_kvm_path(&fc, &missing_kvm, vec![], policy_digest)
+            .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("KVM device"),
+        "expected KVM probe failure, got: {err}"
+    );
+
+    // 4. On hosts without /dev/kvm, enforce_host_isolation MUST fail closed (no .is_file() stub).
+    if !std::path::Path::new(arkhe_barrier::DEFAULT_KVM_DEVICE_PATH).exists() {
+        let err = enforce_host_isolation(&policy).unwrap_err();
+        assert!(
+            err.contains("FAIL_CLOSED") && err.contains("/dev/kvm"),
+            "expected /dev/kvm fail-closed on non-KVM host, got: {err}"
+        );
     }
-    assert!(enforce_host_isolation(&root_uid).is_err());
+
+    // 5. Root UID fails closed.
+    let mut root_uid = fc.clone();
+    root_uid.uid = 0;
+    assert!(arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &root_uid,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .is_err());
+
+    // 6. Non-zero jailer exit fails closed.
+    let mut bad_jailer = fc.clone();
+    bad_jailer.jailer_binary = failing_jailer;
+    let err = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &bad_jailer,
+        &mock_kvm,
+        vec![],
+        policy_digest,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("FAIL_CLOSED") && err.contains("exited immediately"),
+        "expected jailer exit failure, got: {err}"
+    );
+
+    // 7. Verified kernel + rootfs + KVM launches jailer with strict seccomp level 2 & cgroup v2 limits.
+    let attestation = arkhe_barrier::enforce_firecracker_with_kvm_path(
+        &fc,
+        &mock_kvm,
+        vec!["lockdown".into()],
+        policy_digest,
+    )
+    .expect("verified firecracker policy should launch jailer");
+    assert_eq!(attestation.backend, "firecracker-microvm");
+    assert!(attestation.enforced);
+    assert!(attestation.kvm_verified);
+    assert!(attestation.network_restricted);
+    assert!(attestation.jailer_pid.is_some());
+    assert_eq!(
+        attestation.verified_kernel_sha256.as_deref(),
+        Some(fc.kernel_image_sha256.as_str())
+    );
+    assert_eq!(
+        attestation.verified_rootfs_sha256.as_deref(),
+        Some(fc.rootfs_sha256.as_str())
+    );
+
+    let recorded = fs::read_to_string(&args_log).expect("jailer args log");
+    let args: Vec<&str> = recorded.lines().collect();
+    assert!(
+        args.windows(2).any(|w| w == ["--uid", "10001"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--gid", "10001"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--cgroup-version", "2"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "memory.max=134217728"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "memory.swap.max=0"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", "cpu.max=50000 100000"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--cgroup", "pids.max=16"]),
+        "args: {args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--seccomp-level", "2"]),
+        "args: {args:?}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed() {
+fn landlock_policy_enforces_abi_v4_tcp_restriction_and_fails_closed_below_v4() {
     let invalid = HostIsolationPolicy::LandlockLsm(LandlockPolicy {
         min_abi_version: 1,
         allowed_read_paths: vec![PathBuf::from("relative/path")],
@@ -115,27 +277,51 @@ fn landlock_policy_rejects_relative_paths_and_handles_kernel_support_fail_closed
     });
     assert!(invalid.validate().is_err());
 
-    let ll_net = LandlockPolicy {
+    let net_restricted = LandlockPolicy {
         min_abi_version: 1,
         allowed_read_paths: vec![PathBuf::from("/etc")],
         allowed_rw_paths: vec![PathBuf::from("/tmp")],
         restrict_network: true,
     };
-    let valid = HostIsolationPolicy::LandlockLsm(ll_net.clone());
+    let valid = HostIsolationPolicy::LandlockLsm(net_restricted.clone());
     assert!(valid.validate().is_ok());
 
-    // ABI below 4 MUST fail closed when restrict_network is true (no fail-open fallback).
+    // Landlock ABI below 4 MUST fail closed when restrict_network is true (no fail-open fallback).
     for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
-        let err = validate_landlock_abi(&ll_net, abi).unwrap_err();
+        let err = validate_landlock_abi(&net_restricted, abi).unwrap_err();
         assert!(
-            err.contains("FAIL_CLOSED"),
-            "expected FAIL_CLOSED for ABI {abi} with restrict_network=true, got: {err}"
+            err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
+            "ABI {abi} should fail closed for restrict_network, got: {err}"
+        );
+        assert!(arkhe_barrier::validate_landlock_abi_for_policy(&net_restricted, abi).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(
+            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&net_restricted, abi)
+                .is_err()
         );
     }
-    assert!(validate_landlock_abi(&ll_net, MIN_LANDLOCK_NET_ABI_VERSION).is_ok());
+
+    // Landlock ABI >= 4 sets handled_access_net = BIND_TCP | CONNECT_TCP.
+    validate_landlock_abi(&net_restricted, MIN_LANDLOCK_NET_ABI_VERSION).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let (attr, size) = arkhe_barrier::host_isolation::build_landlock_ruleset_attr(
+            &net_restricted,
+            MIN_LANDLOCK_NET_ABI_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            attr.handled_access_net,
+            arkhe_barrier::LANDLOCK_ACCESS_NET_TCP_ALL
+        );
+        assert_eq!(
+            size,
+            std::mem::size_of::<arkhe_barrier::host_isolation::LandlockRulesetAttr>()
+        );
+    }
 
     // Explicit restrict_network=false remains compatible with ABI 1..=3.
-    let mut ll_fs_only = ll_net.clone();
+    let mut ll_fs_only = net_restricted.clone();
     ll_fs_only.restrict_network = false;
     for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
         assert!(validate_landlock_abi(&ll_fs_only, abi).is_ok());
@@ -246,7 +432,7 @@ fn landlock_v4_child_process_denies_tcp_bind_and_connect_with_eacces() {
 }
 
 #[test]
-fn unsealed_sandbox_config_contracts_match_backlog_a01() {
+fn runtime_contract_preserves_unsealed_pre_review_state_and_no_auto_seal() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -269,18 +455,20 @@ fn unsealed_sandbox_config_contracts_match_backlog_a01() {
         .expect("candidate-runtime entry");
     assert_eq!(
         runtime_cap["status"].as_str(),
-        Some("OBSERVATIONS_COMPLETE")
+        Some("READY_FOR_SEAL_PENDING_REVIEW")
     );
 
     let contract_raw =
         fs::read_to_string(repo_root.join("config/runtime-unified-contract.json")).unwrap();
     let contract: serde_json::Value = serde_json::from_str(&contract_raw).unwrap();
-    assert_eq!(
-        contract["state"].as_str(),
-        Some("DRAFT_NOT_SEALED_NOT_EXECUTED")
-    );
+    assert_eq!(contract["state"].as_str(), Some("READY_FOR_SEAL"));
     assert_eq!(contract["execution_enabled"].as_bool(), Some(false));
     assert_eq!(contract["runtime_verified"].as_bool(), Some(false));
+    assert_eq!(
+        contract["decision"]["automatic_runtime_verified_transition"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(contract["remaining_work"].as_array().map(Vec::len), Some(0));
     assert_eq!(
         contract["runtime"]["sealed_qualification_digest_required"].as_bool(),
         Some(true)

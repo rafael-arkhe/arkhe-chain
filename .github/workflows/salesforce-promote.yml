@@ -7,6 +7,10 @@ on:
         type: choice
         options: [integration-qa, production]
         required: true
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
   actions: read

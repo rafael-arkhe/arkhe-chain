@@ -5,7 +5,7 @@
   },
   "candidate_assessors": {
     "path": "scripts/native_candidate_assessors.py",
-    "sha256": "a3f78d87192cc4dfb35f4a32876e666e6d0c4e17093e858cd2e537a5aa135e0a"
+    "sha256": "b674a42c38d368d648d3235533ccaca8f6eebaa0269e06175ce9fd412b8b0795"
   },
   "compiled_filter_evidence": {
     "path": "docs/evidence/2026-10-19T055344Z-smoke-artifacts/candidate-load-evidence.json",
@@ -13,7 +13,7 @@
   },
   "contract": {
     "path": "config/runtime-unified-contract.json",
-    "sha256": "a51fc24c8ea13ec5afaa15af6979cb66fc3f3d5347cc2f854ee1776cb4184c16"
+    "sha256": "affa74ba4d1504bfba12fa1017d8d6e792c58199d5adc48f4bf34dd283d3f328"
   },
   "expanded_rule_manifest": {
     "path": "config/seccomp/arkhe-unified-x86_64-v1/rules.json",
@@ -31,15 +31,15 @@
   },
   "native_adapter": {
     "path": "scripts/native_unified_adapter.py",
-    "sha256": "00be86248849e45aa7c8aff7861c086b83f6cd8e51fd997cfc79ae37e3b9b679"
+    "sha256": "8f97ca7ca6dd6d39a0fbcaadedf38d2524c6a879ec95d5665b3fcef9cfaba7e1"
   },
   "oracle": {
     "path": "scripts/containment_vm_observer.py",
-    "sha256": "518f7207bcdf3cd607fa4a2ee48391c1ebf86e8f66004128090107307d29345e"
+    "sha256": "5da53e8dc3d547d63bba9ee158e5f3945b08c00cf95ee9c65afd1d4696de4403"
   },
   "orchestration_core": {
     "path": "scripts/unified_containment_runner.py",
-    "sha256": "91fc9e09d2b859f5a8b9c53098641058006c6914f19e91696e1f3370018a01ce"
+    "sha256": "520e83dedd400f0e53c4eea1df8534fd42acb22af5384f550f7ffa3e111b378e"
   },
   "probe_binary": {
     "build_receipt": "docs/evidence/2026-10-20T134143Z-seccomp-dynamic-probe/results.json",
@@ -48,13 +48,13 @@
   },
   "probe_source": {
     "path": "packaging/sandbox/containment-probe/main.rs",
-    "sha256": "86acc189a691119a6b0c35cb83adfcc41e9208fdf9cbc0563a035f95717173e9"
+    "sha256": "b4cbc33ae336dea1a6f24060cd1472d5057d60ce534f6c2bd3a07d2f7d7f3b06"
   },
   "runner": {
     "adapter": "scripts/native_unified_adapter.py",
     "path": "scripts/run_native_unified.py",
     "scope": "observational adapter; full trial observed; semantic admission still required",
-    "sha256": "5e3cffe976a7c5ba915e33102282b8a2470dbf6c9485cc33837aefd39d0b8842"
+    "sha256": "5bebc446d3aefe5e66d905ca3af751ee4a7b6bc8c4bc32e3da75fe0bc8a398b2"
   },
   "seccomp_profile": {
     "path": "config/seccomp/arkhe-unified-x86_64-v1/profile.json",
@@ -62,7 +62,7 @@
   },
   "shared_builder": {
     "path": "apps/arkhe-intra/lib/sandbox-policy.mjs",
-    "sha256": "c7b5fb270d6467a8fdc272b92d8fb81164db5aeae328e6ee1d445892dad73317"
+    "sha256": "1c279d7867b8d6f005523bf7cac199e154e0c7719d3cd2cc18259647b8c10bc6"
   },
   "source_snapshot": {
     "path": "docs/evidence/2026-10-19T121632Z-post-trial-preparation/source/snapshot.json",

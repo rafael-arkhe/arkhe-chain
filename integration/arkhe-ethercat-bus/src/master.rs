@@ -3,8 +3,8 @@
 //! canal SDO assíncrono e caixa postal sem bloqueio para o runtime cognitivo.
 
 use crate::actuators::{
-    ActuatorMap, JointCommand, JointFeedback, JointId, SafetyViolation, DOF_COUNT, LOWER_DOF_COUNT,
-    UPPER_DOF_COUNT,
+    ActuatorGroup, ActuatorMap, JointCommand, JointFeedback, JointId, SafetyViolation, DOF_COUNT,
+    LOWER_DOF_COUNT, UPPER_DOF_COUNT,
 };
 use crate::barrier::{
     BarrierError, BarrierSupervisor, ReconciliationRecord, SafeStopMode, WatchdogEscalationStage,
@@ -12,27 +12,20 @@ use crate::barrier::{
 use crate::cia402::{control_bits, Cia402State, RxPdo, TxPdo};
 use crate::ring::{
     GroupRingCycleReport, RedundantRingTransport, RingCycleReport, RingFaultEvent, RingHealth,
-    TransportMode,
+    LOWER_RING_WKC, UPPER_RING_WKC,
 };
 use crate::sdo::{SdoChannel, SdoError, SdoRequest, SdoResponse};
 use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, MediatedGrant};
+pub use arkhe_ethercat_types::telemetry::{
+    encode_transport_kind, BusTelemetrySnapshot, NonBlockingBusMailbox, RtTelemetryState,
+    TelemetrySeqlock, EVIDENCE_RING_CAPACITY, MAX_JITTER_BUDGET_NS, MAX_TRANSPORT_KIND_BYTES,
+    NOMINAL_CYCLE_PERIOD_US,
+};
 use arkhe_safety_core::WatchdogStage;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
-
-/// Capacidade fixa do buffer circular de evidências de falha de anel (zero alocação no laço RT).
-pub const EVIDENCE_RING_CAPACITY: usize = 64;
-/// Período nominal de 1 kHz em microssegundos.
-pub const NOMINAL_CYCLE_PERIOD_US: u64 = 1_000;
-/// Orçamento máximo de jitter em nanossegundos (100 µs).
-pub const MAX_JITTER_BUDGET_NS: u64 = 100_000;
-/// Tamanho máximo em bytes para o identificador de transporte em [`RtTelemetryState`].
-pub const MAX_TRANSPORT_KIND_BYTES: usize = 64;
-
 /// Erros retornados pelo mestre EtherCAT.
 #[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
 pub enum MasterError {
@@ -44,160 +37,6 @@ pub enum MasterError {
     DoubleLinkLoss { reconciled: u16, expected: u16 },
     #[error("erro no canal SDO: {0}")]
     Sdo(#[from] SdoError),
-}
-
-/// Snapshot serializável da telemetria de 33 DOF publicado para o runtime cognitivo.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BusTelemetrySnapshot {
-    pub cycle_seq: u64,
-    pub transport_mode: TransportMode,
-    pub upper_dof_count: usize,
-    pub lower_dof_count: usize,
-    pub energized: bool,
-    pub barrier_permitted: bool,
-    /// Identificador explícito do tipo de transporte (ex.: `"ethercrab-dual-group"`).
-    pub transport_kind: String,
-    /// Indica se a telemetria provém de hardware físico EtherCAT conectado (sempre `false` em simulação).
-    pub hardware_connected: bool,
-    /// Estágio atual do watchdog hierárquico (`NOMINAL`, `ACTIVE_STOP`, `GUIDED_FALLING`, `DE_ENERGIZED`).
-    pub watchdog_stage: String,
-    pub ring: RingCycleReport,
-    pub last_cycle_duration_ns: u64,
-    pub max_jitter_ns: u64,
-    pub joints: Vec<JointFeedback>,
-    pub fault_events_recorded: usize,
-    pub pending_reconciliations: usize,
-}
-
-/// Estado de telemetria de tamanho fixo (`Copy`, zero alocação no heap) produzido
-/// pela thread RT de 1 kHz e materializado em [`BusTelemetrySnapshot`] fora do caminho crítico.
-#[derive(Debug, Clone, Copy)]
-pub struct RtTelemetryState {
-    pub cycle_seq: u64,
-    pub transport_mode: TransportMode,
-    pub upper_dof_count: usize,
-    pub lower_dof_count: usize,
-    pub energized: bool,
-    pub barrier_permitted: bool,
-    transport_kind_bytes: [u8; MAX_TRANSPORT_KIND_BYTES],
-    transport_kind_len: u8,
-    pub hardware_connected: bool,
-    pub watchdog_stage: WatchdogStage,
-    pub ring: RingCycleReport,
-    pub last_cycle_duration_ns: u64,
-    pub max_jitter_ns: u64,
-    pub joints: [JointFeedback; DOF_COUNT],
-    pub fault_events_recorded: usize,
-    pub pending_reconciliations: usize,
-}
-
-impl RtTelemetryState {
-    /// Retorna o identificador textual do tipo de transporte sem alocação.
-    pub fn transport_kind(&self) -> &str {
-        let len = (self.transport_kind_len as usize).min(MAX_TRANSPORT_KIND_BYTES);
-        std::str::from_utf8(&self.transport_kind_bytes[..len]).unwrap_or("")
-    }
-
-    /// Materializa [`BusTelemetrySnapshot`] alocando `Vec`/`String` fora da thread RT.
-    pub fn into_snapshot(self) -> BusTelemetrySnapshot {
-        BusTelemetrySnapshot {
-            cycle_seq: self.cycle_seq,
-            transport_mode: self.transport_mode,
-            upper_dof_count: self.upper_dof_count,
-            lower_dof_count: self.lower_dof_count,
-            energized: self.energized,
-            barrier_permitted: self.barrier_permitted,
-            transport_kind: self.transport_kind().to_string(),
-            hardware_connected: self.hardware_connected,
-            watchdog_stage: self.watchdog_stage.as_str().to_string(),
-            ring: self.ring,
-            last_cycle_duration_ns: self.last_cycle_duration_ns,
-            max_jitter_ns: self.max_jitter_ns,
-            joints: self.joints.to_vec(),
-            fault_events_recorded: self.fault_events_recorded,
-            pending_reconciliations: self.pending_reconciliations,
-        }
-    }
-}
-
-impl From<RtTelemetryState> for BusTelemetrySnapshot {
-    fn from(state: RtTelemetryState) -> Self {
-        state.into_snapshot()
-    }
-}
-
-fn encode_transport_kind(kind: &str) -> ([u8; MAX_TRANSPORT_KIND_BYTES], u8) {
-    let mut buf = [0u8; MAX_TRANSPORT_KIND_BYTES];
-    let mut len = kind.len().min(MAX_TRANSPORT_KIND_BYTES);
-    while len > 0 && !kind.is_char_boundary(len) {
-        len -= 1;
-    }
-    buf[..len].copy_from_slice(&kind.as_bytes()[..len]);
-    (buf, len as u8)
-}
-
-/// Buffer sem bloqueio para troca de comandos e telemetria entre o mestre RT Rust
-/// e o runtime cognitivo Python (sem acesso direto a sockets brutos no Python).
-#[derive(Debug, Clone)]
-pub struct NonBlockingBusMailbox {
-    pending_commands: Arc<Mutex<[JointCommand; DOF_COUNT]>>,
-    latest_telemetry: Arc<Mutex<[JointFeedback; DOF_COUNT]>>,
-    command_dirty: Arc<AtomicBool>,
-}
-
-impl Default for NonBlockingBusMailbox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl NonBlockingBusMailbox {
-    /// Cria uma caixa postal pré-alocada com buffers de tamanho fixo para 33 juntas.
-    pub fn new() -> Self {
-        let initial_feedback = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
-        Self {
-            pending_commands: Arc::new(Mutex::new([JointCommand::default(); DOF_COUNT])),
-            latest_telemetry: Arc::new(Mutex::new(initial_feedback)),
-            command_dirty: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Publica um conjunto de 33 comandos articulares de forma não bloqueante.
-    pub fn try_publish_commands(&self, commands: &[JointCommand; DOF_COUNT]) -> bool {
-        let Ok(mut guard) = self.pending_commands.try_lock() else {
-            return false;
-        };
-        *guard = *commands;
-        self.command_dirty.store(true, Ordering::Release);
-        true
-    }
-
-    /// Lê os comandos mais recentes no laço RT sem bloquear nem alocar.
-    pub fn try_consume_commands(&self, out: &mut [JointCommand; DOF_COUNT]) -> bool {
-        if !self.command_dirty.load(Ordering::Acquire) {
-            return false;
-        }
-        let Ok(guard) = self.pending_commands.try_lock() else {
-            return false;
-        };
-        *out = *guard;
-        self.command_dirty.store(false, Ordering::Release);
-        true
-    }
-
-    /// Publica a telemetria mais recente de 33 DOF produzida pelo laço RT sem bloquear.
-    pub fn try_publish_telemetry(&self, feedback: &[JointFeedback; DOF_COUNT]) -> bool {
-        let Ok(mut guard) = self.latest_telemetry.try_lock() else {
-            return false;
-        };
-        *guard = *feedback;
-        true
-    }
-
-    /// Lê o último snapshot de telemetria de 33 DOF sem bloquear o laço RT.
-    pub fn try_read_telemetry(&self) -> Option<[JointFeedback; DOF_COUNT]> {
-        self.latest_telemetry.try_lock().ok().map(|g| *g)
-    }
 }
 
 /// Buffer circular estático de eventos de falha do anel (zero alocação no laço RT).
@@ -250,12 +89,15 @@ pub struct EtherCatMaster<T: RedundantRingTransport> {
     cycle_seq: u64,
     energized: bool,
     safe_stop_mode: SafeStopMode,
+    transport_kind: String,
     transport_kind_bytes: [u8; MAX_TRANSPORT_KIND_BYTES],
     transport_kind_len: u8,
     hardware_connected: bool,
     watchdog_stage: WatchdogStage,
     external_watchdog_managed: bool,
     last_ring_report: RingCycleReport,
+    last_upper_report: RingCycleReport,
+    last_lower_report: RingCycleReport,
     last_cycle_duration_ns: u64,
     max_jitter_ns: u64,
     previous_ring_health: RingHealth,
@@ -283,12 +125,12 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         hardware_connected: bool,
     ) -> Self {
         let transport_kind = transport_kind.into();
+        let (transport_kind_bytes, transport_kind_len) = encode_transport_kind(&transport_kind);
         let hardware_connected = if transport_kind.contains("simulation") {
             false
         } else {
             hardware_connected
         };
-        let (transport_kind_bytes, transport_kind_len) = encode_transport_kind(&transport_kind);
         let initial_feedback = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
         Self {
             transport,
@@ -304,6 +146,7 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             cycle_seq: 0,
             energized: false,
             safe_stop_mode: SafeStopMode::QuickStop,
+            transport_kind,
             transport_kind_bytes,
             transport_kind_len,
             hardware_connected,
@@ -320,6 +163,30 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
                 dc_offset_ns: 0,
                 upper: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::UpperBody),
                 lower: GroupRingCycleReport::initial(crate::actuators::ActuatorGroup::LowerBody),
+            },
+            last_upper_report: RingCycleReport {
+                cycle_seq: 0,
+                primary_wkc: 0,
+                secondary_wkc: 0,
+                reconciled_wkc: 0,
+                expected_wkc: UPPER_RING_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
+            },
+            last_lower_report: RingCycleReport {
+                cycle_seq: 0,
+                primary_wkc: 0,
+                secondary_wkc: 0,
+                reconciled_wkc: 0,
+                expected_wkc: LOWER_RING_WKC,
+                health: RingHealth::Healthy,
+                bidirectional_active: false,
+                dc_offset_ns: 0,
+                upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+                lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
             },
             last_cycle_duration_ns: 0,
             max_jitter_ns: 0,
@@ -381,6 +248,21 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
     /// Retorna o último relatório de ciclo do anel redundante.
     pub fn last_ring_report(&self) -> RingCycleReport {
         self.last_ring_report
+    }
+
+    /// Retorna o último relatório isolado do anel superior (`UpperBody`, 18 DOF).
+    pub fn last_upper_ring_report(&self) -> RingCycleReport {
+        self.last_upper_report
+    }
+
+    /// Retorna o último relatório isolado do anel inferior (`LowerBody`, 15 DOF).
+    pub fn last_lower_ring_report(&self) -> RingCycleReport {
+        self.last_lower_report
+    }
+
+    /// Retorna o estágio atual do watchdog hierárquico supervisionado pela barreira.
+    pub fn barrier_watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.barrier.watchdog_stage()
     }
 
     /// Restaura o watchdog para `Nominal` ao receber heartbeat válido antes de `DeEnergized`.
@@ -453,9 +335,19 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.evidence_ring.iter_events()
     }
 
-    /// Retorna o log de reconciliações de preempção da barreira.
-    pub fn reconciliation_log(&self) -> &[ReconciliationRecord] {
+    /// Retorna o log limitado de reconciliações de preempção da barreira.
+    pub fn reconciliation_log(&self) -> Vec<ReconciliationRecord> {
         self.barrier.reconciliation_log()
+    }
+
+    /// Retorna em O(1) a contagem de preempções pendentes de reconciliação.
+    pub fn pending_reconciliations(&self) -> usize {
+        self.barrier.pending_reconciliations()
+    }
+
+    /// Identificador do tipo de transporte configurado neste mestre.
+    pub fn transport_kind(&self) -> &str {
+        &self.transport_kind
     }
 
     /// Conclui a reconciliação explícita de operador após inspeção dos 33 drives.
@@ -591,12 +483,15 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             };
         }
 
-        // Troca simultânea nos dois grupos redundantes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
-        let report = self.transport.exchange_pdo_ring(
+        // Troca simultânea nos dois anéis redundantes independentes (`UpperBody` 18 DOF + `LowerBody` 15 DOF).
+        let dual_report = self.transport.exchange_dual_ring_report(
             self.cycle_seq,
             &self.rx_pdo_frame,
             &mut self.tx_pdo_frame,
         );
+        self.last_upper_report = dual_report.upper;
+        self.last_lower_report = dual_report.lower;
+        let report = dual_report.aggregate();
 
         // Decodifica telemetria nos buffers pré-alocados e valida limites térmicos/torque.
         let mut thermal_or_torque_violation: Option<SafetyViolation> = None;
@@ -709,8 +604,8 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         self.energized
     }
 
-    /// Captura o estado de telemetria de 33 DOF em estrutura `Copy` sem alocações no heap
-    /// e com leitura O(1) de `pending_reconciliations`.
+    /// Produz o estado de telemetria de tamanho fixo (`Copy`) em O(1) e com zero alocações no heap.
+    #[inline]
     pub fn rt_telemetry_state(&self) -> RtTelemetryState {
         RtTelemetryState {
             cycle_seq: self.cycle_seq,
@@ -724,11 +619,13 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
             hardware_connected: self.hardware_connected,
             watchdog_stage: self.watchdog_stage,
             ring: self.last_ring_report,
+            upper_ring: self.last_upper_report,
+            lower_ring: self.last_lower_report,
             last_cycle_duration_ns: self.last_cycle_duration_ns,
             max_jitter_ns: self.max_jitter_ns,
             joints: self.feedback,
             fault_events_recorded: self.evidence_ring.total_recorded(),
-            pending_reconciliations: self.barrier.pending_reconciliations_count(),
+            pending_reconciliations: self.barrier.pending_reconciliations(),
         }
     }
 
@@ -774,5 +671,140 @@ impl<T: RedundantRingTransport> EtherCatMaster<T> {
         }
         self.last_ring_report = report;
         let _ = self.mailbox.try_publish_telemetry(&self.feedback);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actuators::ActuatorGroup;
+    use crate::ring::{TransportMode, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn sample_state_for_gen(g: u64) -> RtTelemetryState {
+        let mut joints = core::array::from_fn(|i| JointFeedback::initial(JointId::ALL[i]));
+        for (i, j) in joints.iter_mut().enumerate() {
+            j.position_rad = (g as f32) + (i as f32) * 0.01;
+            j.torque_nm = (g % 100) as f32;
+            j.error_code = (g % 65_535) as u16;
+        }
+        let upper = GroupRingCycleReport {
+            group: ActuatorGroup::UpperBody,
+            primary_wkc: EXPECTED_UPPER_WKC,
+            secondary_wkc: EXPECTED_UPPER_WKC,
+            reconciled_wkc: EXPECTED_UPPER_WKC,
+            expected_wkc: EXPECTED_UPPER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            timed_out_ports: 0,
+        };
+        let lower = GroupRingCycleReport {
+            group: ActuatorGroup::LowerBody,
+            primary_wkc: EXPECTED_LOWER_WKC,
+            secondary_wkc: EXPECTED_LOWER_WKC,
+            reconciled_wkc: EXPECTED_LOWER_WKC,
+            expected_wkc: EXPECTED_LOWER_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            timed_out_ports: 0,
+        };
+        let ring = RingCycleReport {
+            cycle_seq: g,
+            primary_wkc: EXPECTED_RING_WKC,
+            secondary_wkc: EXPECTED_RING_WKC,
+            reconciled_wkc: EXPECTED_RING_WKC,
+            expected_wkc: EXPECTED_RING_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: g as i64,
+            upper,
+            lower,
+        };
+        let (transport_kind_bytes, transport_kind_len) =
+            encode_transport_kind("in-memory-simulation");
+        RtTelemetryState {
+            cycle_seq: g,
+            transport_mode: TransportMode::InMemorySimulation,
+            upper_dof_count: UPPER_DOF_COUNT,
+            lower_dof_count: LOWER_DOF_COUNT,
+            energized: (g & 1) == 0,
+            barrier_permitted: (g & 1) == 0,
+            transport_kind_bytes,
+            transport_kind_len,
+            hardware_connected: false,
+            watchdog_stage: match g % 4 {
+                0 => WatchdogStage::Nominal,
+                1 => WatchdogStage::ActiveStop,
+                2 => WatchdogStage::GuidedFalling,
+                _ => WatchdogStage::DeEnergized,
+            },
+            ring,
+            upper_ring: ring,
+            lower_ring: ring,
+            last_cycle_duration_ns: g * 10,
+            max_jitter_ns: g * 20,
+            joints,
+            fault_events_recorded: (g % 64) as usize,
+            pending_reconciliations: g as usize,
+        }
+    }
+
+    #[test]
+    fn telemetry_seqlock_concurrent_readers_never_observe_torn_frames() {
+        let seqlock = Arc::new(TelemetrySeqlock::new(sample_state_for_gen(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+
+        for _ in 0..4 {
+            let sl = Arc::clone(&seqlock);
+            let done_flag = Arc::clone(&done);
+            readers.push(thread::spawn(move || {
+                let mut prev_seq = 0u64;
+                let mut reads = 0u64;
+                while !done_flag.load(Ordering::Acquire) || reads < 1_000 {
+                    let st = sl.read();
+                    let g = st.cycle_seq;
+                    assert!(g >= prev_seq, "sequência regrediu: {g} < {prev_seq}");
+                    prev_seq = g;
+                    assert_eq!(st.ring.cycle_seq, g);
+                    assert_eq!(st.last_cycle_duration_ns, g * 10);
+                    assert_eq!(st.max_jitter_ns, g * 20);
+                    assert_eq!(st.pending_reconciliations, g as usize);
+                    assert_eq!(st.fault_events_recorded, (g % 64) as usize);
+                    assert_eq!(st.energized, (g & 1) == 0);
+                    assert_eq!(st.barrier_permitted, (g & 1) == 0);
+                    let expected_stage = match g % 4 {
+                        0 => WatchdogStage::Nominal,
+                        1 => WatchdogStage::ActiveStop,
+                        2 => WatchdogStage::GuidedFalling,
+                        _ => WatchdogStage::DeEnergized,
+                    };
+                    assert_eq!(st.watchdog_stage, expected_stage);
+                    for (i, j) in st.joints.iter().enumerate() {
+                        assert_eq!(j.position_rad, (g as f32) + (i as f32) * 0.01);
+                        assert_eq!(j.error_code, (g % 65_535) as u16);
+                    }
+                    reads += 1;
+                }
+                reads
+            }));
+        }
+
+        const WRITES: u64 = 15_000;
+        for g in 1..=WRITES {
+            seqlock.publish(sample_state_for_gen(g));
+        }
+        done.store(true, Ordering::Release);
+
+        for h in readers {
+            let count = h.join().expect("reader thread não deve entrar em pânico");
+            assert!(count >= 1_000);
+        }
+        assert_eq!(seqlock.read().cycle_seq, WRITES);
+        assert_eq!(seqlock.sequence(), WRITES * 2);
     }
 }

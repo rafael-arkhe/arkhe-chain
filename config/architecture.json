@@ -21,6 +21,8 @@
     "evidence/arkhe-wormgraph",
     "evidence/arkhe-evidential-daemon",
     "evidence/arkhe-memory",
+    "evidence/arkhe-spice",
+    "evidence/arkhe-spice-halo2",
     "governance/arkhe-governance",
     "governance/arkhe-rsi-verifier",
     "governance/arkhe-sdd-parser",
@@ -77,6 +79,7 @@
     "integration/arkhe-ollama",
     "integration/arkhe-bugbounty",
     "integration/arkhe-exec-adapter",
+    "integration/arkhe-ethercat-types",
     "integration/arkhe-ethercat-bus",
     "integration/arkhe-mcu-audit-adapter",
     "integration/arkhe-federation-proto",
@@ -107,7 +110,6 @@
     "p2p/crates/l1-distribution/arkhe-omninode-client",
     "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
     "p2p/crates/l1-distribution/arkhe-petals-adapter",
-    "p2p/crates/l2-provenance/arkhe-spice",
     "p2p/crates/l2-provenance/arkhe-afir",
     "p2p/crates/l2-provenance/arkhe-inference-router",
     "p2p/crates/l3-evidence/arkhe-mobile-wer",
@@ -414,6 +416,13 @@
       "path": "apps/arkhe-ask",
       "layer": "application",
       "status": "local-service",
+      "authority": false
+    },
+    {
+      "id": "arkhe-ethercat-types",
+      "path": "integration/arkhe-ethercat-types",
+      "layer": "integration",
+      "status": "active-contract",
       "authority": false
     },
     {
