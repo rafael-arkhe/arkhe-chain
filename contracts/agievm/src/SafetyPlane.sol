@@ -114,6 +114,7 @@ contract SafetyPlane is ISafetyPlane {
     address[3] private _wardens;
     bool public triumvirateConfigured;
     uint256 public recoveryNonce;
+    uint64 public wardenEpoch;
     mapping(bytes32 => RecoveryApprovalState) private _recoveryApprovals;
     mapping(bytes32 => mapping(uint64 => mapping(address => bool))) private _wardenApprovedRound;
 
