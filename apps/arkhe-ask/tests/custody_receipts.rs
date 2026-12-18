@@ -549,6 +549,7 @@ async fn supervised_batch_sealer_worker_seals_upgrades_and_drains_cleanly() {
         batch_max_size: 16,
         ots_upgrade_interval: Duration::from_millis(25),
         ots_calendars: vec![],
+        ..BatchSealerConfig::default()
     };
     let sealer = Arc::new(BatchSealer::new(
         store.clone(),

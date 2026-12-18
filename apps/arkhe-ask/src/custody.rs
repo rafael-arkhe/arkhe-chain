@@ -189,6 +189,12 @@ pub const DEFAULT_OTS_CALENDARS: &[&str] = &[
     "https://a.pool.eternitywall.com",
 ];
 
+/// Limite padrão de concorrência para atualização de compromissos OpenTimestamps.
+pub const DEFAULT_OTS_CONCURRENCY: usize = 8;
+
+/// Tempo limite padrão por requisição de atualização OpenTimestamps.
+pub const DEFAULT_OTS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Live HTTP client for public OpenTimestamps calendar servers.
 ///
 /// Strictly transmits ONLY 32-byte digests (never query, answer, or chunk text).
@@ -388,6 +394,16 @@ pub trait CustodyReceiptStore: Send + Sync {
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String>;
 
+    /// Marca um lote de recibos pendentes como selados em uma única operação em conjunto.
+    async fn mark_events_sealed_batch(
+        &self,
+        _batch_id: &str,
+        _status: ReceiptStatus,
+        _updates: &[SealedReceiptUpdate],
+    ) -> Result<u64, String> {
+        Err("mark_events_sealed_batch não implementado".into())
+    }
+
     async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String>;
 
     async fn mark_batch_anchored(
@@ -405,6 +421,8 @@ pub struct BatchSealerConfig {
     pub batch_interval: Duration,
     pub batch_max_size: usize,
     pub ots_upgrade_interval: Duration,
+    pub ots_concurrency: usize,
+    pub ots_upgrade_timeout: Duration,
     pub ots_calendars: Vec<String>,
 }
 
@@ -414,6 +432,8 @@ impl Default for BatchSealerConfig {
             batch_interval: Duration::from_secs(5),
             batch_max_size: 64,
             ots_upgrade_interval: Duration::from_secs(60),
+            ots_concurrency: DEFAULT_OTS_CONCURRENCY,
+            ots_upgrade_timeout: DEFAULT_OTS_UPGRADE_TIMEOUT,
             ots_calendars: DEFAULT_OTS_CALENDARS
                 .iter()
                 .map(|s| (*s).to_string())
@@ -446,6 +466,20 @@ impl BatchSealerConfig {
                 }
             }
         }
+        if let Ok(concurrency) = std::env::var("ARKHE_ASK_OTS_CONCURRENCY") {
+            if let Ok(parsed) = concurrency.trim().parse::<usize>() {
+                if parsed > 0 {
+                    cfg.ots_concurrency = parsed;
+                }
+            }
+        }
+        if let Ok(ms) = std::env::var("ARKHE_ASK_OTS_UPGRADE_TIMEOUT_MS") {
+            if let Ok(parsed) = ms.trim().parse::<u64>() {
+                if parsed > 0 {
+                    cfg.ots_upgrade_timeout = Duration::from_millis(parsed);
+                }
+            }
+        }
         if let Ok(raw) = std::env::var("ARKHE_ASK_OTS_CALENDARS") {
             let parsed: Vec<String> = raw
                 .split(',')
@@ -469,6 +503,8 @@ pub struct BatchSealer {
     ots_client: Option<Arc<dyn OtsCalendarClient>>,
     rekor_submitter: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     batch_max_size: usize,
+    ots_concurrency: usize,
+    ots_upgrade_timeout: Duration,
 }
 
 impl BatchSealer {
@@ -484,11 +520,25 @@ impl BatchSealer {
             ots_client,
             rekor_submitter: None,
             batch_max_size: batch_max_size.max(1),
+            ots_concurrency: DEFAULT_OTS_CONCURRENCY,
+            ots_upgrade_timeout: DEFAULT_OTS_UPGRADE_TIMEOUT,
         }
     }
 
     pub fn with_rekor_submitter(mut self, rekor: Arc<dyn arkhe_chain::RekorSubmitter>) -> Self {
         self.rekor_submitter = Some(rekor);
+        self
+    }
+
+    /// Define o limite máximo de consultas OTS simultâneas durante a atualização de lotes.
+    pub fn with_ots_concurrency(mut self, concurrency: usize) -> Self {
+        self.ots_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Define o tempo limite por requisição de atualização a um calendário OTS.
+    pub fn with_ots_upgrade_timeout(mut self, timeout: Duration) -> Self {
+        self.ots_upgrade_timeout = timeout;
         self
     }
 

@@ -3224,6 +3224,50 @@ impl ProofJournal for PgProofJournal {
     }
 }
 
+/// Consulta SQL em lote para marcar recibos pendentes como selados em uma única instrução.
+pub const MARK_EVENTS_SEALED_BATCH_SQL: &str = "UPDATE ask_custody_receipts AS r \
+     SET status = $1, \
+         batch_id = $2, \
+         envelope = u.envelope, \
+         leaf_index = u.leaf_index, \
+         leaf_count = u.leaf_count, \
+         mmr_inclusion_steps = u.mmr_inclusion_steps, \
+         sealed_at = now() \
+     FROM UNNEST( \
+         $3::text[], \
+         $4::jsonb[], \
+         $5::bigint[], \
+         $6::bigint[], \
+         $7::jsonb[] \
+     ) AS u(receipt_id, envelope, leaf_index, leaf_count, mmr_inclusion_steps) \
+     WHERE r.receipt_id = u.receipt_id \
+       AND r.status = 'pending'";
+
+/// Contrato de execução SQL para persistência em lote de recibos selados.
+#[async_trait]
+pub trait SealedBatchSqlExecutor: Send {
+    async fn execute_insert_batch(
+        &mut self,
+        sql: &str,
+        batch: &crate::custody::CustodyBatchRecord,
+        checkpoint_json: serde_json::Value,
+        rekor_json: Option<serde_json::Value>,
+    ) -> Result<(), String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_mark_events_sealed_batch(
+        &mut self,
+        sql: &str,
+        batch_id: &str,
+        status: crate::custody::ReceiptStatus,
+        receipt_ids: &[String],
+        envelopes: &[serde_json::Value],
+        leaf_indices: &[i64],
+        leaf_counts: &[i64],
+        mmr_inclusion_steps: &[serde_json::Value],
+    ) -> Result<u64, String>;
+}
+
 #[async_trait]
 impl crate::custody::CustodyReceiptStore for PgProofJournal {
     async fn get_receipt(
