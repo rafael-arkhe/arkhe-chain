@@ -64,6 +64,23 @@ Este documento consolida os critérios verificáveis para fechar os portões ext
 
 ---
 
+## `acal_epistemic_qualification` — Qualificação Epistêmica ACAL (Disciplina `τ` e Ablação)
+
+**Referências canônicas:**
+- Schema de evidência do ledger: [`schemas/release-evidence/acal-epistemic-qualification.v1.schema.json`](../schemas/release-evidence/acal-epistemic-qualification.v1.schema.json)
+- Contrato de benchmark ACAL (`acal-bench/v1`): [`cognition/arkhe-agent/src/lib.rs`](../cognition/arkhe-agent/src/lib.rs)
+- Worker de avaliação de ablação ACAL: [`cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs`](../cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs)
+- Verificador offline do ledger de release: [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py)
+
+**Checklist de fechamento (`Commercial GA`):**
+- [ ] Pacote assinado (`arkhe-evidence-acal-epistemic-qualification/v1`, com `authority: false` e `synthetic: false`) ingerido em `evidence/release-ledger/acal/` e aprovado offline por `scripts/verify_release_evidence.py`.
+- [ ] Disciplina epistêmica `τ` respeitada: `tau_label` e `criteria_tau_label` nunca utilizam `HIPÓTESE` (rejeição anti-`HIPÓTESE` em modo fail-closed); simulações determinísticas em memória usam `DERIVADO`, e o rótulo `CONFIRMADO` exige obrigatoriamente `runtime_hardware_attested: true` e `runtime_attestation_sha256` válido (SHA-256 de 64 caracteres hexadecimais).
+- [ ] Evidência reproduzível de ablação `acal-bench/v1` cobrindo ambos os protocolos (`gwt_hot` e `attention_schema`) e todos os quatro hooks de lesão (`lesion_metacognition`, `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`).
+- [ ] Separação estatística multi-seed verificada com `seed_count >= 20` e `welch_p_value_upper_bound < 0.05`, acompanhada de digest `ablation_report_sha256`.
+- [ ] Controle negativo no-op rejeitado (`noop_negative_control_rejected: true`), isolamento de autoavaliação confirmado (`self_eval_isolation_verified: true`) e ausência de métricas IIT `Φ` ou alegações fenomenais confirmada (`phenomenal_or_phi_claims_absent: true`).
+
+---
+
 ## Verificação Automatizada de Manifesto e Drift
 
 Execute na raiz do repositório para emitir o manifesto determinístico, sincronizar o resumo automático em `docs/STATUS.md` e validar o alinhamento entre código, evidências externas, [`packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md`](../packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md) (6 aprovações operacionais), workflows Windows assinados/atestados e `docs/STATUS.md`:
