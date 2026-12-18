@@ -185,7 +185,11 @@ class MetacognitiveGate:
             raise ValueError("rollback_manager must not be None.")
         if trajectory_evaluator is None:
             raise ValueError("trajectory_evaluator must not be None.")
-        if isinstance(active_epoch_id, bool) or not isinstance(active_epoch_id, int) or active_epoch_id < 0:
+        if (
+            isinstance(active_epoch_id, bool)
+            or not isinstance(active_epoch_id, int)
+            or active_epoch_id < 0
+        ):
             raise ValueError(f"active_epoch_id must be non-negative int, got {active_epoch_id!r}.")
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
@@ -322,9 +326,7 @@ class MetacognitiveGate:
 
         if commit_stage and self.require_authority_token:
             if authority_token is None:
-                err = (
-                    "authority_token_missing: AuthorityToken is mandatory in production profile."
-                )
+                err = "authority_token_missing: AuthorityToken is mandatory in production profile."
                 return (
                     GateDecision(
                         allowed=False,

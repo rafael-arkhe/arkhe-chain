@@ -224,6 +224,7 @@ def test_orchestrator_recalls_wormgraph_and_routes_actions_to_action_gate() -> N
         episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
         htn_registry=_build_wormgraph_htn_registry(),
+        require_authority_token=False,
     )
 
     # Ciclo 1: sem memória ancorada ainda -> método padrão -> ActionGate aprova e emite recibo.
@@ -296,6 +297,7 @@ def test_orchestrator_fail_closed_on_wormgraph_error_and_action_gate_rejection()
         episodic_memory=episodic_adapter,
         action_gate_client=action_gate,
         htn_registry=_build_wormgraph_htn_registry(),
+        require_authority_token=False,
     )
     w1_before = cycle.projector.W1.copy()
     alpha_before = cycle.meta.alpha
@@ -343,6 +345,7 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
         identity="gate-order-ok",
         body=body_ok,
         action_gate_client=ActionGateClient(executor=_ordered_exec),
+        require_authority_token=False,
     )
     ok_res = cycle_ok.step(NOMINAL_TELEMETRY, external_goal="ALIGNMENT")
     assert ok_res["halted"] is False
@@ -369,6 +372,7 @@ def test_action_gate_executes_before_ethercat_bridge_and_rolls_back_on_rejection
         identity="gate-order-rej",
         body=body_rej,
         action_gate_client=ActionGateClient(executor=sim_rej.execute),
+        require_authority_token=False,
     )
     # Prime previous_latent so decide(mutate=True) would mutate curiosity.fast.T if not rolled back
     cycle_rej._previous_latent = np.zeros(cycle_rej.projector.state_dim, dtype=float)
