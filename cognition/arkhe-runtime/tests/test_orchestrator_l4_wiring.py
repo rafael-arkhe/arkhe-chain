@@ -171,6 +171,10 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
     import sys
     import types
 
+    import pytest
+
+    valid_pubkey = "a" * 64
+
     class _FakeState:
         accumulator_hash_hex = "a" * 64
         winding_index = 7
@@ -193,35 +197,33 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
     fake_mod = types.ModuleType("arkhe_ann_py")
     fake_mod.ConvergenceBounds = _FakeBounds
 
-    def _verify(bundle_json):
-        calls.append(("default", bundle_json, None))
+    def _verify_with_policy(bundle_json, trusted_pubkeys, *, policy_ceiling=None):
+        calls.append((bundle_json, list(trusted_pubkeys), policy_ceiling))
         return _FakeState()
 
-    def _verify_with_bounds(bundle_json, bounds):
-        calls.append(("bounds", bundle_json, bounds))
-        return _FakeState()
-
-    fake_mod.verify_rsi_evidence_bundle = _verify
-    fake_mod.verify_rsi_evidence_bundle_with_bounds = _verify_with_bounds
+    fake_mod.verify_rsi_evidence_bundle_with_policy = _verify_with_policy
     monkeypatch.setitem(sys.modules, "arkhe_ann_py", fake_mod)
 
     resp = handle_request(
         {
             "op": "verify_rsi_evidence",
             "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
+            "trusted_pubkeys": [valid_pubkey],
         }
     )
     assert resp["verified"] is True
     assert resp["accumulator_hash"] == "a" * 64
     assert resp["winding_index"] == 7
     assert resp["invariant_roots_count"] == 2
-    assert calls[0][0] == "default"
+    assert calls[0][1] == [valid_pubkey]
+    assert calls[0][2] is None
 
-    resp_bounds = handle_request(
+    resp_ceiling = handle_request(
         {
             "op": "verify_rsi_evidence",
             "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
-            "bounds": {
+            "trusted_pubkeys": [valid_pubkey],
+            "policy_ceiling": {
                 "max_weight_norm_fp": 1000,
                 "max_loss_delta_fp": 50,
                 "min_entropy_fp": 0,
@@ -229,9 +231,86 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
             },
         }
     )
-    assert resp_bounds["verified"] is True
-    assert calls[1][0] == "bounds"
+    assert resp_ceiling["verified"] is True
+    assert calls[1][1] == [valid_pubkey]
+    assert isinstance(calls[1][2], _FakeBounds)
     assert calls[1][2].max_weight_norm_fp == 1000
+    assert calls[1][2].max_loss_delta_fp == 50
+
+    for bad_payload in (
+        {"op": "verify_rsi_evidence", "bundle": {"steps": []}},
+        {"op": "verify_rsi_evidence", "bundle": {"steps": []}, "trusted_pubkeys": []},
+        {"op": "verify_rsi_evidence", "bundle": {"steps": []}, "trusted_pubkeys": ["   "]},
+        {"op": "verify_rsi_evidence", "bundle": {"steps": []}, "trusted_pubkeys": ["A" * 64]},
+        {"op": "verify_rsi_evidence", "bundle": {"steps": []}, "trusted_pubkeys": ["not-hex"]},
+        {
+            "op": "verify_rsi_evidence",
+            "bundle": {"steps": []},
+            "trusted_pubkeys": [valid_pubkey],
+            "bounds": {
+                "max_weight_norm_fp": 1000,
+                "max_loss_delta_fp": 50,
+                "min_entropy_fp": 0,
+                "max_entropy_fp": 2000,
+            },
+        },
+    ):
+        with pytest.raises(ValueError):
+            handle_request(bad_payload)
+
+
+def test_bridge_worker_verify_rsi_evidence_real_arkhe_ann_py_fixture():
+    import json
+    from pathlib import Path
+
+    import pytest
+
+    arkhe_ann_py = pytest.importorskip("arkhe_ann_py")
+    fixture_path = (
+        Path(__file__).resolve().parents[3]
+        / "p2p"
+        / "tests"
+        / "fixtures"
+        / "rsi_step_delta_v3_3_sharp.json"
+    )
+    bundle = json.loads(fixture_path.read_text(encoding="utf-8"))
+    trusted_pubkey = bundle["nostr_event"]["pubkey"]
+
+    resp = handle_request(
+        {
+            "op": "verify_rsi_evidence",
+            "bundle": bundle,
+            "trusted_pubkeys": [trusted_pubkey],
+        }
+    )
+    assert resp["verified"] is True
+    assert resp["accumulator_hash"] == bundle["final_accumulator_hash"]
+    assert resp["winding_index"] == 6
+    assert resp["invariant_roots_count"] == 6
+
+    with pytest.raises(arkhe_ann_py.AnnVerificationError, match="untrusted_nostr_pubkey"):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": bundle,
+                "trusted_pubkeys": ["00" * 32],
+            }
+        )
+
+    with pytest.raises(arkhe_ann_py.ConvergenceViolationError):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": bundle,
+                "trusted_pubkeys": [trusted_pubkey],
+                "policy_ceiling": {
+                    "max_weight_norm_fp": 10 * arkhe_ann_py.FIXED_POINT_SCALE,
+                    "max_loss_delta_fp": 100_000,
+                    "min_entropy_fp": 0,
+                    "max_entropy_fp": 100 * arkhe_ann_py.FIXED_POINT_SCALE,
+                },
+            }
+        )
 
 
 def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatch):
@@ -240,11 +319,12 @@ def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatc
     import pytest
 
     monkeypatch.setitem(sys.modules, "arkhe_ann_py", None)
-    with pytest.raises(RuntimeError, match="arkhe-ann-py"):
+    with pytest.raises(RuntimeError, match="p2p/crates/l4-governance/arkhe-ann-py"):
         handle_request(
             {
                 "op": "verify_rsi_evidence",
                 "bundle": {"steps": []},
+                "trusted_pubkeys": ["a" * 64],
             }
         )
 
