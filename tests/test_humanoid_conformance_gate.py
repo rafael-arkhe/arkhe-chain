@@ -719,7 +719,7 @@ class Wave1ReleaseBlockersTests(unittest.TestCase):
         if not _HAS_ARKHE_RUNTIME_GATE:
             if _is_ci_environment():
                 self.fail(
-                    "arkhe_native (PyO3) obrigatório em CI para validar MG-6, "
+                    "FAIL_CLOSED: arkhe_native (PyO3) obrigatório em CI para validar MG-6, "
                     "mas não está instalado neste ambiente"
                 )
             self.skipTest("arkhe_native (PyO3) não instalado neste ambiente")
