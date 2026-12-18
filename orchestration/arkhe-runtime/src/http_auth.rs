@@ -21,6 +21,31 @@ use subtle::ConstantTimeEq;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
+    pub scopes: Vec<String>,
+    pub issuer: String,
+    pub jti: String,
+}
+
+impl AuthenticatedActor {
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        self.scopes.iter().any(|scope| scope == required_scope)
+    }
+
+    pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
+        if !self.has_scope(required_scope) {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "INSUFFICIENT_SCOPE",
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field(
+                "required_scope",
+                serde_json::Value::String(required_scope.to_string()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Política de autenticação HTTP aplicada pelo middleware Axum.
@@ -121,14 +146,21 @@ pub fn authenticate_headers(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
+            scopes,
+            issuer: claims.iss,
+            jti: claims.jti,
         });
     }
 
     if config.allow_static_dev_token && verify_bearer_token(headers, &config.static_token) {
         return Ok(AuthenticatedActor {
             actor: config.static_actor.clone(),
+            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            issuer: "static-dev-token".into(),
+            jti: "static-dev".into(),
         });
     }
 

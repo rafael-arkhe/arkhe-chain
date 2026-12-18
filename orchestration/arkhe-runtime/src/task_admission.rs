@@ -383,6 +383,7 @@ where
 {
     let e = &state.endpoint;
     let locale = resolve_locale(&headers);
+    auth.require_scope("work:submit", locale)?;
 
     let target = digest(&report.target).ok_or_else(|| {
         HttpApiError::new(
