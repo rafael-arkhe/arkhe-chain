@@ -5,6 +5,7 @@ use arkhe_kernel::{
 };
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
+    calibration::CalibrationProjectionService,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
@@ -244,17 +245,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|b| !b.is_empty());
     let federation = FederationConfig::from_env(&tenant_id)
         .map_err(std::io::Error::other)?
-        .map(FederationCoordinator::try_new)
+        .map(|cfg| FederationCoordinator::try_new_production(cfg, None))
         .transpose()
-        .map_err(std::io::Error::other)?
-        .map(Arc::new);
-    if federation.is_some() {
+        .map_err(std::io::Error::other)?;
+    let (quarantine_shutdown_tx, quarantine_shutdown_rx) = tokio::sync::watch::channel(false);
+    let quarantine_server = if let Some(ref coord) = federation {
+        let prewarm = coord.prewarm_hub_clients().await;
+        let spawned = coord
+            .spawn_quarantine_grpc_server(quarantine_shutdown_rx)
+            .await
+            .map_err(std::io::Error::other)?;
+        if let Some((q_addr, _)) = &spawned {
+            tracing::info!(
+                tenant = %tenant_id,
+                quarantine_listen = %q_addr,
+                "FederationQuarantineServiceServer mTLS listening"
+            );
+        }
         tracing::info!(
             tenant = %tenant_id,
-            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+            audit_path = ?coord.config().correlated_audit_path,
+            total_endpoints = prewarm.total_endpoints,
+            warmed_endpoints = prewarm.warmed_endpoints,
+            failed_endpoints = prewarm.failed_endpoints.len(),
+            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit and FleetEmergentEffectAggregator"
         );
-    }
-    let state = Arc::new(LiveState {
+        spawned
+    } else {
+        None
+    };
+    let calibration_service = Arc::new(
+        CalibrationProjectionService::new(
+            store.clone(),
+            arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+        )
+        .map_err(std::io::Error::other)?,
+    );
+    let state = LiveState {
         runtime: Runtime { gate },
         store,
         policy,
@@ -270,8 +297,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        calibration: None,
+        cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
-    });
+    }
+    .into_shared_with_cognition(calibration_service);
     let app = build_router(state).merge(control_plane_routes);
 
     let app = match build_ap2_role_router_from_env(&api_token_for_mount)
@@ -359,6 +390,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await;
+    let _ = quarantine_shutdown_tx.send(true);
+    if let Some((_, mut q_handle)) = quarantine_server {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut q_handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("quarantine gRPC server did not exit within timeout; aborting");
+            q_handle.abort();
+            let _ = q_handle.await;
+        }
+    }
     shutdown_mounted_gateways(
         #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
         mirror_worker,

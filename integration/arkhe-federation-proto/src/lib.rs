@@ -8,11 +8,12 @@
 #![deny(unsafe_code)]
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-    time::Duration,
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
 };
+use std::time::Duration;
 use thiserror::Error;
 use tonic::transport::{
     Certificate, Channel, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig,
@@ -704,12 +705,12 @@ pub fn verify_commit_certificate(
             kind: "CommitCertificate",
         });
     }
-    let commit_clock = cert
-        .commit_clock
-        .as_ref()
-        .ok_or(ContractError::NonMonotonicLogicalClock(
-            "missing commit_clock in CommitCertificate",
-        ))?;
+    let commit_clock =
+        cert.commit_clock
+            .as_ref()
+            .ok_or(ContractError::NonMonotonicLogicalClock(
+                "missing commit_clock in CommitCertificate",
+            ))?;
 
     let mut seen_signers: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
     let mut valid_votes: u32 = 0;
@@ -732,27 +733,25 @@ pub fn verify_commit_certificate(
         if !vote.approved || vote.verdict_code != AgiVerdictCode::Ok as i32 {
             continue;
         }
-        let vote_clock = vote
-            .logical_clock
-            .as_ref()
-            .ok_or(ContractError::NonMonotonicLogicalClock(
-                "missing logical_clock in PrepareVote",
-            ))?;
+        let vote_clock =
+            vote.logical_clock
+                .as_ref()
+                .ok_or(ContractError::NonMonotonicLogicalClock(
+                    "missing logical_clock in PrepareVote",
+                ))?;
         if !logical_clock_le(vote_clock, commit_clock) {
             return Err(ContractError::NonMonotonicLogicalClock(
                 "vote.logical_clock > commit_clock",
             ));
         }
 
-        let key_bytes: [u8; 32] =
-            vote.signer_public_key
-                .as_slice()
-                .try_into()
-                .map_err(|_| ContractError::InvalidLength {
-                    field: "signer_public_key",
-                    expected: 32,
-                    actual: vote.signer_public_key.len(),
-                })?;
+        let key_bytes: [u8; 32] = vote.signer_public_key.as_slice().try_into().map_err(|_| {
+            ContractError::InvalidLength {
+                field: "signer_public_key",
+                expected: 32,
+                actual: vote.signer_public_key.len(),
+            }
+        })?;
         let Some(pinned_key) = trusted_verifiers.iter().find(|k| k.to_bytes() == key_bytes) else {
             return Err(ContractError::UntrustedSigner {
                 kind: "PrepareVote",
@@ -1125,6 +1124,107 @@ impl MtlsMaterials {
     }
 }
 
+/// Especificação canônica de um endpoint gRPC mTLS de hub regional.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HubEndpointSpec {
+    /// URL `https://` do serviço gRPC do hub regional.
+    pub url: String,
+    /// Domínio TLS esperado no certificado do servidor do hub.
+    pub server_domain: String,
+}
+
+impl HubEndpointSpec {
+    /// Constrói uma especificação de endpoint mTLS para o pool persistente.
+    #[must_use]
+    pub fn new(url: impl Into<String>, server_domain: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            server_domain: server_domain.into(),
+        }
+    }
+}
+
+/// Parâmetros de transporte e HTTP/2 keep-alive para canais mTLS persistentes de hubs.
+#[derive(Debug, Clone, Copy)]
+pub struct HubChannelConfig {
+    /// Timeout padrão para conexão e chamadas RPC.
+    pub rpc_timeout: Duration,
+    /// Intervalo de pings HTTP/2 keep-alive em conexões persistentes.
+    pub http2_keep_alive_interval: Duration,
+    /// Timeout máximo de resposta para pings HTTP/2 keep-alive.
+    pub keep_alive_timeout: Duration,
+    /// Mantém pings HTTP/2 ativos mesmo quando o canal está ocioso.
+    pub keep_alive_while_idle: bool,
+    /// Intervalo opcional de TCP keep-alive no socket subjacente.
+    pub tcp_keepalive: Option<Duration>,
+}
+
+impl HubChannelConfig {
+    /// Cria configuração de canal persistente com `rpc_timeout` customizado e keep-alive HTTP/2 habilitado.
+    #[must_use]
+    pub fn with_rpc_timeout(rpc_timeout: Duration) -> Self {
+        Self {
+            rpc_timeout,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for HubChannelConfig {
+    fn default() -> Self {
+        Self {
+            rpc_timeout: DEFAULT_RPC_TIMEOUT,
+            http2_keep_alive_interval: Duration::from_secs(30),
+            keep_alive_timeout: Duration::from_secs(10),
+            keep_alive_while_idle: true,
+            tcp_keepalive: Some(Duration::from_secs(30)),
+        }
+    }
+}
+
+/// Conecta um [`Channel`] gRPC com mTLS obrigatório, HTTP/2 keep-alive e timeouts estritos em modo fail-closed.
+pub async fn connect_mtls_channel_with_config(
+    endpoint_url: &str,
+    server_domain: &str,
+    materials: &MtlsMaterials,
+    config: &HubChannelConfig,
+) -> Result<Channel, ContractError> {
+    if !endpoint_url.starts_with("https://") {
+        return Err(ContractError::Transport(format!(
+            "fail-closed: federation endpoint must use https:// (mTLS), got '{endpoint_url}'"
+        )));
+    }
+    if config.rpc_timeout.is_zero() {
+        return Err(ContractError::Transport(
+            "fail-closed: federation timeout must be non-zero".into(),
+        ));
+    }
+    if materials.ca_cert_pem.is_empty()
+        || materials.cert_pem.is_empty()
+        || materials.key_pem.is_empty()
+    {
+        return Err(ContractError::Transport(
+            "fail-closed: mTLS materials (ca_cert_pem, cert_pem, key_pem) must be non-empty".into(),
+        ));
+    }
+    let mut endpoint = Endpoint::from_shared(endpoint_url.to_string())
+        .map_err(|e| ContractError::Transport(e.to_string()))?
+        .tls_config(materials.client_tls_config(server_domain))
+        .map_err(|e| ContractError::Transport(e.to_string()))?
+        .connect_timeout(config.rpc_timeout)
+        .timeout(config.rpc_timeout)
+        .http2_keep_alive_interval(config.http2_keep_alive_interval)
+        .keep_alive_timeout(config.keep_alive_timeout)
+        .keep_alive_while_idle(config.keep_alive_while_idle);
+    if let Some(tcp_ka) = config.tcp_keepalive {
+        endpoint = endpoint.tcp_keepalive(Some(tcp_ka));
+    }
+    endpoint
+        .connect()
+        .await
+        .map_err(|e| ContractError::Transport(e.to_string()))
+}
+
 /// Conecta um [`Channel`] gRPC com mTLS obrigatório e timeouts estritos em modo fail-closed.
 pub async fn connect_mtls_channel(
     endpoint_url: &str,
@@ -1132,26 +1232,196 @@ pub async fn connect_mtls_channel(
     materials: &MtlsMaterials,
     timeout: Duration,
 ) -> Result<Channel, ContractError> {
-    if !endpoint_url.starts_with("https://") {
-        return Err(ContractError::Transport(format!(
-            "fail-closed: federation endpoint must use https:// (mTLS), got '{endpoint_url}'"
-        )));
+    let config = HubChannelConfig::with_rpc_timeout(timeout);
+    connect_mtls_channel_with_config(endpoint_url, server_domain, materials, &config).await
+}
+
+/// Registro de clientes gRPC persistentes com pré-aquecimento mTLS e rotação atômica de certificados.
+#[tonic::async_trait]
+pub trait HubClientRegistry: Send + Sync {
+    /// Pré-aquece canais mTLS persistentes para todos os endpoints fornecidos.
+    async fn prewarm(
+        &self,
+        endpoints: &[HubEndpointSpec],
+    ) -> Vec<(HubEndpointSpec, Result<(), ContractError>)>;
+
+    /// Obtém um [`Channel`] persistente já aquecido para o endpoint, conectando sob demanda caso ausente.
+    async fn get_channel(&self, endpoint: &HubEndpointSpec) -> Result<Channel, ContractError>;
+
+    /// Rotaciona atomicamente os [`MtlsMaterials`] e reconstrói os canais persistentes registrados,
+    /// permitindo drenagem limpa das requisições em voo nos canais antigos.
+    async fn refresh_materials(&self, new_materials: MtlsMaterials)
+        -> Result<usize, ContractError>;
+
+    /// Retorna a quantidade atual de canais persistentes em cache.
+    fn cached_channel_count(&self) -> usize;
+
+    /// Retorna a geração atual dos materiais mTLS após rotações atômicas.
+    fn materials_generation(&self) -> u64;
+
+    /// Retorna o total acumulado de handshakes TCP/mTLS executados por este registro.
+    fn handshake_count(&self) -> u64;
+}
+
+/// Implementação padrão de [`HubClientRegistry`] com cache em memória, keep-alive HTTP/2
+/// e troca atômica de mapa de canais na rotação de certificados mTLS.
+pub struct PersistentHubClientRegistry {
+    materials: RwLock<MtlsMaterials>,
+    channels: RwLock<HashMap<HubEndpointSpec, Channel>>,
+    registered_endpoints: RwLock<HashSet<HubEndpointSpec>>,
+    config: HubChannelConfig,
+    generation: AtomicU64,
+    handshakes: AtomicU64,
+}
+
+impl PersistentHubClientRegistry {
+    /// Cria um registro de canais mTLS persistentes sem abrir conexões síncronas no construtor.
+    #[must_use]
+    pub fn new(materials: MtlsMaterials, config: HubChannelConfig) -> Self {
+        Self {
+            materials: RwLock::new(materials),
+            channels: RwLock::new(HashMap::new()),
+            registered_endpoints: RwLock::new(HashSet::new()),
+            config,
+            generation: AtomicU64::new(0),
+            handshakes: AtomicU64::new(0),
+        }
     }
-    if timeout.is_zero() {
-        return Err(ContractError::Transport(
-            "fail-closed: federation timeout must be non-zero".into(),
-        ));
+
+    fn current_materials(&self) -> Result<MtlsMaterials, ContractError> {
+        self.materials
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| ContractError::Transport("mTLS materials lock poisoned".into()))
     }
-    let endpoint = Endpoint::from_shared(endpoint_url.to_string())
-        .map_err(|e| ContractError::Transport(e.to_string()))?
-        .tls_config(materials.client_tls_config(server_domain))
-        .map_err(|e| ContractError::Transport(e.to_string()))?
-        .connect_timeout(timeout)
-        .timeout(timeout);
-    endpoint
-        .connect()
-        .await
-        .map_err(|e| ContractError::Transport(e.to_string()))
+
+    fn record_endpoint(&self, endpoint: &HubEndpointSpec) {
+        if let Ok(mut guard) = self.registered_endpoints.write() {
+            guard.insert(endpoint.clone());
+        }
+    }
+
+    async fn connect_fresh(
+        &self,
+        endpoint: &HubEndpointSpec,
+        materials: &MtlsMaterials,
+    ) -> Result<Channel, ContractError> {
+        let ch = connect_mtls_channel_with_config(
+            &endpoint.url,
+            &endpoint.server_domain,
+            materials,
+            &self.config,
+        )
+        .await?;
+        self.handshakes.fetch_add(1, Ordering::AcqRel);
+        Ok(ch)
+    }
+}
+
+#[tonic::async_trait]
+impl HubClientRegistry for PersistentHubClientRegistry {
+    async fn prewarm(
+        &self,
+        endpoints: &[HubEndpointSpec],
+    ) -> Vec<(HubEndpointSpec, Result<(), ContractError>)> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for ep in endpoints {
+            if seen.insert(ep.clone()) {
+                self.record_endpoint(ep);
+                unique.push(ep.clone());
+            }
+        }
+
+        let mut results = Vec::with_capacity(unique.len());
+        for ep in unique {
+            let res = self.get_channel(&ep).await.map(|_| ());
+            results.push((ep, res));
+        }
+        results
+    }
+
+    async fn get_channel(&self, endpoint: &HubEndpointSpec) -> Result<Channel, ContractError> {
+        self.record_endpoint(endpoint);
+        if let Ok(guard) = self.channels.read() {
+            if let Some(ch) = guard.get(endpoint) {
+                return Ok(ch.clone());
+            }
+        }
+
+        let materials = self.current_materials()?;
+        let fresh = self.connect_fresh(endpoint, &materials).await?;
+        let mut guard = self
+            .channels
+            .write()
+            .map_err(|_| ContractError::Transport("hub channel cache lock poisoned".into()))?;
+        let entry = guard.entry(endpoint.clone()).or_insert_with(|| fresh);
+        Ok(entry.clone())
+    }
+
+    async fn refresh_materials(
+        &self,
+        new_materials: MtlsMaterials,
+    ) -> Result<usize, ContractError> {
+        if new_materials.ca_cert_pem.is_empty()
+            || new_materials.cert_pem.is_empty()
+            || new_materials.key_pem.is_empty()
+        {
+            return Err(ContractError::Transport(
+                "fail-closed: rotated mTLS materials must be non-empty".into(),
+            ));
+        }
+
+        {
+            let mut mat_guard = self
+                .materials
+                .write()
+                .map_err(|_| ContractError::Transport("mTLS materials lock poisoned".into()))?;
+            *mat_guard = new_materials.clone();
+        }
+
+        let endpoints: Vec<HubEndpointSpec> = {
+            let mut set = HashSet::new();
+            if let Ok(reg) = self.registered_endpoints.read() {
+                set.extend(reg.iter().cloned());
+            }
+            if let Ok(ch) = self.channels.read() {
+                set.extend(ch.keys().cloned());
+            }
+            set.into_iter().collect()
+        };
+
+        let mut rebuilt = HashMap::with_capacity(endpoints.len());
+        for ep in endpoints {
+            if let Ok(ch) = self.connect_fresh(&ep, &new_materials).await {
+                rebuilt.insert(ep, ch);
+            }
+        }
+        let rebuilt_count = rebuilt.len();
+
+        // Troca atômica do mapa de canais: requisições em voo que já clonaram canais antigos
+        // drenam normalmente enquanto novas requisições passam a usar os canais rotacionados.
+        let mut guard = self
+            .channels
+            .write()
+            .map_err(|_| ContractError::Transport("hub channel cache lock poisoned".into()))?;
+        *guard = rebuilt;
+        drop(guard);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(rebuilt_count)
+    }
+
+    fn cached_channel_count(&self) -> usize {
+        self.channels.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn materials_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn handshake_count(&self) -> u64 {
+        self.handshakes.load(Ordering::Acquire)
+    }
 }
 
 /// Pool fail-closed de canais gRPC HTTP/2 sobre mTLS indexado por `(endpoint_url, server_domain)`.
@@ -1679,6 +1949,28 @@ mod tests {
             verify_correlated_audit_record(&audit, &k_hub.verifying_key()).unwrap(),
             d_aud
         );
+    }
+
+    #[test]
+    fn hub_client_registry_contract_validates_defaults_and_generation() {
+        let materials = MtlsMaterials {
+            ca_cert_pem: b"ca".to_vec(),
+            cert_pem: b"cert".to_vec(),
+            key_pem: b"key".to_vec(),
+        };
+        let cfg = HubChannelConfig::default();
+        assert!(!cfg.rpc_timeout.is_zero());
+        assert!(cfg.keep_alive_while_idle);
+        assert!(!cfg.http2_keep_alive_interval.is_zero());
+
+        let registry = PersistentHubClientRegistry::new(materials, cfg);
+        assert_eq!(registry.cached_channel_count(), 0);
+        assert_eq!(registry.materials_generation(), 0);
+        assert_eq!(registry.handshake_count(), 0);
+
+        let ep = HubEndpointSpec::new("https://127.0.0.1:50051", "hub.arkhe.local");
+        assert_eq!(ep.url, "https://127.0.0.1:50051");
+        assert_eq!(ep.server_domain, "hub.arkhe.local");
     }
 
     #[test]

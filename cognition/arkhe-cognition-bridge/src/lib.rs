@@ -327,6 +327,8 @@ pub enum BridgeError {
     WorkerFailed(String),
     #[error("python cognition worker returned invalid response: {0}")]
     InvalidResponse(String),
+    #[error("telemetria IPC ACAL inválida (fail-closed): {0}")]
+    AcalSchema(#[from] AcalSchemaError),
     #[error("sidecar Unix socket transport failed: {0}")]
     SidecarTransport(String),
     #[error("sidecar circuit breaker open (cooldown remaining: {remaining:?})")]
@@ -630,8 +632,7 @@ impl PythonCognitionBridge {
         }
 
         if let Some(ref acal) = parsed.acal_telemetry {
-            acal.validate()
-                .map_err(|err| BridgeError::InvalidResponse(err.to_string()))?;
+            acal.validate()?;
         }
 
         let proposal = build_proposal(
@@ -743,6 +744,41 @@ impl PythonCognitionBridge {
         self.propose_or_fallback_with_lesion(intent, telemetry, None)
     }
 
+    /// Variant of [`Self::propose_or_fallback`] that propagates [`AcalSchemaError`]
+    /// fail-closed instead of masking malformed or unattested ACAL IPC telemetry behind
+    /// a deterministic fallback.
+    pub fn propose_or_fallback_checked(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), AcalSchemaError> {
+        match self.propose_with_lesion(intent, telemetry, acal_lesion) {
+            Ok(result) => Ok(result),
+            Err(BridgeError::AcalSchema(err)) => Err(err),
+            Err(err) => {
+                let proposal = build_proposal(
+                    telemetry.deterministic_anchor().to_string(),
+                    telemetry.deterministic_fallback_action().to_string(),
+                    if telemetry.deterministic_anchor() == "CRITICAL_STRESS" {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    "VIABILITY".to_string(),
+                    0.0,
+                    1,
+                    true,
+                    Some(err.to_string()),
+                    Vec::new(),
+                    None,
+                );
+                let record = build_record(intent, &proposal);
+                Ok((proposal, record))
+            }
+        }
+    }
+
     /// Variant of [`Self::propose_or_fallback`] forwarding an explicit read-only ACAL
     /// lesion mode to the isolated Python worker.
     pub fn propose_or_fallback_with_lesion(
@@ -827,6 +863,7 @@ fn build_record(intent: &WorkIntent, proposal: &CognitiveProposal) -> WorkerExec
         confidence_bps: None,
         uncertainty_note: Some(note.into()),
         execution_id: format!("cognition-bridge:{}", proposal.proposal_digest.to_hex()),
+        formal_invariant_proof: None,
     }
 }
 

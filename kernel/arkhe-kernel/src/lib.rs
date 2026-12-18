@@ -2961,6 +2961,7 @@ mod agi_gate_containment_tests {
             confidence_bps: Some(9500),
             uncertainty_note: None,
             execution_id: "exec-1".into(),
+            formal_invariant_proof: None,
         };
         let policy = PolicyBinding {
             policy_id: "pol-1".into(),
@@ -3084,6 +3085,7 @@ mod agi_gate_containment_tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-missing-conf".into(),
+            formal_invariant_proof: None,
         };
 
         let rejected = gate.authorize(&intent, Some(&worker), &policy);
@@ -3221,6 +3223,7 @@ mod agi_gate_containment_tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "lean4-exec-1".into(),
+            formal_invariant_proof: None,
         };
         let intent = WorkIntent {
             requested_by: "operator".into(),
@@ -3447,6 +3450,7 @@ mod tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-domain-ev-1".into(),
+            formal_invariant_proof: None,
         };
         let intent = WorkIntent {
             intent_type: WorkIntentType::DraftDocument,

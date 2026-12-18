@@ -173,6 +173,7 @@ pub fn build_authority_intent(
         confidence_bps: Some(10_000),
         uncertainty_note: None,
         execution_id: parameters.to_hex(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: a.identity.subject.clone(),

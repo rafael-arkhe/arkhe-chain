@@ -147,6 +147,7 @@ pub fn observe_verified_candidate(
             "llguidance schema-verified perception candidate (uncertainty_bps={uncertainty_bps}); model claim requires downstream verification"
         )),
         execution_id: format!("perception:{}", representation_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((candidate, obs, record))
 }

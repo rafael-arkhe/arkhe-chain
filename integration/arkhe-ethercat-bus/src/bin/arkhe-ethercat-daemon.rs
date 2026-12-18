@@ -54,7 +54,7 @@ struct Cli {
     #[arg(long, default_value_t = NOMINAL_CYCLE_PERIOD_US)]
     cycle_period_us: u64,
 
-    /// Timeout explícito de troca PDU por porta em microssegundos (padrão: 600 µs).
+    /// Timeout explícito de troca PDU por porta em microssegundos (padrão: 400 µs).
     #[arg(long, default_value_t = DEFAULT_PDU_TIMEOUT_US)]
     pdu_timeout_us: u64,
 

@@ -43,7 +43,7 @@ describe('App (Web Worker Offload & Debounce)', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps audioABytes and audioBBytes intact for playAudio, downloadWav, and tamperAudio after worker registration', async () => {
+  it('keeps audioABytes and audioBBytes intact for playAudio, downloadAudio, and tamperAudio after worker registration', async () => {
     const mockWorker = new TransferringMockWorker();
     await TestBed.configureTestingModule({
       imports: [App],

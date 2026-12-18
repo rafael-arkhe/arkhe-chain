@@ -188,6 +188,7 @@ fn main() -> anyhow::Result<()> {
                     evidence_refs: vec![test_digest], confidence_bps: None,
                     uncertainty_note: Some("Local runtime observation; no independent CI or human authorship attestation".into()),
                     execution_id: uuid::Uuid::new_v4().to_string(),
+                    formal_invariant_proof: None,
                 },
                 test_run, signer_public_key: String::new(), signature: String::new(),
             };

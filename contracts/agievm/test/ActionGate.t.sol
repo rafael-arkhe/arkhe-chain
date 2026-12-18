@@ -11,12 +11,14 @@ import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
+import {ISeamS6} from "../src/ISeamS6.sol";
 import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
 import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
@@ -78,6 +80,42 @@ contract AlwaysValidProofVerifier is IProofSchemeVerifier {
         returns (bool, bytes32)
     {
         return (true, ReasonCodes.APPROVED);
+    }
+}
+
+contract MockSeamS6 is ISeamS6 {
+    bytes32 public override constitutionalRoot;
+    bool public allowed = true;
+    bytes32 public reasonCode = ReasonCodes.APPROVED;
+    bytes32 public quorumDigest = keccak256("l7-quorum-digest-v1");
+    uint256 public evalCount;
+
+    constructor(bytes32 root_) {
+        constitutionalRoot = root_;
+    }
+
+    function setEvaluation(bool allowed_, bytes32 reasonCode_, bytes32 root_, bytes32 quorumDigest_) external {
+        allowed = allowed_;
+        reasonCode = reasonCode_;
+        constitutionalRoot = root_;
+        quorumDigest = quorumDigest_;
+    }
+
+    function evaluateSeamS6(bytes32, bytes32, bytes32) external override returns (SeamS6Evaluation memory evaluation) {
+        evalCount++;
+        return SeamS6Evaluation({
+            allowed: allowed, reasonCode: reasonCode, constitutionalRoot: constitutionalRoot, quorumDigest: quorumDigest
+        });
+    }
+}
+
+contract RevertingSeamS6 is ISeamS6 {
+    function constitutionalRoot() external pure override returns (bytes32) {
+        revert("SEAM_S6_UNAVAILABLE");
+    }
+
+    function evaluateSeamS6(bytes32, bytes32, bytes32) external pure override returns (SeamS6Evaluation memory) {
+        revert("SEAM_S6_UNAVAILABLE");
     }
 }
 
@@ -1812,6 +1850,140 @@ contract ActionGateTest is Test {
         assertTrue(strictGate.receiptSeamS7Digest(resOk.receiptHash) != bytes32(0));
     }
 
+    /// Seam S6: estado HOLD interrompe o pré-voo antes de M1 e IChatModel.chat sem consumir nonce.
+    function test_seamS6_hold_short_circuits_before_chat() public {
+        bytes32 canonicalRoot = 0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
+        MockSeamS6 mockS6 = new MockSeamS6(canonicalRoot);
+        mockS6.setEvaluation(false, ReasonCodes.WARDEN_HOLD, canonicalRoot, keccak256("quorum-hold-1"));
+
+        gate.setSeamS6(mockS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        // Mesmo com veto no SafetyPlane (M1), Seam S6 (L7) tem precedência e retorna WARDEN_HOLD.
+        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.WARDEN_HOLD);
+        assertEq(res.receiptHash, bytes32(0));
+        assertEq(res.reply.length, 0);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(mockS6.evalCount(), 1);
+    }
+
+    /// Seam S6: divergência de raiz constitucional bloqueia fail-closed com REJECTED_AXIOMATIC_INVARIANT.
+    function test_seamS6_axiomatic_root_mismatch_reverts_fail_closed() public {
+        bytes32 canonicalRoot = 0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
+        bytes32 forgedRoot = keccak256("forged-constitutional-root");
+        MockSeamS6 mockS6 = new MockSeamS6(forgedRoot);
+        mockS6.setEvaluation(true, ReasonCodes.APPROVED, forgedRoot, keccak256("quorum-forged"));
+
+        gate.setSeamS6(mockS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        ActionGate.GateResult memory res = gate.executeRequestV2(req);
+
+        assertFalse(res.approved);
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertEq(mockS6.evalCount(), 1);
+    }
+
+    /// Seam S6: dependência indisponível (revert ou address(0) com seamS6Required) falha fechado.
+    function test_seamS6_unavailable_fails_closed() public {
+        gate.setSeamS6Required(true);
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        ActionGate.GateResult memory resMissing = gate.executeRequestV2(req);
+        assertFalse(resMissing.approved);
+        assertEq(resMissing.reasonCode, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE);
+
+        RevertingSeamS6 revS6 = new RevertingSeamS6();
+        gate.setSeamS6(revS6);
+
+        ActionGate.GateResult memory resRev = gate.executeRequestV2(req);
+        assertFalse(resRev.approved);
+        assertEq(resRev.reasonCode, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE);
+    }
+
+    /// Seam S6 ponta a ponta com `SeamS6AxiomaticCore`: HOLD padrão, veto axiomático e aprovação com âncora.
+    function test_seamS6_axiomatic_core_approval_hold_and_veto() public {
+        SeamS6AxiomaticCore core =
+            new SeamS6AxiomaticCore(0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e, address(this));
+        bytes32 canonicalRoot = core.CANONICAL_CONSTITUTIONAL_ROOT();
+        assertEq(core.constitutionalRoot(), canonicalRoot);
+
+        gate.setSeamS6(core);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(canonicalRoot);
+
+        (ActionGate.ActionRequestV2 memory req,) = _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, req.pubkey));
+
+        // 1. Sem decisão de quórum L7 registrada -> fail-closed em WARDEN_HOLD.
+        ActionGate.GateResult memory resUnrecorded = gate.executeRequestV2(req);
+        assertFalse(resUnrecorded.approved);
+        assertEq(resUnrecorded.reasonCode, ReasonCodes.WARDEN_HOLD);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. Decisão com raiz constitucional divergente -> REJECTED_AXIOMATIC_INVARIANT.
+        bytes32 quorumDigest = keccak256("quorum-l7-approved-001");
+        core.recordQuorumDecision(
+            PROPOSAL_HASH, ISeamS6.Verdict.APPROVED, keccak256("wrong-root"), quorumDigest, ReasonCodes.APPROVED
+        );
+        ActionGate.GateResult memory resWrongRoot = gate.executeRequestV2(req);
+        assertFalse(resWrongRoot.approved);
+        assertEq(resWrongRoot.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. Decisão VETOED -> REJECTED_AXIOMATIC_INVARIANT.
+        core.recordQuorumDecision(PROPOSAL_HASH, ISeamS6.Verdict.VETOED, canonicalRoot, quorumDigest, bytes32(0));
+        ActionGate.GateResult memory resVeto = gate.executeRequestV2(req);
+        assertFalse(resVeto.approved);
+        assertEq(resVeto.reasonCode, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 4. Decisão APPROVED com raiz canônica e quórum válido -> aprova, consome nonce e ancora digest S6.
+        core.recordQuorumDecision(
+            PROPOSAL_HASH, ISeamS6.Verdict.APPROVED, canonicalRoot, quorumDigest, ReasonCodes.APPROVED
+        );
+        ActionGate.GateResult memory resOk = gate.executeRequestV2(req);
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        bytes32 expectedReceiptHash = keccak256(
+            abi.encode(
+                req.proposalHash,
+                req.modelId,
+                req.nonce,
+                FIXED_SEED,
+                keccak256(DEFAULT_REPLY),
+                GATE_VERSION,
+                POLICY_ID,
+                req.signatureScheme,
+                req.capabilityFlags,
+                req.actionType,
+                keccak256(bytes(req.dappName)),
+                req.skillId,
+                req.skillHash,
+                req.proofSchemeId,
+                bytes32(0),
+                canonicalRoot,
+                quorumDigest
+            )
+        );
+        assertEq(resOk.receiptHash, expectedReceiptHash);
+    }
+
     function test_execute_action_short_circuits_on_safety_hold() public {
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
@@ -1841,10 +2013,8 @@ contract ActionGateTest is Test {
         leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.toolcall.v1");
         bytes32 leaf0 = keccak256("cred.toolcall.0");
-        uint256 holderPk = 0xC002;
-        address holder = vm.addr(holderPk);
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, holder);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, signer);
 
         gate.setOpenACVerifier(leanImt);
         gate.setOpenACRequired(true);
@@ -1869,7 +2039,7 @@ contract ActionGateTest is Test {
         bytes32 nullifierZero = keccak256("null-toolcall-zero-flags");
         IOpenACVerifier.IdentityProof memory proofZero = _buildSignedIdentityProof(
             leanImt,
-            holderPk,
+            SIGNER_PK,
             nullifierZero,
             POLICY_ID,
             zeroFlagsHash,
@@ -1904,7 +2074,7 @@ contract ActionGateTest is Test {
         bytes32 nullifierProofOnly = keccak256("null-toolcall-proof-only");
         IOpenACVerifier.IdentityProof memory proofOnlyIdentity = _buildSignedIdentityProof(
             leanImt,
-            holderPk,
+            SIGNER_PK,
             nullifierProofOnly,
             POLICY_ID,
             proofOnlyHash,

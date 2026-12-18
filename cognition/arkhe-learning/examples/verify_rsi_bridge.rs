@@ -72,6 +72,7 @@ fn run(path: &str) -> Result<String, String> {
             "bridge digest verification; causal validity not demonstrated".into(),
         ),
         execution_id: format!("world:{}", forecast_digest.to_hex()),
+        formal_invariant_proof: None,
     };
 
     let expected_scenario = parse_digest32(
@@ -128,6 +129,7 @@ fn run(path: &str) -> Result<String, String> {
         confidence_bps: None,
         uncertainty_note: Some("proposal only; requires containment review and shadow run".into()),
         execution_id: format!("learn:{}", proposal_out.to_hex()),
+        formal_invariant_proof: None,
     };
 
     // Enforce containment review and shadow-run policy invariants (fail closed).

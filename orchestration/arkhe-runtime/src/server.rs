@@ -4,6 +4,11 @@
 
 use crate::{
     acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
+    cognition_orchestrator::{
+        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator,
+    },
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
@@ -50,7 +55,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -401,6 +406,58 @@ where
     }
 }
 
+/// Tipo de envelope observacional ACAL persistido sem autoridade de execução.
+pub const KIND_ACAL_OBSERVATION: &str = "acal-observation";
+
+/// Constrói o digest determinístico BLAKE3 e o resumo JSON somente leitura de
+/// `eval.acal_evaluation` e `eval.acal_monitoring`, preservando `ContainmentGate`
+/// como único portão de autorização.
+pub fn build_acal_observation_summary(
+    eval: &crate::cognition_bridge::CognitiveEvaluation,
+) -> (Digest32, Value) {
+    let evaluation_value = eval
+        .acal_evaluation
+        .as_ref()
+        .and_then(|report| serde_json::to_value(report).ok())
+        .unwrap_or(Value::Null);
+
+    #[cfg(feature = "cognition-full")]
+    let monitoring_value = json!({
+        "step_index": eval.acal_monitoring.attention_snapshot.step_index,
+        "tau_label": eval.acal_monitoring.tau_label,
+        "modeling_scope": format!("{:?}", eval.acal_monitoring.process_self_report.modeling_scope),
+        "schema_active": eval.acal_monitoring.process_self_report.schema_active,
+        "process_model_active": eval.acal_monitoring.process_self_report.process_model_active,
+        "process_confidence_bps": eval.acal_monitoring.process_self_report.process_confidence_bps,
+        "reported_focus_share_bps": eval.acal_monitoring.process_self_report.reported_focus_share_bps,
+        "reported_transition": format!("{:?}", eval.acal_monitoring.process_self_report.reported_transition),
+        "focus_dwell_steps": eval.acal_monitoring.attention_snapshot.focus_dwell_steps,
+        "focus_transitions_tracked": eval.acal_monitoring.attention_snapshot.focus_transitions_tracked,
+        "derived_noise_level": eval.acal_monitoring.derived_noise_level,
+        "broadcast_attended": eval
+            .acal_monitoring
+            .access_marker
+            .as_ref()
+            .is_some_and(|m| m.attended),
+    });
+    #[cfg(not(feature = "cognition-full"))]
+    let monitoring_value = Value::Null;
+
+    let payload = json!({
+        "proposal_digest": eval.proposal.proposal_digest.to_hex(),
+        "acal_evaluation": evaluation_value,
+        "acal_monitoring": monitoring_value,
+        "authority": "observational_only",
+    });
+    let canonical_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let digest = Digest32::blake3(b"AKG:RUNTIME:ACAL:OBSERVATION:v1\0", &canonical_bytes);
+    let mut summary = payload;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("observation_digest".into(), Value::String(digest.to_hex()));
+    }
+    (digest, summary)
+}
+
 pub struct LiveState {
     pub runtime: Runtime<RuntimePolicyResolver>,
     pub store: Arc<PgWormGraph>,
@@ -417,10 +474,56 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub calibration: Option<Arc<CalibrationProjectionService>>,
+    pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
+struct WeakLiveStateGate(Weak<LiveState>);
+
+impl ContainmentAuthorizer for WeakLiveStateGate {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        match self.0.upgrade() {
+            Some(state) => state.runtime.gate.authorize(intent, Some(record), policy),
+            None => AuthorizationDecision::Reject {
+                reason:
+                    "runtime state indisponível para autorização no ContainmentGate (fail-closed)"
+                        .into(),
+            },
+        }
+    }
+}
+
 impl LiveState {
+    /// Constrói `Arc<LiveState>` compartilhando `CalibrationProjectionService` e
+    /// `DeterministicCognitiveOrchestrator` sobre o mesmo `PgWormGraph` e `ContainmentGate`.
+    pub fn into_shared_with_cognition(
+        self,
+        calibration: Arc<CalibrationProjectionService>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak_state| {
+            let store = Arc::clone(&self.store);
+            let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
+                DeterministicCognitiveOrchestrator::with_authorizer(
+                    WeakLiveStateGate(weak_state.clone()),
+                    store,
+                )
+                .with_calibration_provider(calibration.clone()),
+            );
+            Self {
+                calibration: Some(calibration),
+                cognition_orchestrator: Some(orchestrator),
+                ..self
+            }
+        })
+    }
+
     /// Retorna o snapshot observacional atual do `AcalMonitorService` sem alterar
     /// qualquer decisão ou política do `ContainmentGate`.
     pub fn acal_snapshot(&self) -> AcalMonitorSnapshot {
@@ -574,7 +677,7 @@ async fn retention(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("evidence:read", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -758,6 +861,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "COGNITION_BRIDGE_UNAVAILABLE",
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
+        GovernedPipelineError::AcalSchemaInvalid(err) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            locale,
+            "ACAL_SCHEMA_INVALID",
+            "http.error.ACAL_SCHEMA_INVALID",
+        )
+        .with_field("reason", Value::String(err.to_string())),
         GovernedPipelineError::TelemetryAttestationRejected(reason) => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1116,7 +1226,9 @@ async fn commit_proposed_work_inner(
                     "ACAL_SCHEMA_INVALID",
                     "http.error.ACAL_SCHEMA_INVALID",
                 )
+                .with_field("reason", Value::String(err.to_string()))
             })?;
+        let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
         tracing::info!(
@@ -1152,9 +1264,28 @@ async fn commit_proposed_work_inner(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
+        s.store
+            .append_verified(EvidenceEnvelope {
+                record_hash: acal_digest,
+                kind: KIND_ACAL_OBSERVATION.into(),
+                subject: work.intent.digest(),
+                payload_digest: acal_digest,
+                policy_digest: Some(s.policy.policy_digest),
+                causal_parents: vec![eval.proposal.proposal_digest],
+            })
+            .await
+            .map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
+                )
+            })?;
         let obs_payload = json!({
             "acal_evaluation": eval.acal_evaluation,
             "acal_snapshot": snapshot,
+            "acal_summary": acal_summary,
         });
         (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
     } else {
@@ -1199,16 +1330,17 @@ async fn commit_proposed_work_inner(
         if let Some(snap_val) = acal_obs.get("acal_snapshot") {
             obj.insert("acal_snapshot".into(), snap_val.clone());
         }
+        if let Some(summary_val) = acal_obs.get("acal_summary") {
+            obj.insert("acal_summary".into(), summary_val.clone());
+        }
     }
     Ok(response)
 }
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
+    Extension(_auth): Extension<AuthenticatedActor>,
 ) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    let _auth = authenticate(&headers, &s, locale)?;
     let snapshot = s.acal_snapshot();
     Ok(Json(json!(snapshot)))
 }
@@ -1220,7 +1352,7 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("work:submit", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
     let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
     Ok(Json(response))
 }
@@ -1328,7 +1460,7 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("work:submit", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -1425,6 +1557,7 @@ impl CognitionHandoffRecordDto {
             confidence_bps: self.confidence_bps,
             uncertainty_note: self.uncertainty_note,
             execution_id: self.execution_id,
+            formal_invariant_proof: None,
         };
         validate_handoff_record(&rec)?;
         Ok(rec)
@@ -1492,6 +1625,7 @@ async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter 
         confidence_bps: record.confidence_bps,
         uncertainty_note: record.uncertainty_note.clone(),
         execution_id: record.execution_id.clone(),
+        formal_invariant_proof: None,
     };
     let decision = runtime.authorize_proposed_work(handoff_intent, &review_record, policy);
     match decision {
@@ -1559,7 +1693,7 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("work:submit", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -1619,6 +1753,7 @@ async fn cognition_handoff(
     let mut formal_verdict_str: Option<String> = None;
     let mut formal_verdict_hash: Option<Digest32> = None;
     let containment_status: String;
+    let containment_decision: &'static str;
     let mut authorization_hash: Option<String> = None;
 
     // 2. Quando a atestação assinada de telemetria está presente, executa verificação formal
@@ -1738,6 +1873,7 @@ async fn cognition_handoff(
                 causal_envelopes.push(authorization_ref.to_hex());
                 authorization_hash = Some(authorization_ref.to_hex());
                 containment_status = "authorized".to_string();
+                containment_decision = "ALLOW";
             }
             AuthorizationDecision::Reject { reason } => {
                 let denial_hash = Digest32::blake3(
@@ -1786,10 +1922,12 @@ async fn cognition_handoff(
         .await?;
         causal_envelopes.push(envelope_hash_hex);
         containment_status = status_label;
+        containment_decision = "ALLOW";
     }
 
     let mut response = json!({
         "status": containment_status,
+        "containment_decision": containment_decision,
         "record_hash": worker_digest.to_hex(),
         "worker_digest": worker_digest.to_hex(),
         "execution_id": record.execution_id,
@@ -1817,7 +1955,7 @@ async fn dispatch_status(
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("evidence:read", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
     let op_id = digest(&op_hex, locale)?;
     let Some((_, queue)) = s.dispatch.as_ref().and_then(|d| d.async_queue()) else {
         return Err(HttpApiError::new(
@@ -1856,7 +1994,7 @@ async fn read(
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("evidence:read", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
     s.store
         .get(digest(&hash, locale)?)
         .await
@@ -1886,7 +2024,7 @@ async fn object(
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("evidence:read", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ, locale)?;
     if !matches!(
         kind.as_str(),
         "WorkIntent"
@@ -1954,7 +2092,7 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope("work:submit", locale)?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
@@ -2006,6 +2144,7 @@ async fn federated_work(
                 confidence_bps: None,
                 uncertainty_note: Some("proposta federada roteada pelo pipeline canônico".into()),
                 execution_id: format!("federated:{}", output_digest.to_hex()),
+                formal_invariant_proof: None,
             }
         });
         let telemetry = payload
@@ -2025,6 +2164,14 @@ async fn federated_work(
             None,
         )
         .await;
+    };
+    let Some(attestation) = payload.telemetry_attestation.map(to_lean_telemetry_bundle) else {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "TELEMETRY_ATTESTATION_REQUIRED",
+            "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+        ));
     };
     let decode_hex = |v: &str| {
         hex::decode(v).map_err(|_| {
@@ -2062,6 +2209,14 @@ async fn federated_work(
         }),
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
+    let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FORMAL_VERIFIER_UNAVAILABLE",
+            "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+        ));
+    };
     let outcome = coordinator
         .execute_federated_work(
             &s.runtime.gate,
@@ -2069,6 +2224,8 @@ async fn federated_work(
             executor,
             &s.policy,
             proto_intent,
+            &attestation,
+            telemetry_verifying_key,
         )
         .await
         .map_err(|err| {
@@ -2110,11 +2267,52 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
-    let runs = run_report::router(Arc::new(RunEndpoint {
-        store: state.store.clone(),
+    let calibration_service = state.calibration.clone().unwrap_or_else(|| {
+        Arc::new(
+            CalibrationProjectionService::new(
+                state.store.clone(),
+                arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+            )
+            .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
+        )
+    });
+    let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
+        state.cognition_orchestrator.clone().unwrap_or_else(|| {
+            Arc::new(
+                DeterministicCognitiveOrchestrator::with_authorizer(
+                    WeakLiveStateGate(Arc::downgrade(&state)),
+                    state.store.clone(),
+                )
+                .with_calibration_provider(calibration_service.clone()),
+            )
+        });
+    let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
+        service: calibration_service,
         token: state.token.clone(),
-        actor: state.actor.clone(),
+        delegation_key: state.delegation_key.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
     }));
+    let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
+        engine: cognition_orchestrator,
+        token: state.token.clone(),
+        delegation_key: state.delegation_key.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+    }));
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: state.token.clone(),
+        static_actor: state.actor.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+        delegation_key: state.delegation_key.clone(),
+        jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+    });
+    let runs = run_report::router_with_auth(
+        Arc::new(RunEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+        }),
+        Arc::clone(&auth_config),
+    );
     let tasks = task_admission::router_with_config(
         Arc::new(TaskEndpoint {
             store: state.store.clone(),
@@ -2144,14 +2342,9 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             safety_plane_client: None,
             allow_static_dev_token: state.allow_static_dev_token,
             delegation_key: state.delegation_key.clone(),
+            jti_replay_cache: Arc::clone(&state.jti_replay_cache),
         },
     );
-    let auth_config = Arc::new(HttpAuthConfig {
-        static_token: state.token.clone(),
-        static_actor: state.actor.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-        delegation_key: state.delegation_key.clone(),
-    });
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
@@ -2185,6 +2378,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         .merge(arkhe_health::axum::router(health_registry))
         .merge(runs)
         .merge(tasks)
+        .merge(calibration_routes)
+        .merge(cognition_routes)
         .layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
@@ -2603,6 +2798,9 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            calibration: None,
+            cognition_orchestrator: None,
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
@@ -2644,6 +2842,10 @@ mod probe_tests {
                 },
                 tenant_id: "tenant-test".into(),
                 rpc_timeout: Duration::from_secs(1),
+                quarantine_listen_addr: None,
+                quarantine_allowed_peers: Vec::new(),
+                correlated_audit_path: None,
+                emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
             })
             .expect("valid test federation config"),
         )
@@ -2713,6 +2915,7 @@ mod probe_tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-fail-closed".into(),
+            formal_invariant_proof: None,
         };
         let attestation = SignedHostTelemetryBundle {
             payload: HostTelemetryPayload {
@@ -2864,6 +3067,7 @@ mod probe_tests {
             static_actor: s.actor.clone(),
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
+            jti_replay_cache: Arc::clone(&s.jti_replay_cache),
         };
         let auth =
             crate::http_auth::authenticate_headers(&headers, &auth_cfg(&state), Locale::EnUs)
@@ -3056,6 +3260,7 @@ mod probe_tests {
             static_actor: s.actor.clone(),
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
+            jti_replay_cache: Arc::clone(&s.jti_replay_cache),
         };
         let state = build_test_live_state(None, None);
         assert!(crate::http_auth::authenticate_headers(
@@ -3174,13 +3379,19 @@ mod probe_tests {
                 .unwrap();
         assert_eq!(simple_body["code"], "INVALID_SIMPLE_WORK");
 
-        // /v1/cognition/handoff com token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        // /v1/cognition/handoff com novo token HMAC delegado válido passa pela autenticação (não 401 nem 404)
+        let handoff_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            jti: "jti-router-valid-handoff".into(),
+            ..claims
+        };
+        let handoff_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&handoff_claims, &key).unwrap();
         let handoff_resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/v1/cognition/handoff")
-                    .header("authorization", format!("Bearer {token}"))
+                    .header("authorization", format!("Bearer {handoff_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -3246,6 +3457,7 @@ mod probe_tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-quarantine-403".into(),
+            formal_invariant_proof: None,
         };
         let worker_digest = quarantined_record.digest();
         let handoff_intent = WorkIntent {
@@ -3370,15 +3582,69 @@ mod probe_tests {
             }
         }
 
-        // Token somente leitura (evidence:read) deve receber HTTP 403 em rotas mutantes (work:submit)
-        let readonly_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
-            scope: "evidence:read".into(),
-            jti: "jti-readonly".into(),
-            ..valid_claims.clone()
+        // Replay do mesmo jti antes de exp deve ser rejeitado com 401 AUTH_REQUIRED
+        let replay_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-single-use-replay".into(),
         };
-        let readonly_token =
-            arkhe_runtime_client::sign_delegated_runtime_token(&readonly_claims, &key).unwrap();
-        for (uri, payload) in &routes {
+        let replay_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&replay_claims, &key).unwrap();
+        let first_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {replay_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_resp.status(), StatusCode::BAD_REQUEST);
+
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {replay_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "replay do mesmo jti antes de exp deve retornar HTTP 401"
+        );
+        let second_body: Value =
+            serde_json::from_slice(&to_bytes(second_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(second_body["code"], "AUTH_REQUIRED");
+
+        // Token somente leitura (evidence:read) deve receber HTTP 403 em rotas mutantes (work:submit)
+        for (idx, (uri, payload)) in routes.iter().enumerate() {
+            let readonly_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+                scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+                jti: format!("jti-readonly-{idx}"),
+                ..valid_claims.clone()
+            };
+            let readonly_token =
+                arkhe_runtime_client::sign_delegated_runtime_token(&readonly_claims, &key).unwrap();
             let resp = app
                 .clone()
                 .oneshot(
@@ -3402,20 +3668,25 @@ mod probe_tests {
             assert_eq!(body["code"], "INSUFFICIENT_SCOPE");
         }
 
-        // Token apenas work:submit deve receber HTTP 403 em rota de leitura (evidence:read)
-        let write_only_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
-            scope: "work:submit".into(),
-            jti: "jti-write-only".into(),
-            ..valid_claims
+        // Token apenas work:submit deve receber HTTP 403 em rotas de leitura (evidence:read)
+        let write_only_retention_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            jti: "jti-write-only-retention".into(),
+            ..valid_claims.clone()
         };
-        let write_only_token =
-            arkhe_runtime_client::sign_delegated_runtime_token(&write_only_claims, &key).unwrap();
+        let write_only_retention_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&write_only_retention_claims, &key)
+                .unwrap();
         let read_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
                     .uri("/v1/retention")
-                    .header("authorization", format!("Bearer {write_only_token}"))
+                    .header(
+                        "authorization",
+                        format!("Bearer {write_only_retention_token}"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3429,6 +3700,38 @@ mod probe_tests {
         let read_body: Value =
             serde_json::from_slice(&to_bytes(read_resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(read_body["code"], "INSUFFICIENT_SCOPE");
+
+        let write_only_evidence_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            jti: "jti-write-only-evidence".into(),
+            ..valid_claims
+        };
+        let write_only_evidence_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&write_only_evidence_claims, &key)
+                .unwrap();
+        let evidence_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/evidence/{}", "11".repeat(32)))
+                    .header(
+                        "authorization",
+                        format!("Bearer {write_only_evidence_token}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            evidence_resp.status(),
+            StatusCode::FORBIDDEN,
+            "token sem evidence:read deve ser bloqueado em GET /v1/evidence/{{digest}}"
+        );
+        let evidence_body: Value =
+            serde_json::from_slice(&to_bytes(evidence_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(evidence_body["code"], "INSUFFICIENT_SCOPE");
     }
 
     #[tokio::test]
@@ -3534,6 +3837,52 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
         assert_eq!(body["decision"], "EXCLUDED");
+    }
+
+    #[tokio::test]
+    async fn federated_work_with_coordinator_rejects_missing_telemetry_attestation() {
+        use ed25519_dalek::SigningKey;
+
+        let telemetry_sk = SigningKey::from_bytes(&[0x78; 32]);
+        let mut state = build_test_live_state(None, Some(build_test_federation_coordinator()));
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .telemetry_verifying_key = Some(telemetry_sk.verifying_key());
+
+        let app = build_router(state);
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated missing telemetry_attestation",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/federated/work")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
     }
 }
 
@@ -3925,5 +4274,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unauthorized_body["code"], "AUTHORIZATION_REJECTED");
+    }
+
+    #[tokio::test]
+    async fn build_router_enforces_delegated_auth_and_scope_on_run_report() {
+        let delegation_key = b"test-delegation-secret-key-32bytes".to_vec();
+        let mut state = super::probe_tests::build_test_live_state(None, None);
+        {
+            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            s.allow_static_dev_token = false;
+            s.delegation_key = Some(delegation_key.clone());
+        }
+
+        let app = build_router(state);
+        let payload = serde_json::json!({
+            "module_id": "billing-cron",
+            "module_version": "2026.12.18",
+            "execution_id": "run-router-delegated-001"
+        })
+        .to_string();
+
+        // 1. Com allow_static_dev_token = false, token estático é rejeitado com 401 em POST /v1/runs.
+        let static_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::UNAUTHORIZED);
+        let static_body: Value =
+            serde_json::from_slice(&to_bytes(static_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(static_body["code"], "AUTH_REQUIRED");
+
+        // 2. Token delegado sem escopo work:submit é rejeitado com 403 INSUFFICIENT_SCOPE.
+        let now = current_unix_secs(Locale::EnUs).unwrap();
+        let readonly_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-tenant-01".into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-runs-router-readonly-01".into(),
+        };
+        let readonly_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&readonly_claims, &delegation_key)
+                .unwrap();
+        let forbidden_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {readonly_token}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+        let forbidden_body: Value =
+            serde_json::from_slice(&to_bytes(forbidden_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(forbidden_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(forbidden_body["required_scope"], "work:submit");
+
+        // 3. Token delegado com escopo work:submit passa autenticação e alcança a camada de storage
+        //    (sem 401/403); replay do mesmo jti é bloqueado com 401 AUTH_REQUIRED.
+        let submit_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            jti: "jti-runs-router-submit-01".into(),
+            ..readonly_claims
+        };
+        let submit_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&submit_claims, &delegation_key)
+                .unwrap();
+        let first_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(first_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(first_resp.status(), StatusCode::FORBIDDEN);
+
+        let replay_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

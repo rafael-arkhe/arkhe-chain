@@ -131,6 +131,7 @@
   "cli.verify.release.about": "Verify a release (.ovb) bundle — operational alias for verify ovb",
   "cli.verify.sha256.about": "Compute the SHA-256 digest of a file",
   "cli.verify.tamper_ovb.about": "Deterministically flip 1 byte in a receipt of an .ovb bundle (for tamper testing)",
+  "http.error.ACAL_SCHEMA_INVALID": "Invalid ACAL IPC telemetry or unattested CONFIRMADO label; execution blocked fail-closed.",
   "http.error.ACTIVATION_EVENT_DIGEST_MISMATCH": "Activation event digest does not match the referenced receipt.",
   "http.error.ACTOR_MISMATCH": "Request actor does not match the authenticated actor.",
   "http.error.ADMITTED_RECORD_MISSING": "Admitted record could not be located in MMR.",

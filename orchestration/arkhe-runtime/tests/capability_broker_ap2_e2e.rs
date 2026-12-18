@@ -475,6 +475,7 @@ async fn build_real_ap2_payment_bundle(
         confidence_bps: Some(10000),
         uncertainty_note: None,
         execution_id: format!("exec-{}", closed_challenge.nonce),
+        formal_invariant_proof: None,
     };
     intent.context = vec![
         ContextEntry {
@@ -1263,5 +1264,130 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
     admin_task.abort();
     dispatch_task.abort();
     role_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn capability_broker_non_blocking_health_during_sqlite_lock() {
+    use arkhe_kernel::broker::AsyncDispatchJournal;
+    use arkhe_runtime::capability_broker_daemon::BrokerJournal;
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "arkhe-broker-non-blocking-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("journal.sqlite");
+
+    let keys = TestKeys::deterministic();
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        "ap2-settlement".into(),
+        HostPaymentChannel {
+            channel_id: "ch-non-blocking".into(),
+            settlement_rail: "https://rail.example.internal/v1/settle".into(),
+            credential_secret: TEST_RAIL_SECRET.into(),
+            allowed_currencies: vec!["USD".into()],
+            max_amount_minor: 100_000,
+        },
+    );
+    let executor =
+        HostPaymentExecutor::new(HostPaymentChannelConfig { channels }, keys.broker_receipt)
+            .expect("host executor");
+    struct NonBlockingTestResolver;
+    impl arkhe_governance::PolicyResolver for NonBlockingTestResolver {
+        fn resolve(
+            &self,
+            _intent: &WorkIntent,
+            _policy: &PolicyBinding,
+        ) -> arkhe_governance::PolicyVerdict {
+            arkhe_governance::PolicyVerdict::Allow
+        }
+    }
+
+    let my_uid = current_effective_uid().unwrap();
+
+    let state = Arc::new(
+        BrokerDaemonState::open_halted_async(
+            &db_path,
+            NonBlockingTestResolver,
+            executor,
+            vec![my_uid],
+        )
+        .await
+        .expect("open_halted_async must succeed"),
+    );
+
+    let BrokerJournal::Sqlite(sqlite_mutex) = state.broker.journal() else {
+        panic!("expected BrokerJournal::Sqlite backend");
+    };
+
+    // Hold the SqliteDispatchJournal mutex on a dedicated OS thread for 400ms
+    // so any async handler calling `.lock()` directly on the 1-worker Tokio
+    // runtime will stall the sole reactor worker thread and fail the health probe.
+    let lock_acquired = Arc::new(Barrier::new(2));
+    let holder_mutex = Arc::clone(sqlite_mutex);
+    let holder_barrier = Arc::clone(&lock_acquired);
+    let lock_duration = Duration::from_millis(400);
+    let holder_thread = std::thread::spawn(move || {
+        let _guard = holder_mutex.lock().expect("acquire sqlite journal mutex");
+        holder_barrier.wait();
+        std::thread::sleep(lock_duration);
+    });
+    lock_acquired.wait();
+
+    // Launch both an admin SQLite call and an AsyncDispatchJournal SQLite call
+    // concurrently while the mutex is held.
+    let admin_state = Arc::clone(&state);
+    let admin_task = tokio::spawn(async move {
+        admin_state
+            .handle_admin_request(my_uid, None, BrokerAdminRequest::Status)
+            .await
+    });
+    let dispatch_state = Arc::clone(&state);
+    let dispatch_task = tokio::spawn(async move {
+        dispatch_state
+            .broker
+            .journal()
+            .check_global_kill_switch()
+            .await
+    });
+
+    // Yield to let the spawned SQLite tasks begin polling on the 1-worker runtime.
+    let probe_start = Instant::now();
+    tokio::task::yield_now().await;
+
+    // Concurrent health check on the same 1-worker Tokio runtime must complete
+    // well below the 400ms SQLite lock duration (fails immediately if spawn_blocking is removed).
+    let health_probe = tokio::time::timeout(Duration::from_millis(150), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        "ok"
+    })
+    .await
+    .expect("1-worker Tokio runtime stalled while SQLite journal mutex was held");
+    assert_eq!(health_probe, "ok");
+    assert!(
+        probe_start.elapsed() < Duration::from_millis(150),
+        "health probe latency {:?} indicates Tokio worker thread was blocked by SQLite",
+        probe_start.elapsed()
+    );
+
+    // Once the OS thread releases the lock, both SQLite tasks complete cleanly.
+    let admin_resp = admin_task.await.expect("admin task must not panic");
+    assert!(admin_resp.ok);
+    assert!(
+        admin_resp.state.expect("kill switch state").engaged,
+        "open_halted_async must start fail-closed with kill switch engaged"
+    );
+
+    let dispatch_res = dispatch_task.await.expect("dispatch task must not panic");
+    assert!(
+        dispatch_res.is_err(),
+        "check_global_kill_switch must fail closed while halted"
+    );
+
+    holder_thread.join().expect("lock holder thread panicked");
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -131,6 +131,7 @@
   "cli.verify.release.about": "Verifica um pacote de release (.ovb) — alias operacional de verify ovb",
   "cli.verify.sha256.about": "Calcula o digest SHA-256 de um arquivo",
   "cli.verify.tamper_ovb.about": "Altera deterministicamente 1 byte em um recibo de um pacote .ovb (para testes de adulteração)",
+  "http.error.ACAL_SCHEMA_INVALID": "Telemetria IPC ACAL inválida ou com rótulo CONFIRMADO sem atestação; execução bloqueada em modo fail-closed.",
   "http.error.ACTIVATION_EVENT_DIGEST_MISMATCH": "O digest do evento de ativação não corresponde ao recibo referenciado.",
   "http.error.ACTOR_MISMATCH": "O ator informado na requisição não corresponde ao ator autenticado.",
   "http.error.ADMITTED_RECORD_MISSING": "Registro admitido não foi localizado na árvore MMR.",

@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, signLocally } from '@intra/lib/client';
 import type { Preview } from '@intra/lib/enterprise-types';
 import { useEnterprise } from './enterprise-context';
@@ -13,7 +13,7 @@ export function RepresentationDeclaration({
 }) {
   const { data } = useEnterprise();
   const [kind, setKind] = useState<'ECnpj' | 'PowerOfAttorney'>('ECnpj');
-  const [capacity, setCapacity] = useState('administrator');
+  const [capacity, setCapacity] = useState<'administrator' | 'director' | 'attorney'>('administrator');
   const [files, setFiles] = useState<Record<string, File>>({});
   const [certificateFile, setCertificateFile] = useState<File | null>(null);
   const [intermediateFiles, setIntermediateFiles] = useState<File[]>([]);
@@ -22,6 +22,13 @@ export function RepresentationDeclaration({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [recorded, setRecorded] = useState(false);
+  const recordedStatusRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    if (recorded) {
+      recordedStatusRef.current?.focus();
+    }
+  }, [recorded]);
   const policy = data.representationPolicy;
   const supported = Boolean(
     policy.gatewayConfigured && policy.custodyConfigured && policy.powersVerified,
@@ -54,23 +61,24 @@ export function RepresentationDeclaration({
         );
       }
       if (certificateFile.size === 0 || certificateFile.size > 65536) {
-        throw new Error('Certificado ICP-Brasil PEM inválido (limite de 64 KiB).');
+        throw new Error('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.');
       }
       const certificatePem = (await certificateFile.text()).trim();
       if (!certificatePem.includes('-----BEGIN CERTIFICATE-----')) {
         throw new Error('Certificado ICP-Brasil deve estar em formato PEM válido.');
       }
-      const intermediatePems: string[] = [];
-      for (const file of intermediateFiles) {
-        if (file.size === 0 || file.size > 65536) {
-          throw new Error('Cada certificado intermediário PEM deve ter até 64 KiB.');
-        }
-        const pemText = (await file.text()).trim();
-        if (!pemText.includes('-----BEGIN CERTIFICATE-----')) {
-          throw new Error('Todos os certificados intermediários devem estar em formato PEM válido.');
-        }
-        intermediatePems.push(pemText);
-      }
+      const intermediatePems = await Promise.all(
+        intermediateFiles.map(async file => {
+          if (file.size === 0 || file.size > 65536) {
+            throw new Error('Cada certificado intermediário PEM deve ter entre 1 byte e 64 KiB.');
+          }
+          const pem = (await file.text()).trim();
+          if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
+            throw new Error('Cada certificado intermediário deve estar em formato PEM válido.');
+          }
+          return pem;
+        }),
+      );
       const documents = await Promise.all(
         required.map(async docKind => {
           if (files[docKind].size === 0 || files[docKind].size > 20 * 1024 * 1024) {
@@ -129,32 +137,35 @@ export function RepresentationDeclaration({
           ). A confirmação do perfil permanece desabilitada.
         </p>
       ) : recorded ? (
-        <p className="ent-info" role="status">
-          Representação ICP-Brasil verificada no servidor com carimbo de tempo RFC 3161 registrado
-          em custódia.
+        <p ref={recordedStatusRef} className="ent-info" role="status" tabIndex={-1}>
+          Representação ICP-Brasil ({kind === 'ECnpj' ? 'e-CNPJ' : 'Procuração'}) verificada pelo
+          servidor e selada com carimbo do tempo externo RFC 3161.
         </p>
       ) : (
         <>
           <p className="ent-muted">
-            Somente os hashes dos anexos são enviados. O certificado ICP-Brasil é validado no
-            servidor com carimbo de tempo RFC 3161. A chave privada Ed25519 permanece no navegador.
+            Somente os hashes SHA-256 dos documentos anexos são enviados. O certificado ICP-Brasil é
+            validado pelo servidor e apenas o resumo criptográfico recebe carimbo do tempo RFC 3161.
+            A chave privada Ed25519 permanece no navegador.
           </p>
           <label>
-            Tipo de comprovação ICP-Brasil
+            Modalidade de comprovação ICP-Brasil
             <select
               value={kind}
               onChange={event => setKind(event.target.value as 'ECnpj' | 'PowerOfAttorney')}
               disabled={busy}
             >
               <option value="ECnpj">e-CNPJ ICP-Brasil</option>
-              <option value="PowerOfAttorney">Procuração com certificado ICP-Brasil</option>
+              <option value="PowerOfAttorney">Procuração com escopo verificado (ICP-Brasil)</option>
             </select>
           </label>
           <label>
             Condição declarada
             <select
               value={capacity}
-              onChange={event => setCapacity(event.target.value)}
+              onChange={event =>
+                setCapacity(event.target.value as 'administrator' | 'director' | 'attorney')
+              }
               disabled={busy}
             >
               <option value="administrator">Sócio-administrador</option>
@@ -213,8 +224,8 @@ export function RepresentationDeclaration({
               disabled={busy}
             />
             <span>
-              Declaro representar a empresa na condição indicada, conforme o certificado ICP-Brasil
-              e os documentos listados, para verificação no servidor com carimbo de tempo RFC 3161.
+              Declaro representar a organização na condição indicada e autorizo a verificação da
+              cadeia ICP-Brasil e a selagem do resumo com carimbo do tempo RFC 3161.
             </span>
           </label>
           <button
@@ -223,7 +234,7 @@ export function RepresentationDeclaration({
             disabled={busy}
             onClick={() => void record()}
           >
-            {busy ? 'Verificando representação…' : 'Assinar e verificar representação ICP-Brasil'}
+            {busy ? 'Verificando e selando…' : 'Verificar representação ICP-Brasil e selar RFC 3161'}
           </button>
         </>
       )}

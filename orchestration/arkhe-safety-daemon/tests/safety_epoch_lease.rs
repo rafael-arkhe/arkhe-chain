@@ -1,6 +1,8 @@
 //! End-to-end and adversarial tests for `SafetyEpochLease` verification and immediate
 //! host-local E-stop invalidation in `arkhe-safety-daemon`.
 
+mod common;
+
 use arkhe_kernel::{
     kill_switch_model::EStopState,
     safety_lease::{
@@ -95,7 +97,7 @@ fn make_engine(
         DEFAULT_AUDIT_QUEUE_CAPACITY,
     )
     .expect("spawn audit journal");
-    let engine = SafetyPlaneEngine::new(
+    let engine = common::build_test_engine(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
             operator_uids: vec![2000],

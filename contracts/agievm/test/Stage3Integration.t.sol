@@ -930,13 +930,13 @@ contract Stage3IntegrationTest {
         assert(anchor.latestReceiptHash() == res0.receiptHash);
 
         bytes32 v2Topic0 = keccak256(
-            "ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32)"
+            "ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
         );
         bool foundV2Log0 = false;
         for (uint256 i = 0; i < logs0.length; i++) {
             if (logs0[i].emitter == address(gate) && logs0[i].topics[0] == v2Topic0) {
                 foundV2Log0 = true;
-                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash) = abi.decode(
+                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash,,) = abi.decode(
                     logs0[i].data,
                     (
                         uint256,
@@ -954,6 +954,8 @@ contract Stage3IntegrationTest {
                         bytes32,
                         bytes32,
                         uint256,
+                        bytes32,
+                        bytes32,
                         bytes32
                     )
                 );
@@ -990,7 +992,7 @@ contract Stage3IntegrationTest {
         for (uint256 i = 0; i < logs1.length; i++) {
             if (logs1[i].emitter == address(gate) && logs1[i].topics[0] == v2Topic0) {
                 foundV2Log1 = true;
-                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash) = abi.decode(
+                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash,,) = abi.decode(
                     logs1[i].data,
                     (
                         uint256,
@@ -1008,6 +1010,8 @@ contract Stage3IntegrationTest {
                         bytes32,
                         bytes32,
                         uint256,
+                        bytes32,
+                        bytes32,
                         bytes32
                     )
                 );

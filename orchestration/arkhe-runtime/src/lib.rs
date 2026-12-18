@@ -37,6 +37,7 @@ pub mod emergent_aggregator;
 pub mod evm_governance_hub;
 pub mod exec_dispatch;
 pub mod federation;
+pub mod federation_pool;
 #[cfg(feature = "sqlite-activation")]
 pub mod governed_executor;
 #[cfg(feature = "sqlite-activation")]
@@ -455,14 +456,16 @@ impl<R: PolicyResolver> Runtime<R> {
             let Some(bridge) = bridge else {
                 return Err(GovernedPipelineError::CognitionBridgeUnavailable);
             };
+            let monitor = crate::acal_monitor::AcalMonitorService::new();
             let evaluation = self
-                .evaluate_cognitive_proposal_async(
+                .evaluate_cognitive_proposal_async_with_monitor(
                     bridge,
                     intent.clone(),
                     telemetry,
                     policy.clone(),
+                    &monitor,
                 )
-                .await;
+                .await?;
 
             let cognitive_envelope = EvidenceEnvelope {
                 record_hash: evaluation.proposal.proposal_digest,
@@ -752,6 +755,8 @@ pub enum GovernedPipelineError {
     MissingWorkerOrTelemetry,
     #[error("cognition bridge unavailable")]
     CognitionBridgeUnavailable,
+    #[error("ACAL IPC telemetry invalid: {0}")]
+    AcalSchemaInvalid(#[from] arkhe_cognition_bridge::AcalSchemaError),
     #[error("host telemetry attestation rejected: {0}")]
     TelemetryAttestationRejected(String),
     #[error("Lean 4 formal verifier unavailable: {0}")]

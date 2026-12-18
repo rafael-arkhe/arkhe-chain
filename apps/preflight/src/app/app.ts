@@ -13,7 +13,7 @@ import {
 } from './models/arkhe.types';
 import {
   AudioComparativeMetricsView,
-  AudioDeckMetadata,
+  AudioDeckView,
   C2paInspectState,
   C2paVerifiedStatus,
   ClopperPearsonResult,
@@ -25,6 +25,11 @@ import {
 } from './models/tab-views.types';
 import {ArkheVerifierService} from './services/arkhe-verifier.service';
 import {AudioMetricsDspResult} from './services/preflight-worker.protocol';
+import {
+  AudioDeckStore,
+  DSP_TARGET_SAMPLE_RATE,
+  MAX_LOCAL_AUDIO_BYTES
+} from './services/audio-deck.store';
 import {C2paInspectionStore} from './services/c2pa-inspection.store';
 import {PreflightNotificationService} from './services/preflight-notification.service';
 import {ReportExportFormat, ReportExportService} from './services/report-export.service';
@@ -61,19 +66,7 @@ export type NavTab =
   | 'selftest' 
   | 'editor';
 
-const MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024;
-export const MAX_LOCAL_AUDIO_BYTES = MAX_AUDIO_UPLOAD_BYTES;
-const DSP_TARGET_SAMPLE_RATE = 16000;
-const DSP_MAX_DURATION_SEC = 30;
-const DSP_MAX_SAMPLES = DSP_TARGET_SAMPLE_RATE * DSP_MAX_DURATION_SEC;
-const WAVEFORM_BAR_COUNT = 64;
-const DEFAULT_WAVEFORM_POINTS: readonly number[] = Array<number>(WAVEFORM_BAR_COUNT).fill(10);
-const DEMO_AUDIO_METADATA: AudioDeckMetadata = {
-  mimeType: 'audio/wav',
-  sampleRate: 44100,
-  durationSec: 3.2,
-  channels: 1,
-};
+export {MAX_LOCAL_AUDIO_BYTES};
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-root',
@@ -103,6 +96,7 @@ export class App {
   private verifier = inject(ArkheVerifierService);
   private reportExporter = inject(ReportExportService);
   private destroyRef = inject(DestroyRef);
+  readonly audioDeckStore = inject(AudioDeckStore);
   readonly c2paStore = inject(C2paInspectionStore);
   readonly notifications = inject(PreflightNotificationService);
   readonly solanaInspectionStore = inject(SolanaInspectionStore);
@@ -151,24 +145,22 @@ export class App {
   readonly ledgerFileName = signal<string>(`arkhe_ledger_${PREFLIGHT_VERSION.versionTag.replace('.', '')}.json`);
   readonly ledgerSource = signal<'demo' | 'local'>('demo');
 
-  // Audio payloads
-  readonly audioAName = signal<string>(this.scenarios()[0].audioAName);
-  readonly audioBName = signal<string>(this.scenarios()[0].audioBName);
-  readonly audioABytes = signal<Uint8Array | null>(this.scenarios()[0].audioABytes);
-  readonly audioBBytes = signal<Uint8Array | null>(this.scenarios()[0].audioBBytes);
-  readonly audioAMeta = signal<AudioDeckMetadata>(DEMO_AUDIO_METADATA);
-  readonly audioBMeta = signal<AudioDeckMetadata>(DEMO_AUDIO_METADATA);
-  readonly audioAComputedSha = signal<string>('—');
-  readonly audioBComputedSha = signal<string>('—');
-  readonly audioAJumbfScan = signal<JumbfScanResult | null>(null);
-  readonly audioBJumbfScan = signal<JumbfScanResult | null>(null);
-  readonly audioAIsLocalUpload = signal<boolean>(false);
-  readonly audioBIsLocalUpload = signal<boolean>(false);
-  readonly audioATampered = signal<boolean>(false);
-  readonly audioBTampered = signal<boolean>(false);
+  // Audio payloads (delegated to AudioDeckStore)
+  readonly audioAName = this.audioDeckStore.audioAName;
+  readonly audioBName = this.audioDeckStore.audioBName;
+  readonly audioABytes = this.audioDeckStore.audioABytes;
+  readonly audioBBytes = this.audioDeckStore.audioBBytes;
+  readonly audioAComputedSha = this.audioDeckStore.audioAComputedSha;
+  readonly audioBComputedSha = this.audioDeckStore.audioBComputedSha;
+  readonly audioAJumbfScan = this.audioDeckStore.audioAJumbfScan;
+  readonly audioBJumbfScan = this.audioDeckStore.audioBJumbfScan;
+  readonly audioAIsLocalUpload = this.audioDeckStore.audioAIsLocalUpload;
+  readonly audioBIsLocalUpload = this.audioDeckStore.audioBIsLocalUpload;
+  readonly audioATampered = this.audioDeckStore.audioATampered;
+  readonly audioBTampered = this.audioDeckStore.audioBTampered;
   readonly audioASource = this.c2paStore.audioASource;
   readonly audioBSource = this.c2paStore.audioBSource;
-  readonly intakeAudioTarget = signal<'A' | 'B'>('A');
+  readonly intakeAudioTarget = this.audioDeckStore.intakeAudioTarget;
   readonly intakeMessages = this.c2paStore.intakeMessages;
   readonly browserAudioMetrics = signal<AudioComparativeMetricsView | null>(null);
   private audioMetricsSeq = 0;
@@ -181,15 +173,11 @@ export class App {
   readonly c2paBInspectState = this.c2paStore.c2paBInspectState;
   readonly activeInspectorTarget = this.c2paStore.activeInspectorTarget;
   readonly dropzoneError = this.c2paStore.dropzoneError;
-  private userUploadedA = false;
-  private userUploadedB = false;
 
   private audioAId: string | null = null;
   private audioBId: string | null = null;
   private audioARegisteredBytes: Uint8Array | null = null;
   private audioBRegisteredBytes: Uint8Array | null = null;
-  private audioASeq = 0;
-  private audioBSeq = 0;
   private audioARegistration: Promise<void> | null = null;
   private audioBRegistration: Promise<void> | null = null;
 
@@ -445,22 +433,23 @@ export class App {
     return {nodes, edges, width: Math.max(760, currentX + 60), height: 320};
   });
 
-  // Audio waveforms decoded PCM peak bars
-  readonly audioAWaveformPoints = signal<readonly number[]>(DEFAULT_WAVEFORM_POINTS);
-  readonly audioBWaveformPoints = signal<readonly number[]>(DEFAULT_WAVEFORM_POINTS);
+  // Audio deck views & waveforms (delegated to AudioDeckStore)
+  readonly audioAWaveformPoints = this.audioDeckStore.audioAWaveformPoints;
+  readonly audioBWaveformPoints = this.audioDeckStore.audioBWaveformPoints;
+
+  readonly audioDeckA = computed<AudioDeckView>(() =>
+    this.audioDeckStore.buildDeckView('A', this.currentLedger()),
+  );
+
+  readonly audioDeckB = computed<AudioDeckView>(() =>
+    this.audioDeckStore.buildDeckView('B', this.currentLedger()),
+  );
 
   private verificationRequestId = 0;
   private jsonVerifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-  readonly audioASizeKb = computed(() => {
-    const bytes = this.audioABytes();
-    return bytes ? (bytes.length / 1024).toFixed(1) : '0';
-  });
-
-  readonly audioBSizeKb = computed(() => {
-    const bytes = this.audioBBytes();
-    return bytes ? (bytes.length / 1024).toFixed(1) : '0';
-  });
+  readonly audioASizeKb = this.audioDeckStore.audioASizeKb;
+  readonly audioBSizeKb = this.audioDeckStore.audioBSizeKb;
 
   readonly ledgerSizeKb = computed(() => {
     const raw = this.rawJsonString();
@@ -542,12 +531,12 @@ export class App {
       return {
         source: 'analyzing',
         badgeLabel: 'Analisando PCM Local…',
-        sourceLabel: 'Analisando',
+        sourceLabel: 'Analisando PCM Local…',
         reason: deckReason,
-        clapCosine: 'Não medido',
-        pitchContourDtw: 'Não medido',
-        harmonicChromaCorrelation: 'Não medido',
-        rhythmOnsetIou: 'Não medido',
+        clapCosine: 'Analisando…',
+        pitchContourDtw: 'Analisando…',
+        harmonicChromaCorrelation: 'Analisando…',
+        rhythmOnsetIou: 'Analisando…',
         melodicStatus: null,
         methodNote:
           'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s) — não equivale a embeddings neurais CLAP de servidor.',
@@ -567,7 +556,9 @@ export class App {
   readonly audioMetrics = this.audioComparativeMetrics;
 
   constructor() {
-    this.c2paStore.resetBothToDemo(this.scenarios()[0]);
+    const initialScenario = this.scenarios()[0];
+    this.audioDeckStore.loadDemoScenario(initialScenario);
+    this.c2paStore.resetBothToDemo(initialScenario);
 
     let lastSettledSeq = this.c2paStore.inspectionSettledSeq();
     effect(() => {
@@ -586,8 +577,8 @@ export class App {
       this.audioARegisteredBytes = null;
       this.audioBRegisteredBytes = null;
     });
-    this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes());
-    this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes());
+    this.audioARegistration = this.registerAudioBuffer('A', this.audioABytes(), false, this.audioDeckStore.currentSeq('A'));
+    this.audioBRegistration = this.registerAudioBuffer('B', this.audioBBytes(), false, this.audioDeckStore.currentSeq('B'));
     void this.loadHealthMetadata();
     void this.c2paStore.probeBackendStatus();
     void this.executeVerification();
@@ -749,27 +740,11 @@ export class App {
     this.ledgerFileName.set(`arkhe_ledger_${found.id}.json`);
     this.ledgerSource.set('demo');
     this.c2paStore.resetBothToDemo(found);
-    this.audioABytes.set(found.audioABytes);
-    this.audioBBytes.set(found.audioBBytes);
-    this.audioAName.set(found.audioAName);
-    this.audioBName.set(found.audioBName);
-    this.audioAMeta.set(DEMO_AUDIO_METADATA);
-    this.audioBMeta.set(DEMO_AUDIO_METADATA);
-    this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-    this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-    this.audioAIsLocalUpload.set(false);
-    this.audioBIsLocalUpload.set(false);
-    this.audioATampered.set(false);
-    this.audioBTampered.set(false);
-    this.intakeAudioTarget.set('A');
+    this.audioDeckStore.loadDemoScenario(found);
     this.audioMetricsSeq++;
     this.browserAudioMetrics.set(null);
-    this.audioAJumbfScan.set(null);
-    this.audioBJumbfScan.set(null);
-    this.audioASeq++;
-    this.audioBSeq++;
-    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false);
-    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false);
+    this.audioARegistration = this.registerAudioBuffer('A', found.audioABytes, false, this.audioDeckStore.currentSeq('A'));
+    this.audioBRegistration = this.registerAudioBuffer('B', found.audioBBytes, false, this.audioDeckStore.currentSeq('B'));
     void this.executeVerification();
   }
 
@@ -912,24 +887,21 @@ export class App {
   }
 
   downloadAudio(target: 'A' | 'B') {
-    const bytes = target === 'A' ? this.audioABytes() : this.audioBBytes();
-    const name = target === 'A' ? this.audioAName() : this.audioBName();
-    const meta = target === 'A' ? this.audioAMeta() : this.audioBMeta();
-    if (!bytes) return;
+    const payload = this.audioDeckStore.getDownloadPayload(target);
+    if (!payload) return;
 
-    const mimeType = meta.mimeType || 'application/octet-stream';
-    const arrayBuffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(arrayBuffer).set(bytes);
-    const blob = new Blob([arrayBuffer], {type: mimeType});
+    const arrayBuffer = new ArrayBuffer(payload.bytes.byteLength);
+    new Uint8Array(arrayBuffer).set(payload.bytes);
+    const blob = new Blob([arrayBuffer], {type: payload.mimeType});
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = name;
+    a.download = payload.fileName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    this.notifications.info(`Download iniciado: ${name}`);
+    this.notifications.info(`Download iniciado: ${payload.fileName}`);
   }
 
   async handleAudioFileUpload(target: 'A' | 'B', event: Event) {
@@ -965,15 +937,10 @@ export class App {
     }
 
     if (audioFiles.length === 1) {
-      const target = this.intakeAudioTarget();
-      const loaded = await this.loadLocalAudioFile(target, audioFiles[0]);
-      if (loaded && target === 'A') {
-        this.intakeAudioTarget.set('B');
-      }
+      await this.loadLocalAudioFile(this.intakeAudioTarget(), audioFiles[0]);
     } else if (audioFiles.length >= 2) {
       await this.loadLocalAudioFile('A', audioFiles[0]);
       await this.loadLocalAudioFile('B', audioFiles[1]);
-      this.intakeAudioTarget.set('A');
       if (audioFiles.length > 2) {
         const ignoredNames = audioFiles.slice(2).map(f => f.name || 'arquivo sem nome');
         const ignoredList = ignoredNames.join(', ');
@@ -1031,60 +998,27 @@ export class App {
     }
   }
 
-  async loadLocalAudioFile(target: 'A' | 'B', file: File): Promise<boolean> {
-    if (file.size > MAX_AUDIO_UPLOAD_BYTES) {
-      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
-      const msg = `Arquivo "${file.name}" (${sizeMb} MB) excede o limite de 25 MB.`;
-      this.dropzoneError.set(msg);
-      this.notifications.error(msg);
-      return false;
+  async loadLocalAudioFile(target: 'A' | 'B', file: File) {
+    const result = await this.audioDeckStore.loadLocalFile(
+      target,
+      file,
+      this.currentLedger().trust_policy,
+    );
+    if (!result.accepted) {
+      this.notifications.error(result.error);
+      return;
     }
 
+    this.audioMetricsSeq++;
     this.browserAudioMetrics.set(null);
-    const arrayBuffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuffer);
-
-    this.dropzoneError.set(null);
-    const initialMeta: AudioDeckMetadata = {
-      mimeType: this.inferAudioMimeType(file),
-      sampleRate: null,
-      durationSec: null,
-      channels: null,
-    };
 
     if (target === 'A') {
-      this.userUploadedA = true;
-      this.audioASource.set('local');
-      this.audioABytes.set(bytes);
-      this.audioAName.set(file.name);
-      this.audioAMeta.set(initialMeta);
-      this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-      this.audioAIsLocalUpload.set(true);
-      this.audioAJumbfScan.set(null);
+      this.audioARegistration = this.registerAudioBuffer('A', result.bytes, true, result.seq);
     } else {
-      this.userUploadedB = true;
-      this.audioBSource.set('local');
-      this.audioBBytes.set(bytes);
-      this.audioBName.set(file.name);
-      this.audioBMeta.set(initialMeta);
-      this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-      this.audioBIsLocalUpload.set(true);
-      this.audioBJumbfScan.set(null);
+      this.audioBRegistration = this.registerAudioBuffer('B', result.bytes, true, result.seq);
     }
-
-    // Delegate source tracking and abortable backend C2PA inspection to C2paInspectionStore
-    void this.c2paStore.inspectLocalAudio(target, file, bytes, this.currentLedger().trust_policy);
-
-    if (target === 'A') {
-      this.audioATampered.set(false);
-      this.audioARegistration = this.registerAudioBuffer('A', bytes, true);
-    } else {
-      this.audioBTampered.set(false);
-      this.audioBRegistration = this.registerAudioBuffer('B', bytes, true);
-    }
-    void this.computeLocalAudioMetrics();
+    void this.computeLocalAudioMetrics(false);
     void this.executeVerification();
-    return true;
   }
 
   setAudioToMatchTarget(target: 'A' | 'B') {
@@ -1092,31 +1026,13 @@ export class App {
     if (scn) {
       const bytes = target === 'A' ? scn.audioABytes : scn.audioBBytes;
       this.dropzoneError.set(null);
+      const seq = this.audioDeckStore.restoreDeckToDemo(target, scn);
       if (target === 'A') {
-        this.audioASeq++;
-        this.audioASource.set('demo');
-        this.audioABytes.set(bytes);
-        this.audioAMeta.set(DEMO_AUDIO_METADATA);
-        this.audioAWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-        this.audioAIsLocalUpload.set(false);
-        this.audioATampered.set(false);
-        this.audioAJumbfScan.set(null);
-        this.audioAName.set(scn.audioAName);
-        this.intakeAudioTarget.set('A');
         this.c2paStore.resetTargetToDemo('A', scn.audioAName, scn.c2paAVerified);
-        this.audioARegistration = this.registerAudioBuffer('A', bytes, false);
+        this.audioARegistration = this.registerAudioBuffer('A', bytes, false, seq);
       } else {
-        this.audioBSeq++;
-        this.audioBSource.set('demo');
-        this.audioBBytes.set(bytes);
-        this.audioBMeta.set(DEMO_AUDIO_METADATA);
-        this.audioBWaveformPoints.set(DEFAULT_WAVEFORM_POINTS);
-        this.audioBIsLocalUpload.set(false);
-        this.audioBTampered.set(false);
-        this.audioBJumbfScan.set(null);
-        this.audioBName.set(scn.audioBName);
         this.c2paStore.resetTargetToDemo('B', scn.audioBName, scn.c2paBVerified);
-        this.audioBRegistration = this.registerAudioBuffer('B', bytes, false);
+        this.audioBRegistration = this.registerAudioBuffer('B', bytes, false, seq);
       }
       if (
         !this.audioAIsLocalUpload() &&
@@ -1127,8 +1043,9 @@ export class App {
         this.audioMetricsSeq++;
         this.browserAudioMetrics.set(null);
       } else {
+        this.audioMetricsSeq++;
         this.browserAudioMetrics.set(null);
-        void this.computeLocalAudioMetrics();
+        void this.computeLocalAudioMetrics(false);
       }
       void this.executeVerification();
       this.notifications.info(`Áudio ${target} restaurado para o padrão do cenário.`);
@@ -1136,26 +1053,20 @@ export class App {
   }
 
   tamperAudio(target: 'A' | 'B') {
-    const existing = target === 'A' ? this.audioABytes() : this.audioBBytes();
-    if (!existing) return;
-    this.browserAudioMetrics.set(null);
-    const tampered = new Uint8Array(existing.length + 4);
-    tampered.set(existing, 0);
-    tampered.set([0xde, 0xad, 0xbe, 0xef], existing.length);
+    const result = this.audioDeckStore.tamperDeck(target);
+    if (!result) return;
 
+    this.audioMetricsSeq++;
+    this.browserAudioMetrics.set(null);
+
+    const isLocal = target === 'A' ? this.audioAIsLocalUpload() : this.audioBIsLocalUpload();
     if (target === 'A') {
-      this.audioATampered.set(true);
-      this.audioABytes.set(tampered);
-      this.audioAComputedSha.set('—');
-      this.audioARegistration = this.registerAudioBuffer('A', tampered);
+      this.audioARegistration = this.registerAudioBuffer('A', result.bytes, isLocal, result.seq);
     } else {
-      this.audioBTampered.set(true);
-      this.audioBBytes.set(tampered);
-      this.audioBComputedSha.set('—');
-      this.audioBRegistration = this.registerAudioBuffer('B', tampered);
+      this.audioBRegistration = this.registerAudioBuffer('B', result.bytes, isLocal, result.seq);
     }
 
-    void this.computeLocalAudioMetrics();
+    void this.computeLocalAudioMetrics(false);
     void this.executeVerification();
     this.notifications.warning(`Áudio ${target} corrompido com bytes de injeção (dispara falha em I1${target.toLowerCase()}).`);
   }
@@ -1384,7 +1295,7 @@ export class App {
     });
   }
 
-  async computeLocalAudioMetrics(): Promise<void> {
+  async computeLocalAudioMetrics(forceRedecode = true): Promise<void> {
     const seq = ++this.audioMetricsSeq;
     const bytesA = this.audioABytes();
     const bytesB = this.audioBBytes();
@@ -1395,42 +1306,23 @@ export class App {
       return;
     }
 
+    if (!this.audioDeckStore.isWebAudioAvailable()) {
+      this.browserAudioMetrics.set(
+        this.buildUnmeasuredAudioMetricsView(
+          'Falha ao decodificar áudio via Web Audio API: Web Audio API indisponível neste navegador.'
+        )
+      );
+      return;
+    }
+
     try {
-      const [resultA, resultB] = await Promise.allSettled([
-        this.decodeToDownsampledMonoPcm(bytesA),
-        this.decodeToDownsampledMonoPcm(bytesB),
+      const [pcmA, pcmB] = await Promise.all([
+        this.audioDeckStore.getDownsampledMonoPcm('A', {forceRedecode}),
+        this.audioDeckStore.getDownsampledMonoPcm('B', {forceRedecode}),
       ]);
       if (seq !== this.audioMetricsSeq) return;
 
-      if (resultA.status === 'fulfilled') {
-        const decA = resultA.value;
-        this.audioAMeta.update(prev => ({
-          ...prev,
-          sampleRate: decA.sampleRate,
-          durationSec: decA.durationSec,
-          channels: decA.channels,
-        }));
-        this.audioAWaveformPoints.set(decA.waveformPoints);
-      }
-      if (resultB.status === 'fulfilled') {
-        const decB = resultB.value;
-        this.audioBMeta.update(prev => ({
-          ...prev,
-          sampleRate: decB.sampleRate,
-          durationSec: decB.durationSec,
-          channels: decB.channels,
-        }));
-        this.audioBWaveformPoints.set(decB.waveformPoints);
-      }
-
-      if (resultA.status === 'rejected') throw resultA.reason;
-      if (resultB.status === 'rejected') throw resultB.reason;
-
-      const metrics = await this.verifier.computeAudioMetrics(
-        resultA.value.pcm,
-        resultB.value.pcm,
-        DSP_TARGET_SAMPLE_RATE
-      );
+      const metrics = await this.verifier.computeAudioMetrics(pcmA, pcmB, DSP_TARGET_SAMPLE_RATE);
       if (seq !== this.audioMetricsSeq) return;
 
       this.browserAudioMetrics.set(this.buildBrowserDspAudioMetricsView(metrics));
@@ -1642,6 +1534,7 @@ export class App {
     target: 'A' | 'B',
     bytes: Uint8Array | null,
     isLocalUpload = false,
+    expectedSeq?: number,
   ): Promise<void> | null {
     const source: 'demo' | 'local' = isLocalUpload ? 'local' : 'demo';
     const existingId = target === 'A' ? this.audioAId : this.audioBId;
@@ -1650,7 +1543,7 @@ export class App {
       return null;
     }
 
-    const seq = target === 'A' ? ++this.audioASeq : ++this.audioBSeq;
+    const seq = expectedSeq ?? this.audioDeckStore.currentSeq(target);
     const prevId = target === 'A' ? this.audioAId : this.audioBId;
     if (prevId) {
       this.verifier.releaseAudio(prevId);
@@ -1664,20 +1557,13 @@ export class App {
     }
 
     if (!bytes) {
-      if (target === 'A') {
-        this.audioAComputedSha.set('—');
-        this.audioAJumbfScan.set(null);
-      } else {
-        this.audioBComputedSha.set('—');
-        this.audioBJumbfScan.set(null);
-      }
+      this.audioDeckStore.clearRegistrationState(target);
       return null;
     }
 
     const task = (async () => {
       const result = await this.verifier.registerAudio(bytes);
-      const currentSeq = target === 'A' ? this.audioASeq : this.audioBSeq;
-      if (seq !== currentSeq) {
+      if (!this.audioDeckStore.setRegistrationResult(target, seq, result.sha256, result.jumbfScan)) {
         this.verifier.releaseAudio(result.audioId);
         return;
       }
@@ -1685,8 +1571,6 @@ export class App {
       if (target === 'A') {
         this.audioAId = result.audioId;
         this.audioARegisteredBytes = bytes;
-        this.audioAComputedSha.set(result.sha256);
-        this.audioAJumbfScan.set(result.jumbfScan);
         if (isLocalUpload) {
           this.c2paStore.applyBrowserJumbfFallback(
             'A',
@@ -1697,8 +1581,6 @@ export class App {
       } else {
         this.audioBId = result.audioId;
         this.audioBRegisteredBytes = bytes;
-        this.audioBComputedSha.set(result.sha256);
-        this.audioBJumbfScan.set(result.jumbfScan);
         if (isLocalUpload) {
           this.c2paStore.applyBrowserJumbfFallback(
             'B',
@@ -1723,39 +1605,6 @@ export class App {
       clearTimeout(this.jsonVerifyTimer);
       this.jsonVerifyTimer = null;
     }
-  }
-
-  private inferAudioMimeType(file: File): string {
-    const rawType = (file.type || '').trim();
-    if (rawType) return rawType;
-    const lower = (file.name || '').toLowerCase();
-    if (lower.endsWith('.wav')) return 'audio/wav';
-    if (lower.endsWith('.mp3')) return 'audio/mpeg';
-    if (lower.endsWith('.flac')) return 'audio/flac';
-    if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
-    if (lower.endsWith('.ogg')) return 'audio/ogg';
-    if (lower.endsWith('.opus')) return 'audio/opus';
-    if (lower.endsWith('.aac')) return 'audio/aac';
-    return 'application/octet-stream';
-  }
-
-  private computeWaveformBarsFromPcm(pcm: Float32Array): number[] {
-    if (pcm.length === 0) {
-      return [...DEFAULT_WAVEFORM_POINTS];
-    }
-    const points: number[] = [];
-    const step = Math.max(1, Math.floor(pcm.length / WAVEFORM_BAR_COUNT));
-    for (let i = 0; i < WAVEFORM_BAR_COUNT; i++) {
-      const start = i * step;
-      const end = i === WAVEFORM_BAR_COUNT - 1 ? pcm.length : Math.min(pcm.length, start + step);
-      let maxAmp = 0;
-      for (let s = start; s < end; s++) {
-        const amp = Math.abs(pcm[s]);
-        if (amp > maxAmp) maxAmp = amp;
-      }
-      points.push(Math.max(4, Math.min(48, Math.round(maxAmp * 48))));
-    }
-    return points;
   }
 
   private formatReleaseDate(isoDate: string): string {
@@ -1891,80 +1740,6 @@ export class App {
         {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '—', detail: 'Indisponível', tone: 'purple'},
       ],
       errorDetail,
-    };
-  }
-
-  private async decodeToDownsampledMonoPcm(bytes: Uint8Array): Promise<{
-    pcm: Float32Array;
-    sampleRate: number;
-    durationSec: number;
-    channels: number;
-    waveformPoints: number[];
-  }> {
-    if (typeof window === 'undefined') {
-      throw new Error('Ambiente sem suporte a Web Audio API.');
-    }
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
-    if (!AudioCtx) {
-      throw new Error('Web Audio API indisponível neste navegador.');
-    }
-    if (!this.audioContext || this.audioContext.state === 'closed') {
-      this.audioContext = new AudioCtx();
-    }
-
-    const arrayBuffer = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(arrayBuffer).set(bytes);
-    const decoded = await this.audioContext.decodeAudioData(arrayBuffer);
-
-    const srcRate = decoded.sampleRate > 0 ? decoded.sampleRate : DSP_TARGET_SAMPLE_RATE;
-    const channelCount = Math.max(1, decoded.numberOfChannels || 1);
-    const durationSec =
-      Number.isFinite(decoded.duration) && decoded.duration > 0
-        ? decoded.duration
-        : decoded.length / srcRate;
-    const maxSrcSamples = Math.min(decoded.length, Math.floor(srcRate * DSP_MAX_DURATION_SEC));
-
-    const mono = new Float32Array(maxSrcSamples);
-    if (typeof decoded.getChannelData === 'function') {
-      for (let ch = 0; ch < channelCount; ch++) {
-        const channelData = decoded.getChannelData(ch);
-        const limit = Math.min(maxSrcSamples, channelData.length);
-        for (let i = 0; i < limit; i++) {
-          mono[i] += channelData[i] / channelCount;
-        }
-      }
-    }
-
-    const waveformPoints = this.computeWaveformBarsFromPcm(mono);
-
-    let pcm: Float32Array;
-    if (srcRate === DSP_TARGET_SAMPLE_RATE) {
-      pcm = mono.length > DSP_MAX_SAMPLES ? mono.subarray(0, DSP_MAX_SAMPLES) : mono;
-    } else {
-      const targetLen = Math.min(
-        DSP_MAX_SAMPLES,
-        Math.max(1, Math.floor((mono.length * DSP_TARGET_SAMPLE_RATE) / srcRate))
-      );
-      const ratio = srcRate / DSP_TARGET_SAMPLE_RATE;
-      const resampled = new Float32Array(targetLen);
-      for (let i = 0; i < targetLen; i++) {
-        const srcIdx = i * ratio;
-        const idx0 = Math.floor(srcIdx);
-        const idx1 = Math.min(mono.length - 1, idx0 + 1);
-        const frac = srcIdx - idx0;
-        resampled[i] = mono[idx0] * (1 - frac) + mono[idx1] * frac;
-      }
-      pcm = resampled;
-    }
-
-    return {
-      pcm,
-      sampleRate: srcRate,
-      durationSec,
-      channels: channelCount,
-      waveformPoints,
     };
   }
 }

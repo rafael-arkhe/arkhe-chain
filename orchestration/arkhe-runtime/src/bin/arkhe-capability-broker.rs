@@ -313,12 +313,15 @@ async fn run_serve(
                         .map_err(|e| format!("failed creating db dir {}: {e}", parent.display()))?;
                 }
             }
-            Arc::new(BrokerDaemonState::open_halted(
-                &db_path,
-                resolver,
-                executor,
-                allowed_admin_uids.clone(),
-            )?)
+            Arc::new(
+                BrokerDaemonState::open_halted_async(
+                    &db_path,
+                    resolver,
+                    executor,
+                    allowed_admin_uids.clone(),
+                )
+                .await?,
+            )
         }
         JournalBackend::Postgres => {
             let url = database_url
@@ -564,7 +567,9 @@ mod tests {
                 assert!(kms_public_key_hex.is_some());
                 assert_eq!(kms_token_env.as_deref(), Some("ARKHE_KMS_BEARER_TOKEN"));
             }
-            Commands::Admin { .. } => panic!("expected Serve command"),
+            Commands::Admin { .. } | Commands::SubmitAction { .. } => {
+                panic!("expected Serve command")
+            }
         }
     }
 
@@ -597,7 +602,9 @@ mod tests {
                 assert_eq!(journal_backend, JournalBackend::Sqlite);
                 assert_eq!(db, Some(PathBuf::from("/tmp/journal.sqlite")));
             }
-            Commands::Admin { .. } => panic!("expected Serve command"),
+            Commands::Admin { .. } | Commands::SubmitAction { .. } => {
+                panic!("expected Serve command")
+            }
         }
     }
 

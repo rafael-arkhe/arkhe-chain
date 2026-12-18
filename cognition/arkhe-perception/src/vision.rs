@@ -1769,5 +1769,6 @@ pub fn camera_fault_worker_record(
         confidence_bps: Some(0),
         uncertainty_note: Some(note),
         execution_id: format!("perception:vision-fault:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     }
 }
