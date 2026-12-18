@@ -96,6 +96,7 @@ contract Governance {
     mapping(bytes32 => Proposal) public proposals;
     mapping(uint64 => bool) public consumedEmergencyRotationEpochs;
     mapping(bytes32 => bool) public consumedEmergencyEnvelopeHashes;
+    bytes32 public pendingEmergencyRotationId;
 
     error ZeroAddress();
     error InvalidVKey();
@@ -126,7 +127,7 @@ contract Governance {
     error EmergencyEnvelopeAlreadyConsumed();
     error EmergencyRotationEpochAlreadyConsumed();
     error EmergencyValidatorSetMismatch();
-    error SlhDsaStarkVerificationDeferredToPhase2();
+    error EmergencyRotationPendingTimelock();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -361,6 +362,9 @@ contract Governance {
         if (consumedEmergencyRotationEpochs[pv.rotationEpoch]) {
             revert EmergencyRotationEpochAlreadyConsumed();
         }
+        if (pendingEmergencyRotationId != bytes32(0)) {
+            revert EmergencyRotationPendingTimelock();
+        }
         if (
             pv.totalSlhDsaWeight == 0 ||
             pv.signedWeight > pv.totalSlhDsaWeight ||
@@ -380,6 +384,7 @@ contract Governance {
         p.certificateHash = pv.envelopeHash;
         p.status = Status.Passed;
         p.eta = uint64(block.timestamp + timelockDelay);
+        pendingEmergencyRotationId = proposalId;
 
         emit EmergencySlhDsaRotationRatified(
             proposalId,
@@ -400,7 +405,7 @@ contract Governance {
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Passed) revert ProposalNotPassed();
         if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
-        if (block.timestamp < p.eta) revert TimelockNotElapsed();
+        if (p.eta == 0 || block.timestamp < p.eta) revert TimelockNotElapsed();
         if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
 
         uint64 previousEpoch = epoch;
@@ -409,6 +414,9 @@ contract Governance {
         validatorSetHash = p.nextValidatorSetHash;
         totalValidatorWeight = p.nextTotalWeight;
         p.status = Status.Executed;
+        if (pendingEmergencyRotationId == proposalId) {
+            pendingEmergencyRotationId = bytes32(0);
+        }
 
         emit EpochTransitioned(
             previousEpoch,
@@ -432,6 +440,7 @@ contract Governance {
         Proposal storage p = proposals[proposalId];
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Pending) revert ProposalNotPending();
+        if (p.kind == ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
         if (block.timestamp > p.deadline) revert ProposalExpired();
 
         BftQuorumPublicValues memory pv = abi.decode(publicValues, (BftQuorumPublicValues));
@@ -463,6 +472,9 @@ contract Governance {
             if (p.kind == ProposalKind.Action) {
                 p.eta = uint64(block.timestamp + timelockDelay);
             } else if (p.kind == ProposalKind.EpochTransition) {
+                if (pendingEmergencyRotationId != bytes32(0)) {
+                    revert EmergencyRotationPendingTimelock();
+                }
                 if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
                 uint64 previousEpoch = epoch;
                 bytes32 previousHash = validatorSetHash;
@@ -579,21 +591,6 @@ contract Governance {
         bytes32 previous = slhDsaQuorumRoot;
         slhDsaQuorumRoot = newSlhDsaQuorumRoot;
         emit EmergencySlhDsaCommitmentUpdated(previous, newSlhDsaQuorumRoot, epoch, block.timestamp);
-    }
-
-    /**
-     * @notice Explicit Phase 2 hook for trustless on-chain PQ-STARK verification over `slhDsaQuorumRoot`.
-     * @dev Phase 1 intentionally ships NO stubbed or mocked STARK verifier; this hook always reverts
-     *      fail-closed until the PQ-STARK verifier soundness fix is delivered.
-     */
-    function rotateEmergencyAuthorityWithSlhDsaStark(
-        bytes32,
-        uint64,
-        uint256,
-        bytes calldata,
-        bytes calldata
-    ) external pure {
-        revert SlhDsaStarkVerificationDeferredToPhase2();
     }
 
     function _createProposal(
