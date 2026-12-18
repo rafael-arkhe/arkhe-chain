@@ -1204,7 +1204,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             aud: "arkhe-runtime".into(),
             scope: "cognition:write".into(),
             iat: now - 5,
-            exp: now + 300,
+            exp: now + 60,
             jti: "jti-cognition-surface-1".into(),
         },
         &delegation_key,

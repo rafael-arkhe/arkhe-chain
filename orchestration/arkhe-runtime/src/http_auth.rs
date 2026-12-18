@@ -41,6 +41,15 @@ impl HttpAuthPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
+    pub scopes: Vec<String>,
+    pub issuer: String,
+    pub jti: String,
+}
+
+impl AuthenticatedActor {
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        self.scopes.iter().any(|scope| scope == required_scope)
+    }
 }
 
 fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
@@ -102,14 +111,21 @@ pub fn verify_delegated_or_dev_token(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
+            scopes,
+            issuer: claims.iss,
+            jti: claims.jti,
         });
     }
 
     if allow_static_dev_token && verify_bearer_token(headers, static_dev_token) {
         return Ok(AuthenticatedActor {
             actor: static_dev_actor.to_owned(),
+            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            issuer: "static-dev-token".into(),
+            jti: "static-dev".into(),
         });
     }
 
@@ -214,7 +230,7 @@ mod tests {
                 aud: "arkhe-runtime".into(),
                 scope: "cognition:write".into(),
                 iat: now - 5,
-                exp: now + 300,
+                exp: now + 60,
                 jti: "jti-unit-1".into(),
             },
             key,
