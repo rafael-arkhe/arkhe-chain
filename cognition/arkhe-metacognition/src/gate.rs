@@ -161,8 +161,20 @@ impl WeightPayload {
     }
 }
 
+/// Representação intermediária usada para desserialização validada de [`GatePolicy`].
+#[derive(Debug, Clone, Deserialize)]
+struct RawGatePolicy {
+    max_delta_norm: f64,
+    max_budget_ratio: f64,
+    max_forgetting_tolerance: f64,
+    max_cumulative_delta_norm: f64,
+    allowed_scopes: Vec<String>,
+    delta_tolerance: f64,
+}
+
 /// Política imutável de limiares e escopos permitidos do gate (MG-6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGatePolicy")]
 pub struct GatePolicy {
     max_delta_norm: f64,
     max_budget_ratio: f64,
@@ -170,6 +182,21 @@ pub struct GatePolicy {
     max_cumulative_delta_norm: f64,
     allowed_scopes: Vec<String>,
     delta_tolerance: f64,
+}
+
+impl TryFrom<RawGatePolicy> for GatePolicy {
+    type Error = GateError;
+
+    fn try_from(raw: RawGatePolicy) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.max_delta_norm,
+            raw.max_budget_ratio,
+            raw.max_forgetting_tolerance,
+            raw.max_cumulative_delta_norm,
+            raw.delta_tolerance,
+            raw.allowed_scopes,
+        )
+    }
 }
 
 impl Default for GatePolicy {
@@ -2105,7 +2132,8 @@ impl LiveGwtHotTelemetryAdapter for MetacognitiveGate {
         &mut self,
         signal: &LiveTelemetrySignal,
     ) -> LiveBroadcastTelemetryTrace {
-        let derived_noise_level = derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
+        let derived_noise_level =
+            derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
         let event = BroadcastEvent {
             broadcast_id: signal.signal_id,
             source_module: signal.source_module.clone(),

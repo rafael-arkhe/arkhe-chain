@@ -1355,6 +1355,49 @@ fn compute_weights_hash(weights: &Bound<'_, PyAny>) -> PyResult<String> {
     rust_compute_weights_hash(&payload).map_err(gate_error_to_py)
 }
 
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn validate_gate_policy<'py>(
+    py: Python<'py>,
+    max_delta_norm: &Bound<'_, PyAny>,
+    max_budget_ratio: &Bound<'_, PyAny>,
+    max_forgetting_tolerance: &Bound<'_, PyAny>,
+    max_cumulative_delta_norm: &Bound<'_, PyAny>,
+    delta_tolerance: &Bound<'_, PyAny>,
+    allowed_scopes: &Bound<'_, PyAny>,
+) -> PyResult<(f64, f64, f64, f64, f64, Bound<'py, PyTuple>)> {
+    let max_delta = extract_non_bool_f64(max_delta_norm, "max_delta_norm")?;
+    let max_budget = extract_non_bool_f64(max_budget_ratio, "max_budget_ratio")?;
+    let max_forgetting =
+        extract_non_bool_f64(max_forgetting_tolerance, "max_forgetting_tolerance")?;
+    let max_cumulative =
+        extract_non_bool_f64(max_cumulative_delta_norm, "max_cumulative_delta_norm")?;
+    let tol = extract_non_bool_f64(delta_tolerance, "delta_tolerance")?;
+    if allowed_scopes.is_none() {
+        return Err(PyValueError::new_err(
+            "allowed_scopes deve ser uma coleção de strings",
+        ));
+    }
+    let scopes = extract_allowed_scopes(Some(allowed_scopes))?;
+    let policy = RustGatePolicy::new(
+        max_delta,
+        max_budget,
+        max_forgetting,
+        max_cumulative,
+        tol,
+        scopes,
+    )
+    .map_err(gate_error_to_py)?;
+    Ok((
+        policy.max_delta_norm(),
+        policy.max_budget_ratio(),
+        policy.max_forgetting_tolerance(),
+        policy.max_cumulative_delta_norm(),
+        policy.delta_tolerance(),
+        PyTuple::new(py, policy.allowed_scopes())?,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // arkhe-tee: Co-atestação TEE multi-esquema (BN254, BLS12-381, PQ STARK)
 // ---------------------------------------------------------------------------
@@ -1483,6 +1526,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLedgerEntry>()?;
     m.add_class::<PyMetacognitiveGate>()?;
     m.add_function(wrap_pyfunction!(compute_weights_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_gate_policy, m)?)?;
 
     // arkhe-tee co-attestation
     m.add(
