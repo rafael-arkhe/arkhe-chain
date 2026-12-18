@@ -1985,6 +1985,13 @@ async fn federated_work(
         canonical_digest: decode_hex(&payload.canonical_digest_hex)?,
         signer_public_key: decode_hex(&payload.signer_public_key_hex)?,
         signature: decode_hex(&payload.signature_hex)?,
+        logical_clock: Some(arkhe_federation_proto::LogicalClock {
+            lamport: 1,
+            vector: vec![arkhe_federation_proto::VectorClockEntry {
+                node_id: "http-gateway".to_string(),
+                counter: 1,
+            }],
+        }),
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
     let outcome = coordinator
