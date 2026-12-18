@@ -18,6 +18,10 @@ inputs:
     description: Argumentos adicionais passados para `uv sync --frozen` (ex. `--extra rsi-jax`).
     required: false
     default: ""
+  skip-uv-sync:
+    description: Quando "true", pula o passo `uv sync --frozen` para permitir restauração condicional via cache de wheels PyO3.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -49,6 +53,7 @@ runs:
         python -m pip install --no-cache-dir "uv>=0.6,<1.0"
 
     - name: Sync unified uv workspace and build arkhe-native
+      if: ${{ inputs.skip-uv-sync != 'true' }}
       shell: bash
       env:
         UV_SYNC_ARGS: ${{ inputs.uv-sync-args }}

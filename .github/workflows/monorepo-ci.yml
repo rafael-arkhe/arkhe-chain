@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 scripts/check_cargo_manifests.py
           python3 -B -m unittest scripts/tests/test_cargo_lock_integrity.py -v
-      - name: Validar cargo metadata --no-deps --locked e unicidade de pacotes
+      - name: Validar cargo metadata --locked e unicidade de pacotes
         run: |
           python3 - <<'PY'
           import json
@@ -43,20 +43,31 @@ jobs:
           import sys
 
           proc = subprocess.run(
-              ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+              ["cargo", "metadata", "--format-version", "1", "--locked"],
               capture_output=True,
               text=True,
           )
           if proc.returncode != 0:
-              print(f"::error::cargo metadata falhou no workspace raiz:\n{proc.stderr}", file=sys.stderr)
+              print(
+                  "::error::cargo metadata --locked falhou no workspace raiz. "
+                  "Verifique se Cargo.lock está sincronizado com Cargo.toml "
+                  "(execute 'cargo metadata --format-version 1 > /dev/null'):\n"
+                  f"{proc.stderr}",
+                  file=sys.stderr,
+              )
               sys.exit(1)
           data = json.loads(proc.stdout)
-          names = [pkg["name"] for pkg in data.get("packages", [])]
+          member_ids = set(data.get("workspace_members", []))
+          names = [
+              pkg["name"]
+              for pkg in data.get("packages", [])
+              if pkg.get("id") in member_ids
+          ]
           dupes = sorted({name for name in names if names.count(name) > 1})
           if dupes:
               print(f"::error::Pacotes duplicados no workspace: {dupes}", file=sys.stderr)
               sys.exit(1)
-          print(f"ok: workspace arkhe-chain validado ({len(names)} pacotes únicos).")
+          print(f"ok: workspace arkhe-chain validado com --locked ({len(names)} pacotes únicos).")
           PY
 
   detect-changes:
