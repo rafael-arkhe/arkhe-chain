@@ -12,7 +12,7 @@ use arkhe_runtime::{
     exec_dispatch::ExecAdapterCapabilityExecutor,
     federation::{FederationConfig, FederationCoordinator},
     lean_bridge::ConstitutionalLeanVerifier,
-    pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
+    pg_broker::{PgCorrelatedAuditSink, PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
     server::{build_router, LiveDispatchPipeline, LiveState},
     Runtime,
@@ -242,16 +242,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|v| v.trim().as_bytes().to_vec())
         .filter(|b| !b.is_empty());
-    let federation = FederationConfig::from_env(&tenant_id)
-        .map_err(std::io::Error::other)?
-        .map(FederationCoordinator::try_new)
-        .transpose()
-        .map_err(std::io::Error::other)?
-        .map(Arc::new);
+    let federation = match FederationConfig::from_env(&tenant_id).map_err(std::io::Error::other)? {
+        Some(cfg) => {
+            let audit_sink = Arc::new(
+                PgCorrelatedAuditSink::connect(&db_url, &tenant_id)
+                    .await
+                    .map_err(std::io::Error::other)?,
+            );
+            let coordinator = FederationCoordinator::try_new_with_audit_sink(cfg, audit_sink)
+                .await
+                .map_err(std::io::Error::other)?;
+            Some(Arc::new(coordinator))
+        }
+        None => None,
+    };
     if federation.is_some() {
         tracing::info!(
             tenant = %tenant_id,
-            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+            "mTLS gRPC federation coordinator initialized fail-closed with PostgreSQL correlated audit sink"
         );
     }
     let state = Arc::new(LiveState {
