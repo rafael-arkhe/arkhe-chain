@@ -199,14 +199,167 @@ pub fn canonical_receipt_payload_digest(receipt: &Receipt) -> [u8; 32] {
     Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &receipt_bytes).0
 }
 
+fn resolve_and_validate_receipt_envelope_bindings<'a>(
+    request: &'a VerifyRequest,
+    rosters: Option<&TenantRosters>,
+) -> Result<(&'a ReceiptEnvelope, Vec<u8>, Option<&'a str>), String> {
+    let envelope = match (
+        &request.receipt_envelope,
+        &request.receipt_envelope_mmr_proof,
+    ) {
+        (Some(env), _) => env,
+        (None, Some(_)) => {
+            return Err(
+                "receipt_envelope_mmr_proof fornecido sem receipt_envelope canônico".to_string(),
+            );
+        }
+        (None, None) => return Err("receipt_envelope ausente".to_string()),
+    };
+
+    if request.trust.schema != arkhe_flow::TRUST_SCHEMA {
+        return Err("schema de trust inválido para verificação de ReceiptEnvelope".to_string());
+    }
+
+    let receipt_tenant = request.receipt.body.get("tenant").and_then(Value::as_str);
+    if let (Some(req_t), Some(rec_t)) = (request.tenant.as_deref(), receipt_tenant) {
+        if req_t != rec_t {
+            return Err(format!(
+                "tenant do recibo '{rec_t}' diverge do tenant solicitado '{req_t}'"
+            ));
+        }
+    }
+    let resolved_tenant = request.tenant.as_deref().or(receipt_tenant);
+
+    if let Some(tenant_rosters) = rosters {
+        match resolved_tenant {
+            Some(t) if tenant_rosters.contains_trust(t, &request.trust) => {}
+            Some(t) => {
+                return Err(format!(
+                    "trust não autorizado no catálogo TenantRosters para o tenant '{t}'"
+                ));
+            }
+            None => {
+                return Err("tenant obrigatório quando TenantRosters está configurado".to_string());
+            }
+        }
+    }
+
+    let issuer = request
+        .receipt
+        .body
+        .get("issuer")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            "issuer ausente no recibo para resolução de chave do ReceiptEnvelope".to_string()
+        })?;
+    let scoped_key = format!("{issuer}:{}", envelope.suite.as_str());
+    let pk_hex = if envelope.suite == SuiteId::Ed25519 {
+        request
+            .trust
+            .keys
+            .get(&scoped_key)
+            .or_else(|| request.trust.keys.get(issuer))
+            .or_else(|| request.trust.keys.get(envelope.suite.as_str()))
+    } else {
+        request
+            .trust
+            .keys
+            .get(&scoped_key)
+            .or_else(|| request.trust.keys.get(envelope.suite.as_str()))
+            .or_else(|| request.trust.keys.get(issuer))
+    }
+    .ok_or_else(|| {
+        format!(
+            "chave pública para emissor '{issuer}' e suíte '{}' não encontrada em trust.keys",
+            envelope.suite
+        )
+    })?;
+    let public_key = hex::decode(pk_hex)
+        .map_err(|_| "chave pública em trust.keys contém hexadecimal inválido".to_string())?;
+
+    let expected_payload_digest = canonical_receipt_payload_digest(&request.receipt);
+    if envelope.payload_digest != expected_payload_digest {
+        return Err(
+            "payload_digest do ReceiptEnvelope diverge do digest BLAKE3 canônico do recibo"
+                .to_string(),
+        );
+    }
+
+    match (
+        envelope.mmr_proof,
+        request.receipt_envelope_mmr_proof.as_ref(),
+    ) {
+        (Some(mmr_ref), inclusion_opt) => {
+            let checkpoint = request.anchor_checkpoint.as_ref().ok_or_else(|| {
+                "ReceiptEnvelope.mmr_proof exige anchor_checkpoint configurado pelo auditor"
+                    .to_string()
+            })?;
+            let expected_root_hex = if let Some(sc) = &checkpoint.solana_checkpoint {
+                if sc.root_hex != checkpoint.root_sha256 {
+                    return Err(
+                        "solana_checkpoint.root_hex diverge de anchor_checkpoint.root_sha256"
+                            .to_string(),
+                    );
+                }
+                sc.root_hex.as_str()
+            } else {
+                checkpoint.root_sha256.as_str()
+            };
+            let expected_root: [u8; 32] = hex::decode(expected_root_hex)
+                .map_err(|_| "raiz do anchor_checkpoint em hexadecimal inválido".to_string())?
+                .try_into()
+                .map_err(|_| "raiz do anchor_checkpoint deve ter 32 bytes".to_string())?;
+            if mmr_ref.root != expected_root {
+                return Err(
+                    "raiz MMR do ReceiptEnvelope diverge do anchor_checkpoint configurado"
+                        .to_string(),
+                );
+            }
+            let inclusion = inclusion_opt.ok_or_else(|| {
+                "ReceiptEnvelope.mmr_proof exige receipt_envelope_mmr_proof para verificação de inclusão"
+                    .to_string()
+            })?;
+            if inclusion.leaf_index != mmr_ref.leaf_index
+                || inclusion.total_leaves != mmr_ref.total_leaves
+            {
+                return Err(
+                    "metadados de receipt_envelope_mmr_proof divergem de ReceiptEnvelope.mmr_proof"
+                        .to_string(),
+                );
+            }
+            if !verify_akg_mmr_v2_proof(&envelope.payload_digest, inclusion, &expected_root) {
+                return Err(
+                    "prova de inclusão AKG-MMR-v2 rejeitada contra o anchor_checkpoint".to_string(),
+                );
+            }
+        }
+        (None, Some(_)) => {
+            return Err(
+                "receipt_envelope_mmr_proof fornecido sem mmr_proof vinculado no ReceiptEnvelope"
+                    .to_string(),
+            );
+        }
+        (None, None) => {}
+    }
+
+    Ok((envelope, public_key, resolved_tenant))
+}
+
 /// Verifica um [`ReceiptEnvelope`] vinculado a `request.trust`, `request.receipt`,
 /// `request.anchor_checkpoint` e `TenantRosters::suite_policy_for` sem gravar no `WormGraph`.
 pub fn verify_bound_receipt_envelope(
-    _request: &VerifyRequest,
-    _rosters: Option<&TenantRosters>,
+    request: &VerifyRequest,
+    rosters: Option<&TenantRosters>,
 ) -> Result<Digest32, String> {
-    let _ = verify_akg_mmr_v2_proof;
-    Err("pipeline canônico de ReceiptEnvelope ainda não inicializado".to_string())
+    let (envelope, public_key, resolved_tenant) =
+        resolve_and_validate_receipt_envelope_bindings(request, rosters)?;
+    let policy = match (resolved_tenant, rosters) {
+        (Some(t), Some(r)) => r.suite_policy_for(t),
+        _ => SuitePolicy::mldsa65_only(),
+    };
+    let canonical_digest = verify_receipt_envelope(envelope, &public_key, &policy)
+        .map_err(|err| format!("falha na verificação canônica de ReceiptEnvelope: {err}"))?;
+    Ok(Digest32(canonical_digest))
 }
 
 /// Avalia uma requisição de verificação com notas localizadas e persiste o nó
@@ -215,12 +368,70 @@ pub async fn judge_and_record_with_rosters_localized(
     request: &VerifyRequest,
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
-    _wormgraph: &WormGraph,
+    wormgraph: &WormGraph,
 ) -> (Verdict, bool) {
-    (
-        judge_with_rosters_localized(request, rosters, locale),
-        false,
-    )
+    let mut verdict = judge_base_with_rosters_localized(request, rosters, locale);
+
+    if request.receipt_envelope.is_some() || request.receipt_envelope_mmr_proof.is_some() {
+        match resolve_and_validate_receipt_envelope_bindings(request, rosters) {
+            Ok((envelope, public_key, resolved_tenant)) => {
+                match verify_and_record_envelope(
+                    envelope,
+                    &public_key,
+                    resolved_tenant,
+                    rosters,
+                    wormgraph,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        verdict
+                            .components
+                            .insert("receipt_envelope".into(), "PASS".into());
+                        return (verdict, true);
+                    }
+                    Err(err) => {
+                        verdict
+                            .components
+                            .insert("receipt_envelope".into(), "FAIL".into());
+                        verdict.overall = "FAIL".into();
+                        verdict.notes.push(err.to_string());
+                        return (verdict, false);
+                    }
+                }
+            }
+            Err(reason) => {
+                verdict
+                    .components
+                    .insert("receipt_envelope".into(), "FAIL".into());
+                verdict.overall = "FAIL".into();
+                verdict.notes.push(reason);
+                return (verdict, false);
+            }
+        }
+    }
+
+    let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
+    let digest = hex::encode(Sha256::digest(&receipt_bytes));
+    let payload_digest = Digest32(canonical_receipt_payload_digest(&request.receipt));
+    let subject_digest = Digest32::blake3(
+        b"AKG:PROVENANCE:SUBJECT:v1\0",
+        verdict.receipt_id.as_bytes(),
+    );
+    let record_hash = Digest32::blake3(
+        b"AKG:PROVENANCE:VERDICT:v1\0",
+        format!("{}:{}:{}", verdict.receipt_id, verdict.overall, digest).as_bytes(),
+    );
+    let evidence_envelope = EvidenceEnvelope {
+        record_hash,
+        kind: verdict.kind.clone(),
+        subject: subject_digest,
+        payload_digest,
+        policy_digest: None,
+        causal_parents: Vec::new(),
+    };
+    let wormgraph_recorded = wormgraph.append_verified(evidence_envelope).await.is_ok();
+    (verdict, wormgraph_recorded)
 }
 
 #[derive(Clone, Default)]
@@ -519,7 +730,9 @@ pub fn handle_mcp_message(message: &Value) -> Option<Value> {
                             "expect_invariant": { "type": "string" },
                             "expect_invariant_version": { "type": "string" },
                             "anchor_checkpoint": { "type": "object" },
-                            "anchor_inclusion": { "type": "object" }
+                            "anchor_inclusion": { "type": "object" },
+                            "receipt_envelope": { "type": "string" },
+                            "receipt_envelope_mmr_proof": { "type": "object" }
                         }
                     }
                 }]
@@ -627,8 +840,7 @@ pub fn judge_with_rosters(request: &VerifyRequest, rosters: Option<&TenantRoster
     judge_with_rosters_localized(request, rosters, arkhe_l10n::Locale::PtBr)
 }
 
-/// Evaluate a verification request with localized multi-tenant notes.
-pub fn judge_with_rosters_localized(
+fn judge_base_with_rosters_localized(
     request: &VerifyRequest,
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
@@ -694,7 +906,18 @@ pub fn judge_with_rosters_localized(
         }
     }
 
-    if request.receipt_envelope.is_some() {
+    verdict
+}
+
+/// Evaluate a verification request with localized multi-tenant notes.
+pub fn judge_with_rosters_localized(
+    request: &VerifyRequest,
+    rosters: Option<&TenantRosters>,
+    locale: arkhe_l10n::Locale,
+) -> Verdict {
+    let mut verdict = judge_base_with_rosters_localized(request, rosters, locale);
+
+    if request.receipt_envelope.is_some() || request.receipt_envelope_mmr_proof.is_some() {
         match verify_bound_receipt_envelope(request, rosters) {
             Ok(_) => {
                 verdict
@@ -1473,31 +1696,15 @@ async fn verify_http(
             }
         }
     }
-    let mut verdict = judge_with_rosters_localized(&request, state.tenant_rosters.as_ref(), locale);
+    let (mut verdict, wormgraph_recorded) = judge_and_record_with_rosters_localized(
+        &request,
+        state.tenant_rosters.as_ref(),
+        locale,
+        &state.wormgraph,
+    )
+    .await;
     let receipt_bytes = serde_json::to_vec(&request.receipt).unwrap_or_default();
     let digest = hex::encode(Sha256::digest(&receipt_bytes));
-    let payload_digest = Digest32::blake3(b"AKG:PROVENANCE:RECEIPT:v1\0", &receipt_bytes);
-    let subject_digest = Digest32::blake3(
-        b"AKG:PROVENANCE:SUBJECT:v1\0",
-        verdict.receipt_id.as_bytes(),
-    );
-    let record_hash = Digest32::blake3(
-        b"AKG:PROVENANCE:VERDICT:v1\0",
-        format!("{}:{}:{}", verdict.receipt_id, verdict.overall, digest).as_bytes(),
-    );
-    let evidence_envelope = EvidenceEnvelope {
-        record_hash,
-        kind: verdict.kind.clone(),
-        subject: subject_digest,
-        payload_digest,
-        policy_digest: None,
-        causal_parents: Vec::new(),
-    };
-    let wormgraph_recorded = state
-        .wormgraph
-        .append_verified(evidence_envelope)
-        .await
-        .is_ok();
     verdict.persistence = match &state.pool {
         None => {
             if wormgraph_recorded {
