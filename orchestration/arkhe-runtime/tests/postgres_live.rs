@@ -437,6 +437,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         telemetry_verifying_key: None,
         domain_evidence_verifying_key: None,
         federation: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.

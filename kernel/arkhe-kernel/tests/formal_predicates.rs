@@ -1320,3 +1320,111 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
     };
     assert!(allowed(&i, &w, &p, &s).await);
 }
+
+#[tokio::test]
+async fn lean4_refinement_accepts_valid_quorum_and_rejects_forged_untrusted_duplicate_or_replayed_proof(
+) {
+    let v1 = SigningKey::from_bytes(&[61u8; 32]);
+    let v2 = SigningKey::from_bytes(&[62u8; 32]);
+    let v3 = SigningKey::from_bytes(&[63u8; 32]);
+    let rogue = SigningKey::from_bytes(&[64u8; 32]);
+
+    let (mut i, w) = base(
+        Digest32([10u8; 32]),
+        Digest32([11u8; 32]),
+        Digest32([12u8; 32]),
+        vec![],
+    );
+    i.intent_type = WorkIntentType::DraftDocument;
+    let pol_digest = binding().policy_digest;
+    let spec = Lean4RefinementPolicy {
+        required_kernel_mode: "lean4-ffi".into(),
+        quorum_threshold: 2,
+        total_verifiers: 3,
+        policy_digest: pol_digest,
+        trusted_verifiers: BTreeMap::from([
+            ("verifier-1".into(), v1.verifying_key().to_bytes()),
+            ("verifier-2".into(), v2.verifying_key().to_bytes()),
+            ("verifier-3".into(), v3.verifying_key().to_bytes()),
+        ]),
+    };
+    let p = Policy {
+        spec: FormalPredicate::Lean4Refinement(spec),
+        deny: false,
+    };
+
+    let sign_proof = |mut proof: Lean4RefinementProof, signers: &[(&str, &SigningKey)]| {
+        let digest = proof.signing_digest();
+        proof.quorum_signatures = signers
+            .iter()
+            .map(|(id, key)| Lean4VerifierSignature {
+                verifier_id: (*id).into(),
+                signature: key.sign(&digest.0).to_bytes().to_vec(),
+            })
+            .collect();
+        Store {
+            worker: w.clone(),
+            proof: Some(ProofCarryingOutput::Lean4Refinement(Box::new(proof))),
+            admitted: true,
+        }
+    };
+
+    let base_proof = Lean4RefinementProof {
+        intent_digest: i.digest(),
+        proposal_digest: w.digest(),
+        verdict_digest: Digest32([21u8; 32]),
+        commit_certificate_digest: Digest32([22u8; 32]),
+        policy_digest: pol_digest,
+        kernel_mode: "lean4-ffi".into(),
+        verdict_code: 0,
+        approved: true,
+        commit_lamport: 7,
+        quorum_signatures: vec![],
+    };
+
+    // Quórum 2-de-3 válido é aprovado pelo ContainmentGate.
+    let valid_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-2", &v2)],
+    );
+    assert!(allowed(&i, &w, &p, &valid_store).await);
+
+    // Assinatura forjada é rejeitada em modo fail-closed.
+    let mut forged_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-2", &v2)],
+    );
+    if let Some(ProofCarryingOutput::Lean4Refinement(proof)) = &mut forged_store.proof {
+        proof.quorum_signatures[0].signature[0] ^= 0xFF;
+    }
+    assert!(!allowed(&i, &w, &p, &forged_store).await);
+
+    // Assinatura duplicada do mesmo verificador não satisfaz quórum distinto.
+    let dup_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-1", &v1)],
+    );
+    assert!(!allowed(&i, &w, &p, &dup_store).await);
+
+    // Verificador fora de trusted_verifiers é rejeitado.
+    let untrusted_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("rogue-verifier", &rogue)],
+    );
+    assert!(!allowed(&i, &w, &p, &untrusted_store).await);
+
+    // Replay de prova assinada para outro WorkIntent é rejeitado.
+    let mut other_intent = i.clone();
+    other_intent.request_identity = RequestIdentity::new(b"formal-other-intent");
+    let mut replayed_proof = base_proof.clone();
+    replayed_proof.intent_digest = other_intent.digest();
+    let replay_store = sign_proof(replayed_proof, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+    assert!(!allowed(&i, &w, &p, &replay_store).await);
+
+    // proposal_digest divergente de worker.digest() é rejeitado mesmo com quórum válido.
+    let mut wrong_proposal = base_proof;
+    wrong_proposal.proposal_digest = Digest32([0xEEu8; 32]);
+    let wrong_proposal_store =
+        sign_proof(wrong_proposal, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+    assert!(!allowed(&i, &w, &p, &wrong_proposal_store).await);
+}
