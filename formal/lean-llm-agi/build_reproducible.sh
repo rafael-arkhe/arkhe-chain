@@ -28,7 +28,8 @@ PY
 
 # 2. Verify pinned Lean 4 toolchain
 LEAN_VER="$(lean --version)"
-if [[ "${LEAN_VER}" != *"${EXPECTED_TOOLCHAIN}"* ]]; then
+EXPECTED_VERSION="${EXPECTED_TOOLCHAIN#v}"
+if [[ "${LEAN_VER}" != *"version ${EXPECTED_VERSION}"* ]]; then
   echo "error: expected Lean ${EXPECTED_TOOLCHAIN}, found: ${LEAN_VER}" >&2
   exit 1
 fi
@@ -43,7 +44,13 @@ case "$(uname -s)" in
 esac
 
 KERNEL_LIB=".lake/build/lib/libllm__agi_AGIKernel.${EXT}"
+if [ ! -f "${KERNEL_LIB}" ] && [ -f ".lake/build/lib/libllm__agi__chain_AGIKernel.${EXT}" ]; then
+  KERNEL_LIB=".lake/build/lib/libllm__agi__chain_AGIKernel.${EXT}"
+fi
 PARAMS_LIB=".lake/build/lib/libllm__agi_AGIKernelParams.${EXT}"
+if [ ! -f "${PARAMS_LIB}" ] && [ -f ".lake/build/lib/libllm__agi__chain_AGIKernelParams.${EXT}" ]; then
+  PARAMS_LIB=".lake/build/lib/libllm__agi__chain_AGIKernelParams.${EXT}"
+fi
 LEAN_LIBDIR="$(lean --print-libdir)"
 LEAN_SHARED="${LEAN_LIBDIR}/libleanshared.${EXT}"
 

@@ -365,6 +365,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         federation: None,
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state.clone());
     let telem_attestation = SignedHostTelemetryBundle::sign(

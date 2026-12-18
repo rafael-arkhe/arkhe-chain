@@ -46,6 +46,7 @@ class CycleTests(unittest.TestCase):
             body=SimulatedBody(),
             action_gate_client=LocalActionGateClient(),
             strict_onchain_finality=False,
+            require_authority_token=False,
         )
 
     def test_cycle_latent_is_a_two_channel_bottleneck(self):

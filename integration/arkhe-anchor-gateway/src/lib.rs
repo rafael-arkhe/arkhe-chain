@@ -8,6 +8,7 @@
 pub mod rpc;
 pub mod server;
 pub mod timestamp;
+pub mod tls;
 pub mod witness;
 
 use arkhe_verify_core::anchor_attestation::{
@@ -24,9 +25,13 @@ pub use rpc::{
 };
 pub use server::{
     build_health_registry, compute_proxy_hmac_hex, router, router_with_health, GatewayAuth,
-    PROXY_HMAC_MAX_SKEW_SECS, PROXY_HMAC_SIG_HEADER, PROXY_HMAC_TS_HEADER,
+    VerifiedClientIdentity, PROXY_HMAC_MAX_SKEW_SECS, PROXY_HMAC_SIG_HEADER, PROXY_HMAC_TS_HEADER,
 };
 pub use timestamp::{HttpRfc3161TsaProvider, LocalRfc3161TsaProvider, TimestampProvider};
+pub use tls::{
+    build_tls_acceptor, resolve_tls_config_from_env, serve_tls, validate_health_bind, TlsConfig,
+    TlsError,
+};
 pub use witness::{
     HttpWitnessSigner, LocalEd25519WitnessSigner, WitnessQuorumCollector, WitnessSignRequest,
     WitnessSigner,

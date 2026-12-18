@@ -337,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         federation,
         #[cfg(feature = "cognition-full")]
         cognitive_surface,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state).merge(control_plane_routes);
 

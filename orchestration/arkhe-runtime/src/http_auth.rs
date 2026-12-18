@@ -1,11 +1,19 @@
-//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante.
+//! Autenticação HTTP compartilhada e middleware Axum do `arkhe-runtime`.
 //!
-//! Rejeita tokens esperados vazios ou compostos apenas por espaços em branco em modo
-//! fail-closed e compara os bytes do token usando `subtle::ConstantTimeEq`.
+//! Suporta verificação em tempo constante de tokens `Bearer` estáticos (quando
+//! explicitamente habilitados via `allow_static_dev_token`) e verificação de
+//! tokens delegados `v1.` assinados com HMAC-SHA256 (`delegation_key`), injetando
+//! `Extension<AuthenticatedActor>` nas rotas protegidas.
 
-use crate::http_error::HttpApiError;
+use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_l10n::Locale;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderMap, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
@@ -36,8 +44,8 @@ impl HttpAuthPolicy {
     }
 }
 
-/// Identidade autenticada derivada do token HMAC delegado (`tenant_id`)
-/// ou do ator estático de desenvolvimento.
+/// Ator autenticado injetado como `Extension<AuthenticatedActor>` pelo middleware Axum
+/// ou retornado por [`verify_delegated_or_dev_token`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
@@ -50,6 +58,66 @@ impl AuthenticatedActor {
     pub fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
+    pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
+        if !self.has_scope(required_scope) {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "INSUFFICIENT_SCOPE",
+                "http.error.AUTHORIZATION_REJECTED",
+            )
+            .with_field(
+                "required_scope",
+                serde_json::Value::String(required_scope.to_string()),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Política de autenticação HTTP aplicada pelo middleware Axum.
+///
+/// Rejeita em modo fail-closed quando `allow_static_dev_token` é `false` e nenhum
+/// token delegado `v1.` HMAC-SHA256 válido é fornecido.
+#[derive(Debug, Clone)]
+pub struct HttpAuthConfig {
+    pub static_token: String,
+    pub static_actor: String,
+    pub allow_static_dev_token: bool,
+    pub delegation_key: Option<Vec<u8>>,
+}
+
+impl HttpAuthConfig {
+    /// Política padrão para rotas standalone em desenvolvimento/teste (permite token estático).
+    pub fn static_dev(token: impl Into<String>, actor: impl Into<String>) -> Self {
+        Self {
+            static_token: token.into(),
+            static_actor: actor.into(),
+            allow_static_dev_token: true,
+            delegation_key: None,
+        }
+    }
+}
+
+/// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
+///
+/// Retorna `false` imediatamente (fail-closed) quando `expected_token` está vazio ou
+/// contém apenas espaços em branco, antes mesmo de inspecionar o cabeçalho `Authorization`.
+pub fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
+    if expected_token.trim().is_empty() {
+        return false;
+    }
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(header_str) = raw.to_str() else {
+        return false;
+    };
+    let Some(provided) = header_str.strip_prefix("Bearer ") else {
+        return false;
+    };
+    provided.len() == expected_token.len()
+        && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
 fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
@@ -68,8 +136,8 @@ fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             locale,
-            "CLOCK_OVERFLOW",
-            "http.error.CLOCK_OVERFLOW",
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
         )
     })
 }
@@ -132,32 +200,59 @@ pub fn verify_delegated_or_dev_token(
     Err(unauthorized())
 }
 
-/// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
-///
-/// Retorna `false` imediatamente (fail-closed) quando `expected_token` está vazio ou
-/// contém apenas espaços em branco, antes mesmo de inspecionar o cabeçalho `Authorization`.
-pub fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
-    if expected_token.trim().is_empty() {
-        return false;
+/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e retorna o [`AuthenticatedActor`].
+pub fn authenticate_headers(
+    headers: &HeaderMap,
+    config: &HttpAuthConfig,
+    locale: Locale,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    verify_delegated_or_dev_token(
+        headers,
+        config.delegation_key.as_deref(),
+        &config.static_token,
+        &config.static_actor,
+        config.allow_static_dev_token,
+        locale,
+    )
+}
+
+/// Middleware Axum que aplica `HttpAuthConfig`, rejeita credenciais inválidas em modo
+/// fail-closed e injeta `Extension<AuthenticatedActor>` na requisição.
+pub async fn auth_middleware(
+    State(config): State<Arc<HttpAuthConfig>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let locale = resolve_locale(request.headers());
+    match authenticate_headers(request.headers(), &config, locale) {
+        Ok(actor) => {
+            request.extensions_mut().insert(actor);
+            next.run(request).await
+        }
+        Err(err) => err.into_response(),
     }
-    let Some(raw) = headers.get(header::AUTHORIZATION) else {
-        return false;
-    };
-    let Ok(header_str) = raw.to_str() else {
-        return false;
-    };
-    let Some(provided) = header_str.strip_prefix("Bearer ") else {
-        return false;
-    };
-    provided.len() == expected_token.len()
-        && bool::from(provided.as_bytes().ct_eq(expected_token.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::verify_bearer_token;
-    use axum::http::header::{HeaderValue, AUTHORIZATION};
-    use axum::http::HeaderMap;
+    use super::{
+        auth_middleware, authenticate_headers, verify_bearer_token, AuthenticatedActor,
+        HttpAuthConfig,
+    };
+    use arkhe_l10n::Locale;
+    use axum::{
+        body::{to_bytes, Body},
+        extract::Extension,
+        http::{
+            header::{HeaderValue, AUTHORIZATION},
+            HeaderMap, Request, StatusCode,
+        },
+        middleware::from_fn_with_state,
+        routing::get,
+        Router,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
     fn headers_with_auth(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -288,5 +383,72 @@ mod tests {
             allow_static_dev_token: false,
         }
         .has_valid_credential());
+    }
+
+    #[tokio::test]
+    async fn middleware_blocks_static_token_when_disabled_and_injects_delegated_actor() {
+        let delegation_key = b"middleware-test-delegation-key-32b".to_vec();
+        let config = Arc::new(HttpAuthConfig {
+            static_token: "static-dev-secret".into(),
+            static_actor: "dev-actor".into(),
+            allow_static_dev_token: false,
+            delegation_key: Some(delegation_key.clone()),
+        });
+
+        let app = Router::new()
+            .route(
+                "/protected",
+                get(|Extension(auth): Extension<AuthenticatedActor>| async move { auth.actor }),
+            )
+            .layer(from_fn_with_state(config.clone(), auth_middleware));
+
+        // 1. Token estático bloqueado quando allow_static_dev_token == false
+        let static_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header(AUTHORIZATION, "Bearer static-dev-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::UNAUTHORIZED);
+        let static_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(static_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(static_body["code"], "AUTH_REQUIRED");
+
+        // 2. Token delegado v1. HMAC-SHA256 injeta tenant_id como AuthenticatedActor
+        let now = super::current_unix_secs(Locale::EnUs).unwrap();
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-delegated-42".into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: "work:submit".into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-middleware-42".into(),
+        };
+        let token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+        let delegated_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delegated_resp.status(), StatusCode::OK);
+        let actor_body = to_bytes(delegated_resp.into_body(), 4096).await.unwrap();
+        assert_eq!(actor_body.as_ref(), b"tenant-delegated-42");
+
+        // 3. authenticate_headers direto mantém mesma política fail-closed
+        let static_headers = headers_with_auth("Bearer static-dev-secret");
+        assert!(authenticate_headers(&static_headers, &config, Locale::PtBr).is_err());
     }
 }

@@ -13,6 +13,7 @@ import {
 } from '@angular/core';
 import * as d3 from 'd3';
 import type { ContourHoverEvent, ContourTableRow } from './melodic-contour-d3';
+import { computeContourDiffSummary } from './melodic-contour-chart.model';
 
 @Component({
   selector: 'app-contour-delta-view',
@@ -97,18 +98,12 @@ export class ContourDeltaView {
     const innerWidth = Math.max(120, width - margin.left - margin.right);
     const innerHeight = Math.max(120, height - margin.top - margin.bottom);
 
-    const diffPoints = rows
-      .filter((row): row is ContourTableRow & { delta: number } => row.delta !== null)
-      .map((row) => ({
-        beat: row.beat,
-        delta: row.delta,
-        pitchA: row.pitchA,
-        pitchB: row.pitchB,
-      }));
+    const diffSummary = computeContourDiffSummary(rows);
+    const diffPoints = diffSummary.points;
 
     const maxBeat = Math.max(this.maxBeat(), 1);
-    const maxDelta = diffPoints.reduce((max, pt) => Math.max(max, pt.delta), 0);
-    const yUpper = Math.max(12, Math.ceil(maxDelta));
+    const maxDelta = diffSummary.maxDelta;
+    const yUpper = diffSummary.yDomainMax;
     const curveFactory = this.isStepped() ? d3.curveStepAfter : d3.curveMonotoneX;
 
     const ariaSummary =
@@ -130,11 +125,7 @@ export class ContourDeltaView {
     const xScale = d3.scaleLinear().domain([0, maxBeat]).range([margin.left, margin.left + innerWidth]);
     const yDiffScale = d3.scaleLinear().domain([0, yUpper]).range([margin.top + innerHeight, margin.top]);
 
-    const tickStep = yUpper <= 12 ? 2 : yUpper <= 24 ? 4 : yUpper <= 48 ? 6 : 12;
-    const yTicks = d3.range(0, yUpper + 1, tickStep);
-    if (yTicks[yTicks.length - 1] !== yUpper) {
-      yTicks.push(yUpper);
-    }
+    const yTicks = diffSummary.tickValues;
 
     svg
       .append('g')
@@ -239,22 +230,15 @@ export class ContourDeltaView {
         .attr('stroke-width', 1.5);
     }
 
-    let verdictText = 'SEM TEMPOS ALINHADOS PARA CÁLCULO DE DELTA';
-    let verdictFill = '#94a3b8';
-
-    if (diffPoints.length > 0) {
-      const exactMatches = diffPoints.filter((pt) => pt.delta === 0).length;
-      const avgDelta = diffPoints.reduce((sum, pt) => sum + pt.delta, 0) / diffPoints.length;
-
-      if (maxDelta === 0) {
-        verdictText = 'DELTA = 0 SEMITONS (CONTORNO MELÓDICO 100% IDÊNTICO)';
-        verdictFill = '#34d399';
-      } else {
-        const maxUnit = maxDelta === 1 ? 'SEMITOM' : 'SEMITONS';
-        verdictText = `DELTA MÉDIO = ${avgDelta.toFixed(1)} SEMITONS · MÁX = ${maxDelta} ${maxUnit} (${exactMatches}/${diffPoints.length} TEMPOS EXATOS)`;
-        verdictFill = avgDelta <= 2 ? '#fbbf24' : '#fb7185';
-      }
-    }
+    const verdictText = diffSummary.verdictLabel;
+    const verdictFill =
+      diffPoints.length === 0
+        ? '#94a3b8'
+        : maxDelta === 0
+          ? '#34d399'
+          : diffSummary.meanDelta <= 2
+            ? '#fbbf24'
+            : '#fb7185';
 
     svg
       .append('text')

@@ -447,6 +447,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         federation: None,
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
@@ -1050,6 +1051,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         cognitive_surface: Some(Arc::new(surface)),
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
     // 6. Todas as nove rotas devem responder 401 (nunca 404) sem credencial.
@@ -1390,6 +1392,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         cognitive_surface: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
     let disabled_resp = app_disabled
         .oneshot(
