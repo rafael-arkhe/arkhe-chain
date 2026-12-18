@@ -1,7 +1,7 @@
 use arkhe_core::{hash_blake3, hash_domain, Digest32};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -97,6 +97,7 @@ pub struct AuditLedger {
     entries: Vec<AuditLedgerEntry>,
     head_hash: Digest32,
     path: Option<PathBuf>,
+    writer: Option<BufWriter<File>>,
     health_tx: watch::Sender<LedgerHealthSnapshot>,
 }
 
@@ -113,6 +114,7 @@ impl AuditLedger {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: None,
+            writer: None,
             health_tx,
         }
     }
@@ -126,6 +128,7 @@ impl AuditLedger {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: Some(path_buf.clone()),
+            writer: None,
             health_tx,
         };
 
@@ -151,7 +154,29 @@ impl AuditLedger {
             }
         }
 
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let append_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path_buf)?;
+        ledger.writer = Some(BufWriter::new(append_file));
+        ledger.publish_health_snapshot();
+
         Ok(ledger)
+    }
+
+    fn publish_health_snapshot(&self) {
+        let last_verified_sequence = self.entries.last().map(|e| e.sequence).unwrap_or(0);
+        self.health_tx.send_replace(LedgerHealthSnapshot {
+            len: self.entries.len(),
+            head_hash: self.head_hash.to_hex(),
+            chain_valid: true,
+            last_verified_sequence,
+        });
     }
 
     pub fn head_hash(&self) -> Digest32 {
@@ -207,27 +232,37 @@ impl AuditLedger {
         let entry_digest = entry.compute_entry_hash()?;
         entry.entry_hash = entry_digest.to_hex();
 
-        if let Some(path) = &self.path {
+        if let Some(writer) = &mut self.writer {
+            let serialized = serde_json::to_string(&entry)?;
+            writeln!(writer, "{serialized}")?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        } else if let Some(path) = &self.path {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut writer = BufWriter::new(file);
             let serialized = serde_json::to_string(&entry)?;
-            writeln!(file, "{serialized}")?;
-            file.sync_data()?;
+            writeln!(writer, "{serialized}")?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+            self.writer = Some(writer);
         }
 
         self.head_hash = entry_digest;
         self.entries.push(entry.clone());
+        self.publish_health_snapshot();
         Ok(entry)
     }
 
-    /// Recomputes and verifies every entry's payload hash, previous_hash link, and entry_hash.
-    pub fn verify_chain(&self) -> Result<(), LedgerError> {
+    /// Recomputa e verifica o `payload_hash`, o vínculo `previous_hash` e o `entry_hash`
+    /// de uma fatia de entradas do ledger de auditoria.
+    pub fn verify_entries(entries: &[AuditLedgerEntry]) -> Result<(), LedgerError> {
         let mut expected_prev = Digest32::ZERO.to_hex();
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for (idx, entry) in entries.iter().enumerate() {
             let expected_seq = (idx as u64) + 1;
             if entry.sequence != expected_seq {
                 return Err(LedgerError::ChainIntegrityViolation {
@@ -261,6 +296,11 @@ impl AuditLedger {
             expected_prev = entry.entry_hash.clone();
         }
         Ok(())
+    }
+
+    /// Recomputes and verifies every entry's payload hash, previous_hash link, and entry_hash.
+    pub fn verify_chain(&self) -> Result<(), LedgerError> {
+        Self::verify_entries(&self.entries)
     }
 }
 
