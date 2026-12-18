@@ -25,16 +25,14 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", defa
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sha3 = { version = "0.10", optional = true }
 thiserror.workspace = true
 wasmi.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
-default = ["std", "baremetal"]
+default = ["std"]
 std = []
-baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid", "dep:curve25519-dalek"]
 sqlite-activation = ["std", "dep:rusqlite"]
 ethercat-dispatch = ["std", "dep:arkhe-ethercat-types"]

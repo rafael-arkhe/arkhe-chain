@@ -608,7 +608,7 @@ const MAX_LOG_ENTRIES = 100;
 function addLog(entry, kind = '') {
   const div = document.createElement('div');
   div.className = 'entry' + (kind ? ' ' + kind : '');
-  const ts = new Date().toLocaleTimeString();
+  const ts = new Date().toLocaleTimeString('pt-BR');
   div.innerHTML = `<span class="ts">[${ts}]</span> ${escapeHtml(entry)}`;
   log.appendChild(div);
   log.scrollTop = log.scrollHeight;
@@ -806,7 +806,7 @@ function updateSignal(data) {
         document.getElementById('rDSA').textContent = r.toFixed(4);
         document.getElementById('topicDSA').textContent = t('chladni.runtime.dsa_origin', {
           value: r.toFixed(4),
-          origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString() : t('chladni.runtime.no_timestamp'),
+          origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
         });
         pushHistory(state.dsaHistory, r);
         renderSparkline(document.getElementById('dsaSparkline'), state.dsaHistory, { min: 0, max: 1 });
@@ -818,7 +818,7 @@ function updateSignal(data) {
           viz.phi = data.value;
           document.getElementById('phiInterop').textContent = data.value.toFixed(4);
           document.getElementById('phiUpdated').textContent = t('chladni.runtime.phi_origin', {
-            origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString() : t('chladni.runtime.no_timestamp'),
+            origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
           });
           pushHistory(state.phiHistory, data.value);
           renderSparkline(document.getElementById('phiSparkline'), state.phiHistory, { min: 0, max: 1 });

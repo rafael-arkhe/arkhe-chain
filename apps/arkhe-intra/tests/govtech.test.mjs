@@ -54,9 +54,15 @@ test('GovTech: authenticated, signed, durable local workflow',async t=>{
  await t.test('changed policy invalidates dispatch, re-review restores it',async()=>{
   let cfg=(await request('govtech','owner')).value.config;
   let r=await request('govtech/settings','owner',{action:'policy',revision:cfg.revision,agency:'inovacao',limit:9000000,humanAbove:500000});assert.equal(r.status,200);
+  const nextRevision=r.value.revision;
   assert.equal((await action(c,'owner','execute')).status,409);
-  r=await action(c,'author','resubmit');assert.equal(r.status,200);c=r.value;
-  r=await approve(c);assert.equal(r.status,200);c=r.value;
+  assert.equal((await action(c,'reviewer','resubmit')).status,403);
+  r=await action(c,'owner','resubmit');assert.equal(r.status,200,r.value.error);c=r.value;
+  assert.equal(c.status,'review');assert.equal(c.review,null);assert.equal(c.proof.policyRevision,nextRevision);
+  assert.equal((await action(c,'author','approve',{})).status,403);
+  r=await approve(c);assert.equal(r.status,200,r.value.error);c=r.value;
+  const exported=await request(`govtech/cases/${c.id}/export`,'owner');assert.equal(exported.status,200);
+  assert.equal((await verifyGovBundle(exported.value,exported.value.checkpoint)).valid,true);
  });
  await t.test('emergency stop blocks effect and conservatively requires re-review after resume',async()=>{
   let cfg=(await request('govtech','owner')).value.config;

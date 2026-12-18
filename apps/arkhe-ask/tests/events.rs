@@ -446,7 +446,7 @@ async fn durable_trace_context_survives_journal_restart_and_kafka() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigned_replay() {
-    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_ask::events::{AnchorHead, AskCustodyConfig};
     use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
     use arkhe_verify_core::rfc3161::{
         build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
@@ -557,7 +557,9 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
     };
 
     let ev = event();
-    let (envelope, custody_proof) = cfg.seal_event(&ev, &[], issued_at).unwrap();
+    let (envelope, custody_proof) = cfg
+        .seal_event(&ev, &AnchorHead::empty(), issued_at)
+        .unwrap();
     assert_eq!(envelope.policy_digest, Some(policy_digest));
     assert!(matches!(
         custody_proof.checkpoint.timestamp_proof,
@@ -610,12 +612,14 @@ async fn custody_seals_with_kms_and_rfc3161_cms_fails_closed_and_rejects_unsigne
         .is_err());
 
     // Fail closed when KMS / TSA are unreachable.
-    assert!(cfg.seal_event(&ev, &[], issued_at).is_err());
+    assert!(cfg
+        .seal_event(&ev, &AnchorHead::empty(), issued_at)
+        .is_err());
 }
 
 #[test]
 fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
-    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_ask::events::{AnchorHead, AskCustodyConfig};
     use arkhe_runtime::portable_wer::{TimestampProvider, WerSigner};
     use arkhe_wormgraph::anchor::{CheckpointTrust, SignedCheckpoint, TimestampProof};
     use std::time::{Duration, Instant};
@@ -669,7 +673,12 @@ fn custody_seal_event_enforces_bounded_timeout_on_hung_kms() {
 
     let started = Instant::now();
     let err = cfg
-        .seal_event_with_timeout(&event(), &[], 1_750_000_000, Duration::from_millis(120))
+        .seal_event_with_timeout(
+            &event(),
+            &AnchorHead::empty(),
+            1_750_000_000,
+            Duration::from_millis(120),
+        )
         .unwrap_err();
     assert!(
         err.contains("timed out"),
@@ -1196,6 +1205,511 @@ async fn record_and_seal_holds_no_db_transaction_during_kms_tsa_io() {
         .await
         .unwrap();
     assert_eq!(anchor_count, 1);
+
+    server.abort();
+    cleanup(&base_journal, admin, schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn custody_incremental_anchor_matches_full_rebuild_and_avoids_full_scan() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_core::evidence::EvidenceEnvelope;
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::{
+        anchor::{CheckpointTrust, TimestampAuthorityTrust},
+        regenerate::rebuild,
+    };
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (base_journal, admin, schema) = fixture().await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x72u8; 32];
+    let tsa_leaf_seed = [0x73u8; 32];
+    let (tsa_root_der, tsa_leaf_der) =
+        build_p256_tsa_chain_from_seeds(&tsa_root_seed, &tsa_leaf_seed, now - 3600, now + 86_400)
+            .unwrap();
+    let serial = Arc::new(AtomicUsize::new(1));
+    let serial_srv = Arc::clone(&serial);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key.clone();
+                async move {
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_der.clone();
+                let serial = Arc::clone(&serial_srv);
+                async move {
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let s = serial.fetch_add(1, Ordering::SeqCst) as u64;
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        s,
+                        now,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"incremental-mmr-v1");
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-inc", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: now - 3600,
+        latest_issued_at: now + 3600,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 300,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust,
+        require_production_custody: true,
+    });
+
+    let journal = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await
+    .unwrap();
+
+    // Anchor 7 events (exercising binary peak counts 1, 1, 2, 1, 2, 2, 3 and multiple merges)
+    // and assert bit-for-bit parity with arkhe_wormgraph::regenerate::rebuild at every step.
+    let mut all_hashes = Vec::new();
+    for idx in 1u64..=7 {
+        let proof = CitationProof {
+            tenant_id: "tenant-a".into(),
+            evidence_ids: vec![format!("ev-{idx}")],
+            record_digest: Digest32::blake3(b"incremental-test", &idx.to_le_bytes()),
+        };
+        let sealed = journal
+            .record_and_seal(&proof)
+            .await
+            .expect("record_and_seal should succeed")
+            .expect("custody proof expected");
+
+        let (env_val,): (serde_json::Value,) =
+            sqlx::query_as("SELECT envelope FROM ask_proof_anchors WHERE leaf_count = $1")
+                .bind(idx as i64)
+                .fetch_one(journal.pool())
+                .await
+                .unwrap();
+        let env: EvidenceEnvelope = serde_json::from_value(env_val).unwrap();
+        all_hashes.push(env.record_hash);
+
+        let rebuilt = rebuild(&all_hashes).unwrap();
+        assert_eq!(sealed.checkpoint.leaf_count, rebuilt.leaf_count);
+        assert_eq!(sealed.checkpoint.mmr_size, rebuilt.mmr_size);
+        assert_eq!(sealed.checkpoint.root, rebuilt.root.0);
+        let expected_peaks: Vec<[u8; 32]> = rebuilt.peaks.iter().map(|p| p.0).collect();
+        assert_eq!(sealed.checkpoint.peaks, expected_peaks);
+
+        let mut conn = journal.pool().acquire().await.unwrap();
+        let head = PgProofJournal::load_latest_anchor_head(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(head.leaf_count, idx);
+        assert_eq!(head.root, rebuilt.root);
+        assert_eq!(head.peaks, rebuilt.peaks);
+    }
+
+    // Verify PostgreSQL resolves the latest anchor head via the leaf_count DESC index
+    // reading at most 1 row.
+    let mut plan_tx = journal.pool().begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *plan_tx)
+        .await
+        .unwrap();
+    let (plan_json,): (serde_json::Value,) = sqlx::query_as(
+        "EXPLAIN (ANALYZE, FORMAT JSON) \
+         SELECT event_id, leaf_count, custody_proof \
+         FROM ask_proof_anchors \
+         WHERE leaf_count IS NOT NULL \
+         ORDER BY leaf_count DESC \
+         LIMIT 1",
+    )
+    .fetch_one(&mut *plan_tx)
+    .await
+    .unwrap();
+    plan_tx.commit().await.unwrap();
+    let plan_str = plan_json.to_string();
+    assert!(
+        plan_str.contains("ask_proof_anchors_leaf_count_desc_idx"),
+        "expected index scan using ask_proof_anchors_leaf_count_desc_idx, got: {plan_str}"
+    );
+    assert_eq!(
+        plan_json[0]["Plan"]["Actual Rows"].as_i64(),
+        Some(1),
+        "head lookup must read at most 1 row"
+    );
+
+    // Proof that load_latest_anchor_head and record_and_seal never scan or deserialize
+    // historical rows: corrupt row 1's envelope JSONB (preserving a backup) and anchor event 8.
+    // Reverting to a full-table scan over `ask_proof_anchors.envelope` immediately fails here.
+    let (orig_row1_env,): (serde_json::Value,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT envelope FROM {schema}.ask_proof_anchors WHERE leaf_count = 1"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_proof_anchors SET envelope = '{{\"corrupted\":true}}'::jsonb WHERE leaf_count = 1"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    let proof8 = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["ev-8".into()],
+        record_digest: Digest32::blake3(b"incremental-test", &8u64.to_le_bytes()),
+    };
+    let sealed8 = journal
+        .record_and_seal(&proof8)
+        .await
+        .expect("incremental anchor must not scan or deserialize historical envelopes")
+        .expect("custody proof expected");
+    let (env8_val,): (serde_json::Value,) =
+        sqlx::query_as("SELECT envelope FROM ask_proof_anchors WHERE leaf_count = 8")
+            .fetch_one(journal.pool())
+            .await
+            .unwrap();
+    let env8: EvidenceEnvelope = serde_json::from_value(env8_val).unwrap();
+    all_hashes.push(env8.record_hash);
+    let rebuilt8 = rebuild(&all_hashes).unwrap();
+    assert_eq!(sealed8.checkpoint.leaf_count, 8);
+    assert_eq!(sealed8.checkpoint.root, rebuilt8.root.0);
+    assert_eq!(
+        sealed8.checkpoint.peaks,
+        rebuilt8.peaks.iter().map(|p| p.0).collect::<Vec<_>>()
+    );
+
+    // Restore row 1's envelope so replay verification can test fail-closed continuity.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_proof_anchors SET envelope = $1 WHERE leaf_count = 1"
+    )))
+    .bind(&orig_row1_env)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Clean replay must succeed offline.
+    let replayed = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await;
+    assert!(replayed.is_ok(), "clean replay should succeed");
+
+    // Fail-closed continuity: corrupt head peaks length so peaks.len() != leaf_count.count_ones().
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {schema}.ask_proof_anchors \
+         SET custody_proof = jsonb_set(custody_proof, '{{checkpoint,peaks}}', '[]'::jsonb) \
+         WHERE leaf_count = 8"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let mut conn = journal.pool().acquire().await.unwrap();
+    let bad_head = PgProofJournal::load_latest_anchor_head(&mut conn).await;
+    assert!(
+        bad_head.is_err(),
+        "load_latest_anchor_head must reject mismatched peak count"
+    );
+    drop(conn);
+
+    // Fail-closed continuity: deleting an interior row introduces a leaf_count gap on replay.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {schema}.ask_proof_anchors WHERE leaf_count IN (2, 8)"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let gap_replay =
+        PgProofJournal::connect_with_custody(base_journal.pool().clone(), Some(custody)).await;
+    assert!(
+        gap_replay.is_err(),
+        "connect_with_custody must reject leaf_count sequence gaps"
+    );
+
+    server.abort();
+    cleanup(&base_journal, admin, schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn concurrent_custody_anchors_retry_on_head_advance_without_rescan() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_core::evidence::EvidenceEnvelope;
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::{
+        anchor::{CheckpointTrust, TimestampAuthorityTrust},
+        regenerate::rebuild,
+    };
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::sync::Notify;
+
+    let (base_journal, admin, schema) = fixture().await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x81u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x82u8; 32];
+    let tsa_leaf_seed = [0x83u8; 32];
+    let (tsa_root_der, tsa_leaf_der) =
+        build_p256_tsa_chain_from_seeds(&tsa_root_seed, &tsa_leaf_seed, now - 3600, now + 86_400)
+            .unwrap();
+
+    let tsa_calls = Arc::new(AtomicUsize::new(0));
+    let tsa_calls_srv = Arc::clone(&tsa_calls);
+    let paused_entered = Arc::new(Notify::new());
+    let paused_release = Arc::new(Notify::new());
+    let paused_entered_srv = Arc::clone(&paused_entered);
+    let paused_release_srv = Arc::clone(&paused_release);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key.clone();
+                async move {
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_der.clone();
+                let calls = Arc::clone(&tsa_calls_srv);
+                let entered = Arc::clone(&paused_entered_srv);
+                let release = Arc::clone(&paused_release_srv);
+                async move {
+                    // Pause the 2nd TSA call (Task A's initial seal) so Task B can commit first
+                    // and advance AnchorHead concurrently.
+                    let call_idx = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call_idx == 2 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        call_idx as u64,
+                        now,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"concurrent-head-retry-v1");
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-key-conc", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: now - 3600,
+        latest_issued_at: now + 3600,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 300,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust,
+        require_production_custody: true,
+    });
+
+    let journal = Arc::new(
+        PgProofJournal::connect_with_custody(
+            base_journal.pool().clone(),
+            Some(Arc::clone(&custody)),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Anchor baseline event 1 (TSA call #1).
+    let proof_base = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["ev-base".into()],
+        record_digest: Digest32::blake3(b"concurrent-test", b"base"),
+    };
+    let base_sealed = journal.record_and_seal(&proof_base).await.unwrap().unwrap();
+    assert_eq!(base_sealed.checkpoint.leaf_count, 1);
+
+    // Start Task A: snapshots AnchorHead(leaf_count=1) and pauses on TSA call #2.
+    let proof_a = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["ev-a".into()],
+        record_digest: Digest32::blake3(b"concurrent-test", b"task-a"),
+    };
+    let j_a = Arc::clone(&journal);
+    let task_a = tokio::spawn(async move { j_a.record_and_seal(&proof_a).await });
+
+    tokio::time::timeout(Duration::from_secs(5), paused_entered.notified())
+        .await
+        .expect("Task A should pause in TSA call #2");
+
+    // While Task A is paused off-tx, Task B runs concurrently (TSA call #3) and commits leaf_count=2.
+    let proof_b = CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["ev-b".into()],
+        record_digest: Digest32::blake3(b"concurrent-test", b"task-b"),
+    };
+    let sealed_b = journal
+        .record_and_seal(&proof_b)
+        .await
+        .expect("Task B should commit cleanly while Task A is paused")
+        .expect("custody proof expected");
+    assert_eq!(sealed_b.checkpoint.leaf_count, 2);
+
+    // Release Task A: under pg_advisory_xact_lock it detects AnchorHead advanced from 1 -> 2,
+    // drops tx, re-seals off-tx (TSA call #4), and commits leaf_count=3.
+    paused_release.notify_one();
+    let sealed_a = task_a
+        .await
+        .unwrap()
+        .expect("Task A should retry and commit after AnchorHead advance")
+        .expect("custody proof expected");
+    assert_eq!(sealed_a.checkpoint.leaf_count, 3);
+    assert_eq!(
+        tsa_calls.load(Ordering::SeqCst),
+        4,
+        "expected exactly 4 TSA calls (baseline + Task A attempt 1 + Task B + Task A retry)"
+    );
+
+    // Verify all 3 committed checkpoints match full rebuild bit-for-bit in leaf_count order.
+    let rows: Vec<(i64, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT leaf_count, envelope, custody_proof \
+         FROM ask_proof_anchors \
+         ORDER BY leaf_count ASC",
+    )
+    .fetch_all(journal.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    let mut hashes = Vec::new();
+    for (idx, (lc, env_val, proof_val)) in rows.into_iter().enumerate() {
+        assert_eq!(lc, (idx + 1) as i64);
+        let env: EvidenceEnvelope = serde_json::from_value(env_val).unwrap();
+        let proof: arkhe_ask::events::AskAnchorCustodyProof =
+            serde_json::from_value(proof_val).unwrap();
+        hashes.push(env.record_hash);
+        let rebuilt = rebuild(&hashes).unwrap();
+        assert_eq!(proof.checkpoint.leaf_count, rebuilt.leaf_count);
+        assert_eq!(proof.checkpoint.mmr_size, rebuilt.mmr_size);
+        assert_eq!(proof.checkpoint.root, rebuilt.root.0);
+        assert_eq!(
+            proof.checkpoint.peaks,
+            rebuilt.peaks.iter().map(|p| p.0).collect::<Vec<_>>()
+        );
+    }
+
+    // Verify offline replay passes cleanly.
+    PgProofJournal::connect_with_custody(base_journal.pool().clone(), Some(custody))
+        .await
+        .expect("offline replay after concurrent retry must succeed");
 
     server.abort();
     cleanup(&base_journal, admin, schema).await;
