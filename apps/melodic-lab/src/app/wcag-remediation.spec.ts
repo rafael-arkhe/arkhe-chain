@@ -19,7 +19,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     vi.restoreAllMocks();
   });
 
-  it('uses border-slate-500 defaults on AccessibleTextInput and AccessibleSelect without changing public inputs', async () => {
+  it('uses --arkhe-input-border token defaults on AccessibleTextInput and AccessibleSelect without changing public inputs', async () => {
     await TestBed.configureTestingModule({
       imports: [AccessibleTextInput, AccessibleSelect],
     }).compileComponents();
@@ -28,7 +28,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     textFixture.componentRef.setInput('label', 'Campo de teste');
     textFixture.detectChanges();
     const input = (textFixture.nativeElement as HTMLElement).querySelector('input');
-    expect(input?.className).toContain('border-slate-500');
+    expect(input?.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
     expect(input?.className).not.toContain('border-slate-700');
 
     const selectFixture = TestBed.createComponent(AccessibleSelect);
@@ -36,11 +36,11 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     selectFixture.componentRef.setInput('options', [{ value: 'a', label: 'Opção A' }]);
     selectFixture.detectChanges();
     const select = (selectFixture.nativeElement as HTMLElement).querySelector('select');
-    expect(select?.className).toContain('border-slate-500');
+    expect(select?.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
     expect(select?.className).not.toContain('border-slate-700');
   });
 
-  it('removes outline-none and applies border-slate-500 with focus-visible outline on CustomBenchmarkModal inputs', async () => {
+  it('removes outline-none and applies --arkhe-input-border with focus-visible outline on CustomBenchmarkModal text inputs', async () => {
     await TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
@@ -49,19 +49,21 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();
 
-    const inputs = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('input'));
-    expect(inputs.length).toBe(6);
-    for (const input of inputs) {
+    const allInputs = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('input'));
+    expect(allInputs.length).toBe(8);
+    const textInputs = allInputs.filter((input) => input.type !== 'file');
+    expect(textInputs.length).toBe(6);
+    for (const input of textInputs) {
       expect(input.className).not.toContain('outline-none');
       expect(input.className).not.toContain('border-slate-700');
       expect(input.className).not.toContain('border-slate-800');
-      expect(input.className).toContain('border-slate-500');
+      expect(input.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
       expect(input.className).toContain('focus-visible:outline-2');
       expect(input.className).toContain('focus-visible:outline-offset-2');
     }
   });
 
-  it('removes outline-none and applies border-slate-500 with focus-visible outline on YoutubeMusicExplorer search input', async () => {
+  it('removes outline-none and applies --arkhe-input-border with focus-visible outline on YoutubeMusicExplorer search input', async () => {
     await TestBed.configureTestingModule({
       imports: [YoutubeMusicExplorer],
     }).compileComponents();
@@ -73,7 +75,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(input).toBeTruthy();
     expect(input!.className).not.toContain('outline-none');
     expect(input!.className).not.toContain('border-slate-700');
-    expect(input!.className).toContain('border-slate-500');
+    expect(input!.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
     expect(input!.className).toContain('focus-visible:outline-2');
     expect(input!.className).toContain('focus-visible:outline-offset-2');
   });
@@ -111,7 +113,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(jsonPre?.getAttribute('aria-label')).toBeTruthy();
   });
 
-  it('uses bg-purple-700 text-white on threshold badge and native scatter buttons with inline caption in CalibrationView', async () => {
+  it('uses --arkhe-badge-accent tokens on threshold badge and native scatter buttons with inline caption in CalibrationView', async () => {
     await TestBed.configureTestingModule({
       imports: [CalibrationView],
     }).compileComponents();
@@ -120,7 +122,11 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const badge = el.querySelector('span.bg-purple-700.text-white');
+    const badge = Array.from(el.querySelectorAll('span')).find(
+      (span) =>
+        span.classList.contains('bg-[var(--arkhe-badge-accent-bg,#6d28d9)]') &&
+        span.classList.contains('text-[color:var(--arkhe-badge-accent-fg,#ffffff)]'),
+    );
     expect(badge).toBeTruthy();
     expect(el.querySelector('span.bg-purple-500.text-white')).toBeNull();
 
@@ -187,7 +193,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(statusNode?.textContent).toContain('Inativo / Pronto');
   });
 
-  it('renders D3 axis tick labels in #94a3b8 and domain strokes in #64748b in MelodicContourD3', async () => {
+  it('renders D3 axis tick labels with --arkhe-chart-tick-text and domain strokes with --arkhe-chart-axis-stroke in MelodicContourD3', async () => {
     await TestBed.configureTestingModule({
       imports: [MelodicContourD3],
     }).compileComponents();
@@ -198,16 +204,18 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const svg = (fixture.nativeElement as HTMLElement).querySelector('svg');
-    const axisGroups = Array.from(svg?.querySelectorAll('g[color="#94a3b8"]') ?? []);
+    const axisGroups = Array.from(
+      svg?.querySelectorAll('g[color="var(--arkhe-chart-tick-text, #94a3b8)"]') ?? [],
+    );
     expect(axisGroups.length).toBe(2);
 
     for (const group of axisGroups) {
       const domain = group.querySelector('.domain');
-      expect(domain?.getAttribute('stroke')).toBe('#64748b');
+      expect(domain?.getAttribute('stroke')).toBe('var(--arkhe-chart-axis-stroke, #71717a)');
     }
   });
 
-  it('renders Target B piano roll notes with bg-rose-400 text-slate-950 contrast', async () => {
+  it('renders Target B piano roll notes with --arkhe-note-target-b contrast tokens', async () => {
     await TestBed.configureTestingModule({
       imports: [PianoRollView],
     }).compileComponents();
@@ -216,7 +224,11 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const targetBNotes = el.querySelectorAll('.bg-rose-400.text-slate-950');
+    const targetBNotes = Array.from(el.querySelectorAll('div')).filter(
+      (node) =>
+        node.classList.contains('bg-[var(--arkhe-note-target-b-bg,#fb7185)]') &&
+        node.classList.contains('text-[color:var(--arkhe-note-target-b-fg,#09090b)]'),
+    );
     expect(targetBNotes.length).toBeGreaterThan(0);
     expect(el.querySelectorAll('.bg-rose-500\\/85').length).toBe(0);
   });

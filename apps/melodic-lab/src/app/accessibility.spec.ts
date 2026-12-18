@@ -225,11 +225,11 @@ describe('Melodic Lab Accessibility', () => {
       assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 4);
     });
 
-    it('labels both calibration sliders in CalibrationView', async () => {
+    it('labels both calibration sliders and companion benchmark select in CalibrationView', async () => {
       await TestBed.configureTestingModule({ imports: [CalibrationView] }).compileComponents();
       const fixture = TestBed.createComponent(CalibrationView);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 2);
+      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 3);
     });
 
     it('labels tempo slider in AudioPlayerBar', async () => {
