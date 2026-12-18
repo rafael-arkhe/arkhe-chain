@@ -36,7 +36,7 @@ class CheckPtBrLocaleTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             exit_code = locale_guard.main([])
 
-        self.assertEqual(exit_code, 0)
+        self.assertEqual(exit_code, 0, stderr.getvalue())
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn("OK:", stdout.getvalue())
 
@@ -54,6 +54,7 @@ class CheckPtBrLocaleTests(unittest.TestCase):
             self.assertEqual(exit_code, 1)
             self.assertEqual(stdout.getvalue(), "")
             self.assertIn("ERRO:", stderr.getvalue())
+            self.assertIn("alvos inexistentes", stderr.getvalue())
             self.assertIn(str(missing), stderr.getvalue())
 
     def test_empty_target_directory_fails_closed(self) -> None:
@@ -71,18 +72,22 @@ class CheckPtBrLocaleTests(unittest.TestCase):
             self.assertEqual(exit_code, 1)
             self.assertEqual(stdout.getvalue(), "")
             self.assertIn("ERRO:", stderr.getvalue())
+            self.assertIn("nenhum arquivo elegível", stderr.getvalue())
 
-            non_source = empty_dir / "notas.txt"
-            non_source.write_text("sem arquivos fonte\n", encoding="utf-8")
+    def test_directory_without_scannable_extensions_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "README.md").write_text("documento pt-BR\n", encoding="utf-8")
             with self.assertRaises(ValueError):
-                locale_guard.collect_files([empty_dir])
+                locale_guard.collect_files([root])
 
-            stderr_non_source = io.StringIO()
-            with contextlib.redirect_stderr(stderr_non_source):
-                exit_code_non_source = locale_guard.main([str(empty_dir)])
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                exit_code = locale_guard.main([str(root)])
 
-            self.assertEqual(exit_code_non_source, 1)
-            self.assertIn("ERRO:", stderr_non_source.getvalue())
+            self.assertEqual(exit_code, 1)
+            self.assertIn("ERRO:", stderr.getvalue())
+            self.assertIn("nenhum arquivo elegível", stderr.getvalue())
 
     def test_forbidden_pt_pt_term_fails_and_clean_file_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -96,6 +101,7 @@ class CheckPtBrLocaleTests(unittest.TestCase):
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(locale_guard.main([str(bad_file)]), 1)
             self.assertIn("ERRO:", stderr.getvalue())
+            self.assertIn(bad_term, stderr.getvalue())
 
             good_file = Path(td) / "good.rs"
             good_file.write_text(

@@ -60,7 +60,7 @@ def collect_files(targets: list[Path]) -> list[Path]:
     missing = [target for target in targets if not target.exists()]
     if missing:
         missing_list = ", ".join(str(path) for path in missing)
-        raise FileNotFoundError(f"alvo(s) inexistente(s) para verificação pt-BR: {missing_list}")
+        raise FileNotFoundError(f"alvos inexistentes: {missing_list}")
 
     files: list[Path] = []
     for target in targets:
@@ -77,7 +77,7 @@ def collect_files(targets: list[Path]) -> list[Path]:
     if not files:
         target_list = ", ".join(str(path) for path in targets)
         raise ValueError(
-            f"nenhum arquivo encontrado para verificação pt-BR nos alvos: {target_list}"
+            f"nenhum arquivo elegível (.rs, .ts, .py) encontrado nos alvos informados: {target_list}"
         )
     return files
 
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         files = collect_files(targets)
     except (FileNotFoundError, ValueError) as exc:
-        print(f"ERRO: {exc}", file=sys.stderr)
+        print(f"ERRO: falha fechada na verificação pt-BR ({exc}).", file=sys.stderr)
         return 1
 
     violations: list[str] = []
