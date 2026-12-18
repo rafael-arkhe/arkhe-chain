@@ -56,7 +56,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as Sha2Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -1383,6 +1383,21 @@ fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Resul
     file.read_exact(buf)
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 struct MmapJournalInner {
     file: File,
     capacity_entries: u64,
@@ -1450,6 +1465,22 @@ impl MmapNonceJournal {
             .open(&path)
             .map_err(|e| format!("falha ao abrir journal mmap em {}: {e}", path.display()))?;
 
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!("{MMAP_JOURNAL_LOCKED_ERROR}: {}", path.display()));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!(
+                    "falha ao adquirir lock exclusivo do journal mmap em {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+
+        #[cfg(test)]
+        let sync_telemetry = Arc::new(MmapJournalSyncTelemetry::default());
+
         let meta_len = file
             .metadata()
             .map_err(|e| format!("falha ao inspecionar metadados do journal mmap: {e}"))?
@@ -1460,11 +1491,27 @@ impl MmapNonceJournal {
                 (JOURNAL_HEADER_BYTES as u64) + capacity * (JOURNAL_ENTRY_BYTES as u64);
             file.set_len(total_bytes)
                 .map_err(|e| format!("falha ao pré-alocar journal mmap: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("falha no fsync de pré-alocação do journal mmap: {e}"))?;
+            #[cfg(test)]
+            sync_telemetry
+                .creation_sync_all_barriers
+                .fetch_add(1, Ordering::Relaxed);
             let header = encode_journal_header(capacity);
             write_exact_at(&file, &header, 0)
                 .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
-            file.sync_data()
-                .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("falha no fsync inicial do cabeçalho do journal mmap: {e}"))?;
+            #[cfg(test)]
+            sync_telemetry
+                .creation_sync_all_barriers
+                .fetch_add(1, Ordering::Relaxed);
+            sync_parent_dir(&path)
+                .map_err(|e| format!("falha no fsync do diretório pai do journal mmap: {e}"))?;
+            #[cfg(all(test, unix))]
+            sync_telemetry
+                .parent_dir_syncs
+                .fetch_add(1, Ordering::Relaxed);
             (capacity, 0u64, HashMap::new())
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
@@ -1517,7 +1564,7 @@ impl MmapNonceJournal {
             completed_ticket_atomic: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
             #[cfg(test)]
-            sync_telemetry: Arc::new(MmapJournalSyncTelemetry::default()),
+            sync_telemetry,
         })
     }
 
@@ -1556,11 +1603,27 @@ impl MmapNonceJournal {
                     self.healthy.store(false, Ordering::Release);
                     format!("falha ao expandir journal mmap: {e}")
                 })?;
+                guard.file.sync_all().map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha no fsync de expansão de tamanho do journal mmap: {e}")
+                })?;
+                #[cfg(test)]
+                self.sync_telemetry
+                    .expansion_sync_all_barriers
+                    .fetch_add(1, Ordering::Relaxed);
                 let header = encode_journal_header(new_cap);
                 write_exact_at(&guard.file, &header, 0).map_err(|e| {
                     self.healthy.store(false, Ordering::Release);
                     format!("falha ao atualizar cabeçalho do journal mmap: {e}")
                 })?;
+                guard.file.sync_all().map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha no fsync de cabeçalho após expansão do journal mmap: {e}")
+                })?;
+                #[cfg(test)]
+                self.sync_telemetry
+                    .expansion_sync_all_barriers
+                    .fetch_add(1, Ordering::Relaxed);
                 guard.capacity_entries = new_cap;
             }
 
@@ -1586,6 +1649,17 @@ impl MmapNonceJournal {
                 self.healthy.store(false, Ordering::Release);
                 format!("falha no fdatasync em grupo do journal mmap: {e}")
             })?;
+            #[cfg(test)]
+            {
+                self.sync_telemetry
+                    .steady_state_sync_data_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                if force_sync {
+                    self.sync_telemetry
+                        .forced_sync_data_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
 
         if !batch.is_empty() {
@@ -1749,7 +1823,7 @@ impl MmapNonceJournal {
 impl Drop for MmapNonceJournal {
     fn drop(&mut self) {
         if self.healthy.load(Ordering::Acquire) {
-            let _ = self.drain_pending(false);
+            let _ = self.drain_pending(true);
         }
     }
 }
