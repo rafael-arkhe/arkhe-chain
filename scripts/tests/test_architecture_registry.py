@@ -32,6 +32,7 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
         ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
+        ("probes/arkhe-observability", "arkhe-observability"),
     ]
     for rel, name in reserved:
         crate_dir = root / rel

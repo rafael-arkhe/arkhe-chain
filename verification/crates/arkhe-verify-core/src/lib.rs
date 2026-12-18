@@ -49,6 +49,8 @@ pub mod gov_lifecycle;
 ))]
 pub mod hash;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
+pub mod lean4_refinement;
+#[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod license;
 #[cfg(any(feature = "full", feature = "kernel-verifier"))]
 pub mod license_pco;

@@ -288,6 +288,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             wormgraph_client=wormgraph,
             action_gate_client=gate_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
 
         # Ciclo 1: meta COMPETENCE sem recibos -> fallback HTN -> ActionGate aprova e ancora recibo.
@@ -327,6 +328,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             wormgraph_client=wormgraph,
             action_gate_client=gate_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
 
         report = cycle.step(NOMINAL, external_goal="VIABILITY")
@@ -417,6 +419,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                     wormgraph_client=wormgraph,
                     action_gate_client=gate_adapter,
                     strict_onchain_finality=True,
+                    require_authority_token=False,
                 )
 
                 with (
@@ -524,6 +527,7 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             wormgraph_client=wormgraph,
             action_gate_client=gate_adapter,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
 
         with (
