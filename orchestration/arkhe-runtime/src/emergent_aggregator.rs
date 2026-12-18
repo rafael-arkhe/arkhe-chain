@@ -329,7 +329,8 @@ pub fn verify_correlated_audit_log(
     Ok(records)
 }
 
-/// In-memory append-only correlated audit sink (default fallback when no file path is configured).
+/// In-memory append-only correlated audit sink (restricted to explicit non-production
+/// `ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true` override and test builds).
 #[derive(Default)]
 pub struct InMemoryCorrelatedAuditSink {
     records: Mutex<Vec<CorrelatedAuditRecord>>,

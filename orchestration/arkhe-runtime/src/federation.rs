@@ -12,7 +12,7 @@
 
 use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
-    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink,
+    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
@@ -558,9 +558,14 @@ pub struct FederationCoordinator {
 
 impl FederationCoordinator {
     /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
+    ///
+    /// Opens and rehydrates [`NdjsonCorrelatedAuditSink`] whenever `config.audit_sink_mode()`
+    /// resolves to [`FederationAuditSinkMode::Ndjson`]. [`InMemoryCorrelatedAuditSink`] is only
+    /// used when the explicit non-production override (`allow_inmemory_audit = true`) is set.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
         config.validate()?;
-        Ok(Self {
+        let audit_mode = config.audit_sink_mode()?;
+        let coord = Self {
             config,
             round_counter: AtomicU64::new(1),
             audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
@@ -571,7 +576,17 @@ impl FederationCoordinator {
             quarantine_state: RwLock::new(None),
             logical_clock: AtomicU64::new(0),
             last_audit_hash: Mutex::new([0u8; 32]),
-        })
+        };
+        match audit_mode {
+            FederationAuditSinkMode::Ndjson(path) => {
+                let sink = Arc::new(
+                    NdjsonCorrelatedAuditSink::open(path)
+                        .map_err(FederationError::AuditSinkFailed)?,
+                );
+                coord.try_with_audit_sink(sink)
+            }
+            FederationAuditSinkMode::InMemoryDevOverride => Ok(coord),
+        }
     }
 
     /// Attaches a durable append-only [`CorrelatedAuditSink`] and rehydrates `logical_clock`
@@ -595,13 +610,6 @@ impl FederationCoordinator {
         }
         self.audit_sink = sink;
         Ok(self)
-    }
-
-    /// Attaches a durable append-only [`CorrelatedAuditSink`].
-    #[must_use]
-    pub fn with_audit_sink(mut self, sink: Arc<dyn CorrelatedAuditSink>) -> Self {
-        self.audit_sink = sink;
-        self
     }
 
     /// Attaches a shared fail-closed [`EmergentEffectAggregator`].
