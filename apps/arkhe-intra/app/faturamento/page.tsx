@@ -19,12 +19,15 @@ import type {
   User,
 } from '@/lib/types';
 import { LoadingCards, Notice } from '@/components/ui';
+import {
+  aggregateMonthlySeries,
+  buildStripePath,
+  computeQuotaBarSegments,
+  resolvePanelState,
+  type BillingUsagePoint,
+} from '@/lib/billing-view';
 
-type UsagePoint = {
-  date: string;
-  localUnits: number;
-  stripeUnits: number | null;
-};
+type UsagePoint = BillingUsagePoint;
 
 type BillingUsageResponse = {
   tenantId: string;
@@ -248,6 +251,24 @@ function invoiceStatusMeta(status: string): { label: string; tone: string } {
   }
 }
 
+function PanelErrorState({
+  message,
+  onRetry,
+}: {
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="billing-panel-error">
+      <Notice error>{message}</Notice>
+      <button type="button" className="billing-retry-btn" onClick={onRetry}>
+        <RefreshCw size={14} aria-hidden="true" />
+        <span>Tentar novamente</span>
+      </button>
+    </div>
+  );
+}
+
 function UsageChart({
   series,
   includedUnits,
@@ -266,9 +287,7 @@ function UsageChart({
   }
 
   const plotted: UsagePoint[] =
-    granularity === 'monthly' && series.length > 2
-      ? [series[0], series[Math.floor(series.length / 2)], series[series.length - 1]]
-      : series;
+    granularity === 'monthly' ? aggregateMonthlySeries(series) : series;
 
   const width = 620;
   const height = 220;
@@ -298,18 +317,7 @@ function UsageChart({
     .join(' ');
   const areaPath = `${localPath} L ${xFor(plotted.length - 1).toFixed(1)} ${(padTop + innerH).toFixed(1)} L ${xFor(0).toFixed(1)} ${(padTop + innerH).toFixed(1)} Z`;
 
-  const stripePoints = plotted.filter(p => p.stripeUnits !== null);
-  const stripePath =
-    stripePoints.length > 0
-      ? plotted
-          .map((p, idx) =>
-            p.stripeUnits === null
-              ? null
-              : `${idx === 0 ? 'M' : 'L'} ${xFor(idx).toFixed(1)} ${yFor(p.stripeUnits).toFixed(1)}`,
-          )
-          .filter(Boolean)
-          .join(' ')
-      : '';
+  const stripePath = buildStripePath(plotted, xFor, yFor);
 
   const labelStep = Math.max(1, Math.ceil(plotted.length / 6));
   const lastPoint = plotted[plotted.length - 1];
@@ -393,7 +401,9 @@ function UsageChart({
               fill="#64748b"
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
             >
-              {formatShortDate(p.date)}
+              {granularity === 'monthly'
+                ? formatPeriodLabel(p.date.slice(0, 7))
+                : formatShortDate(p.date)}
             </text>
           );
         })}
@@ -410,6 +420,7 @@ export default function FaturamentoPage() {
   const [granularity, setGranularity] = useState<'daily' | 'monthly'>('daily');
   const [currency, setCurrency] = useState<BillingCurrency>('BRL');
   const [reconciling, setReconciling] = useState(false);
+  const [reconcileError, setReconcileError] = useState('');
   const [portalLoading, setPortalLoading] = useState(false);
   const [portalError, setPortalError] = useState('');
   const [checkoutPlan, setCheckoutPlan] = useState<string | null>(null);
@@ -419,6 +430,8 @@ export default function FaturamentoPage() {
   const [alertRows, setAlertRows] = useState<AlertThresholdRow[]>([]);
   const [alertChannel, setAlertChannel] = useState<'email' | 'webhook'>('email');
   const [alertDestination, setAlertDestination] = useState('');
+  const [alertsHydrated, setAlertsHydrated] = useState(false);
+  const [confirmClearAlerts, setConfirmClearAlerts] = useState(false);
   const [savingAlerts, setSavingAlerts] = useState(false);
   const [alertFeedback, setAlertFeedback] = useState<{ kind: 'ok' | 'error'; text: string } | null>(
     null,
@@ -477,19 +490,28 @@ export default function FaturamentoPage() {
   }, [queryClient]);
 
   useEffect(() => {
-    if (!alertsQuery.data) return;
+    if (!alertsQuery.isSuccess || !alertsQuery.data) return;
     setAlertRows(alertsQuery.data.thresholds);
     setAlertChannel(alertsQuery.data.channel === 'webhook' ? 'webhook' : 'email');
     setAlertDestination(alertsQuery.data.destination || '');
-  }, [alertsQuery.data]);
+    setAlertsHydrated(true);
+    setConfirmClearAlerts(false);
+  }, [alertsQuery.isSuccess, alertsQuery.data]);
 
   async function handleReconcileNow() {
+    setReconcileError('');
     setReconciling(true);
     try {
       const fresh = await api<BillingUsageResponse>(
-        `billing/usage?cycle=${encodeURIComponent(selectedCycle)}&refresh=1`,
+        `billing/usage?cycle=${encodeURIComponent(selectedCycle)}&refresh=true`,
       );
       queryClient.setQueryData(['billing', 'usage', selectedCycle], fresh);
+    } catch (err) {
+      setReconcileError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível reconciliar o consumo com o Stripe.',
+      );
     } finally {
       setReconciling(false);
     }
@@ -549,6 +571,20 @@ export default function FaturamentoPage() {
 
   async function handleSaveAlerts(event: React.FormEvent) {
     event.preventDefault();
+    if (!alertsHydrated || alertsQuery.isPending || alertsQuery.isError) {
+      setAlertFeedback({
+        kind: 'error',
+        text: 'Aguarde o carregamento dos alertas salvos antes de enviar alterações.',
+      });
+      return;
+    }
+    if (alertRows.length === 0 && !confirmClearAlerts) {
+      setAlertFeedback({
+        kind: 'error',
+        text: 'Nenhum limite de alerta configurado. Marque a confirmação para remover todos os alertas salvos.',
+      });
+      return;
+    }
     setAlertFeedback(null);
     setSavingAlerts(true);
     try {
@@ -564,6 +600,7 @@ export default function FaturamentoPage() {
       };
       const updated = await api<BillingAlertsResponse>('billing/alerts', payload, 'PUT');
       queryClient.setQueryData(['billing', 'alerts'], updated);
+      setConfirmClearAlerts(false);
       setAlertFeedback({ kind: 'ok', text: 'Alertas de cota salvos com sucesso.' });
     } catch (err) {
       setAlertFeedback({
@@ -602,15 +639,40 @@ export default function FaturamentoPage() {
   const planBadge = statusMeta(usage?.status ?? billingState?.status ?? 'inactive');
 
   const rawPct = usage ? Math.max(0, usage.usagePercent) : 0;
-  const baseBarPct = Math.min(rawPct, 75);
-  const warnBarPct = rawPct > 75 ? Math.min(rawPct, 100) - 75 : 0;
-  const overBarPct = rawPct > 100 ? Math.min(rawPct - 100, 100) : 0;
+  const {
+    basePct: baseBarPct,
+    warnPct: warnBarPct,
+    overPct: overBarPct,
+  } = computeQuotaBarSegments(rawPct);
   const usageBadgeTone =
     rawPct >= 100
       ? 'billing-pill--danger'
       : rawPct >= 75
         ? 'billing-pill--warn'
         : 'billing-pill--ok';
+
+  const quotaState = resolvePanelState({
+    isPending: usageQuery.isPending,
+    isError: usageQuery.isError,
+    isEmpty: !usage,
+  });
+  const chartState = resolvePanelState({
+    isPending: usageQuery.isPending,
+    isError: usageQuery.isError,
+    isEmpty: !usage?.series?.length,
+  });
+  const invoicesState = resolvePanelState({
+    isPending: invoicesQuery.isPending,
+    isError: invoicesQuery.isError,
+    isEmpty: invoices.length === 0,
+  });
+  const alertsState = resolvePanelState({
+    isPending: alertsQuery.isPending,
+    isError: alertsQuery.isError,
+    isEmpty: false,
+  });
+  const alertsDisabled =
+    !alertsHydrated || alertsQuery.isPending || alertsQuery.isError || savingAlerts;
 
   const catalogSection = (
     <section
@@ -736,7 +798,10 @@ export default function FaturamentoPage() {
             aria-label="Selecionar ciclo de faturamento"
             className="billing-cycle-select"
             value={selectedCycle}
-            onChange={e => setSelectedCycle(e.target.value)}
+            onChange={e => {
+              setReconcileError('');
+              setSelectedCycle(e.target.value);
+            }}
           >
             {cycleOptions.map(opt => (
               <option key={opt.value} value={opt.value}>
@@ -792,8 +857,21 @@ export default function FaturamentoPage() {
           {prioritizeCatalog ? catalogSection : null}
 
           <section className="panel billing-panel" aria-label="Cota e projeção do ciclo">
-            {usageQuery.isPending || !usage ? (
+            {quotaState === 'loading' ? (
               <LoadingCards />
+            ) : quotaState === 'error' ? (
+              <PanelErrorState
+                message={
+                  usageQuery.error instanceof Error
+                    ? usageQuery.error.message
+                    : 'Não foi possível carregar o consumo do ciclo.'
+                }
+                onRetry={() => void usageQuery.refetch()}
+              />
+            ) : quotaState === 'empty' || !usage ? (
+              <div className="billing-chart-empty">
+                Nenhum dado de cota disponível para este ciclo.
+              </div>
             ) : (
               <>
                 <div className="billing-quota-top">
@@ -888,11 +966,28 @@ export default function FaturamentoPage() {
                 </button>
               </div>
             </div>
-            <UsageChart
-              series={usage?.series ?? []}
-              includedUnits={usage?.includedUnits ?? 1000}
-              granularity={granularity}
-            />
+            {chartState === 'loading' ? (
+              <LoadingCards />
+            ) : chartState === 'error' ? (
+              <PanelErrorState
+                message={
+                  usageQuery.error instanceof Error
+                    ? usageQuery.error.message
+                    : 'Não foi possível carregar a série de consumo do ciclo.'
+                }
+                onRetry={() => void usageQuery.refetch()}
+              />
+            ) : chartState === 'empty' || !usage ? (
+              <div className="billing-chart-empty">
+                Nenhum evento de consumo registrado neste ciclo até o momento.
+              </div>
+            ) : (
+              <UsageChart
+                series={usage.series}
+                includedUnits={usage.includedUnits}
+                granularity={granularity}
+              />
+            )}
           </section>
 
           <section className="panel billing-panel" aria-label="Faturas e comprovantes">
@@ -906,7 +1001,18 @@ export default function FaturamentoPage() {
                   : `Últimos ${Math.max(invoices.length, 0)} ciclos`}
               </span>
             </div>
-            {invoices.length === 0 ? (
+            {invoicesState === 'loading' ? (
+              <LoadingCards />
+            ) : invoicesState === 'error' ? (
+              <PanelErrorState
+                message={
+                  invoicesQuery.error instanceof Error
+                    ? invoicesQuery.error.message
+                    : 'Não foi possível carregar o histórico de faturas.'
+                }
+                onRetry={() => void invoicesQuery.refetch()}
+              />
+            ) : invoicesState === 'empty' ? (
               <div className="billing-chart-empty">
                 Nenhuma fatura sincronizada para este tenant até o momento.
               </div>
@@ -1017,6 +1123,8 @@ export default function FaturamentoPage() {
               </strong>
             </div>
 
+            {reconcileError ? <Notice error>{reconcileError}</Notice> : null}
+
             <button
               type="button"
               className="billing-sync-btn"
@@ -1036,99 +1144,140 @@ export default function FaturamentoPage() {
               </div>
             </div>
 
-            <form onSubmit={handleSaveAlerts}>
-              <div className="billing-alerts-list">
-                {alertRows.map((row, index) => {
-                  const statusLabel = row.triggered
-                    ? 'Disparado'
-                    : row.enabled
-                      ? 'Ativo'
-                      : 'Inativo';
-                  const statusTone = row.triggered
-                    ? 'billing-pill--warn'
-                    : row.enabled
-                      ? 'billing-pill--ok'
-                      : 'billing-pill--muted';
-                  return (
-                    <div className="billing-alert-row" key={index}>
-                      <div className="billing-alert-left">
-                        <span className="billing-pct-input-wrap">
-                          <input
-                            type="number"
-                            min={1}
-                            max={100}
-                            step={1}
-                            aria-label={`Percentual do alerta ${index + 1}`}
-                            className="billing-pct-input"
-                            value={row.thresholdPercent}
-                            onChange={e => {
-                              const nextPct = Number(e.target.value);
-                              setAlertRows(prev =>
-                                prev.map((item, i) =>
-                                  i === index ? { ...item, thresholdPercent: nextPct } : item,
-                                ),
-                              );
-                            }}
-                          />
-                          <span className="billing-pct-suffix">%</span>
-                        </span>
-                        <span className={`billing-pill ${statusTone}`}>{statusLabel}</span>
-                      </div>
-                      <label className="billing-toggle">
-                        <input
-                          type="checkbox"
-                          aria-label={`Ativar alerta de ${row.thresholdPercent}%`}
-                          checked={row.enabled}
-                          onChange={e => {
-                            const checked = e.target.checked;
-                            setAlertRows(prev =>
-                              prev.map((item, i) =>
-                                i === index ? { ...item, enabled: checked } : item,
-                              ),
-                            );
-                          }}
-                        />
-                      </label>
+            {alertsState === 'loading' ? (
+              <LoadingCards />
+            ) : alertsState === 'error' ? (
+              <PanelErrorState
+                message={
+                  alertsQuery.error instanceof Error
+                    ? alertsQuery.error.message
+                    : 'Não foi possível carregar os alertas de cota.'
+                }
+                onRetry={() => void alertsQuery.refetch()}
+              />
+            ) : (
+              <form onSubmit={handleSaveAlerts}>
+                <div className="billing-alerts-list">
+                  {alertRows.length === 0 ? (
+                    <div className="billing-chart-empty">
+                      Nenhum limite de alerta configurado para este tenant.
                     </div>
-                  );
-                })}
-              </div>
+                  ) : (
+                    alertRows.map((row, index) => {
+                      const statusLabel = row.triggered
+                        ? 'Disparado'
+                        : row.enabled
+                          ? 'Ativo'
+                          : 'Inativo';
+                      const statusTone = row.triggered
+                        ? 'billing-pill--warn'
+                        : row.enabled
+                          ? 'billing-pill--ok'
+                          : 'billing-pill--muted';
+                      return (
+                        <div className="billing-alert-row" key={index}>
+                          <div className="billing-alert-left">
+                            <span className="billing-pct-input-wrap">
+                              <input
+                                type="number"
+                                min={1}
+                                max={100}
+                                step={1}
+                                aria-label={`Percentual do alerta ${index + 1}`}
+                                className="billing-pct-input"
+                                value={row.thresholdPercent}
+                                disabled={alertsDisabled}
+                                onChange={e => {
+                                  const nextPct = Number(e.target.value);
+                                  setAlertRows(prev =>
+                                    prev.map((item, i) =>
+                                      i === index ? { ...item, thresholdPercent: nextPct } : item,
+                                    ),
+                                  );
+                                }}
+                              />
+                              <span className="billing-pct-suffix">%</span>
+                            </span>
+                            <span className={`billing-pill ${statusTone}`}>{statusLabel}</span>
+                          </div>
+                          <label className="billing-toggle">
+                            <input
+                              type="checkbox"
+                              aria-label={`Ativar alerta de ${row.thresholdPercent}%`}
+                              checked={row.enabled}
+                              disabled={alertsDisabled}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                setAlertRows(prev =>
+                                  prev.map((item, i) =>
+                                    i === index ? { ...item, enabled: checked } : item,
+                                  ),
+                                );
+                              }}
+                            />
+                          </label>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
 
-              <div className="billing-alert-field">
-                <label htmlFor="billing-alert-channel">Canal de notificação</label>
-                <select
-                  id="billing-alert-channel"
-                  value={alertChannel}
-                  onChange={e => setAlertChannel(e.target.value === 'webhook' ? 'webhook' : 'email')}
+                <div className="billing-alert-field">
+                  <label htmlFor="billing-alert-channel">Canal de notificação</label>
+                  <select
+                    id="billing-alert-channel"
+                    value={alertChannel}
+                    disabled={alertsDisabled}
+                    onChange={e =>
+                      setAlertChannel(e.target.value === 'webhook' ? 'webhook' : 'email')
+                    }
+                  >
+                    <option value="email">E-mail</option>
+                    <option value="webhook">Webhook HTTP(S)</option>
+                  </select>
+                </div>
+
+                <div className="billing-alert-field">
+                  <label htmlFor="billing-alert-destination">Destino das notificações</label>
+                  <input
+                    id="billing-alert-destination"
+                    type={alertChannel === 'email' ? 'email' : 'url'}
+                    placeholder={
+                      alertChannel === 'email'
+                        ? 'financeiro@empresa.com.br'
+                        : 'https://alertas.empresa.com.br/webhook'
+                    }
+                    value={alertDestination}
+                    disabled={alertsDisabled}
+                    onChange={e => setAlertDestination(e.target.value)}
+                  />
+                </div>
+
+                {alertsHydrated && alertRows.length === 0 ? (
+                  <label className="billing-confirm-clear">
+                    <input
+                      type="checkbox"
+                      checked={confirmClearAlerts}
+                      disabled={alertsDisabled}
+                      onChange={e => setConfirmClearAlerts(e.target.checked)}
+                    />
+                    <span>Confirmar remoção de todos os alertas salvos</span>
+                  </label>
+                ) : null}
+
+                {alertFeedback ? (
+                  <Notice error={alertFeedback.kind === 'error'}>{alertFeedback.text}</Notice>
+                ) : null}
+
+                <button
+                  type="submit"
+                  className="billing-save-btn"
+                  disabled={alertsDisabled || (alertRows.length === 0 && !confirmClearAlerts)}
                 >
-                  <option value="email">E-mail</option>
-                  <option value="webhook">Webhook HTTP(S)</option>
-                </select>
-              </div>
-
-              <div className="billing-alert-field">
-                <label htmlFor="billing-alert-destination">Destino das notificações</label>
-                <input
-                  id="billing-alert-destination"
-                  type={alertChannel === 'email' ? 'email' : 'url'}
-                  placeholder={
-                    alertChannel === 'email'
-                      ? 'financeiro@empresa.com.br'
-                      : 'https://alertas.empresa.com.br/webhook'
-                  }
-                  value={alertDestination}
-                  onChange={e => setAlertDestination(e.target.value)}
-                />
-              </div>
-
-              {alertFeedback ? (
-                <Notice error={alertFeedback.kind === 'error'}>{alertFeedback.text}</Notice>
-              ) : null}
-
-              <button type="submit" className="billing-save-btn" disabled={savingAlerts}>
-                {savingAlerts ? 'Salvando…' : 'Salvar alertas'}
-              </button>
-            </form>
+                  {savingAlerts ? 'Salvando…' : 'Salvar alertas'}
+                </button>
+              </form>
+            )}
           </section>
         </aside>
       </div>
