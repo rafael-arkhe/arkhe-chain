@@ -313,12 +313,15 @@ async fn run_serve(
                         .map_err(|e| format!("failed creating db dir {}: {e}", parent.display()))?;
                 }
             }
-            Arc::new(BrokerDaemonState::open_halted(
-                &db_path,
-                resolver,
-                executor,
-                allowed_admin_uids.clone(),
-            )?)
+            Arc::new(
+                BrokerDaemonState::open_halted_async(
+                    &db_path,
+                    resolver,
+                    executor,
+                    allowed_admin_uids.clone(),
+                )
+                .await?,
+            )
         }
         JournalBackend::Postgres => {
             let url = database_url

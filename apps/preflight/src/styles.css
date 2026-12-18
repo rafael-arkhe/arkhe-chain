@@ -153,6 +153,14 @@ mat-icon.mat-icon svg {
   border-color: var(--arkhe-focus-ring, #22d3ee);
 }
 
+.preflight-control-border {
+  border-color: var(--border-control, #71717a);
+}
+
+.preflight-control-border:hover:not(:disabled) {
+  border-color: var(--border-control-strong, #94949e);
+}
+
 .preflight-action-emerald {
   background-color: #10b981;
   color: #020617;

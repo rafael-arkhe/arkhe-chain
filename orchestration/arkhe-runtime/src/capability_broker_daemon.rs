@@ -1776,6 +1776,58 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         })
     }
 
+    /// Abre o broker em modo fail-closed no SQLite (`SqliteDispatchJournal::open_halted`)
+    /// fora das threads worker do Tokio via `tokio::task::spawn_blocking`.
+    pub async fn open_halted_async(
+        db_path: &Path,
+        resolver: R,
+        executor: X,
+        allowed_admin_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        Self::open_halted_with_gate_async(
+            db_path,
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: Vec::new(),
+            },
+            executor,
+            allowed_admin_uids,
+        )
+        .await
+    }
+
+    /// Abre o broker em modo fail-closed no SQLite (`SqliteDispatchJournal::open_halted`)
+    /// com um conjunto explícito de capacidades `arkhe-gate`, executando a abertura
+    /// síncrona em `tokio::task::spawn_blocking`.
+    pub async fn open_halted_with_gate_async(
+        db_path: &Path,
+        resolver: R,
+        capability_gate: arkhe_gate::Gate,
+        executor: X,
+        allowed_admin_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        let db_path_owned = db_path.to_path_buf();
+        let sqlite_journal =
+            tokio::task::spawn_blocking(move || SqliteDispatchJournal::open_halted(&db_path_owned))
+                .await
+                .map_err(|e| format!("sqlite open_halted blocking task failed: {e}"))??;
+        let journal = BrokerJournal::sqlite(sqlite_journal);
+        let broker = AsyncCapabilityBroker::new(
+            ContainmentGate::with_capability_gate(
+                resolver,
+                capability_gate,
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
+            journal,
+            executor,
+        );
+        Ok(Self {
+            broker,
+            backend_description: format!("sqlite:{}", db_path.display()),
+            allowed_admin_uids,
+        })
+    }
+
     /// Open the broker fail-closed on PostgreSQL (`PgInitialKillSwitchMode::Halted`)
     /// so all dispatch requests are rejected until an authenticated OS peer
     /// disengages the kill switch.
