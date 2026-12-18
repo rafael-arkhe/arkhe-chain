@@ -3,7 +3,7 @@ use crate::gate::{
     GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
-use crate::ledger::{AuditEventType, AuditLedger, LedgerError};
+use crate::ledger::{AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
     resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
@@ -535,6 +535,15 @@ impl GovernanceEngine {
         self.ledger
             .lock()
             .expect("bloqueio do AuditLedger não deve estar envenenado")
+    }
+
+    pub(crate) fn ledger_arc(&self) -> Arc<Mutex<AuditLedger>> {
+        Arc::clone(&self.ledger)
+    }
+
+    /// Retorna um receptor `watch` somente leitura para o instantâneo de saúde do ledger.
+    pub fn ledger_health_receiver(&self) -> tokio::sync::watch::Receiver<LedgerHealthSnapshot> {
+        self.ledger().health_snapshot_receiver()
     }
 
     pub fn replay_journal(&self) -> &GovernanceReplayJournal {

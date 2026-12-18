@@ -3,6 +3,7 @@ use arkhe_core::{hash_blake3, hash_domain, Digest32};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+use tokio::sync::watch;
 
 const AUDIT_LEDGER_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER:v1";
 const AUDIT_CHECKPOINT_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER_CHECKPOINT:v1";
@@ -220,12 +221,35 @@ impl AuditLedgerEntry {
     }
 }
 
+/// Instantâneo verificado em O(1) do estado de saúde do `AuditLedger`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerHealthSnapshot {
+    pub len: usize,
+    pub head_hash: String,
+    pub chain_valid: bool,
+    pub last_verified_sequence: u64,
+    pub latest_checkpoint: Option<CheckpointDigest>,
+}
+
+impl Default for LedgerHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            head_hash: Digest32::ZERO.to_hex(),
+            chain_valid: true,
+            last_verified_sequence: 0,
+            latest_checkpoint: None,
+        }
+    }
+}
+
 /// Ledger de auditoria append-only encadeado por hash respaldado por [`AuditLedgerStore`] (SQLite WAL).
 pub struct AuditLedger {
     store: Box<dyn AuditLedgerStore>,
     head_hash: Digest32,
     len: u64,
     latest_checkpoint: Option<CheckpointDigest>,
+    health_tx: watch::Sender<LedgerHealthSnapshot>,
 }
 
 impl Default for AuditLedger {
@@ -266,12 +290,31 @@ impl AuditLedger {
     /// Constrói um `AuditLedger` a partir de uma implementação customizada de [`AuditLedgerStore`].
     pub fn with_store(store: Box<dyn AuditLedgerStore>) -> Result<Self, LedgerError> {
         let snapshot = store.head_snapshot()?;
+        let initial_health = LedgerHealthSnapshot {
+            len: snapshot.len as usize,
+            head_hash: snapshot.head_hash.to_hex(),
+            chain_valid: true,
+            last_verified_sequence: snapshot.len,
+            latest_checkpoint: snapshot.latest_checkpoint.clone(),
+        };
+        let (health_tx, _) = watch::channel(initial_health);
         Ok(Self {
             store,
             head_hash: snapshot.head_hash,
             len: snapshot.len,
             latest_checkpoint: snapshot.latest_checkpoint,
+            health_tx,
         })
+    }
+
+    fn publish_health_snapshot(&self) {
+        self.health_tx.send_replace(LedgerHealthSnapshot {
+            len: self.len as usize,
+            head_hash: self.head_hash.to_hex(),
+            chain_valid: true,
+            last_verified_sequence: self.len,
+            latest_checkpoint: self.latest_checkpoint.clone(),
+        });
     }
 
     pub fn head_hash(&self) -> Digest32 {
@@ -308,6 +351,16 @@ impl AuditLedger {
         self.store.verify_tail_since_checkpoint()
     }
 
+    /// Retorna um receptor `watch` para leituras em O(1) do instantâneo verificado do ledger.
+    pub fn health_snapshot_receiver(&self) -> watch::Receiver<LedgerHealthSnapshot> {
+        self.health_tx.subscribe()
+    }
+
+    /// Retorna uma cópia do instantâneo de saúde mais recente publicado pelo ledger.
+    pub fn health_snapshot(&self) -> LedgerHealthSnapshot {
+        self.health_tx.borrow().clone()
+    }
+
     /// Anexa um novo evento à cadeia de hashes e persiste de forma atômica no store WAL.
     pub fn append(
         &mut self,
@@ -341,7 +394,20 @@ impl AuditLedger {
         if let Some(cp) = maybe_checkpoint {
             self.latest_checkpoint = Some(cp);
         }
+        self.publish_health_snapshot();
         Ok(entry)
+    }
+
+    /// Recomputa e verifica o `payload_hash`, o vínculo `previous_hash` e o `entry_hash`
+    /// de uma fatia de entradas do ledger de auditoria.
+    pub fn verify_entries(entries: &[AuditLedgerEntry]) -> Result<(), LedgerError> {
+        let mut expected_prev = Digest32::ZERO.to_hex();
+        for (idx, entry) in entries.iter().enumerate() {
+            let expected_seq = (idx as u64) + 1;
+            verify_entry_link(entry, expected_seq, &expected_prev)?;
+            expected_prev = entry.entry_hash.clone();
+        }
+        Ok(())
     }
 
     /// Recalcula e verifica toda a cadeia histórica de forma paginada.

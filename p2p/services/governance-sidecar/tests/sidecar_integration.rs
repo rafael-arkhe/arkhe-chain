@@ -551,6 +551,7 @@ async fn test_sidecar_ipc_gate_evidence_and_human_quorum_flow() {
         .send(&IpcRequest::GetAuditLedger {
             after_sequence: None,
             limit: None,
+            verify_full: false,
         })
         .await
         .unwrap();
@@ -1046,6 +1047,7 @@ async fn test_consolidated_rust_authority_promotion_chunking_and_constitutional(
         .send(&IpcRequest::GetAuditLedger {
             after_sequence: None,
             limit: None,
+            verify_full: false,
         })
         .await
         .unwrap()
@@ -1254,6 +1256,7 @@ async fn test_sidecar_ipc_weight_gate_mg1_to_mg7_and_unified_ledger() {
         .send(&IpcRequest::GetAuditLedger {
             after_sequence: None,
             limit: None,
+            verify_full: false,
         })
         .await
         .unwrap();

@@ -1,7 +1,7 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
-use crate::ledger::AuditLedgerEntry;
+use crate::ledger::{AuditLedgerEntry, LedgerHealthSnapshot};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -136,6 +136,8 @@ pub enum IpcRequest {
         after_sequence: Option<u64>,
         #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        verify_full: bool,
     },
 }
 
@@ -203,9 +205,74 @@ pub enum IpcResponse {
     },
 }
 
+/// Metadados imutáveis do motor e receptor `watch` para responder `IpcRequest::Health` em O(1)
+/// sem adquirir o mutex exclusivo de `GovernanceEngine`.
+#[derive(Clone)]
+struct HealthProbeContext {
+    sidecar_pubkey_hex: String,
+    validator_count: usize,
+    human_operator_count: usize,
+    human_quorum_threshold: usize,
+    ledger_health_rx: watch::Receiver<LedgerHealthSnapshot>,
+}
+
+impl HealthProbeContext {
+    fn from_engine(engine: &GovernanceEngine) -> Self {
+        Self {
+            sidecar_pubkey_hex: engine.sidecar_pubkey_hex(),
+            validator_count: engine.validator_count(),
+            human_operator_count: engine.human_operator_count(),
+            human_quorum_threshold: engine.human_quorum_threshold(),
+            ledger_health_rx: engine.ledger_health_receiver(),
+        }
+    }
+
+    fn build_health_response(&self) -> IpcResponse {
+        let snapshot = self.ledger_health_rx.borrow().clone();
+        if !snapshot.chain_valid {
+            return IpcResponse::Error {
+                message: "cadeia do ledger de auditoria íntegra falhou".to_string(),
+            };
+        }
+        let mut components = BTreeMap::new();
+        components.insert(
+            "audit_ledger".to_string(),
+            arkhe_health::ComponentStatus::Ready,
+        );
+        let ledger_checkpoint_sequence = snapshot
+            .latest_checkpoint
+            .as_ref()
+            .map(|cp| cp.checkpoint_sequence);
+        let ledger_checkpoint_digest = snapshot
+            .latest_checkpoint
+            .as_ref()
+            .map(|cp| cp.checkpoint_digest.clone());
+        IpcResponse::Health {
+            sidecar_pubkey_hex: self.sidecar_pubkey_hex.clone(),
+            validator_count: self.validator_count,
+            human_operator_count: self.human_operator_count,
+            human_quorum_threshold: self.human_quorum_threshold,
+            ledger_len: snapshot.len,
+            ledger_head_hash: snapshot.head_hash,
+            ledger_checkpoint_sequence,
+            ledger_checkpoint_digest,
+            ready: true,
+            components,
+        }
+    }
+}
+
 /// Processes a single `IpcRequest` against the shared `GovernanceEngine`.
 pub async fn dispatch_request(
     engine: &Arc<Mutex<GovernanceEngine>>,
+    request: IpcRequest,
+) -> IpcResponse {
+    dispatch_request_with_health(engine, None, request).await
+}
+
+async fn dispatch_request_with_health(
+    engine: &Arc<Mutex<GovernanceEngine>>,
+    health_ctx: Option<&HealthProbeContext>,
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
@@ -225,235 +292,303 @@ pub async fn dispatch_request(
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
     };
-    let mut guard = engine.lock().await;
+
     let response = match request {
         IpcRequest::Health => {
-            let ledger_guard = guard.ledger();
-            match ledger_guard.verify_tail_since_checkpoint() {
-                Err(err) => IpcResponse::Error {
-                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                },
-                Ok(snapshot) => {
-                    let ledger_len = snapshot.len as usize;
-                    let ledger_head_hash = snapshot.head_hash.to_hex();
-                    let ledger_checkpoint_sequence = snapshot
-                        .latest_checkpoint
-                        .as_ref()
-                        .map(|cp| cp.checkpoint_sequence);
-                    let ledger_checkpoint_digest = snapshot
-                        .latest_checkpoint
-                        .as_ref()
-                        .map(|cp| cp.checkpoint_digest.clone());
-                    drop(ledger_guard);
-                    let mut components = BTreeMap::new();
-                    components.insert(
-                        "audit_ledger".to_string(),
-                        arkhe_health::ComponentStatus::Ready,
-                    );
-                    IpcResponse::Health {
-                        sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                        validator_count: guard.validator_count(),
-                        human_operator_count: guard.human_operator_count(),
-                        human_quorum_threshold: guard.human_quorum_threshold(),
-                        ledger_len,
-                        ledger_head_hash,
-                        ledger_checkpoint_sequence,
-                        ledger_checkpoint_digest,
-                        ready: true,
-                        components,
+            if let Ok(guard) = engine.try_lock() {
+                let ledger_guard = guard.ledger();
+                match ledger_guard.verify_tail_since_checkpoint() {
+                    Err(err) => IpcResponse::Error {
+                        message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
+                    },
+                    Ok(snapshot) => {
+                        let ledger_len = snapshot.len as usize;
+                        let ledger_head_hash = snapshot.head_hash.to_hex();
+                        let ledger_checkpoint_sequence = snapshot
+                            .latest_checkpoint
+                            .as_ref()
+                            .map(|cp| cp.checkpoint_sequence);
+                        let ledger_checkpoint_digest = snapshot
+                            .latest_checkpoint
+                            .as_ref()
+                            .map(|cp| cp.checkpoint_digest.clone());
+                        drop(ledger_guard);
+                        let mut components = BTreeMap::new();
+                        components.insert(
+                            "audit_ledger".to_string(),
+                            arkhe_health::ComponentStatus::Ready,
+                        );
+                        IpcResponse::Health {
+                            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                            validator_count: guard.validator_count(),
+                            human_operator_count: guard.human_operator_count(),
+                            human_quorum_threshold: guard.human_quorum_threshold(),
+                            ledger_len,
+                            ledger_head_hash,
+                            ledger_checkpoint_sequence,
+                            ledger_checkpoint_digest,
+                            ready: true,
+                            components,
+                        }
+                    }
+                }
+            } else if let Some(ctx) = health_ctx {
+                ctx.build_health_response()
+            } else {
+                let guard = engine.lock().await;
+                HealthProbeContext::from_engine(&guard).build_health_response()
+            }
+        }
+        IpcRequest::GetAuditLedger {
+            after_sequence,
+            limit,
+            verify_full,
+        } => {
+            let effective_limit = limit
+                .unwrap_or(DEFAULT_AUDIT_LEDGER_PAGE_LIMIT)
+                .min(MAX_AUDIT_LEDGER_PAGE_LIMIT);
+            let fetched = {
+                let guard = engine.lock().await;
+                let ledger = guard.ledger();
+                let entries_result = ledger.list_entries(after_sequence, Some(effective_limit));
+                match entries_result {
+                    Ok(entries) => {
+                        let (tail_valid, head_hash) = if verify_full {
+                            (true, ledger.head_hash().to_hex())
+                        } else {
+                            match ledger.verify_tail_since_checkpoint() {
+                                Ok(snapshot) => (true, snapshot.head_hash.to_hex()),
+                                Err(_) => (false, ledger.head_hash().to_hex()),
+                            }
+                        };
+                        drop(ledger);
+                        Ok((guard.ledger_arc(), head_hash, entries, tail_valid))
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
+            };
+            match fetched {
+                Err(message) => IpcResponse::Error { message },
+                Ok((ledger_arc, head_hash, entries, tail_valid)) => {
+                    if verify_full {
+                        match tokio::task::spawn_blocking(move || {
+                            let guard = ledger_arc.lock().map_err(|_| {
+                                "Bloqueio do AuditLedger corrompido durante verificação completa"
+                                    .to_string()
+                            })?;
+                            Ok::<bool, String>(guard.verify_chain().is_ok())
+                        })
+                        .await
+                        {
+                            Ok(Ok(chain_valid)) => IpcResponse::AuditLedger {
+                                chain_valid,
+                                head_hash,
+                                entries,
+                            },
+                            Ok(Err(message)) => IpcResponse::Error { message },
+                            Err(err) => IpcResponse::Error {
+                                message: format!(
+                                    "Falha ao executar verificação completa do ledger em segundo plano: {err}"
+                                ),
+                            },
+                        }
+                    } else {
+                        IpcResponse::AuditLedger {
+                            chain_valid: tail_valid,
+                            head_hash,
+                            entries,
+                        }
                     }
                 }
             }
         }
-        IpcRequest::EvaluateGate {
-            runtime_id,
-            checkpoint_digest,
-            profile,
-            constraint_outcomes,
-            evidence_bundle,
-            evaluation_receipt,
-        } => {
-            let result = if let Some(receipt) = evaluation_receipt.as_deref() {
-                guard.evaluate_gate_attested(
+        other => {
+            let mut guard = engine.lock().await;
+            match other {
+                IpcRequest::Health | IpcRequest::GetAuditLedger { .. } => unreachable!(),
+                IpcRequest::EvaluateGate {
+                    runtime_id,
+                    checkpoint_digest,
+                    profile,
+                    constraint_outcomes,
+                    evidence_bundle,
+                    evaluation_receipt,
+                } => {
+                    let result = if let Some(receipt) = evaluation_receipt.as_deref() {
+                        guard.evaluate_gate_attested(
+                            &runtime_id,
+                            &checkpoint_digest,
+                            receipt,
+                            evidence_bundle.as_ref(),
+                        )
+                    } else {
+                        guard.evaluate_gate(
+                            &runtime_id,
+                            &checkpoint_digest,
+                            &profile,
+                            &constraint_outcomes,
+                            evidence_bundle.as_ref(),
+                        )
+                    };
+                    match result {
+                        Ok(lease) => IpcResponse::GateLease { lease },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::RecordRollback {
+                    runtime_id,
+                    checkpoint_id,
+                    checkpoint_digest,
+                    reason,
+                } => {
+                    match guard.record_rollback(
+                        &runtime_id,
+                        &checkpoint_id,
+                        &checkpoint_digest,
+                        &reason,
+                    ) {
+                        Ok(ledger_entry_hash) => {
+                            IpcResponse::RollbackRecorded { ledger_entry_hash }
+                        }
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::SubmitProposal {
+                    protocol_version: _,
+                    runtime_id,
+                    proposal,
+                    admission_certificates,
+                    round,
+                    evidence_bundle,
+                    bft_votes,
+                } => match guard.submit_proposal(
+                    &runtime_id,
+                    proposal,
+                    admission_certificates,
+                    round,
+                    evidence_bundle.as_ref(),
+                    bft_votes,
+                ) {
+                    Ok(result) => IpcResponse::ProposalEvaluated { result },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                IpcRequest::SubmitHumanQuorumSignatures {
+                    runtime_id,
+                    proposal_id,
+                    attestations,
+                } => match guard.submit_human_quorum_signatures(
+                    &runtime_id,
+                    &proposal_id,
+                    attestations,
+                ) {
+                    Ok(result) => IpcResponse::ProposalEvaluated { result },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                IpcRequest::UploadWeightChunk {
+                    upload_id,
+                    chunk_index,
+                    total_chunks,
+                    chunk_hex,
+                    expected_sha256,
+                } => match guard.upload_weight_chunk(
+                    &upload_id,
+                    chunk_index,
+                    total_chunks,
+                    &chunk_hex,
+                    &expected_sha256,
+                ) {
+                    Ok(complete) => IpcResponse::WeightChunkAccepted {
+                        upload_id,
+                        complete,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                IpcRequest::EvaluatePromotion { request } => {
+                    match guard.evaluate_promotion(*request) {
+                        Ok((lease, metrics)) => IpcResponse::PromotionEvaluated { lease, metrics },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::VerifyEvidenceBundle {
+                    runtime_id,
+                    checkpoint_digest,
+                    evidence_bundle,
+                } => match guard.verify_evidence_bundle_lease(
                     &runtime_id,
                     &checkpoint_digest,
-                    receipt,
                     evidence_bundle.as_ref(),
-                )
-            } else {
-                guard.evaluate_gate(
+                ) {
+                    Ok(lease) => IpcResponse::GateLease { lease },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                IpcRequest::VerifyConstitutionalUpdate {
+                    runtime_id,
+                    checkpoint_digest,
+                    package,
+                } => match guard.verify_constitutional_update_lease(
                     &runtime_id,
                     &checkpoint_digest,
-                    &profile,
-                    &constraint_outcomes,
-                    evidence_bundle.as_ref(),
-                )
-            };
-            match result {
-                Ok(lease) => IpcResponse::GateLease { lease },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
+                    &package,
+                ) {
+                    Ok(lease) => IpcResponse::GateLease { lease },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
                 },
-            }
-        }
-        IpcRequest::RecordRollback {
-            runtime_id,
-            checkpoint_id,
-            checkpoint_digest,
-            reason,
-        } => {
-            match guard.record_rollback(&runtime_id, &checkpoint_id, &checkpoint_digest, &reason) {
-                Ok(ledger_entry_hash) => IpcResponse::RollbackRecorded { ledger_entry_hash },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
+                IpcRequest::GetPolicyManifest => IpcResponse::PolicyManifest {
+                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                    policy_digest: guard.policy_manifest().digest_hex(),
+                    manifest: guard.policy_manifest().clone(),
                 },
-            }
-        }
-        IpcRequest::SubmitProposal {
-            protocol_version: _,
-            runtime_id,
-            proposal,
-            admission_certificates,
-            round,
-            evidence_bundle,
-            bft_votes,
-        } => match guard.submit_proposal(
-            &runtime_id,
-            proposal,
-            admission_certificates,
-            round,
-            evidence_bundle.as_ref(),
-            bft_votes,
-        ) {
-            Ok(result) => IpcResponse::ProposalEvaluated { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::SubmitHumanQuorumSignatures {
-            runtime_id,
-            proposal_id,
-            attestations,
-        } => match guard.submit_human_quorum_signatures(&runtime_id, &proposal_id, attestations) {
-            Ok(result) => IpcResponse::ProposalEvaluated { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::UploadWeightChunk {
-            upload_id,
-            chunk_index,
-            total_chunks,
-            chunk_hex,
-            expected_sha256,
-        } => match guard.upload_weight_chunk(
-            &upload_id,
-            chunk_index,
-            total_chunks,
-            &chunk_hex,
-            &expected_sha256,
-        ) {
-            Ok(complete) => IpcResponse::WeightChunkAccepted {
-                upload_id,
-                complete,
-            },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::EvaluatePromotion { request } => match guard.evaluate_promotion(*request) {
-            Ok((lease, metrics)) => IpcResponse::PromotionEvaluated { lease, metrics },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::VerifyEvidenceBundle {
-            runtime_id,
-            checkpoint_digest,
-            evidence_bundle,
-        } => match guard.verify_evidence_bundle_lease(
-            &runtime_id,
-            &checkpoint_digest,
-            evidence_bundle.as_ref(),
-        ) {
-            Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::VerifyConstitutionalUpdate {
-            runtime_id,
-            checkpoint_digest,
-            package,
-        } => match guard.verify_constitutional_update_lease(
-            &runtime_id,
-            &checkpoint_digest,
-            &package,
-        ) {
-            Ok(lease) => IpcResponse::GateLease { lease },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::GetPolicyManifest => IpcResponse::PolicyManifest {
-            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-            policy_digest: guard.policy_manifest().digest_hex(),
-            manifest: guard.policy_manifest().clone(),
-        },
-        IpcRequest::InitWeightGate {
-            runtime_id: _,
-            gate_id,
-            policy,
-            initial_weights,
-            initial_model_hash,
-        } => match guard.init_weight_gate(
-            &gate_id,
-            policy,
-            initial_weights.as_ref(),
-            initial_model_hash,
-        ) {
-            Ok(state) => IpcResponse::WeightGateInitialized { state },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::EvaluateWeightProposal {
-            runtime_id,
-            gate_id,
-            proposal,
-        } => match guard.evaluate_weight_proposal(&runtime_id, &gate_id, &proposal) {
-            Ok(result) => IpcResponse::WeightGateDecision { result },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::GetWeightGateState { gate_id } => match guard.weight_gate_state(&gate_id) {
-            Ok(state) => IpcResponse::WeightGateState { state },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::GetAuditLedger {
-            after_sequence,
-            limit,
-        } => {
-            let ledger = guard.ledger();
-            let (chain_valid, head_hash) = match ledger.verify_tail_since_checkpoint() {
-                Ok(snapshot) => (true, snapshot.head_hash.to_hex()),
-                Err(_) => (false, ledger.head_hash().to_hex()),
-            };
-            let effective_limit = limit
-                .unwrap_or(DEFAULT_AUDIT_LEDGER_PAGE_LIMIT)
-                .min(MAX_AUDIT_LEDGER_PAGE_LIMIT);
-            match ledger.list_entries(after_sequence, Some(effective_limit)) {
-                Ok(entries) => IpcResponse::AuditLedger {
-                    chain_valid,
-                    head_hash,
-                    entries,
+                IpcRequest::InitWeightGate {
+                    runtime_id: _,
+                    gate_id,
+                    policy,
+                    initial_weights,
+                    initial_model_hash,
+                } => match guard.init_weight_gate(
+                    &gate_id,
+                    policy,
+                    initial_weights.as_ref(),
+                    initial_model_hash,
+                ) {
+                    Ok(state) => IpcResponse::WeightGateInitialized { state },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
                 },
-                Err(err) => IpcResponse::Error {
-                    message: err.to_string(),
+                IpcRequest::EvaluateWeightProposal {
+                    runtime_id,
+                    gate_id,
+                    proposal,
+                } => match guard.evaluate_weight_proposal(&runtime_id, &gate_id, &proposal) {
+                    Ok(result) => IpcResponse::WeightGateDecision { result },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
                 },
+                IpcRequest::GetWeightGateState { gate_id } => {
+                    match guard.weight_gate_state(&gate_id) {
+                        Ok(state) => IpcResponse::WeightGateState { state },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
             }
         }
     };
@@ -478,6 +613,7 @@ pub struct SidecarServer {
     socket_path: PathBuf,
     listener: UnixListener,
     engine: Arc<Mutex<GovernanceEngine>>,
+    health_ctx: HealthProbeContext,
 }
 
 impl SidecarServer {
@@ -493,10 +629,12 @@ impl SidecarServer {
             let _ = std::fs::remove_file(&socket_path);
         }
         let listener = UnixListener::bind(&socket_path)?;
+        let health_ctx = HealthProbeContext::from_engine(&engine);
         Ok(Self {
             socket_path,
             listener,
             engine: Arc::new(Mutex::new(engine)),
+            health_ctx,
         })
     }
 
@@ -526,6 +664,7 @@ impl SidecarServer {
             socket_path,
             listener,
             engine,
+            health_ctx,
         } = self;
         tokio::pin!(shutdown);
 
@@ -538,8 +677,9 @@ impl SidecarServer {
                     match accepted {
                         Ok((stream, _)) => {
                             let engine = Arc::clone(&engine);
+                            let health_ctx = health_ctx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, engine).await;
+                                let _ = handle_connection(stream, engine, health_ctx).await;
                             });
                         }
                         Err(err) => break Err(err),
@@ -559,6 +699,7 @@ impl SidecarServer {
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<Mutex<GovernanceEngine>>,
+    health_ctx: HealthProbeContext,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -611,7 +752,7 @@ async fn handle_connection(
                         ),
                     }
                 } else {
-                    dispatch_request(&engine, req).await
+                    dispatch_request_with_health(&engine, Some(&health_ctx), req).await
                 }
             }
             Err(err) => IpcResponse::Error {

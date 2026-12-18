@@ -32,7 +32,7 @@ pub use lease::{
 };
 pub use ledger::{
     AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest, LedgerError,
-    LedgerHeadSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
+    LedgerHeadSnapshot, LedgerHealthSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
 };
 pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
