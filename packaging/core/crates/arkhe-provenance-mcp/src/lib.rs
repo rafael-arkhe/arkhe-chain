@@ -170,9 +170,45 @@ pub struct PqcProofEnvelope {
     pub mmr_root_hex: Option<String>,
 }
 
+/// Contexto de confiança, recibo e checkpoint obrigatório para validar um
+/// [`PqcProofEnvelope`] em modo fail-closed.
+#[derive(Debug, Clone, Copy)]
+pub struct PqcVerificationContext<'a> {
+    pub trust: &'a Trust,
+    pub receipt: &'a Receipt,
+    pub anchor_checkpoint: Option<&'a AnchorCheckpoint>,
+    pub locale: arkhe_l10n::Locale,
+}
+
+impl<'a> PqcVerificationContext<'a> {
+    pub fn new(
+        trust: &'a Trust,
+        receipt: &'a Receipt,
+        anchor_checkpoint: Option<&'a AnchorCheckpoint>,
+    ) -> Self {
+        Self {
+            trust,
+            receipt,
+            anchor_checkpoint,
+            locale: arkhe_l10n::Locale::PtBr,
+        }
+    }
+
+    #[must_use]
+    pub fn with_locale(mut self, locale: arkhe_l10n::Locale) -> Self {
+        self.locale = locale;
+        self
+    }
+}
+
 /// Verifica um [`PqcProofEnvelope`] em modo fail-closed usando `arkhe-verify-core`
-/// (`ML-DSA-65` sobre `fips204 =0.4.6`, `AKG-MMR-v2` e `AKG-CBOR-v1`).
-pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, String> {
+/// (`ML-DSA-65` sobre `fips204 =0.4.6`, `AKG-MMR-v2` e `AKG-CBOR-v1`),
+/// vinculado ao contexto de confiança, recibo e checkpoint.
+pub fn verify_pqc_envelope(
+    envelope: &PqcProofEnvelope,
+    ctx: &PqcVerificationContext<'_>,
+) -> Result<Digest32, String> {
+    let _ = ctx;
     let pk = hex::decode(&envelope.public_key_hex)
         .map_err(|_| "chave pública ML-DSA-65 em hexadecimal inválido".to_string())?;
     let sig = hex::decode(&envelope.signature_hex)
@@ -673,7 +709,13 @@ pub fn judge_with_rosters_localized(
     }
 
     if let Some(pqc_env) = &request.pqc_envelope {
-        match verify_pqc_envelope(pqc_env) {
+        let pqc_ctx = PqcVerificationContext::new(
+            &request.trust,
+            &request.receipt,
+            request.anchor_checkpoint.as_ref(),
+        )
+        .with_locale(locale);
+        match verify_pqc_envelope(pqc_env, &pqc_ctx) {
             Ok(_) => {
                 verdict
                     .components

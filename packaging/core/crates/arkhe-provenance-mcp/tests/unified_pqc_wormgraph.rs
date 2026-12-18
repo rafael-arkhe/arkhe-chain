@@ -1,8 +1,12 @@
 use arkhe_core::evidence::{EvidenceCommitter, EvidenceReader};
-use arkhe_provenance_mcp::{verify_pqc_envelope, AppState, PqcProofEnvelope};
+use arkhe_flow::{Receipt, Trust, RECEIPT_SCHEMA, TRUST_SCHEMA};
+use arkhe_provenance_mcp::{
+    verify_pqc_envelope, AppState, PqcProofEnvelope, PqcVerificationContext,
+};
 use arkhe_verify_core::mmr::InclusionProof;
 use arkhe_wormgraph::WormGraph;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 const VECTORS_JSON: &str = include_str!("../../../../../tests/vectors/akg_unified_v1.json");
 
@@ -42,7 +46,7 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
     };
 
     let envelope = PqcProofEnvelope {
-        public_key_hex: pk_hex,
+        public_key_hex: pk_hex.clone(),
         signature_hex: valid_sig["signature_hex"].as_str().unwrap().to_string(),
         context_ascii: valid_sig["context_ascii"].as_str().unwrap().to_string(),
         message_hex: Some(valid_sig["message_hex"].as_str().unwrap().to_string()),
@@ -52,7 +56,23 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         mmr_root_hex: Some(doc["akg_mmr_v2"]["root_hex"].as_str().unwrap().to_string()),
     };
 
-    let digest = verify_pqc_envelope(&envelope).expect("valid unified PQC envelope must pass");
+    let mut keys = BTreeMap::new();
+    keys.insert("pqc_mldsa65".to_string(), pk_hex);
+    let trust = Trust {
+        schema: TRUST_SCHEMA.to_string(),
+        purpose: "unified-pqc-vector".to_string(),
+        keys,
+    };
+    let receipt = Receipt {
+        schema: RECEIPT_SCHEMA.to_string(),
+        id: valid_sig["message_hex"].as_str().unwrap().to_string(),
+        body: json!({"kind": "admission", "issuer": "flow"}),
+        signer: "00".repeat(32),
+        signature: "00".repeat(64),
+    };
+    let ctx = PqcVerificationContext::new(&trust, &receipt, None);
+
+    let digest = verify_pqc_envelope(&envelope, &ctx).expect("valid unified PQC envelope must pass");
     let state = AppState::default();
     let ev =
         WormGraph::build_canonical_envelope("arkhe-receipt/v1", digest, digest, None, Vec::new());
@@ -84,5 +104,5 @@ async fn provenance_mcp_verifies_unified_mldsa65_mmr_v2_and_persists_in_wormgrap
         mmr_leaf_hex: None,
         mmr_root_hex: None,
     };
-    assert!(verify_pqc_envelope(&bad_env).is_err());
+    assert!(verify_pqc_envelope(&bad_env, &ctx).is_err());
 }
