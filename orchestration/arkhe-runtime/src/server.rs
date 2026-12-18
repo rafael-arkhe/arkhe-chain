@@ -409,6 +409,35 @@ where
 /// Tipo de envelope observacional ACAL persistido sem autoridade de execução.
 pub const KIND_ACAL_OBSERVATION: &str = "acal-observation";
 
+/// Constrói o envelope canônico `KIND_ACAL_OBSERVATION` compatível com
+/// `WormGraph::append_verified` (`record_hash == WormGraph::compute_record_hash`).
+pub fn build_canonical_acal_observation_envelope(
+    subject: Digest32,
+    acal_payload_digest: Digest32,
+    policy_digest: Digest32,
+    causal_parents: Vec<Digest32>,
+) -> EvidenceEnvelope {
+    arkhe_wormgraph::WormGraph::build_canonical_envelope(
+        KIND_ACAL_OBSERVATION,
+        subject,
+        acal_payload_digest,
+        Some(policy_digest),
+        causal_parents,
+    )
+}
+
+/// Anexa o `record_hash` canônico do envelope ACAL em `worker_record.evidence_refs`
+/// (sem duplicatas), garantindo que `commit_proposed_work` vincule a folha MMR ACAL
+/// aos `causal_parents` do envelope `work-authorization`.
+pub fn attach_acal_evidence_parent(
+    worker_record: &mut WorkerExecutionRecord,
+    acal_envelope_hash: Digest32,
+) {
+    if !worker_record.evidence_refs.contains(&acal_envelope_hash) {
+        worker_record.evidence_refs.push(acal_envelope_hash);
+    }
+}
+
 /// Constrói o digest determinístico BLAKE3 e o resumo JSON somente leitura de
 /// `eval.acal_evaluation` e `eval.acal_monitoring`, preservando `ContainmentGate`
 /// como único portão de autorização.
@@ -1246,15 +1275,16 @@ async fn commit_proposed_work_inner(
             acal_report_present = eval.acal_evaluation.is_some(),
             "avaliação observacional ACAL registrada sem alterar ContainmentGate"
         );
+        let cognitive_envelope = arkhe_wormgraph::WormGraph::build_canonical_envelope(
+            KIND_COGNITIVE_PROPOSAL,
+            work.intent.digest(),
+            eval.record.digest(),
+            Some(s.policy.policy_digest),
+            eval.record.evidence_refs.clone(),
+        );
+        let cognitive_envelope_hash = cognitive_envelope.record_hash;
         s.store
-            .append_verified(EvidenceEnvelope {
-                record_hash: eval.proposal.proposal_digest,
-                kind: KIND_COGNITIVE_PROPOSAL.into(),
-                subject: work.intent.digest(),
-                payload_digest: eval.record.digest(),
-                policy_digest: Some(s.policy.policy_digest),
-                causal_parents: eval.record.evidence_refs.clone(),
-            })
+            .append_verified(cognitive_envelope)
             .await
             .map_err(|_| {
                 HttpApiError::new(
@@ -1264,30 +1294,30 @@ async fn commit_proposed_work_inner(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
-        s.store
-            .append_verified(EvidenceEnvelope {
-                record_hash: acal_digest,
-                kind: KIND_ACAL_OBSERVATION.into(),
-                subject: work.intent.digest(),
-                payload_digest: acal_digest,
-                policy_digest: Some(s.policy.policy_digest),
-                causal_parents: vec![eval.proposal.proposal_digest],
-            })
-            .await
-            .map_err(|_| {
-                HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
-                )
-            })?;
+        let acal_envelope = build_canonical_acal_observation_envelope(
+            work.intent.digest(),
+            acal_digest,
+            s.policy.policy_digest,
+            vec![cognitive_envelope_hash],
+        );
+        let acal_envelope_hash = acal_envelope.record_hash;
+        s.store.append_verified(acal_envelope).await.map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
+            )
+        })?;
+        let mut linked_record = work.worker_record.unwrap_or(eval.record);
+        attach_acal_evidence_parent(&mut linked_record, acal_envelope_hash);
         let obs_payload = json!({
             "acal_evaluation": eval.acal_evaluation,
             "acal_snapshot": snapshot,
             "acal_summary": acal_summary,
+            "acal_envelope_hash": acal_envelope_hash.to_hex(),
         });
-        (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
+        (linked_record, Some(obs_payload))
     } else {
         let rec = work.worker_record.ok_or_else(|| {
             HttpApiError::new(
@@ -1332,6 +1362,9 @@ async fn commit_proposed_work_inner(
         }
         if let Some(summary_val) = acal_obs.get("acal_summary") {
             obj.insert("acal_summary".into(), summary_val.clone());
+        }
+        if let Some(env_hash_val) = acal_obs.get("acal_envelope_hash") {
+            obj.insert("acal_envelope_hash".into(), env_hash_val.clone());
         }
     }
     Ok(response)

@@ -205,6 +205,23 @@ pub fn compute_invariant_inference_root(
     Digest32(*hasher.finalize().as_bytes())
 }
 
+/// Calcula o `inference_root` canônico v2 que vincula `worker_record_digest`,
+/// [`FormalInvariantProofRef`] e [`AcalEvidenceBinding`] sob o domínio
+/// [`AFIR_INVARIANT_ACAL_ROOT_DOMAIN`].
+pub fn compute_invariant_acal_inference_root(
+    worker_record_digest: &[u8; 32],
+    proof: &FormalInvariantProofRef,
+    acal_binding: &AcalEvidenceBinding,
+) -> Digest32 {
+    let base_root = compute_invariant_inference_root(worker_record_digest, proof);
+    let acal_digest = acal_binding.digest();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AFIR_INVARIANT_ACAL_ROOT_DOMAIN);
+    hasher.update(&base_root.0);
+    hasher.update(&acal_digest.0);
+    Digest32(*hasher.finalize().as_bytes())
+}
+
 impl AfirSigner {
     /// Emite um recibo AFiR ML-DSA-65 vinculado ao [`WorkerExecutionRecord`] e à sua
     /// [`FormalInvariantProofRef`], falhando fechado se a prova estiver ausente ou fora dos pinos.
@@ -243,21 +260,76 @@ impl AfirSigner {
             acal_binding: None,
         })
     }
+
+    /// Emite um recibo AFiR ML-DSA-65 vinculado ao [`WorkerExecutionRecord`], à sua
+    /// [`FormalInvariantProofRef`] e ao [`AcalEvidenceBinding`] (ablação/calibração,
+    /// rótulo `τ`, proveniência e folha canônica MMR), falhando fechado se qualquer
+    /// invariante ou disciplina `τ` for violada.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_invariant_acal_bound_receipt(
+        &self,
+        session_id: &str,
+        sequence_number: u64,
+        timestamp: u64,
+        nonce: [u8; 16],
+        model_weights_cid: &str,
+        worker_record: &WorkerExecutionRecord,
+        acal_binding: &AcalEvidenceBinding,
+    ) -> Result<InvariantBoundAfirReceipt, InvariantReceiptError> {
+        let proof = worker_record
+            .formal_invariant_proof
+            .as_ref()
+            .ok_or(InvariantReceiptError::MissingFormalInvariantProof)?;
+        validate_formal_invariant_proof_pins(proof)?;
+        acal_binding.validate()?;
+
+        let worker_record_digest = *blake3::hash(&worker_record.canonical_bytes()).as_bytes();
+        let inference_root =
+            compute_invariant_acal_inference_root(&worker_record_digest, proof, acal_binding);
+        let receipt = self.issue_receipt(
+            session_id,
+            sequence_number,
+            timestamp,
+            nonce,
+            model_weights_cid,
+            Digest32(worker_record.input_digest.0),
+            Digest32(worker_record.output_digest.0),
+            inference_root,
+        )?;
+
+        Ok(InvariantBoundAfirReceipt {
+            receipt,
+            worker_record_digest,
+            formal_invariant_proof: proof.clone(),
+            acal_binding: Some(acal_binding.clone()),
+        })
+    }
 }
 
 impl AfirVerifier {
     /// Verifica offline a assinatura ML-DSA-65 do recibo AFiR, os pinos compilados da
-    /// [`FormalInvariantProofRef`] e a correspondência exata do `inference_root`.
+    /// [`FormalInvariantProofRef`], o [`AcalEvidenceBinding`] (quando presente) e a
+    /// correspondência exata do `inference_root`.
     pub fn verify_invariant_bound_receipt(
         bound: &InvariantBoundAfirReceipt,
         trusted_keys: &[MlDsa65PublicKey],
     ) -> Result<(), InvariantReceiptError> {
         Self::verify_offline(&bound.receipt, trusted_keys)?;
         validate_formal_invariant_proof_pins(&bound.formal_invariant_proof)?;
-        let expected_root = compute_invariant_inference_root(
-            &bound.worker_record_digest,
-            &bound.formal_invariant_proof,
-        );
+        let expected_root = match bound.acal_binding.as_ref() {
+            Some(acal) => {
+                acal.validate()?;
+                compute_invariant_acal_inference_root(
+                    &bound.worker_record_digest,
+                    &bound.formal_invariant_proof,
+                    acal,
+                )
+            }
+            None => compute_invariant_inference_root(
+                &bound.worker_record_digest,
+                &bound.formal_invariant_proof,
+            ),
+        };
         if bound.receipt.inference_root != expected_root {
             return Err(InvariantReceiptError::BindingMismatch);
         }

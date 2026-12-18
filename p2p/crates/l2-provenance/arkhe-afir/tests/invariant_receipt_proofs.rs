@@ -135,3 +135,92 @@ fn host_afir_signer_rejects_missing_stale_abi_and_nonzero_invariant_proofs() {
         Err(InvariantReceiptError::NonZeroVerdictCode { verdict_code: 11 })
     ));
 }
+
+#[test]
+fn mldsa65_afir_receipt_binds_acal_evidence_and_rejects_unbound_confirmado_or_tampering() {
+    use arkhe_afir::AcalEvidenceBinding;
+
+    let keypair = MlDsa65KeyPair::generate();
+    let trusted = vec![keypair.public.clone()];
+    let signer = AfirSigner::new(keypair);
+    let record = make_verified_worker_record();
+
+    // 1. Rejeita CONFIRMADO em simulação em memória ou sem hardware_attestation_digest.
+    let unbound_confirmado = AcalEvidenceBinding {
+        acal_observation_digest: [0x22; 32],
+        mmr_leaf_digest: [0x33; 32],
+        tau_status: "CONFIRMADO".into(),
+        provenance: "in_memory_simulation".into(),
+        hardware_attestation_digest: None,
+    };
+    assert!(matches!(
+        signer.issue_invariant_acal_bound_receipt(
+            "sess-acal-001",
+            1,
+            1_760_000_000,
+            [0x12; 16],
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            &record,
+            &unbound_confirmado,
+        ),
+        Err(InvariantReceiptError::InvalidAcalBinding(_))
+    ));
+
+    let hw_missing_digest = AcalEvidenceBinding {
+        acal_observation_digest: [0x22; 32],
+        mmr_leaf_digest: [0x33; 32],
+        tau_status: "CONFIRMADO".into(),
+        provenance: "hardware_attested".into(),
+        hardware_attestation_digest: None,
+    };
+    assert!(matches!(
+        signer.issue_invariant_acal_bound_receipt(
+            "sess-acal-002",
+            2,
+            1_760_000_001,
+            [0x13; 16],
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            &record,
+            &hw_missing_digest,
+        ),
+        Err(InvariantReceiptError::InvalidAcalBinding(_))
+    ));
+
+    // 2. Emite e verifica recibo ML-DSA-65 vinculado a ACAL hardware_attested + CONFIRMADO.
+    let valid_binding = AcalEvidenceBinding {
+        acal_observation_digest: [0x44; 32],
+        mmr_leaf_digest: [0x55; 32],
+        tau_status: "CONFIRMADO".into(),
+        provenance: "hardware_attested".into(),
+        hardware_attestation_digest: Some([0x66; 32]),
+    };
+    let bound = signer
+        .issue_invariant_acal_bound_receipt(
+            "sess-acal-003",
+            3,
+            1_760_000_002,
+            [0x14; 16],
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            &record,
+            &valid_binding,
+        )
+        .expect("recibo AFiR ML-DSA-65 vinculado a ACAL válido deve ser emitido");
+
+    AfirVerifier::verify_invariant_bound_receipt(&bound, &trusted)
+        .expect("verificação offline de recibo AFiR vinculado a ACAL deve passar");
+
+    // 3. Adulteração pós-assinatura em mmr_leaf_digest ou remoção de acal_binding falha com BindingMismatch.
+    let mut tampered = bound.clone();
+    tampered.acal_binding.as_mut().unwrap().mmr_leaf_digest[0] ^= 0xFF;
+    assert!(matches!(
+        AfirVerifier::verify_invariant_bound_receipt(&tampered, &trusted),
+        Err(InvariantReceiptError::BindingMismatch)
+    ));
+
+    let mut stripped = bound;
+    stripped.acal_binding = None;
+    assert!(matches!(
+        AfirVerifier::verify_invariant_bound_receipt(&stripped, &trusted),
+        Err(InvariantReceiptError::BindingMismatch)
+    ));
+}

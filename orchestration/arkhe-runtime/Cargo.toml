@@ -86,6 +86,10 @@ name = "arkhe-ap2-role"
 path = "src/bin/arkhe-ap2-role.rs"
 
 [dev-dependencies]
+arkhe-afir.workspace = true
+arkhe-agi-invariant-plane.workspace = true
+arkhe-crypto.workspace = true
+arkhe-mmr.workspace = true
 uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
