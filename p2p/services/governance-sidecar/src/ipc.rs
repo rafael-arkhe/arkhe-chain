@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -190,7 +190,7 @@ pub enum IpcResponse {
 
 /// Processes a single `IpcRequest` against the shared `GovernanceEngine`.
 pub async fn dispatch_request(
-    engine: &Arc<Mutex<GovernanceEngine>>,
+    engine: &Arc<RwLock<GovernanceEngine>>,
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
@@ -210,7 +210,7 @@ pub async fn dispatch_request(
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger => "get_audit_ledger",
     };
-    let mut guard = engine.lock().await;
+    let mut guard = engine.write().await;
     let response = match request {
         IpcRequest::Health => {
             let ledger_guard = guard.ledger();
@@ -437,7 +437,7 @@ pub async fn dispatch_request(
 pub struct SidecarServer {
     socket_path: PathBuf,
     listener: UnixListener,
-    engine: Arc<Mutex<GovernanceEngine>>,
+    engine: Arc<RwLock<GovernanceEngine>>,
 }
 
 impl SidecarServer {
@@ -456,7 +456,7 @@ impl SidecarServer {
         Ok(Self {
             socket_path,
             listener,
-            engine: Arc::new(Mutex::new(engine)),
+            engine: Arc::new(RwLock::new(engine)),
         })
     }
 
@@ -464,7 +464,7 @@ impl SidecarServer {
         &self.socket_path
     }
 
-    pub fn engine(&self) -> Arc<Mutex<GovernanceEngine>> {
+    pub fn engine(&self) -> Arc<RwLock<GovernanceEngine>> {
         Arc::clone(&self.engine)
     }
 
@@ -518,7 +518,7 @@ impl SidecarServer {
 
 async fn handle_connection(
     stream: UnixStream,
-    engine: Arc<Mutex<GovernanceEngine>>,
+    engine: Arc<RwLock<GovernanceEngine>>,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
