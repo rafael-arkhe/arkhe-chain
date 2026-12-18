@@ -59,7 +59,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -1200,18 +1200,16 @@ fn verify_mcu_session_receipt(
     Ok(())
 }
 
-/// Magic de cabeçalho do journal binário pré-alocado (`MmapNonceJournal`).
+/// Magic de cabeçalho do journal binário legado (`.mmap-journal`), mantido apenas para migração somente leitura.
 const JOURNAL_HEADER_MAGIC: &[u8; 8] = b"ARKHAAE1";
-/// Versão canônica do esquema binário do journal.
+/// Versão canônica do esquema binário legado.
 const JOURNAL_SCHEMA_VERSION: u32 = 1;
-/// Tamanho fixo do cabeçalho do journal em bytes.
+/// Tamanho fixo do cabeçalho do journal binário legado em bytes.
 const JOURNAL_HEADER_BYTES: usize = 64;
-/// Magic de cada registro append-only do journal.
+/// Magic de cada registro append-only do journal binário legado.
 const JOURNAL_ENTRY_MAGIC: &[u8; 4] = b"AAER";
-/// Tamanho fixo de cada registro do journal em bytes.
+/// Tamanho fixo de cada registro do journal binário legado em bytes.
 const JOURNAL_ENTRY_BYTES: usize = 160;
-/// Capacidade inicial pré-alocada de registros no arquivo binário.
-const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
 
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -1244,20 +1242,9 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Deriva o caminho canônico do journal binário a partir de `nonce_db_path`.
+/// Deriva o caminho canônico do journal binário legado a partir de `nonce_db_path`.
 pub fn journal_path_for_db(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.mmap-journal", db_path.display()))
-}
-
-fn encode_journal_header(capacity_entries: u64) -> [u8; JOURNAL_HEADER_BYTES] {
-    let mut buf = [0u8; JOURNAL_HEADER_BYTES];
-    buf[0..8].copy_from_slice(JOURNAL_HEADER_MAGIC);
-    buf[8..12].copy_from_slice(&JOURNAL_SCHEMA_VERSION.to_le_bytes());
-    buf[12..16].copy_from_slice(&(JOURNAL_ENTRY_BYTES as u32).to_le_bytes());
-    buf[16..24].copy_from_slice(&capacity_entries.to_le_bytes());
-    let checksum = crc32c(&buf[0..60]);
-    buf[60..64].copy_from_slice(&checksum.to_le_bytes());
-    buf
 }
 
 fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String> {
@@ -1282,23 +1269,6 @@ fn decode_journal_header(buf: &[u8; JOURNAL_HEADER_BYTES]) -> Result<u64, String
         return Err("corrupção de checksum CRC32C no cabeçalho do journal mmap".into());
     }
     Ok(u64::from_le_bytes(buf[16..24].try_into().unwrap()))
-}
-
-fn encode_journal_entry(sequence: u64, entry: &DurableNonceEntry) -> [u8; JOURNAL_ENTRY_BYTES] {
-    let mut buf = [0u8; JOURNAL_ENTRY_BYTES];
-    buf[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
-    buf[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
-    buf[6] = entry.state as u8;
-    buf[7] = 0;
-    buf[8..16].copy_from_slice(&sequence.to_le_bytes());
-    buf[16..48].copy_from_slice(&entry.nonce.0);
-    buf[48..80].copy_from_slice(&entry.proposal_hash.0);
-    buf[80..112].copy_from_slice(&entry.state_hash.0);
-    buf[112..144].copy_from_slice(&entry.context_id.0);
-    buf[144..152].copy_from_slice(&entry.consumed_at_ns.to_le_bytes());
-    let checksum = crc32c(&buf[0..156]);
-    buf[156..160].copy_from_slice(&checksum.to_le_bytes());
-    buf
 }
 
 fn decode_journal_entry(
@@ -1355,22 +1325,9 @@ fn decode_journal_entry(
 }
 
 #[cfg(unix)]
-fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(buf, offset)
-}
-
-#[cfg(unix)]
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)
-}
-
-#[cfg(not(unix))]
-fn write_exact_at(mut file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(buf)
 }
 
 #[cfg(not(unix))]
@@ -1378,421 +1335,6 @@ fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Resul
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
-}
-
-struct MmapJournalInner {
-    file: File,
-    capacity_entries: u64,
-    next_sequence: u64,
-    entries: HashMap<[u8; 32], DurableNonceEntry>,
-    write_buf: Vec<u8>,
-}
-
-struct PendingJournalItem {
-    entry: DurableNonceEntry,
-    needs_sync: bool,
-}
-
-struct PendingJournalQueue {
-    pending: Vec<PendingJournalItem>,
-    leader_active: bool,
-    next_ticket: u64,
-    completed_ticket: u64,
-    last_error: Option<String>,
-}
-
-/// Journal binário append-only pré-alocado com CRC32C e group commit leader-follower
-/// (`fdatasync` síncrono pré-despacho preservando `AAE-2` e `AAE-3`).
-pub struct MmapNonceJournal {
-    path: PathBuf,
-    inner: Mutex<MmapJournalInner>,
-    queue: Mutex<PendingJournalQueue>,
-    batch_cv: Condvar,
-    completed_ticket_atomic: AtomicU64,
-    healthy: AtomicBool,
-}
-
-impl MmapNonceJournal {
-    /// Abre ou inicializa o journal binário pré-alocado, validando todos os checksums CRC32C fail-closed.
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::open_with_capacity(path, DEFAULT_JOURNAL_CAPACITY_ENTRIES)
-    }
-
-    pub fn open_with_capacity(
-        path: impl Into<PathBuf>,
-        initial_capacity: u64,
-    ) -> Result<Self, String> {
-        let path = path.into();
-        if path.as_os_str().is_empty() {
-            return Err("caminho do journal mmap vazio".into());
-        }
-        let capacity = initial_capacity.max(64);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("falha ao abrir journal mmap em {}: {e}", path.display()))?;
-
-        let meta_len = file
-            .metadata()
-            .map_err(|e| format!("falha ao inspecionar metadados do journal mmap: {e}"))?
-            .len();
-
-        let (capacity_entries, next_sequence, entries) = if meta_len == 0 {
-            let total_bytes =
-                (JOURNAL_HEADER_BYTES as u64) + capacity * (JOURNAL_ENTRY_BYTES as u64);
-            file.set_len(total_bytes)
-                .map_err(|e| format!("falha ao pré-alocar journal mmap: {e}"))?;
-            let header = encode_journal_header(capacity);
-            write_exact_at(&file, &header, 0)
-                .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
-            file.sync_data()
-                .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
-            (capacity, 0u64, HashMap::new())
-        } else {
-            if meta_len < JOURNAL_HEADER_BYTES as u64 {
-                return Err("journal mmap truncado abaixo do tamanho do cabeçalho".into());
-            }
-            let mut header_buf = [0u8; JOURNAL_HEADER_BYTES];
-            read_exact_at(&file, &mut header_buf, 0)
-                .map_err(|e| format!("falha ao ler cabeçalho do journal mmap: {e}"))?;
-            let cap = decode_journal_header(&header_buf)?;
-            let expected_min = (JOURNAL_HEADER_BYTES as u64) + cap * (JOURNAL_ENTRY_BYTES as u64);
-            if meta_len < expected_min {
-                return Err(format!(
-                    "journal mmap truncado: tamanho {meta_len} menor que o esperado {expected_min}"
-                ));
-            }
-            let mut map = HashMap::new();
-            let mut seq = 0u64;
-            let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
-            while seq < cap {
-                let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
-                read_exact_at(&file, &mut slot_buf, offset)
-                    .map_err(|e| format!("falha ao ler entrada {seq} do journal mmap: {e}"))?;
-                if slot_buf.iter().all(|&b| b == 0) {
-                    break;
-                }
-                let decoded = decode_journal_entry(seq, &slot_buf)?;
-                map.insert(decoded.nonce.0, decoded);
-                seq += 1;
-            }
-            (cap, seq, map)
-        };
-
-        Ok(Self {
-            path,
-            inner: Mutex::new(MmapJournalInner {
-                file,
-                capacity_entries,
-                next_sequence,
-                entries,
-                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 32),
-            }),
-            queue: Mutex::new(PendingJournalQueue {
-                pending: Vec::with_capacity(32),
-                leader_active: false,
-                next_ticket: 0,
-                completed_ticket: 0,
-                last_error: None,
-            }),
-            batch_cv: Condvar::new(),
-            completed_ticket_atomic: AtomicU64::new(0),
-            healthy: AtomicBool::new(true),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn write_batch_locked(
-        &self,
-        batch: &[PendingJournalItem],
-        force_sync: bool,
-    ) -> Result<(), String> {
-        if batch.is_empty() && !force_sync {
-            return Ok(());
-        }
-        let mut guard = self.inner.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock do journal mmap envenenado".to_owned()
-        })?;
-
-        if !batch.is_empty() {
-            let needed_end = guard.next_sequence.saturating_add(batch.len() as u64);
-            if needed_end > guard.capacity_entries {
-                let mut new_cap = guard.capacity_entries;
-                while new_cap < needed_end {
-                    new_cap = new_cap.saturating_add(16_384);
-                }
-                let new_len =
-                    (JOURNAL_HEADER_BYTES as u64) + new_cap * (JOURNAL_ENTRY_BYTES as u64);
-                guard.file.set_len(new_len).map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha ao expandir journal mmap: {e}")
-                })?;
-                let header = encode_journal_header(new_cap);
-                write_exact_at(&guard.file, &header, 0).map_err(|e| {
-                    self.healthy.store(false, Ordering::Release);
-                    format!("falha ao atualizar cabeçalho do journal mmap: {e}")
-                })?;
-                guard.capacity_entries = new_cap;
-            }
-
-            let start_seq = guard.next_sequence;
-            let start_offset =
-                (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
-            guard.write_buf.clear();
-            guard.write_buf.reserve(batch.len() * JOURNAL_ENTRY_BYTES);
-            for (idx, item) in batch.iter().enumerate() {
-                let seq = start_seq + (idx as u64);
-                let encoded = encode_journal_entry(seq, &item.entry);
-                guard.write_buf.extend_from_slice(&encoded);
-            }
-            write_exact_at(&guard.file, &guard.write_buf, start_offset).map_err(|e| {
-                self.healthy.store(false, Ordering::Release);
-                format!("falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}")
-            })?;
-        }
-
-        let needs_sync = force_sync || batch.iter().any(|item| item.needs_sync);
-        if needs_sync {
-            guard.file.sync_data().map_err(|e| {
-                self.healthy.store(false, Ordering::Release);
-                format!("falha no fdatasync em grupo do journal mmap: {e}")
-            })?;
-        }
-
-        if !batch.is_empty() {
-            guard.next_sequence = guard.next_sequence.saturating_add(batch.len() as u64);
-            for item in batch {
-                guard.entries.insert(item.entry.nonce.0, item.entry);
-            }
-        }
-        Ok(())
-    }
-
-    fn run_leader_loop<'a>(
-        &'a self,
-        mut q: std::sync::MutexGuard<'a, PendingJournalQueue>,
-        force_sync_first: bool,
-    ) -> Result<(), String> {
-        let mut force_sync = force_sync_first;
-        loop {
-            let batch = std::mem::take(&mut q.pending);
-            let batch_end_ticket = q.next_ticket;
-            if batch.is_empty() && !force_sync {
-                q.leader_active = false;
-                self.batch_cv.notify_all();
-                return Ok(());
-            }
-            drop(q);
-
-            let res = self.write_batch_locked(&batch, force_sync);
-            force_sync = false;
-
-            q = self.queue.lock().map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "lock da fila de group commit do journal mmap envenenado".to_owned()
-            })?;
-
-            match res {
-                Ok(()) => {
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    if q.pending.is_empty() {
-                        q.leader_active = false;
-                        self.batch_cv.notify_all();
-                        return Ok(());
-                    }
-                    // Notifica seguidores cujo ticket já foi persistido e continua drenando.
-                    self.batch_cv.notify_all();
-                }
-                Err(err) => {
-                    self.healthy.store(false, Ordering::Release);
-                    q.last_error = Some(err.clone());
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    q.leader_active = false;
-                    self.batch_cv.notify_all();
-                    return Err(err);
-                }
-            }
-        }
-    }
-
-    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
-        }
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
-        }
-        q.next_ticket = q.next_ticket.saturating_add(1);
-        let my_ticket = q.next_ticket;
-        q.pending.push(PendingJournalItem {
-            entry: *entry,
-            needs_sync: sync_data,
-        });
-
-        if !sync_data {
-            // COMPLETED não requer fdatasync síncrono; acumula na fila para ser gravado
-            // junto ao próximo lote de reserve_uncertain (ou em drain_pending/Drop),
-            // evitando uma syscall pwrite isolada no caminho crítico.
-            return Ok(());
-        }
-
-        if !q.leader_active {
-            q.leader_active = true;
-            return self.run_leader_loop(q, false);
-        }
-
-        // Espera ativa curta (~poucos microssegundos) antes de dormir no Condvar:
-        // evita penalidade de escalonamento CFS (1-4 ms) quando o fdatasync do líder
-        // termina em poucos microssegundos (ex.: tmpfs/NVMe rápido).
-        drop(q);
-        for _ in 0..4096 {
-            if self.completed_ticket_atomic.load(Ordering::Acquire) >= my_ticket {
-                if !self.healthy.load(Ordering::Acquire) {
-                    let q_err = self.queue.lock().map_err(|_| {
-                        "lock da fila de group commit do journal mmap envenenado".to_owned()
-                    })?;
-                    return Err(q_err
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "journal mmap indisponível".to_owned()));
-                }
-                return Ok(());
-            }
-            std::hint::spin_loop();
-        }
-
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        while q.completed_ticket < my_ticket {
-            if !q.leader_active && !q.pending.is_empty() {
-                q.leader_active = true;
-                return self.run_leader_loop(q, false);
-            }
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
-        }
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
-        }
-        Ok(())
-    }
-
-    fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
-        }
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        let target_ticket = q.next_ticket;
-        while q.leader_active {
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
-        }
-        if !q.pending.is_empty() || force_sync {
-            q.leader_active = true;
-            return self.run_leader_loop(q, force_sync);
-        }
-        if q.completed_ticket < target_ticket {
-            if let Some(err) = &q.last_error {
-                return Err(err.clone());
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for MmapNonceJournal {
-    fn drop(&mut self) {
-        if self.healthy.load(Ordering::Acquire) {
-            let _ = self.drain_pending(false);
-        }
-    }
-}
-
-impl DurableNonceJournal for MmapNonceJournal {
-    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err((
-                BlockedCode::BlockedDependencyUnavailable,
-                "journal mmap indisponível ou corrompido".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-        let mut uncertain = *entry;
-        uncertain.state = NonceRecordState::Uncertain;
-        self.append_entry(&uncertain, true)
-    }
-
-    fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-        let mut completed = *entry;
-        completed.state = NonceRecordState::Completed;
-        // UNCERTAIN já foi sincronizado via fdatasync antes do despacho; em crash
-        // antes do flush de COMPLETED, a recuperação preserva UNCERTAIN fail-closed.
-        self.append_entry(&completed, false)
-    }
-
-    fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
-        self.drain_pending(false)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
-        Ok(guard.entries.values().copied().collect())
-    }
-
-    fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
-        self.drain_pending(false)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
-        Ok(guard
-            .entries
-            .values()
-            .filter(|e| e.state == NonceRecordState::Uncertain)
-            .map(|e| UncertainActionRecord {
-                nonce: e.nonce,
-                proposal_hash: e.proposal_hash,
-                state_hash: e.state_hash,
-                context_id: e.context_id,
-                consumed_at_ns: e.consumed_at_ns,
-            })
-            .collect())
-    }
-
-    fn sync_all(&self) -> Result<(), String> {
-        self.drain_pending(true)
-    }
-
-    fn abort_handle(&self) {
-        self.healthy.store(false, Ordering::Release);
-    }
 }
 
 /// Deriva o caminho canônico do arquivo de lock exclusivo do journal de nonces a partir de `nonce_db_path`.
@@ -3020,29 +2562,7 @@ fn open_and_initialize_sqlite(
     .map_err(|e| format!("falha ao inicializar schema de auditoria SQLite: {e}"))?;
 
     // Migração idempotente caso um banco antigo não possua a coluna `status`.
-    let has_status_col: bool = {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(aae_consumed_nonces)")
-            .map_err(|e| format!("falha ao inspecionar colunas de aae_consumed_nonces: {e}"))?;
-        let cols = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(|e| format!("falha ao ler colunas de aae_consumed_nonces: {e}"))?;
-        let mut found = false;
-        for col in cols {
-            if col.map_err(|e| e.to_string())? == "status" {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_status_col {
-        conn.execute(
-            "ALTER TABLE aae_consumed_nonces ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED'",
-            [],
-        )
-        .map_err(|e| format!("falha ao migrar coluna status em aae_consumed_nonces: {e}"))?;
-    }
+    ensure_aae_consumed_nonces_status_column(&conn)?;
 
     // Inicializa broker_global_kill_switch somente se a tabela ainda não existir.
     // Se a linha singleton foi removida de um banco existente, NÃO reinserir (fail-closed).
@@ -4185,76 +3705,10 @@ mod contract_tests {
         assert_eq!(timeout_err.0, BlockedCode::BlockedDependencyUnavailable);
     }
 
-    #[test]
-    fn seam_mmap_nonce_journal_power_loss_and_crc32c_corruption_fail_closed() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "arkhe-mmap-journal-seam-{}.bin",
-            uuid::Uuid::new_v4()
-        ));
-
-        let entry_uncertain = DurableNonceEntry {
-            nonce: Digest32([0xE1; 32]),
-            proposal_hash: Digest32([0xE2; 32]),
-            state_hash: Digest32([0xE3; 32]),
-            context_id: Digest32([0xE4; 32]),
-            consumed_at_ns: 10_000,
-            state: NonceRecordState::Uncertain,
-        };
-        let entry_completed = DurableNonceEntry {
-            nonce: Digest32([0xF1; 32]),
-            proposal_hash: Digest32([0xF2; 32]),
-            state_hash: Digest32([0xF3; 32]),
-            context_id: Digest32([0xF4; 32]),
-            consumed_at_ns: 20_000,
-            state: NonceRecordState::Uncertain,
-        };
-
-        {
-            let journal = MmapNonceJournal::open_with_capacity(&path, 128).unwrap();
-            journal.reserve_uncertain(&entry_uncertain).unwrap();
-            journal.reserve_uncertain(&entry_completed).unwrap();
-            journal.mark_completed(&entry_completed).unwrap();
-            // Simula queda abrupta de energia sem shutdown gracioso (drop direto).
-        }
-
-        {
-            let reopened = MmapNonceJournal::open_with_capacity(&path, 128).unwrap();
-            let uncertain = reopened.list_uncertain().unwrap();
-            assert_eq!(uncertain.len(), 1);
-            assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
-
-            let all = reopened.replay_entries().unwrap();
-            assert_eq!(all.len(), 2);
-        }
-
-        // Injeção de bit-flip na primeira entrada deve falhar fechado na verificação CRC32C.
-        {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            let mut byte = [0u8; 1];
-            read_exact_at(&file, &mut byte, (JOURNAL_HEADER_BYTES + 20) as u64).unwrap();
-            byte[0] ^= 0x01;
-            write_exact_at(&file, &byte, (JOURNAL_HEADER_BYTES + 20) as u64).unwrap();
-            file.sync_data().unwrap();
-        }
-        let corrupted = MmapNonceJournal::open_with_capacity(&path, 128);
-        assert!(
-            corrupted.is_err(),
-            "corrupção de 1 bit no journal binário deve falhar fechado por CRC32C"
-        );
-
-        let _ = std::fs::remove_file(&path);
-    }
-
     fn write_legacy_mmap_journal_fixture(path: &Path, entries: &[DurableNonceEntry]) {
         use std::io::Write;
         let capacity = entries.len().max(64) as u64;
-        let total_bytes =
-            (JOURNAL_HEADER_BYTES as usize) + (capacity as usize) * JOURNAL_ENTRY_BYTES;
+        let total_bytes = JOURNAL_HEADER_BYTES + (capacity as usize) * JOURNAL_ENTRY_BYTES;
         let mut buf = vec![0u8; total_bytes];
         buf[0..8].copy_from_slice(JOURNAL_HEADER_MAGIC);
         buf[8..12].copy_from_slice(&JOURNAL_SCHEMA_VERSION.to_le_bytes());
@@ -4427,6 +3881,42 @@ mod contract_tests {
         let all = journal.replay_entries().unwrap();
         assert_eq!(all.len(), 2);
         drop(journal);
+
+        cleanup_sqlite_journal_files(&db_path);
+    }
+
+    #[test]
+    fn seam_sqlite_nonce_journal_corrupted_legacy_mmap_fails_closed() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-sqlite-nonce-journal-corrupt-legacy-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let legacy_path = journal_path_for_db(&db_path);
+
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0xE1; 32]),
+            proposal_hash: Digest32([0xE2; 32]),
+            state_hash: Digest32([0xE3; 32]),
+            context_id: Digest32([0xE4; 32]),
+            consumed_at_ns: 10_000,
+            state: NonceRecordState::Uncertain,
+        };
+        write_legacy_mmap_journal_fixture(&legacy_path, &[entry]);
+
+        // Injeção de bit-flip na entrada do arquivo legado deve falhar fechado por CRC32C.
+        let mut raw = std::fs::read(&legacy_path).unwrap();
+        raw[JOURNAL_HEADER_BYTES + 20] ^= 0x01;
+        std::fs::write(&legacy_path, &raw).unwrap();
+
+        let opened = SqliteNonceJournal::open(&db_path);
+        assert!(
+            opened.is_err(),
+            "migração de .mmap-journal corrompido por 1 bit deve falhar fechado via CRC32C"
+        );
+        assert!(
+            legacy_path.exists(),
+            "arquivo legado corrompido não deve ser removido quando a migração falha"
+        );
 
         cleanup_sqlite_journal_files(&db_path);
     }
