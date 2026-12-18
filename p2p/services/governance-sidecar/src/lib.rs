@@ -3,6 +3,7 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
+pub mod ledger_store;
 pub mod policy;
 pub mod promotion;
 pub mod prover;
@@ -33,6 +34,7 @@ pub use ledger::{
     AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest, LedgerError,
     LedgerHeadSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
 };
+pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,

@@ -33,6 +33,12 @@ pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Limite máximo estrito (1 MiB) para quadros IPC de propostas de atualização de pesos.
 pub const MAX_WEIGHT_PAYLOAD_BYTES: usize = 1024 * 1024;
 
+/// Limite padrão de entradas retornadas em `IpcRequest::GetAuditLedger` quando `limit` não é informado.
+pub const DEFAULT_AUDIT_LEDGER_PAGE_LIMIT: usize = 1_000;
+
+/// Limite máximo absoluto de entradas por página em `IpcRequest::GetAuditLedger`.
+pub const MAX_AUDIT_LEDGER_PAGE_LIMIT: usize = 10_000;
+
 /// Versão atual do protocolo IPC do governance-sidecar.
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
 
@@ -223,30 +229,39 @@ pub async fn dispatch_request(
     let response = match request {
         IpcRequest::Health => {
             let ledger_guard = guard.ledger();
-            if let Err(err) = ledger_guard.verify_chain() {
-                IpcResponse::Error {
+            match ledger_guard.verify_tail_since_checkpoint() {
+                Err(err) => IpcResponse::Error {
                     message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                }
-            } else {
-                let ledger_len = ledger_guard.len();
-                let ledger_head_hash = ledger_guard.head_hash().to_hex();
-                drop(ledger_guard);
-                let mut components = BTreeMap::new();
-                components.insert(
-                    "audit_ledger".to_string(),
-                    arkhe_health::ComponentStatus::Ready,
-                );
-                IpcResponse::Health {
-                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                    validator_count: guard.validator_count(),
-                    human_operator_count: guard.human_operator_count(),
-                    human_quorum_threshold: guard.human_quorum_threshold(),
-                    ledger_len,
-                    ledger_head_hash,
-                    ledger_checkpoint_sequence: None,
-                    ledger_checkpoint_digest: None,
-                    ready: true,
-                    components,
+                },
+                Ok(snapshot) => {
+                    let ledger_len = snapshot.len as usize;
+                    let ledger_head_hash = snapshot.head_hash.to_hex();
+                    let ledger_checkpoint_sequence = snapshot
+                        .latest_checkpoint
+                        .as_ref()
+                        .map(|cp| cp.checkpoint_sequence);
+                    let ledger_checkpoint_digest = snapshot
+                        .latest_checkpoint
+                        .as_ref()
+                        .map(|cp| cp.checkpoint_digest.clone());
+                    drop(ledger_guard);
+                    let mut components = BTreeMap::new();
+                    components.insert(
+                        "audit_ledger".to_string(),
+                        arkhe_health::ComponentStatus::Ready,
+                    );
+                    IpcResponse::Health {
+                        sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                        validator_count: guard.validator_count(),
+                        human_operator_count: guard.human_operator_count(),
+                        human_quorum_threshold: guard.human_quorum_threshold(),
+                        ledger_len,
+                        ledger_head_hash,
+                        ledger_checkpoint_sequence,
+                        ledger_checkpoint_digest,
+                        ready: true,
+                        components,
+                    }
                 }
             }
         }
@@ -423,21 +438,22 @@ pub async fn dispatch_request(
             limit,
         } => {
             let ledger = guard.ledger();
-            let chain_valid = ledger.verify_chain().is_ok();
-            let after = after_sequence.unwrap_or(0);
-            let iter = ledger
-                .entries()
-                .iter()
-                .filter(|entry| entry.sequence > after)
-                .cloned();
-            let entries: Vec<AuditLedgerEntry> = match limit {
-                Some(max) => iter.take(max).collect(),
-                None => iter.collect(),
+            let (chain_valid, head_hash) = match ledger.verify_tail_since_checkpoint() {
+                Ok(snapshot) => (true, snapshot.head_hash.to_hex()),
+                Err(_) => (false, ledger.head_hash().to_hex()),
             };
-            IpcResponse::AuditLedger {
-                chain_valid,
-                head_hash: ledger.head_hash().to_hex(),
-                entries,
+            let effective_limit = limit
+                .unwrap_or(DEFAULT_AUDIT_LEDGER_PAGE_LIMIT)
+                .min(MAX_AUDIT_LEDGER_PAGE_LIMIT);
+            match ledger.list_entries(after_sequence, Some(effective_limit)) {
+                Ok(entries) => IpcResponse::AuditLedger {
+                    chain_valid,
+                    head_hash,
+                    entries,
+                },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
             }
         }
     };
