@@ -262,6 +262,11 @@ contract LeanIMTPlus is IOpenACVerifier {
     }
 
     /// @inheritdoc IOpenACVerifier
+    function isProductionVerifier() external pure override returns (bool) {
+        return false;
+    }
+
+    /// @inheritdoc IOpenACVerifier
     function isNullifierConsumed(address scope, bytes32 policyId, bytes32 nullifier)
         external
         view

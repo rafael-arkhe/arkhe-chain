@@ -3,10 +3,13 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
+import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
+import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
+import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
 
 /// @title VerifierContractTest
 /// @notice Suíte parametrizada de contrato `IProofSchemeVerifier` executada sobre os adaptadores
@@ -91,5 +94,161 @@ contract VerifierContractTest is Test {
         );
         assertFalse(ok);
         assertEq(reason, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+
+    function _makeIdentityProof(
+        bytes32 nullifier,
+        bytes32 policyId,
+        bytes32 actionHash,
+        bytes32 issuerId,
+        bytes32 credentialLeaf,
+        bytes32 merkleRoot,
+        uint64 issuedAt,
+        uint64 expiresAt,
+        bytes memory proofBytes
+    ) internal pure returns (IOpenACVerifier.IdentityProof memory) {
+        return IOpenACVerifier.IdentityProof({
+            nullifier: nullifier,
+            policyId: policyId,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: credentialLeaf,
+            merkleRoot: merkleRoot,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: issuedAt,
+            expiresAt: expiresAt,
+            proof: proofBytes
+        });
+    }
+
+    /// @dev Suite parametrizada de invariantes fail-closed do contrato `IOpenACVerifier` G0.
+    function _assertOpenACContractInvariants(
+        IOpenACVerifier verifier,
+        bytes32 issuerId,
+        bytes32 credentialLeaf,
+        bytes32 merkleRoot,
+        uint64 nowTs
+    ) internal view {
+        bytes32 policyId = keccak256("policy.openac.contract.v1");
+        bytes32 actionHash = keccak256("action.openac.contract.v1");
+
+        assertTrue(verifier.isKnownRoot(merkleRoot), "raiz registrada deve ser conhecida");
+        assertFalse(verifier.isKnownRoot(bytes32(0)), "raiz zero nunca pode ser conhecida");
+
+        // 1. Nullifier zero -> REJECTED_INVALID_IDENTITY_PROOF.
+        (bool okZero, bytes32 reasonZero) = verifier.verifyIdentity(
+            _makeIdentityProof(
+                bytes32(0),
+                policyId,
+                actionHash,
+                issuerId,
+                credentialLeaf,
+                merkleRoot,
+                nowTs,
+                nowTs + 300,
+                hex"deadbeef"
+            ),
+            policyId,
+            actionHash
+        );
+        assertFalse(okZero);
+        assertEq(reasonZero, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+
+        // 2. PolicyId divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
+        (bool okPol, bytes32 reasonPol) = verifier.verifyIdentity(
+            _makeIdentityProof(
+                keccak256("null-policy"),
+                keccak256("other-policy"),
+                actionHash,
+                issuerId,
+                credentialLeaf,
+                merkleRoot,
+                nowTs,
+                nowTs + 300,
+                hex"deadbeef"
+            ),
+            policyId,
+            actionHash
+        );
+        assertFalse(okPol);
+        assertEq(reasonPol, ReasonCodes.REJECTED_IDENTITY_POLICY_MISMATCH);
+
+        // 3. TTL expirado -> REJECTED_IDENTITY_EXPIRED.
+        (bool okExp, bytes32 reasonExp) = verifier.verifyIdentity(
+            _makeIdentityProof(
+                keccak256("null-expired"),
+                policyId,
+                actionHash,
+                issuerId,
+                credentialLeaf,
+                merkleRoot,
+                nowTs - 120,
+                nowTs - 1,
+                hex"deadbeef"
+            ),
+            policyId,
+            actionHash
+        );
+        assertFalse(okExp);
+        assertEq(reasonExp, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
+
+        // 4. Emissor não autorizado -> REJECTED_UNAUTHORIZED_ISSUER.
+        (bool okIssuer, bytes32 reasonIssuer) = verifier.verifyIdentity(
+            _makeIdentityProof(
+                keccak256("null-unauth"),
+                policyId,
+                actionHash,
+                keccak256("issuer.unknown"),
+                credentialLeaf,
+                merkleRoot,
+                nowTs,
+                nowTs + 300,
+                hex"deadbeef"
+            ),
+            policyId,
+            actionHash
+        );
+        assertFalse(okIssuer);
+        assertEq(reasonIssuer, ReasonCodes.REJECTED_UNAUTHORIZED_ISSUER);
+
+        // 5. Payload malformado -> REJECTED_INVALID_IDENTITY_PROOF (sem reverter).
+        (bool okMal, bytes32 reasonMal) = verifier.verifyIdentity(
+            _makeIdentityProof(
+                keccak256("null-malformed"),
+                policyId,
+                actionHash,
+                issuerId,
+                credentialLeaf,
+                merkleRoot,
+                nowTs,
+                nowTs + 300,
+                hex"deadbeef"
+            ),
+            policyId,
+            actionHash
+        );
+        assertFalse(okMal);
+        assertEq(reasonMal, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+    }
+
+    function test_openac_verifier_contract_invariants_mock_and_real() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        bytes32 issuerId = keccak256("issuer.contract.v1");
+        bytes32 leaf = keccak256("cred.contract.0");
+
+        // Simulador Fase 0 isolado em test/mocks/.
+        MockPhase0OpenACVerifier mockVerifier = new MockPhase0OpenACVerifier(3600);
+        mockVerifier.setIssuer(issuerId, true);
+        bytes32 mockRoot = mockVerifier.registerSingleLeaf(issuerId, leaf);
+        assertFalse(mockVerifier.isProductionVerifier(), "mock Fase 0 nunca pode declarar isProductionVerifier=true");
+        _assertOpenACContractInvariants(mockVerifier, issuerId, leaf, mockRoot, nowTs);
+
+        // Verificador real LeanIMTPlus.
+        LeanIMTPlus realVerifier = new LeanIMTPlus(address(this), 3600, 16);
+        realVerifier.setIssuer(issuerId, true);
+        (, bytes32 realRoot) = realVerifier.registerCredentialLeaf(issuerId, leaf);
+        _assertOpenACContractInvariants(realVerifier, issuerId, leaf, realRoot, nowTs);
     }
 }

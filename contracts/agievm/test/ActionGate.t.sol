@@ -52,6 +52,10 @@ contract RevertingOpenACVerifier is IOpenACVerifier {
     function isKnownRoot(bytes32) external pure override returns (bool) {
         return false;
     }
+
+    function isProductionVerifier() external pure override returns (bool) {
+        return true;
+    }
 }
 
 contract ApprovingProofSchemeStub is IProofSchemeVerifier {

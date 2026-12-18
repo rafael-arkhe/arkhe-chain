@@ -2,13 +2,16 @@
 pragma solidity 0.8.28;
 
 /// @title IOpenACVerifier
-/// @notice Interface canônica da camada G0 (OpenAC+ Fase 0) para verificação de identidade
+/// @notice Interface canônica da camada G0 (OpenAC+) para verificação de identidade
 ///         anônima ou atribuível executada antes dos gates G1–G5 no `ActionGate`.
 /// @dev Qualquer implementação deve operar em modo fail-closed para nullifier anti-replay,
-///      TTL/expiração, vínculo de política/ação, emissores autorizados e status de revogação.
+///      TTL/expiração, vínculo de política/ação, emissores autorizados, status de revogação
+///      e prova criptográfica tipada no campo `IdentityProof.proof`:
+///      `abi.encode(bytes32 proofSchemeId, bytes proofEnvelope, bytes teeAttestation)`.
 interface IOpenACVerifier {
     /// @notice Prova estruturada de identidade OpenAC+ G0 vinculada à política, ação, TTL,
-    ///         nullifier anti-replay e inclusão na árvore `LeanIMT+` de emissores/credenciais.
+    ///         nullifier anti-replay, inclusão na árvore `LeanIMT+` de emissores/credenciais
+    ///         e envelope criptográfico tipado `abi.encode(proofSchemeId, proofEnvelope, teeAttestation)`.
     struct IdentityProof {
         bytes32 nullifier;
         bytes32 policyId;
@@ -20,6 +23,7 @@ interface IOpenACVerifier {
         bytes32[] merkleSiblings;
         uint64 issuedAt;
         uint64 expiresAt;
+        /// @dev Envelope criptográfico codificado como `abi.encode(bytes32 proofSchemeId, bytes proofEnvelope, bytes teeAttestation)`.
         bytes proof;
     }
 
@@ -56,4 +60,8 @@ interface IOpenACVerifier {
 
     /// @notice Retorna verdadeiro se `root` estiver dentro da janela de raízes aceitas.
     function isKnownRoot(bytes32 root) external view returns (bool);
+
+    /// @notice Retorna verdadeiro apenas para verificadores criptográficos de produção (não-mock / não-Fase-0).
+    /// @dev `ActionGate.setOpenACVerifier` consulta esta função em modo fail-closed.
+    function isProductionVerifier() external view returns (bool);
 }
