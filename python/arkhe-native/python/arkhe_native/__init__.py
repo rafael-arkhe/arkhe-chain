@@ -3,7 +3,8 @@
 Expõe em um único módulo PyO3 compilado a partir do workspace Cargo de `arkhe-chain`:
 - `arkhe-core` (BLAKE3, separação de domínio, manifesto constitucional);
 - `arkhe-verify-core` (AKG-MMR-v2, atestação RFC-0002 Ed25519 e ML-DSA-65);
-- `arkhe-metacognition` (invariantes MG-1 a MG-7).
+- `arkhe-metacognition` (invariantes MG-1 a MG-7);
+- `arkhe-ann-spec` e `arkhe-rsi-verifier` (verificação criptográfica de evidências RSI).
 """
 
 from . import _native
@@ -18,6 +19,8 @@ from ._native import (
     CONSTITUTIONAL_MANIFEST_SHA256,
     CONSTITUTIONAL_MANIFEST_VERSION,
     DEFAULT_ALLOWED_SCOPES,
+    DEFAULT_MAX_GRAD_NORM_FP,
+    FIXED_POINT_SCALE,
     FORBIDDEN_AUTHORITY_TOKENS,
     PQ_STARK_DOMAIN,
     REJECTED_AUTHORITY_VIOLATION,
@@ -26,11 +29,19 @@ from ._native import (
     REJECTED_INVALID_TEE_ATTESTATION,
     REJECTED_MISSING_TEE_ATTESTATION,
     REJECTED_UNSUPPORTED_PROOF_SCHEME,
+    RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
+    RSI_STEP_DELTA_SCHEMA_VERSION,
+    SCHEMA_VERSION,
+    AnnVerificationError,
+    ConvergenceBounds,
+    ConvergenceViolationError,
     GateDecision,
     GatePolicy,
     LedgerEntry,
     MetacognitiveGate,
     MmrV2,
+    StepMetrics,
+    WindingAccumulatorState,
     attestation_digest,
     attestation_signing_message,
     blake3_bytes,
@@ -51,8 +62,12 @@ from ._native import (
     sign_mldsa65,
     validate_proof_scheme_policy,
     verify_ed25519,
+    verify_gate_decision_lease,
     verify_mldsa65,
     verify_mmr_v2_inclusion,
+    verify_rsi_evidence_bundle_json,
+    verify_rsi_evidence_bundle_with_policy,
+    verify_rsi_evidence_envelope_json,
 )
 
 __all__ = [
@@ -102,4 +117,18 @@ __all__ = [
     "derive_co_attestation_report_data_with_domain",
     "validate_proof_scheme_policy",
     "evaluate_proof_scheme_policy",
+    "SCHEMA_VERSION",
+    "RSI_STEP_DELTA_SCHEMA_VERSION",
+    "RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION",
+    "FIXED_POINT_SCALE",
+    "DEFAULT_MAX_GRAD_NORM_FP",
+    "AnnVerificationError",
+    "ConvergenceViolationError",
+    "ConvergenceBounds",
+    "StepMetrics",
+    "WindingAccumulatorState",
+    "verify_rsi_evidence_bundle_json",
+    "verify_rsi_evidence_envelope_json",
+    "verify_gate_decision_lease",
+    "verify_rsi_evidence_bundle_with_policy",
 ]

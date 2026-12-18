@@ -167,71 +167,79 @@ def test_bridge_worker_surfaces_l4_gate_and_halts_on_gate_failure(monkeypatch):
     assert halted_resp["action"] == "HALT"
 
 
-def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch):
-    import sys
-    import types
+def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py():
+    import json
+    from pathlib import Path
 
-    class _FakeState:
-        accumulator_hash_hex = "a" * 64
-        winding_index = 7
-        invariant_roots = ["b" * 64, "c" * 64]
+    import arkhe_native
+    import pytest
 
-    class _FakeBounds:
-        def __init__(
-            self,
-            max_weight_norm_fp,
-            max_loss_delta_fp,
-            min_entropy_fp,
-            max_entropy_fp,
-        ):
-            self.max_weight_norm_fp = max_weight_norm_fp
-            self.max_loss_delta_fp = max_loss_delta_fp
-            self.min_entropy_fp = min_entropy_fp
-            self.max_entropy_fp = max_entropy_fp
+    fixture_path = (
+        Path(__file__).resolve().parents[3]
+        / "tests"
+        / "fixtures"
+        / "rsi_step_delta_v3_3_sharp.json"
+    )
+    bundle = json.loads(fixture_path.read_text(encoding="utf-8"))
+    trusted_pubkeys = [bundle["nostr_event"]["pubkey"]]
 
-    calls = []
-    fake_mod = types.ModuleType("arkhe_ann_py")
-    fake_mod.ConvergenceBounds = _FakeBounds
+    # Falha fechada quando trusted_pubkeys é omitido ou vazio
+    with pytest.raises(ValueError, match="trusted_pubkeys"):
+        handle_request({"op": "verify_rsi_evidence", "bundle": bundle})
+    with pytest.raises(ValueError, match="trusted_pubkeys"):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": bundle,
+                "trusted_pubkeys": [],
+            }
+        )
 
-    def _verify(bundle_json):
-        calls.append(("default", bundle_json, None))
-        return _FakeState()
-
-    def _verify_with_bounds(bundle_json, bounds):
-        calls.append(("bounds", bundle_json, bounds))
-        return _FakeState()
-
-    fake_mod.verify_rsi_evidence_bundle = _verify
-    fake_mod.verify_rsi_evidence_bundle_with_bounds = _verify_with_bounds
-    monkeypatch.setitem(sys.modules, "arkhe_ann_py", fake_mod)
-
+    # Validação real contra o wheel arkhe_native (sem fake_mod)
     resp = handle_request(
         {
             "op": "verify_rsi_evidence",
-            "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
+            "bundle": bundle,
+            "trusted_pubkeys": trusted_pubkeys,
         }
     )
     assert resp["verified"] is True
-    assert resp["accumulator_hash"] == "a" * 64
-    assert resp["winding_index"] == 7
-    assert resp["invariant_roots_count"] == 2
-    assert calls[0][0] == "default"
+    assert resp["accumulator_hash"] == bundle["final_accumulator_hash"]
+    assert resp["winding_index"] == 6
+    assert resp["invariant_roots_count"] == 6
 
+    # Limites explícitos compatíveis com a fixture passam no verificador real
     resp_bounds = handle_request(
         {
             "op": "verify_rsi_evidence",
-            "bundle": {"schema_version": "arkhe.rsi.step_delta.v2", "steps": []},
+            "bundle": bundle,
+            "trusted_pubkeys": trusted_pubkeys,
             "bounds": {
-                "max_weight_norm_fp": 1000,
-                "max_loss_delta_fp": 50,
+                "max_weight_norm_fp": 100 * arkhe_native.FIXED_POINT_SCALE,
+                "max_loss_delta_fp": 100_000,
                 "min_entropy_fp": 0,
-                "max_entropy_fp": 2000,
+                "max_entropy_fp": 100 * arkhe_native.FIXED_POINT_SCALE,
             },
         }
     )
     assert resp_bounds["verified"] is True
-    assert calls[1][0] == "bounds"
-    assert calls[1][2].max_weight_norm_fp == 1000
+    assert resp_bounds["accumulator_hash"] == bundle["final_accumulator_hash"]
+
+    # Teto mais estrito rejeita a fixture via ConvergenceViolationError real de arkhe_native
+    with pytest.raises(arkhe_native.ConvergenceViolationError):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": bundle,
+                "trusted_pubkeys": trusted_pubkeys,
+                "bounds": {
+                    "max_weight_norm_fp": 10 * arkhe_native.FIXED_POINT_SCALE,
+                    "max_loss_delta_fp": 100_000,
+                    "min_entropy_fp": 0,
+                    "max_entropy_fp": 100 * arkhe_native.FIXED_POINT_SCALE,
+                },
+            }
+        )
 
 
 def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatch):
@@ -239,12 +247,13 @@ def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatc
 
     import pytest
 
-    monkeypatch.setitem(sys.modules, "arkhe_ann_py", None)
-    with pytest.raises(RuntimeError, match="arkhe-ann-py"):
+    monkeypatch.setitem(sys.modules, "arkhe_native", None)
+    with pytest.raises(RuntimeError, match="arkhe-native"):
         handle_request(
             {
                 "op": "verify_rsi_evidence",
                 "bundle": {"steps": []},
+                "trusted_pubkeys": ["aa" * 32],
             }
         )
 

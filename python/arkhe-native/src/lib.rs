@@ -4,7 +4,10 @@
 //! - `arkhe-core`: digests BLAKE3 separados por domínio e metadados constitucionais;
 //! - `arkhe-verify-core`: AKG-MMR-v2 (`arkhe-mmr`) e
 //!   atestação RFC-0002 com CBOR canônico, Ed25519 e FIPS 204 ML-DSA-65;
-//! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos.
+//! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos;
+//! - `arkhe-ann-spec` e `arkhe-rsi-verifier`: verificação criptográfica de evidências RSI.
+
+mod ann;
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -1523,6 +1526,9 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(validate_proof_scheme_policy, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_proof_scheme_policy, m)?)?;
+
+    // arkhe-ann-spec & arkhe-rsi-verifier (verificação criptográfica RSI)
+    ann::register(py, m)?;
 
     Ok(())
 }
