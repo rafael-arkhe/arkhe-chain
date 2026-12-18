@@ -1251,9 +1251,7 @@ async fn outbox_worker_batches_epoch_mmr_checkpoint_and_verifies_replay() {
             .err()
             .expect("startup replay MUST fail closed on tampered MMR inclusion proof");
     assert!(
-        tamper_err.contains("tampered")
-            || tamper_err.contains("inclusion proof")
-            || tamper_err.contains("mismatch"),
+        tamper_err.contains("epoch MMR inclusion verification failed"),
         "unexpected tamper error message: {tamper_err}"
     );
 

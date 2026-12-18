@@ -433,14 +433,16 @@ impl VerifiedEvent {
         }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         let hash = Digest32::blake3(b"AKG:ASK:EVENT:v1\0", &bytes);
-        Ok(EvidenceEnvelope {
-            record_hash: hash,
+        let mut envelope = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
             kind: "ask.citation.verified.v1".into(),
             subject: self.proof.record_digest,
             payload_digest: hash,
             policy_digest,
             causal_parents: vec![],
-        })
+        };
+        envelope.record_hash = WormGraph::compute_record_hash(&envelope);
+        Ok(envelope)
     }
 }
 
@@ -2005,10 +2007,8 @@ impl PgProofJournal {
             }
 
             let mut all_envelopes = already_envelopes.clone();
-            for ((event, payload_json), (envelope, custody_proof)) in new_events
-                .iter()
-                .zip(new_payloads.iter())
-                .zip(sealed_batch)
+            for ((event, payload_json), (envelope, custody_proof)) in
+                new_events.iter().zip(new_payloads.iter()).zip(sealed_batch)
             {
                 let epoch = custody_proof.epoch_proof.as_ref().ok_or_else(|| {
                     ConsumeRecordError::Transient("batch seal missing epoch_proof".into())

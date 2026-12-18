@@ -33,7 +33,8 @@
         "20261201000008_async_outbox_leases_and_kafka_partitions.sql": "7fad45ed3093910387796dd2d94955c46529b86a55dbc430ca9c9283b57a11d2",
         "20261201000009_outbox_leases_and_kafka_quarantine.sql": "57d8ecbdaf62702d2babfef0c5bd39e97ce9bdc290111b57f0275e239d279592",
         "20261215000010_ask_kafka_quarantine_rls.sql": "679a854e1dbc2383daa3d1c27c11cb271a0b26cda3f35558a0ddf03556689eaf",
-        "20261216000010_kafka_quarantine_security_definer.sql": "41b92d793cd9c7a743ad4591196c24cf96655a4067ba5c247b06e788c9ef8be7"
+        "20261216000010_kafka_quarantine_security_definer.sql": "41b92d793cd9c7a743ad4591196c24cf96655a4067ba5c247b06e788c9ef8be7",
+        "20261218000011_proof_anchor_epoch_mmr.sql": "315bdb88a7d284a116002b8a651befb7d921699b38cf13163b82b1df518ed8e6"
       }
     },
     "arkhe-custody": {
