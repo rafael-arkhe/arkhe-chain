@@ -33,7 +33,7 @@ def _is_version_below(version: str, minimum: tuple[int, int, int]) -> bool:
 
 
 def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
-    """Return human-readable errors for forbidden libp2p umbrella or vulnerable hickory entries."""
+    """Return human-readable errors for forbidden libp2p umbrella, vulnerable hickory, or LGPL malachite entries."""
     errors: list[str] = []
     for pkg in lockfile_data.get("package", []):
         name = pkg.get("name", "")
@@ -49,6 +49,11 @@ def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
             min_str = ".".join(str(part) for part in MIN_HICKORY_VERSION)
             errors.append(
                 f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock"
+            )
+        elif name == "malachite" or name.startswith("malachite-"):
+            errors.append(
+                f"forbidden LGPL-3.0-only crate {name} {version} "
+                "(isolate RISC Zero prover crates out of root Cargo.lock)"
             )
     return errors
 
@@ -166,6 +171,46 @@ class CargoLockIntegrityTests(unittest.TestCase):
             """
         )
         self.assertEqual(find_forbidden_lockfile_packages(clean_sample), [])
+
+    def test_rejects_malachite_lgpl_crates(self):
+        lgpl_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "malachite"
+            version = "0.4.22"
+
+            [[package]]
+            name = "malachite-base"
+            version = "0.4.22"
+
+            [[package]]
+            name = "malachite-float"
+            version = "0.4.22"
+
+            [[package]]
+            name = "malachite-nz"
+            version = "0.4.22"
+
+            [[package]]
+            name = "malachite-q"
+            version = "0.4.22"
+            """
+        )
+        errors = find_forbidden_lockfile_packages(lgpl_sample)
+        self.assertEqual(len(errors), 5)
+        for crate in (
+            "malachite 0.4.22",
+            "malachite-base 0.4.22",
+            "malachite-float 0.4.22",
+            "malachite-nz 0.4.22",
+            "malachite-q 0.4.22",
+        ):
+            self.assertTrue(
+                any(crate in err for err in errors),
+                f"Expected error mentioning {crate}, got: {errors}",
+            )
 
     def test_accepts_qualified_multi_version_and_unqualified_single_version_entries(
         self,
@@ -414,6 +459,51 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
             parse_errors,
             [],
             "Found invalid workspace Cargo.toml manifests:\n" + "\n".join(parse_errors),
+        )
+
+    def test_all_workspace_member_manifests_declare_valid_license(self):
+        root_manifest = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
+        workspace = root_manifest.get("workspace", {})
+        members = workspace.get("members", [])
+        self.assertGreater(len(members), 0)
+
+        root_license = workspace.get("package", {}).get("license", "")
+        self.assertTrue(
+            isinstance(root_license, str) and bool(root_license.strip()),
+            "Root Cargo.toml [workspace.package].license must be a non-empty SPDX expression",
+        )
+
+        invalid_licenses: list[str] = []
+        for member in members:
+            manifest_path = REPO_ROOT / member / "Cargo.toml"
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            pkg = manifest.get("package", {})
+            pkg_license = pkg.get("license")
+            pkg_license_file = pkg.get("license-file")
+
+            if isinstance(pkg_license, dict):
+                if pkg_license.get("workspace") is not True:
+                    invalid_licenses.append(
+                        f"{member}/Cargo.toml: invalid license table {pkg_license!r}"
+                    )
+            elif isinstance(pkg_license, str):
+                cleaned = pkg_license.strip()
+                if not cleaned or cleaned.upper() in ("NONE", "NOASSERTION"):
+                    invalid_licenses.append(f"{member}/Cargo.toml: invalid license {pkg_license!r}")
+            elif isinstance(pkg_license_file, str) and pkg_license_file.strip():
+                continue
+            elif isinstance(pkg_license_file, dict) and pkg_license_file.get("workspace") is True:
+                continue
+            else:
+                invalid_licenses.append(
+                    f"{member}/Cargo.toml: missing [package].license (set license.workspace = true)"
+                )
+
+        self.assertEqual(
+            invalid_licenses,
+            [],
+            "Found workspace members without a valid license declaration:\n"
+            + "\n".join(invalid_licenses),
         )
 
     def test_cognition_conformance_covers_all_cognition_crates_without_duplicates(self):

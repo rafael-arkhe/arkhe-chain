@@ -6,9 +6,6 @@ license.workspace = true
 
 [features]
 default = []
-zkvm-prover = ["dep:arkhe-zkvm-prover"]
-zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
-zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 
 [dependencies]
 # Justificativa: publicação atômica e leitura lock-free de snapshots pré-validados em ReputationStakeAdmissionPolicy::check_peer (já presente no Cargo.lock).
@@ -27,7 +24,6 @@ arkhe-openclaw.workspace = true
 arkhe-consensus-core.workspace = true
 arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-sp1-prover.workspace = true
-arkhe-zkvm-prover = { workspace = true, optional = true }
 futures = "0.3"
 libp2p-connection-limits = "0.6"
 libp2p-core = "0.43"
