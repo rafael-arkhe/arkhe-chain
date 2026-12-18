@@ -1019,6 +1019,34 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 blocked_errors,
             )
 
+    def test_blocks_arkhe_agi_p2p_workspace_in_quadratic_agi_fail_closed(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        self.assertEqual(
+            registry["workspaces"]["rafael-arkhe/quadratic-agi"].get("exceptions", []),
+            [],
+            "Exceção contraditória de workspace arkhe-agi-p2p deve permanecer removida",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n',
+                encoding="utf-8",
+            )
+            p2p_dir = root / "arkhe-agi-p2p"
+            p2p_dir.mkdir(parents=True)
+            (p2p_dir / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/quadratic-agi", self.registry_path
+            )
+            self.assertTrue(
+                any("arkhe-agi-p2p" in err for err in errors),
+                errors,
+            )
+
     def test_compare_repo_nested_inside_repo_root_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
