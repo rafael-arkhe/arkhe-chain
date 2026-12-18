@@ -690,16 +690,26 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
     assert len(body_ok.apply_calls) == 1
 
 
-def test_shadow_evaluator_interface_contracts():
+def test_shadow_evaluator_interface_contracts(tmp_path):
     from arkhe_runtime.shadow_evaluator import (
+        SHADOW_BASE_DISK_ENV,
         SHADOW_EVAL_DIVERGENCE_CODE,
+        SHADOW_VM_BOOT_SCRIPT_ENV,
+        KvmVirtaxConfig,
         ShadowActionRequest,
         ShadowBackend,
+        ShadowBackendError,
         ShadowDivergenceReason,
+        ShadowEffectSimulator,
         ShadowEffectSnapshot,
         ShadowEvaluator,
+        ShadowSimulator,
         ShadowVerdict,
     )
+
+    class _StubSimulator:
+        def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+            return request.expected_effect
 
     class _StubBackend:
         @property
@@ -718,10 +728,30 @@ def test_shadow_evaluator_interface_contracts():
                 backend_name="stub-backend",
             )
 
+    simulator = _StubSimulator()
     backend = _StubBackend()
     evaluator = _StubEvaluator()
+    assert isinstance(simulator, ShadowSimulator)
+    assert isinstance(simulator, ShadowEffectSimulator)
     assert isinstance(backend, ShadowBackend)
     assert isinstance(evaluator, ShadowEvaluator)
+
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        KvmVirtaxConfig.from_env({})
+
+    script_file = tmp_path / "vm-boot.py"
+    disk_file = tmp_path / "base.qcow2"
+    script_file.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    disk_file.write_bytes(b"QCOW2")
+    kvm_cfg = KvmVirtaxConfig.from_env(
+        {
+            SHADOW_VM_BOOT_SCRIPT_ENV: str(script_file),
+            SHADOW_BASE_DISK_ENV: str(disk_file),
+        }
+    )
+    assert kvm_cfg.vm_boot_script == script_file
+    assert kvm_cfg.base_disk == disk_file
+    assert kvm_cfg.require_airgapped_nic_none is True
 
     expected = ShadowEffectSnapshot(
         action="THROTTLE_INGRESS",

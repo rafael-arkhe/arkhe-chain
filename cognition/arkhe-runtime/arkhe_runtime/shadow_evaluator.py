@@ -10,16 +10,21 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 SHADOW_EVAL_DIVERGENCE_CODE = "shadow_eval_divergence"
 SHADOW_EVAL_BACKEND_ERROR_CODE = "shadow_eval_backend_error"
+SHADOW_VM_BOOT_SCRIPT_ENV = "ARKHE_SHADOW_VM_BOOT_SCRIPT"
+SHADOW_BASE_DISK_ENV = "ARKHE_SHADOW_BASE_DISK"
+SHADOW_TIMEOUT_SECS_ENV = "ARKHE_SHADOW_TIMEOUT_SECS"
+SHADOW_MEMORY_MB_ENV = "ARKHE_SHADOW_MEMORY_MB"
 
 
 class ShadowBackendError(RuntimeError):
@@ -154,6 +159,16 @@ class ShadowVerdict:
             "divergence": None if self.divergence is None else self.divergence.to_dict(),
             "elapsed_ms": float(self.elapsed_ms),
         }
+
+
+@runtime_checkable
+class ShadowSimulator(Protocol):
+    """Protocolo de simulador determinístico de efeitos vinculado ao backend in-process."""
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot: ...
+
+
+ShadowEffectSimulator = ShadowSimulator
 
 
 @runtime_checkable
@@ -482,9 +497,78 @@ class KvmVirtaxConfig:
     require_airgapped_nic_none: bool = True
     extra_args: tuple[str, ...] = ()
 
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        require_existing_paths: bool = True,
+    ) -> KvmVirtaxConfig:
+        """Constrói configuração KVM a partir de variáveis de ambiente validadas."""
+        source = os.environ if env is None else env
+        raw_script = (source.get(SHADOW_VM_BOOT_SCRIPT_ENV) or "").strip()
+        raw_disk = (source.get(SHADOW_BASE_DISK_ENV) or "").strip()
+        if not raw_script:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: caminho explícito obrigatório ausente em {SHADOW_VM_BOOT_SCRIPT_ENV}"
+            )
+        if not raw_disk:
+            raise ShadowBackendError(
+                f"FAIL_CLOSED: caminho explícito obrigatório ausente em {SHADOW_BASE_DISK_ENV}"
+            )
+        vm_boot_script = Path(raw_script).expanduser()
+        base_disk = Path(raw_disk).expanduser()
+        if require_existing_paths:
+            if not vm_boot_script.is_file():
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: script vm-boot configurado em {SHADOW_VM_BOOT_SCRIPT_ENV} "
+                    f"não existe: {vm_boot_script}"
+                )
+            if not base_disk.is_file():
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: disco base configurado em {SHADOW_BASE_DISK_ENV} "
+                    f"não existe: {base_disk}"
+                )
+
+        raw_timeout = (source.get(SHADOW_TIMEOUT_SECS_ENV) or "").strip()
+        timeout_secs = 30.0
+        if raw_timeout:
+            try:
+                timeout_secs = float(raw_timeout)
+            except ValueError as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: valor inválido em {SHADOW_TIMEOUT_SECS_ENV}: {raw_timeout!r}"
+                ) from exc
+            if not math.isfinite(timeout_secs) or timeout_secs <= 0.0:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: {SHADOW_TIMEOUT_SECS_ENV} deve ser positivo: {raw_timeout!r}"
+                )
+
+        raw_memory = (source.get(SHADOW_MEMORY_MB_ENV) or "").strip()
+        memory_mb = 1024
+        if raw_memory:
+            try:
+                memory_mb = int(raw_memory)
+            except ValueError as exc:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: valor inválido em {SHADOW_MEMORY_MB_ENV}: {raw_memory!r}"
+                ) from exc
+            if memory_mb <= 0:
+                raise ShadowBackendError(
+                    f"FAIL_CLOSED: {SHADOW_MEMORY_MB_ENV} deve ser positivo: {raw_memory!r}"
+                )
+
+        return cls(
+            vm_boot_script=vm_boot_script,
+            base_disk=base_disk,
+            timeout_secs=timeout_secs,
+            memory_mb=memory_mb,
+            require_airgapped_nic_none=True,
+        )
+
 
 class KvmVirtaxShadowBackend:
-    """Adaptador `ShadowBackend` air-gapped via `tools/vm/vm-boot.py --shadow-snapshot` (`-nic none`)."""
+    """Adaptador `ShadowBackend` air-gapped com caminho explícito validado via ambiente (`-nic none`)."""
 
     def __init__(self, config: KvmVirtaxConfig) -> None:
         if not config.require_airgapped_nic_none:
@@ -609,8 +693,12 @@ class KvmVirtaxShadowBackend:
 
 
 __all__ = [
+    "SHADOW_BASE_DISK_ENV",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "SHADOW_MEMORY_MB_ENV",
+    "SHADOW_TIMEOUT_SECS_ENV",
+    "SHADOW_VM_BOOT_SCRIPT_ENV",
     "DeterministicShadowEvaluator",
     "InProcessShadowBackend",
     "KvmVirtaxConfig",
@@ -619,8 +707,10 @@ __all__ = [
     "ShadowBackend",
     "ShadowBackendError",
     "ShadowDivergenceReason",
+    "ShadowEffectSimulator",
     "ShadowEffectSnapshot",
     "ShadowEvaluator",
+    "ShadowSimulator",
     "ShadowVerdict",
     "canonical_effect_digest",
     "detect_shadow_divergence",
