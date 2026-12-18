@@ -2,6 +2,7 @@
 //! (Laravel `schedule:run`, cron wrappers). The authenticated runtime builds
 //! the WER, so the report proves only that a bearer of the API token said the
 //! run succeeded; the admission time is the store's, not the reporter's.
+use crate::http_auth::HttpAuthConfig;
 use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use async_trait::async_trait;
@@ -40,15 +41,24 @@ pub struct RunEndpoint {
     pub actor: String,
 }
 
-/// `POST /v1/runs`. Same bearer token as the other runtime routes.
-pub fn router(endpoint: Arc<RunEndpoint>) -> Router {
+/// Monta `POST /v1/runs` aplicando a política de autenticação delegada compartilhada (`HttpAuthConfig`).
+pub fn router_with_auth(endpoint: Arc<RunEndpoint>, auth_config: Arc<HttpAuthConfig>) -> Router {
     Router::new()
-        .route("/v1/runs", post(admit))
-        .with_state(endpoint)
+        .route("/v1/runs", post(post_run_report))
+        .with_state((endpoint, auth_config))
 }
 
-async fn admit(
-    State(e): State<Arc<RunEndpoint>>,
+/// `POST /v1/runs` com política estática de desenvolvimento/teste (`HttpAuthConfig::static_dev`).
+pub fn router(endpoint: Arc<RunEndpoint>) -> Router {
+    let auth_config = Arc::new(HttpAuthConfig::static_dev(
+        endpoint.token.clone(),
+        endpoint.actor.clone(),
+    ));
+    router_with_auth(endpoint, auth_config)
+}
+
+async fn post_run_report(
+    State((e, _auth_config)): State<(Arc<RunEndpoint>, Arc<HttpAuthConfig>)>,
     headers: HeaderMap,
     Json(report): Json<RunReport>,
 ) -> Result<Json<Value>, HttpApiError> {

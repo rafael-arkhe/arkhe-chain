@@ -2298,11 +2298,21 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         delegation_key: state.delegation_key.clone(),
         allow_static_dev_token: state.allow_static_dev_token,
     }));
-    let runs = run_report::router(Arc::new(RunEndpoint {
-        store: state.store.clone(),
-        token: state.token.clone(),
-        actor: state.actor.clone(),
-    }));
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: state.token.clone(),
+        static_actor: state.actor.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+        delegation_key: state.delegation_key.clone(),
+        jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+    });
+    let runs = run_report::router_with_auth(
+        Arc::new(RunEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+        }),
+        Arc::clone(&auth_config),
+    );
     let tasks = task_admission::router_with_config(
         Arc::new(TaskEndpoint {
             store: state.store.clone(),
@@ -2335,13 +2345,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             jti_replay_cache: Arc::clone(&state.jti_replay_cache),
         },
     );
-    let auth_config = Arc::new(HttpAuthConfig {
-        static_token: state.token.clone(),
-        static_actor: state.actor.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-        delegation_key: state.delegation_key.clone(),
-        jti_replay_cache: Arc::clone(&state.jti_replay_cache),
-    });
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
