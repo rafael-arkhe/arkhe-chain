@@ -78,6 +78,8 @@ class WorkerBase:
     model execution lives in the concrete Worker (deepinfer/worker/worker.py).
     """
 
+    ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS
+
     def __init__(
         self,
         engine_type: EngineType,
@@ -152,8 +154,14 @@ class WorkerBase:
     def start_slave_worker_loop(self) -> None:
         set_pdeathsig(signal.SIGKILL)
         while True:
-            method, kwargs = cp_broadcast_object(None)
-            getattr(self, method)(**kwargs)
+            payload = cp_broadcast_object(None)
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                raise ValueError(f"Invalid worker RPC payload: expected (method, kwargs) tuple, got {type(payload).__name__}")
+            method, kwargs = payload
+            validated_method = validate_worker_method(method, self.ALLOWED_SLAVE_WORKER_METHODS)
+            if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
+                raise ValueError("Invalid worker RPC kwargs: expected dict[str, Any]")
+            getattr(self, validated_method)(**kwargs)
 
     def stop(self) -> None:
         # `os._exit(0)` below skips destructors, which would leave the driver worker's UB
