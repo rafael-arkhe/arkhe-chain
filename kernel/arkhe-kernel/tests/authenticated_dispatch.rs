@@ -749,8 +749,14 @@ async fn local_effect_receipt_and_nonce_commit_atomically_and_replay() {
 }
 
 #[tokio::test]
+#[ignore = "benchmark de latência sync vs async worker executado sob demanda com --ignored"]
 async fn benchmark_sync_baseline_vs_async_worker() {
     use std::time::Instant;
+
+    fn percentile_us(sorted_ns: &[u128], p: f64) -> f64 {
+        let idx = (((sorted_ns.len() - 1) as f64) * p).ceil() as usize;
+        (sorted_ns[idx.min(sorted_ns.len() - 1)] as f64) / 1_000.0
+    }
 
     let ops = 32usize;
     let sync_path = db();
@@ -761,6 +767,7 @@ async fn benchmark_sync_baseline_vs_async_worker() {
         .unwrap()
         .as_secs() as i64;
     let sync_calls = Arc::new(AtomicUsize::new(0));
+    let mut sync_latencies_ns = Vec::with_capacity(ops);
     let sync_start = Instant::now();
     for i in 0..ops {
         let f = fixture_at_with_nonce(
@@ -769,9 +776,11 @@ async fn benchmark_sync_baseline_vs_async_worker() {
             format!("sync-bench-{i}").as_bytes(),
         );
         let mut sync_broker = broker(&f, &sync_path, Arc::clone(&sync_calls), false);
+        let op_start = Instant::now();
         let receipt = execute(&mut sync_broker, &f)
             .await
             .expect("despacho síncrono de baseline falhou");
+        sync_latencies_ns.push(op_start.elapsed().as_nanos());
         assert_eq!(receipt, b"receipt");
     }
     let sync_elapsed = sync_start.elapsed();
@@ -805,6 +814,7 @@ async fn benchmark_sync_baseline_vs_async_worker() {
         })
     });
 
+    let mut async_enqueue_latencies_ns = Vec::with_capacity(ops);
     let async_start = Instant::now();
     for i in 0..ops {
         let f = fixture_at_with_nonce(
@@ -812,9 +822,11 @@ async fn benchmark_sync_baseline_vs_async_worker() {
             now,
             format!("async-bench-{i}").as_bytes(),
         );
+        let op_start = Instant::now();
         tx.send(f)
             .await
             .expect("falha ao enfileirar no worker assíncrono");
+        async_enqueue_latencies_ns.push(op_start.elapsed().as_nanos());
     }
     let enqueue_elapsed = async_start.elapsed();
     drop(tx);
@@ -824,11 +836,26 @@ async fn benchmark_sync_baseline_vs_async_worker() {
     assert_eq!(processed, ops);
     assert_eq!(async_calls.load(Ordering::Acquire), ops);
 
+    sync_latencies_ns.sort_unstable();
+    async_enqueue_latencies_ns.sort_unstable();
+
     let sync_us_per_op = sync_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
+    let sync_p50_us = percentile_us(&sync_latencies_ns, 0.50);
+    let sync_p95_us = percentile_us(&sync_latencies_ns, 0.95);
+    let sync_p99_us = percentile_us(&sync_latencies_ns, 0.99);
+    let sync_max_us = (*sync_latencies_ns.last().unwrap() as f64) / 1_000.0;
+
     let async_enqueue_us_per_op = enqueue_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
     let async_total_us_per_op = async_total_elapsed.as_secs_f64() * 1_000_000.0 / (ops as f64);
+    let async_p50_us = percentile_us(&async_enqueue_latencies_ns, 0.50);
+    let async_p95_us = percentile_us(&async_enqueue_latencies_ns, 0.95);
+    let async_p99_us = percentile_us(&async_enqueue_latencies_ns, 0.99);
+    let async_max_us = (*async_enqueue_latencies_ns.last().unwrap() as f64) / 1_000.0;
+
     println!(
-        "=== benchmark_sync_baseline_vs_async_worker ({ops} ops) === sync={sync_us_per_op:.2}us/op async_enqueue={async_enqueue_us_per_op:.2}us/op async_total={async_total_us_per_op:.2}us/op"
+        "=== benchmark_sync_baseline_vs_async_worker ({ops} ops) ===\n\
+         SYNC  ({ops} ops): avg={sync_us_per_op:.2}us p50={sync_p50_us:.2}us p95={sync_p95_us:.2}us timer p99={sync_p99_us:.2}us max={sync_max_us:.2}us\n\
+         ASYNC ({ops} ops): avg_enqueue={async_enqueue_us_per_op:.2}us avg_total={async_total_us_per_op:.2}us p50={async_p50_us:.2}us p95={async_p95_us:.2}us timer p99={async_p99_us:.2}us max={async_max_us:.2}us"
     );
 
     let _ = std::fs::remove_file(&sync_path);

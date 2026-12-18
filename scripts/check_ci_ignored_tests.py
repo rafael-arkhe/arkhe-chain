@@ -49,6 +49,11 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     (
         "arkhe-kernel",
         "authenticated_dispatch",
+        "benchmark_sync_baseline_vs_async_worker",
+    ): "Manual sync baseline vs async worker latency benchmark (invoked on demand with --ignored)",
+    (
+        "arkhe-kernel",
+        "authenticated_dispatch",
         "process_crash_child",
     ): "Subprocess fault-injection helper invoked by abrupt_process_exit_preserves_uncertainty",
     (
