@@ -22,13 +22,18 @@ pub struct AfirReplaySnapshot {
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Teto máximo de tamanho de frame antes da autenticação inicial da conexão (256 KiB),
+/// evitando alocação de 4 MiB por sockets anônimos antes da validação de ACL e taxa.
+pub const MAX_UNAUTHENTICATED_FRAME_BYTES: usize = 256 * 1024;
+
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
 const MMR_ANCHOR_DOMAIN: &[u8] = b"ARKHE:MMR_ANCHOR_COMMITMENT:v1:";
 
-/// Tempos limite de transporte P2P para conexão, escrita, leitura e ociosidade.
+/// Tempos limite de transporte P2P para conexão, handshake inicial, escrita, leitura e ociosidade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P2pTimeouts {
     pub connect: Duration,
+    pub handshake: Duration,
     pub write: Duration,
     pub read: Duration,
     pub idle: Duration,
@@ -38,6 +43,7 @@ impl Default for P2pTimeouts {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(3),
+            handshake: Duration::from_secs(2),
             write: Duration::from_secs(3),
             read: Duration::from_secs(5),
             idle: Duration::from_secs(30),
@@ -70,6 +76,8 @@ pub enum P2pError {
     PeerIdentityMismatch,
     #[error("Peer ou cliente não autorizado: {0}")]
     UnauthorizedSender(String),
+    #[error("Limite de taxa excedido para o remetente: {0}")]
+    RateLimited(String),
     #[error("Requisição rejeitada pelo nó remoto: {0}")]
     RemoteRejected(String),
     #[error("Tempo limite excedido na operação P2P ({operation}) após {elapsed:?}")]
@@ -176,18 +184,42 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads and verifies a length-prefixed signed frame from an async stream.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_limit(reader, MAX_P2P_FRAME_BYTES).await
+}
+
+/// Lê e verifica um frame assinado com limite explícito de tamanho antes da alocação do buffer.
+pub async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_admission(reader, max_frame_bytes, |_| Ok(())).await
+}
+
+/// Lê um frame assinado aplicando o teto `max_frame_bytes` antes da alocação de memória e
+/// executando `admit_before_verify` (ACL e rate limit) antes da verificação Ed25519 completa.
+pub async fn read_frame_with_admission<R, F>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+    admit_before_verify: F,
+) -> Result<SignedP2pFrame, P2pError>
+where
+    R: AsyncRead + Unpin,
+    F: FnOnce(&SignedP2pFrame) -> Result<(), P2pError>,
+{
+    let effective_max = max_frame_bytes.min(MAX_P2P_FRAME_BYTES);
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_P2P_FRAME_BYTES {
+    if len > effective_max {
         return Err(P2pError::FrameTooLarge {
             size: len,
-            max: MAX_P2P_FRAME_BYTES,
+            max: effective_max,
         });
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
+    admit_before_verify(&frame)?;
     verify_frame(&frame)?;
     Ok(frame)
 }

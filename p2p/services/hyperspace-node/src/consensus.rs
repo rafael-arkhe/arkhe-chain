@@ -80,6 +80,16 @@ pub trait ConsensusStateStore: Send + Sync {
         &self,
         proposal: &SelfImprovementProposal,
     ) -> Result<(), ConsensusStateError>;
+    fn load_node_block_keypair(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<MlDsa65KeyPair>, ConsensusStateError>;
+    fn save_node_block_keypair(
+        &self,
+        node_id: &str,
+        keypair: &MlDsa65KeyPair,
+    ) -> Result<(), ConsensusStateError>;
+    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError>;
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
@@ -458,6 +468,25 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
         tx.commit()
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
         Ok(())
+    }
+
+    fn load_node_block_keypair(
+        &self,
+        _node_id: &str,
+    ) -> Result<Option<MlDsa65KeyPair>, ConsensusStateError> {
+        Ok(None)
+    }
+
+    fn save_node_block_keypair(
+        &self,
+        _node_id: &str,
+        _keypair: &MlDsa65KeyPair,
+    ) -> Result<(), ConsensusStateError> {
+        Ok(())
+    }
+
+    fn prune_replay_entries(&self, _cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+        Ok(0)
     }
 
     fn health_check(&self) -> Result<(), ConsensusStateError> {
@@ -2250,6 +2279,7 @@ mod tests {
 
         let timeouts = P2pTimeouts {
             connect: Duration::from_millis(250),
+            handshake: Duration::from_millis(250),
             write: Duration::from_millis(250),
             read: Duration::from_millis(250),
             idle: Duration::from_secs(5),
@@ -2578,6 +2608,7 @@ mod tests {
 
         let pool = PeerConnectionPool::new(P2pTimeouts {
             connect: Duration::from_millis(150),
+            handshake: Duration::from_millis(150),
             write: Duration::from_millis(150),
             read: Duration::from_millis(120),
             idle: Duration::from_secs(5),
