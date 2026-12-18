@@ -329,8 +329,8 @@ class GateInvariantsTests(unittest.TestCase):
             ("max_budget_ratio", 1.0),
             ("max_forgetting_tolerance", 1.0),
             ("max_cumulative_delta_norm", 9999.0),
-            ("policy", GatePolicy(max_delta_norm=999.0)),
-            ("_policy", GatePolicy(max_delta_norm=999.0)),
+            ("policy", GatePolicy(max_delta_norm=999.0, max_cumulative_delta_norm=999.0)),
+            ("_policy", GatePolicy(max_delta_norm=999.0, max_cumulative_delta_norm=999.0)),
             ("stages", ()),
             ("_stages", ()),
             ("_active_model_hash", "a" * 64),
@@ -1162,6 +1162,48 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("RuntimeError", proc.stderr)
         self.assertIn("local_embedded", proc.stderr)
+
+    def test_mg6_shared_policy_validation_vectors(self):
+        import json
+
+        vectors_path = (
+            Path(__file__).resolve().parents[2]
+            / "conformance"
+            / "metacognitive_gate_vectors.v1.json"
+        )
+        suite = json.loads(vectors_path.read_text(encoding="utf-8"))
+        vectors = suite["policy_validation_vectors"]
+        self.assertGreaterEqual(len(vectors), 15)
+
+        def _decode_float(raw: object) -> float:
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+            if raw == "NaN":
+                return float("nan")
+            if raw == "Infinity":
+                return float("inf")
+            if raw == "-Infinity":
+                return float("-inf")
+            raise AssertionError(f"sentinela float desconhecida: {raw!r}")
+
+        for entry in vectors:
+            vid = entry["id"]
+            expected_valid = entry["expected_valid"]
+            pol = entry["policy"]
+            kwargs = {
+                "max_delta_norm": _decode_float(pol["max_delta_norm"]),
+                "max_budget_ratio": _decode_float(pol["max_budget_ratio"]),
+                "max_forgetting_tolerance": _decode_float(pol["max_forgetting_tolerance"]),
+                "max_cumulative_delta_norm": _decode_float(pol["max_cumulative_delta_norm"]),
+                "delta_tolerance": _decode_float(pol["delta_tolerance"]),
+                "allowed_scopes": tuple(pol["allowed_scopes"]),
+            }
+            if expected_valid:
+                policy = GatePolicy(**kwargs)
+                self.assertEqual(policy.allowed_scopes, tuple(pol["allowed_scopes"]), msg=vid)
+            else:
+                with self.assertRaises(ValueError, msg=f"Esperava ValueError para vetor {vid}"):
+                    GatePolicy(**kwargs)
 
 
 if __name__ == "__main__":

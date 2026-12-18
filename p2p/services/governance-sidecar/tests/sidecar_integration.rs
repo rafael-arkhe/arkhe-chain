@@ -2041,3 +2041,139 @@ fn test_constitutional_update_replay_rejected_after_sidecar_restart() {
     let _ = std::fs::remove_file(format!("{}-wal", journal_path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", journal_path.display()));
 }
+
+#[tokio::test]
+async fn init_weight_gate_rejects_degenerate_policy_over_ipc() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let (engine, _, _, _, _) = build_test_engine();
+    let sock_path = std::env::temp_dir().join(format!(
+        "arkhe_sidecar_mg6_ipc_{}_{}.sock",
+        std::process::id(),
+        current_unix_timestamp()
+    ));
+
+    let server = SidecarServer::bind(&sock_path, engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        let _ = server.serve(shutdown_rx).await;
+    });
+
+    let degenerate_cases: &[(&str, &str)] = &[
+        (
+            "mg6-empty-scopes",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":[],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-forbidden-scope",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["gate.policy"],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-zero-delta",
+            r#"{"max_delta_norm":0.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":0.0}"#,
+        ),
+        (
+            "mg6-cum-lt-delta",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":4.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-budget-zero",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":0.0,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-budget-gt-one",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":1.2,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-forgetting-gt-one",
+            r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":1.2,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        ),
+        (
+            "mg6-tol-gt-delta",
+            r#"{"max_delta_norm":1.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1.5}"#,
+        ),
+    ];
+
+    let client = SidecarIpcClient::new(&sock_path);
+
+    for (gate_id, policy_json) in degenerate_cases {
+        let raw_request = format!(
+            r#"{{"op":"init_weight_gate","runtime_id":"arkhe-runtime","gate_id":"{gate_id}","policy":{policy_json}}}"#
+        );
+        // Também garante que serde_json::from_str rejeita diretamente na fronteira de desserialização.
+        assert!(
+            serde_json::from_str::<IpcRequest>(&raw_request).is_err(),
+            "serde_json::from_str::<IpcRequest> deveria rejeitar payload degenerado {gate_id}"
+        );
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        writer.write_all(raw_request.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut resp_line = String::new();
+        buf_reader.read_line(&mut resp_line).await.unwrap();
+        let resp: IpcResponse = serde_json::from_str(resp_line.trim()).unwrap();
+        assert!(
+            matches!(resp, IpcResponse::Error { .. }),
+            "IPC deveria rejeitar InitWeightGate degenerado '{gate_id}', obtido: {resp:?}"
+        );
+
+        // Confirma que nenhum portão foi criado no estado do sidecar.
+        let state_resp = client
+            .send(&IpcRequest::GetWeightGateState {
+                gate_id: (*gate_id).to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(state_resp, IpcResponse::Error { .. }),
+            "Portão '{gate_id}' não deveria existir após rejeição IPC: {state_resp:?}"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn authority_policy_manifest_rejects_mg6_violations() {
+    let base = AuthorityPolicyManifest::with_trusted_pubkeys(vec![TRUSTED_PUBKEY_BYTES]);
+    assert!(base.validate().is_ok());
+
+    type ManifestMutator = fn(&mut AuthorityPolicyManifest);
+    let cases: &[(&str, ManifestMutator)] = &[
+        ("max_delta_norm == 0", |m| m.max_delta_norm = 0.0),
+        ("max_delta_norm NaN", |m| m.max_delta_norm = f64::NAN),
+        ("max_cumulative_delta_norm < max_delta_norm", |m| {
+            m.max_delta_norm = 5.0;
+            m.max_cumulative_delta_norm = 4.9;
+        }),
+        ("max_budget_ratio == 0", |m| m.max_budget_ratio = 0.0),
+        ("max_budget_ratio > 1.0", |m| m.max_budget_ratio = 1.01),
+        ("max_forgetting_tolerance > 1.0", |m| {
+            m.max_forgetting_tolerance = 1.01
+        }),
+        ("delta_tolerance > max_delta_norm", |m| {
+            m.max_delta_norm = 1.0;
+            m.delta_tolerance = 1.01;
+        }),
+        ("allowed_scopes vazio", |m| m.allowed_scopes.clear()),
+        ("escopo proibido", |m| {
+            m.allowed_scopes = vec!["gate.policy".to_string()]
+        }),
+    ];
+
+    for (label, mutate) in cases {
+        let mut manifest = base.clone();
+        mutate(&mut manifest);
+        assert!(
+            manifest.validate().is_err(),
+            "AuthorityPolicyManifest::validate deveria rejeitar: {label}"
+        );
+    }
+}

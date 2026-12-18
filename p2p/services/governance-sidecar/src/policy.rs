@@ -185,27 +185,15 @@ impl AuthorityPolicyManifest {
         if self.step_delta_bounds.min_entropy_e6 > self.step_delta_bounds.max_entropy_e6 {
             return Err("step_delta_bounds inválido: min_entropy_e6 > max_entropy_e6".to_string());
         }
-        if !self.max_delta_norm.is_finite()
-            || self.max_delta_norm <= 0.0
-            || !self.max_budget_ratio.is_finite()
-            || self.max_budget_ratio <= 0.0
-            || !self.max_forgetting_tolerance.is_finite()
-            || self.max_forgetting_tolerance < 0.0
-            || !self.max_cumulative_delta_norm.is_finite()
-            || self.max_cumulative_delta_norm <= 0.0
-            || !self.delta_tolerance.is_finite()
-            || self.delta_tolerance < 0.0
-        {
-            return Err("Limiares numéricos inválidos no manifesto de política".to_string());
-        }
-        if self.allowed_scopes.is_empty() {
-            return Err("allowed_scopes não pode ser vazio".to_string());
-        }
-        for scope in &self.allowed_scopes {
-            if is_forbidden_scope(scope) {
-                return Err(format!("Escopo proibido no manifesto: '{scope}'"));
-            }
-        }
+        arkhe_metacognition::GatePolicy::new(
+            self.max_delta_norm,
+            self.max_budget_ratio,
+            self.max_forgetting_tolerance,
+            self.max_cumulative_delta_norm,
+            self.delta_tolerance,
+            self.allowed_scopes.clone(),
+        )
+        .map_err(|err| format!("Política de gate inválida no manifesto: {err}"))?;
         Ok(())
     }
 

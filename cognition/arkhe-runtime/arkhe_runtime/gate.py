@@ -582,7 +582,29 @@ class GatePolicy:
             val = getattr(self, field_name)
             if not _is_valid_non_negative_metric(val):
                 raise ValueError(f"limiar inválido para '{field_name}': {val!r}")
-            object.__setattr__(self, field_name, float(val))
+            normalized_val = float(val)
+            object.__setattr__(self, field_name, 0.0 if normalized_val == 0.0 else normalized_val)
+
+        if self.max_delta_norm <= 0.0:
+            raise ValueError(f"max_delta_norm deve ser maior que zero: {self.max_delta_norm!r}")
+        if self.max_cumulative_delta_norm < self.max_delta_norm:
+            raise ValueError(
+                "max_cumulative_delta_norm deve ser maior ou igual a max_delta_norm: "
+                f"{self.max_cumulative_delta_norm!r} < {self.max_delta_norm!r}"
+            )
+        if self.max_budget_ratio <= 0.0 or self.max_budget_ratio > 1.0:
+            raise ValueError(
+                f"max_budget_ratio deve estar no intervalo (0.0, 1.0]: {self.max_budget_ratio!r}"
+            )
+        if self.max_forgetting_tolerance > 1.0:
+            raise ValueError(
+                f"max_forgetting_tolerance não pode exceder 1.0: {self.max_forgetting_tolerance!r}"
+            )
+        if self.delta_tolerance > self.max_delta_norm:
+            raise ValueError(
+                "delta_tolerance não pode exceder max_delta_norm: "
+                f"{self.delta_tolerance!r} > {self.max_delta_norm!r}"
+            )
 
         if isinstance(self.allowed_scopes, str) or not isinstance(self.allowed_scopes, Iterable):
             raise ValueError("allowed_scopes deve ser uma coleção de strings")

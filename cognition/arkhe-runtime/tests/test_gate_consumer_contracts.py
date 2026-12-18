@@ -13,6 +13,7 @@ from arkhe_runtime.gate import (
     PRODUCTION_STAGE_NAMES,
     PRODUCTION_STAGES,
     GateProfile,
+    MetacognitiveGate,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.local_testing_authority import (
@@ -108,6 +109,30 @@ class ConsumerEvaluatorSeamTests(unittest.TestCase):
         self.assertTrue(out["parameter_update"]["proposed"])
         self.assertTrue(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "AUTHORIZED_FOR_INTEGRATION")
+
+    def test_lifelong_projector_and_meta_controller_reject_mg6_degenerate_policy(self) -> None:
+        degenerate_policies = (
+            {"max_delta_norm": 0.0},
+            {"max_delta_norm": 5.0, "max_cumulative_delta_norm": 4.99},
+            {"max_budget_ratio": 0.0},
+            {"max_budget_ratio": 1.01},
+            {"max_forgetting_tolerance": 1.01},
+            {"max_delta_norm": 1.0, "delta_tolerance": 1.01},
+            {"allowed_scopes": ()},
+            {"allowed_scopes": ("gate.policy",)},
+        )
+        for bad_kwargs in degenerate_policies:
+            with self.assertRaises(
+                ValueError, msg=f"LifelongProjector deveria rejeitar {bad_kwargs}"
+            ):
+                LifelongProjector(
+                    seed=7,
+                    gate=MetacognitiveGate(**bad_kwargs),
+                )
+            with self.assertRaises(ValueError, msg=f"MetaController deveria rejeitar {bad_kwargs}"):
+                MetaController(
+                    gate=MetacognitiveGate(**bad_kwargs),
+                )
 
 
 class LocalEmbeddedGuardTests(unittest.TestCase):

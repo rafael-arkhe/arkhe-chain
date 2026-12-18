@@ -200,6 +200,50 @@ fn shared_json_conformance_vectors_match_python_bit_for_bit() {
         }
         assert_eq!(gate.ledger().len(), steps.len(), "ledger len em {sid}");
     }
+
+    let policy_vectors = suite["policy_validation_vectors"]
+        .as_array()
+        .expect("lista policy_validation_vectors presente");
+    assert!(
+        policy_vectors.len() >= 15,
+        "esperava ao menos 15 vetores de validação de política MG-6"
+    );
+
+    for vec_entry in policy_vectors {
+        let vid = vec_entry["id"].as_str().expect("id do vetor de política");
+        let expected_valid = vec_entry["expected_valid"]
+            .as_bool()
+            .expect("expected_valid bool");
+        let pol = &vec_entry["policy"];
+        let allowed_scopes: Vec<String> = pol["allowed_scopes"]
+            .as_array()
+            .expect("allowed_scopes")
+            .iter()
+            .map(|v| v.as_str().expect("scope string").to_string())
+            .collect();
+
+        let direct_res = GatePolicy::new(
+            decode_f64(&pol["max_delta_norm"]),
+            decode_f64(&pol["max_budget_ratio"]),
+            decode_f64(&pol["max_forgetting_tolerance"]),
+            decode_f64(&pol["max_cumulative_delta_norm"]),
+            decode_f64(&pol["delta_tolerance"]),
+            allowed_scopes,
+        );
+        assert_eq!(
+            direct_res.is_ok(),
+            expected_valid,
+            "GatePolicy::new divergiu no vetor {vid}: {direct_res:?}"
+        );
+
+        let pol_json = serde_json::to_string(pol).expect("serializar política do vetor");
+        let serde_res = serde_json::from_str::<GatePolicy>(&pol_json);
+        assert_eq!(
+            serde_res.is_ok(),
+            expected_valid,
+            "serde_json::from_str::<GatePolicy> divergiu no vetor {vid}: {serde_res:?}"
+        );
+    }
 }
 
 #[test]
@@ -248,7 +292,7 @@ fn mg6_policy_construction_rejects_empty_or_forbidden_scopes_and_invalid_thresho
 fn mg1_through_mg7_end_to_end_stateful_enforcement() {
     let w0 = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
-        2.0,
+        1.5,
         1.0,
         0.1,
         1.5,
@@ -423,7 +467,7 @@ fn hardened_rust_core_invariants_shape_budget_forgetting_zero_delta_and_restore(
     // 2. Recomputed budget_ratio rejects falsified budget_ratio = 0.0
     let w0 = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
-        5.0,
+        1.0,
         0.5,
         0.15,
         1.0,

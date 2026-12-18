@@ -249,6 +249,33 @@ impl GatePolicy {
                 return Err(GateError::InvalidThreshold { field });
             }
         }
+        if max_delta_norm <= 0.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_delta_norm",
+            });
+        }
+        if max_cumulative_delta_norm < max_delta_norm {
+            return Err(GateError::InvalidThresholdRelation {
+                field: "max_cumulative_delta_norm",
+                constraint: "deve ser maior ou igual a max_delta_norm",
+            });
+        }
+        if max_budget_ratio <= 0.0 || max_budget_ratio > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_budget_ratio",
+            });
+        }
+        if max_forgetting_tolerance > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_forgetting_tolerance",
+            });
+        }
+        if delta_tolerance > max_delta_norm {
+            return Err(GateError::InvalidThresholdRelation {
+                field: "delta_tolerance",
+                constraint: "não pode exceder max_delta_norm",
+            });
+        }
         if allowed_scopes.is_empty() {
             return Err(GateError::EmptyAllowedScopes);
         }
