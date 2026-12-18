@@ -16,6 +16,29 @@ interface IProofSchemeVerifier {
         returns (bool valid, bytes32 reasonCode);
 }
 
+/// @title IBoundProofSchemeVerifier
+/// @notice Interface plugável para verificação de provas vinculadas ao contexto canônico da ação
+///         (`actionDigest`, `modelId`), mantendo consumidores como `ActionGate` agnósticos ao
+///         módulo escalar ou primo de cada esquema de prova.
+interface IBoundProofSchemeVerifier is IProofSchemeVerifier {
+    /// @notice Verifica um envelope de prova para `proofSchemeId` exigindo vínculo canônico de
+    ///         `publicInputs` a `(actionDigest, modelId)` no corpo nativo do esquema.
+    /// @param proofSchemeId Identificador canônico do esquema de prova.
+    /// @param actionDigest Resumo criptográfico da ação (`messageHash`).
+    /// @param modelId Identificador canônico do modelo autorizado.
+    /// @param proofEnvelope Envelope codificado da prova específica do esquema.
+    /// @param publicInputs Entradas públicas canônicas da prova.
+    /// @return valid Verdadeiro somente se o vínculo e a prova forem criptograficamente válidos.
+    /// @return reasonCode Código de decisão canônico (`APPROVED` ou `REJECTED_*`).
+    function verifyBoundProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes32 actionDigest,
+        bytes32 modelId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view returns (bool valid, bytes32 reasonCode);
+}
+
 /// @title ITeeAttestationVerifier
 /// @notice Interface plugável para verificação de co-atestação WAVS/SGX/TDX TEE vinculada por domínio.
 interface ITeeAttestationVerifier {
