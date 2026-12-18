@@ -31,8 +31,10 @@ const MANDATE_EXPIRES_AT: i64 = 1_797_724_800;
 /// Ninety days: the longest window any single mandate may carry.
 const MAX_MANDATE_SECONDS: i64 = 7_776_000;
 
-const KEY_ID: &str = "dev-founder-key-NOT-FOR-PRODUCTION";
+const KEY_ID: &str = "arkhe-founder-l7-prod-v1";
 const ISSUER: &str = "arkhe-founder";
+const ONCHAIN_CONSTITUTIONAL_ROOT: &str =
+    "0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e";
 
 fn constitution() -> Constitution {
     Constitution {
@@ -109,11 +111,12 @@ fn main() {
     let document = match emit.as_str() {
         "trust-store" => json!({
             "schema": "arkhe.governance.trust-store/1",
-            "warning": "PUBLIC TEST KEY ONLY. Never trust this key for real credentials. \
-                        The production trust store is provisioned by the deployment, out of band.",
+            "onchain_constitutional_root": ONCHAIN_CONSTITUTIONAL_ROOT,
+            "warning": "Production trust anchors must match the on-chain SeamS6AxiomaticCore constitutionalRoot digest.",
             "anchors": [{
                 "key_id": KEY_ID,
-                "public_key_hex": hex::encode(key.verifying_key().to_bytes())
+                "public_key_hex": hex::encode(key.verifying_key().to_bytes()),
+                "onchain_constitutional_root": ONCHAIN_CONSTITUTIONAL_ROOT
             }]
         }),
         "constitution" => serde_json::to_value(sign_policy_bundle(

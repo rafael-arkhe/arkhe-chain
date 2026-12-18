@@ -40,6 +40,7 @@ fn record() -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "real-signature-test".into(),
+        formal_invariant_proof: None,
     }
 }
 fn binding(key: &SigningKey) -> TrustedWorkerKey {

@@ -29,6 +29,7 @@ arkhe-learning = { path = "../../cognition/arkhe-learning", optional = true }
 arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }
@@ -89,7 +90,6 @@ uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio-rustls = "0.26"
-tokio-stream = { version = "0.1", features = ["net"] }
 
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
 arkhe-rag = { path = "../../cognition/arkhe-rag" }

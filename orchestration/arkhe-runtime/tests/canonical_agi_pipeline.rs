@@ -277,6 +277,7 @@ async fn setup_admitted_work(
         evidence_refs: vec![],
         confidence_bps: None,
         uncertainty_note: None,
+        formal_invariant_proof: None,
     };
     let analysis_hash = analysis.digest();
     store

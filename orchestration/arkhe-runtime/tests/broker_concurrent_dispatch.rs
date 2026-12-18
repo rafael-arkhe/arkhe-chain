@@ -442,6 +442,7 @@ async fn build_payment_bundles(
             confidence_bps: Some(10000),
             uncertainty_note: None,
             execution_id: format!("exec-{jti}"),
+            formal_invariant_proof: None,
         };
         intent.context = vec![
             ContextEntry {

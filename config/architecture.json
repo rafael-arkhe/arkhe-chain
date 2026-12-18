@@ -30,6 +30,7 @@
     "work/arkhe-work",
     "work/arkhe-work-channels",
     "cognition/arkhe-cognition-sdk",
+    "cognition/arkhe-agi-invariant-plane",
     "cognition/arkhe-cognition-bridge",
     "cognition/arkhe-perception",
     "cognition/arkhe-perception-posix",

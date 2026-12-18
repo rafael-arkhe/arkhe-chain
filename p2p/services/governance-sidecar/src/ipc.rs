@@ -1,9 +1,7 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
-use crate::ledger::{
-    AuditLedger, AuditLedgerEntry, LedgerHealthSnapshot, LedgerVerificationStatus,
-};
+use crate::ledger::{AuditLedgerEntry, LedgerHealthSnapshot, LedgerVerificationStatus};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
@@ -34,6 +32,12 @@ pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Limite máximo estrito (1 MiB) para quadros IPC de propostas de atualização de pesos.
 pub const MAX_WEIGHT_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+/// Limite padrão de entradas retornadas em `IpcRequest::GetAuditLedger` quando `limit` não é informado.
+pub const DEFAULT_AUDIT_LEDGER_PAGE_LIMIT: usize = 1_000;
+
+/// Limite máximo absoluto de entradas por página em `IpcRequest::GetAuditLedger`.
+pub const MAX_AUDIT_LEDGER_PAGE_LIMIT: usize = 10_000;
 
 /// Versão atual do protocolo IPC do governance-sidecar.
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
@@ -132,6 +136,10 @@ pub enum IpcRequest {
     },
     GetAuditLedger {
         #[serde(default)]
+        after_sequence: Option<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
         verify_full: bool,
     },
 }
@@ -147,6 +155,10 @@ pub enum IpcResponse {
         human_quorum_threshold: usize,
         ledger_len: usize,
         ledger_head_hash: String,
+        #[serde(default)]
+        ledger_checkpoint_sequence: Option<u64>,
+        #[serde(default)]
+        ledger_checkpoint_digest: Option<String>,
         #[serde(default)]
         ready: bool,
         #[serde(default)]
@@ -233,6 +245,14 @@ impl HealthProbeContext {
             "audit_ledger".to_string(),
             arkhe_health::ComponentStatus::from_ready(chain_valid),
         );
+        let ledger_checkpoint_sequence = snapshot
+            .latest_checkpoint
+            .as_ref()
+            .map(|cp| cp.checkpoint_sequence);
+        let ledger_checkpoint_digest = snapshot
+            .latest_checkpoint
+            .as_ref()
+            .map(|cp| cp.checkpoint_digest.clone());
         IpcResponse::Health {
             sidecar_pubkey_hex: self.sidecar_pubkey_hex.clone(),
             validator_count: self.validator_count,
@@ -240,6 +260,8 @@ impl HealthProbeContext {
             human_quorum_threshold: self.human_quorum_threshold,
             ledger_len: snapshot.len,
             ledger_head_hash: snapshot.head_hash,
+            ledger_checkpoint_sequence,
+            ledger_checkpoint_digest,
             ready: chain_valid,
             components,
         }
@@ -278,7 +300,80 @@ async fn dispatch_request_with_health(
     };
     let response = match request {
         IpcRequest::Health => {
-            if let Some(ctx) = health_ctx {
+            if let Ok(guard) = engine.try_read() {
+                if let Some(ledger_guard) = guard.try_ledger() {
+                    let cached_valid = guard.ledger_verification_status().chain_valid;
+                    match ledger_guard.verify_tail_since_checkpoint() {
+                        Err(err) => {
+                            let ledger_len = ledger_guard.len();
+                            let ledger_head_hash = ledger_guard.head_hash().to_hex();
+                            let latest_checkpoint = ledger_guard.latest_checkpoint().cloned();
+                            drop(ledger_guard);
+                            guard.set_ledger_verification_status(
+                                LedgerVerificationStatus::invalid(
+                                    ledger_len,
+                                    ledger_head_hash.clone(),
+                                    err.to_string(),
+                                ),
+                            );
+                            let mut components = BTreeMap::new();
+                            components.insert(
+                                "audit_ledger".to_string(),
+                                arkhe_health::ComponentStatus::Unavailable,
+                            );
+                            IpcResponse::Health {
+                                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                                validator_count: guard.validator_count(),
+                                human_operator_count: guard.human_operator_count(),
+                                human_quorum_threshold: guard.human_quorum_threshold(),
+                                ledger_len,
+                                ledger_head_hash,
+                                ledger_checkpoint_sequence: latest_checkpoint
+                                    .as_ref()
+                                    .map(|cp| cp.checkpoint_sequence),
+                                ledger_checkpoint_digest: latest_checkpoint
+                                    .map(|cp| cp.checkpoint_digest),
+                                ready: false,
+                                components,
+                            }
+                        }
+                        Ok(snapshot) => {
+                            let ledger_len = snapshot.len as usize;
+                            let ledger_head_hash = snapshot.head_hash.to_hex();
+                            let ledger_checkpoint_sequence = snapshot
+                                .latest_checkpoint
+                                .as_ref()
+                                .map(|cp| cp.checkpoint_sequence);
+                            let ledger_checkpoint_digest = snapshot
+                                .latest_checkpoint
+                                .as_ref()
+                                .map(|cp| cp.checkpoint_digest.clone());
+                            drop(ledger_guard);
+                            let mut components = BTreeMap::new();
+                            components.insert(
+                                "audit_ledger".to_string(),
+                                arkhe_health::ComponentStatus::from_ready(cached_valid),
+                            );
+                            IpcResponse::Health {
+                                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                                validator_count: guard.validator_count(),
+                                human_operator_count: guard.human_operator_count(),
+                                human_quorum_threshold: guard.human_quorum_threshold(),
+                                ledger_len,
+                                ledger_head_hash,
+                                ledger_checkpoint_sequence,
+                                ledger_checkpoint_digest,
+                                ready: cached_valid,
+                                components,
+                            }
+                        }
+                    }
+                } else if let Some(ctx) = health_ctx {
+                    ctx.build_health_response()
+                } else {
+                    HealthProbeContext::from_engine(&guard).build_health_response()
+                }
+            } else if let Some(ctx) = health_ctx {
                 ctx.build_health_response()
             } else {
                 let guard = engine.read().await;
@@ -302,41 +397,70 @@ async fn dispatch_request_with_health(
                 },
             }
         }
-        IpcRequest::GetAuditLedger { verify_full } => {
-            let (head_hash, entries, cached_chain_valid) = {
+        IpcRequest::GetAuditLedger {
+            after_sequence,
+            limit,
+            verify_full,
+        } => {
+            let effective_limit = limit
+                .unwrap_or(DEFAULT_AUDIT_LEDGER_PAGE_LIMIT)
+                .min(MAX_AUDIT_LEDGER_PAGE_LIMIT);
+            let fetched = {
                 let guard = engine.read().await;
-                let status = guard.ledger_verification_status();
+                let cached_valid = guard.ledger_verification_status().chain_valid;
                 let ledger = guard.ledger();
-                let snapshot = ledger.health_snapshot();
-                (
-                    snapshot.head_hash,
-                    ledger.entries().to_vec(),
-                    snapshot.chain_valid && status.chain_valid,
-                )
-            };
-            if verify_full {
-                match tokio::task::spawn_blocking(move || {
-                    let valid = AuditLedger::verify_entries(&entries).is_ok();
-                    (entries, valid)
-                })
-                .await
-                {
-                    Ok((entries, chain_valid)) => IpcResponse::AuditLedger {
-                        chain_valid,
-                        head_hash,
-                        entries,
-                    },
-                    Err(err) => IpcResponse::Error {
-                        message: format!(
-                            "Falha ao executar verificação completa do ledger em segundo plano: {err}"
-                        ),
-                    },
+                let entries_result = ledger.list_entries(after_sequence, Some(effective_limit));
+                match entries_result {
+                    Ok(entries) => {
+                        let (tail_valid, head_hash) = if verify_full {
+                            (cached_valid, ledger.head_hash().to_hex())
+                        } else {
+                            match ledger.verify_tail_since_checkpoint() {
+                                Ok(snapshot) => (cached_valid, snapshot.head_hash.to_hex()),
+                                Err(_) => (false, ledger.head_hash().to_hex()),
+                            }
+                        };
+                        drop(ledger);
+                        Ok((guard.ledger_arc(), head_hash, entries, tail_valid))
+                    }
+                    Err(err) => Err(err.to_string()),
                 }
-            } else {
-                IpcResponse::AuditLedger {
-                    chain_valid: cached_chain_valid,
-                    head_hash,
-                    entries,
+            };
+            match fetched {
+                Err(message) => IpcResponse::Error { message },
+                Ok((ledger_arc, head_hash, entries, tail_valid)) => {
+                    if verify_full {
+                        match tokio::task::spawn_blocking(move || {
+                            let guard = ledger_arc.lock().map_err(|_| {
+                                "Bloqueio do AuditLedger corrompido durante verificação completa"
+                                    .to_string()
+                            })?;
+                            Ok::<bool, String>(
+                                guard.verify_tail_since_checkpoint().is_ok()
+                                    && guard.verify_chain().is_ok(),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(chain_valid)) => IpcResponse::AuditLedger {
+                                chain_valid,
+                                head_hash,
+                                entries,
+                            },
+                            Ok(Err(message)) => IpcResponse::Error { message },
+                            Err(err) => IpcResponse::Error {
+                                message: format!(
+                                    "Falha ao executar verificação completa do ledger em segundo plano: {err}"
+                                ),
+                            },
+                        }
+                    } else {
+                        IpcResponse::AuditLedger {
+                            chain_valid: tail_valid,
+                            head_hash,
+                            entries,
+                        }
+                    }
                 }
             }
         }
@@ -662,12 +786,37 @@ fn spawn_ledger_verifier(
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let snapshot = {
+                    let ledger_arc = {
                         let guard = engine.read().await;
-                        guard.ledger_snapshot()
+                        guard.ledger_arc()
                     };
                     let verify_task = tokio::task::spawn_blocking(move || {
-                        AuditLedger::verify_snapshot(&snapshot)
+                        let guard = match ledger_arc.lock() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                return LedgerVerificationStatus::invalid(
+                                    0,
+                                    arkhe_core::Digest32::ZERO.to_hex(),
+                                    "bloqueio do AuditLedger corrompido durante verificação periódica"
+                                        .to_string(),
+                                );
+                            }
+                        };
+                        let len = guard.len();
+                        let head_hex = guard.head_hash().to_hex();
+                        if let Err(err) = guard.verify_tail_since_checkpoint() {
+                            return LedgerVerificationStatus::invalid(
+                                len,
+                                head_hex,
+                                err.to_string(),
+                            );
+                        }
+                        match guard.verify_chain() {
+                            Ok(()) => LedgerVerificationStatus::valid(len, head_hex),
+                            Err(err) => {
+                                LedgerVerificationStatus::invalid(len, head_hex, err.to_string())
+                            }
+                        }
                     });
                     tokio::pin!(verify_task);
                     tokio::select! {

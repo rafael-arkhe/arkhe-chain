@@ -600,6 +600,7 @@ impl ProposedWork {
             confidence_bps: None,
             uncertainty_note: Some("proposta submetida via arkhe-runtime-client".into()),
             execution_id: format!("client:{}", output_digest.to_hex()),
+            formal_invariant_proof: None,
         };
         Self {
             intent,

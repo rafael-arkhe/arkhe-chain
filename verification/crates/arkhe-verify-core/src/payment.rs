@@ -839,6 +839,7 @@ mod tests {
             evidence_refs: vec![],
             confidence_bps: None,
             uncertainty_note: None,
+            formal_invariant_proof: None,
         };
         assert_ne!(worker.digest(), Digest32::ZERO);
         (proof, spec, policy_digest, intent, worker)

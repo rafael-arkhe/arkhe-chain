@@ -84,6 +84,7 @@ mod tests {
                 confidence_bps: None,
                 uncertainty_note: None,
                 execution_id: "test".into(),
+                formal_invariant_proof: None,
             },
             test_run: TestRun {
                 command: vec!["test".into()],

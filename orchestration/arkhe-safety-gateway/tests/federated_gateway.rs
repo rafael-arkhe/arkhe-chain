@@ -959,3 +959,226 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
+    use arkhe_federation_proto::{
+        sign_coherence_report, sign_quarantine_ack, validate_request_peer_identity,
+        verify_quarantine_ack, verify_quarantine_order, CoherenceReport,
+        FederationQuarantineService, FederationQuarantineServiceClient,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
+        PROTOCOL_VERSION,
+    };
+    use ed25519_dalek::VerifyingKey;
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
+    use std::sync::atomic::AtomicBool;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::{Endpoint, Server};
+
+    struct PeerRecorder {
+        hub_id: String,
+        region_id: String,
+        key: SigningKey,
+        trusted_issuer: VerifyingKey,
+        allowed_peers: Vec<String>,
+        quarantined: Arc<AtomicBool>,
+        orders: Arc<Mutex<Vec<NetworkQuarantineOrder>>>,
+    }
+
+    #[tonic::async_trait]
+    impl FederationQuarantineService for PeerRecorder {
+        async fn report_coherence(
+            &self,
+            _request: tonic::Request<CoherenceReport>,
+        ) -> Result<tonic::Response<QuarantineAck>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "peer accepts propagate_quarantine",
+            ))
+        }
+
+        async fn propagate_quarantine(
+            &self,
+            request: tonic::Request<NetworkQuarantineOrder>,
+        ) -> Result<tonic::Response<QuarantineAck>, tonic::Status> {
+            validate_request_peer_identity(&request, &self.allowed_peers)?;
+            let order = request.into_inner();
+            verify_quarantine_order(&order, &self.trusted_issuer)
+                .map_err(|e| tonic::Status::permission_denied(e.to_string()))?;
+            self.quarantined.store(true, Ordering::SeqCst);
+            self.orders.lock().unwrap().push(order.clone());
+            let mut ack = QuarantineAck {
+                protocol_version: PROTOCOL_VERSION.into(),
+                hub_id: self.hub_id.clone(),
+                region_id: self.region_id.clone(),
+                order_id: order.order_id,
+                quarantine_active: true,
+                acked_at_unix: 1_735_000_500,
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_ack(&mut ack, &self.key);
+            Ok(tonic::Response::new(ack))
+        }
+    }
+
+    let dir = unique_dir("gateway-bin-quarantine-mesh");
+
+    // 1. Generate test CA and leaf mTLS certs on disk for the real gateway binary.
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "arkhe-test-ca");
+    let ca_kp = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
+    let ca_issuer = Issuer::from_params(&ca_params, &ca_kp);
+    let ca_pem = ca_cert.pem().into_bytes();
+
+    let issue_mtls = |dns: &str| -> MtlsMaterials {
+        let mut p = CertificateParams::new(vec![dns.to_string()]).unwrap();
+        p.distinguished_name.push(DnType::CommonName, dns);
+        p.subject_alt_names
+            .push(SanType::DnsName(dns.try_into().unwrap()));
+        let kp = KeyPair::generate().unwrap();
+        let cert = p.signed_by(&kp, &ca_issuer).unwrap();
+        MtlsMaterials {
+            ca_cert_pem: ca_pem.clone(),
+            cert_pem: cert.pem().into_bytes(),
+            key_pem: kp.serialize_pem().into_bytes(),
+        }
+    };
+
+    let gw_mtls = issue_mtls("gateway.arkhe.local");
+    let peer_mtls = issue_mtls("runtime.arkhe.local");
+    let reporter_mtls = issue_mtls("reporter.arkhe.local");
+
+    let ca_path = dir.join("ca.crt");
+    let gw_cert_path = dir.join("gateway.crt");
+    let gw_key_path = dir.join("gateway.key");
+    std::fs::write(&ca_path, &gw_mtls.ca_cert_pem).unwrap();
+    std::fs::write(&gw_cert_path, &gw_mtls.cert_pem).unwrap();
+    std::fs::write(&gw_key_path, &gw_mtls.key_pem).unwrap();
+
+    // 2. Start mock peer FederationQuarantineService over mTLS.
+    let gateway_key = SigningKey::from_bytes(&[71u8; 32]);
+    let reporter_key = SigningKey::from_bytes(&[72u8; 32]);
+    let peer_key = SigningKey::from_bytes(&[73u8; 32]);
+
+    let peer_quarantined = Arc::new(AtomicBool::new(false));
+    let peer_orders = Arc::new(Mutex::new(Vec::new()));
+    let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_svc = PeerRecorder {
+        hub_id: "runtime-hub-1".into(),
+        region_id: "us-east-1".into(),
+        key: peer_key.clone(),
+        trusted_issuer: gateway_key.verifying_key(),
+        allowed_peers: vec!["gateway.arkhe.local".into()],
+        quarantined: Arc::clone(&peer_quarantined),
+        orders: Arc::clone(&peer_orders),
+    };
+    let peer_handle = tokio::spawn(async move {
+        Server::builder()
+            .tls_config(peer_mtls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(peer_svc))
+            .serve_with_incoming(TcpListenerStream::new(peer_listener))
+            .await
+            .unwrap();
+    });
+
+    // Reserve a free loopback port for the gateway binary's quarantine listener.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_q_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    // 3. Launch the real `arkhe-safety-gateway` binary with quarantine mesh env vars.
+    let bin = env!("CARGO_BIN_EXE_arkhe-safety-gateway");
+    let peer_spec = format!(
+        "runtime-hub-1|us-east-1|https://{peer_addr}|runtime.arkhe.local|{}",
+        hex::encode(peer_key.verifying_key().to_bytes())
+    );
+    let mut child = std::process::Command::new(bin)
+        .env(
+            "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX",
+            hex::encode(gateway_key.to_bytes()),
+        )
+        .env("ARKHE_QUARANTINE_ISSUER_HUB_ID", "gateway-bin-1")
+        .env("ARKHE_QUARANTINE_REGION_ID", "us-east-1")
+        .env("ARKHE_QUARANTINE_MESH_PEERS", &peer_spec)
+        .env(
+            "ARKHE_QUARANTINE_TRUSTED_COHERENCE_KEYS_HEX",
+            hex::encode(reporter_key.verifying_key().to_bytes()),
+        )
+        .env("ARKHE_QUARANTINE_MTLS_CA_CERT", &ca_path)
+        .env("ARKHE_QUARANTINE_MTLS_CERT", &gw_cert_path)
+        .env("ARKHE_QUARANTINE_MTLS_KEY", &gw_key_path)
+        .env("ARKHE_QUARANTINE_LISTEN", gw_q_addr.to_string())
+        .env("ARKHE_QUARANTINE_ALLOWED_PEERS", "reporter.arkhe.local")
+        .arg("--daemon-socket")
+        .arg(dir.join("daemon.sock"))
+        .arg("--gateway-socket")
+        .arg(dir.join("gateway.sock"))
+        .arg("--sidecar-socket")
+        .arg(dir.join("sidecar.sock"))
+        .arg("--admin-socket")
+        .arg(dir.join("admin.sock"))
+        .spawn()
+        .expect("spawn arkhe-safety-gateway binary");
+
+    // Wait for the gateway mTLS quarantine listener to become ready.
+    let mut connected_ch = None;
+    for _ in 0..40 {
+        if let Ok(ch) = Endpoint::from_shared(format!("https://{gw_q_addr}"))
+            .unwrap()
+            .tls_config(reporter_mtls.client_tls_config("gateway.arkhe.local"))
+            .unwrap()
+            .connect()
+            .await
+        {
+            connected_ch = Some(ch);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ch =
+        connected_ch.expect("arkhe-safety-gateway binary must listen on ARKHE_QUARANTINE_LISTEN");
+    let mut client = FederationQuarantineServiceClient::new(ch);
+
+    let mut report = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-1".into(),
+        coherence_score_e6: 300_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: 1_735_000_500,
+        reason: "gateway binary relay test".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    sign_coherence_report(&mut report, &reporter_key);
+
+    let ack = client
+        .report_coherence(report)
+        .await
+        .expect(
+            "gateway binary must relay CoherenceReport via HeartbeatRelayer::with_quarantine_mesh",
+        )
+        .into_inner();
+    assert!(ack.quarantine_active);
+    verify_quarantine_ack(&ack, &gateway_key.verifying_key()).unwrap();
+
+    assert!(
+        peer_quarantined.load(Ordering::SeqCst),
+        "remote peer MUST be quarantined by arkhe-safety-gateway binary"
+    );
+    assert_eq!(peer_orders.lock().unwrap().len(), 1);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    peer_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

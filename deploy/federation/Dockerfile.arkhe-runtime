@@ -6,14 +6,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compil
 WORKDIR /src/arkhe-chain
 COPY . .
 
-RUN cargo build --release -p arkhe-runtime --bin arkhe-runtime
+RUN cargo build --release -p arkhe-runtime --bin arkhe-runtime -p arkhe-safety-gateway --bin arkhe-safety-gateway
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/arkhe-chain/target/release/arkhe-runtime /usr/local/bin/arkhe-runtime
+COPY --from=builder /src/arkhe-chain/target/release/arkhe-safety-gateway /usr/local/bin/arkhe-safety-gateway
 
 USER 65532:65532
-EXPOSE 8788
+EXPOSE 8788 50054 50055
 ENTRYPOINT ["/usr/local/bin/arkhe-runtime"]

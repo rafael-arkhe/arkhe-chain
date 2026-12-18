@@ -282,6 +282,7 @@ fn build_fixtures() -> (
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: "exec-sp-1".into(),
+        formal_invariant_proof: None,
     };
     let policy = PolicyBinding {
         policy_id: "pol-sp-1".into(),
