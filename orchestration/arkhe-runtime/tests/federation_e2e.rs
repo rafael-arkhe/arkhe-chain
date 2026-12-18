@@ -2014,3 +2014,271 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
+    use arkhe_federation_proto::{
+        sign_coherence_report, verify_quarantine_ack, CoherenceReport,
+        FederationQuarantineServiceClient, FederationQuarantineServiceServer, PROTOCOL_VERSION,
+    };
+    use arkhe_runtime::emergent_aggregator::{verify_correlated_audit_log, EmergentPolicyBudget};
+    use arkhe_runtime::federation::bootstrap_production_federation;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tonic::transport::Endpoint;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _env_guard = ENV_LOCK.lock().expect("env lock");
+
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-l10-prod-wire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let pki = TestPki::new();
+    let rt_a_tls = pki.issue("runtime.arkhe.local");
+    let rt_b_tls = pki.issue("runtime-peer.arkhe.local");
+    let gw_tls = pki.issue("gateway.arkhe.local");
+
+    let ca_path = tmp_dir.join("ca.crt");
+    let rt_a_cert_path = tmp_dir.join("runtime-a.crt");
+    let rt_a_key_path = tmp_dir.join("runtime-a.key");
+    let audit_path = tmp_dir.join("correlated-audit.ndjson");
+    std::fs::write(&ca_path, &rt_a_tls.ca_cert_pem).unwrap();
+    std::fs::write(&rt_a_cert_path, &rt_a_tls.cert_pem).unwrap();
+    std::fs::write(&rt_a_key_path, &rt_a_tls.key_pem).unwrap();
+
+    let gateway_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[0x52u8; 32]);
+    let ver_key = SigningKey::from_bytes(&[0x53u8; 32]);
+    let rt_a_key = SigningKey::from_bytes(&[0x54u8; 32]);
+    let rt_b_key = SigningKey::from_bytes(&[0x55u8; 32]);
+
+    // 1. Subir hub par (Hub B) expondo FederationQuarantineServiceServer em mTLS e confiando em Hub A.
+    let peer_cfg = FederationConfig {
+        instance_id: "runtime-peer-2".into(),
+        region_id: "eu-west-1".into(),
+        regional_hubs: vec![RegionalHubEndpoint {
+            hub_id: "hub-peer-2".into(),
+            region_id: "eu-west-1".into(),
+            cognition_url: "https://127.0.0.1:50051".into(),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: "https://127.0.0.1:50052".into(),
+            verifier_server_domain: "verifier.arkhe.local".into(),
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: None,
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        }],
+        quorum_k: 1,
+        quorum_n: 1,
+        trusted_quarantine_signers: vec![gateway_key.verifying_key(), rt_a_key.verifying_key()],
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_b_key.clone(),
+        mtls: rt_b_tls.clone(),
+        tenant_id: "tenant-l10-prod".into(),
+        rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: vec!["runtime.arkhe.local".into()],
+        correlated_audit_path: None,
+        emergent_budget: EmergentPolicyBudget::default(),
+    };
+    let peer_coordinator = Arc::new(FederationCoordinator::try_new(peer_cfg).unwrap());
+    let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_listener.local_addr().unwrap();
+    let peer_svc = peer_coordinator.quarantine_service(vec!["runtime.arkhe.local".into()]);
+    let peer_handle = tokio::spawn(async move {
+        Server::builder()
+            .tls_config(rt_b_tls.server_tls_config())
+            .unwrap()
+            .add_service(FederationQuarantineServiceServer::new(peer_svc))
+            .serve_with_incoming(TcpListenerStream::new(peer_listener))
+            .await
+            .unwrap();
+    });
+
+    // 2. Configurar variáveis de ambiente de produção do Hub A e executar bootstrap_production_federation.
+    let env_vars: Vec<(&str, String)> = vec![
+        ("ARKHE_INSTANCE_ID", "runtime-primary-1".into()),
+        ("ARKHE_REGION_ID", "us-east-1".into()),
+        ("ARKHE_HUB_ID", "hub-primary".into()),
+        ("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051".into()),
+        (
+            "ARKHE_COGNITION_SERVER_DOMAIN",
+            "cognition.arkhe.local".into(),
+        ),
+        (
+            "ARKHE_COGNITION_PUBKEY_HEX",
+            hex::encode(cog_key.verifying_key().to_bytes()),
+        ),
+        ("ARKHE_VERIFIER_GRPC_URL", "https://127.0.0.1:50052".into()),
+        (
+            "ARKHE_VERIFIER_SERVER_DOMAIN",
+            "verifier.arkhe.local".into(),
+        ),
+        (
+            "ARKHE_VERIFIER_PUBKEY_HEX",
+            hex::encode(ver_key.verifying_key().to_bytes()),
+        ),
+        (
+            "ARKHE_GATEWAY_PUBKEY_HEX",
+            hex::encode(gateway_key.verifying_key().to_bytes()),
+        ),
+        (
+            "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+            hex::encode(rt_a_key.to_bytes()),
+        ),
+        (
+            "ARKHE_FEDERATION_MTLS_CA_CERT",
+            ca_path.display().to_string(),
+        ),
+        (
+            "ARKHE_FEDERATION_MTLS_CERT",
+            rt_a_cert_path.display().to_string(),
+        ),
+        (
+            "ARKHE_FEDERATION_MTLS_KEY",
+            rt_a_key_path.display().to_string(),
+        ),
+        ("ARKHE_QUARANTINE_GRPC_LISTEN", "127.0.0.1:0".into()),
+        (
+            "ARKHE_QUARANTINE_ALLOWED_PEERS",
+            "gateway.arkhe.local,runtime.arkhe.local".into(),
+        ),
+        ("ARKHE_QUARANTINE_GRPC_URL", format!("https://{peer_addr}")),
+        (
+            "ARKHE_QUARANTINE_SERVER_DOMAIN",
+            "runtime-peer.arkhe.local".into(),
+        ),
+        (
+            "ARKHE_QUARANTINE_TRUSTED_SIGNERS_HEX",
+            hex::encode(rt_b_key.verifying_key().to_bytes()),
+        ),
+        (
+            "ARKHE_CORRELATED_AUDIT_PATH",
+            audit_path.display().to_string(),
+        ),
+        ("ARKHE_EMERGENT_MAX_RISK_E6", "250000".into()),
+        ("ARKHE_EMERGENT_MAX_RESOURCE_E6", "250000".into()),
+        ("ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS", "1500".into()),
+        ("ARKHE_EMERGENT_MAX_CLOCK_SKEW", "32".into()),
+    ];
+    let saved: Vec<(&str, Option<String>)> = env_vars
+        .iter()
+        .map(|(k, _)| (*k, std::env::var(k).ok()))
+        .collect();
+    std::env::remove_var("ARKHE_VERIFIER_QUORUM");
+    std::env::remove_var("ARKHE_QUARANTINE_PEERS");
+    for (k, v) in &env_vars {
+        std::env::set_var(k, v);
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let bootstrap_res = bootstrap_production_federation("tenant-l10-prod", shutdown_rx).await;
+
+    // Restaurar ambiente imediatamente após o bootstrap.
+    for (k, prev) in saved {
+        match prev {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    }
+
+    let prod = bootstrap_res
+        .expect("bootstrap_production_federation deve inicializar sem erro")
+        .expect("federação deve estar ativa com ARKHE_COGNITION_GRPC_URL");
+
+    assert_eq!(
+        prod.coordinator.config().emergent_budget,
+        EmergentPolicyBudget {
+            max_risk_e6: 250_000,
+            max_resource_e6: 250_000,
+            max_blast_radius_bps: 1_500,
+            max_clock_skew: 32,
+        }
+    );
+    assert_eq!(
+        prod.coordinator.config().regional_hubs[0]
+            .quarantine_url
+            .as_deref(),
+        Some(format!("https://{peer_addr}").as_str())
+    );
+    assert_eq!(
+        prod.coordinator.config().regional_hubs[0]
+            .quarantine_server_domain
+            .as_deref(),
+        Some("runtime-peer.arkhe.local")
+    );
+    let hub_a_q_addr = prod
+        .quarantine_listen_addr
+        .expect("FederationQuarantineServiceServer deve estar ativo no bootstrap de produção");
+
+    // 3. Gateway envia CoherenceReport abaixo do limiar para o Hub A sobre mTLS.
+    let ch = Endpoint::from_shared(format!("https://{hub_a_q_addr}"))
+        .unwrap()
+        .tls_config(gw_tls.client_tls_config("runtime.arkhe.local"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FederationQuarantineServiceClient::new(ch);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut report = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "gateway-primary".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "gateway-1".into(),
+        coherence_score_e6: 300_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "queda de coerência detectada em produção".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    sign_coherence_report(&mut report, &gateway_key);
+
+    let ack = client
+        .report_coherence(report)
+        .await
+        .expect("report_coherence deve ser aceito pelo servidor de quarentena do Hub A")
+        .into_inner();
+    assert!(ack.quarantine_active);
+    verify_quarantine_ack(&ack, &rt_a_key.verifying_key()).unwrap();
+
+    // 4. Tanto Hub A quanto Hub B (via fan-out) devem estar em quarentena ativa.
+    assert!(
+        prod.coordinator.active_quarantine(now_unix).is_some(),
+        "Hub A deve registrar quarentena ativa localmente"
+    );
+    let peer_order = peer_coordinator
+        .active_quarantine(now_unix)
+        .expect("Hub B DEVE receber NetworkQuarantineOrder via fan-out de report_coherence");
+    assert_eq!(peer_order.order_id, ack.order_id);
+
+    // 5. Log durável NDJSON em disco deve conter o registro correlacionado assinado pelo Hub A.
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert("runtime-primary-1".to_string(), rt_a_key.verifying_key());
+    let verified_records = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("auditoria correlacionada durável em disco deve passar na verificação offline");
+    assert!(
+        verified_records
+            .iter()
+            .any(|r| r.stage == "network_quarantine"
+                && r.error_code == "NETWORK_QUARANTINED"
+                && r.correlation_id == ack.order_id),
+        "registro de quarentena correlacionado deve estar persistido em NdjsonCorrelatedAuditSink"
+    );
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = prod.quarantine_server {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    peer_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
