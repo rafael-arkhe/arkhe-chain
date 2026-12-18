@@ -6,6 +6,7 @@
 use crate::http_error::HttpApiError;
 use arkhe_l10n::Locale;
 use axum::http::{header, HeaderMap, StatusCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 /// Política unificada de autenticação HTTP do `arkhe-runtime`.
@@ -42,22 +43,77 @@ pub struct AuthenticatedActor {
     pub actor: String,
 }
 
+fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "CLOCK_UNAVAILABLE",
+                "http.error.CLOCK_UNAVAILABLE",
+            )
+        })?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_OVERFLOW",
+            "http.error.CLOCK_OVERFLOW",
+        )
+    })
+}
+
 /// Verifica token `Bearer` HMAC delegado (`v1.*`) ou, quando `allow_static_dev_token`
 /// está habilitado, token `Bearer` estático em tempo constante.
 pub fn verify_delegated_or_dev_token(
-    _headers: &HeaderMap,
-    _delegation_key: Option<&[u8]>,
-    _static_dev_token: &str,
-    _static_dev_actor: &str,
-    _allow_static_dev_token: bool,
+    headers: &HeaderMap,
+    delegation_key: Option<&[u8]>,
+    static_dev_token: &str,
+    static_dev_actor: &str,
+    allow_static_dev_token: bool,
     locale: Locale,
 ) -> Result<AuthenticatedActor, HttpApiError> {
-    Err(HttpApiError::new(
-        StatusCode::UNAUTHORIZED,
-        locale,
-        "AUTH_REQUIRED",
-        "http.error.AUTH_REQUIRED",
-    ))
+    let unauthorized = || {
+        HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+    };
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Err(unauthorized());
+    };
+
+    if token.starts_with("v1.") {
+        let Some(key) =
+            delegation_key.filter(|k| !k.is_empty() && !k.iter().all(u8::is_ascii_whitespace))
+        else {
+            return Err(unauthorized());
+        };
+        let now = current_unix_secs(locale)?;
+        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
+            .map_err(|_| unauthorized())?;
+        return Ok(AuthenticatedActor {
+            actor: claims.tenant_id,
+        });
+    }
+
+    if allow_static_dev_token && verify_bearer_token(headers, static_dev_token) {
+        return Ok(AuthenticatedActor {
+            actor: static_dev_actor.to_owned(),
+        });
+    }
+
+    Err(unauthorized())
 }
 
 /// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.

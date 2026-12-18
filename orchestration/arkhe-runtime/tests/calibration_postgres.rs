@@ -155,6 +155,8 @@ async fn calibration_e2e_ingestion_replay_restart_rls_tamper_and_http_assess() {
     let app = calibration::router(Arc::new(CalibrationEndpoint {
         service: service.clone(),
         token: token.into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
     }));
 
     // Unauthenticated request must return 401.
@@ -424,6 +426,8 @@ async fn calibration_burst_coalesces_reconciliations_and_matches_v1_digest() {
     let app = calibration::router(Arc::new(CalibrationEndpoint {
         service: service.clone(),
         token: token.into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
     }));
 
     // Submit 20 resolved pairs in a tight concurrent burst.
@@ -689,6 +693,8 @@ async fn calibration_pairs_http_latency_constant_from_100_to_10000_pairs() {
     let app = calibration::router(Arc::new(CalibrationEndpoint {
         service: service.clone(),
         token: token.into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
     }));
 
     async fn seed_pairs(store: &PgWormGraph, cohort_digest: Digest32, start: u32, end: u32) {

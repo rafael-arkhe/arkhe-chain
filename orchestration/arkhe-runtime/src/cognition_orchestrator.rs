@@ -9,7 +9,7 @@
 
 use crate::{
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::verify_bearer_token,
+    http_auth::{verify_delegated_or_dev_token, HttpAuthPolicy},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -118,6 +118,29 @@ pub struct CausalSimulationRequest {
     pub policy: Option<PolicyBinding>,
 }
 
+/// Resumo tipado da observação determinística produzida por `arkhe-perception`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerceptionSignalSummary {
+    pub input_digest: Digest32,
+    pub representation_digest: Digest32,
+    pub feature_count: u32,
+    pub rejected: bool,
+    pub worker_record_digest: Digest32,
+}
+
+/// Resumo tipado da avaliação metacognitiva produzida por `arkhe-metacognition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetacognitiveAssessmentSummary {
+    pub confidence_bps: Option<u16>,
+    pub evidence_coverage_bps: Option<u16>,
+    pub brier_score_ppm: Option<u32>,
+    pub expected_calibration_error_bps: Option<u16>,
+    pub calibration_status: HistoryStatus,
+    pub sample_count: u32,
+    pub uncertainty: String,
+    pub worker_record_digest: Digest32,
+}
+
 /// Resposta tipada da simulação causal com calibração empírica explícita.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CausalSimulationResponse {
@@ -131,6 +154,7 @@ pub struct CausalSimulationResponse {
     pub capability_tier: CapabilityTier,
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
+    pub perception: PerceptionSignalSummary,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -189,6 +213,10 @@ pub struct ShadowRsiRequest {
     #[serde(default)]
     pub max_ece_regression_bps: i32,
     #[serde(default)]
+    pub cohort_id: Option<String>,
+    #[serde(default)]
+    pub predicted_bps: Option<u16>,
+    #[serde(default)]
     pub evidence_refs: Vec<Digest32>,
     #[serde(default)]
     pub protected_intent: Option<WorkIntent>,
@@ -205,6 +233,7 @@ pub struct ShadowRsiResponse {
     pub candidate_recommended: bool,
     pub cases_evaluated: u32,
     pub uncertainty_bps: u16,
+    pub metacognitive_assessment: MetacognitiveAssessmentSummary,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -254,6 +283,8 @@ pub struct RagGroundResponse {
     pub tenant: String,
     pub citations: Vec<RagCitationSummary>,
     pub retrieved_doc_ids: Vec<String>,
+    pub hydrated_evidence_refs: Vec<Digest32>,
+    pub perception: PerceptionSignalSummary,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -556,7 +587,36 @@ where
             CognitiveOrchestrationError::InvalidInput(format!("cenário causal inválido: {e}"))
         })?;
         // Observação determinística da entrada via arkhe-perception antes da propagação SCM.
-        let _ = arkhe_perception::observe(&scenario_bytes, None);
+        let perception_payload = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "modality": "causal_scenario",
+            "features": {
+                "node_count": request.scenario.graph.nodes.len(),
+                "edge_count": request.scenario.graph.edges.len(),
+                "initial_value_count": request.scenario.initial_values_bps.len(),
+                "intervention_count": request.scenario.interventions.len(),
+                "scenario_bytes_len": scenario_bytes.len(),
+                "target_variable": request.scenario.target_variable.as_str(),
+            }
+        }))
+        .map_err(|e| {
+            CognitiveOrchestrationError::InvalidInput(format!(
+                "falha ao serializar observação causal: {e}"
+            ))
+        })?;
+        let (observation, perception_record) = arkhe_perception::observe(&perception_payload, None);
+        if observation.rejected {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "cenário causal rejeitado pela camada determinística arkhe-perception".into(),
+            ));
+        }
+        let perception = PerceptionSignalSummary {
+            input_digest: observation.input_digest,
+            representation_digest: observation.representation_digest,
+            feature_count: observation.feature_count,
+            rejected: observation.rejected,
+            worker_record_digest: perception_record.digest(),
+        };
 
         let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
         let calibration_bundle = match (&request.cohort_id, &self.calibration) {
@@ -611,6 +671,7 @@ where
             capability_tier: outcome.capability_tier,
             scenario_digest: outcome.scenario_digest,
             forecast_digest: outcome.forecast_digest,
+            perception,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -734,13 +795,50 @@ where
         let (comparison, record) = evaluate_shadow_traces(&shadow_input, &evaluator_pk, &reader)
             .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
 
-        // Avaliação metacognitiva unificada sobre as evidências verificadas do shadow run.
-        let _ = assess_with_snapshot(
-            record.input_digest,
-            record.output_digest,
-            record.evidence_refs.clone(),
-            None,
-        );
+        // Avaliação metacognitiva unificada sobre as evidências verificadas do shadow run,
+        // hidratando CalibrationSnapshotContext real a partir do CohortCalibrationProvider.
+        let calibration_bundle = match (&request.cohort_id, &self.calibration) {
+            (Some(cohort_id), Some(provider)) => provider.latest_cohort_snapshot(cohort_id).await?,
+            _ => None,
+        };
+        let predicted_bps = request
+            .predicted_bps
+            .unwrap_or_else(|| 10_000u16.saturating_sub(comparison.uncertainty_bps));
+        let (assessment, assessment_record) =
+            if let Some((ref report, ref cal_envelopes)) = calibration_bundle {
+                let cal_reader = hydrated.to_evidence_reader(cal_envelopes)?;
+                assess_with_snapshot(
+                    record.input_digest,
+                    record.output_digest,
+                    record.evidence_refs.clone(),
+                    Some(CalibrationSnapshotContext {
+                        report: Some(report),
+                        predicted_bps,
+                        evidence: &cal_reader,
+                    }),
+                )
+            } else {
+                assess_with_snapshot(
+                    record.input_digest,
+                    record.output_digest,
+                    record.evidence_refs.clone(),
+                    Some(CalibrationSnapshotContext {
+                        report: None,
+                        predicted_bps,
+                        evidence: &reader,
+                    }),
+                )
+            };
+        let metacognitive_assessment = MetacognitiveAssessmentSummary {
+            confidence_bps: assessment.confidence_bps,
+            evidence_coverage_bps: assessment.evidence_coverage_bps,
+            brier_score_ppm: assessment.brier_score_ppm,
+            expected_calibration_error_bps: assessment.expected_calibration_error_bps,
+            calibration_status: assessment.calibration_status,
+            sample_count: assessment.sample_count,
+            uncertainty: assessment.uncertainty,
+            worker_record_digest: assessment_record.digest(),
+        };
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
@@ -767,6 +865,7 @@ where
             candidate_recommended: comparison.recommended_for_review,
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
+            metacognitive_assessment,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -804,8 +903,22 @@ where
         }
 
         // Hidrata referências auxiliares quando fornecidas e observa consulta via arkhe-perception.
-        let _hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
-        let _ = arkhe_perception::observe(request.query.as_bytes(), None);
+        let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
+        let hydrated_evidence_refs: Vec<Digest32> = hydrated.envelopes.keys().copied().collect();
+        let (observation, perception_record) =
+            arkhe_perception::observe(request.query.as_bytes(), None);
+        if observation.rejected {
+            return Err(CognitiveOrchestrationError::InvalidInput(
+                "consulta RAG rejeitada pela camada determinística arkhe-perception".into(),
+            ));
+        }
+        let perception = PerceptionSignalSummary {
+            input_digest: observation.input_digest,
+            representation_digest: observation.representation_digest,
+            feature_count: observation.feature_count,
+            rejected: observation.rejected,
+            worker_record_digest: perception_record.digest(),
+        };
 
         let docs: Vec<Document> = request
             .documents
@@ -875,6 +988,8 @@ where
             tenant: request.tenant,
             citations: citation_summaries,
             retrieved_doc_ids,
+            hydrated_evidence_refs,
+            perception,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -886,6 +1001,8 @@ where
 pub struct CognitiveEndpoint {
     pub engine: Arc<dyn CognitiveOrchestrationEngine>,
     pub token: String,
+    pub delegation_key: Option<Vec<u8>>,
+    pub allow_static_dev_token: bool,
 }
 
 impl CognitiveEndpoint {
@@ -893,24 +1010,19 @@ impl CognitiveEndpoint {
         Self {
             engine,
             token: token.into(),
+            delegation_key: None,
+            allow_static_dev_token: true,
         }
     }
-}
 
-fn authenticate(
-    headers: &HeaderMap,
-    endpoint: &CognitiveEndpoint,
-    locale: Locale,
-) -> Result<(), HttpApiError> {
-    if verify_bearer_token(headers, &endpoint.token) {
-        Ok(())
-    } else {
-        Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "UNAUTHORIZED",
-            "http.unauthorized",
-        ))
+    /// Constrói `CognitiveEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(engine: Arc<dyn CognitiveOrchestrationEngine>, auth: HttpAuthPolicy) -> Self {
+        Self {
+            engine,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
+        }
     }
 }
 
@@ -952,7 +1064,14 @@ async fn simulate_handler(
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "cognition-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -967,7 +1086,14 @@ async fn plan_handler(
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "cognition-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -982,7 +1108,14 @@ async fn shadow_rsi_handler(
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "cognition-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -997,7 +1130,14 @@ async fn rag_ground_handler(
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "cognition-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let resp = ep
         .engine
         .ground_rag(req)

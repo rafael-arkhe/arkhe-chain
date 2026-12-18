@@ -1374,22 +1374,23 @@ impl From<String> for CalibrationError {
 pub struct CalibrationEndpoint {
     pub service: Arc<CalibrationProjectionService>,
     pub token: String,
+    pub delegation_key: Option<Vec<u8>>,
+    pub allow_static_dev_token: bool,
 }
 
-fn authenticate(
-    headers: &HeaderMap,
-    endpoint: &CalibrationEndpoint,
-    locale: Locale,
-) -> Result<(), HttpApiError> {
-    if !crate::http_auth::verify_bearer_token(headers, &endpoint.token) {
-        return Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        ));
+impl CalibrationEndpoint {
+    /// Constrói `CalibrationEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(
+        service: Arc<CalibrationProjectionService>,
+        auth: crate::http_auth::HttpAuthPolicy,
+    ) -> Self {
+        Self {
+            service,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
+        }
     }
-    Ok(())
 }
 
 fn map_http_error(err: CalibrationError, locale: Locale) -> HttpApiError {
@@ -1431,7 +1432,14 @@ async fn submit_prediction(
     Json(req): Json<PredictionSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "calibration-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_prediction(&req)
@@ -1450,7 +1458,14 @@ async fn submit_outcome(
     Json(req): Json<OutcomeSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "calibration-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_outcome(&req)
@@ -1465,7 +1480,14 @@ async fn submit_pair(
     Json(req): Json<ResolvedPairSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "calibration-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_pair(&req)
@@ -1480,7 +1502,14 @@ async fn get_cohort_snapshot(
     Path(cohort_hex): Path<String>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "calibration-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let cohort_digest = parse_digest(&cohort_hex).map_err(|_| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1521,7 +1550,14 @@ async fn assess_handler(
     Json(req): Json<AssessRequest>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::verify_delegated_or_dev_token(
+        &headers,
+        ep.delegation_key.as_deref(),
+        &ep.token,
+        "calibration-dev",
+        ep.allow_static_dev_token,
+        locale,
+    )?;
     let cohort_digest = cohort_digest_for_id(&req.cohort_id)
         .map_err(|e| map_http_error(CalibrationError::InvalidInput(e), locale))?;
     let input_digest = parse_digest(&req.input_digest).map_err(|_| {

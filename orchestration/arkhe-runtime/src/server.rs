@@ -465,54 +465,21 @@ impl LiveState {
 
 type ApiError = HttpApiError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AuthenticatedActor {
-    actor: String,
-}
+use crate::http_auth::AuthenticatedActor;
 
 fn authenticate(
     headers: &HeaderMap,
     state: &LiveState,
     locale: Locale,
 ) -> Result<AuthenticatedActor, ApiError> {
-    let unauthorized = || {
-        HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        )
-    };
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    else {
-        return Err(unauthorized());
-    };
-
-    if token.starts_with("v1.") {
-        let Some(key) = state.delegation_key.as_deref().filter(|k| !k.is_empty()) else {
-            return Err(unauthorized());
-        };
-        let now = current_unix_secs(locale)?;
-        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
-            .map_err(|_| unauthorized())?;
-        return Ok(AuthenticatedActor {
-            actor: claims.tenant_id,
-        });
-    }
-
-    if state.allow_static_dev_token && crate::http_auth::verify_bearer_token(headers, &state.token)
-    {
-        return Ok(AuthenticatedActor {
-            actor: state.actor.clone(),
-        });
-    }
-
-    Err(unauthorized())
+    crate::http_auth::verify_delegated_or_dev_token(
+        headers,
+        state.delegation_key.as_deref(),
+        &state.token,
+        &state.actor,
+        state.allow_static_dev_token,
+        locale,
+    )
 }
 
 fn digest(s: &str, locale: Locale) -> Result<Digest32, ApiError> {
