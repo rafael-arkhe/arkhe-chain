@@ -100,6 +100,15 @@ FROM arkhe_claim_unsent_meter_tenants($1, $2, $3)";
 pub const SQL_RELEASE_METER_TENANT_LEASE: &str = "\
 SELECT arkhe_release_meter_tenant_lease($1, $2)";
 
+pub const SQL_LIST_QUOTA_ALERT_TENANTS: &str = "\
+SELECT tenant_id \
+FROM arkhe_list_quota_alert_tenants($1)";
+
+pub const SQL_CLAIM_PENDING_QUOTA_ALERT_DELIVERIES: &str = "\
+SELECT idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination, \
+       current_units, included_units, usage_percent, attempt_count, triggered_at, claim_expires_at \
+FROM arkhe_claim_pending_quota_alert_deliveries($1, $2, $3)";
+
 pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
 SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
 FROM billing_meter_events \
@@ -1702,10 +1711,199 @@ pub struct QuotaAlertDeliveryCandidate {
     pub channel: String,
     pub destination: String,
     pub idempotency_key: String,
+    pub current_units: u64,
+    pub included_units: u64,
+    pub usage_percent: u64,
+}
+
+/// Pending quota alert outbox row atomically claimed by a worker lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedQuotaAlertDelivery {
+    pub idempotency_key: String,
+    pub tenant_id: String,
+    pub cycle_key: String,
+    pub threshold_percent: u8,
+    pub channel: String,
+    pub destination: String,
+    pub current_units: u64,
+    pub included_units: u64,
+    pub usage_percent: u64,
+    pub attempt_count: u32,
+    pub triggered_at: DateTime<Utc>,
+    pub claim_expires_at: DateTime<Utc>,
+}
+
+/// Discover tenants with at least one enabled quota alert rule via the
+/// `arkhe_list_quota_alert_tenants` `SECURITY DEFINER` RPC.
+pub async fn pg_list_quota_alert_tenants(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(SQL_LIST_QUOTA_ALERT_TENANTS)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().map(|r| r.get("tenant_id")).collect())
+}
+
+/// Atomically claim up to `limit` pending quota alert outbox rows via
+/// `arkhe_claim_pending_quota_alert_deliveries` (`FOR UPDATE SKIP LOCKED`).
+///
+/// The PostgreSQL connection is returned to the pool immediately after the claim commits,
+/// ensuring zero connections are held during downstream webhook/email HTTP calls.
+pub async fn pg_claim_pending_quota_alert_deliveries(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_duration: Duration,
+    limit: i32,
+) -> Result<Vec<ClaimedQuotaAlertDelivery>, sqlx::Error> {
+    let lease_ms = i64::try_from(lease_duration.as_millis().max(100)).unwrap_or(60_000);
+    let mut tx = pool.begin().await?;
+    let rows = sqlx::query(SQL_CLAIM_PENDING_QUOTA_ALERT_DELIVERIES)
+        .bind(worker_id)
+        .bind(lease_ms)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let pct: i16 = r.get("threshold_percent");
+            let current_units: i64 = r.get("current_units");
+            let included_units: i64 = r.get("included_units");
+            let usage_percent: i32 = r.get("usage_percent");
+            let attempt_count: i32 = r.get("attempt_count");
+            ClaimedQuotaAlertDelivery {
+                idempotency_key: r.get("idempotency_key"),
+                tenant_id: r.get("tenant_id"),
+                cycle_key: r.get("cycle_key"),
+                threshold_percent: u8::try_from(pct).unwrap_or(100),
+                channel: r.get("channel"),
+                destination: r.get("destination"),
+                current_units: u64::try_from(current_units).unwrap_or(0),
+                included_units: u64::try_from(included_units).unwrap_or(0),
+                usage_percent: u64::try_from(usage_percent).unwrap_or(0),
+                attempt_count: u32::try_from(attempt_count).unwrap_or(0),
+                triggered_at: r.get("triggered_at"),
+                claim_expires_at: r.get("claim_expires_at"),
+            }
+        })
+        .collect())
+}
+
+/// Mark a claimed quota alert outbox row as `delivered` under `SET LOCAL app.tenant_id`.
+pub async fn pg_mark_quota_alert_delivered(
+    pool: &PgPool,
+    tenant_id: &str,
+    idempotency_key: &str,
+    worker_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(
+        "UPDATE billing_quota_alert_deliveries
+         SET status = 'delivered',
+             attempt_count = attempt_count + 1,
+             delivered_at = clock_timestamp(),
+             claimed_by = '',
+             claim_expires_at = to_timestamp(0),
+             last_error = NULL
+         WHERE tenant_id = $1
+           AND idempotency_key = $2
+           AND status = 'pending'
+           AND claimed_by = $3",
+    )
+    .bind(tenant_id)
+    .bind(idempotency_key)
+    .bind(worker_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Reschedule a claimed quota alert outbox row for retry after a transient failure
+/// under `SET LOCAL app.tenant_id`.
+pub async fn pg_reschedule_quota_alert_delivery(
+    pool: &PgPool,
+    tenant_id: &str,
+    idempotency_key: &str,
+    worker_id: &str,
+    next_attempt_at: DateTime<Utc>,
+    last_error: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(
+        "UPDATE billing_quota_alert_deliveries
+         SET attempt_count = attempt_count + 1,
+             next_attempt_at = $4,
+             claimed_by = '',
+             claim_expires_at = to_timestamp(0),
+             last_error = $5
+         WHERE tenant_id = $1
+           AND idempotency_key = $2
+           AND status = 'pending'
+           AND claimed_by = $3",
+    )
+    .bind(tenant_id)
+    .bind(idempotency_key)
+    .bind(worker_id)
+    .bind(next_attempt_at)
+    .bind(last_error)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Transition a claimed quota alert outbox row to `dead_letter` after exhausting retries
+/// or encountering a permanent delivery failure under `SET LOCAL app.tenant_id`.
+pub async fn pg_mark_quota_alert_dead_letter(
+    pool: &PgPool,
+    tenant_id: &str,
+    idempotency_key: &str,
+    worker_id: &str,
+    last_error: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(
+        "UPDATE billing_quota_alert_deliveries
+         SET status = 'dead_letter',
+             attempt_count = attempt_count + 1,
+             claimed_by = '',
+             claim_expires_at = to_timestamp(0),
+             last_error = $4
+         WHERE tenant_id = $1
+           AND idempotency_key = $2
+           AND status = 'pending'
+           AND claimed_by = $3",
+    )
+    .bind(tenant_id)
+    .bind(idempotency_key)
+    .bind(worker_id)
+    .bind(last_error)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Record all newly crossed quota alert deliveries for `tenant_id` in a single
-/// PostgreSQL RLS transaction.
+/// PostgreSQL RLS transaction as `pending` outbox rows.
 ///
 /// Returns a `Vec<bool>` aligned with `deliveries` where `true` indicates the delivery
 /// was newly recorded for `(tenant_id, cycle_key, threshold_percent)` and `false`
@@ -1730,6 +1928,18 @@ pub async fn pg_record_tenant_quota_alert_deliveries(
         .collect();
     let channels: Vec<&str> = deliveries.iter().map(|d| d.channel.as_str()).collect();
     let destinations: Vec<&str> = deliveries.iter().map(|d| d.destination.as_str()).collect();
+    let current_units: Vec<i64> = deliveries
+        .iter()
+        .map(|d| i64::try_from(d.current_units).unwrap_or(i64::MAX))
+        .collect();
+    let included_units: Vec<i64> = deliveries
+        .iter()
+        .map(|d| i64::try_from(d.included_units).unwrap_or(i64::MAX))
+        .collect();
+    let usage_percents: Vec<i32> = deliveries
+        .iter()
+        .map(|d| i32::try_from(d.usage_percent).unwrap_or(i32::MAX))
+        .collect();
 
     let mut tx = pool.begin().await?;
     sqlx::query(SQL_SET_LOCAL_TENANT)
@@ -1739,11 +1949,18 @@ pub async fn pg_record_tenant_quota_alert_deliveries(
 
     let inserted_rows = sqlx::query(
         "INSERT INTO billing_quota_alert_deliveries (
-             idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination
+             idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination,
+             status, attempt_count, next_attempt_at, current_units, included_units, usage_percent
          )
-         SELECT v.idempotency_key, $1, $2, v.threshold_percent, v.channel, v.destination
-         FROM UNNEST($3::text[], $4::smallint[], $5::text[], $6::text[])
-              AS v(idempotency_key, threshold_percent, channel, destination)
+         SELECT v.idempotency_key, $1, $2, v.threshold_percent, v.channel, v.destination,
+                'pending', 0, clock_timestamp(), v.current_units, v.included_units, v.usage_percent
+         FROM UNNEST(
+             $3::text[], $4::smallint[], $5::text[], $6::text[],
+             $7::bigint[], $8::bigint[], $9::integer[]
+         ) AS v(
+             idempotency_key, threshold_percent, channel, destination,
+             current_units, included_units, usage_percent
+         )
          ON CONFLICT DO NOTHING
          RETURNING idempotency_key, threshold_percent",
     )
@@ -1753,6 +1970,9 @@ pub async fn pg_record_tenant_quota_alert_deliveries(
     .bind(&thresholds)
     .bind(&channels)
     .bind(&destinations)
+    .bind(&current_units)
+    .bind(&included_units)
+    .bind(&usage_percents)
     .fetch_all(&mut *tx)
     .await?;
 

@@ -935,6 +935,9 @@ impl QuotaAlertEvaluator {
                             channel: rule.channel.clone(),
                             destination: rule.destination.clone(),
                             idempotency_key: key.clone(),
+                            current_units,
+                            included_units,
+                            usage_percent,
                         })
                         .collect();
 
