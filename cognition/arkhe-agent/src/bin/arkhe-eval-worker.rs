@@ -3,6 +3,7 @@
 //! causal validity or AGI capability beyond measured benchmark scores.
 //! External model capabilities are reported separately from Arkhe Rust verifier guarantees.
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{

@@ -39,6 +39,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           enable-sccache: "true"
+      - name: Enforce -D unused-must-use for arkhe-runtime and arkhe-agent ACAL results
+        env:
+          RUSTFLAGS: "-D warnings -D unused-must-use"
+        run: |
+          cargo check --locked --all-targets -p arkhe-runtime -p arkhe-agent
       - name: Compile cognition, runtime, kernel, and safety-daemon test targets (--locked --no-run)
         run: |
           cargo test --locked --no-run \
