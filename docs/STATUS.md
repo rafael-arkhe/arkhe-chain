@@ -146,7 +146,7 @@ governança de produção, validade factual de modelos e conformidade AGI não s
 | Builds de aplicações | PASS: builds Angular browser/server de `preflight` e `melodic-lab` |
 | Verificador WASM e MCP | PASS: build wasm32 + build do adaptador TypeScript realocado + 3 testes Node do verificador + 1 teste HTTP de health |
 | Testes recursivos Node | PASS: todos os quatro pacotes executaram testes; seis casos no total |
-| Conformidade de cognição real | PASS: seis módulos determinísticos conectados ao `arkhe-runtime` (`/v1/cognition/{simulate,plan,shadow-rsi,rag/ground}`), stubs BLAKE3 removidos e casos de rejeição do `ContainmentGate` |
+| Conformidade de cognição real | PASS: seis módulos determinísticos conectados ao `arkhe-runtime` sob `ARKHE_COGNITION_HTTP_MODE=enabled` (facade fail-closed `CognitiveHttpSurface` para `/v1/cognition/{simulate,plan,shadow-rsi,rag/ground}` e `/v1/calibration/*`, com autenticação HMAC delegada `v1.*`), stubs BLAKE3 removidos e casos de rejeição do `ContainmentGate` |
 | Identidade WorkIntent / WER | READY: `AKG-CBOR-v1`, 17 vetores Python independentes verificados por Rust |
 | Persistência PostgreSQL | PASS: oito migrações reais `arkhe-sql` rastreadas pelo SQLx |
 | Suíte de segurança SQL | PASS: 13 gates, `FORCE RLS` em todas as nove tabelas multi-tenant |
@@ -156,10 +156,10 @@ governança de produção, validade factual de modelos e conformidade AGI não s
 | Papel de BD do runtime | Login restrito; runtime recusa credenciais de superuser/RLS-bypass/admin |
 | WorkerExecutionRecord | Identidade canônica validada; `WorkerExecutionRecord`s persistidos pelo orquestrador cognitivo determinístico com contenção fail-closed |
 | ContainmentGate | Política de desenvolvimento; todas as intenções protegidas rejeitadas pelo serviço ativo sem evidência admitida |
-| Memória | RECUPERAÇÃO DETERMINÍSTICA INTEGRADA AO RUNTIME (`arkhe-rag::ground_retrieved` + índice BM25 com isolamento estrito por tenant em `/v1/cognition/rag/ground`; validade factual semântica externa permanece fora de escopo) |
-| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | MOTORES DETERMINÍSTICOS RUST CONECTADOS AO RUNTIME (`DeterministicCognitiveOrchestrator` sobre `simulator.rs`, `dream_rsi.rs`, `self_model.rs`, `planner.rs`, `verified_plan.rs`, `arkhe-rag`, `arkhe-perception`; suíte `cognition-bench/v2` via `arkhe-eval-worker --benchmark` verificada por BLAKE3; sem autoridade de execução — ADR-001) |
-| Eficácia Dream-RSI | AVALIAÇÃO SOMBRA OFFLINE VERIFICADA E EXPOSTA NO RUNTIME (`dream_rsi.rs` em `/v1/cognition/shadow-rsi` com atestações Ed25519 e validação de rollback sobre `EvidenceReader`; eficácia geral em produção permanece não demonstrada) |
-| Validade do modelo causal de mundo | SIMULADOR CAUSAL ESTRUTURAL DETERMINÍSTICO COM CALIBRAÇÃO EMPÍRICA (`simulator.rs` em `/v1/cognition/simulate` derivando confiança/incerteza de coortes `arkhe-metacognition` ou retornando `InsufficientHistory` abaixo de 20 amostras; validade causal em mundo aberto permanece não demonstrada) |
+| Memória | RECUPERAÇÃO DETERMINÍSTICA INTEGRADA AO RUNTIME (`arkhe-rag::ground_retrieved` + índice BM25 com isolamento estrito por tenant em `/v1/cognition/rag/ground`, exposta quando `ARKHE_COGNITION_HTTP_MODE=enabled` no `arkhe-runtime`; validade factual semântica externa permanece fora de escopo) |
+| Percepção/RAG/Metacognição/Mundo/Aprendizado/Agente | MOTORES DETERMINÍSTICOS RUST CONECTADOS AO RUNTIME (`DeterministicCognitiveOrchestrator` sobre `simulator.rs`, `dream_rsi.rs`, `self_model.rs`, `planner.rs`, `verified_plan.rs`, `arkhe-rag`, `arkhe-perception` expostos em `/v1/cognition/*` e `/v1/calibration/*` somente com `ARKHE_COGNITION_HTTP_MODE=enabled` em modo fail-closed; suíte `cognition-bench/v2` via `arkhe-eval-worker --benchmark` verificada por BLAKE3; sem autoridade de execução — ADR-001) |
+| Eficácia Dream-RSI | AVALIAÇÃO SOMBRA OFFLINE VERIFICADA E CONDICIONADA A RUNTIME (`dream_rsi.rs` em `/v1/cognition/shadow-rsi` ativada via `ARKHE_COGNITION_HTTP_MODE=enabled` com atestações Ed25519, propagação metacognitiva e validação de rollback sobre `EvidenceReader`; eficácia geral em produção permanece não demonstrada) |
+| Validade do modelo causal de mundo | SIMULADOR CAUSAL ESTRUTURAL DETERMINÍSTICO COM CALIBRAÇÃO EMPÍRICA (`simulator.rs` em `/v1/cognition/simulate` ativado via `ARKHE_COGNITION_HTTP_MODE=enabled` derivando confiança/incerteza de coortes `arkhe-metacognition` via `/v1/calibration/*` ou retornando `InsufficientHistory` abaixo de 20 amostras; validade causal em mundo aberto permanece não demonstrada) |
 | Alegação de AGI | PENDENTE / NÃO DEMONSTRADA |
 
 ## Validação executada
