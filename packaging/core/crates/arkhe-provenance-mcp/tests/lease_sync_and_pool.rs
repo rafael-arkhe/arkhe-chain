@@ -1712,3 +1712,199 @@ async fn operator_global_revocation_persists_across_restart() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL (set ARKHE_ADMIN_DATABASE_URL or DATABASE_URL for clean DB bootstrap)"]
+async fn connect_if_configured_bootstraps_revocations_on_clean_db() {
+    use arkhe_platform::RevocationSyncBackend;
+    use sqlx::Row;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn replace_db_name_in_url(url: &str, new_db: &str) -> String {
+        let (base, query) = match url.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (url, None),
+        };
+        let prefix = match base.rfind('/') {
+            Some(idx) => &base[..=idx],
+            None => panic!("invalid PostgreSQL URL without database path: {url}"),
+        };
+        match query {
+            Some(q) => format!("{prefix}{new_db}?{q}"),
+            None => format!("{prefix}{new_db}"),
+        }
+    }
+
+    // 1. If running in the cloud-billing CI matrix with a least-privilege role
+    //    (arkhe_cloud_billing_app), verify connect_if_configured() skips DDL when
+    //    arkhe_list_active_revoked_tokens() is already present and hydrates cleanly.
+    if let Ok(cloud_url) = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL") {
+        let cloud_url = cloud_url.trim().to_string();
+        if !cloud_url.is_empty() {
+            let _guard = EnvVarGuard::set("DATABASE_URL", &cloud_url);
+            let cloud_pool = arkhe_provenance_mcp::connect_if_configured()
+                .await
+                .expect("connect_if_configured must succeed for least-privilege cloud role")
+                .expect("DATABASE_URL is configured");
+            let cloud_rev = arkhe_platform::RevocationList::new();
+            arkhe_provenance_mcp::hydrate_revocations_from_db(&cloud_pool, &cloud_rev)
+                .await
+                .expect("hydrate_revocations_from_db must succeed for least-privilege cloud role");
+            cloud_pool.close().await;
+        }
+    }
+
+    // 2. Provision or connect to a clean PostgreSQL database without cloud migrations.
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let mut temp_db: Option<(sqlx::PgPool, String)> = None;
+    let clean_url = if let Ok(admin_url) = std::env::var("ARKHE_ADMIN_DATABASE_URL") {
+        let admin_url = admin_url.trim().to_string();
+        let admin_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&admin_url)
+            .await
+            .expect("connect to ARKHE_ADMIN_DATABASE_URL");
+        let db_name = format!("arkhe_clean_bootstrap_{suffix}");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{db_name}\""
+        )))
+        .execute(&admin_pool)
+        .await
+        .expect("create clean temporary PostgreSQL database");
+        let clean = replace_db_name_in_url(&admin_url, &db_name);
+        temp_db = Some((admin_pool, db_name));
+        clean
+    } else {
+        std::env::var("ARKHE_TEST_CLEAN_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .expect("ARKHE_ADMIN_DATABASE_URL, ARKHE_TEST_CLEAN_DATABASE_URL, or DATABASE_URL must be set")
+            .trim()
+            .to_string()
+    };
+
+    // Bootstrap clean DB via connect_if_configured().
+    let _guard = EnvVarGuard::set("DATABASE_URL", &clean_url);
+    let pool = arkhe_provenance_mcp::connect_if_configured()
+        .await
+        .expect("connect_if_configured must bootstrap clean DB")
+        .expect("DATABASE_URL is configured");
+
+    // Verify revocation function and table schema were created.
+    let fn_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM pg_proc p \
+            WHERE p.proname = 'arkhe_list_active_revoked_tokens' \
+              AND pg_function_is_visible(p.oid) \
+              AND p.pronargs = 0 \
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query pg_proc for arkhe_list_active_revoked_tokens");
+    assert!(fn_exists, "arkhe_list_active_revoked_tokens() must exist");
+
+    let idx_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM pg_indexes \
+            WHERE tablename = 'revoked_tokens' \
+              AND indexname = 'idx_revoked_tokens_expires' \
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query pg_indexes for idx_revoked_tokens_expires");
+    assert!(idx_exists, "idx_revoked_tokens_expires must exist");
+
+    // Verify idempotency on a second connect_if_configured() call.
+    let pool2 = arkhe_provenance_mcp::connect_if_configured()
+        .await
+        .expect("second connect_if_configured must be idempotent")
+        .expect("DATABASE_URL is configured");
+
+    // Verify fail-closed hydration succeeds on clean DB.
+    let revocations = arkhe_platform::RevocationList::new();
+    let initial_count = arkhe_provenance_mcp::hydrate_revocations_from_db(&pool, &revocations)
+        .await
+        .expect("hydrate_revocations_from_db must succeed on clean bootstrapped DB");
+    assert_eq!(initial_count, 0);
+
+    // Verify persisting and re-hydrating tenant-scoped and global permanent revocations.
+    let now = Utc::now().timestamp();
+    let backend = arkhe_provenance_mcp::PgRevocationBackend::new(pool.clone());
+    let scoped = arkhe_platform::RevocationEntry {
+        tenant_id: format!("tenant-clean-{suffix}"),
+        token_id: format!("tok-scoped-{suffix}"),
+        expires_at: now + 3600,
+        is_global: false,
+    };
+    let global_perm = arkhe_platform::RevocationEntry {
+        tenant_id: format!("tenant-op-{suffix}"),
+        token_id: format!("tok-global-{suffix}"),
+        expires_at: 0,
+        is_global: true,
+    };
+    backend
+        .persist_revocation(&scoped)
+        .await
+        .expect("persist tenant-scoped revocation on bootstrapped DB");
+    backend
+        .persist_revocation(&global_perm)
+        .await
+        .expect("persist global permanent revocation on bootstrapped DB");
+
+    let hydrated_list = arkhe_platform::RevocationList::new();
+    let hydrated_count = arkhe_provenance_mcp::hydrate_revocations_from_db(&pool2, &hydrated_list)
+        .await
+        .expect("re-hydrate revocations after persist");
+    assert_eq!(hydrated_count, 2);
+    assert!(hydrated_list.is_revoked_for_tenant(&scoped.tenant_id, &scoped.token_id, now));
+    assert!(!hydrated_list.is_revoked_for_tenant("other-tenant", &scoped.token_id, now));
+    assert!(hydrated_list.is_revoked_for_tenant("any-tenant", &global_perm.token_id, now + 999999));
+
+    // Verify on-prem provenance_observations schema remains compatible with record().
+    let obs_row = sqlx::query(
+        "INSERT INTO provenance_observations (receipt_id, receipt_kind, overall, receipt_sha256) \
+         VALUES ($1, $2, $3, $4) RETURNING receipt_id",
+    )
+    .bind("rcpt-clean-1")
+    .bind("admission")
+    .bind("PASS")
+    .bind("0000000000000000000000000000000000000000000000000000000000000000")
+    .fetch_one(&pool)
+    .await
+    .expect("insert into provenance_observations on clean DB");
+    assert_eq!(obs_row.get::<String, _>("receipt_id"), "rcpt-clean-1");
+
+    pool2.close().await;
+    pool.close().await;
+
+    if let Some((admin_pool, db_name)) = temp_db {
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{db_name}\" WITH (FORCE)"
+        )))
+        .execute(&admin_pool)
+        .await;
+        admin_pool.close().await;
+    }
+}

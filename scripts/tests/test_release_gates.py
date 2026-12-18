@@ -429,6 +429,61 @@ class ReleaseGatesTests(unittest.TestCase):
             _, errors_after = rg.run_all_checks(repo)
             self.assertEqual(errors_after, [], msg=errors_after)
 
+    def test_arkhe_verify_release_sbom_and_compose_context(self) -> None:
+        workflow_path = ROOT / rg.ARKHE_VERIFY_RELEASE_WORKFLOW_REL
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        sbom_match = re.search(
+            r"bash\s+scripts/generate-sbom\.sh\s+\\\n"
+            r"\s+(\S+)\s+\\\n"
+            r"\s+(?:\"[^\"]+\"|\S+)\s+\\\n"
+            r"\s+(\S+)",
+            workflow_text,
+        )
+        self.assertIsNotNone(
+            sbom_match,
+            msg="expected bash scripts/generate-sbom.sh invocation in arkhe-verify-release.yml",
+        )
+        assert sbom_match is not None
+        project_dir = sbom_match.group(2).strip("\"'")
+        self.assertEqual(
+            project_dir,
+            ".",
+            msg=(
+                "arkhe-verify-release.yml must pass root workspace '.' as PROJECT_DIR to "
+                f"scripts/generate-sbom.sh, got {project_dir!r}"
+            ),
+        )
+        self.assertTrue(
+            (ROOT / project_dir / "Cargo.toml").is_file(),
+            msg=f"PROJECT_DIR {project_dir!r} must contain Cargo.toml",
+        )
+
+        compose_path = ROOT / "packaging/core/deploy/compose.yaml"
+        compose_text = compose_path.read_text(encoding="utf-8")
+        build_match = re.search(
+            r"build:\s*\n\s+context:\s*(\S+)\s*\n\s+dockerfile:\s*(\S+)",
+            compose_text,
+        )
+        self.assertIsNotNone(
+            build_match,
+            msg="expected build.context and build.dockerfile in packaging/core/deploy/compose.yaml",
+        )
+        assert build_match is not None
+        context_rel = build_match.group(1).strip("\"'")
+        dockerfile_rel = build_match.group(2).strip("\"'")
+        self.assertEqual(context_rel, "../../..")
+        self.assertEqual(dockerfile_rel, "packaging/core/deploy/Dockerfile")
+        resolved_context = (compose_path.parent / context_rel).resolve()
+        self.assertEqual(resolved_context, ROOT.resolve())
+        self.assertTrue(
+            (resolved_context / "Cargo.toml").is_file(),
+            msg="resolved compose build.context must contain root Cargo.toml",
+        )
+        self.assertTrue(
+            (resolved_context / dockerfile_rel).is_file(),
+            msg="resolved compose build.dockerfile must exist under build.context",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
