@@ -265,12 +265,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         retention: retention_policy,
         dispatch: Some(dispatch_pipeline),
         cognition_bridge: Some(cognition_bridge),
-        acal_monitor: Arc::new(arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default()),
         formal_verifier: Some(formal_verifier),
         telemetry_verifying_key,
         domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state).merge(control_plane_routes);
 

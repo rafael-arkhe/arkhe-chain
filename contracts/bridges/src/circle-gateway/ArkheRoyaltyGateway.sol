@@ -36,6 +36,8 @@ interface ITokenMessenger {
 /// @notice Minimal Circle CCTP MessageTransmitter interface for attestation-verified minting.
 interface IMessageTransmitter {
     function receiveMessage(bytes calldata message, bytes calldata attestation) external returns (bool success);
+
+    function usedNonces(bytes32 sourceAndNonce) external view returns (uint256);
 }
 
 /// @title ArkheRoyaltyGateway (Circle CCTP)
@@ -286,8 +288,13 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         processedReceipts[receiptId] = true;
 
-        bool ok = messageTransmitter.receiveMessage(cctpMessage, attestation);
-        if (!ok) revert CctpMessageReceiveFailed();
+        // If a permissionless third party already delivered this CCTP V2 message on-chain,
+        // skip receiveMessage and record the verified inbound receipt idempotently.
+        bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
+        if (messageTransmitter.usedNonces(sourceAndNonce) == 0) {
+            bool ok = messageTransmitter.receiveMessage(cctpMessage, attestation);
+            if (!ok) revert CctpMessageReceiveFailed();
+        }
 
         inboundReceipts[receiptId] = InboundReceipt({
             receiptId: receiptId,

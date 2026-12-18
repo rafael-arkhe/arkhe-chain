@@ -18,6 +18,7 @@ use arkhe_verify_core::pipeline_receipt::{
     KIND_EXECUTION_RECEIPT, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
 };
 
+pub mod acal_monitor;
 pub mod ap2_role_connector;
 pub mod attestation_client;
 #[cfg(feature = "sqlite-dispatch")]
@@ -454,9 +455,9 @@ impl<R: PolicyResolver> Runtime<R> {
             let Some(bridge) = bridge else {
                 return Err(GovernedPipelineError::CognitionBridgeUnavailable);
             };
-            let monitor = crate::cognition_bridge::PersistentAcalMonitor::default();
+            let monitor = crate::acal_monitor::AcalMonitorService::new();
             let evaluation = self
-                .evaluate_cognitive_proposal_async(
+                .evaluate_cognitive_proposal_async_with_monitor(
                     bridge,
                     intent.clone(),
                     telemetry,

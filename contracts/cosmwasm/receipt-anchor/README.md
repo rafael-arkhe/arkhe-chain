@@ -176,3 +176,8 @@ junod tx wasm execute "$CONTRACT_ADDR" \
 ### 5. Premissa de Confiança da Ponte Cross-Chain Axelar
 - Para fluxos *cross-chain* que utilizam a ponte **Axelar**, a segurança do transporte entre cadeias depende explicitamente do conjunto de validadores da rede Axelar: até **50 validadores** (**48 ativos**), operando sob **votação quadrática** (*quadratic voting*, na qual o peso de voto de cada validador é igual à **raiz quadrada do *stake***) com limiar de consenso de **2/3** (*2/3 threshold*).
 - O **valor em risco no piloto é limitado em conformidade** com essa premissa de confiança (*value at risk* mantido estritamente acotado ao perfil de segurança desse conjunto de validadores e aos tetos operacionais do piloto).
+
+### 6. Fronteira Criptográfica Pós-Quântica (PQC) e Governança
+- **Verificação on-chain na Juno (`secp256k1_verify` + `PqHashStark`)**: o contrato `ReceiptAnchor` executa verificação criptográfica clássica on-chain via `deps.api.secp256k1_verify` (com normalização obrigatória low-`s`), complementada pela camada de provas pós-quânticas baseadas em hash `PqHashStark` no ecossistema Arkhe. Este contrato **não** promete verificação nativa de assinaturas PQC on-chain dentro do runtime CosmWasm atual.
+- **Trilha PQC canônica de chaves de governança (`ML-DSA-65` e contingência `SLH-DSA`)**: a governança e a proveniência off-chain dos artefatos e recibos Arkhe seguem a trilha pós-quântica canônica baseada em **ML-DSA-65** (FIPS 204), com **SLH-DSA** (FIPS 205) como trilha de contingência baseada em hash.
+

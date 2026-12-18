@@ -11,8 +11,8 @@ pub mod invariant_gate;
 
 pub use acal::{
     AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc,
-    AcalLesionMode, AcalProcessObservationIpc, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
-    AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION,
+    AcalLesionMode, AcalProcessObservationIpc, AcalProvenance, AcalSchemaError, AcalSelfReportIpc,
+    AcalTauLabel, AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION,
 };
 pub use arkhe_agi_lean_bridge::{
     default_library_path, AgiBridgeError, AgiCausalInterventionMetrics,

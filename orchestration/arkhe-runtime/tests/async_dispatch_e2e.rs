@@ -358,12 +358,12 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
             enqueue.clone(),
         ))),
         cognition_bridge: None,
-        acal_monitor: Arc::new(arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default()),
         formal_verifier: Some(Arc::new(AllowTestFormalVerifier)),
         telemetry_verifying_key: Some(telem_sk.verifying_key()),
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state.clone());
     let telem_attestation = SignedHostTelemetryBundle::sign(

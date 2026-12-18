@@ -10,9 +10,16 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
-from typing import Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
-ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v1"
+ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
+ACAL_PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
+ACAL_PROVENANCE_HARDWARE_ATTESTED = "hardware_attested"
+ACAL_PROVENANCE_VALUES = (
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+)
+IN_MEMORY_ALLOWED_TAU_VALUES = ("DERIVADO", "HIPÓTESE")
 TAU_STATUS_VALUES = (
     "CONFIRMADO",
     "REPORTADO",
@@ -79,6 +86,8 @@ class AcalBroadcastEventPayload(TypedDict):
 
 class AcalTelemetryPayload(TypedDict):
     schema_version: str
+    provenance: str
+    attestation_digest: NotRequired[str]
     tau_status: str
     modeling_scope: str
     observation: AcalProcessObservationPayload
@@ -96,7 +105,13 @@ class AblatableAcalSelfModel(Protocol):
 
     def metacognitive_self_report(self) -> AcalSelfReportPayload: ...
 
-    def export_acal_telemetry(self, *, tau_status: str = "DERIVADO") -> AcalTelemetryPayload: ...
+    def export_acal_telemetry(
+        self,
+        *,
+        tau_status: str = "DERIVADO",
+        provenance: str = ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+        attestation_digest: str | None = None,
+    ) -> AcalTelemetryPayload: ...
 
     def lesion_metacognition(self) -> dict: ...
 
@@ -366,7 +381,7 @@ class SelfModel:
             "focus_transitions_tracked": self.focus_transitions_tracked,
             "observation": copy.deepcopy(observation),
             "self_report": self_report,
-            "acal_telemetry": self.export_acal_telemetry(tau_status="DERIVADO"),
+            "acal_telemetry": self.export_acal_telemetry(),
         }
 
     def metacognitive_self_report(self) -> AcalSelfReportPayload:
@@ -386,13 +401,32 @@ class SelfModel:
             "reported_dwell_steps": self.focus_dwell_steps,
         }
 
-    def export_acal_telemetry(self, *, tau_status: str = "DERIVADO") -> AcalTelemetryPayload:
+    def export_acal_telemetry(
+        self,
+        *,
+        tau_status: str = "DERIVADO",
+        provenance: str = ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+        attestation_digest: str | None = None,
+    ) -> AcalTelemetryPayload:
         if tau_status not in TAU_STATUS_VALUES:
             raise ValueError(f"invalid tau_status: {tau_status!r}")
-        if tau_status == "CONFIRMADO":
+        if provenance not in ACAL_PROVENANCE_VALUES:
+            raise ValueError(f"invalid provenance: {provenance!r}")
+        if (
+            provenance == ACAL_PROVENANCE_IN_MEMORY_SIMULATION
+            and tau_status not in IN_MEMORY_ALLOWED_TAU_VALUES
+        ):
             raise ValueError(
-                "tau_status='CONFIRMADO' é proibido para telemetria simulada em memória sem atestação de hardware"
+                f"tau_status={tau_status!r} não é permitido para provenance="
+                f"{provenance!r}; simulação em memória aceita apenas DERIVADO ou HIPÓTESE"
             )
+        cleaned_digest: str | None = None
+        if provenance == ACAL_PROVENANCE_HARDWARE_ATTESTED:
+            if not isinstance(attestation_digest, str) or not attestation_digest.strip():
+                raise ValueError(
+                    "provenance='hardware_attested' exige attestation_digest não vazio"
+                )
+            cleaned_digest = attestation_digest.strip()
         if self._last_observation is None or self._last_broadcast_event is None:
             fallback_id = hashlib.sha256(b"uninitialized").hexdigest()
             observation: AcalProcessObservationPayload = {
@@ -425,8 +459,9 @@ class SelfModel:
             observation = copy.deepcopy(self._last_observation)
             broadcast_event = copy.deepcopy(self._last_broadcast_event)
 
-        return {
+        payload: AcalTelemetryPayload = {
             "schema_version": ACAL_IPC_SCHEMA_VERSION,
+            "provenance": provenance,
             "tau_status": tau_status,
             "modeling_scope": self.modeling_scope,
             "observation": observation,
@@ -435,6 +470,9 @@ class SelfModel:
             "focus_dwell_steps": self.focus_dwell_steps,
             "focus_transitions_tracked": self.focus_transitions_tracked,
         }
+        if cleaned_digest is not None:
+            payload["attestation_digest"] = cleaned_digest
+        return payload
 
     def lesion_metacognition(self) -> dict:
         previous = self.metacognition_active

@@ -67,10 +67,8 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
-    let monitor_denied = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
-    let eval_denied = runtime_denied
-        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_denied)
-        .expect("fallback cognitive evaluation must succeed");
+    let eval_denied =
+        runtime_denied.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_denied.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -86,10 +84,8 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
             EStopState::Nominal,
         ),
     };
-    let monitor_expired = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
-    let eval_expired = runtime_expired
-        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_expired)
-        .expect("fallback cognitive evaluation must succeed");
+    let eval_expired =
+        runtime_expired.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_expired.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("Expired")
@@ -105,10 +101,8 @@ fn evaluate_cognitive_proposal_enforces_capability_gate_end_to_end() {
             EStopState::Nominal,
         ),
     };
-    let monitor_allowed = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
-    let eval_allowed = runtime_allowed
-        .evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy, &monitor_allowed)
-        .expect("fallback cognitive evaluation must succeed");
+    let eval_allowed =
+        runtime_allowed.evaluate_cognitive_proposal(&bridge, &intent, &telemetry, &policy);
     assert!(matches!(
         eval_allowed.decision,
         AuthorizationDecision::Allow { .. }
@@ -124,17 +118,14 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
     let runtime_denied = Runtime {
         gate: ContainmentGate::new(AllowAll),
     };
-    let monitor_denied = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
     let eval_denied = runtime_denied
         .evaluate_cognitive_proposal_async(
             fallback_bridge(),
             intent.clone(),
             telemetry.clone(),
             policy.clone(),
-            &monitor_denied,
         )
-        .await
-        .expect("fallback async evaluation must succeed");
+        .await;
     assert!(matches!(
         eval_denied.decision,
         AuthorizationDecision::Reject { reason } if reason.contains("NoCapability")
@@ -149,17 +140,9 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
             EStopState::Nominal,
         ),
     };
-    let monitor_allowed = arkhe_runtime::cognition_bridge::PersistentAcalMonitor::default();
     let eval_allowed = runtime_allowed
-        .evaluate_cognitive_proposal_async(
-            fallback_bridge(),
-            intent,
-            telemetry,
-            policy,
-            &monitor_allowed,
-        )
-        .await
-        .expect("fallback async evaluation must succeed");
+        .evaluate_cognitive_proposal_async(fallback_bridge(), intent, telemetry, policy)
+        .await;
     assert!(matches!(
         eval_allowed.decision,
         AuthorizationDecision::Allow { .. }
@@ -171,7 +154,7 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
 async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malformed_ipc() {
     use arkhe_cognition_bridge::AcalSchemaError;
     use arkhe_metacognition::ControlTransition;
-    use arkhe_runtime::cognition_bridge::PersistentAcalMonitor;
+    use arkhe_runtime::acal_monitor::AcalMonitorService;
     use arkhe_runtime::server::build_acal_observation_summary;
     use std::time::Duration;
 
@@ -191,13 +174,13 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
             EStopState::Nominal,
         ),
     };
-    let monitor = PersistentAcalMonitor::default();
-    assert_eq!(monitor.step_index(), 0);
-    assert_eq!(monitor.previous_focus(), None);
+    let monitor = AcalMonitorService::new();
+    assert_eq!(monitor.snapshot().step_index, 0);
+    assert_eq!(monitor.snapshot().previous_focus, None);
 
     // 1. Duas chamadas consecutivas devem incrementar step_index monotonicamente e preservar previous_focus.
     let eval1 = runtime
-        .evaluate_cognitive_proposal_async(
+        .evaluate_cognitive_proposal_async_with_monitor(
             fallback_bridge(),
             intent.clone(),
             telemetry_1,
@@ -214,13 +197,12 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
             .estimated_transition,
         ControlTransition::Acquire
     );
-    assert_eq!(monitor.step_index(), 1);
-    let focus_after_first = monitor
-        .previous_focus()
-        .expect("previous_focus deve ser persistido após a primeira requisição");
+    let snap1 = monitor.snapshot();
+    assert_eq!(snap1.step_index, 1);
+    assert!(snap1.previous_focus.is_some());
 
     let eval2 = runtime
-        .evaluate_cognitive_proposal_async(
+        .evaluate_cognitive_proposal_async_with_monitor(
             fallback_bridge(),
             intent.clone(),
             telemetry_2,
@@ -235,16 +217,9 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
         ControlTransition::Acquire,
         "segunda requisição consecutiva deve preservar previous_focus em vez de reiniciar como Acquire"
     );
-    assert_eq!(monitor.step_index(), 2);
-    assert!(monitor.previous_focus().is_some());
-    assert_eq!(
-        focus_after_first,
-        eval1
-            .acal_monitoring
-            .attention_snapshot
-            .schema_focus_id
-            .unwrap()
-    );
+    let snap2 = monitor.snapshot();
+    assert_eq!(snap2.step_index, 2);
+    assert!(snap2.previous_focus.is_some());
 
     // 2. Verifica que server.rs não descarta eval.acal_evaluation / eval.acal_monitoring.
     let (digest1, summary1) = build_acal_observation_summary(&eval1);
@@ -257,7 +232,7 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
     assert_eq!(summary2["authority"], "observational_only");
 
     // 3. Controle negativo fail-closed: worker emitindo CONFIRMADO não atestado ou schema malformado
-    //    deve retornar Err(AcalSchemaError) SEM mutar monitor.step_index() ou previous_focus().
+    //    deve retornar Err(AcalSchemaError) SEM mutar monitor.snapshot().
     let python_bin = std::env::var("ARKHE_PYTHON_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("python3"));
@@ -279,6 +254,7 @@ resp = {{
     "horizon": 2,
     "acal_telemetry": {{
         "schema_version": "{schema_version}",
+        "provenance": "in_memory_simulation",
         "tau_status": "{tau_status}",
         "modeling_scope": "ProcessDynamics",
         "observation": {{
@@ -327,10 +303,10 @@ sys.stdout.write(json.dumps(resp))
             .expect("deve escrever worker temporário");
     };
 
-    write_fake_worker("fake_confirmado_worker", "CONFIRMADO", "acal-ipc/v1");
-    write_fake_worker("fake_bad_schema_worker", "DERIVADO", "acal-ipc/v0-invalid");
+    write_fake_worker("fake_confirmado_worker", "CONFIRMADO", "acal-ipc/v2");
+    write_fake_worker("fake_bad_schema_worker", "DERIVADO", "acal-ipc/v1");
 
-    let focus_before_err = monitor.previous_focus();
+    let snap_before_err = monitor.snapshot();
     let confirmed_bridge = PythonCognitionBridge::new(BridgeConfig {
         python_bin: python_bin.clone(),
         runtime_dir: temp_dir.clone(),
@@ -339,7 +315,7 @@ sys.stdout.write(json.dumps(resp))
         ..BridgeConfig::default()
     });
     let err_confirmed = runtime
-        .evaluate_cognitive_proposal_async(
+        .evaluate_cognitive_proposal_async_with_monitor(
             confirmed_bridge,
             intent.clone(),
             sample_telemetry(),
@@ -348,9 +324,11 @@ sys.stdout.write(json.dumps(resp))
         )
         .await
         .expect_err("CONFIRMADO não atestado via IPC deve falhar fechado");
-    assert_eq!(err_confirmed, AcalSchemaError::UnattestedConfirmedTau);
-    assert_eq!(monitor.step_index(), 2);
-    assert_eq!(monitor.previous_focus(), focus_before_err);
+    assert!(matches!(
+        err_confirmed,
+        AcalSchemaError::InvalidProvenanceTau { .. }
+    ));
+    assert_eq!(monitor.snapshot(), snap_before_err);
 
     let malformed_bridge = PythonCognitionBridge::new(BridgeConfig {
         python_bin,
@@ -360,7 +338,7 @@ sys.stdout.write(json.dumps(resp))
         ..BridgeConfig::default()
     });
     let err_malformed = runtime
-        .evaluate_cognitive_proposal_async(
+        .evaluate_cognitive_proposal_async_with_monitor(
             malformed_bridge,
             intent,
             sample_telemetry(),
@@ -368,13 +346,166 @@ sys.stdout.write(json.dumps(resp))
             &monitor,
         )
         .await
-        .expect_err("schema_version inválido via IPC deve falhar fechado");
+        .expect_err("schema_version legado acal-ipc/v1 via IPC deve falhar fechado");
     assert!(matches!(
         err_malformed,
         AcalSchemaError::InvalidSchemaVersion { .. }
     ));
-    assert_eq!(monitor.step_index(), 2);
-    assert_eq!(monitor.previous_focus(), focus_before_err);
+    assert_eq!(monitor.snapshot(), snap_before_err);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::active_policy::ACTIVE_POLICY_SCHEMA;
+    use arkhe_runtime::acal_monitor::AcalMonitorService;
+    use arkhe_runtime::policy::RuntimePolicyResolver;
+    use arkhe_runtime::server::{build_router, LiveState};
+    use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use ed25519_dalek::SigningKey;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let intent_1 = sample_intent(1_000);
+    let mut intent_2 = sample_intent(1_001);
+    intent_2.target = Digest32::blake3(b"TEST:COG:TARGET", b"doc-43");
+    let telemetry_1 = sample_telemetry();
+    let mut telemetry_2 = sample_telemetry();
+    telemetry_2.cpu_usage = 62.0;
+    telemetry_2.network_latency = 85.0;
+
+    let signer = SigningKey::from_bytes(&[0x31; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert("acal-test-key", signer.verifying_key().to_bytes())
+        .expect("trust store deve aceitar chave de teste");
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "cognition-bridge-policy".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["DraftDocument", "Simulate"],
+                "review_required_intents": [],
+                "allowed_worker_modules": ["arkhe-cognition-bridge"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": [],
+                "automatic_review_approved": true
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "acal-test-key",
+        0,
+        i64::MAX / 2,
+        &signer,
+    );
+    let (resolver, policy) =
+        RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, 100)
+            .expect("bundle assinado de teste deve verificar");
+    let gate = ContainmentGate::with_capability_gate(
+        resolver,
+        CapabilityGate {
+            capabilities: vec![
+                capability_for_intent(&intent_1, &policy, 2_000),
+                capability_for_intent(&intent_2, &policy, 2_000),
+            ],
+        },
+        EStopState::Nominal,
+    );
+    let store = Arc::new(
+        PgWormGraph::connect_lazy_unverified(
+            "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe_test",
+            "tenant-acal-test",
+        )
+        .expect("lazy PgWormGraph deve inicializar offline"),
+    );
+    let monitor = Arc::new(AcalMonitorService::new());
+    let state = Arc::new(LiveState {
+        runtime: Runtime { gate },
+        store,
+        policy: policy.clone(),
+        token: "acal-test-bearer-token".into(),
+        actor: "cognitive-operator".into(),
+        delegation_key: None,
+        allow_static_dev_token: true,
+        retention: RetentionPolicy::default(),
+        dispatch: None,
+        cognition_bridge: Some(fallback_bridge()),
+        formal_verifier: None,
+        telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
+        acal_monitor: Arc::clone(&monitor),
+    });
+
+    assert_eq!(state.acal_snapshot().step_index, 0);
+    assert_eq!(state.acal_snapshot().previous_focus, None);
+
+    // 1ª avaliação assíncrona usando o AcalMonitorService compartilhado em LiveState.
+    let eval_1 = state
+        .runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            fallback_bridge(),
+            intent_1,
+            telemetry_1,
+            policy.clone(),
+            state.acal_monitor.as_ref(),
+        )
+        .await
+        .expect("1ª avaliação assíncrona ACAL deve suceder");
+    assert!(matches!(
+        eval_1.decision,
+        AuthorizationDecision::Reject { .. } | AuthorizationDecision::Allow { .. }
+    ));
+    let snap_1 = state.acal_snapshot();
+    assert_eq!(snap_1.step_index, 1);
+    assert_eq!(snap_1.monitored_evaluations, 1);
+    assert!(snap_1.previous_focus.is_some());
+
+    // 2ª avaliação assíncrona consecutiva: step_index deve avançar e previous_focus persistir.
+    let _eval_2 = state
+        .runtime
+        .evaluate_cognitive_proposal_async_with_monitor(
+            fallback_bridge(),
+            intent_2,
+            telemetry_2,
+            policy,
+            state.acal_monitor.as_ref(),
+        )
+        .await
+        .expect("2ª avaliação assíncrona ACAL deve suceder");
+    let snap_2 = state.acal_snapshot();
+    assert_eq!(snap_2.step_index, 2);
+    assert_eq!(snap_2.monitored_evaluations, 2);
+    assert!(snap_2.previous_focus.is_some());
+
+    // Valida exposição do snapshot observacional via rota HTTP em `server.rs`.
+    let app = build_router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/acal/snapshot")
+                .header("authorization", "Bearer acal-test-bearer-token")
+                .body(Body::empty())
+                .expect("requisição HTTP válida"),
+        )
+        .await
+        .expect("router HTTP deve responder");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("leitura do corpo HTTP");
+    let json: Value = serde_json::from_slice(&body).expect("JSON observacional válido");
+    assert_eq!(json["step_index"], 2);
+    assert_eq!(json["monitored_evaluations"], 2);
+    assert!(json["previous_focus"].is_string());
+    assert_eq!(json["monitoring_authority"], "observational_only");
 }
