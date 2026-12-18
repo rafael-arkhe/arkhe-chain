@@ -57,3 +57,30 @@ pub fn package_license_zk(
         tee_receipt: None,
     }))
 }
+
+/// Empacota um recibo TEE SPDX (Intel TDX DCAP) em `ProofCarryingOutput` sem expor bytes brutos
+/// de `spdx_json` ou do artefato.
+pub fn package_license_tee(
+    receipt: TeeSpdxReceipt,
+    spec: &LicensePolicy,
+    policy_digest: Digest32,
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+) -> ProofCarryingOutput {
+    let output = LicenseOutput {
+        compatible: receipt.public_inputs.compatible,
+        sbom_digest: receipt.public_inputs.sbom_digest,
+        artifact_digest: receipt.public_inputs.artifact_digest,
+    };
+    ProofCarryingOutput::License(Box::new(LicenseProof {
+        checker: receipt.public_inputs.checker.clone(),
+        policy_digest,
+        spec_digest: spec.digest(),
+        intent_digest: intent.digest(),
+        worker_digest: worker.digest(),
+        input: None,
+        output,
+        zk_receipt: None,
+        tee_receipt: Some(receipt),
+    }))
+}
