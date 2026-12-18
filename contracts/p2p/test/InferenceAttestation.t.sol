@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
+import {ArkheZkVerifierAdapter} from "../ArkheZkVerifierAdapter.sol";
 import {Governance} from "../Governance.sol";
 import {InferenceAttestation} from "../InferenceAttestation.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
@@ -14,6 +15,7 @@ import {ZkTestHelper} from "./ZkTestHelper.sol";
  */
 contract InferenceAttestationTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
+    ArkheZkVerifierAdapter internal bftAdapter;
     Governance internal governance;
     InferenceAttestation internal registry;
 
@@ -37,8 +39,13 @@ contract InferenceAttestationTest is ZkTestHelper {
         zkmlVKey = _vkey("arkhe-zkml-v1");
 
         verifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
-        governance = new Governance(
+        bftAdapter = new ArkheZkVerifierAdapter(
             verifier,
+            keccak256("PROOF_SCHEME_BN254_GROTH16")
+        );
+        governance = new Governance(
+            bftAdapter,
+            keccak256("PROOF_SCHEME_BN254_GROTH16"),
             bftVKey,
             validatorSetHash,
             INITIAL_EPOCH,
