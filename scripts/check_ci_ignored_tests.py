@@ -82,11 +82,6 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
         "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
     ): "Full RISC Zero STARK proof generation in arkhe-spdx-prover is compute-intensive; not a PostgreSQL integration test",
     (
-        "arkhe-verify-core",
-        "lib",
-        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
-    ): "Full RISC Zero STARK proof generation is compute-intensive; not a PostgreSQL integration test",
-    (
         "omninode-service",
         "lib",
         "bench_concurrent_route_inference_and_chain_status",
@@ -119,6 +114,7 @@ def _read_package_name(cargo_toml: Path) -> str | None:
 WORKSPACE_MANIFESTS: tuple[Path, ...] = (
     Path("Cargo.toml"),
     Path("packaging/core/Cargo.toml"),
+    Path("prover/Cargo.toml"),
 )
 
 
@@ -153,6 +149,7 @@ def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
     crates: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
 
+    resolved_root = repo_root.resolve()
     for ws_rel in _discover_workspace_roots(repo_root):
         ws_manifest = repo_root / ws_rel / "Cargo.toml"
         if not ws_manifest.is_file():
@@ -165,7 +162,12 @@ def discover_workspace_crates(repo_root: Path = ROOT) -> list[tuple[str, Path]]:
         if not members:
             continue
         for member in members:
-            rel_path = (ws_rel / Path(member)) if ws_rel != Path(".") else Path(member)
+            raw_path = (ws_rel / Path(member)) if ws_rel != Path(".") else Path(member)
+            resolved_member = (repo_root / raw_path).resolve()
+            try:
+                rel_path = resolved_member.relative_to(resolved_root)
+            except ValueError:
+                rel_path = raw_path
             if rel_path in seen_paths:
                 continue
             seen_paths.add(rel_path)
