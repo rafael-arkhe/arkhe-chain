@@ -286,4 +286,62 @@ describe('ScriptViewerModal', () => {
     fixture.detectChanges();
     expect(writeText).toHaveBeenCalledWith(SAMPLE_PIPELINE_SCRIPT);
   });
+
+  it('updates role="status" live region on copyCode and jumpToFunction without moving focus', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const statusRegion = el.querySelector<HTMLElement>(
+      '[data-testid="script-viewer-status"][role="status"][aria-live="polite"]',
+    );
+    expect(statusRegion).toBeTruthy();
+
+    const copyBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Copiar Script'),
+    );
+    expect(copyBtn).toBeTruthy();
+    copyBtn!.focus();
+    expect(document.activeElement).toBe(copyBtn);
+
+    await fixture.componentInstance.copyCode();
+    fixture.detectChanges();
+
+    expect(statusRegion!.textContent).toContain('arkhe_melodic_pipeline.py');
+    expect(statusRegion!.textContent).toContain('copiado');
+    expect(document.activeElement).toBe(copyBtn);
+
+    const smithBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'smith_waterman()',
+    );
+    expect(smithBtn).toBeTruthy();
+    smithBtn!.focus();
+    expect(document.activeElement).toBe(smithBtn);
+
+    smithBtn!.click();
+    fixture.detectChanges();
+
+    expect(statusRegion!.textContent).toContain('smith_waterman');
+    expect(statusRegion!.textContent).toContain('14');
+    expect(document.activeElement).toBe(smithBtn);
+  });
 });

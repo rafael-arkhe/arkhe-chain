@@ -71,9 +71,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+      "abi_sha256": "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
       "file": "SafetyPlane.json",
-      "file_sha256": "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274"
+      "file_sha256": "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09"
     },
     "SeamS6AxiomaticCore": {
       "abi_sha256": "52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48",
