@@ -51,9 +51,7 @@
         "salesforce_crm_bridge",
         "windows_signed_release",
         "podman_runtime_containment",
-        "onprem_production_signoffs",
-        "windows_signed_release",
-        "podman_runtime_qualification"
+        "onprem_production_signoffs"
       ],
       "onprem_signoffs": {
         "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
@@ -69,9 +67,7 @@
           "salesforce_crm_bridge",
           "windows_signed_release",
           "podman_runtime_containment",
-          "onprem_production_signoffs",
-          "windows_signed_release",
-          "podman_runtime_qualification"
+          "onprem_production_signoffs"
         ]
       },
       "eligible": false,
