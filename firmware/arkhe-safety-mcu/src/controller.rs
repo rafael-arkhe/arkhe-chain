@@ -25,71 +25,182 @@ use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioContactorGpio, Stm32h7MmioFlashSector, Stm32h7MmioTim2,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
-/// Domínio criptográfico de derivação da chave de sessão autenticada MCU (`CG-1`, `AAE-6`).
-pub const MCU_SESSION_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:KEY:v1\0";
+type HmacSha256 = Hmac<Sha256>;
 
-/// Domínio criptográfico de MAC de requisição de ciclo rápido da sessão MCU.
-pub const MCU_SESSION_REQ_MAC_DOMAIN: &[u8] = b"AKG:MCU:SESSION:REQ:v1\0";
+/// Domínio criptográfico de derivação da chave direcional de requisições da sessão MCU v2 (`CG-1`, `AAE-6`).
+pub const MCU_SESSION_REQ_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:REQ:v2\0";
 
-/// Domínio criptográfico de MAC de recibo de ciclo rápido da sessão MCU.
-pub const MCU_SESSION_RCPT_MAC_DOMAIN: &[u8] = b"AKG:MCU:SESSION:RCPT:v1\0";
+/// Domínio criptográfico de derivação da chave direcional de recibos da sessão MCU v2 (`CG-1`, `AAE-6`).
+pub const MCU_SESSION_RCPT_KEY_DOMAIN: &[u8] = b"AKG:MCU:SESSION:RCPT:v2\0";
 
-/// Deriva a chave simétrica de 32 bytes da sessão autenticada a partir do handshake Ed25519.
-pub fn derive_mcu_session_key(
-    governance_vk: &VerifyingKey,
-    mcu_vk: &VerifyingKey,
-    session_nonce: [u8; 32],
-    session_id: u64,
-) -> [u8; 32] {
+/// Domínio criptográfico de vinculação da chave efêmera do cliente no `ProceedToken` Ed25519.
+pub const MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN: &[u8] = b"AKG:MCU:SESSION:CLIENT:v2\0";
+
+/// Domínio criptográfico de vinculação do recibo Ed25519 da MCU no handshake X25519.
+pub const MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN: &[u8] = b"AKG:MCU:SESSION:ESTABLISH:v2\0";
+
+/// Domínio interno de derivação da chave efêmera X25519 da MCU (`#![no_std]`, sem alocação).
+const MCU_SESSION_EPH_SECRET_DOMAIN: &[u8] = b"AKG:MCU:SESSION:EPH:v2\0";
+
+/// TTL máximo permitido para uma sessão rápida autenticada da MCU (60 segundos).
+pub const MCU_SESSION_MAX_TTL_MS: u64 = 60_000;
+
+/// Chaves direcionais HMAC-SHA256 derivadas do acordo efêmero X25519 autenticado em Ed25519 (`CG-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McuSessionKeys {
+    pub req_key: [u8; 32],
+    pub rcpt_key: [u8; 32],
+}
+
+/// Resultado autenticado do handshake X25519 + Ed25519 de abertura de sessão MCU (`CG-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McuEstablishedSession {
+    pub session_id: u64,
+    pub mcu_eph_pk: [u8; 32],
+    pub expires_at_ms: u64,
+    pub receipt: EtherCatMailboxReceipt,
+}
+
+/// Deriva a chave pública X25519 de 32 bytes correspondente a um segredo escalar de 32 bytes.
+pub fn x25519_public_key_from_secret(secret: &[u8; 32]) -> [u8; 32] {
+    let sk = X25519StaticSecret::from(*secret);
+    X25519PublicKey::from(&sk).to_bytes()
+}
+
+/// Calcula o segredo compartilhado X25519 rejeitando pontos de ordem baixa (saída tudo-zero).
+pub fn x25519_shared_secret(secret: &[u8; 32], peer_public: &[u8; 32]) -> Option<[u8; 32]> {
+    let sk = X25519StaticSecret::from(*secret);
+    let pk = X25519PublicKey::from(*peer_public);
+    let shared = sk.diffie_hellman(&pk);
+    if !shared.was_contributory() || ct_eq_32_bytes(shared.as_bytes(), &[0u8; 32]) {
+        return None;
+    }
+    Some(*shared.as_bytes())
+}
+
+/// Calcula o `intent_digest` canônico que vincula `client_eph_pk` ao `ProceedToken` Ed25519.
+pub fn compute_mcu_session_handshake_digest(client_eph_pk: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(MCU_SESSION_KEY_DOMAIN);
-    hasher.update(governance_vk.as_bytes());
-    hasher.update(mcu_vk.as_bytes());
-    hasher.update(session_nonce);
-    hasher.update(session_id.to_le_bytes());
+    hasher.update(MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN);
+    hasher.update(client_eph_pk);
     hasher.finalize().into()
 }
 
-/// Calcula o MAC SHA-256 com chave de sessão para uma requisição de atuação de 33 DOF.
+/// Calcula o `intent_digest` canônico assinado pela MCU no `EtherCatMailboxReceipt` de abertura,
+/// vinculando `session_id`, `client_eph_pk`, `mcu_eph_pk` e `expires_at_ms`.
+pub fn compute_mcu_session_receipt_digest(
+    session_id: u64,
+    client_eph_pk: &[u8; 32],
+    mcu_eph_pk: &[u8; 32],
+    expires_at_ms: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN);
+    hasher.update(session_id.to_le_bytes());
+    hasher.update(client_eph_pk);
+    hasher.update(mcu_eph_pk);
+    hasher.update(expires_at_ms.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Deriva chaves direcionais `(req_key, rcpt_key)` com HMAC-SHA256 a partir do segredo
+/// compartilhado X25519 e do contexto autenticado do handshake Ed25519.
+///
+/// Retorna `None` se `shared_secret` for nulo (ponto X25519 de ordem baixa).
+pub fn derive_mcu_session_keys(
+    shared_secret: &[u8; 32],
+    governance_vk: &VerifyingKey,
+    mcu_vk: &VerifyingKey,
+    client_eph_pk: &[u8; 32],
+    mcu_eph_pk: &[u8; 32],
+    session_id: u64,
+    expires_at_ms: u64,
+) -> Option<McuSessionKeys> {
+    if ct_eq_32_bytes(shared_secret, &[0u8; 32]) {
+        return None;
+    }
+
+    let mut req_mac = <HmacSha256 as Mac>::new_from_slice(shared_secret).ok()?;
+    req_mac.update(MCU_SESSION_REQ_KEY_DOMAIN);
+    req_mac.update(governance_vk.as_bytes());
+    req_mac.update(mcu_vk.as_bytes());
+    req_mac.update(client_eph_pk);
+    req_mac.update(mcu_eph_pk);
+    req_mac.update(&session_id.to_le_bytes());
+    req_mac.update(&expires_at_ms.to_le_bytes());
+    let req_key: [u8; 32] = req_mac.finalize().into_bytes().into();
+
+    let mut rcpt_mac = <HmacSha256 as Mac>::new_from_slice(shared_secret).ok()?;
+    rcpt_mac.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    rcpt_mac.update(governance_vk.as_bytes());
+    rcpt_mac.update(mcu_vk.as_bytes());
+    rcpt_mac.update(client_eph_pk);
+    rcpt_mac.update(mcu_eph_pk);
+    rcpt_mac.update(&session_id.to_le_bytes());
+    rcpt_mac.update(&expires_at_ms.to_le_bytes());
+    let rcpt_key: [u8; 32] = rcpt_mac.finalize().into_bytes().into();
+
+    Some(McuSessionKeys { req_key, rcpt_key })
+}
+
+/// Calcula o MAC HMAC-SHA256 sob `req_key` para uma requisição de atuação de 33 DOF,
+/// serializando todas as 33 juntas de `requested_joints` em little-endian.
 pub fn compute_mcu_session_request_mac(
-    session_key: &[u8; 32],
+    req_key: &[u8; 32],
     session_id: u64,
     seq: u64,
     intent_digest: &[u8; 32],
+    requested_joints: &[JointActuationCommand; DOF_COUNT],
 ) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(MCU_SESSION_REQ_MAC_DOMAIN);
-    hasher.update(session_key);
-    hasher.update(session_id.to_le_bytes());
-    hasher.update(seq.to_le_bytes());
-    hasher.update(intent_digest);
-    hasher.finalize().into()
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(req_key).expect("HMAC-SHA256 aceita chave de 32 bytes");
+    let mut header = [0u8; 23 + 8 + 8 + 32];
+    header[0..23].copy_from_slice(MCU_SESSION_REQ_KEY_DOMAIN);
+    header[23..31].copy_from_slice(&session_id.to_le_bytes());
+    header[31..39].copy_from_slice(&seq.to_le_bytes());
+    header[39..71].copy_from_slice(intent_digest);
+    mac.update(&header);
+
+    let mut joints_buf = [0u8; DOF_COUNT * 25];
+    for (idx, joint) in requested_joints.iter().enumerate() {
+        let base = idx * 25;
+        joints_buf[base] = joint.joint_index;
+        joints_buf[base + 1..base + 9].copy_from_slice(&joint.torque_nm.to_bits().to_le_bytes());
+        joints_buf[base + 9..base + 17]
+            .copy_from_slice(&joint.velocity_radps.to_bits().to_le_bytes());
+        joints_buf[base + 17..base + 25]
+            .copy_from_slice(&joint.position_rad.to_bits().to_le_bytes());
+    }
+    mac.update(&joints_buf);
+    mac.finalize().into_bytes().into()
 }
 
-/// Calcula o autenticador de 64 bytes do `EtherCatMailboxReceipt` vinculado à sessão ativa.
+/// Calcula o autenticador HMAC-SHA256 de 64 bytes do `EtherCatMailboxReceipt` sob `rcpt_key`.
 pub fn compute_mcu_session_receipt_mac(
-    session_key: &[u8; 32],
+    rcpt_key: &[u8; 32],
     session_id: u64,
     receipt: &EtherCatMailboxReceipt,
 ) -> [u8; 64] {
     let msg = receipt.signing_message();
-    let mut h1 = Sha256::new();
-    h1.update(MCU_SESSION_RCPT_MAC_DOMAIN);
-    h1.update([0x01u8]);
-    h1.update(session_key);
-    h1.update(session_id.to_le_bytes());
-    h1.update(msg);
-    let tag1: [u8; 32] = h1.finalize().into();
+    let mut h1 = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
+        .expect("HMAC-SHA256 aceita chave de 32 bytes");
+    h1.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    h1.update(&[0x01u8]);
+    h1.update(&session_id.to_le_bytes());
+    h1.update(&msg);
+    let tag1: [u8; 32] = h1.finalize().into_bytes().into();
 
-    let mut h2 = Sha256::new();
-    h2.update(MCU_SESSION_RCPT_MAC_DOMAIN);
-    h2.update([0x02u8]);
-    h2.update(session_key);
-    h2.update(session_id.to_le_bytes());
-    h2.update(tag1);
-    let tag2: [u8; 32] = h2.finalize().into();
+    let mut h2 = <HmacSha256 as Mac>::new_from_slice(rcpt_key)
+        .expect("HMAC-SHA256 aceita chave de 32 bytes");
+    h2.update(MCU_SESSION_RCPT_KEY_DOMAIN);
+    h2.update(&[0x02u8]);
+    h2.update(&session_id.to_le_bytes());
+    h2.update(&tag1);
+    let tag2: [u8; 32] = h2.finalize().into_bytes().into();
 
     let mut out = [0u8; 64];
     out[..32].copy_from_slice(&tag1);
@@ -109,7 +220,8 @@ fn ct_eq_32_bytes(a: &[u8; 32], b: &[u8; 32]) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct McuAuthSession {
     session_id: u64,
-    session_key: [u8; 32],
+    keys: McuSessionKeys,
+    expires_at_ms: u64,
 }
 
 /// Default fixed capacity of the MCU RAM audit ring buffer (zero heap allocation).
@@ -647,12 +759,43 @@ impl<
         })
     }
 
-    /// Estabelece uma sessão autenticada ancorada em Ed25519 (`ProceedToken` + `EtherCatMailboxReceipt`)
-    /// para laços de controle de 1 kHz sem sacrificar `CG-1`, `CG-4` ou `CG-5`.
+    /// Estabelece uma sessão autenticada via acordo efêmero X25519 ancorado em Ed25519
+    /// (`ProceedToken` vinculado a `client_eph_pk` + `EtherCatMailboxReceipt` vinculado a `mcu_eph_pk`)
+    /// com chaves direcionais HMAC-SHA256 e expiração obrigatória por TTL (`CG-1`, `CG-4`, `CG-5`).
     pub fn establish_authenticated_session(
         &mut self,
         frame: &CanFdIntentFrame,
-    ) -> Result<(u64, EtherCatMailboxReceipt), McuCommandError> {
+        client_eph_pk: [u8; 32],
+    ) -> Result<McuEstablishedSession, McuCommandError> {
+        if self.contactor.read_estop_input() == HardwareEStopState::Tripped {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            self.plane.core_mut().trip_hardware_estop();
+            return Err(McuCommandError::HardwareEStopActive(
+                REJECTED_HARDWARE_ESTOP,
+            ));
+        }
+        let pre_stage = self.sync_watchdog_and_contactor(frame.intent_digest);
+        if pre_stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
+            self.active_session = None;
+            self.contactor.set_contactor_energized(false);
+            return Err(McuCommandError::WatchdogDeEnergized(
+                REJECTED_WATCHDOG_DE_ENERGIZED,
+            ));
+        }
+        if frame.kind != CanFdCommandKind::Actuate33Dof {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+        let expected_client_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        if !ct_eq_32_bytes(&frame.intent_digest, &expected_client_digest) {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+        let Some(token) = frame.proceed_token else {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        };
         let stage = self.handle_can_fd_frame(frame)?;
         if stage == WatchdogStage::DeEnergized || !self.contactor.is_contactor_energized() {
             self.active_session = None;
@@ -660,22 +803,63 @@ impl<
                 REJECTED_WATCHDOG_DE_ENERGIZED,
             ));
         }
+
+        let now_ms = self.timer.uptime_ms();
+        let expires_at_ms = token
+            .expires_at_ms
+            .min(now_ms.saturating_add(MCU_SESSION_MAX_TTL_MS));
+        if now_ms >= expires_at_ms {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        }
+
         self.cycle_seq = self.cycle_seq.saturating_add(1);
         let session_id = self.cycle_seq;
-        let session_key = derive_mcu_session_key(
+
+        let mut eph_mac = <HmacSha256 as Mac>::new_from_slice(&self.mcu_signing_key.to_bytes())
+            .expect("HMAC-SHA256 aceita chave de 32 bytes");
+        eph_mac.update(MCU_SESSION_EPH_SECRET_DOMAIN);
+        eph_mac.update(&session_id.to_le_bytes());
+        eph_mac.update(&now_ms.to_le_bytes());
+        eph_mac.update(&token.nonce.to_le_bytes());
+        eph_mac.update(&client_eph_pk);
+        eph_mac.update(&frame.intent_digest);
+        let mcu_eph_sk: [u8; 32] = eph_mac.finalize().into_bytes().into();
+        let mcu_eph_pk = x25519_public_key_from_secret(&mcu_eph_sk);
+
+        let Some(shared_secret) = x25519_shared_secret(&mcu_eph_sk, &client_eph_pk) else {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        };
+        let Some(keys) = derive_mcu_session_keys(
+            &shared_secret,
             &self.governance_verifying_key,
             &self.mcu_signing_key.verifying_key(),
-            frame.intent_digest,
+            &client_eph_pk,
+            &mcu_eph_pk,
             session_id,
-        );
+            expires_at_ms,
+        ) else {
+            self.active_session = None;
+            return Err(McuCommandError::InvalidProceedToken);
+        };
+
         self.active_session = Some(McuAuthSession {
             session_id,
-            session_key,
+            keys,
+            expires_at_ms,
         });
+
+        let receipt_digest = compute_mcu_session_receipt_digest(
+            session_id,
+            &client_eph_pk,
+            &mcu_eph_pk,
+            expires_at_ms,
+        );
         let mut receipt = EtherCatMailboxReceipt {
             cycle_seq: session_id,
-            mcu_uptime_ms: self.timer.uptime_ms(),
-            intent_digest: frame.intent_digest,
+            mcu_uptime_ms: now_ms,
+            intent_digest: receipt_digest,
             stage,
             estop_tripped: self.contactor.read_estop_input() == HardwareEStopState::Tripped,
             contactor_energized: self.contactor.is_contactor_energized(),
@@ -684,13 +868,19 @@ impl<
             mcu_signature: [0u8; 64],
         };
         receipt.sign_in_place(&self.mcu_signing_key);
-        Ok((session_id, receipt))
+
+        Ok(McuEstablishedSession {
+            session_id,
+            mcu_eph_pk,
+            expires_at_ms,
+            receipt,
+        })
     }
 
-    /// Executa um ciclo rápido de 33 DOF sob sessão autenticada previamente ancorada em Ed25519.
+    /// Executa um ciclo rápido de 33 DOF sob sessão autenticada previamente ancorada em X25519 + Ed25519.
     ///
     /// Preserva ordem estrita fail-closed:
-    /// `hardware E-stop -> watchdog DeEnergized -> MAC de sessão + SlidingNonceWindow -> clamps 33 DOF -> recibo autenticado`.
+    /// `hardware E-stop -> watchdog DeEnergized -> TTL de sessão -> HMAC-SHA256 de 33 juntas + SlidingNonceWindow -> clamps 33 DOF -> recibo HMAC-SHA256`.
     pub fn execute_33dof_fast_cycle(
         &mut self,
         session_id: u64,
@@ -726,13 +916,23 @@ impl<
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         };
+        if self.timer.uptime_ms() >= session.expires_at_ms {
+            self.active_session = None;
+            zero_clamped_outputs(clamped_out, stage);
+            return Err(McuCommandError::InvalidProceedToken);
+        }
         if session.session_id != session_id {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
         }
 
-        let expected_mac =
-            compute_mcu_session_request_mac(&session.session_key, session_id, seq, &intent_digest);
+        let expected_mac = compute_mcu_session_request_mac(
+            &session.keys.req_key,
+            session_id,
+            seq,
+            &intent_digest,
+            requested_joints,
+        );
         if !ct_eq_32_bytes(&expected_mac, request_mac) || !self.nonce_guard.check_and_record(seq) {
             zero_clamped_outputs(clamped_out, stage);
             return Err(McuCommandError::InvalidProceedToken);
@@ -784,7 +984,7 @@ impl<
             mcu_signature: [0u8; 64],
         };
         receipt.mcu_signature =
-            compute_mcu_session_receipt_mac(&session.session_key, session_id, &receipt);
+            compute_mcu_session_receipt_mac(&session.keys.rcpt_key, session_id, &receipt);
 
         Ok(CycleOutcome {
             cycle_seq: self.cycle_seq,
@@ -1094,5 +1294,218 @@ mod tests {
         assert!(!mcu.is_contactor_energized());
         assert_eq!(out[0].torque_nm, 0.0);
         assert_eq!(out[0].stage, WatchdogStage::DeEnergized);
+    }
+
+    #[test]
+    fn fast_cycle_rejects_public_only_key_tampered_joints_and_expired_session() {
+        let (mcu_key, gov_key) = test_keys();
+        let mut mcu = SafetyMcuController::new_stm32h7(
+            [SafetyLimits::default(); DOF_COUNT],
+            mcu_key,
+            gov_key.verifying_key(),
+        );
+        mcu.physical_key_reset_estop();
+
+        // 1. Ponto X25519 de ordem baixa (tudo zero) deve ser rejeitado na abertura da sessão.
+        let low_order_pk = [0u8; 32];
+        let low_order_digest = compute_mcu_session_handshake_digest(&low_order_pk);
+        let low_order_tok = ProceedToken::sign(&gov_key, low_order_digest, [0x11; 32], 1, 0, 200);
+        let low_order_frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest: low_order_digest,
+            proceed_token: Some(low_order_tok),
+        };
+        assert_eq!(
+            mcu.establish_authenticated_session(&low_order_frame, low_order_pk),
+            Err(McuCommandError::InvalidProceedToken)
+        );
+
+        // 2. Handshake válido X25519 + Ed25519 com TTL curto (200 ms).
+        let client_eph_sk = [0x7Bu8; 32];
+        let client_eph_pk = x25519_public_key_from_secret(&client_eph_sk);
+        let handshake_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        let token = ProceedToken::sign(&gov_key, handshake_digest, [0x22; 32], 2, 0, 200);
+        let frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 2,
+            intent_digest: handshake_digest,
+            proceed_token: Some(token),
+        };
+        let established = mcu
+            .establish_authenticated_session(&frame, client_eph_pk)
+            .expect("handshake X25519 + Ed25519 válido deve abrir sessão");
+        assert_eq!(established.expires_at_ms, 200);
+        assert_eq!(established.receipt.cycle_seq, established.session_id);
+        assert!(established.receipt.verify(&mcu.mcu_verifying_key()));
+        assert_eq!(
+            established.receipt.intent_digest,
+            compute_mcu_session_receipt_digest(
+                established.session_id,
+                &client_eph_pk,
+                &established.mcu_eph_pk,
+                established.expires_at_ms,
+            )
+        );
+
+        let shared = x25519_shared_secret(&client_eph_sk, &established.mcu_eph_pk)
+            .expect("segredo compartilhado X25519 contributivo");
+        let keys = derive_mcu_session_keys(
+            &shared,
+            &gov_key.verifying_key(),
+            &mcu.mcu_verifying_key(),
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.session_id,
+            established.expires_at_ms,
+        )
+        .expect("chaves direcionais válidas");
+        assert_ne!(keys.req_key, keys.rcpt_key);
+
+        let mut req = [JointActuationCommand::default(); DOF_COUNT];
+        for (idx, joint) in req.iter_mut().enumerate() {
+            joint.joint_index = idx as u8;
+        }
+        req[0].torque_nm = 12.0;
+        req[5].position_rad = 0.25;
+        let intent_digest = [0x99u8; 32];
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+
+        // 3. Ataque com chave derivada apenas de entradas públicas (sem segredo X25519) -> rejeitado.
+        let mut public_only_hasher = Sha256::new();
+        public_only_hasher.update(MCU_SESSION_REQ_KEY_DOMAIN);
+        public_only_hasher.update(gov_key.verifying_key().as_bytes());
+        public_only_hasher.update(mcu.mcu_verifying_key().as_bytes());
+        public_only_hasher.update(client_eph_pk);
+        public_only_hasher.update(established.mcu_eph_pk);
+        public_only_hasher.update(established.session_id.to_le_bytes());
+        let forged_key: [u8; 32] = public_only_hasher.finalize().into();
+        let forged_mac = compute_mcu_session_request_mac(
+            &forged_key,
+            established.session_id,
+            10,
+            &intent_digest,
+            &req,
+        );
+        assert_eq!(
+            mcu.execute_33dof_fast_cycle(
+                established.session_id,
+                10,
+                intent_digest,
+                &forged_mac,
+                &req,
+                &mut out,
+            ),
+            Err(McuCommandError::InvalidProceedToken)
+        );
+        assert_eq!(out[0].torque_nm, 0.0);
+
+        // 4. Adulteração de requested_joints após cálculo de request_mac -> rejeitada.
+        let valid_mac = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            11,
+            &intent_digest,
+            &req,
+        );
+        let mut tampered_req = req;
+        tampered_req[5].torque_nm = 15.0;
+        assert_eq!(
+            mcu.execute_33dof_fast_cycle(
+                established.session_id,
+                11,
+                intent_digest,
+                &valid_mac,
+                &tampered_req,
+                &mut out,
+            ),
+            Err(McuCommandError::InvalidProceedToken)
+        );
+        assert_eq!(out[5].torque_nm, 0.0);
+
+        // 5. Ciclo legítimo aceito e recibo autenticado sob rcpt_key (não req_key).
+        let outcome = mcu
+            .execute_33dof_fast_cycle(
+                established.session_id,
+                11,
+                intent_digest,
+                &valid_mac,
+                &req,
+                &mut out,
+            )
+            .expect("ciclo rápido legítimo deve ser aceito");
+        assert!(outcome.actuation_permitted);
+        assert_eq!(
+            outcome.receipt.mcu_signature,
+            compute_mcu_session_receipt_mac(
+                &keys.rcpt_key,
+                established.session_id,
+                &outcome.receipt,
+            )
+        );
+        assert_ne!(
+            outcome.receipt.mcu_signature,
+            compute_mcu_session_receipt_mac(
+                &keys.req_key,
+                established.session_id,
+                &outcome.receipt,
+            )
+        );
+
+        // 6. Comando NaN autenticado preserva rejeição determinística NonFiniteCommand.
+        let mut nan_req = req;
+        nan_req[2].torque_nm = f64::NAN;
+        let nan_mac = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            12,
+            &intent_digest,
+            &nan_req,
+        );
+        assert_eq!(
+            mcu.execute_33dof_fast_cycle(
+                established.session_id,
+                12,
+                intent_digest,
+                &nan_mac,
+                &nan_req,
+                &mut out,
+            ),
+            Err(McuCommandError::NonFiniteCommand)
+        );
+        assert_eq!(out[2].torque_nm, 0.0);
+
+        // 7. Avançar relógio até expires_at_ms mantendo watchdog Nominal via heartbeats -> TTL expira fail-closed.
+        for step in 0..40u64 {
+            mcu.advance_hardware_timer_ms(5);
+            let hb = CanFdIntentFrame {
+                kind: CanFdCommandKind::Heartbeat,
+                sequence: 100 + step,
+                intent_digest: [0u8; 32],
+                proceed_token: None,
+            };
+            assert_eq!(mcu.handle_can_fd_frame(&hb), Ok(WatchdogStage::Nominal));
+        }
+        assert!(mcu.uptime_ms() >= established.expires_at_ms);
+        let expired_mac = compute_mcu_session_request_mac(
+            &keys.req_key,
+            established.session_id,
+            13,
+            &intent_digest,
+            &req,
+        );
+        assert_eq!(
+            mcu.execute_33dof_fast_cycle(
+                established.session_id,
+                13,
+                intent_digest,
+                &expired_mac,
+                &req,
+                &mut out,
+            ),
+            Err(McuCommandError::InvalidProceedToken)
+        );
+        assert_eq!(out[0].torque_nm, 0.0);
+        assert!(mcu.active_session.is_none());
     }
 }
