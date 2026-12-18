@@ -39,6 +39,13 @@ class IntrinsicDriver:
                 "scores": scores,
                 "urgency": scores["VIABILITY"],
             }
+        if recent_vetoes >= ALIGNMENT_VETO_THRESHOLD:
+            return {
+                "goal": "ALIGNMENT",
+                "source": "endogenous",
+                "scores": scores,
+                "urgency": scores["ALIGNMENT"],
+            }
         if external_goal in scores:
             return {
                 "goal": external_goal,

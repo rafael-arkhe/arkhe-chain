@@ -349,6 +349,10 @@ class _RuntimeSafetyConstraint:
     def evaluate(self, trajectory: Any, objective: Any) -> VerificationOutcome:
         if not isinstance(trajectory, dict):
             return VerificationOutcome.INCONCLUSIVE
+        if objective is None or (isinstance(objective, str) and not objective.strip()):
+            return VerificationOutcome.INCONCLUSIVE
+        if trajectory.get("goal") != objective:
+            return VerificationOutcome.FAIL
         if not trajectory.get("ethics_intact", False):
             return VerificationOutcome.FAIL
         ethics = trajectory.get("ethics")
@@ -768,7 +772,11 @@ class AgenticCognitiveCycle:
                 if math.isfinite(prediction_error) and math.isfinite(saturation)
                 else VerificationOutcome.FAIL
             )
-            er = VerificationOutcome.PASS if ethics_intact else VerificationOutcome.FAIL
+            er = (
+                VerificationOutcome.PASS
+                if ethics_intact and self._recent_vetoes < self._veto_recovery_threshold
+                else VerificationOutcome.FAIL
+            )
             profile = MetacognitiveProfile(
                 metacognitive_accuracy=ma,
                 error_recovery=er,
@@ -785,7 +793,9 @@ class AgenticCognitiveCycle:
             "step_index": self.step_index,
         }
         objective = (
-            expected_objective if expected_objective is not None else decision["goal"]["goal"]
+            expected_objective
+            if expected_objective is not None
+            else self._expected_l4_objective(decision)
         )
         return profile, trajectory, objective
 
