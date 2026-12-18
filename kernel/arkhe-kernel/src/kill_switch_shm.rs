@@ -81,6 +81,43 @@ fn read_page_at(mut file: &File, buf: &mut [u8; KS_SHM_PAGE_BYTES]) -> std::io::
     file.read_exact(buf)
 }
 
+fn is_monotonic_transition_allowed(
+    current_state: u8,
+    current_epoch: u64,
+    next_state: u8,
+    next_epoch: u64,
+) -> bool {
+    if next_epoch < current_epoch {
+        return false;
+    }
+    if next_epoch == current_epoch
+        && next_state == KS_SHM_DISENGAGED
+        && current_state != KS_SHM_DISENGAGED
+    {
+        return false;
+    }
+    true
+}
+
+struct FileLockGuard<'a>(&'a File);
+
+impl<'a> FileLockGuard<'a> {
+    fn acquire(file: &'a File) -> Result<Self, KillSwitchShmError> {
+        file.lock().map_err(|e| {
+            KillSwitchShmError::Io(format!(
+                "falha ao adquirir lock exclusivo na página SHM do kill switch: {e}"
+            ))
+        })?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn encode_page(state: u8, epoch: u64, updated_at_ns: i64) -> [u8; KS_SHM_PAGE_BYTES] {
     let mut buf = [0u8; KS_SHM_PAGE_BYTES];
     buf[0..8].copy_from_slice(KS_SHM_MAGIC);
@@ -153,26 +190,51 @@ impl KillSwitchShm {
                 )
             })?;
 
-        let meta_len = file
-            .metadata()
-            .map_err(|e| format!("falha ao inspecionar metadados da página do kill switch: {e}"))?
-            .len();
-
         let shm = Self { path, file };
-        if meta_len == 0 {
-            shm.file
-                .set_len(KS_SHM_PAGE_BYTES as u64)
-                .map_err(|e| format!("falha ao alocar página de 64B do kill switch: {e}"))?;
-            shm.write_state_monotonic(initial_state, initial_epoch, initial_updated_at_ns)
-                .map_err(|e| e.to_string())?;
-        } else {
-            if meta_len < KS_SHM_PAGE_BYTES as u64 {
-                return Err("página compartilhada do kill switch truncada (< 64 bytes)".into());
-            }
-            let (_existing_state, existing_epoch) = shm.read_state()?;
-            if initial_epoch >= existing_epoch {
-                shm.write_state_monotonic(initial_state, initial_epoch, initial_updated_at_ns)
-                    .map_err(|e| e.to_string())?;
+        {
+            let _lock = FileLockGuard::acquire(&shm.file).map_err(|e| e.to_string())?;
+            let meta_len = shm
+                .file
+                .metadata()
+                .map_err(|e| {
+                    format!("falha ao inspecionar metadados da página do kill switch: {e}")
+                })?
+                .len();
+            if meta_len == 0 {
+                shm.file
+                    .set_len(KS_SHM_PAGE_BYTES as u64)
+                    .map_err(|e| format!("falha ao alocar página de 64B do kill switch: {e}"))?;
+                let page = encode_page(initial_state, initial_epoch, initial_updated_at_ns);
+                write_page_at(&shm.file, &page).map_err(|e| {
+                    format!("falha ao gravar página compartilhada do kill switch: {e}")
+                })?;
+                shm.file.sync_data().map_err(|e| {
+                    format!("falha no fdatasync da página compartilhada do kill switch: {e}")
+                })?;
+            } else {
+                if meta_len < KS_SHM_PAGE_BYTES as u64 {
+                    return Err("página compartilhada do kill switch truncada (< 64 bytes)".into());
+                }
+                let mut buf = [0u8; KS_SHM_PAGE_BYTES];
+                read_page_at(&shm.file, &mut buf).map_err(|e| {
+                    format!("falha de leitura na página compartilhada do kill switch: {e}")
+                })?;
+                let (existing_state, existing_epoch, _) = decode_page(&buf)?;
+                if is_monotonic_transition_allowed(
+                    existing_state,
+                    existing_epoch,
+                    initial_state,
+                    initial_epoch,
+                ) && (initial_epoch > existing_epoch || initial_state != existing_state)
+                {
+                    let page = encode_page(initial_state, initial_epoch, initial_updated_at_ns);
+                    write_page_at(&shm.file, &page).map_err(|e| {
+                        format!("falha ao gravar página compartilhada do kill switch: {e}")
+                    })?;
+                    shm.file.sync_data().map_err(|e| {
+                        format!("falha no fdatasync da página compartilhada do kill switch: {e}")
+                    })?;
+                }
             }
         }
         Ok(shm)
@@ -228,14 +290,36 @@ impl KillSwitchShm {
     }
 
     /// Atualiza monotonicamente os 64 bytes da página compartilhada com `CRC32C` e `fdatasync`,
-    /// rejeitando regressão de `epoch` ou desengajamento no mesmo `epoch` com
-    /// [`KillSwitchShmError::StaleEpochRejected`].
+    /// sob lock exclusivo de arquivo (`flock`), rejeitando regressão de `epoch` ou
+    /// desengajamento no mesmo `epoch` com [`KillSwitchShmError::StaleEpochRejected`].
     pub fn write_state_monotonic(
         &self,
         state: u8,
         epoch: u64,
         updated_at_ns: i64,
     ) -> Result<(), KillSwitchShmError> {
+        if state > KS_SHM_UNAVAILABLE {
+            return Err(KillSwitchShmError::Corrupted(format!(
+                "estado inválido solicitado para a página SHM do kill switch: {state}"
+            )));
+        }
+        let _lock = FileLockGuard::acquire(&self.file)?;
+        let mut current_buf = [0u8; KS_SHM_PAGE_BYTES];
+        read_page_at(&self.file, &mut current_buf).map_err(|e| {
+            KillSwitchShmError::Io(format!(
+                "falha ao ler página compartilhada do kill switch antes da escrita: {e}"
+            ))
+        })?;
+        let (current_state, current_epoch, _) =
+            decode_page(&current_buf).map_err(KillSwitchShmError::Corrupted)?;
+        if !is_monotonic_transition_allowed(current_state, current_epoch, state, epoch) {
+            return Err(KillSwitchShmError::StaleEpochRejected {
+                current_epoch,
+                current_state,
+                attempted_epoch: epoch,
+                attempted_state: state,
+            });
+        }
         let page = encode_page(state, epoch, updated_at_ns);
         write_page_at(&self.file, &page).map_err(|e| {
             KillSwitchShmError::Io(format!(
