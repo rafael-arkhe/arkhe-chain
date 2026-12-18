@@ -18,13 +18,14 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
-import type {
-  AuditEvent,
-  AuditExportFormat,
-  AuditExportJob,
-  AuditQueryResponse,
-  Dashboard,
-  User,
+import {
+  canAccessRoute,
+  type AuditEvent,
+  type AuditExportFormat,
+  type AuditExportJob,
+  type AuditQueryResponse,
+  type Dashboard,
+  type User,
 } from '@/lib/types';
 import {
   ArkheDrawer,
@@ -148,8 +149,8 @@ export default function Audit() {
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState('');
   const [exportNotice, setExportNotice] = useState('');
-  const [signingTargetJobId, setSigningTargetJobId] = useState<string | null>(null);
-  const [jobSignPemFile, setJobSignPemFile] = useState<File | null>(null);
+  const [manualSignJobId, setManualSignJobId] = useState<string | null>(null);
+  const [manualPemFile, setManualPemFile] = useState<File | null>(null);
   const [signingJobId, setSigningJobId] = useState<string | null>(null);
   const pendingSignRef = useRef<Map<string, string>>(new Map());
   const signingIdsRef = useRef<Set<string>>(new Set());
@@ -158,7 +159,7 @@ export default function Audit() {
     queryKey: ['me'],
     queryFn: () => api<User>('me'),
   });
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/auditoria', user.data?.role);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -240,8 +241,9 @@ export default function Audit() {
   }, [exportsQuery.data, queryClient, announce]);
 
   const data = auditQuery.data;
-  const items: AuditEvent[] = data?.events ?? [];
-  const verdict = dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE';
+  const events: AuditEvent[] = data?.events ?? [];
+  const integrity = data?.auditIntegrity ?? dashboard.data?.auditIntegrity;
+  const verdict = integrity === undefined ? 'INCONCLUSIVE' : integrity ? 'PASS' : 'FAIL';
   const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
 
   const actionOptions = useMemo(() => {
@@ -338,9 +340,10 @@ export default function Audit() {
       setExportError('Declaração de assinatura indisponível para este pacote.');
       return;
     }
-    const pemFile = jobSignPemFile ?? governancePemFile;
+    const pemFile = manualPemFile ?? governancePemFile;
     if (!pemFile) {
-      setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o pacote.');
+      setManualSignJobId(job.id);
+      setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o manifesto.');
       return;
     }
     setSigningJobId(job.id);
@@ -348,16 +351,16 @@ export default function Audit() {
       const pemText = await pemFile.text();
       const signature = await signLocally(pemText, job.signStatement);
       await api<AuditExportJob>(`audit/exports/${job.id}/sign`, { signature });
-      setSigningTargetJobId(null);
-      setJobSignPemFile(null);
-      setExportNotice('Manifesto do pacote assinado localmente com Ed25519.');
-      announce('Pacote de auditoria assinado com Ed25519.');
+      setManualSignJobId(null);
+      setManualPemFile(null);
+      setExportNotice('Manifesto assinado localmente com Ed25519.');
+      announce('Manifesto do pacote de auditoria assinado com Ed25519.');
       await queryClient.invalidateQueries({ queryKey: ['audit-exports'] });
     } catch (error) {
       setExportError(
         error instanceof Error
-          ? `Não foi possível assinar o pacote com Ed25519: ${error.message}`
-          : 'Não foi possível assinar o pacote com Ed25519.',
+          ? `Não foi possível assinar o manifesto: ${error.message}`
+          : 'Não foi possível assinar o manifesto.',
       );
     } finally {
       setSigningJobId(null);
@@ -367,7 +370,15 @@ export default function Audit() {
   const jobs = exportsQuery.data?.jobs ?? [];
   const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
 
-  if (user.isPending) return <LoadingCards />;
+  if (user.isPending) {
+    return (
+      <>
+        <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
+        <LoadingCards />
+      </>
+    );
+  }
+
   if (!isOwner) {
     return (
       <>
@@ -532,7 +543,7 @@ export default function Audit() {
             <Notice error>{auditQuery.error.message}</Notice>
           ) : auditQuery.isPending ? (
             <LoadingCards />
-          ) : items.length ? (
+          ) : events.length ? (
             <section className="panel auditoria-table-panel">
               <div className="auditoria-table-wrap">
                 <table className="auditoria-table">
@@ -550,7 +561,7 @@ export default function Audit() {
                     </tr>
                   </thead>
                   <tbody>
-                    {items.map(row => {
+                    {events.map(row => {
                       const resource = resourceLink(row.event.documentId);
                       return (
                         <tr key={row.seq}>
@@ -831,24 +842,25 @@ export default function Audit() {
                           Baixar
                         </a>
                       ) : null}
-                      {job.status === 'ready' &&
+                      {job.format === 'bundle-json' &&
+                      job.status === 'ready' &&
                       !job.signed &&
+                      !job.expired &&
                       job.downloadable &&
-                      job.format === 'bundle-json' &&
-                      job.signStatement &&
-                      signingTargetJobId !== job.id ? (
+                      job.signStatement ? (
                         <button
                           type="button"
                           className="button secondary"
+                          aria-expanded={manualSignJobId === job.id}
                           onClick={() => {
                             setExportError('');
                             setExportNotice('');
-                            setSigningTargetJobId(job.id);
-                            setJobSignPemFile(null);
+                            setManualPemFile(null);
+                            setManualSignJobId(current => (current === job.id ? null : job.id));
                           }}
                         >
                           <ShieldCheck size={14} aria-hidden="true" />
-                          Assinar pacote
+                          Assinar Ed25519
                         </button>
                       ) : null}
                       {job.format === 'bundle-json' && job.downloadable ? (
@@ -868,9 +880,10 @@ export default function Audit() {
                       ) : null}
                     </div>
 
-                    {signingTargetJobId === job.id &&
+                    {manualSignJobId === job.id &&
                     job.status === 'ready' &&
                     !job.signed &&
+                    !job.expired &&
                     job.downloadable &&
                     job.signStatement ? (
                       <div className="auditoria-sign-box">
@@ -879,7 +892,8 @@ export default function Audit() {
                           <input
                             type="file"
                             accept=".pem"
-                            onChange={event => setJobSignPemFile(event.target.files?.[0] ?? null)}
+                            aria-label={`Selecionar chave Ed25519 para assinar ${job.fileName || job.id.slice(0, 8)}`}
+                            onChange={event => setManualPemFile(event.target.files?.[0] ?? null)}
                           />
                         </label>
                         <div className="auditoria-job-actions">
@@ -890,15 +904,15 @@ export default function Audit() {
                             onClick={() => void handleSignJob(job)}
                           >
                             <ShieldCheck size={14} aria-hidden="true" />
-                            {signingJobId === job.id ? 'Assinando…' : 'Confirmar assinatura'}
+                            {signingJobId === job.id ? 'Assinando…' : 'Assinar manifesto'}
                           </button>
                           <button
                             type="button"
                             className="button secondary"
                             disabled={signingJobId === job.id}
                             onClick={() => {
-                              setSigningTargetJobId(null);
-                              setJobSignPemFile(null);
+                              setManualSignJobId(null);
+                              setManualPemFile(null);
                             }}
                           >
                             Cancelar
