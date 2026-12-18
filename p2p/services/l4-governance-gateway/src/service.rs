@@ -425,8 +425,10 @@ fn prepare_slh_dsa_contingency_request(
     let payload = decode_hex_field("payload_hex", &req.payload_hex)?;
     let public_key = decode_hex_field("public_key_hex", &req.public_key_hex)?;
     let signature = decode_hex_field("signature_hex", &req.signature_hex)?;
-    let commitment_bytes =
-        decode_hex_field("quorum_root_commitment_hex", &req.quorum_root_commitment_hex)?;
+    let commitment_bytes = decode_hex_field(
+        "quorum_root_commitment_hex",
+        &req.quorum_root_commitment_hex,
+    )?;
     let quorum_root_commitment: [u8; 32] = commitment_bytes.try_into().map_err(|_| {
         GatewayError::InvalidRequest(
             "quorum_root_commitment_hex deve conter exatamente 32 bytes".to_string(),
@@ -869,25 +871,24 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             .await
             .map_err(map_journal_error)?;
 
-        let emergency_rotation_recorded = if let Some((new_validator_set_hash, issuer)) =
-            rotation_meta
-        {
-            self.journal
-                .record_slh_dsa_emergency_rotation(RecordSlhDsaEmergencyRotationRequest {
-                    chain_id: entry.chain_id.clone(),
-                    rotation_epoch: entry.rotation_epoch,
-                    envelope_hash: entry.envelope_hash.clone(),
-                    slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
-                    new_validator_set_hash,
-                    recorded_at,
-                    issuer,
-                })
-                .await
-                .map_err(map_journal_error)?;
-            true
-        } else {
-            false
-        };
+        let emergency_rotation_recorded =
+            if let Some((new_validator_set_hash, issuer)) = rotation_meta {
+                self.journal
+                    .record_slh_dsa_emergency_rotation(RecordSlhDsaEmergencyRotationRequest {
+                        chain_id: entry.chain_id.clone(),
+                        rotation_epoch: entry.rotation_epoch,
+                        envelope_hash: entry.envelope_hash.clone(),
+                        slh_dsa_quorum_root: entry.quorum_root_commitment.clone(),
+                        new_validator_set_hash,
+                        recorded_at,
+                        issuer,
+                    })
+                    .await
+                    .map_err(map_journal_error)?;
+                true
+            } else {
+                false
+            };
 
         Ok(SlhDsaContingencyResponse {
             entry,

@@ -213,16 +213,18 @@ impl PersistentReplayStore {
         quorum_root_commitment: [u8; 32],
         recorded_at: u64,
     ) -> Result<SlhDsaContingencyEntry, ReplayError> {
-        let entry = self.journal.verify_and_record_slh_dsa_contingency_envelope(
-            chain_id,
-            rotation_epoch,
-            payload,
-            public_key,
-            signature,
-            fips205_context,
-            quorum_root_commitment,
-            recorded_at,
-        )?;
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency_envelope(
+                chain_id,
+                rotation_epoch,
+                payload,
+                public_key,
+                signature,
+                fips205_context,
+                quorum_root_commitment,
+                recorded_at,
+            )?;
         Ok(entry)
     }
 

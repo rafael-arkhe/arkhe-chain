@@ -20,6 +20,57 @@ contract TargetMock {
     }
 }
 
+contract MockSlhDsaProofSchemeVerifier is IProofSchemeVerifier {
+    bytes32 public constant APPROVED = keccak256("APPROVED");
+    bytes32 public constant REJECTED_INVALID_PROOF = keccak256("REJECTED_INVALID_PROOF");
+
+    bytes32 public expectedSchemeId;
+    bytes32 public expectedVKey;
+    bytes32 public expectedProofHash;
+    bool public forceApprove;
+    bytes32 public forcedReasonCode;
+
+    constructor(bytes32 _expectedSchemeId, bytes32 _expectedVKey, bytes32 _expectedProofHash) {
+        expectedSchemeId = _expectedSchemeId;
+        expectedVKey = _expectedVKey;
+        expectedProofHash = _expectedProofHash;
+        forceApprove = true;
+        forcedReasonCode = APPROVED;
+    }
+
+    function setForcedResult(bool _valid, bytes32 _reasonCode) external {
+        forceApprove = _valid;
+        forcedReasonCode = _reasonCode;
+    }
+
+    function setExpectedProofHash(bytes32 _expectedProofHash) external {
+        expectedProofHash = _expectedProofHash;
+    }
+
+    function verifyProofEnvelope(
+        bytes32 proofSchemeId,
+        bytes calldata proofEnvelope,
+        bytes32[] calldata publicInputs
+    ) external view override returns (bool valid, bytes32 reasonCode) {
+        if (!forceApprove || forcedReasonCode != APPROVED) {
+            return (forceApprove, forcedReasonCode);
+        }
+        if (proofSchemeId != expectedSchemeId) {
+            return (false, REJECTED_INVALID_PROOF);
+        }
+        if (publicInputs.length != 4) {
+            return (false, REJECTED_INVALID_PROOF);
+        }
+        if (publicInputs[0] != expectedVKey) {
+            return (false, REJECTED_INVALID_PROOF);
+        }
+        if (keccak256(proofEnvelope) != expectedProofHash) {
+            return (false, REJECTED_INVALID_PROOF);
+        }
+        return (true, APPROVED);
+    }
+}
+
 contract GovernanceTest is ZkTestHelper {
     ArkheZkVerifier internal verifier;
     Governance internal governance;
@@ -326,11 +377,16 @@ contract GovernanceTest is ZkTestHelper {
         bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-emergency-stark-v1");
         bytes32 emergencyValSet = keccak256("arkhe-emergency-validator-set-epoch-2");
         bytes32 envelopeHash = keccak256("slh-dsa-emergency-envelope-epoch-2");
+        bytes memory proof = abi.encode("slh-dsa-pq-stark-envelope-epoch-2", slhDsaVKey, envelopeHash);
 
         // Desabilitado por padrão antes da ativação via governança com timelock.
         require(
             !governance.slhDsaStarkVerificationEnabled(),
             "SLH-DSA STARK verification must default to disabled"
+        );
+        require(
+            address(governance.slhDsaVerifier()) == address(0),
+            "slhDsaVerifier must default to zero address"
         );
 
         bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
@@ -352,21 +408,21 @@ contract GovernanceTest is ZkTestHelper {
             4,
             envelopeHash
         );
-        bytes memory proof = _makeGroth16Proof(slhDsaVKey, pv);
 
         vm.expectRevert(Governance.SlhDsaEmergencyVerificationDisabled.selector);
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proof);
 
-        // Ativa o fallback constitucional via proposta com timelock.
-        _configureSlhDsaFallbackViaGovernance(
-            IProofSchemeVerifier(address(0x514D5A)),
-            slhDsaQuorumRoot,
+        MockSlhDsaProofSchemeVerifier mockSlhVerifier = new MockSlhDsaProofSchemeVerifier(
+            governance.SLH_DSA_PROOF_SCHEME_ID(),
             slhDsaVKey,
-            true
+            keccak256(proof)
         );
 
+        // Ativa o fallback constitucional via proposta com timelock usando IProofSchemeVerifier plugável.
+        _configureSlhDsaFallbackViaGovernance(mockSlhVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+
         // Rejeita prova forjada ou quorumRoot divergente.
-        bytes memory forgedProof = _makeGroth16Proof(_vkey("wrong-slh-vkey"), pv);
+        bytes memory forgedProof = abi.encode("forged-slh-dsa-envelope");
         vm.expectRevert(Governance.InvalidProof.selector);
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, forgedProof);
 
@@ -381,9 +437,8 @@ contract GovernanceTest is ZkTestHelper {
             4,
             envelopeHash
         );
-        bytes memory wrongRootProof = _makeGroth16Proof(slhDsaVKey, wrongRootPv);
         vm.expectRevert(Governance.SlhDsaQuorumRootMismatch.selector);
-        governance.ratifyEmergencySlhDsaRotation(proposalId, wrongRootPv, wrongRootProof);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, wrongRootPv, proof);
 
         // Ratificação válida preserva timelock obrigatório.
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proof);
@@ -391,6 +446,10 @@ contract GovernanceTest is ZkTestHelper {
         (,,, Governance.Status status,,,,,,,,,) = governance.proposals(proposalId);
         require(status == Governance.Status.Passed, "emergency proposal must pass");
         require(governance.epoch() == INITIAL_EPOCH, "epoch must not change before timelock");
+        require(
+            governance.pendingEmergencyRotationProposalId() == proposalId,
+            "pendingEmergencyRotationProposalId must track ratified emergency proposal"
+        );
 
         vm.expectRevert(Governance.TimelockNotElapsed.selector);
         governance.executeEmergencySlhDsaRotation(proposalId);
@@ -405,6 +464,10 @@ contract GovernanceTest is ZkTestHelper {
         );
         require(governance.totalValidatorWeight() == 5, "totalValidatorWeight must update");
         require(
+            governance.pendingEmergencyRotationProposalId() == bytes32(0),
+            "pendingEmergencyRotationProposalId must clear after execution"
+        );
+        require(
             governance.consumedEmergencyEnvelopeHashes(envelopeHash),
             "envelope hash must be marked consumed"
         );
@@ -412,6 +475,268 @@ contract GovernanceTest is ZkTestHelper {
             governance.consumedEmergencyRotationEpochs(2),
             "rotation epoch must be marked consumed"
         );
+    }
+
+    function testObsoleteSlhDsaStubSelectorRemoved() public {
+        bytes memory callData = abi.encodeWithSignature(
+            "rotateEmergencyAuthorityWithSlhDsaStark(bytes32,uint64,uint256,bytes,bytes)",
+            keccak256("next-valset"),
+            uint64(INITIAL_EPOCH + 1),
+            INITIAL_TOTAL_WEIGHT,
+            bytes(""),
+            bytes("")
+        );
+        (bool ok, bytes memory ret) = address(governance).call(callData);
+        require(!ok, "obsolete stub selector must not succeed");
+        require(
+            ret.length == 0,
+            "obsolete stub selector must revert without custom phase-2 error"
+        );
+    }
+
+    function testBftCannotRatifyOrVetoEmergencySlhDsaRotation() public {
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-bft-blocked");
+        bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet,
+            2,
+            5,
+            "Emergency rotation protected from compromised BFT quorum",
+            1 days
+        );
+
+        // Tentativa de aprovação pelo quórum BFT comprometido deve reverter.
+        bytes memory approvePv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory approveProof = _makeGroth16Proof(bftVKey, approvePv);
+        vm.expectRevert(Governance.InvalidEmergencyProposalKind.selector);
+        governance.ratifyWithProof(proposalId, approvePv, approveProof);
+
+        // Tentativa de veto (approve = false) pelo quórum BFT comprometido deve reverter.
+        bytes memory vetoPv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            2,
+            false,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory vetoProof = _makeGroth16Proof(bftVKey, vetoPv);
+        vm.expectRevert(Governance.InvalidEmergencyProposalKind.selector);
+        governance.ratifyWithProof(proposalId, vetoPv, vetoProof);
+
+        (,,, Governance.Status status,, uint64 eta,,,,,,,) = governance.proposals(proposalId);
+        require(status == Governance.Status.Pending, "emergency proposal must remain pending");
+        require(eta == 0, "eta must remain 0");
+    }
+
+    function testBftCannotBypassEmergencyTimelockWithZeroEta() public {
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-zero-eta");
+        bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet,
+            2,
+            5,
+            "Emergency rotation cannot bypass timelock with zero eta",
+            1 days
+        );
+
+        bytes memory approvePv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            proposalId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory approveProof = _makeGroth16Proof(bftVKey, approvePv);
+
+        vm.expectRevert(Governance.InvalidEmergencyProposalKind.selector);
+        governance.ratifyWithProof(proposalId, approvePv, approveProof);
+
+        vm.expectRevert(Governance.ProposalNotPassed.selector);
+        governance.executeEmergencySlhDsaRotation(proposalId);
+
+        require(governance.epoch() == INITIAL_EPOCH, "epoch must remain unchanged");
+        require(
+            governance.validatorSetHash() == genesisValidatorSetHash,
+            "validatorSetHash must remain unchanged"
+        );
+    }
+
+    function testEpochTransitionBlockedWhileEmergencyRotationPendingTimelock() public {
+        bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-root-race-guard");
+        bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-stark-race-guard");
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-valset-epoch-2");
+        bytes32 envelopeHash = keccak256("slh-dsa-envelope-race-guard");
+        bytes memory proof = abi.encode("slh-dsa-proof-race-guard", slhDsaVKey, envelopeHash);
+
+        MockSlhDsaProofSchemeVerifier mockSlhVerifier = new MockSlhDsaProofSchemeVerifier(
+            governance.SLH_DSA_PROOF_SCHEME_ID(),
+            slhDsaVKey,
+            keccak256(proof)
+        );
+        _configureSlhDsaFallbackViaGovernance(mockSlhVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+
+        bytes32 emergencyId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet,
+            2,
+            5,
+            "Ratified emergency rotation awaiting timelock",
+            1 days
+        );
+        bytes memory emergencyPv = _encodeSlhDsaEmergencyPublicValues(
+            slhDsaQuorumRoot,
+            INITIAL_EPOCH,
+            2,
+            emergencyId,
+            emergencyValSet,
+            5,
+            3,
+            4,
+            envelopeHash
+        );
+        governance.ratifyEmergencySlhDsaRotation(emergencyId, emergencyPv, proof);
+
+        // Durante a janela de timelock emergencial, um EpochTransition do quórum BFT deve ser bloqueado.
+        bytes32 attackerValSet = keccak256("compromised-bft-valset-epoch-2");
+        bytes32 raceTransitionId = governance.createEpochTransitionProposal(
+            attackerValSet,
+            2,
+            4,
+            "Compromised BFT epoch race attempt",
+            1 days
+        );
+        bytes memory racePv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            raceTransitionId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        bytes memory raceProof = _makeGroth16Proof(bftVKey, racePv);
+        vm.expectRevert(Governance.EmergencyRotationPendingTimelock.selector);
+        governance.ratifyWithProof(raceTransitionId, racePv, raceProof);
+
+        // Após o timelock, a rotação emergencial executa normalmente.
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        governance.executeEmergencySlhDsaRotation(emergencyId);
+        require(governance.epoch() == 2, "emergency rotation must advance epoch to 2");
+        require(
+            governance.validatorSetHash() == emergencyValSet,
+            "validatorSetHash must rotate to emergency set"
+        );
+
+        // Com a trava limpa, uma transição de época subsequente (2 -> 3) volta a ser permitida.
+        bytes32 epoch3ValSet = keccak256("post-recovery-valset-epoch-3");
+        bytes32 nextTransitionId = governance.createEpochTransitionProposal(
+            epoch3ValSet,
+            3,
+            6,
+            "Normal epoch transition after emergency recovery",
+            1 days
+        );
+        bytes memory nextPv = _encodeBftPublicValues(
+            emergencyValSet,
+            2,
+            nextTransitionId,
+            1,
+            true,
+            4,
+            5
+        );
+        bytes memory nextProof = _makeGroth16Proof(bftVKey, nextPv);
+        governance.ratifyWithProof(nextTransitionId, nextPv, nextProof);
+        require(governance.epoch() == 3, "epoch must advance to 3 after recovery");
+    }
+
+    function testEmergencyRotationUsesPluggableProofSchemeVerifierNotBn254() public {
+        bytes32 slhDsaQuorumRoot = keccak256("arkhe-slh-dsa-pluggable-root");
+        bytes32 slhDsaVKey = _vkey("arkhe-slh-dsa-pluggable-vkey");
+        bytes32 emergencyValSet = keccak256("arkhe-emergency-pluggable-valset");
+        bytes32 envelopeHash = keccak256("slh-dsa-pluggable-envelope");
+
+        // Prova intencionalmente incompatível com BN254 Groth16 (não tem 260 bytes nem pairing válido).
+        bytes memory nonBn254Proof = abi.encode("pq-stark-slh-dsa-128s-proof-not-bn254", envelopeHash);
+
+        // Ativar verificação sem slhDsaVerifier (endereço zero) deve falhar na execução da proposta.
+        bytes memory badCfgCallData = abi.encodeCall(
+            Governance.configureSlhDsaEmergencyFallback,
+            (IProofSchemeVerifier(address(0)), slhDsaQuorumRoot, slhDsaVKey, true)
+        );
+        bytes32 badCfgId = governance.createActionProposal(
+            keccak256("bad-zero-slh-verifier"),
+            "Reject zero slhDsaVerifier when enabling",
+            1 days,
+            address(governance),
+            badCfgCallData
+        );
+        bytes memory badCfgPv = _encodeBftPublicValues(
+            genesisValidatorSetHash,
+            INITIAL_EPOCH,
+            badCfgId,
+            1,
+            true,
+            3,
+            INITIAL_TOTAL_WEIGHT
+        );
+        governance.ratifyWithProof(badCfgId, badCfgPv, _makeGroth16Proof(bftVKey, badCfgPv));
+        vm.warp(block.timestamp + TIMELOCK_DELAY);
+        vm.expectRevert(Governance.ExecutionFailed.selector);
+        governance.executeProposal(badCfgId);
+        require(!governance.slhDsaStarkVerificationEnabled(), "must remain fail-closed");
+
+        // Configura o verificador plugável IProofSchemeVerifier.
+        MockSlhDsaProofSchemeVerifier mockSlhVerifier = new MockSlhDsaProofSchemeVerifier(
+            governance.SLH_DSA_PROOF_SCHEME_ID(),
+            slhDsaVKey,
+            keccak256(nonBn254Proof)
+        );
+        _configureSlhDsaFallbackViaGovernance(mockSlhVerifier, slhDsaQuorumRoot, slhDsaVKey, true);
+        require(
+            address(governance.slhDsaVerifier()) == address(mockSlhVerifier),
+            "slhDsaVerifier must be configured"
+        );
+
+        bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
+            emergencyValSet,
+            2,
+            5,
+            "Pluggable IProofSchemeVerifier emergency rotation",
+            1 days
+        );
+        bytes memory pv = _encodeSlhDsaEmergencyPublicValues(
+            slhDsaQuorumRoot,
+            INITIAL_EPOCH,
+            2,
+            proposalId,
+            emergencyValSet,
+            5,
+            3,
+            4,
+            envelopeHash
+        );
+
+        // Se o verificador plugável retornar reasonCode != APPROVED, deve reverter.
+        mockSlhVerifier.setForcedResult(true, keccak256("REJECTED_INVALID_PROOF"));
+        vm.expectRevert(Governance.InvalidProof.selector);
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, nonBn254Proof);
+
+        // Restaura aprovação no verificador plugável; prova não-BN254 é aceita via IProofSchemeVerifier.
+        mockSlhVerifier.setForcedResult(true, governance.PROOF_APPROVED());
+        governance.ratifyEmergencySlhDsaRotation(proposalId, pv, nonBn254Proof);
+
+        (,,, Governance.Status status,,,,,,,,,) = governance.proposals(proposalId);
+        require(status == Governance.Status.Passed, "pluggable verifier must ratify proposal");
     }
 
     function testEmergencySlhDsaCommitmentRequiresRatifiedTimelock() public {
