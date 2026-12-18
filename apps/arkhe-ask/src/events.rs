@@ -428,6 +428,24 @@ impl VerifiedEvent {
     }
 }
 
+/// Epoch MMR inclusion proof binding an individual anchored event to a
+/// batch-sealed `SignedCheckpoint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochCustodyProof {
+    pub batch_checkpoint_id: String,
+    pub leaf_index: u64,
+    pub leaf_count: u64,
+    pub mmr_inclusion_proof: arkhe_wormgraph::akg_mmr::InclusionProof,
+}
+
+/// Compact O(log N) frontier state of the persisted `ask_proof_anchors` MMR.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MmrHead {
+    pub leaf_count: u64,
+    pub peaks: Vec<Digest32>,
+}
+
 /// Cryptographic custody proof persisted alongside each `ask_proof_anchors` row:
 /// binds `policy_digest`, the anchored `EvidenceEnvelope.record_hash`, and a
 /// KMS-signed `SignedCheckpoint` carrying an external RFC 3161 CMS `TimeStampToken`.
@@ -439,6 +457,8 @@ pub struct AskAnchorCustodyProof {
     pub checkpoint: SignedCheckpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_proof: Option<EpochCustodyProof>,
 }
 
 /// Production custody configuration for `arkhe-ask` proof anchoring.
@@ -666,6 +686,7 @@ impl AskCustodyConfig {
             envelope_hash_hex: envelope.record_hash.to_hex(),
             checkpoint,
             rekor_witness: None,
+            epoch_proof: None,
         };
         Ok((envelope, custody_proof))
     }
@@ -3557,5 +3578,59 @@ mod unit_tests {
                 (7, 0),
             ]
         );
+    }
+
+    #[test]
+    fn epoch_custody_proof_serde_roundtrip_and_legacy_compatibility() {
+        let mut mmr = arkhe_wormgraph::akg_mmr::Mmr::new();
+        let leaf0 = Digest32::blake3(b"AKG:TEST:EPOCH:v1\0", b"leaf-0");
+        let leaf1 = Digest32::blake3(b"AKG:TEST:EPOCH:v1\0", b"leaf-1");
+        mmr.append(leaf0.0);
+        mmr.append(leaf1.0);
+        let inclusion = mmr.generate_proof(0).expect("inclusion proof");
+
+        let epoch = EpochCustodyProof {
+            batch_checkpoint_id: "epoch-batch-001".into(),
+            leaf_index: 0,
+            leaf_count: 2,
+            mmr_inclusion_proof: inclusion,
+        };
+        let encoded = serde_json::to_value(&epoch).expect("serialize epoch proof");
+        let decoded: EpochCustodyProof =
+            serde_json::from_value(encoded).expect("deserialize epoch proof");
+        assert_eq!(decoded, epoch);
+
+        let profile_digest = Digest32(hex::decode(PROFILE_DIGEST_HEX).unwrap().try_into().unwrap());
+        let binding = CheckpointBinding {
+            tenant_id: "arkhe-ask".into(),
+            stream_id: "citation-proofs".into(),
+            leaf_count: 2,
+            mmr_size: mmr.node_count() as u64,
+            root: Digest32(mmr.root()),
+            peaks: mmr.peaks().into_iter().map(Digest32).collect(),
+            profile_digest,
+            covered_up_to: leaf1,
+        };
+        let cp =
+            SignedCheckpoint::from_binding(&binding, [0x11; 32], 1_750_000_000, "00".repeat(64));
+
+        // Legacy JSON without `epoch_proof` must deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "policy_digest_hex": leaf0.to_hex(),
+            "envelope_hash_hex": leaf1.to_hex(),
+            "checkpoint": cp,
+        });
+        let legacy: AskAnchorCustodyProof =
+            serde_json::from_value(legacy_json).expect("legacy custody proof deserializes");
+        assert!(legacy.epoch_proof.is_none());
+
+        // Epoch JSON with `epoch_proof` round-trips cleanly.
+        let with_epoch = AskAnchorCustodyProof {
+            epoch_proof: Some(epoch.clone()),
+            ..legacy
+        };
+        let roundtrip: AskAnchorCustodyProof =
+            serde_json::from_value(serde_json::to_value(&with_epoch).unwrap()).unwrap();
+        assert_eq!(roundtrip.epoch_proof, Some(epoch));
     }
 }
