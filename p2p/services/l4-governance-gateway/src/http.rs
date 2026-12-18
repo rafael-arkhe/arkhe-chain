@@ -1,5 +1,9 @@
 use crate::keystore::GatewayKeyProvider;
-use crate::service::{GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService};
+use crate::replay_store::ReplayError;
+use crate::service::{
+    GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService, SlhDsaContingencyRequest,
+    SlhDsaContingencyResponse,
+};
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
 use axum::extract::{MatchedPath, Request, State};
@@ -158,6 +162,10 @@ pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>)
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
         .route("/v3/rsi/ingest", post(ingest_handler::<K>))
+        .route(
+            "/v2/governance/slh-dsa/contingency",
+            post(slh_dsa_contingency_handler::<K>),
+        )
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state);
     arkhe_observability::instrument_router(app, "l4-governance-gateway")
@@ -305,6 +313,77 @@ async fn ingest_handler<K: GatewayKeyProvider + 'static>(
                 GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
                 GatewayError::Evidence(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 GatewayError::JournalOverloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                GatewayError::Crypto(_)
+                | GatewayError::LockPoisoned
+                | GatewayError::JournalUnavailable(_)
+                | GatewayError::TaskJoin(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err((
+                status,
+                Json(ErrorResponse {
+                    error: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+async fn slh_dsa_contingency_handler<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+    headers: HeaderMap,
+    Json(payload): Json<SlhDsaContingencyRequest>,
+) -> Result<Json<SlhDsaContingencyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if !verify_bearer_token(&headers, &state.bearer_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "token de autenticação ausente ou inválido".to_string(),
+            }),
+        ));
+    }
+
+    let _permit = match tokio::time::timeout(
+        state.ingest_permit_timeout,
+        Arc::clone(&state.ingest_semaphore).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "fila de ingestão indisponível no momento".to_string(),
+                }),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "capacidade de ingestão temporariamente esgotada; tente novamente mais tarde"
+                        .to_string(),
+                }),
+            ));
+        }
+    };
+
+    match state
+        .service
+        .verify_and_record_slh_dsa_contingency_async(payload)
+        .await
+    {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => {
+            let status = match &err {
+                GatewayError::Replay(ReplayError::InvalidSlhDsaEnvelope(_)) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                GatewayError::Replay(ReplayError::InvalidInput(_))
+                | GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                GatewayError::Replay(_) => StatusCode::CONFLICT,
+                GatewayError::JournalOverloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                GatewayError::Evidence(_) => StatusCode::UNPROCESSABLE_ENTITY,
                 GatewayError::Crypto(_)
                 | GatewayError::LockPoisoned
                 | GatewayError::JournalUnavailable(_)

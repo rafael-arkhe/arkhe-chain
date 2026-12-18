@@ -337,6 +337,7 @@ contract Governance {
         bytes calldata proofBytes
     ) external {
         if (!slhDsaStarkVerificationEnabled) revert SlhDsaEmergencyVerificationDisabled();
+        if (address(slhDsaVerifier) == address(0)) revert InvalidSlhDsaVerifier();
         if (slhDsaQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
         if (slhDsaEmergencyProgramVKey == bytes32(0)) revert InvalidVKey();
 
@@ -376,9 +377,7 @@ contract Governance {
             revert InsufficientBftQuorum();
         }
 
-        if (!verifier.verifyProof(slhDsaEmergencyProgramVKey, publicValues, proofBytes)) {
-            revert InvalidProof();
-        }
+        _verifySlhDsaProof(sha256(publicValues), slhDsaQuorumRoot, pv.envelopeHash, proofBytes);
 
         consumedEmergencyEnvelopeHashes[pv.envelopeHash] = true;
         consumedEmergencyRotationEpochs[pv.rotationEpoch] = true;
@@ -387,16 +386,39 @@ contract Governance {
         p.certificateHash = pv.envelopeHash;
         p.status = Status.Passed;
         p.eta = uint64(block.timestamp + timelockDelay);
+        pendingEmergencyRotationProposalId = proposalId;
 
         emit EmergencySlhDsaRotationRatified(
             proposalId,
-            pv.rotationEpoch,
-            pv.slhDsaQuorumRoot,
-            pv.nextValidatorSetHash,
-            pv.nextTotalWeight,
-            pv.envelopeHash,
+            p.nextEpoch,
+            slhDsaQuorumRoot,
+            p.nextValidatorSetHash,
+            p.nextTotalWeight,
+            p.certificateHash,
             p.eta
         );
+    }
+
+    function _verifySlhDsaProof(
+        bytes32 publicValuesDigest,
+        bytes32 quorumRoot,
+        bytes32 envelopeHash,
+        bytes calldata proofBytes
+    ) internal view {
+        bytes32[] memory publicInputs = new bytes32[](4);
+        publicInputs[0] = slhDsaEmergencyProgramVKey;
+        publicInputs[1] = publicValuesDigest;
+        publicInputs[2] = quorumRoot;
+        publicInputs[3] = envelopeHash;
+
+        (bool proofValid, bytes32 reasonCode) = slhDsaVerifier.verifyProofEnvelope(
+            SLH_DSA_PROOF_SCHEME_ID,
+            proofBytes,
+            publicInputs
+        );
+        if (!proofValid || reasonCode != PROOF_APPROVED) {
+            revert InvalidProof();
+        }
     }
 
     /**
@@ -407,7 +429,7 @@ contract Governance {
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Passed) revert ProposalNotPassed();
         if (p.kind != ProposalKind.EmergencySlhDsaRotation) revert InvalidEmergencyProposalKind();
-        if (block.timestamp < p.eta) revert TimelockNotElapsed();
+        if (p.eta == 0 || block.timestamp < p.eta) revert TimelockNotElapsed();
         if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
 
         uint64 previousEpoch = epoch;
@@ -416,6 +438,9 @@ contract Governance {
         validatorSetHash = p.nextValidatorSetHash;
         totalValidatorWeight = p.nextTotalWeight;
         p.status = Status.Executed;
+        if (pendingEmergencyRotationProposalId == proposalId) {
+            pendingEmergencyRotationProposalId = bytes32(0);
+        }
 
         emit EpochTransitioned(
             previousEpoch,
@@ -439,6 +464,9 @@ contract Governance {
         Proposal storage p = proposals[proposalId];
         if (p.deadline == 0) revert ProposalNotFound();
         if (p.status != Status.Pending) revert ProposalNotPending();
+        if (p.kind == ProposalKind.EmergencySlhDsaRotation) {
+            revert InvalidEmergencyProposalKind();
+        }
         if (block.timestamp > p.deadline) revert ProposalExpired();
 
         BftQuorumPublicValues memory pv = abi.decode(publicValues, (BftQuorumPublicValues));
@@ -470,6 +498,9 @@ contract Governance {
             if (p.kind == ProposalKind.Action) {
                 p.eta = uint64(block.timestamp + timelockDelay);
             } else if (p.kind == ProposalKind.EpochTransition) {
+                if (pendingEmergencyRotationProposalId != bytes32(0)) {
+                    revert EmergencyRotationPendingTimelock();
+                }
                 if (p.nextEpoch != epoch + 1) revert StaleOrInvalidEpoch();
                 uint64 previousEpoch = epoch;
                 bytes32 previousHash = validatorSetHash;
