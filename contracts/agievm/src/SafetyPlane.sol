@@ -97,6 +97,11 @@ contract SafetyPlane is ISafetyPlane {
     bytes32 public constant RECOVERY_UNPAUSE_MODEL = keccak256("UNPAUSE_MODEL");
     bytes32 public constant RECOVERY_RELEASE_HOLD = keccak256("RELEASE_HOLD");
     bytes32 public constant RECOVERY_ROTATE_WARDEN = keccak256("ROTATE_WARDEN");
+    bytes32 public constant RECOVERY_SET_GUARDIAN_AI = keccak256("SET_GUARDIAN_AI");
+    bytes32 public constant RECOVERY_SET_AUTHORIZED_GATE = keccak256("SET_AUTHORIZED_GATE");
+    bytes32 public constant RECOVERY_SET_SIGNATURE_VERIFIER = keccak256("SET_SIGNATURE_VERIFIER");
+    bytes32 public constant RECOVERY_SET_ACTIVE_POLICY = keccak256("SET_ACTIVE_POLICY");
+    bytes32 public constant RECOVERY_SET_HEARTBEAT_CONFIG = keccak256("SET_HEARTBEAT_CONFIG");
 
     struct RecoveryApprovalState {
         uint64 round;
@@ -177,8 +182,15 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Configura ou atualiza o endereço de um Guardian AI tipado (`ALPHA`, `BETA` ou `GAMMA`).
-    function setGuardianAi(GuardianRole role, address account) external onlyAdmin {
+    /// @dev `admin` executa apenas no bootstrap (`!triumvirateConfigured`); após configurado o triunvirato,
+    ///      exige chamador Warden e quórum 2-de-3 via `approveRecoveryAction`.
+    function setGuardianAi(GuardianRole role, address account) external {
+        _requireBootstrapAdminOrWarden();
         if (account == address(0)) revert ZeroAddress();
+        if (role != GuardianRole.ALPHA && role != GuardianRole.BETA && role != GuardianRole.GAMMA) {
+            revert InvalidGuardianRole(role);
+        }
+        _consumePostBootstrapQuorum(RECOVERY_SET_GUARDIAN_AI, keccak256(abi.encode(role, account)));
         address previous;
         if (role == GuardianRole.ALPHA) {
             previous = guardianAlpha;
@@ -186,11 +198,9 @@ contract SafetyPlane is ISafetyPlane {
         } else if (role == GuardianRole.BETA) {
             previous = guardianBeta;
             guardianBeta = account;
-        } else if (role == GuardianRole.GAMMA) {
+        } else {
             previous = guardianGamma;
             guardianGamma = account;
-        } else {
-            revert InvalidGuardianRole(role);
         }
         emit GuardianAiUpdated(role, previous, account);
     }
@@ -281,25 +291,37 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @notice Vincula o ActionGate autorizado a consumir orçamento de ações por janela.
-    function setAuthorizedGate(address gate) external onlyAdmin {
+    /// @dev `admin` executa apenas no bootstrap (`!triumvirateConfigured`); após configurado o triunvirato,
+    ///      exige chamador Warden e quórum 2-de-3 via `approveRecoveryAction`.
+    function setAuthorizedGate(address gate) external {
+        _requireBootstrapAdminOrWarden();
         if (gate == address(0)) revert ZeroAddress();
+        _consumePostBootstrapQuorum(RECOVERY_SET_AUTHORIZED_GATE, keccak256(abi.encode(gate)));
         authorizedGate = gate;
         emit AuthorizedGateUpdated(gate);
     }
 
     /// @notice Configura o contrato ISignatureVerifier usado para validar vetos assinados irreversíveis.
-    function setSignatureVerifier(ISignatureVerifier verifier) external onlyAdmin {
+    /// @dev `admin` executa apenas no bootstrap (`!triumvirateConfigured`); após configurado o triunvirato,
+    ///      exige chamador Warden e quórum 2-de-3 via `approveRecoveryAction`.
+    function setSignatureVerifier(ISignatureVerifier verifier) external {
+        _requireBootstrapAdminOrWarden();
         if (address(verifier) == address(0)) revert ZeroAddress();
+        _consumePostBootstrapQuorum(RECOVERY_SET_SIGNATURE_VERIFIER, keccak256(abi.encode(address(verifier))));
         signatureVerifier = verifier;
         emit SignatureVerifierUpdated(address(verifier));
     }
 
     /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
-    function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
+    /// @dev `admin` executa apenas no bootstrap (`!triumvirateConfigured`); após configurado o triunvirato,
+    ///      exige chamador Warden e quórum 2-de-3 via `approveRecoveryAction`.
+    function setActivePolicy(bytes32 policyId, uint256 version) external {
+        _requireBootstrapAdminOrWarden();
         (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
         if (!active) {
             revert PolicyNotActive(reasonCode);
         }
+        _consumePostBootstrapQuorum(RECOVERY_SET_ACTIVE_POLICY, keccak256(abi.encode(policyId, version)));
         activePolicyId = policyId;
         activePolicyVersion = version;
         emit ActivePolicyUpdated(policyId, version);
@@ -429,6 +451,24 @@ contract SafetyPlane is ISafetyPlane {
         recoveryNonce += 1;
     }
 
+    /// @dev Durante o bootstrap (`!triumvirateConfigured`), apenas `admin` pode executar.
+    ///      Após `configureWardenTriumvirate`, apenas membros do `Warden Triumvirate` podem executar.
+    function _requireBootstrapAdminOrWarden() internal view {
+        if (!triumvirateConfigured) {
+            if (msg.sender != admin) revert Unauthorized();
+        } else {
+            if (!isWarden(msg.sender)) revert Unauthorized();
+        }
+    }
+
+    /// @dev Consome quórum 2-de-3 e emite `GovernanceMutationExecuted` quando `triumvirateConfigured == true`.
+    function _consumePostBootstrapQuorum(bytes32 actionType, bytes32 targetId) internal {
+        if (triumvirateConfigured) {
+            bytes32 actionHash = _consumeRecoveryQuorum(actionType, targetId);
+            emit GovernanceMutationExecuted(actionType, targetId, actionHash, msg.sender);
+        }
+    }
+
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `SAFETY_VETO` irreversível.
     function computeSignedVetoDigest(bytes32 proposalHash, bytes32 reasonCode) public view returns (bytes32) {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.SAFETY_VETO : reasonCode;
@@ -528,7 +568,11 @@ contract SafetyPlane is ISafetyPlane {
 
     /// @notice Habilita ou desabilita a exigência fail-closed de heartbeat Juno x/clock v2 e seu TTL em segundos.
     /// @dev Quando `enforced == true` e `ttlSeconds == 0`, `isActionAllowed` falha fechado com `REJECTED_INDETERMINATE`.
-    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external onlyAdmin {
+    ///      `admin` executa apenas no bootstrap (`!triumvirateConfigured`); após configurado o triunvirato,
+    ///      exige chamador Warden e quórum 2-de-3 via `approveRecoveryAction`.
+    function setHeartbeatConfig(bool enforced, uint64 ttlSeconds) external {
+        _requireBootstrapAdminOrWarden();
+        _consumePostBootstrapQuorum(RECOVERY_SET_HEARTBEAT_CONFIG, keccak256(abi.encode(enforced, ttlSeconds)));
         heartbeatEnforced = enforced;
         heartbeatTtlSeconds = ttlSeconds;
         emit HeartbeatConfigUpdated(enforced, ttlSeconds);

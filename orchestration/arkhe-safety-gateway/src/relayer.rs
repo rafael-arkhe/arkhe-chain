@@ -16,9 +16,11 @@ use arkhe_federation_proto::{
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
-    encode_record_heartbeat_calldata, solidity_selector, CosmWasmXClockObserver, DistributorError,
-    EvmJsonRpcSafetyPlaneClient, EvmSafetyPlaneState, SafetyPlaneEvmClient, XClockHeartbeatState,
-    XClockObserver,
+    encode_approve_recovery_action_calldata, encode_disarm_circuit_breaker_calldata,
+    encode_place_proposal_hold_calldata, encode_record_heartbeat_calldata,
+    encode_release_proposal_hold_calldata, solidity_selector, CosmWasmXClockObserver,
+    DistributorError, EvmJsonRpcSafetyPlaneClient, EvmSafetyPlaneState, SafetyPlaneEvmClient,
+    XClockHeartbeatState, XClockObserver,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,6 +117,38 @@ impl HeartbeatRelayer {
     pub fn with_quarantine_mesh(mut self, mesh: QuarantineMeshConfig) -> Self {
         self.quarantine_mesh = Some(mesh);
         self
+    }
+
+    /// Despacha `SafetyPlane.sol::placeProposalHold(bytes32,bytes32)` para contenção imediata L7.
+    pub async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.onchain
+            .place_proposal_hold(proposal_hash, reason_code)
+            .await
+    }
+
+    /// Despacha `SafetyPlane.sol::approveRecoveryAction(bytes32)` para aprovação 2-de-3 de Warden.
+    pub async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.onchain.approve_recovery_action(action_hash).await
+    }
+
+    /// Despacha `SafetyPlane.sol::releaseProposalHold(bytes32)` após quórum 2-de-3 do triunvirato.
+    pub async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.onchain.release_proposal_hold(proposal_hash).await
+    }
+
+    /// Despacha `SafetyPlane.sol::disarmCircuitBreaker()` após quórum 2-de-3 do triunvirato.
+    pub async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+        self.onchain.disarm_circuit_breaker().await
     }
 
     /// Avalia um [`CoherenceReport`] assinado e propaga [`NetworkQuarantineOrder`] para todos

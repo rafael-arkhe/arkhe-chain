@@ -4,6 +4,7 @@
 
 use crate::daemon_client::SafetyDaemonClient;
 use arkhe_kernel::kill_switch_model::{EStopState, REJECTED_AUTHORITY_VIOLATION};
+use arkhe_lease_distributor::SafetyPlaneEvmClient;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -15,7 +16,20 @@ use tokio::net::{UnixListener, UnixStream};
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum GatewayAdminCommand {
     Status,
-    TriggerEStop { reason: String },
+    TriggerEStop {
+        reason: String,
+    },
+    PlaceProposalHold {
+        proposal_hash_hex: String,
+        reason_code_hex: String,
+    },
+    ApproveRecoveryAction {
+        action_hash_hex: String,
+    },
+    ReleaseProposalHold {
+        proposal_hash_hex: String,
+    },
+    DisarmCircuitBreaker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,12 +47,15 @@ pub struct GatewayAdminResponse {
     pub external_heartbeat_ttl_remaining_secs: Option<u64>,
     pub peer_uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 pub struct AdminEndpoint {
     daemon: SafetyDaemonClient,
     allowed_uids: Vec<u32>,
+    onchain: Option<Arc<dyn SafetyPlaneEvmClient>>,
 }
 
 impl AdminEndpoint {
@@ -46,11 +63,54 @@ impl AdminEndpoint {
         Self {
             daemon,
             allowed_uids,
+            onchain: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_safety_plane(mut self, onchain: Arc<dyn SafetyPlaneEvmClient>) -> Self {
+        self.onchain = Some(onchain);
+        self
     }
 
     pub fn is_authorized_uid(&self, uid: u32) -> bool {
         self.allowed_uids.contains(&uid)
+    }
+
+    fn parse_bytes32_hex(field: &str, raw: &str) -> Result<[u8; 32], String> {
+        let trimmed = raw.strip_prefix("0x").unwrap_or(raw);
+        let decoded = hex::decode(trimmed)
+            .map_err(|e| format!("campo {field} não é hexadecimal válido: {e}"))?;
+        decoded
+            .try_into()
+            .map_err(|_| format!("campo {field} deve conter exatamente 32 bytes"))
+    }
+
+    fn l7_response(
+        peer_uid: u32,
+        ok: bool,
+        code: &str,
+        tx_hash: Option<String>,
+        error: Option<String>,
+    ) -> GatewayAdminResponse {
+        GatewayAdminResponse {
+            ok,
+            code: code.to_string(),
+            estop_active: !ok,
+            safety_state: if ok {
+                EStopState::Nominal
+            } else {
+                EStopState::ActiveStop
+            },
+            watchdog_level: "L7_SAFETY_PLANE".to_string(),
+            watchdog_stage: None,
+            hardware_estop_active: false,
+            external_heartbeat_fresh: ok,
+            external_heartbeat_ttl_remaining_secs: None,
+            peer_uid: Some(peer_uid),
+            tx_hash,
+            error,
+        }
     }
 
     pub async fn handle_command(
@@ -70,6 +130,7 @@ impl AdminEndpoint {
                 external_heartbeat_fresh: false,
                 external_heartbeat_ttl_remaining_secs: None,
                 peer_uid: Some(peer_uid),
+                tx_hash: None,
                 error: Some("unauthorized_peer_uid".to_string()),
             };
         }
@@ -90,6 +151,7 @@ impl AdminEndpoint {
                         external_heartbeat_ttl_remaining_secs: status
                             .external_heartbeat_ttl_remaining_secs,
                         peer_uid: Some(peer_uid),
+                        tx_hash: None,
                         error: None,
                     }
                 }
@@ -104,6 +166,7 @@ impl AdminEndpoint {
                     external_heartbeat_fresh: false,
                     external_heartbeat_ttl_remaining_secs: None,
                     peer_uid: Some(peer_uid),
+                    tx_hash: None,
                     error: Some(err.to_string()),
                 },
             },
@@ -128,6 +191,7 @@ impl AdminEndpoint {
                             external_heartbeat_ttl_remaining_secs: resp
                                 .external_heartbeat_ttl_remaining_secs,
                             peer_uid: Some(peer_uid),
+                            tx_hash: None,
                             error: resp.error,
                         }
                     }
@@ -142,8 +206,175 @@ impl AdminEndpoint {
                         external_heartbeat_fresh: false,
                         external_heartbeat_ttl_remaining_secs: None,
                         peer_uid: Some(peer_uid),
+                        tx_hash: None,
                         error: Some(err.to_string()),
                     },
+                }
+            }
+            GatewayAdminCommand::PlaceProposalHold {
+                proposal_hash_hex,
+                reason_code_hex,
+            } => {
+                let Some(onchain) = &self.onchain else {
+                    return Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_UNCONFIGURED",
+                        None,
+                        Some("cliente SafetyPlaneEvmClient não configurado no gateway".into()),
+                    );
+                };
+                let proposal_hash =
+                    match Self::parse_bytes32_hex("proposal_hash_hex", &proposal_hash_hex) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Self::l7_response(
+                                peer_uid,
+                                false,
+                                "FAIL_CLOSED_INVALID_ARGUMENT",
+                                None,
+                                Some(e),
+                            );
+                        }
+                    };
+                let reason_code = match Self::parse_bytes32_hex("reason_code_hex", &reason_code_hex)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Self::l7_response(
+                            peer_uid,
+                            false,
+                            "FAIL_CLOSED_INVALID_ARGUMENT",
+                            None,
+                            Some(e),
+                        );
+                    }
+                };
+                match onchain
+                    .place_proposal_hold(proposal_hash, reason_code)
+                    .await
+                {
+                    Ok(tx) => Self::l7_response(
+                        peer_uid,
+                        true,
+                        "OK_PROPOSAL_HOLD_PLACED",
+                        Some(tx),
+                        None,
+                    ),
+                    Err(err) => Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_TX_FAILED",
+                        None,
+                        Some(err.to_string()),
+                    ),
+                }
+            }
+            GatewayAdminCommand::ApproveRecoveryAction { action_hash_hex } => {
+                let Some(onchain) = &self.onchain else {
+                    return Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_UNCONFIGURED",
+                        None,
+                        Some("cliente SafetyPlaneEvmClient não configurado no gateway".into()),
+                    );
+                };
+                let action_hash = match Self::parse_bytes32_hex("action_hash_hex", &action_hash_hex)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Self::l7_response(
+                            peer_uid,
+                            false,
+                            "FAIL_CLOSED_INVALID_ARGUMENT",
+                            None,
+                            Some(e),
+                        );
+                    }
+                };
+                match onchain.approve_recovery_action(action_hash).await {
+                    Ok(tx) => Self::l7_response(
+                        peer_uid,
+                        true,
+                        "OK_RECOVERY_ACTION_APPROVED",
+                        Some(tx),
+                        None,
+                    ),
+                    Err(err) => Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_TX_FAILED",
+                        None,
+                        Some(err.to_string()),
+                    ),
+                }
+            }
+            GatewayAdminCommand::ReleaseProposalHold { proposal_hash_hex } => {
+                let Some(onchain) = &self.onchain else {
+                    return Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_UNCONFIGURED",
+                        None,
+                        Some("cliente SafetyPlaneEvmClient não configurado no gateway".into()),
+                    );
+                };
+                let proposal_hash =
+                    match Self::parse_bytes32_hex("proposal_hash_hex", &proposal_hash_hex) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Self::l7_response(
+                                peer_uid,
+                                false,
+                                "FAIL_CLOSED_INVALID_ARGUMENT",
+                                None,
+                                Some(e),
+                            );
+                        }
+                    };
+                match onchain.release_proposal_hold(proposal_hash).await {
+                    Ok(tx) => Self::l7_response(
+                        peer_uid,
+                        true,
+                        "OK_PROPOSAL_HOLD_RELEASED",
+                        Some(tx),
+                        None,
+                    ),
+                    Err(err) => Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_TX_FAILED",
+                        None,
+                        Some(err.to_string()),
+                    ),
+                }
+            }
+            GatewayAdminCommand::DisarmCircuitBreaker => {
+                let Some(onchain) = &self.onchain else {
+                    return Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_UNCONFIGURED",
+                        None,
+                        Some("cliente SafetyPlaneEvmClient não configurado no gateway".into()),
+                    );
+                };
+                match onchain.disarm_circuit_breaker().await {
+                    Ok(tx) => Self::l7_response(
+                        peer_uid,
+                        true,
+                        "OK_CIRCUIT_BREAKER_DISARMED",
+                        Some(tx),
+                        None,
+                    ),
+                    Err(err) => Self::l7_response(
+                        peer_uid,
+                        false,
+                        "FAIL_CLOSED_SAFETY_PLANE_TX_FAILED",
+                        None,
+                        Some(err.to_string()),
+                    ),
                 }
             }
         }
@@ -269,6 +500,12 @@ async fn handle_admin_peer(
             let method = match cmd {
                 GatewayAdminCommand::Status => "admin_status",
                 GatewayAdminCommand::TriggerEStop { .. } => "admin_trigger_estop",
+                GatewayAdminCommand::PlaceProposalHold { .. } => "admin_place_proposal_hold",
+                GatewayAdminCommand::ApproveRecoveryAction { .. } => {
+                    "admin_approve_recovery_action"
+                }
+                GatewayAdminCommand::ReleaseProposalHold { .. } => "admin_release_proposal_hold",
+                GatewayAdminCommand::DisarmCircuitBreaker => "admin_disarm_circuit_breaker",
             };
             (method, endpoint.handle_command(peer_uid, cmd).await)
         }
@@ -285,6 +522,7 @@ async fn handle_admin_peer(
                 external_heartbeat_fresh: false,
                 external_heartbeat_ttl_remaining_secs: None,
                 peer_uid: Some(peer_uid),
+                tx_hash: None,
                 error: Some(format!("invalid_admin_command: {err}")),
             },
         ),

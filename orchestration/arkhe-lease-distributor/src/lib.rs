@@ -290,6 +290,42 @@ impl EvmJsonRpcSafetyPlaneClient {
         arr.copy_from_slice(&bytes[24..32]);
         Ok(u64::from_be_bytes(arr))
     }
+
+    async fn send_tx(&self, method_label: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendTransaction",
+            "params": [
+                {
+                    "from": self.relayer_from,
+                    "to": self.contract_address,
+                    "data": format!("0x{}", hex::encode(calldata)),
+                }
+            ]
+        });
+        let resp = self
+            .client
+            .post(&self.rpc_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| DistributorError::Evm(e.to_string()))?;
+        if let Some(err) = val.get("error") {
+            return Err(DistributorError::Evm(format!(
+                "{method_label} tx failed: {err}"
+            )));
+        }
+        Ok(val
+            .get("result")
+            .and_then(|v| v.as_str())
+            .unwrap_or("0x")
+            .to_string())
+    }
 }
 
 #[async_trait]
@@ -329,39 +365,37 @@ impl SafetyPlaneEvmClient for EvmJsonRpcSafetyPlaneClient {
         proof_hash: [u8; 32],
     ) -> Result<String, DistributorError> {
         let calldata = encode_record_heartbeat_calldata(juno_height, juno_timestamp, proof_hash);
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_sendTransaction",
-            "params": [
-                {
-                    "from": self.relayer_from,
-                    "to": self.contract_address,
-                    "data": format!("0x{}", hex::encode(calldata)),
-                }
-            ]
-        });
-        let resp = self
-            .client
-            .post(&self.rpc_url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| DistributorError::Evm(e.to_string()))?;
-        if let Some(err) = val.get("error") {
-            return Err(DistributorError::Evm(format!(
-                "recordHeartbeat tx failed: {err}"
-            )));
-        }
-        Ok(val
-            .get("result")
-            .and_then(|v| v.as_str())
-            .unwrap_or("0x")
-            .to_string())
+        self.send_tx("recordHeartbeat", calldata).await
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_place_proposal_hold_calldata(proposal_hash, reason_code);
+        self.send_tx("placeProposalHold", calldata).await
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_approve_recovery_action_calldata(action_hash);
+        self.send_tx("approveRecoveryAction", calldata).await
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        let calldata = encode_release_proposal_hold_calldata(proposal_hash);
+        self.send_tx("releaseProposalHold", calldata).await
+    }
+
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+        let calldata = encode_disarm_circuit_breaker_calldata();
+        self.send_tx("disarmCircuitBreaker", calldata).await
     }
 }
 
