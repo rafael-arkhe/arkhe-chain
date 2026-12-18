@@ -670,6 +670,63 @@ pub struct SimpleWorkRequest {
     pub human_review: Option<HumanReviewEvidence>,
 }
 
+/// Snapshot observacional retornado por `GET /v1/acal/snapshot` e embutido nas respostas de trabalho.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalMonitorSnapshot {
+    #[serde(default)]
+    pub step_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_focus: Option<String>,
+    #[serde(default)]
+    pub monitored_evaluations: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_derived_noise_level: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tau_label: Option<String>,
+    #[serde(default)]
+    pub schema_active: bool,
+    #[serde(default)]
+    pub process_model_active: bool,
+    #[serde(default)]
+    pub broadcast_active: bool,
+    #[serde(default)]
+    pub metacognition_active: bool,
+    #[serde(default)]
+    pub monitoring_authority: String,
+}
+
+impl AcalMonitorSnapshot {
+    /// Retorna `true` quando qualquer módulo ACAL monitorado (AST, self-model, GWT ou HOT) está ablatado.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        !(self.schema_active
+            && self.process_model_active
+            && self.broadcast_active
+            && self.metacognition_active)
+    }
+
+    /// Lista os nomes dos módulos ACAL atualmente inativos/ablatados.
+    #[must_use]
+    pub fn degraded_modules(&self) -> Vec<&'static str> {
+        let mut degraded = Vec::new();
+        if !self.schema_active {
+            degraded.push("schema");
+        }
+        if !self.process_model_active {
+            degraded.push("process_model");
+        }
+        if !self.broadcast_active {
+            degraded.push("broadcast");
+        }
+        if !self.metacognition_active {
+            degraded.push("metacognition");
+        }
+        degraded
+    }
+}
+
 /// Resposta tipada retornada por `POST /v1/work/simple`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimpleWorkResponse {
@@ -692,6 +749,12 @@ pub struct SimpleWorkResponse {
     pub input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_evaluation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_summary: Option<Value>,
 }
 
 /// Envelope canônico aceito por `POST /v1/cognition/handoff` no `arkhe-runtime`.
@@ -812,6 +875,12 @@ pub struct WorkExecutionResponse {
     pub input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_evaluation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_summary: Option<String>,
 }
 
 /// Erros retornados pelo `ArkheRuntimeClient`.
@@ -1067,6 +1136,29 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/federated/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(req), &req.requested_by)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        parse_json_response(resp).await
+    }
+
+    /// Consulta o snapshot observacional ACAL corrente via `GET /v1/acal/snapshot`.
+    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        self.get_acal_snapshot_for_actor(&self.default_actor).await
+    }
+
+    /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
+    pub async fn get_acal_snapshot_for_actor(
+        &self,
+        actor: &str,
+    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        let url = format!("{}/v1/acal/snapshot", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
             .await?
             .send()
             .await
@@ -1424,6 +1516,9 @@ mod tests {
                             cost: None,
                             input_tokens: None,
                             output_tokens: None,
+                            acal_evaluation: None,
+                            acal_snapshot: None,
+                            acal_summary: None,
                         })
                     },
                 ),
@@ -1624,6 +1719,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fed["status"], "EXECUTED");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn simple_work_response_and_get_acal_snapshot_preserve_acal_fields_and_degradation() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use tokio::net::TcpListener;
+
+        let snapshot_payload = serde_json::json!({
+            "step_index": 7,
+            "previous_focus": "aa".repeat(32),
+            "monitored_evaluations": 7,
+            "last_report": { "verdict": "degraded" },
+            "last_derived_noise_level": 0.125,
+            "last_tau_label": "DERIVADO",
+            "schema_active": true,
+            "process_model_active": true,
+            "broadcast_active": true,
+            "metacognition_active": false,
+            "monitoring_authority": "observational_only"
+        });
+        let snap_for_simple = snapshot_payload.clone();
+        let snap_for_get = snapshot_payload.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(move |Json(_req): Json<SimpleWorkRequest>| {
+                    let snap = snap_for_simple.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "record_hash": "11".repeat(32),
+                                "output": "ok",
+                                "acal_evaluation": { "status": "ok" },
+                                "acal_snapshot": snap,
+                                "acal_summary": {
+                                    "acal_monitoring": { "tau_label": "DERIVADO" },
+                                    "authority": "observational_only"
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/acal/snapshot",
+                get(move || {
+                    let snap = snap_for_get.clone();
+                    async move { (StatusCode::OK, Json(snap)) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
+
+        let simple = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "auditar acal".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .unwrap();
+        assert!(simple.acal_evaluation.is_some());
+        assert_eq!(
+            simple.acal_summary.as_ref().unwrap()["acal_monitoring"]["tau_label"],
+            "DERIVADO"
+        );
+        let simple_snap = simple
+            .acal_snapshot
+            .expect("acal_snapshot deve ser preservado");
+        assert_eq!(simple_snap.last_tau_label.as_deref(), Some("DERIVADO"));
+        assert!(simple_snap.is_degraded());
+        assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
+
+        let fetched = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(fetched, simple_snap);
 
         server.abort();
     }
