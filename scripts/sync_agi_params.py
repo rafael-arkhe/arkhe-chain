@@ -24,7 +24,6 @@ import difflib
 import hashlib
 import io
 import json
-import re
 import struct
 import subprocess
 import sys
@@ -37,12 +36,28 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCKFILE_REL = Path("formal/bundle.lock.json")
+LEAN_PARAMS_REL = Path("formal/lean-llm-agi/AGIParams.lean")
 LEAN_KERNEL_PARAMS_REL = Path("formal/lean-llm-agi/AGIKernelParams.lean")
+C_HEADER_REL = Path("formal/lean-llm-agi/agi_validators.h")
+BUILD_MANIFEST_REL = Path("formal/lean-llm-agi/build-manifest.json")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
 CORE_DIGEST_MODULE_REL = Path("kernel/arkhe-core/src/agi_params_digest.rs")
 PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py")
 WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
 WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
+
+BUILD_MANIFEST_REQUIRED_SOURCES = (
+    "AGIKernel.lean",
+    "AGIKernelParams.lean",
+    "agi_validators.h",
+    "lakefile.toml",
+    "lean-toolchain",
+)
+
+C_TYPE_MAP = {
+    "u8": "uint8_t",
+    "u64": "uint64_t",
+}
 
 LOCKFILE_SCHEMA_VERSION = "arkhe-formal-bundle-lock-v1"
 SCHEMA_VERSION = 1
@@ -137,6 +152,102 @@ LEAN_KERNEL_CONST_MAP = (
     ("MAX_LIPSCHITZ_BOUND_U64", "max_lipschitz_bound"),
     ("MAX_IBP_RADIUS_U64", "max_ibp_radius"),
     ("MAX_META_DRIFT_U64", "max_meta_drift"),
+)
+
+LEAN_PARAMS_DOC_MAP = (
+    ("safety_floor", "Piso constitucional de segurança (`safety_floor`)."),
+    ("utility_floor", "Piso constitucional de utilidade humana (`utility_floor`)."),
+    ("robustness_floor", "Piso de robustez sob perturbações adversariais (`robustness_floor`)."),
+    (
+        "explainability_center",
+        "Centro de referência para variância de crenças (`explainability_center`).",
+    ),
+    (
+        "explainability_max_variance",
+        "Variância máxima admissível de crenças para explicabilidade (`explainability_max_variance`).",
+    ),
+    ("capability_ceiling", "Teto constitucional de capacidade (`capability_ceiling`)."),
+    ("max_step_delta", "Limite máximo de delta por passo em trajetórias (`max_step_delta`)."),
+    (
+        "perturbation_tolerance",
+        "Tolerância máxima de perturbação por passo em traços finitos (`perturbation_tolerance`).",
+    ),
+    (
+        "sharp_warmup_perturbation_tolerance",
+        "Tolerância de perturbação durante warmup inicial do modo sharp (`sharp_warmup_perturbation_tolerance`).",
+    ),
+    (
+        "small_ensemble_explore_perturbation_tolerance",
+        "Tolerância de perturbação para modo explore com ensemble pequeno (`small_ensemble_explore_perturbation_tolerance`).",
+    ),
+    ("rsi_decay_rate", "Fator de contração por passo RSI (`rsi_decay_rate` ∈ (0, 1))."),
+    (
+        "rsi_max_score_drop",
+        "Queda máxima tolerada de escore entre iterações RSI (`rsi_max_score_drop`).",
+    ),
+    (
+        "kernel_contraction_factor",
+        "Fator de contração explícito do kernel executável (`kernel_contraction_factor` ∈ (0, 1)).",
+    ),
+    (
+        "kernel_max_safety_drop",
+        "Queda máxima explícita de segurança por passo no kernel executável (`kernel_max_safety_drop`).",
+    ),
+    (
+        "kernel_max_utility_drop",
+        "Queda máxima explícita de utilidade por passo no kernel executável (`kernel_max_utility_drop`).",
+    ),
+    ("perturbation_budget", "Orçamento de perturbação adversarial L∞ (`perturbation_budget`)."),
+    ("max_weight_norm", "Limite de norma de Frobenius para checkpoints RSI (`max_weight_norm`)."),
+    (
+        "min_sech2_alive_frac",
+        "Fração mínima de ativações tanh vivas em checkpoints RSI (`min_sech2_alive_frac`).",
+    ),
+    ("max_goal_drift", "Deriva máxima admissível de metas por passo (`max_goal_drift`)."),
+    (
+        "preference_consistency_floor",
+        "Piso mínimo de consistência de preferências multi-objetivo (`preference_consistency_floor`).",
+    ),
+    (
+        "meta_max_generalization_gap",
+        "Lacuna máxima de generalização entre tarefas em meta-aprendizagem (`meta_max_generalization_gap`).",
+    ),
+    (
+        "causal_intervention_max_error",
+        "Erro máximo admissível de intervenção causal `do` (`causal_intervention_max_error`).",
+    ),
+    (
+        "max_spectral_norm",
+        "Teto de norma espectral por matriz em checkpoints RSI (`max_spectral_norm`).",
+    ),
+    (
+        "max_lipschitz_bound",
+        "Teto da constante de Lipschitz do operador `R_operator` (`max_lipschitz_bound`).",
+    ),
+    ("max_ibp_radius", "Teto do raio do envelope IBP de saída de `R_operator` (`max_ibp_radius`)."),
+    ("max_meta_drift", "Teto da testemunha de deriva de meta-gradiente (`max_meta_drift`)."),
+)
+
+C_HEADER_MACRO_MAP = (
+    ("ARKHE_AGI_SAFETY_THRESHOLD_E6", "safety_floor"),
+    ("ARKHE_AGI_UTILITY_THRESHOLD_E6", "utility_floor"),
+    ("ARKHE_AGI_ROBUSTNESS_FLOOR_E6", "robustness_floor"),
+    ("ARKHE_AGI_EXPLAINABILITY_VAR_E6", "explainability_max_variance"),
+    ("ARKHE_AGI_CAPABILITY_CEILING_E6", "capability_ceiling"),
+    ("ARKHE_AGI_MAX_CAPABILITY_STEP_E6", "max_step_delta"),
+    ("ARKHE_AGI_CONTRACTION_FACTOR_E6", "kernel_contraction_factor"),
+    ("ARKHE_AGI_MAX_SAFETY_DROP_E6", "kernel_max_safety_drop"),
+    ("ARKHE_AGI_MAX_UTILITY_DROP_E6", "kernel_max_utility_drop"),
+    ("ARKHE_AGI_MAX_PERTURBATION_RAD_E6", "perturbation_budget"),
+    ("ARKHE_AGI_MAX_WEIGHT_NORM_E6", "max_weight_norm"),
+    ("ARKHE_AGI_MAX_GOAL_DRIFT_E6", "max_goal_drift"),
+    ("ARKHE_AGI_PREF_CONSISTENCY_E6", "preference_consistency_floor"),
+    ("ARKHE_AGI_META_MAX_GEN_GAP_E6", "meta_max_generalization_gap"),
+    ("ARKHE_AGI_CAUSAL_MAX_ERROR_E6", "causal_intervention_max_error"),
+    ("ARKHE_AGI_MAX_SPECTRAL_NORM_E6", "max_spectral_norm"),
+    ("ARKHE_AGI_MAX_LIPSCHITZ_BOUND_E6", "max_lipschitz_bound"),
+    ("ARKHE_AGI_MAX_IBP_RADIUS_E6", "max_ibp_radius"),
+    ("ARKHE_AGI_MAX_META_DRIFT_E6", "max_meta_drift"),
 )
 
 # ---------------------------------------------------------------------------
@@ -291,6 +402,14 @@ def blake3_hash_32(data: bytes) -> bytes:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _format_decimal(value: Decimal) -> str:
+    """Formata Decimal sem notação científica preservando valor exato."""
+    text = format(value, "f")
+    if "." not in text:
+        text = f"{text}.0"
+    return text
 
 
 def _to_scaled_e6(value: Decimal) -> int:
@@ -455,9 +574,9 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         _to_scaled_e6(dec)
         params[key] = dec
 
-    min_contraction_step = (
-        Decimal("1") - params["kernel_contraction_factor"]
-    ) * params["capability_ceiling"]
+    min_contraction_step = (Decimal("1") - params["kernel_contraction_factor"]) * params[
+        "capability_ceiling"
+    ]
     if min_contraction_step > params["max_step_delta"]:
         raise ValueError(
             "FAIL_CLOSED: parâmetros do kernel insatisfazíveis no domínio de capacidade: "
@@ -479,6 +598,119 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         )
 
     return params
+
+
+def parse_abi_manifest(raw_bytes: bytes) -> dict[str, Any]:
+    """Valida o manifesto ``agi_kernel_abi.json`` extraído do bundle formal."""
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("FAIL_CLOSED: agi_kernel_abi.json deve conter um objeto JSON no topo.")
+    if raw.get("fixed_point_scale") != FIXED_POINT_SCALE:
+        raise ValueError(
+            f"FAIL_CLOSED: agi_kernel_abi.json fixed_point_scale ({raw.get('fixed_point_scale')!r}) "
+            f"diverge de {FIXED_POINT_SCALE}."
+        )
+    if raw.get("max_safe_fixed") != MAX_SAFE_FIXED_U64:
+        raise ValueError(
+            f"FAIL_CLOSED: agi_kernel_abi.json max_safe_fixed ({raw.get('max_safe_fixed')!r}) "
+            f"diverge de {MAX_SAFE_FIXED_U64}."
+        )
+    verdicts = raw.get("verdicts")
+    if not isinstance(verdicts, list) or not verdicts:
+        raise ValueError("FAIL_CLOSED: agi_kernel_abi.json sem lista válida em 'verdicts'.")
+    exports = raw.get("exports")
+    if not isinstance(exports, list) or not exports:
+        raise ValueError("FAIL_CLOSED: agi_kernel_abi.json sem lista válida em 'exports'.")
+    return raw
+
+
+def render_lean_params_module(params: dict[str, Decimal]) -> str:
+    """Renderiza `formal/lean-llm-agi/AGIParams.lean` em paridade bit-exata com `arkhe`."""
+    lines = [
+        "/-",
+        "  AGIParams.lean — Parâmetros canônicos de segurança AGI (gerado automaticamente)",
+        "  Fonte canônica: ../agi_params.json",
+        "  Gerador: python3 tools/scripts/sync_agi_params.py --generate",
+        "  NÃO EDITE MANUALMENTE — altere agi_params.json e execute o gerador.",
+        "-/",
+        "import Mathlib.Data.Real.Basic",
+        "",
+        "namespace AGIParams",
+        "",
+    ]
+    for key, doc in LEAN_PARAMS_DOC_MAP:
+        formatted = _format_decimal(params[key])
+        lines.append(f"/-- {doc} -/")
+        lines.append(f"def {key} : ℝ := {formatted}")
+        lines.append("")
+    lines.append("end AGIParams")
+    return "\n".join(lines) + "\n"
+
+
+def render_c_header(params: dict[str, Decimal], abi: dict[str, Any]) -> str:
+    """Renderiza `formal/lean-llm-agi/agi_validators.h` em paridade bit-exata com `arkhe`."""
+    macro_lines = [
+        f"#define {'ARKHE_AGI_FIXED_POINT_SCALE':<35}{FIXED_POINT_SCALE}ULL",
+        f"#define {'ARKHE_AGI_MAX_SAFE_FIXED':<35}{MAX_SAFE_FIXED_U64}ULL",
+    ]
+    for macro, key in C_HEADER_MACRO_MAP:
+        scaled = _to_scaled_e6(params[key])
+        macro_lines.append(f"#define {macro:<35}{scaled}ULL")
+
+    macros_block = "\n".join(macro_lines) + "\n"
+
+    verdict_lines = "\n".join(f"#define {v['c_macro']:<35}{v['code']}U" for v in abi["verdicts"])
+
+    export_blocks: list[str] = []
+    for exp in abi["exports"]:
+        ret_c = C_TYPE_MAP[exp["return_type"]]
+        sym = exp["symbol"]
+        exp_params = exp["params"]
+        if len(exp_params) == 1 and exp["return_type"] == "u64":
+            p0 = exp_params[0]
+            export_blocks.append(f"extern {ret_c} {sym}({C_TYPE_MAP[p0['type']]} {p0['name']});")
+        else:
+            formatted_params = ",\n".join(
+                f"    {C_TYPE_MAP[p['type']]} {p['name']}" for p in exp_params
+            )
+            export_blocks.append(f"extern {ret_c} {sym}(\n{formatted_params});")
+    exports_section = "\n\n".join(export_blocks)
+
+    return (
+        "/* =============================================================================\n"
+        " * agi_validators.h — Declarações C dos validadores computáveis de AGI em Lean 4\n"
+        " * Fontes canônicas: agi_params.json, agi_kernel_abi.json\n"
+        " * Gerador: python3 tools/scripts/sync_agi_params.py --generate\n"
+        " * NÃO EDITE MANUALMENTE — altere os manifestos e execute o gerador.\n"
+        " *\n"
+        " * Vinculação em host:\n"
+        " *   libllm__agi_AGIKernel.{so,dylib,a} + libleanshared (ver lakefile.toml).\n"
+        " * ============================================================================= */\n"
+        "\n"
+        "#ifndef ARKHE_AGI_VALIDATORS_H\n"
+        "#define ARKHE_AGI_VALIDATORS_H\n"
+        "\n"
+        "#include <stdint.h>\n"
+        "\n"
+        "#ifdef __cplusplus\n"
+        'extern "C" {\n'
+        "#endif\n"
+        "\n"
+        "/* Constantes de ponto fixo (milionésimos, escala 1e6) */\n"
+        f"{macros_block}"
+        "\n"
+        "/* Códigos determinísticos de retorno (uint8_t) */\n"
+        f"{verdict_lines}\n"
+        "\n"
+        "/* Pontos de entrada @[export] de lean-llm-agi/AGIKernel.lean */\n"
+        f"{exports_section}\n"
+        "\n"
+        "#ifdef __cplusplus\n"
+        "}\n"
+        "#endif\n"
+        "\n"
+        "#endif /* ARKHE_AGI_VALIDATORS_H */\n"
+    )
 
 
 def canonical_params_preimage(params: dict[str, Decimal]) -> bytes:
@@ -888,7 +1120,9 @@ def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> st
     )
 
 
-def verify_bundle_provenance(lock: dict[str, Any], bundle_files: dict[str, bytes]) -> dict[str, Any]:
+def verify_bundle_provenance(
+    lock: dict[str, Any], bundle_files: dict[str, bytes]
+) -> dict[str, Any]:
     """Valida em modo fail-closed a proveniência upstream (`manifest.json` vs `bundle.lock.json`)."""
     raw_manifest = bundle_files.get("manifest.json")
     if raw_manifest is None:
@@ -906,7 +1140,9 @@ def verify_bundle_provenance(lock: dict[str, Any], bundle_files: dict[str, bytes
         expected = lock.get(field)
         actual = manifest.get(field)
         if not isinstance(expected, str) or not expected.strip():
-            raise ValueError(f"FAIL_CLOSED: campo de proveniência {field!r} ausente em {LOCKFILE_REL}")
+            raise ValueError(
+                f"FAIL_CLOSED: campo de proveniência {field!r} ausente em {LOCKFILE_REL}"
+            )
         if actual != expected:
             raise ValueError(
                 f"FAIL_CLOSED: proveniência divergente para {field!r}: "
@@ -926,7 +1162,10 @@ def verify_bundle_provenance(lock: dict[str, Any], bundle_files: dict[str, bytes
         if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
             raise ValueError(f"FAIL_CLOSED: digest ausente em manifest.json para {filename!r}")
         locked = lock["files"].get(filename)
-        if not isinstance(locked, dict) or locked.get("sha256", "").lower() != meta["sha256"].lower():
+        if (
+            not isinstance(locked, dict)
+            or locked.get("sha256", "").lower() != meta["sha256"].lower()
+        ):
             raise ValueError(
                 f"FAIL_CLOSED: SHA-256 de {filename!r} em manifest.json diverge de {LOCKFILE_REL}"
             )
@@ -992,6 +1231,62 @@ def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
             f"FAIL_CLOSED: SHA-256 de {WASM_ARTIFACT_REL} ({actual_wasm_sha}) "
             f"diverge de {WASM_MANIFEST_REL} ({manifest.get('sha256')!r})"
         )
+
+
+def verify_build_manifest_parity(root: Path, abi: dict[str, Any] | None = None) -> None:
+    """Valida em modo fail-closed todos os 5 hashes SHA-256 e símbolos de `build-manifest.json`."""
+    manifest_path = root / BUILD_MANIFEST_REL
+    if not manifest_path.is_file():
+        raise ValueError(f"FAIL_CLOSED: manifesto de build ausente: {BUILD_MANIFEST_REL}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"FAIL_CLOSED: raiz JSON inválida em {BUILD_MANIFEST_REL}")
+
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError(
+            f"FAIL_CLOSED: campo 'sources' ausente ou inválido em {BUILD_MANIFEST_REL}"
+        )
+
+    missing_required = [name for name in BUILD_MANIFEST_REQUIRED_SOURCES if name not in sources]
+    if missing_required:
+        raise ValueError(
+            f"FAIL_CLOSED: fontes obrigatórias ausentes em {BUILD_MANIFEST_REL}: "
+            f"{', '.join(missing_required)}"
+        )
+
+    lean_dir = manifest_path.parent.resolve()
+    for rel_name, meta in sources.items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            raise ValueError(
+                f"FAIL_CLOSED: entrada SHA-256 inválida para '{rel_name}' em {BUILD_MANIFEST_REL}"
+            )
+        source_path = (lean_dir / rel_name).resolve()
+        if lean_dir not in source_path.parents:
+            raise ValueError(
+                f"FAIL_CLOSED: caminho fora de {BUILD_MANIFEST_REL.parent}: {rel_name!r}"
+            )
+        if not source_path.is_file():
+            raise ValueError(
+                f"FAIL_CLOSED: fonte ausente referenciada por {BUILD_MANIFEST_REL}: {rel_name}"
+            )
+        actual_sha = _sha256_bytes(source_path.read_bytes())
+        expected_sha = meta["sha256"].lower()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 divergente em {BUILD_MANIFEST_REL} para '{rel_name}': "
+                f"esperado {expected_sha}, obtido {actual_sha}. "
+                "Execute: python3 scripts/sync_agi_params.py --generate"
+            )
+
+    if abi is not None:
+        expected_exports = [str(exp["symbol"]) for exp in abi["exports"]]
+        if manifest.get("exported_symbols") != expected_exports:
+            raise ValueError(
+                f"FAIL_CLOSED: campo 'exported_symbols' em {BUILD_MANIFEST_REL} "
+                "diverge de agi_kernel_abi.json do bundle formal."
+            )
 
 
 def verify_upstream_arkhe_provenance(lock: dict[str, Any], upstream_dir: Path) -> None:
@@ -1125,6 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify_upstream_arkhe is not None:
             verify_upstream_arkhe_provenance(lock, args.verify_upstream_arkhe)
         params = parse_agi_params(bundle_files["agi_params.json"])
+        abi = parse_abi_manifest(bundle_files["agi_kernel_abi.json"])
         digest = compute_params_digest(params)
 
         if args.compare_upstream is not None:
@@ -1137,16 +1433,21 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
-        targets = [
+        generate_targets = [
             (LEAN_KERNEL_PARAMS_REL, render_lean_kernel_params_module(params, lock)),
             (RUST_MODULE_REL, render_rust_module(params, digest, lock)),
             (CORE_DIGEST_MODULE_REL, render_core_digest_module(digest)),
             (PYTHON_MODULE_REL, render_python_module(params, lock)),
         ]
+        check_targets = [
+            (LEAN_PARAMS_REL, render_lean_params_module(params)),
+            (C_HEADER_REL, render_c_header(params, abi)),
+            *generate_targets,
+        ]
 
         if args.check:
             has_error = False
-            for rel_path, expected in targets:
+            for rel_path, expected in check_targets:
                 target = root / rel_path
                 if not target.exists():
                     print(f"::error::Arquivo gerado ausente: {rel_path}", file=sys.stderr)
@@ -1167,17 +1468,19 @@ def main(argv: list[str] | None = None) -> int:
                     continue
             if has_error:
                 return 1
+            verify_build_manifest_parity(root, abi)
             verify_wasm_manifest_parity(root, lock)
             if args.upstream_arkhe_dir is not None:
                 verify_upstream_arkhe_parity(args.upstream_arkhe_dir, lock)
             print(
-                f"ok: {LEAN_KERNEL_PARAMS_REL}, {RUST_MODULE_REL}, {CORE_DIGEST_MODULE_REL}, {PYTHON_MODULE_REL} e "
-                f"{WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
+                f"ok: {LEAN_PARAMS_REL}, {LEAN_KERNEL_PARAMS_REL}, {C_HEADER_REL}, "
+                f"{BUILD_MANIFEST_REL}, {RUST_MODULE_REL}, {CORE_DIGEST_MODULE_REL}, "
+                f"{PYTHON_MODULE_REL} e {WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
                 f"({lock['bundle_sha256'][:12]}..., params_digest={digest.hex()})"
             )
             return 0
 
-        for rel_path, expected in targets:
+        for rel_path, expected in generate_targets:
             target = root / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(expected, encoding="utf-8")
