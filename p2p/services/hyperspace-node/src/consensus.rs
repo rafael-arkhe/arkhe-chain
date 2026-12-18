@@ -1,8 +1,7 @@
 use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
-    read_frame, send_authenticated_request, sign_frame, write_frame, AfirReplaySnapshot,
-    AnchorPayload, HyperspaceMessage, HyperspaceResponse, P2pError, P2pTimeouts,
-    PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
+    read_frame, sign_frame, write_frame, AfirReplaySnapshot, AnchorPayload, HyperspaceMessage,
+    HyperspaceResponse, P2pError, P2pTimeouts, PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
 };
 use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
@@ -1102,67 +1101,6 @@ impl MysticetiConsensusEngine {
         Ok(block)
     }
 
-    async fn broadcast_dag_block(
-        &self,
-        block: DagBlock,
-        anchor: AnchorPayload,
-    ) -> Result<usize, ConsensusAdmissionError> {
-        let peers = self
-            .peers
-            .lock()
-            .map_err(|_| ConsensusAdmissionError::LockPoisoned("peers"))?
-            .clone();
-        if peers.is_empty() {
-            return Ok(0);
-        }
-
-        let expected_hash = block.block_hash;
-        let expected_round = block.round;
-        let broadcast_msg = HyperspaceMessage::DagBlockBroadcast {
-            block,
-            anchor,
-            replay_snapshot: self.replay_snapshot()?,
-        };
-
-        let mut peer_acks = 0usize;
-        for peer in peers {
-            match send_authenticated_request::<HyperspaceMessage, HyperspaceResponse>(
-                peer.addr,
-                Some(peer.pubkey),
-                &self.node_id,
-                &self.signing_key,
-                &broadcast_msg,
-            )
-            .await
-            {
-                Ok(HyperspaceResponse::Ack { block_hash, round })
-                    if block_hash == expected_hash && round == expected_round =>
-                {
-                    peer_acks += 1;
-                }
-                Ok(other) => {
-                    tracing::warn!(
-                        service = "hyperspace-node",
-                        node_id = %self.node_id,
-                        peer_id = %peer.node_id,
-                        ?other,
-                        "Peer não confirmou DagBlockBroadcast"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        service = "hyperspace-node",
-                        node_id = %self.node_id,
-                        peer_id = %peer.node_id,
-                        error = %err,
-                        "Falha ao enviar DagBlockBroadcast ao peer"
-                    );
-                }
-            }
-        }
-        Ok(peer_acks)
-    }
-
     async fn anchor_and_broadcast(&self, anchor: AnchorPayload) -> HyperspaceResponse {
         if let Err(reason) = self.verify_anchor_payload(&anchor) {
             return HyperspaceResponse::Rejected { reason };
@@ -1173,12 +1111,21 @@ impl MysticetiConsensusEngine {
         };
         let block_hash = block.block_hash;
         let round = block.round;
-        let peer_acks = match self.broadcast_dag_block(block, anchor).await {
-            Ok(acks) => acks,
+        let replay_snapshot = match self.replay_snapshot() {
+            Ok(snapshot) => snapshot,
             Err(err) => {
                 return HyperspaceResponse::Rejected {
                     reason: err.to_string(),
                 };
+            }
+        };
+        let peer_acks = match self
+            .broadcast_to_peers(&block, &anchor, &replay_snapshot)
+            .await
+        {
+            Ok(acks) => acks,
+            Err(reason) => {
+                return HyperspaceResponse::Rejected { reason };
             }
         };
         HyperspaceResponse::Anchored {
@@ -3087,5 +3034,191 @@ mod tests {
             matches!(valid_resp, HyperspaceResponse::Anchored { .. }),
             "frame dentro da janela válida deve ser ancorado, obteve {valid_resp:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_anchor_and_broadcast_fails_closed_without_quorum_using_peer_pool() {
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let kp3 = MlDsa65KeyPair::generate();
+        let kp4 = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("quorum-1".to_string(), kp1.public.clone());
+        validators.insert("quorum-2".to_string(), kp2.public.clone());
+        validators.insert("quorum-3".to_string(), kp3.public.clone());
+        validators.insert("quorum-4".to_string(), kp4.public.clone());
+
+        let timeouts = P2pTimeouts {
+            connect: Duration::from_millis(200),
+            handshake: Duration::from_millis(200),
+            write: Duration::from_millis(200),
+            read: Duration::from_millis(200),
+            idle: Duration::from_secs(5),
+        };
+
+        let n1 =
+            MysticetiConsensusEngine::with_validators("quorum-1".into(), kp1, validators.clone())
+                .unwrap()
+                .with_p2p_timeouts(timeouts);
+        let n2 =
+            MysticetiConsensusEngine::with_validators("quorum-2".into(), kp2, validators.clone())
+                .unwrap()
+                .with_p2p_timeouts(timeouts);
+        let n3 =
+            MysticetiConsensusEngine::with_validators("quorum-3".into(), kp3, validators.clone())
+                .unwrap()
+                .with_p2p_timeouts(timeouts);
+        let n4 = MysticetiConsensusEngine::with_validators("quorum-4".into(), kp4, validators)
+            .unwrap()
+            .with_p2p_timeouts(timeouts);
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+        for node in [&n1, &n2, &n3, &n4] {
+            node.add_trusted_afir_key(afir_pk.clone()).unwrap();
+        }
+
+        let (addr1, h1) = n1
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (addr2, h2) = n2
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (addr3, h3) = n3
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let (addr4, h4) = n4
+            .bind_and_serve("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+
+        let ep1 = PeerEndpoint {
+            node_id: "quorum-1".into(),
+            addr: addr1,
+            pubkey: n1.public_key_bytes(),
+        };
+        for peer in [&n2, &n3, &n4] {
+            peer.add_peer(ep1.clone()).unwrap();
+        }
+        n1.add_peer(PeerEndpoint {
+            node_id: "quorum-2".into(),
+            addr: addr2,
+            pubkey: n2.public_key_bytes(),
+        })
+        .unwrap();
+        n1.add_peer(PeerEndpoint {
+            node_id: "quorum-3".into(),
+            addr: addr3,
+            pubkey: n3.public_key_bytes(),
+        })
+        .unwrap();
+        n1.add_peer(PeerEndpoint {
+            node_id: "quorum-4".into(),
+            addr: addr4,
+            pubkey: n4.public_key_bytes(),
+        })
+        .unwrap();
+
+        let client_sk = SigningKey::generate(&mut OsRng);
+        n1.allow_client(client_sk.verifying_key().to_bytes());
+        let now = MysticetiConsensusEngine::now_unix_secs();
+
+        // 1. Com todos os 3 peers ativos, SubmitAfirAnchor atinge quórum (>=2 acks) e popula o PeerConnectionPool.
+        let receipt_ok = afir_signer
+            .issue_receipt(
+                "sess-quorum-ok",
+                1,
+                now,
+                [0x41; 16],
+                "bafk2-weights-quorum",
+                arkhe_core::hash_blake3(b"in-quorum-ok"),
+                arkhe_core::hash_blake3(b"out-quorum-ok"),
+                arkhe_core::hash_blake3(b"root-quorum-ok"),
+            )
+            .unwrap();
+        let ok_resp: HyperspaceResponse = send_authenticated_request(
+            addr1,
+            Some(n1.public_key_bytes()),
+            "client-quorum",
+            &client_sk,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(receipt_ok),
+            },
+        )
+        .await
+        .unwrap();
+        match ok_resp {
+            HyperspaceResponse::Anchored { peer_acks, .. } => {
+                assert!(
+                    peer_acks >= 2,
+                    "quórum de 3 peers exige >= 2 acks, obtido {peer_acks}"
+                );
+            }
+            other => panic!("esperava Anchored com quórum saudável, obteve {other:?}"),
+        }
+
+        let peer2_key = PeerPoolKey {
+            pubkey: n2.public_key_bytes(),
+            addr: addr2,
+        };
+        let peer3_key = PeerPoolKey {
+            pubkey: n3.public_key_bytes(),
+            addr: addr3,
+        };
+        let peer4_key = PeerPoolKey {
+            pubkey: n4.public_key_bytes(),
+            addr: addr4,
+        };
+        let pooled_count = usize::from(n1.peer_pool().has_cached_stream(&peer2_key).await)
+            + usize::from(n1.peer_pool().has_cached_stream(&peer3_key).await)
+            + usize::from(n1.peer_pool().has_cached_stream(&peer4_key).await);
+        assert!(
+            pooled_count >= 2,
+            "anchor_and_broadcast deve reutilizar PeerConnectionPool (conexões em cache: {pooled_count})"
+        );
+
+        // 2. Derruba a maioria dos peers (quorum-3 e quorum-4) e limpa conexões cacheadas deles;
+        // com apenas 1 peer de 3 ativo (< 2 necessários), SubmitAfirAnchor deve falhar fechado (Rejected).
+        h3.abort();
+        h4.abort();
+        let _ = h3.await;
+        let _ = h4.await;
+        n1.peer_pool().evict(&peer3_key).await;
+        n1.peer_pool().evict(&peer4_key).await;
+
+        let receipt_no_quorum = afir_signer
+            .issue_receipt(
+                "sess-quorum-fail",
+                2,
+                now,
+                [0x42; 16],
+                "bafk2-weights-quorum",
+                arkhe_core::hash_blake3(b"in-quorum-fail"),
+                arkhe_core::hash_blake3(b"out-quorum-fail"),
+                arkhe_core::hash_blake3(b"root-quorum-fail"),
+            )
+            .unwrap();
+        let rejected_resp: HyperspaceResponse = send_authenticated_request(
+            addr1,
+            Some(n1.public_key_bytes()),
+            "client-quorum",
+            &client_sk,
+            &HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(receipt_no_quorum),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(rejected_resp, HyperspaceResponse::Rejected { .. }),
+            "sem quórum de peers, anchor_and_broadcast deve retornar Rejected e nunca Anchored com zero/sub-quórum acks: {rejected_resp:?}"
+        );
+
+        h1.abort();
+        h2.abort();
     }
 }
