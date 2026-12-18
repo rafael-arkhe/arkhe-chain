@@ -141,7 +141,6 @@ members = [
   "p2p/crates/l4-governance/arkhe-openclaw",
   "p2p/crates/l4-governance/arkhe-governance-journal",
   "p2p/crates/l4-governance/arkhe-ann-spec",
-  "p2p/crates/l4-governance/arkhe-ann-py",
 
   # P2P Services & Test Suites
   "p2p/services/hyperspace-node",

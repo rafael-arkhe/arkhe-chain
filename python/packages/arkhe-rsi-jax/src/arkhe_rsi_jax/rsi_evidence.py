@@ -36,7 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 try:
-    import arkhe_ann_py as _arkhe_ann_py
+    import arkhe_native as _arkhe_ann_py
 except ImportError:
     _arkhe_ann_py = None
 

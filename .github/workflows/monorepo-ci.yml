@@ -221,7 +221,6 @@ jobs:
             -p arkhe-mobile-verify \
             -p arkhe-mobile-wer \
             -p arkhe-ann-spec \
-            -p arkhe-ann-py \
             -p arkhe-openclaw \
             -p arkhe-governance-journal \
             -p hyperspace-node-service \
@@ -232,7 +231,6 @@ jobs:
             -p arkhe-tests
       - name: Executar Clippy nos crates e serviços P2P
         run: |
-          # arkhe-ann-py é um módulo cdylib PyO3 (extension-module) e é validado via cargo check abaixo.
           cargo clippy --locked --all-targets \
             -p arkhe-p2p \
             -p arkhe-p2p-core \
@@ -259,7 +257,6 @@ jobs:
             -p arkhe-p2p-test \
             -p arkhe-tests \
             -- -D warnings
-          cargo check --locked -p arkhe-ann-py
       - name: Testar arkhe-openclaw e pilha P2P (L1-L4)
         run: |
           cargo test --locked -p arkhe-openclaw

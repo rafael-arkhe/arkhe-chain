@@ -29,7 +29,6 @@ def _write_minimal_arkhe_chain(root: Path) -> None:
         ("orchestration/arkhe-runtime", "arkhe-runtime"),
         ("p2p/crates/l4-governance/arkhe-openclaw", "arkhe-openclaw"),
         ("p2p/crates/l4-governance/arkhe-ann-spec", "arkhe-ann-spec"),
-        ("p2p/crates/l4-governance/arkhe-ann-py", "arkhe-ann-py"),
         ("p2p/crates/common/arkhe-p2p-core", "arkhe-p2p-core"),
         ("contracts/cosmwasm/xclock-heartbeat-supervisor", "xclock-heartbeat-supervisor"),
     ]

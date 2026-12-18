@@ -1195,20 +1195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arkhe-ann-py"
-version = "0.1.0"
-dependencies = [
- "arkhe-ann-spec",
- "arkhe-p2p-core",
- "arkhe-rsi-verifier",
- "blake3",
- "ed25519-dalek",
- "hex",
- "pyo3",
- "serde_json",
-]
-
-[[package]]
 name = "arkhe-ann-spec"
 version = "0.1.0"
 dependencies = [

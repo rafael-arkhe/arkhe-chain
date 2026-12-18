@@ -10,7 +10,8 @@ import arkhe_native
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "rsi_step_delta_v3_3_sharp.json"
+FIXTURES_DIR = REPO_ROOT / "p2p" / "tests" / "fixtures"
+FIXTURE_PATH = FIXTURES_DIR / "rsi_step_delta_v3_3_sharp.json"
 
 
 def _load_fixture() -> dict:
@@ -153,7 +154,7 @@ def test_forged_loss_delta_inconsistent_rejected():
 
 
 def test_verify_rsi_evidence_envelope_json_accepts_real_v2_envelope_and_fails_closed():
-    envelope_path = REPO_ROOT / "tests" / "fixtures" / "rsi_v3_3_v2_envelope_with_ext_digest.json"
+    envelope_path = FIXTURES_DIR / "rsi_v3_3_v2_envelope_with_ext_digest.json"
     raw = envelope_path.read_text(encoding="utf-8")
     envelope = json.loads(raw)
     ed_pub = envelope["attestation"]["public_key_hex"]

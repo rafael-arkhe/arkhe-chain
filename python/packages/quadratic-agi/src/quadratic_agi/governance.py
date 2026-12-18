@@ -38,11 +38,11 @@ import blake3
 from .policy import NON_PRODUCTION_TAG, VerificationPolicy
 
 try:
-    import arkhe_ann_py  # type: ignore[import-not-found]
+    import arkhe_native as arkhe_ann_py
 
-    HAS_ARKHE_ANN_PY = True
+    HAS_ARKHE_ANN_PY = hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_policy")
 except ImportError:  # pragma: no cover - ambiente sem extensão PyO3 compilada
-    arkhe_ann_py = None
+    arkhe_ann_py = None  # type: ignore[assignment]
     HAS_ARKHE_ANN_PY = False
 
 _DOMAIN_CHECKPOINT = b"AKG:COGNITIVE:CHECKPOINT:v1\0"
@@ -555,8 +555,8 @@ def _verify_rsi_evidence_via_ipc(
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
-            "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
-            "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+            "Extensão PyO3 `arkhe_native` indisponível e diretório `arkhe-runtime` não configurado; "
+            "compile `rafael-arkhe/arkhe-chain/python/arkhe-native` ou configure `ARKHE_RUNTIME_DIR`."
         )
 
     if isinstance(bundle, str):
@@ -634,12 +634,13 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str] | None = None,
     bounds: Any = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
-    """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
+    """Verifica um pacote RSI via `arkhe_native` local ou delegação IPC ao `bridge_worker`.
 
-    Falha de forma fechada caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam
+    Falha de forma fechada caso nem `arkhe_native` nem `ARKHE_RUNTIME_DIR` estejam
     disponíveis ou caso o verificador canônico em `arkhe-chain` rejeite o pacote.
     """
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
@@ -648,13 +649,21 @@ def verify_rsi_evidence(
             if isinstance(bundle, str)
             else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
         )
+        pubkeys = list(trusted_pubkeys) if trusted_pubkeys is not None else []
         try:
             if bounds is not None:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
+                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                    bundle_json,
+                    pubkeys,
+                    policy_ceiling=bounds,
+                )
             else:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                    bundle_json,
+                    pubkeys,
+                )
         except Exception as exc:
-            raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
+            raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_native: {exc}") from exc
 
         return {
             "accumulator_hash": str(state.accumulator_hash_hex),
@@ -667,8 +676,8 @@ def verify_rsi_evidence(
         return _verify_rsi_evidence_via_ipc(bundle, bounds=bounds, config=cfg)
 
     raise GovernanceLeaseError(
-        "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
-        "compile `rafael-arkhe/arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py` ou configure `ARKHE_RUNTIME_DIR`."
+        "Extensão PyO3 `arkhe_native` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
+        "compile `rafael-arkhe/arkhe-chain/python/arkhe-native` ou configure `ARKHE_RUNTIME_DIR`."
     )
 
 

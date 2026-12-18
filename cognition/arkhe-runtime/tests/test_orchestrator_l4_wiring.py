@@ -176,6 +176,7 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py():
 
     fixture_path = (
         Path(__file__).resolve().parents[3]
+        / "p2p"
         / "tests"
         / "fixtures"
         / "rsi_step_delta_v3_3_sharp.json"

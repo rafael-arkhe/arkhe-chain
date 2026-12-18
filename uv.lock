@@ -15,7 +15,6 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "arkhe-ann-py",
     "arkhe-attestation",
     "arkhe-ecosystem",
     "arkhe-native",
@@ -444,11 +443,6 @@ wheels = [
 ]
 
 [[package]]
-name = "arkhe-ann-py"
-version = "0.1.0"
-source = { editable = "p2p/crates/l4-governance/arkhe-ann-py" }
-
-[[package]]
 name = "arkhe-attestation"
 version = "0.1.0"
 source = { editable = "python/arkhe-attestation" }
@@ -479,7 +473,6 @@ name = "arkhe-ecosystem"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "arkhe-ann-py" },
     { name = "arkhe-attestation", extra = ["solidity"] },
     { name = "arkhe-native" },
     { name = "arkhe-python-runtime" },
@@ -523,7 +516,6 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "arkhe-ann-py", editable = "p2p/crates/l4-governance/arkhe-ann-py" },
     { name = "arkhe-attestation", extras = ["solidity"], editable = "python/arkhe-attestation" },
     { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "arkhe-python-runtime", editable = "integrations/arkhe-python-runtime" },

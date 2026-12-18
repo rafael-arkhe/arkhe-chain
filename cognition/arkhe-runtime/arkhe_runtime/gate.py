@@ -42,11 +42,6 @@ try:
 except ImportError:
     _Ed25519PublicKey = None  # type: ignore[assignment]
 
-try:
-    import arkhe_ann_py as _arkhe_ann_py  # type: ignore[import-not-found]
-except ImportError:
-    _arkhe_ann_py = None
-
 import arkhe_native as _rust_gate
 from arkhe_native import (
     DEFAULT_ALLOWED_SCOPES,
@@ -104,9 +99,9 @@ def verify_gate_decision_lease(
 
     now = int(time.time()) if now_unix is None else int(now_unix)
 
-    if _arkhe_ann_py is not None and hasattr(_arkhe_ann_py, "verify_gate_decision_lease"):
+    if hasattr(_rust_gate, "verify_gate_decision_lease"):
         try:
-            _arkhe_ann_py.verify_gate_decision_lease(
+            _rust_gate.verify_gate_decision_lease(
                 json.dumps(dict(lease), sort_keys=True, separators=(",", ":"), allow_nan=False),
                 pinned_sidecar_pubkey_hex.strip(),
                 expected_checkpoint_digest=expected_checkpoint_digest,
@@ -120,7 +115,7 @@ def verify_gate_decision_lease(
 
     if _blake3 is None or _Ed25519PublicKey is None:
         raise AuthorityVerificationError(
-            "Dependências criptográficas (blake3 + cryptography ou arkhe_ann_py) indisponíveis para verificar GateDecisionLease"
+            "Dependências criptográficas (blake3 + cryptography ou arkhe_native) indisponíveis para verificar GateDecisionLease"
         )
 
     decision = lease.get("decision")
