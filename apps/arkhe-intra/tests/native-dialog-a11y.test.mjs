@@ -145,4 +145,81 @@ test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectab
     /<span[\s\S]*?className="sr-only"[\s\S]*?role="status"[\s\S]*?aria-live="polite"/,
     'api-keys-tab must mount a visually-hidden role="status" span for copy feedback',
   );
+
+  // WCAG 2.2 SC 1.3.1 / 3.3.2: Scope checkboxes must be grouped with <fieldset> and <legend>
+  assert.ok(
+    apiKeysTab.includes('<fieldset className="api-key-scopes-fieldset">'),
+    'api-keys-tab must wrap authorized scopes in <fieldset className="api-key-scopes-fieldset">',
+  );
+  assert.ok(
+    apiKeysTab.includes('<legend className="api-key-scopes-label">Escopos autorizados</legend>'),
+    'api-keys-tab must label authorized scopes with <legend className="api-key-scopes-label">',
+  );
+  assert.equal(
+    apiKeysTab.includes('<div className="api-key-scopes-fieldset">'),
+    false,
+    'api-keys-tab must not wrap authorized scopes in a plain <div>',
+  );
+
+  // WCAG 2.2 SC 4.1.3: Reveal banner must not carry role="status" or aria-live
+  const bannerTagMatch = apiKeysTab.match(/<section\b[^>]*className="api-key-reveal-banner"[^>]*>/);
+  assert.ok(bannerTagMatch, 'api-keys-tab must render <section className="api-key-reveal-banner">');
+  assert.equal(
+    /role=["']status["']|aria-live=/.test(bannerTagMatch[0]),
+    false,
+    'api-key-reveal-banner must not carry role="status" or aria-live attributes',
+  );
+  assert.ok(
+    bannerTagMatch[0].includes('aria-labelledby="api-key-reveal-title"'),
+    'api-key-reveal-banner must reference its heading via aria-labelledby="api-key-reveal-title"',
+  );
+  assert.ok(
+    apiKeysTab.includes('<h2 id="api-key-reveal-title">'),
+    'api-key-reveal-banner heading must define id="api-key-reveal-title"',
+  );
+
+  // WCAG 2.2 SC 2.4.3: Dialog cleanup must guard previous.focus() and handleRevoke must restore focus to newKeyButtonRef
+  assert.ok(
+    apiKeysTab.includes('previous.isConnected'),
+    'api-keys-tab dialog cleanup must check previous.isConnected before restoring focus',
+  );
+  assert.ok(
+    apiKeysTab.includes('previous.disabled'),
+    'api-keys-tab dialog cleanup must not restore focus to a disabled button',
+  );
+  assert.ok(
+    apiKeysTab.includes('ref={newKeyButtonRef}'),
+    'api-keys-tab must attach newKeyButtonRef to the + Nova chave de API button',
+  );
+  const revokeMatch = apiKeysTab.match(/async function handleRevoke\([\s\S]*?\n  \}/);
+  assert.ok(revokeMatch, 'api-keys-tab must define handleRevoke');
+  assert.match(
+    revokeMatch[0],
+    /await refresh\(\);[\s\S]*newKeyButtonRef\.current\?\.focus\(\)/,
+    'handleRevoke must await refresh() and restore focus to newKeyButtonRef.current',
+  );
+  assert.ok(
+    revokeMatch[0].includes('setCopyAnnouncement('),
+    'handleRevoke must announce revocation via the .sr-only status region',
+  );
+});
+
+test('api-keys-tab renders error notice inside native dialog when pendingAction is open', () => {
+  const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+
+  // Suppress duplicate page-level error banner while the native modal <dialog> is active
+  assert.ok(
+    apiKeysTab.includes('{error && !pendingAction ? <Notice error>{error}</Notice> : null}'),
+    'api-keys-tab must suppress page-level error Notice while pendingAction dialog is open',
+  );
+
+  // Render error Notice inside the native <dialog> body above the backdrop
+  const dialogStart = apiKeysTab.indexOf('<dialog');
+  assert.notEqual(dialogStart, -1, 'api-keys-tab must render a native <dialog>');
+  const dialogEnd = apiKeysTab.indexOf('</dialog>', dialogStart);
+  const dialogSlice = apiKeysTab.slice(dialogStart, dialogEnd);
+  assert.ok(
+    dialogSlice.includes('{error ? <Notice error>{error}</Notice> : null}'),
+    'api-keys-tab must render {error ? <Notice error>{error}</Notice> : null} inside the native <dialog>',
+  );
 });

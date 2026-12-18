@@ -143,6 +143,18 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.ok(billingPage.includes("billing/plans"), '/faturamento must load GET /api/billing/plans');
   assert.ok(billingPage.includes("billing/checkout"), '/faturamento must wire POST /api/billing/checkout');
   assert.ok(billingPage.includes("billing/portal"), '/faturamento must wire POST /api/billing/portal');
+  assert.ok(billingPage.includes("from '@/lib/billing-view'"), '/faturamento must import pure helpers from lib/billing-view');
+  assert.ok(billingPage.includes('resolvePanelState'), '/faturamento must gate panels via resolvePanelState');
+  assert.ok(billingPage.includes('aggregateMonthlySeries'), '/faturamento must aggregate monthly series via aggregateMonthlySeries');
+  assert.ok(billingPage.includes('buildStripePath'), '/faturamento must build Stripe SVG paths via buildStripePath');
+  assert.ok(billingPage.includes('computeQuotaBarSegments'), '/faturamento must normalize quota bars via computeQuotaBarSegments');
+  assert.ok(billingPage.includes('&refresh=true'), '/faturamento must send refresh=true on manual reconciliation');
+  assert.equal(billingPage.includes('&refresh=1'), false, '/faturamento must not send mismatched refresh=1');
+  assert.ok(billingPage.includes('alertsHydrated'), '/faturamento must track alert form hydration');
+  assert.ok(billingPage.includes('Tentar novamente'), '/faturamento must render retry actions on panel errors');
+  assert.equal(existsSync(join(root, 'app/faturamento/faturamento.css')), false, 'orphaned faturamento.css must be deleted');
+  const layoutSrc = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.equal((layoutSrc.match(/import '\.\/auditoria\.css';/g) || []).length, 1, 'layout.tsx must import ./auditoria.css once');
 
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shellSrc.includes("'/faturamento'"), 'Shell must include /faturamento nav link');
@@ -251,8 +263,8 @@ test('Faturamento: QueryPanelState, reconciliação refresh=true, gráfico mensa
     'handleReconcileNow deve capturar erros e exibir Notice de erro inline',
   );
   assert.ok(
-    billingPage.includes('!alertsQuery.isSuccess || alertRows.length === 0'),
-    'formulário de alertas deve bloquear envio antes de alertsQuery.isSuccess resolver',
+    billingPage.includes('!alertsQuery.isSuccess') && billingPage.includes('clearAll: alertRows.length === 0 && confirmClearAlerts'),
+    'formulário de alertas deve bloquear envio antes de alertsQuery.isSuccess resolver e encaminhar clearAll explícito',
   );
 
   // 4. UsageChart sem fatia de 3 pontos, rótulos YYYY-MM e segmentos SVG iniciando com M
@@ -266,14 +278,14 @@ test('Faturamento: QueryPanelState, reconciliação refresh=true, gráfico mensa
     'formatShortDate deve formatar períodos YYYY-MM usando formatPeriodLabel',
   );
   assert.ok(
-    billingPage.includes('let inStripeSegment = false;') && billingPage.includes("const cmd = inStripeSegment ? 'L' : 'M';"),
-    'UsageChart deve iniciar cada segmento contíguo não-nulo de stripeUnits com M',
+    billingPage.includes('buildStripePath(plotted, xFor, yFor)'),
+    'UsageChart deve montar stripePath via buildStripePath iniciando cada segmento contíguo não-nulo com M',
   );
 
   // 5. Normalização da barra de progresso em excesso contra Math.max(100, rawPct)
   assert.ok(
-    billingPage.includes('const progressScale = Math.max(100, rawPct);'),
-    '/faturamento deve normalizar segmentos da barra de cota por Math.max(100, rawPct)',
+    billingPage.includes('computeQuotaBarSegments(rawPct)'),
+    '/faturamento deve normalizar segmentos da barra de cota via computeQuotaBarSegments',
   );
 });
 
