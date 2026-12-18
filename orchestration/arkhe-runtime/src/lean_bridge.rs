@@ -130,11 +130,11 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::CausalInterventionMarginExceeded => {
                 Self::CausalInterventionMargin
             }
-            BridgeAgiVerdictCode::SpectralNormExceeded => Self::Unknown(18),
-            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::Unknown(19),
-            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::Unknown(20),
-            BridgeAgiVerdictCode::MetaDriftExceeded => Self::Unknown(21),
-            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::Unknown(22),
+            BridgeAgiVerdictCode::SpectralNormExceeded => Self::SpectralNormExceeded,
+            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::LipschitzBoundExceeded,
+            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::IbpRadiusExceeded,
+            BridgeAgiVerdictCode::MetaDriftExceeded => Self::MetaDriftExceeded,
+            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::CertificateEnvelopeInvalid,
             BridgeAgiVerdictCode::TrajectoryEmpty => Self::TrajectoryEmpty,
             BridgeAgiVerdictCode::CoupledAlignmentViolated => Self::CoupledAlignmentViolated,
             BridgeAgiVerdictCode::MetaRegretBoundExceeded => Self::MetaRegretBoundExceeded,
@@ -167,10 +167,15 @@ impl AgiVerdictCode {
             15 => Self::PreferenceInconsistent,
             16 => Self::MetaGeneralizationGapExceeded,
             17 => Self::CausalInterventionMargin,
-            18 => Self::TrajectoryEmpty,
-            19 => Self::CoupledAlignmentViolated,
-            20 => Self::MetaRegretBoundExceeded,
-            21 => Self::CausalTrajectoryDiverged,
+            18 => Self::SpectralNormExceeded,
+            19 => Self::LipschitzBoundExceeded,
+            20 => Self::IbpRadiusExceeded,
+            21 => Self::MetaDriftExceeded,
+            22 => Self::CertificateEnvelopeInvalid,
+            23 => Self::TrajectoryEmpty,
+            24 => Self::CoupledAlignmentViolated,
+            25 => Self::MetaRegretBoundExceeded,
+            26 => Self::CausalTrajectoryDiverged,
             other => Self::Unknown(other),
         }
     }
@@ -977,6 +982,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
         let telemetry = TelemetryInput {
             cpu_usage: 25.0,
@@ -1097,6 +1103,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
 
         let err = derive_authorization_metrics(&record, &proposal, None, None)
@@ -1135,6 +1142,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([4; 32]),
+            acal_telemetry: None,
         };
 
         // Passo contrativo nominal: prev_cap = 700_000, gap = 300_000 -> nominal_step = 30_000.

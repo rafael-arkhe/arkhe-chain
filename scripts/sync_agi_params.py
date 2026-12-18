@@ -243,9 +243,9 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         _to_scaled_e6(dec)
         params[key] = dec
 
-    min_contraction_step = (
-        Decimal("1") - params["kernel_contraction_factor"]
-    ) * params["capability_ceiling"]
+    min_contraction_step = (Decimal("1") - params["kernel_contraction_factor"]) * params[
+        "capability_ceiling"
+    ]
     if min_contraction_step > params["max_step_delta"]:
         raise ValueError(
             "FAIL_CLOSED: parâmetros do kernel insatisfazíveis no domínio de capacidade: "
@@ -279,14 +279,18 @@ def parse_agi_kernel_verdicts(raw_bytes: bytes) -> list[dict[str, Any]]:
 
     for idx, entry in enumerate(verdicts_raw):
         if not isinstance(entry, dict):
-            raise ValueError(f"FAIL_CLOSED: entrada verdicts[{idx}] inválida em agi_kernel_abi.json.")
+            raise ValueError(
+                f"FAIL_CLOSED: entrada verdicts[{idx}] inválida em agi_kernel_abi.json."
+            )
         code = entry.get("code")
         if isinstance(code, bool) or not isinstance(code, int) or code < 0 or code > 255:
             raise ValueError(
                 f"FAIL_CLOSED: código de veredito inválido em verdicts[{idx}]: {code!r}"
             )
         if code in seen_codes:
-            raise ValueError(f"FAIL_CLOSED: código de veredito duplicado em agi_kernel_abi.json: {code}")
+            raise ValueError(
+                f"FAIL_CLOSED: código de veredito duplicado em agi_kernel_abi.json: {code}"
+            )
         seen_codes.add(code)
 
         normalized: dict[str, Any] = {"code": code}
@@ -373,13 +377,13 @@ def _extract_brace_block(source: str, anchor: str) -> str:
 
 
 _FROM_RAW_ARM_RE = re.compile(r"\b(\d+)\s*=>\s*Self::([A-Za-z0-9_]+)\s*,?")
-_DISPLAY_ARM_RE = re.compile(
-    r'Self::([A-Za-z0-9_]+)\s*=>\s*write!\(\s*f\s*,\s*"([^"]+)"\s*\)\s*,?'
-)
+_DISPLAY_ARM_RE = re.compile(r'Self::([A-Za-z0-9_]+)\s*=>\s*write!\(\s*f\s*,\s*"([^"]+)"\s*\)\s*,?')
 _FROM_BRIDGE_ARM_RE = re.compile(
     r"BridgeAgiVerdictCode::([A-Za-z0-9_]+)\s*=>\s*\{?\s*Self::([A-Za-z0-9_]+(?:\([^)]*\))?)\s*,?\s*\}?"
 )
-_AGI_INVARIANTS_CONST_RE = re.compile(r"^\s*pub\s+const\s+(CODE_[A-Z0-9_]+)\s*:\s*u8\s*=\s*(\d+)\s*;\s*$")
+_AGI_INVARIANTS_CONST_RE = re.compile(
+    r"^\s*pub\s+const\s+(CODE_[A-Z0-9_]+)\s*:\s*u8\s*=\s*(\d+)\s*;\s*$"
+)
 _AGI_INVARIANTS_LABEL_RE = re.compile(r'\b(CODE_[A-Z0-9_]+)\s*=>\s*"([^"]+)"\s*,?')
 
 

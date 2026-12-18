@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "python" / "arkhe-validators" / "src"))
 
 from arkhe_validators import agi_validators  # noqa: E402
-
 
 VALID_ABI_V2_C = r"""
 #include <stdint.h>
@@ -40,7 +39,7 @@ uint8_t arkhe_agi_validate_coupled_alignment_step(
 ) {
     (void)prev_s;(void)prev_u;(void)prev_c;(void)next_s;(void)next_u;(void)next_c;
     if (goal_drift > 50000ULL) return 14u;
-    if (belief_var > 100000ULL) return 19u;
+    if (belief_var > 100000ULL) return 24u;
     if (pref_cons < 900000ULL) return 15u;
     return 0u;
 }
@@ -49,7 +48,7 @@ uint8_t arkhe_agi_validate_meta_regret_step(
     uint64_t step_reg, uint64_t cum_reg, uint64_t budget
 ) {
     (void)train_l;(void)eval_l;
-    if (shift_l1 > 250000ULL || cum_reg + step_reg > budget) return 20u;
+    if (shift_l1 > 250000ULL || cum_reg + step_reg > budget) return 25u;
     return 0u;
 }
 uint8_t arkhe_agi_validate_causal_trajectory_step(
@@ -57,9 +56,9 @@ uint8_t arkhe_agi_validate_causal_trajectory_step(
     uint64_t lip, uint64_t delta, uint64_t cum_err
 ) {
     (void)cap;
-    if (lip > 2000000ULL) return 21u;
+    if (lip > 2000000ULL) return 26u;
     uint64_t next_err = cum_err + (lip * delta) / 1000000ULL;
-    if (next_err > 50000ULL || safety < 950000ULL + next_err || utility < 800000ULL + next_err) return 21u;
+    if (next_err > 50000ULL || safety < 950000ULL + next_err || utility < 800000ULL + next_err) return 26u;
     return 0u;
 }
 void lean_initialize_runtime_module(void) {}
