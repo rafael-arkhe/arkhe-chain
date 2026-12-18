@@ -479,8 +479,9 @@ use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
     Ed25519AuthorizationStore, ExecutionDecision, HybridNonceWalConfig, InitialKillSwitchMode,
-    LoopbackMcuTransport, McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision,
-    SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
+    LoopbackMcuTransport, McuSafetyPlaneClient, RtDispatchConfig, RtDispatchRequest,
+    SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
+    SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
 #[cfg(feature = "test-utils")]
 use ed25519_dalek::SigningKey;
@@ -1239,6 +1240,16 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
         .disengage_kill_switch(&operator(), "benchmark concorrente AAE-6", 1_000)
         .unwrap();
 
+    let mut rt_worker = Arc::clone(&executor).spawn_rt_worker(RtDispatchConfig {
+        spsc_capacity: 64,
+        mpsc_capacity: 4096,
+        max_batch_size: 64,
+        spin_iters: 2048,
+    });
+    let spsc = rt_worker
+        .take_spsc_sender()
+        .expect("canal SPSC primário de 1 kHz deve estar disponível");
+
     let warm_prop = make_proposal(digest_u64(u64::MAX), 25.0);
     let warm_tok = sign_authorization_token(
         &key,
@@ -1248,27 +1259,38 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
         warm_prop.context_id,
         i64::MAX,
     );
-    assert!(executor
-        .execute(&warm_prop, &warm_tok, state_hash, 2_000)
+    assert!(spsc
+        .submit_and_wait(RtDispatchRequest::new(
+            warm_prop, warm_tok, state_hash, 2_000
+        ))
         .is_approved());
 
+    let rt_handle = rt_worker.handle();
     let barrier = Arc::new(Barrier::new(threads));
     let mut handles = Vec::with_capacity(threads);
     for items in workloads {
-        let exec = Arc::clone(&executor);
+        let producer = rt_handle.clone();
         let bar = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             let mut latencies_ns = Vec::with_capacity(items.len());
+            let mut tickets = Vec::with_capacity(items.len());
             bar.wait();
-            for (proposal, token) in &items {
+            for (proposal, token) in items {
+                let req = RtDispatchRequest::new(proposal, token, state_hash, 2_000);
                 let start = Instant::now();
-                let decision = exec.execute(proposal, token, state_hash, 2_000);
+                let ticket = producer
+                    .submit(req)
+                    .expect("submissão sem lock na fila MPSC do worker RT falhou");
                 let elapsed_ns = start.elapsed().as_nanos();
+                tickets.push(ticket);
+                latencies_ns.push(elapsed_ns);
+            }
+            for ticket in tickets {
+                let decision = ticket.wait();
                 assert!(
                     decision.is_approved(),
-                    "execução nominal falhou: {decision:?}"
+                    "execução nominal no worker RT falhou: {decision:?}"
                 );
-                latencies_ns.push(elapsed_ns);
             }
             latencies_ns
         }));
@@ -1286,7 +1308,7 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
     let max_us = (*all_ns.last().unwrap() as f64) / 1_000.0;
 
     println!(
-        "=== Benchmark AAE-6 Ed25519 + SafetyPlane ({} ops, {} threads) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us",
+        "=== Benchmark AAE-6 RT Single-Writer SPSC/MPSC + Ed25519 + SafetyPlane ({} ops, {} threads) === p50={p50_us:.2}us p95={p95_us:.2}us p99={p99_us:.2}us max={max_us:.2}us",
         all_ns.len(),
         threads
     );
@@ -1298,7 +1320,124 @@ fn aae_6_release_latency_p99_under_100_us_with_16_threads() {
         "latência p99 ({p99_us:.2} us) excedeu o orçamento de 100 us sob 16 threads"
     );
 
-    executor.shutdown().unwrap();
+    rt_worker.shutdown().unwrap();
+    drop(rt_worker);
+    drop(executor);
+    cleanup_db(&db_path);
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn rt_worker_preserves_aae2_aae4_and_fail_closed_shutdown() {
+    let db_path = temp_db_path("rt-worker-invariants");
+    let key = signing_key(0xAB);
+    let store = Ed25519AuthorizationStore::from_signing_key(&key);
+    let state_hash = digest(61);
+    let shared_nonce = digest(62);
+    let proposal = make_proposal(shared_nonce, 30.0);
+    let token = sign_authorization_token(
+        &key,
+        proposal.proposal_hash,
+        state_hash,
+        proposal.nonce,
+        proposal.context_id,
+        100_000,
+    );
+
+    let executor = Arc::new(
+        AuthorizedActionExecutor::open_halted(
+            &db_path,
+            default_mcu_client(),
+            store,
+            RecordingDispatcher::new(),
+        )
+        .unwrap(),
+    );
+    executor
+        .disengage_kill_switch(&operator(), "habilitando invariantes RT worker", 1_000)
+        .unwrap();
+
+    let mut rt_worker = Arc::clone(&executor).spawn_rt_worker_default();
+    let spsc = rt_worker
+        .take_spsc_sender()
+        .expect("canal SPSC primário deve estar disponível");
+    let rt_handle = rt_worker.handle();
+
+    // AAE-4 via SPSC: comando não-finito com token forjado falha em SafetyPlane antes do token.
+    let invalid_proposal = make_proposal(digest(63), f64::NAN);
+    let mut forged_token = token.clone();
+    forged_token.nonce = invalid_proposal.nonce;
+    forged_token.signature = [0xFF; 64];
+    let safety_first = spsc.submit_and_wait(RtDispatchRequest::new(
+        invalid_proposal,
+        forged_token,
+        state_hash,
+        2_000,
+    ));
+    assert_eq!(
+        safety_first.blocked_code(),
+        Some(BlockedCode::BlockedSafetyViolation),
+        "worker RT deve avaliar SafetyPlane antes da validação do token (AAE-4)"
+    );
+
+    // AAE-2 via MPSC: 16 threads concorrentes submetendo o mesmo nonce -> exatamente 1 aprovação.
+    let threads = 16usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let producer = rt_handle.clone();
+        let bar = Arc::clone(&barrier);
+        let prop = proposal.clone();
+        let tok = token.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            producer.submit_and_wait(RtDispatchRequest::new(prop, tok, state_hash, 2_000))
+        }));
+    }
+
+    let mut approved = 0usize;
+    let mut replay_blocked = 0usize;
+    for handle in handles {
+        match handle.join().unwrap() {
+            ExecutionDecision::Approved(_) => approved += 1,
+            ExecutionDecision::Blocked {
+                code: BlockedCode::BlockedReplayNonce,
+                ..
+            } => replay_blocked += 1,
+            other => panic!("decisão inesperada sob worker RT AAE-2: {other:?}"),
+        }
+    }
+    assert_eq!(approved, 1, "exatamente 1 execução deve ser aprovada");
+    assert_eq!(
+        replay_blocked, 15,
+        "exatamente 15 replays devem ser bloqueados"
+    );
+    assert_eq!(executor.dispatcher().count(), 1);
+
+    // Shutdown determinístico e fail-closed para novas submissões SPSC e MPSC.
+    rt_worker.shutdown().unwrap();
+    let after_close_mpsc = rt_handle.submit_and_wait(RtDispatchRequest::new(
+        make_proposal(digest(64), 10.0),
+        token.clone(),
+        state_hash,
+        3_000,
+    ));
+    assert_eq!(
+        after_close_mpsc.blocked_code(),
+        Some(BlockedCode::BlockedDependencyUnavailable)
+    );
+    let after_close_spsc = spsc.submit_and_wait(RtDispatchRequest::new(
+        make_proposal(digest(65), 10.0),
+        token,
+        state_hash,
+        3_000,
+    ));
+    assert_eq!(
+        after_close_spsc.blocked_code(),
+        Some(BlockedCode::BlockedDependencyUnavailable)
+    );
+
+    drop(rt_worker);
     drop(executor);
     cleanup_db(&db_path);
 }
