@@ -1205,10 +1205,8 @@ async fn commit_proposed_work_inner(
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    headers: HeaderMap,
+    Extension(_auth): Extension<AuthenticatedActor>,
 ) -> Result<Json<Value>, ApiError> {
-    let locale = resolve_locale(&headers);
-    let _auth = authenticate(&headers, &s, locale)?;
     let snapshot = s.acal_snapshot();
     Ok(Json(json!(snapshot)))
 }
