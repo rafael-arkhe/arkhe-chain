@@ -418,7 +418,7 @@ target_removal_version = "0.3.0-wave2"
 sunset_date = "2027-03-31"
 sunset_owner = "rafael-arkhe/arkhe-chain"
 consolidation_status = "pendente-consolidacao-arkhe-os-e-quadratic-agi"
-tracking_prs = []
+tracking_prs = ["rafael-arkhe/arkhe-os#228", "rafael-arkhe/quadratic-agi#449"]
 legacy_paths = [
     { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
