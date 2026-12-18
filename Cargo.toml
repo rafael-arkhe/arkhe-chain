@@ -72,7 +72,6 @@ members = [
   "storage/sql/crates/arkhe-sql-migrate",
   # Verification
   "verification/crates/arkhe-spdx-eval",
-  "verification/crates/arkhe-spdx-prover",
   "verification/crates/arkhe-verify-core",
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
@@ -129,7 +128,6 @@ members = [
   "p2p/crates/common/arkhe-sp1-prover",
   "p2p/crates/common/arkhe-tee",
   "p2p/crates/common/arkhe-test-utils",
-  "p2p/crates/common/arkhe-zkvm-prover",
   "p2p/crates/l1-distribution/arkhe-omninode-client",
   "p2p/crates/l1-distribution/arkhe-hyperspace-sdk",
   "p2p/crates/l1-distribution/arkhe-petals-adapter",
@@ -161,10 +159,12 @@ members = [
   "contracts/cosmwasm/xclock-heartbeat-supervisor",
 ]
 
-# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
+# Bindings FFI nativos Android JNI, o guest SP1 (riscv32im-succinct-zkvm-elf), os provers RISC Zero isolados (`prover/Cargo.toml`) e contratos isolados Arbitrum Stylus (subárvore contracts/agievm) permanecem excluídos do workspace raiz.
 exclude = [
   "p2p/mobile/native",
   "p2p/crates/common/arkhe-zkvm-guest",
+  "p2p/crates/common/arkhe-zkvm-prover",
+  "verification/crates/arkhe-spdx-prover",
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
@@ -214,7 +214,6 @@ arkhe-governance-journal = { path = "p2p/crates/l4-governance/arkhe-governance-j
 arkhe-ann-spec = { path = "p2p/crates/l4-governance/arkhe-ann-spec" }
 arkhe-rsi-verifier = { path = "governance/arkhe-rsi-verifier" }
 arkhe-tee = { path = "p2p/crates/common/arkhe-tee", default-features = false }
-arkhe-zkvm-prover = { path = "p2p/crates/common/arkhe-zkvm-prover", default-features = false }
 
 # Unified shared external dependencies
 anyhow = "1"
