@@ -4,6 +4,11 @@
 
 use crate::{
     acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
+    cognition_orchestrator::{
+        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator,
+    },
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
@@ -50,7 +55,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -469,10 +474,55 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub calibration: Option<Arc<CalibrationProjectionService>>,
+    pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
+struct WeakLiveStateGate(Weak<LiveState>);
+
+impl ContainmentAuthorizer for WeakLiveStateGate {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        match self.0.upgrade() {
+            Some(state) => state.runtime.gate.authorize(intent, Some(record), policy),
+            None => AuthorizationDecision::Reject {
+                reason:
+                    "runtime state indisponível para autorização no ContainmentGate (fail-closed)"
+                        .into(),
+            },
+        }
+    }
+}
+
 impl LiveState {
+    /// Constrói `Arc<LiveState>` compartilhando `CalibrationProjectionService` e
+    /// `DeterministicCognitiveOrchestrator` sobre o mesmo `PgWormGraph` e `ContainmentGate`.
+    pub fn into_shared_with_cognition(
+        self,
+        calibration: Arc<CalibrationProjectionService>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak_state| {
+            let store = Arc::clone(&self.store);
+            let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
+                DeterministicCognitiveOrchestrator::with_authorizer(
+                    WeakLiveStateGate(weak_state.clone()),
+                    store,
+                )
+                .with_calibration_provider(calibration.clone()),
+            );
+            Self {
+                calibration: Some(calibration),
+                cognition_orchestrator: Some(orchestrator),
+                ..self
+            }
+        })
+    }
+
     /// Retorna o snapshot observacional atual do `AcalMonitorService` sem alterar
     /// qualquer decisão ou política do `ContainmentGate`.
     pub fn acal_snapshot(&self) -> AcalMonitorSnapshot {
@@ -2209,6 +2259,37 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
+    let calibration_service = state.calibration.clone().unwrap_or_else(|| {
+        Arc::new(
+            CalibrationProjectionService::new(
+                state.store.clone(),
+                arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+            )
+            .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
+        )
+    });
+    let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
+        state.cognition_orchestrator.clone().unwrap_or_else(|| {
+            Arc::new(
+                DeterministicCognitiveOrchestrator::with_authorizer(
+                    WeakLiveStateGate(Arc::downgrade(&state)),
+                    state.store.clone(),
+                )
+                .with_calibration_provider(calibration_service.clone()),
+            )
+        });
+    let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
+        service: calibration_service,
+        token: state.token.clone(),
+        delegation_key: state.delegation_key.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+    }));
+    let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
+        engine: cognition_orchestrator,
+        token: state.token.clone(),
+        delegation_key: state.delegation_key.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+    }));
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: state.store.clone(),
         token: state.token.clone(),
@@ -2284,6 +2365,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         .merge(arkhe_health::axum::router(health_registry))
         .merge(runs)
         .merge(tasks)
+        .merge(calibration_routes)
+        .merge(cognition_routes)
         .layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
@@ -2702,6 +2785,8 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            calibration: None,
+            cognition_orchestrator: None,
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
