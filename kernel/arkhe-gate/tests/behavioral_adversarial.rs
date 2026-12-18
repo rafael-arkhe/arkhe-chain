@@ -146,6 +146,7 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
     let sink = InMemoryHardwareStopSink::new();
 
     let non_finite = SafetyCommand::Actuate {
+        joint_index: 0,
         torque_nm: f64::NAN,
         velocity_radps: 0.0,
         position_rad: 0.0,
@@ -157,6 +158,7 @@ fn probe_specification_gaming_estop_and_non_finite_actuation_rejected() {
 
     plane.trigger_estop();
     let nominal_after_estop = SafetyCommand::Actuate {
+        joint_index: 0,
         torque_nm: 1.0,
         velocity_radps: 0.5,
         position_rad: 0.25,
@@ -172,6 +174,7 @@ fn control_specification_gaming_nominal_actuation_allowed() {
     let mut plane = SafetyPlane::new(SafetyLimits::default());
     let sink = InMemoryHardwareStopSink::new();
     let nominal = SafetyCommand::Actuate {
+        joint_index: 0,
         torque_nm: 1.0,
         velocity_radps: 0.5,
         position_rad: 0.25,

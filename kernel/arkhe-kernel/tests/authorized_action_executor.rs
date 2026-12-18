@@ -37,7 +37,7 @@ mod cross_process_consumers {
         update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
         AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
         ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits,
-        SafetyPlaneClient, UnixSocketMcuServer,
+        SafetyPlaneClient, UnconfiguredLocalSensorSource, UnixSocketMcuServer,
     };
     use arkhe_safety_mcu::DOF_COUNT as MCU_DOF_COUNT;
     use arkhe_safety_transport::PeerUidPolicy;
@@ -118,6 +118,7 @@ mod cross_process_consumers {
             mcu_sk,
             gov_vk,
             true,
+            std::sync::Arc::new(UnconfiguredLocalSensorSource),
         );
 
         let rt = tokio::runtime::Builder::new_current_thread()

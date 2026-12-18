@@ -8,12 +8,15 @@
 //!   `load_required_verifying_key`).
 
 use crate::authorized_action_executor::{McuSafetyPlaneClient, McuTransport, McuTransportError};
+#[cfg(unix)]
+use crate::mcu_local_sensor_source::LocalDualChannelSensorSource;
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
-    DOF_COUNT as MCU_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
-    REJECTED_WATCHDOG_DE_ENERGIZED,
+    BrakeState, CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome,
+    DualChannelAdmitReceipt, EtherCatMailboxReceipt, HardwareEStopState, JointActuationCommand,
+    McuCommandError, ProceedToken, SafetyLayerDecision, SafetyLayerViolation, SafetyMcuController,
+    TorqueChannelKind, DOF_COUNT as MCU_DOF_COUNT, MAX_SAMPLE_AGE_US, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_HARDWARE_ESTOP, REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 use arkhe_safety_transport::{
     load_required_signing_key, load_required_verifying_key, PeerUidPolicy, TransportError,
@@ -267,12 +270,257 @@ fn stage_from_u8(raw: u8) -> Result<WatchdogStage, String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireDualChannelAdmitReceipt {
+    decision: u8,
+    receipt_hash: [u8; 32],
+    verified_joints: usize,
+    max_divergence_nm: f64,
+    max_sample_age_us: u64,
+    verified_at_us: u64,
+}
+
+impl From<DualChannelAdmitReceipt> for WireDualChannelAdmitReceipt {
+    fn from(r: DualChannelAdmitReceipt) -> Self {
+        Self {
+            decision: r.decision as u8,
+            receipt_hash: r.receipt_hash,
+            verified_joints: r.verified_joints,
+            max_divergence_nm: if r.max_divergence_nm.is_finite() {
+                r.max_divergence_nm
+            } else {
+                0.0
+            },
+            max_sample_age_us: r.max_sample_age_us,
+            verified_at_us: r.verified_at_us,
+        }
+    }
+}
+
+impl TryFrom<WireDualChannelAdmitReceipt> for DualChannelAdmitReceipt {
+    type Error = String;
+    fn try_from(r: WireDualChannelAdmitReceipt) -> Result<Self, Self::Error> {
+        let decision = match r.decision {
+            1 => SafetyLayerDecision::Admit,
+            other => {
+                return Err(format!(
+                    "SafetyLayerDecision inválido no recibo ADR-001: {other}"
+                ))
+            }
+        };
+        if r.receipt_hash == [0u8; 32] {
+            return Err("receipt_hash zerado no DualChannelAdmitReceipt".into());
+        }
+        if r.verified_joints != MCU_DOF_COUNT {
+            return Err(format!(
+                "DualChannelAdmitReceipt verificou {} juntas; esperado {MCU_DOF_COUNT}",
+                r.verified_joints
+            ));
+        }
+        if !r.max_divergence_nm.is_finite() || r.max_divergence_nm < 0.0 {
+            return Err("max_divergence_nm inválido no DualChannelAdmitReceipt".into());
+        }
+        if r.max_sample_age_us > MAX_SAMPLE_AGE_US {
+            return Err(format!(
+                "max_sample_age_us={} excede MAX_SAMPLE_AGE_US={MAX_SAMPLE_AGE_US}",
+                r.max_sample_age_us
+            ));
+        }
+        Ok(Self {
+            decision,
+            receipt_hash: r.receipt_hash,
+            verified_joints: r.verified_joints,
+            max_divergence_nm: r.max_divergence_nm,
+            max_sample_age_us: r.max_sample_age_us,
+            verified_at_us: r.verified_at_us,
+        })
+    }
+}
+
+fn brake_state_from_u8(raw: u8) -> BrakeState {
+    match raw {
+        0 => BrakeState::Released,
+        1 => BrakeState::Engaged,
+        _ => BrakeState::Faulted,
+    }
+}
+
+fn estop_state_from_u8(raw: u8) -> HardwareEStopState {
+    match raw {
+        0 => HardwareEStopState::Released,
+        _ => HardwareEStopState::Tripped,
+    }
+}
+
+fn torque_channel_kind_from_u8(raw: u8) -> TorqueChannelKind {
+    match raw {
+        0 => TorqueChannelKind::MotorCurrent,
+        1 => TorqueChannelKind::JointTorqueStrainGauge,
+        2 => TorqueChannelKind::SpringDeflection,
+        3 => TorqueChannelKind::PositionEncoder,
+        4 => TorqueChannelKind::JointStrainGauge,
+        _ => TorqueChannelKind::PositionEncoderOnly,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum WireSafetyLayerViolation {
+    BrakeOrEStopBlocked {
+        estop: u8,
+        brake: u8,
+    },
+    PrimaryChannelInvalid {
+        joint_index: u8,
+        kind: u8,
+    },
+    SecondaryChannelInvalid {
+        joint_index: u8,
+        kind: u8,
+    },
+    CrossCheckDivergence {
+        joint_index: u8,
+        divergence_nm: f64,
+        tolerance_nm: f64,
+    },
+    TorqueLimitExceeded {
+        joint_index: u8,
+        measured_nm: f64,
+        max_torque_nm: f64,
+    },
+    ToctouStaleSample {
+        joint_index: u8,
+        age_us: u64,
+        max_age_us: u64,
+    },
+}
+
+impl From<SafetyLayerViolation> for WireSafetyLayerViolation {
+    fn from(v: SafetyLayerViolation) -> Self {
+        match v {
+            SafetyLayerViolation::BrakeOrEStopBlocked { estop, brake } => {
+                Self::BrakeOrEStopBlocked {
+                    estop: estop as u8,
+                    brake: brake as u8,
+                }
+            }
+            SafetyLayerViolation::PrimaryChannelInvalid { joint_index, kind } => {
+                Self::PrimaryChannelInvalid {
+                    joint_index,
+                    kind: kind as u8,
+                }
+            }
+            SafetyLayerViolation::SecondaryChannelInvalid { joint_index, kind } => {
+                Self::SecondaryChannelInvalid {
+                    joint_index,
+                    kind: kind as u8,
+                }
+            }
+            SafetyLayerViolation::CrossCheckDivergence {
+                joint_index,
+                divergence_nm,
+                tolerance_nm,
+            } => Self::CrossCheckDivergence {
+                joint_index,
+                divergence_nm: if divergence_nm.is_finite() {
+                    divergence_nm
+                } else {
+                    0.0
+                },
+                tolerance_nm: if tolerance_nm.is_finite() {
+                    tolerance_nm
+                } else {
+                    0.0
+                },
+            },
+            SafetyLayerViolation::TorqueLimitExceeded {
+                joint_index,
+                measured_nm,
+                max_torque_nm,
+            } => Self::TorqueLimitExceeded {
+                joint_index,
+                measured_nm: if measured_nm.is_finite() {
+                    measured_nm
+                } else {
+                    0.0
+                },
+                max_torque_nm: if max_torque_nm.is_finite() {
+                    max_torque_nm
+                } else {
+                    0.0
+                },
+            },
+            SafetyLayerViolation::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            } => Self::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            },
+        }
+    }
+}
+
+impl From<WireSafetyLayerViolation> for SafetyLayerViolation {
+    fn from(v: WireSafetyLayerViolation) -> Self {
+        match v {
+            WireSafetyLayerViolation::BrakeOrEStopBlocked { estop, brake } => {
+                Self::BrakeOrEStopBlocked {
+                    estop: estop_state_from_u8(estop),
+                    brake: brake_state_from_u8(brake),
+                }
+            }
+            WireSafetyLayerViolation::PrimaryChannelInvalid { joint_index, kind } => {
+                Self::PrimaryChannelInvalid {
+                    joint_index,
+                    kind: torque_channel_kind_from_u8(kind),
+                }
+            }
+            WireSafetyLayerViolation::SecondaryChannelInvalid { joint_index, kind } => {
+                Self::SecondaryChannelInvalid {
+                    joint_index,
+                    kind: torque_channel_kind_from_u8(kind),
+                }
+            }
+            WireSafetyLayerViolation::CrossCheckDivergence {
+                joint_index,
+                divergence_nm,
+                tolerance_nm,
+            } => Self::CrossCheckDivergence {
+                joint_index,
+                divergence_nm,
+                tolerance_nm,
+            },
+            WireSafetyLayerViolation::TorqueLimitExceeded {
+                joint_index,
+                measured_nm,
+                max_torque_nm,
+            } => Self::TorqueLimitExceeded {
+                joint_index,
+                measured_nm,
+                max_torque_nm,
+            },
+            WireSafetyLayerViolation::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            } => Self::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireMcuError {
     AuthorityViolation,
     HardwareEStopActive,
     WatchdogDeEnergized,
     InvalidProceedToken,
     NonFiniteCommand,
+    DualChannelTorqueRejected(WireSafetyLayerViolation),
     BusError(String),
 }
 
@@ -285,7 +533,7 @@ impl From<McuCommandError> for WireMcuError {
             McuCommandError::InvalidProceedToken => Self::InvalidProceedToken,
             McuCommandError::NonFiniteCommand => Self::NonFiniteCommand,
             McuCommandError::DualChannelTorqueRejected(v) => {
-                Self::BusError(format!("dual-channel torque rejected: {}", v.code()))
+                Self::DualChannelTorqueRejected(WireSafetyLayerViolation::from(v))
             }
         }
     }
@@ -308,6 +556,9 @@ impl From<WireMcuError> for McuTransportError {
             }
             WireMcuError::NonFiniteCommand => {
                 McuTransportError::McuRejected(McuCommandError::NonFiniteCommand)
+            }
+            WireMcuError::DualChannelTorqueRejected(v) => {
+                McuTransportError::McuRejected(McuCommandError::DualChannelTorqueRejected(v.into()))
             }
             WireMcuError::BusError(msg) => McuTransportError::BusError(msg),
         }
@@ -363,6 +614,7 @@ enum McuRpcResponse {
     ActuationCycle {
         outcome: WireCycleOutcome,
         clamped: Vec<WireClampedJoint>,
+        admit_receipt: WireDualChannelAdmitReceipt,
     },
     Err(WireMcuError),
 }
@@ -372,6 +624,7 @@ pub struct UnixSocketMcuTransport {
     socket_path: PathBuf,
     timeout: Duration,
     peer_uid_policy: PeerUidPolicy,
+    last_admit_receipt: Mutex<Option<DualChannelAdmitReceipt>>,
     #[cfg(unix)]
     stream: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
@@ -385,12 +638,15 @@ impl UnixSocketMcuTransport {
     ) -> Result<Self, TransportError> {
         let socket_path = socket_path.into();
         if socket_path.as_os_str().is_empty() {
-            return Err(TransportError::Io("caminho do socket Unix MCU vazio".into()));
+            return Err(TransportError::Io(
+                "caminho do socket Unix MCU vazio".into(),
+            ));
         }
         Ok(Self {
             socket_path,
             timeout: timeout.max(Duration::from_millis(5)),
             peer_uid_policy,
+            last_admit_receipt: Mutex::new(None),
             #[cfg(unix)]
             stream: Mutex::new(None),
         })
@@ -402,6 +658,11 @@ impl UnixSocketMcuTransport {
 
     pub fn peer_uid_policy(&self) -> &PeerUidPolicy {
         &self.peer_uid_policy
+    }
+
+    /// Retorna o último `DualChannelAdmitReceipt` validado recebido da MCU via UDS.
+    pub fn last_dual_channel_admit_receipt(&self) -> Option<DualChannelAdmitReceipt> {
+        self.last_admit_receipt.lock().ok().and_then(|g| *g)
     }
 
     #[cfg(unix)]
@@ -425,7 +686,9 @@ impl UnixSocketMcuTransport {
     }
 
     #[cfg(unix)]
-    fn connect_and_authenticate(&self) -> Result<std::os::unix::net::UnixStream, McuTransportError> {
+    fn connect_and_authenticate(
+        &self,
+    ) -> Result<std::os::unix::net::UnixStream, McuTransportError> {
         self.verify_socket_permissions()?;
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -441,23 +704,21 @@ impl UnixSocketMcuTransport {
         let policy = self.peer_uid_policy.clone();
 
         let std_stream = rt.block_on(async move {
-            let tokio_stream = tokio::time::timeout(
-                timeout,
-                tokio::net::UnixStream::connect(&sock_path),
-            )
-            .await
-            .map_err(|_| {
-                McuTransportError::Timeout(format!(
-                    "timeout conectando ao socket Unix MCU {}",
-                    sock_path.display()
-                ))
-            })?
-            .map_err(|e| {
-                McuTransportError::Disconnected(format!(
-                    "falha ao conectar ao socket Unix MCU {}: {e}",
-                    sock_path.display()
-                ))
-            })?;
+            let tokio_stream =
+                tokio::time::timeout(timeout, tokio::net::UnixStream::connect(&sock_path))
+                    .await
+                    .map_err(|_| {
+                        McuTransportError::Timeout(format!(
+                            "timeout conectando ao socket Unix MCU {}",
+                            sock_path.display()
+                        ))
+                    })?
+                    .map_err(|e| {
+                        McuTransportError::Disconnected(format!(
+                            "falha ao conectar ao socket Unix MCU {}: {e}",
+                            sock_path.display()
+                        ))
+                    })?;
 
             let creds = arkhe_safety_transport::read_peer_credentials(&tokio_stream)
                 .map_err(|e| McuTransportError::BusError(e.to_string()))?;
@@ -465,20 +726,24 @@ impl UnixSocketMcuTransport {
                 .classify(creds.uid)
                 .map_err(|e| McuTransportError::BusError(e.to_string()))?;
 
-            tokio_stream
-                .into_std()
-                .map_err(|e| McuTransportError::BusError(format!("falha ao converter stream UDS: {e}")))
+            tokio_stream.into_std().map_err(|e| {
+                McuTransportError::BusError(format!("falha ao converter stream UDS: {e}"))
+            })
         })?;
 
-        std_stream
-            .set_nonblocking(false)
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar modo bloqueante UDS: {e}")))?;
+        std_stream.set_nonblocking(false).map_err(|e| {
+            McuTransportError::BusError(format!("falha ao configurar modo bloqueante UDS: {e}"))
+        })?;
         std_stream
             .set_read_timeout(Some(self.timeout))
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar read_timeout UDS: {e}")))?;
+            .map_err(|e| {
+                McuTransportError::BusError(format!("falha ao configurar read_timeout UDS: {e}"))
+            })?;
         std_stream
             .set_write_timeout(Some(self.timeout))
-            .map_err(|e| McuTransportError::BusError(format!("falha ao configurar write_timeout UDS: {e}")))?;
+            .map_err(|e| {
+                McuTransportError::BusError(format!("falha ao configurar write_timeout UDS: {e}"))
+            })?;
 
         Ok(std_stream)
     }
@@ -487,8 +752,9 @@ impl UnixSocketMcuTransport {
     fn rpc(&self, req: &McuRpcRequest) -> Result<McuRpcResponse, McuTransportError> {
         use std::io::{BufRead, BufReader, Write};
 
-        let mut payload = serde_json::to_vec(req)
-            .map_err(|e| McuTransportError::BusError(format!("falha ao serializar RPC MCU: {e}")))?;
+        let mut payload = serde_json::to_vec(req).map_err(|e| {
+            McuTransportError::BusError(format!("falha ao serializar RPC MCU: {e}"))
+        })?;
         payload.push(b'\n');
 
         let mut guard = self.stream.lock().map_err(|_| {
@@ -664,8 +930,9 @@ impl McuTransport for UnixSocketMcuTransport {
 
     fn mcu_verifying_key(&self) -> Result<VerifyingKey, McuTransportError> {
         match self.rpc(&McuRpcRequest::McuVerifyingKey)? {
-            McuRpcResponse::VerifyingKey(bytes) => VerifyingKey::from_bytes(&bytes)
-                .map_err(|e| McuTransportError::BusError(format!("chave pública MCU inválida: {e}"))),
+            McuRpcResponse::VerifyingKey(bytes) => VerifyingKey::from_bytes(&bytes).map_err(|e| {
+                McuTransportError::BusError(format!("chave pública MCU inválida: {e}"))
+            }),
             McuRpcResponse::Err(err) => Err(err.into()),
             other => Err(McuTransportError::BusError(format!(
                 "resposta inesperada para McuVerifyingKey: {other:?}"
@@ -756,10 +1023,19 @@ impl McuTransport for UnixSocketMcuTransport {
             requested: wire_joints_from_array(requested),
             now_ns,
         })? {
-            McuRpcResponse::ActuationCycle { outcome, clamped } => {
+            McuRpcResponse::ActuationCycle {
+                outcome,
+                clamped,
+                admit_receipt,
+            } => {
+                let admit_receipt = DualChannelAdmitReceipt::try_from(admit_receipt)
+                    .map_err(McuTransportError::BusError)?;
                 let outcome =
                     CycleOutcome::try_from(outcome).map_err(McuTransportError::BusError)?;
                 let clamped = clamped_array_from_wire(clamped)?;
+                if let Ok(mut guard) = self.last_admit_receipt.lock() {
+                    *guard = Some(admit_receipt);
+                }
                 Ok(Some((outcome, clamped)))
             }
             McuRpcResponse::Err(err) => Err(err.into()),
@@ -780,10 +1056,19 @@ impl McuTransport for UnixSocketMcuTransport {
             requested: wire_joints_from_array(requested),
             now_ns,
         })? {
-            McuRpcResponse::ActuationCycle { outcome, clamped } => {
+            McuRpcResponse::ActuationCycle {
+                outcome,
+                clamped,
+                admit_receipt,
+            } => {
+                let admit_receipt = DualChannelAdmitReceipt::try_from(admit_receipt)
+                    .map_err(McuTransportError::BusError)?;
                 let outcome =
                     CycleOutcome::try_from(outcome).map_err(McuTransportError::BusError)?;
                 let clamped = clamped_array_from_wire(clamped)?;
+                if let Ok(mut guard) = self.last_admit_receipt.lock() {
+                    *guard = Some(admit_receipt);
+                }
                 Ok((outcome, clamped))
             }
             McuRpcResponse::Err(err) => Err(err.into()),
@@ -842,11 +1127,13 @@ pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
     mcu: Arc<Mutex<(SafetyMcuController, i64)>>,
+    sensor_source: Arc<dyn LocalDualChannelSensorSource>,
 }
 
 #[cfg(unix)]
 impl UnixSocketMcuServer {
-    /// Cria o servidor MCU isolado com limites individuais para todas as 33 juntas (`0..32`).
+    /// Cria o servidor MCU isolado com limites individuais para todas as 33 juntas (`0..32`)
+    /// e fonte sensorial dual-channel local obrigatória (`ADR-001`).
     pub fn new(
         socket_path: impl Into<PathBuf>,
         peer_uid_policy: PeerUidPolicy,
@@ -854,6 +1141,7 @@ impl UnixSocketMcuServer {
         mcu_signing_key: SigningKey,
         governance_verifying_key: VerifyingKey,
         energize_with_physical_key_reset: bool,
+        sensor_source: Arc<dyn LocalDualChannelSensorSource>,
     ) -> Self {
         let mut controller = SafetyMcuController::new_stm32h7(
             joint_limits,
@@ -867,6 +1155,7 @@ impl UnixSocketMcuServer {
             socket_path: socket_path.into(),
             peer_uid_policy,
             mcu: Arc::new(Mutex::new((controller, 0))),
+            sensor_source,
         }
     }
 
@@ -876,10 +1165,9 @@ impl UnixSocketMcuServer {
 
         let listener = arkhe_safety_transport::bind_restricted_unix_listener(&self.socket_path)?;
         loop {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| TransportError::Io(format!("falha ao aceitar conexão UDS MCU: {e}")))?;
+            let (stream, _) = listener.accept().await.map_err(|e| {
+                TransportError::Io(format!("falha ao aceitar conexão UDS MCU: {e}"))
+            })?;
             let creds = match arkhe_safety_transport::read_peer_credentials(&stream) {
                 Ok(c) => c,
                 Err(_) => continue,
@@ -888,6 +1176,7 @@ impl UnixSocketMcuServer {
                 continue;
             }
             let mcu = Arc::clone(&self.mcu);
+            let sensor_source = Arc::clone(&self.sensor_source);
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
@@ -898,7 +1187,7 @@ impl UnixSocketMcuServer {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
                             let resp = match serde_json::from_str::<McuRpcRequest>(line.trim()) {
-                                Ok(req) => handle_rpc(&mcu, req),
+                                Ok(req) => handle_rpc(&mcu, sensor_source.as_ref(), req),
                                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(format!(
                                     "requisição RPC inválida: {e}"
                                 ))),
@@ -932,7 +1221,11 @@ fn sync_server_clock(mcu: &mut SafetyMcuController, last_now_ns: &mut i64, now_n
 }
 
 #[cfg(unix)]
-fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) -> McuRpcResponse {
+fn handle_rpc(
+    mcu_lock: &Mutex<(SafetyMcuController, i64)>,
+    sensor_source: &dyn LocalDualChannelSensorSource,
+    req: McuRpcRequest,
+) -> McuRpcResponse {
     let Ok(mut guard) = mcu_lock.lock() else {
         return McuRpcResponse::Err(WireMcuError::BusError(
             "lock interno da MCU isolada envenenado".into(),
@@ -1002,13 +1295,36 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
             };
+            let (brake_state, torque_samples, sample_now_us) = match sensor_source
+                .read_dual_channel_snapshot()
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    mcu.deenergize_on_local_sensor_fault(parsed.intent_digest);
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    return McuRpcResponse::Err(WireMcuError::DualChannelTorqueRejected(
+                        WireSafetyLayerViolation::from(SafetyLayerViolation::BrakeOrEStopBlocked {
+                            estop: mcu.estop_state(),
+                            brake: BrakeState::Faulted,
+                        }),
+                    ));
+                }
+            };
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-            match mcu.execute_33dof_cycle(Some(&parsed), &req_arr, &mut clamped_out) {
-                Ok(outcome) => {
+            match mcu.verify_dual_channel_and_execute_33dof_cycle(
+                brake_state,
+                &torque_samples,
+                sample_now_us,
+                Some(&parsed),
+                &req_arr,
+                &mut clamped_out,
+            ) {
+                Ok((outcome, admit_receipt)) => {
                     while mcu.drain_next_audit_frame().is_some() {}
                     McuRpcResponse::ActuationCycle {
                         outcome: WireCycleOutcome::from(outcome),
                         clamped: encode_wire_clamped(&clamped_out),
+                        admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
                     }
                 }
                 Err(err) => {
@@ -1030,8 +1346,26 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
             };
+            let (brake_state, torque_samples, sample_now_us) = match sensor_source
+                .read_dual_channel_snapshot()
+            {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    mcu.deenergize_on_local_sensor_fault(intent_digest);
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    return McuRpcResponse::Err(WireMcuError::DualChannelTorqueRejected(
+                        WireSafetyLayerViolation::from(SafetyLayerViolation::BrakeOrEStopBlocked {
+                            estop: mcu.estop_state(),
+                            brake: BrakeState::Faulted,
+                        }),
+                    ));
+                }
+            };
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-            match mcu.execute_33dof_fast_cycle(
+            match mcu.verify_dual_channel_and_execute_33dof_fast_cycle(
+                brake_state,
+                &torque_samples,
+                sample_now_us,
                 session_id,
                 seq,
                 intent_digest,
@@ -1039,9 +1373,10 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 &req_arr,
                 &mut clamped_out,
             ) {
-                Ok(outcome) => McuRpcResponse::ActuationCycle {
+                Ok((outcome, admit_receipt)) => McuRpcResponse::ActuationCycle {
                     outcome: WireCycleOutcome::from(outcome),
                     clamped: encode_wire_clamped(&clamped_out),
+                    admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
                 },
                 Err(err) => McuRpcResponse::Err(err.into()),
             }

@@ -24,6 +24,9 @@ use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 pub use crate::kill_switch_shm::{
     kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
 };
+pub use crate::mcu_local_sensor_source::{
+    LocalDualChannelSensorSource, LocalSensorError, UnconfiguredLocalSensorSource,
+};
 #[cfg(unix)]
 pub use crate::mcu_unix_transport::UnixSocketMcuServer;
 pub use crate::mcu_unix_transport::{
@@ -51,9 +54,9 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use sha2::{Digest as Sha2Digest, Sha512};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -951,6 +954,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
             SafetyCommand::Actuate {
+                joint_index: _,
                 torque_nm,
                 velocity_radps,
                 position_rad,
@@ -1546,9 +1550,7 @@ impl MmapNonceJournal {
             let start_offset =
                 (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
-            guard
-                .write_buf
-                .reserve(batch.len() * JOURNAL_ENTRY_BYTES);
+            guard.write_buf.reserve(batch.len() * JOURNAL_ENTRY_BYTES);
             for (idx, item) in batch.iter().enumerate() {
                 let seq = start_seq + (idx as u64);
                 let encoded = encode_journal_entry(seq, &item.entry);
@@ -1972,6 +1974,7 @@ impl EmbeddedSafetyPlane {
         let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
         let decision = guard.plane.evaluate_command(
             SafetyCommand::Actuate {
+                joint_index: proposal.joint_index,
                 torque_nm: proposal.requested_torque_nm,
                 velocity_radps: proposal.requested_velocity_radps,
                 position_rad: proposal.requested_position_rad,

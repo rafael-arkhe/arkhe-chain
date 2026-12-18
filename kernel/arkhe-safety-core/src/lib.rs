@@ -188,6 +188,7 @@ pub enum HardwareEStopState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SafetyCommand {
     Actuate {
+        joint_index: u8,
         torque_nm: f64,
         velocity_radps: f64,
         position_rad: f64,
@@ -417,6 +418,7 @@ impl SafetyPlane {
                 SafetyDecision::HeartbeatAck { stage: self.stage }
             }
             SafetyCommand::Actuate {
+                joint_index: _,
                 torque_nm,
                 velocity_radps,
                 position_rad,
@@ -2169,6 +2171,7 @@ mod tests {
         assert_eq!(
             plane.evaluate_command(
                 SafetyCommand::Actuate {
+                    joint_index: 0,
                     torque_nm: 10.0,
                     velocity_radps: 1.0,
                     position_rad: 0.0,
