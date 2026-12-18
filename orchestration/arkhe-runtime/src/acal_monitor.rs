@@ -1,11 +1,12 @@
 //! Serviço observacional dedicado para o ciclo de vida ACAL (`AcalMonitorService`).
 //!
 //! Encapsula o estado atencional e metacognitivo (`MetacognitiveGate`, `step_index`,
-//! `previous_focus` e último relatório ingerido) sob um `Mutex`, operando em modo
+//! `previous_focus` e último relatório ingerido) sob um `RwLock` separado de um
+//! snapshot imutável publicado (`RwLock<Arc<AcalMonitorSnapshot>>`), operando em modo
 //! estritamente observacional e fail-closed sem qualquer autoridade de execução ou
 //! autorização fora de `ContainmentGate`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::TelemetryInput;
@@ -233,7 +234,7 @@ pub trait AcalMonitor: Send + Sync {
 /// Alias explícito de porta para o contrato observacional [`AcalMonitor`].
 pub use AcalMonitor as AcalMonitorPort;
 
-/// Estado interno protegido por `Mutex` no `AcalMonitorService`.
+/// Estado interno mutável protegido por `RwLock` no `AcalMonitorService`.
 #[derive(Debug)]
 pub(crate) struct AcalMonitorState {
     #[cfg(feature = "cognition-full")]
@@ -278,11 +279,63 @@ impl Default for AcalMonitorState {
     }
 }
 
+fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
+    #[cfg(feature = "cognition-full")]
+    let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
+        let ast = state.gate.attention_schema_status();
+        let gwt = state.gate.attended_status();
+        (
+            ast.attention_schema_active,
+            ast.process_self_model_active,
+            gwt.broadcast_active,
+            gwt.metacognition_active,
+        )
+    };
+    #[cfg(not(feature = "cognition-full"))]
+    let (schema_active, process_model_active, broadcast_active, metacognition_active) = (
+        state.schema_active,
+        state.process_model_active,
+        state.broadcast_active,
+        state.metacognition_active,
+    );
+
+    AcalMonitorSnapshot {
+        step_index: state.step_index,
+        previous_focus: state.previous_focus.map(|d| d.to_hex()),
+        monitored_evaluations: state.monitored_evaluations,
+        last_report: state.last_report.clone(),
+        last_derived_noise_level: state.last_derived_noise_level,
+        last_tau_label: state.last_tau_label.clone(),
+        schema_active,
+        process_model_active,
+        broadcast_active,
+        metacognition_active,
+        monitoring_authority: "observational_only".into(),
+    }
+}
+
 /// Serviço thread-safe responsável por manter o estado observacional ACAL entre
 /// requisições HTTP e avaliações assíncronas do runtime.
-#[derive(Debug, Default)]
+///
+/// Separa o estado mutável (`state: RwLock<AcalMonitorState>`) do snapshot publicado
+/// (`published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>`) para que leituras em
+/// `snapshot()` / `snapshot_shared()` não bloqueiem `observe_proposal` nem
+/// `ingest_acal_telemetry` durante o processamento cognitivo.
+#[derive(Debug)]
 pub struct AcalMonitorService {
-    pub(crate) state: Mutex<AcalMonitorState>,
+    pub(crate) state: RwLock<AcalMonitorState>,
+    published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>,
+}
+
+impl Default for AcalMonitorService {
+    fn default() -> Self {
+        let initial_state = AcalMonitorState::default();
+        let initial_snapshot = Arc::new(build_snapshot(&initial_state));
+        Self {
+            state: RwLock::new(initial_state),
+            published_snapshot: RwLock::new(initial_snapshot),
+        }
+    }
 }
 
 impl AcalMonitorService {
@@ -291,10 +344,21 @@ impl AcalMonitorService {
         Self::default()
     }
 
+    /// Publica um novo snapshot imutável após mutação consistente de `state`.
+    /// Ordem estrita de locks: `state` (write) -> `published_snapshot` (write), sem deadlock.
+    fn publish_snapshot(&self, state: &AcalMonitorState) {
+        let next = Arc::new(build_snapshot(state));
+        let mut slot = self
+            .published_snapshot
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = next;
+    }
+
     /// Valida e ingere um envelope `acal-ipc/v2` em modo fail-closed.
     ///
     /// Qualquer violação de versão (`acal-ipc/v1`), proveniência ou rótulo `τ`
-    /// é rejeitada antes de adquirir o `Mutex` ou mutar o estado interno.
+    /// é rejeitada antes de adquirir qualquer lock ou mutar o estado interno.
     pub fn ingest_acal_telemetry(
         &self,
         telemetry: &AcalTelemetryIpc,
@@ -302,7 +366,7 @@ impl AcalMonitorService {
         // Validação fail-closed antes de qualquer aquisição de lock ou mutação de estado.
         telemetry.validate()?;
 
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "cognition-full")]
         let report = ingest_acal_into_gate(&mut guard.gate, telemetry)?;
         #[cfg(not(feature = "cognition-full"))]
@@ -347,6 +411,7 @@ impl AcalMonitorService {
         guard.previous_focus = Some(focus_digest);
         guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
         guard.last_report = Some(report.clone());
+        self.publish_snapshot(&guard);
         Ok(report)
     }
 
@@ -365,7 +430,7 @@ impl AcalMonitorService {
             acal.validate()?;
         }
 
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         let acal_report = match proposal.acal_telemetry.as_ref() {
             Some(acal) => Some(ingest_acal_into_gate(&mut guard.gate, acal)?),
             None => None,
@@ -395,6 +460,7 @@ impl AcalMonitorService {
         if let Some(ref report) = acal_report {
             guard.last_report = Some(report.clone());
         }
+        self.publish_snapshot(&guard);
 
         Ok((acal_report, monitoring))
     }
@@ -408,53 +474,29 @@ impl AcalMonitorService {
         if let Some(acal) = proposal.acal_telemetry.as_ref() {
             return self.ingest_acal_telemetry(acal).map(Some);
         }
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         guard.step_index = guard.step_index.saturating_add(1);
         guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
         guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+        self.publish_snapshot(&guard);
         Ok(None)
     }
 
-    /// Retorna um snapshot observacional consistente do estado atual do serviço.
+    /// Retorna um snapshot observacional consistente do estado atual do serviço
+    /// sem adquirir lock exclusivo sobre `state`.
     pub fn snapshot(&self) -> AcalMonitorSnapshot {
-        let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
-            let ast = guard.gate.attention_schema_status();
-            let gwt = guard.gate.attended_status();
-            (
-                ast.attention_schema_active,
-                ast.process_self_model_active,
-                gwt.broadcast_active,
-                gwt.metacognition_active,
-            )
-        };
-        #[cfg(not(feature = "cognition-full"))]
-        let (schema_active, process_model_active, broadcast_active, metacognition_active) = (
-            guard.schema_active,
-            guard.process_model_active,
-            guard.broadcast_active,
-            guard.metacognition_active,
-        );
-
-        AcalMonitorSnapshot {
-            step_index: guard.step_index,
-            previous_focus: guard.previous_focus.map(|d| d.to_hex()),
-            monitored_evaluations: guard.monitored_evaluations,
-            last_report: guard.last_report.clone(),
-            last_derived_noise_level: guard.last_derived_noise_level,
-            last_tau_label: guard.last_tau_label.clone(),
-            schema_active,
-            process_model_active,
-            broadcast_active,
-            metacognition_active,
-            monitoring_authority: "observational_only".into(),
-        }
+        (*self.snapshot_shared()).clone()
     }
 
-    /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional corrente.
+    /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional publicado
+    /// via lock compartilhado de leitura (`RwLock::read`), sem bloquear `observe_proposal`
+    /// nem `ingest_acal_telemetry`.
     pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
-        Arc::new(self.snapshot())
+        let guard = self
+            .published_snapshot
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
     }
 
     /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed.
@@ -464,62 +506,62 @@ impl AcalMonitorService {
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "cognition-full")]
-        {
-            guard.gate.lesion_metacognition().applied
-        }
+        let applied = guard.gate.lesion_metacognition().applied;
         #[cfg(not(feature = "cognition-full"))]
-        {
+        let applied = {
             let prev = guard.metacognition_active;
             guard.metacognition_active = false;
             prev
-        }
+        };
+        self.publish_snapshot(&guard);
+        applied
     }
 
     /// Abla o canal de broadcast global (GWT), retornando `true` se o estado mudou.
     pub fn lesion_broadcast(&self) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "cognition-full")]
-        {
-            guard.gate.lesion_broadcast().applied
-        }
+        let applied = guard.gate.lesion_broadcast().applied;
         #[cfg(not(feature = "cognition-full"))]
-        {
+        let applied = {
             let prev = guard.broadcast_active;
             guard.broadcast_active = false;
             prev
-        }
+        };
+        self.publish_snapshot(&guard);
+        applied
     }
 
     /// Abla o Attention Schema (AST), retornando `true` se o estado mudou.
     pub fn lesion_attention_schema(&self) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "cognition-full")]
-        {
-            guard.gate.lesion_attention_schema().applied
-        }
+        let applied = guard.gate.lesion_attention_schema().applied;
         #[cfg(not(feature = "cognition-full"))]
-        {
+        let applied = {
             let prev = guard.schema_active;
             guard.schema_active = false;
             prev
-        }
+        };
+        self.publish_snapshot(&guard);
+        applied
     }
 
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     pub fn lesion_process_self_model(&self) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "cognition-full")]
-        {
-            guard.gate.lesion_process_self_model().applied
-        }
+        let applied = guard.gate.lesion_process_self_model().applied;
         #[cfg(not(feature = "cognition-full"))]
-        {
+        let applied = {
             let prev = guard.process_model_active;
             guard.process_model_active = false;
             prev
-        }
+        };
+        self.publish_snapshot(&guard);
+        applied
     }
 }
 
