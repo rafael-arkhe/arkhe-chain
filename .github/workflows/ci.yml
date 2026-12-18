@@ -456,6 +456,13 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.gate != 'architecture'
+      - name: Install Python cognition runtime dependencies via unified uv workspace
+        if: matrix.gate == 'conformance'
+        run: |
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+          uv sync --frozen
+          echo "${PWD}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${PWD}/.venv" >> "$GITHUB_ENV"
       - name: Execute gate and capture evidence
         env:
           ARKHE_GATE: ${{ matrix.gate }}
