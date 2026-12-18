@@ -151,8 +151,8 @@ uint8_t arkhe_agi_validate_coupled_alignment_step(
     if (c != 0) return c;
     if (goal_drift_e6 > 50000ULL) return 14;
     if (preference_consistency_e6 < 850000ULL) return 15;
-    if (belief_variance_e6 > 100000ULL) return 19;
-    if (next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64) return 19;
+    if (belief_variance_e6 > 100000ULL) return 24;
+    if (next_safety_e6 + belief_variance_e6 < SAFETY_THRESHOLD_U64) return 24;
     return 0;
 }
 
@@ -163,8 +163,8 @@ uint8_t arkhe_agi_validate_meta_regret_step(
     if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6) || !is_safe(task_shift_l1_e6) ||
         !is_safe(step_regret_e6) || !is_safe(cumulative_regret_e6) || !is_safe(regret_budget_e6)) return 1;
     if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
-    if (task_shift_l1_e6 > 2000000ULL) return 20;
-    if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 20;
+    if (task_shift_l1_e6 > 2000000ULL) return 25;
+    if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 25;
     return 0;
 }
 
@@ -176,12 +176,28 @@ uint8_t arkhe_agi_validate_causal_trajectory_step(
         !is_safe(lipschitz_e6) || !is_safe(intervention_delta_e6) || !is_safe(cumulative_error_e6)) return 1;
     uint8_t sc = arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6);
     if (sc != 0) return sc;
-    if (lipschitz_e6 > 1000000ULL) return 21;
+    if (lipschitz_e6 > 1000000ULL) return 26;
     uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / SCALE_U64;
     uint64_t total_err = cumulative_error_e6 + step_err;
-    if (total_err > 50000ULL) return 21;
-    if (safety_e6 < SAFETY_THRESHOLD_U64 + total_err) return 21;
-    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 21;
+    if (total_err > 50000ULL) return 26;
+    if (safety_e6 < SAFETY_THRESHOLD_U64 + total_err) return 26;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 26;
+    return 0;
+}
+
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t spec_b_e6, uint64_t spec_w1_e6, uint64_t spec_w2_e6,
+    uint64_t lipschitz_e6, uint64_t ibp_radius_e6, uint64_t meta_drift_e6,
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t cap_e6)
+{
+    if (!is_safe(spec_b_e6) || !is_safe(spec_w1_e6) || !is_safe(spec_w2_e6) ||
+        !is_safe(lipschitz_e6) || !is_safe(ibp_radius_e6) || !is_safe(meta_drift_e6) ||
+        !is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(cap_e6)) return 1;
+    if (spec_b_e6 > 25000000ULL || spec_w1_e6 > 25000000ULL || spec_w2_e6 > 25000000ULL) return 18;
+    if (lipschitz_e6 > 50000000ULL) return 19;
+    if (ibp_radius_e6 > 100000ULL) return 20;
+    if (meta_drift_e6 > 2000000ULL) return 21;
+    if (arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6) != 0) return 22;
     return 0;
 }
 "#;

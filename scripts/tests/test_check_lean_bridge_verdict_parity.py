@@ -83,12 +83,23 @@ class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
         py_path = REPO_ROOT / "python/arkhe-validators/src/arkhe_validators/agi_validators.py"
         original = py_path.read_text(encoding="utf-8")
 
-        mutated = original.replace("AGI_ERR_SPECTRAL_NORM = 18", "AGI_ERR_SPECTRAL_NORM = 22", 1)
+        swapped = original.replace(
+            "AGI_ERR_SPECTRAL_NORM = 18", "AGI_ERR_SPECTRAL_NORM = 23", 1
+        ).replace(
+            "AGI_ERR_TRAJECTORY_EMPTY = 23", "AGI_ERR_TRAJECTORY_EMPTY = 18", 1
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_py = Path(tmpdir) / "agi_validators.py"
-            tmp_py.write_text(mutated, encoding="utf-8")
+            tmp_py.write_text(swapped, encoding="utf-8")
             errors = parity.check_python_parity(expected_codes, [tmp_py], expected_py_consts)
-            self.assertTrue(errors, "esperava falha de paridade ao divergir AGI_ERR_SPECTRAL_NORM")
+            self.assertTrue(errors, "esperava falha de paridade ao inverter 18 e 23")
+
+            colliding = original.replace(
+                "AGI_ERR_SPECTRAL_NORM = 18", "AGI_ERR_SPECTRAL_NORM = 22", 1
+            )
+            tmp_py.write_text(colliding, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parity.check_python_parity(expected_codes, [tmp_py], expected_py_consts)
 
 
 if __name__ == "__main__":

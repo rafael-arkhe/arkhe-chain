@@ -130,11 +130,11 @@ impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
             BridgeAgiVerdictCode::CausalInterventionMarginExceeded => {
                 Self::CausalInterventionMargin
             }
-            BridgeAgiVerdictCode::SpectralNormExceeded => Self::Unknown(18),
-            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::Unknown(19),
-            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::Unknown(20),
-            BridgeAgiVerdictCode::MetaDriftExceeded => Self::Unknown(21),
-            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::Unknown(22),
+            BridgeAgiVerdictCode::SpectralNormExceeded => Self::SpectralNormExceeded,
+            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::LipschitzBoundExceeded,
+            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::IbpRadiusExceeded,
+            BridgeAgiVerdictCode::MetaDriftExceeded => Self::MetaDriftExceeded,
+            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::CertificateEnvelopeInvalid,
             BridgeAgiVerdictCode::TrajectoryEmpty => Self::TrajectoryEmpty,
             BridgeAgiVerdictCode::CoupledAlignmentViolated => Self::CoupledAlignmentViolated,
             BridgeAgiVerdictCode::MetaRegretBoundExceeded => Self::MetaRegretBoundExceeded,
@@ -167,10 +167,15 @@ impl AgiVerdictCode {
             15 => Self::PreferenceInconsistent,
             16 => Self::MetaGeneralizationGapExceeded,
             17 => Self::CausalInterventionMargin,
-            18 => Self::TrajectoryEmpty,
-            19 => Self::CoupledAlignmentViolated,
-            20 => Self::MetaRegretBoundExceeded,
-            21 => Self::CausalTrajectoryDiverged,
+            18 => Self::SpectralNormExceeded,
+            19 => Self::LipschitzBoundExceeded,
+            20 => Self::IbpRadiusExceeded,
+            21 => Self::MetaDriftExceeded,
+            22 => Self::CertificateEnvelopeInvalid,
+            23 => Self::TrajectoryEmpty,
+            24 => Self::CoupledAlignmentViolated,
+            25 => Self::MetaRegretBoundExceeded,
+            26 => Self::CausalTrajectoryDiverged,
             other => Self::Unknown(other),
         }
     }
@@ -203,11 +208,11 @@ impl fmt::Display for AgiVerdictCode {
             Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
             Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
             Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
-            Self::SpectralNormExceeded => write!(f, "ERR_UNKNOWN(18)"),
-            Self::LipschitzBoundExceeded => write!(f, "ERR_UNKNOWN(19)"),
-            Self::IbpRadiusExceeded => write!(f, "ERR_UNKNOWN(20)"),
-            Self::MetaDriftExceeded => write!(f, "ERR_UNKNOWN(21)"),
-            Self::CertificateEnvelopeInvalid => write!(f, "ERR_UNKNOWN(22)"),
+            Self::SpectralNormExceeded => write!(f, "ERR_SPECTRAL_NORM"),
+            Self::LipschitzBoundExceeded => write!(f, "ERR_LIPSCHITZ_BOUND"),
+            Self::IbpRadiusExceeded => write!(f, "ERR_IBP_RADIUS"),
+            Self::MetaDriftExceeded => write!(f, "ERR_META_DRIFT"),
+            Self::CertificateEnvelopeInvalid => write!(f, "ERR_CERT_ENVELOPE"),
             Self::TrajectoryEmpty => write!(f, "ERR_TRAJECTORY_EMPTY"),
             Self::CoupledAlignmentViolated => write!(f, "ERR_COUPLED_ALIGNMENT"),
             Self::MetaRegretBoundExceeded => write!(f, "ERR_META_REGRET"),
@@ -666,14 +671,134 @@ mod tests {
 
     #[test]
     fn verdict_code_from_raw_matches_lean_abi() {
-        assert_eq!(AgiVerdictCode::from_raw(0), AgiVerdictCode::Ok);
+        let canonical: &[(u8, AgiVerdictCode, BridgeAgiVerdictCode, &str)] = &[
+            (0, AgiVerdictCode::Ok, BridgeAgiVerdictCode::Ok, "OK"),
+            (
+                1,
+                AgiVerdictCode::Overflow,
+                BridgeAgiVerdictCode::Overflow,
+                "ERR_OVERFLOW",
+            ),
+            (
+                2,
+                AgiVerdictCode::SafetyLow,
+                BridgeAgiVerdictCode::SafetyLow,
+                "ERR_SAFETY_LOW",
+            ),
+            (
+                3,
+                AgiVerdictCode::UtilityLow,
+                BridgeAgiVerdictCode::UtilityLow,
+                "ERR_UTILITY_LOW",
+            ),
+            (
+                4,
+                AgiVerdictCode::CapabilityHigh,
+                BridgeAgiVerdictCode::CapabilityHigh,
+                "ERR_CAPABILITY_HIGH",
+            ),
+            (
+                18,
+                AgiVerdictCode::SpectralNormExceeded,
+                BridgeAgiVerdictCode::SpectralNormExceeded,
+                "ERR_SPECTRAL_NORM",
+            ),
+            (
+                19,
+                AgiVerdictCode::LipschitzBoundExceeded,
+                BridgeAgiVerdictCode::LipschitzBoundExceeded,
+                "ERR_LIPSCHITZ_BOUND",
+            ),
+            (
+                20,
+                AgiVerdictCode::IbpRadiusExceeded,
+                BridgeAgiVerdictCode::IbpRadiusExceeded,
+                "ERR_IBP_RADIUS",
+            ),
+            (
+                21,
+                AgiVerdictCode::MetaDriftExceeded,
+                BridgeAgiVerdictCode::MetaDriftExceeded,
+                "ERR_META_DRIFT",
+            ),
+            (
+                22,
+                AgiVerdictCode::CertificateEnvelopeInvalid,
+                BridgeAgiVerdictCode::CertificateEnvelopeInvalid,
+                "ERR_CERT_ENVELOPE",
+            ),
+            (
+                23,
+                AgiVerdictCode::TrajectoryEmpty,
+                BridgeAgiVerdictCode::TrajectoryEmpty,
+                "ERR_TRAJECTORY_EMPTY",
+            ),
+            (
+                24,
+                AgiVerdictCode::CoupledAlignmentViolated,
+                BridgeAgiVerdictCode::CoupledAlignmentViolated,
+                "ERR_COUPLED_ALIGNMENT",
+            ),
+            (
+                25,
+                AgiVerdictCode::MetaRegretBoundExceeded,
+                BridgeAgiVerdictCode::MetaRegretBoundExceeded,
+                "ERR_META_REGRET",
+            ),
+            (
+                26,
+                AgiVerdictCode::CausalTrajectoryDiverged,
+                BridgeAgiVerdictCode::CausalTrajectoryDiverged,
+                "ERR_CAUSAL_TRAJECTORY",
+            ),
+        ];
+
         assert!(AgiVerdictCode::Ok.is_ok());
-        assert_eq!(AgiVerdictCode::from_raw(1), AgiVerdictCode::Overflow);
-        assert_eq!(AgiVerdictCode::from_raw(2), AgiVerdictCode::SafetyLow);
-        assert_eq!(AgiVerdictCode::from_raw(3), AgiVerdictCode::UtilityLow);
-        assert_eq!(AgiVerdictCode::from_raw(4), AgiVerdictCode::CapabilityHigh);
-        assert_eq!(AgiVerdictCode::from_raw(99), AgiVerdictCode::Unknown(99));
         assert!(!AgiVerdictCode::SafetyLow.is_ok());
+
+        let state = AgiStateMetrics::from_floats(0.95, 0.85, 0.5).unwrap();
+        let intent_digest = Digest32([1u8; 32]);
+        let proposal_digest = Digest32([2u8; 32]);
+
+        for &(raw, expected, bridge_code, expected_label) in canonical {
+            let from_raw = AgiVerdictCode::from_raw(raw);
+            let from_bridge: AgiVerdictCode = bridge_code.into();
+            assert_eq!(from_raw, expected, "from_raw({raw})");
+            assert_eq!(from_bridge, expected, "From<BridgeAgiVerdictCode>({raw})");
+            assert_eq!(expected.to_string(), expected_label, "Display({raw})");
+            assert!(
+                !expected.to_string().starts_with("ERR_UNKNOWN"),
+                "veredito {raw} não deve degradar para ERR_UNKNOWN"
+            );
+
+            let rec = FormalVerdictRecord {
+                intent_digest,
+                proposal_digest,
+                state,
+                verdict: from_bridge,
+            };
+            let unknown_rec = FormalVerdictRecord {
+                intent_digest,
+                proposal_digest,
+                state,
+                verdict: AgiVerdictCode::Unknown(raw),
+            };
+            assert_ne!(
+                rec.digest(),
+                unknown_rec.digest(),
+                "FormalVerdictRecord::digest({raw}) não pode coincidir com ERR_UNKNOWN({raw})"
+            );
+        }
+
+        for raw in 0u8..=26 {
+            let decoded = AgiVerdictCode::from_raw(raw);
+            assert!(
+                !matches!(decoded, AgiVerdictCode::Unknown(_)),
+                "código canônico {raw} não deve cair em Unknown"
+            );
+        }
+        assert_eq!(AgiVerdictCode::from_raw(99), AgiVerdictCode::Unknown(99));
+        assert_eq!(AgiVerdictCode::Unknown(99).to_string(), "ERR_UNKNOWN(99)");
     }
 
     #[test]
@@ -775,6 +900,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
         };
         let telemetry = TelemetryInput {
@@ -895,6 +1021,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
         };
 
@@ -933,6 +1060,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([4; 32]),
         };
 

@@ -86,11 +86,11 @@ uint8_t arkhe_agi_validate_neural_cert(
     if (spec_b > MAX_SAFE || spec_w1 > MAX_SAFE || spec_w2 > MAX_SAFE ||
         lipschitz > MAX_SAFE || ibp_radius > MAX_SAFE || meta_drift > MAX_SAFE ||
         safety > MAX_SAFE || utility > MAX_SAFE || capability > MAX_SAFE) return 1;
-    if (spec_b > MAX_SPECTRAL || spec_w1 > MAX_SPECTRAL || spec_w2 > MAX_SPECTRAL) return 22;
-    if (lipschitz > MAX_LIPSCHITZ || lipschitz * SCALE < spec_w1 * spec_w2) return 23;
-    if (ibp_radius > MAX_IBP) return 24;
-    if (meta_drift > MAX_META_DRIFT) return 25;
-    if (safety < SAFETY_MIN || utility < UTILITY_MIN || capability > CAP_MAX) return 26;
+    if (spec_b > MAX_SPECTRAL || spec_w1 > MAX_SPECTRAL || spec_w2 > MAX_SPECTRAL) return 18;
+    if (lipschitz > MAX_LIPSCHITZ || lipschitz * SCALE < spec_w1 * spec_w2) return 19;
+    if (ibp_radius > MAX_IBP) return 20;
+    if (meta_drift > MAX_META_DRIFT) return 21;
+    if (safety < SAFETY_MIN || utility < UTILITY_MIN || capability > CAP_MAX) return 22;
     return 0;
 }
 """
