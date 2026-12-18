@@ -1,3 +1,4 @@
+use crate::handshake::{write_handshake_v2, HandshakeError, P2pHandshakeV2, HANDSHAKE_V2_TIMEOUT};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
@@ -25,10 +26,11 @@ pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
 const MMR_ANCHOR_DOMAIN: &[u8] = b"ARKHE:MMR_ANCHOR_COMMITMENT:v1:";
 
-/// Tempos limite de transporte P2P para conexão, escrita, leitura e ociosidade.
+/// Tempos limite de transporte P2P para conexão, handshake v2, escrita, leitura e ociosidade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P2pTimeouts {
     pub connect: Duration,
+    pub handshake: Duration,
     pub write: Duration,
     pub read: Duration,
     pub idle: Duration,
@@ -38,6 +40,7 @@ impl Default for P2pTimeouts {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(3),
+            handshake: HANDSHAKE_V2_TIMEOUT,
             write: Duration::from_secs(3),
             read: Duration::from_secs(5),
             idle: Duration::from_secs(30),
@@ -49,6 +52,7 @@ impl P2pTimeouts {
     /// Orçamento total para entrega em cauda destacada após atingimento do quórum.
     pub fn tail_budget(&self) -> Duration {
         self.connect
+            .saturating_add(self.handshake)
             .saturating_add(self.write)
             .saturating_add(self.read)
     }
@@ -60,6 +64,8 @@ pub enum P2pError {
     Io(#[from] std::io::Error),
     #[error("Erro de serialização na camada P2P: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Falha no handshake binário P2P v2: {0}")]
+    Handshake(#[from] HandshakeError),
     #[error("Frame P2P excede o limite máximo permitido ({size} > {max} bytes)")]
     FrameTooLarge { size: usize, max: usize },
     #[error("Chave pública Ed25519 inválida no frame P2P")]
@@ -270,6 +276,16 @@ where
             elapsed: timeouts.connect,
         })??;
     let _ = stream.set_nodelay(true);
+    let handshake = P2pHandshakeV2::new_signed_random(signing_key, now_unix_secs());
+    tokio::time::timeout(
+        timeouts.handshake,
+        write_handshake_v2(&mut stream, &handshake),
+    )
+    .await
+    .map_err(|_| P2pError::Timeout {
+        operation: "handshake",
+        elapsed: timeouts.handshake,
+    })??;
     let payload = serde_json::to_vec(request)?;
     let frame = sign_frame(sender_id, signing_key, payload, now_unix_secs());
     send_signed_frame_on_stream(&mut stream, &frame, expected_peer_pubkey, timeouts).await
@@ -303,19 +319,21 @@ fn is_retryable_stale_socket_error(err: &P2pError) -> bool {
     )
 }
 
-/// Pool persistente de conexões TCP por peer com conexão sob demanda, TTL de ociosidade
-/// e descarte seguro em falhas ou timeouts.
+/// Pool persistente de conexões TCP por peer com conexão sob demanda, handshake binário v2,
+/// TTL de ociosidade e descarte seguro em falhas ou timeouts.
 #[derive(Clone)]
 pub struct PeerConnectionPool {
     timeouts: P2pTimeouts,
+    signing_key: Arc<SigningKey>,
     entries: Arc<std::sync::Mutex<HashMap<PeerPoolKey, PeerPoolEntry>>>,
 }
 
 impl PeerConnectionPool {
-    /// Cria um novo pool com os tempos limite configurados.
-    pub fn new(timeouts: P2pTimeouts) -> Self {
+    /// Cria um novo pool com os tempos limite e a chave Ed25519 obrigatória para handshake P2P v2.
+    pub fn new(timeouts: P2pTimeouts, signing_key: Arc<SigningKey>) -> Self {
         Self {
             timeouts,
+            signing_key,
             entries: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -337,13 +355,23 @@ impl PeerConnectionPool {
     }
 
     async fn connect(&self, addr: SocketAddr) -> Result<PooledStream, P2pError> {
-        let stream = tokio::time::timeout(self.timeouts.connect, TcpStream::connect(addr))
+        let mut stream = tokio::time::timeout(self.timeouts.connect, TcpStream::connect(addr))
             .await
             .map_err(|_| P2pError::Timeout {
                 operation: "connect",
                 elapsed: self.timeouts.connect,
             })??;
         let _ = stream.set_nodelay(true);
+        let handshake = P2pHandshakeV2::new_signed_random(&self.signing_key, now_unix_secs());
+        tokio::time::timeout(
+            self.timeouts.handshake,
+            write_handshake_v2(&mut stream, &handshake),
+        )
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "handshake",
+            elapsed: self.timeouts.handshake,
+        })??;
         Ok(PooledStream {
             stream,
             last_used: Instant::now(),
