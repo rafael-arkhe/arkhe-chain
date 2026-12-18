@@ -737,6 +737,10 @@ async fn spawn_mesh_with_options(
         mtls: rt_tls,
         tenant_id: "tenant-e2e".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_budget: arkhe_runtime::emergent_aggregator::EmergentPolicyBudget::default(),
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1317,6 +1321,10 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         mtls: rt_tls,
         tenant_id: "tenant-cross-repo".into(),
         rpc_timeout: Duration::from_secs(5),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_budget: arkhe_runtime::emergent_aggregator::EmergentPolicyBudget::default(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1415,8 +1423,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<VerifyProposalResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1463,8 +1475,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<ProposeVerdictResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1644,6 +1660,10 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_budget: arkhe_runtime::emergent_aggregator::EmergentPolicyBudget::default(),
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1667,6 +1687,10 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_budget: arkhe_runtime::emergent_aggregator::EmergentPolicyBudget::default(),
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -1916,10 +1940,7 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     };
     use std::collections::HashMap;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "arkhe-fed-audit-corr-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-fed-audit-corr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");

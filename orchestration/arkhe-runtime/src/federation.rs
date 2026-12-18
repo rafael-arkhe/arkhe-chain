@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
     env,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
@@ -134,6 +135,75 @@ pub struct FederationConfig {
     pub mtls: MtlsMaterials,
     pub tenant_id: String,
     pub rpc_timeout: Duration,
+    /// Endereço opcional de escuta gRPC mTLS para `FederationQuarantineServiceServer` (`ARKHE_QUARANTINE_GRPC_LISTEN`).
+    pub quarantine_listen_addr: Option<String>,
+    /// Identidades SAN DNS permitidas no servidor gRPC de quarentena (`ARKHE_QUARANTINE_ALLOWED_PEERS`).
+    pub quarantine_allowed_peers: Vec<String>,
+    /// Caminho durável do log append-only NDJSON para `NdjsonCorrelatedAuditSink` (`ARKHE_CORRELATED_AUDIT_PATH`).
+    pub correlated_audit_path: Option<PathBuf>,
+    /// Orçamento de política emergente da frota para `FleetEmergentEffectAggregator`.
+    pub emergent_budget: EmergentPolicyBudget,
+}
+
+fn parse_optional_u64_env(var: &str, default: u64) -> Result<u64, String> {
+    match env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("FAIL_CLOSED: invalid integer in {var}: {e}")),
+        _ => Ok(default),
+    }
+}
+
+fn parse_optional_u32_env(var: &str, default: u32) -> Result<u32, String> {
+    match env::var(var) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("FAIL_CLOSED: invalid integer in {var}: {e}")),
+        _ => Ok(default),
+    }
+}
+
+fn parse_verifying_key_hex(raw: &str, label: &str) -> Result<VerifyingKey, String> {
+    let bytes =
+        hex::decode(raw.trim()).map_err(|e| format!("FAIL_CLOSED: invalid hex in {label}: {e}"))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| format!("FAIL_CLOSED: {label} must be 32 bytes (64 hex chars)"))?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| format!("FAIL_CLOSED: invalid Ed25519 verifying key in {label}: {e}"))
+}
+
+fn parse_quarantine_peers_env(
+    signers: &mut Vec<VerifyingKey>,
+) -> Result<Vec<(String, String)>, String> {
+    let Ok(raw) = env::var("ARKHE_QUARANTINE_PEERS") else {
+        return Ok(Vec::new());
+    };
+    let mut peers = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<&str> = entry.split('|').map(str::trim).collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(
+                "FAIL_CLOSED: ARKHE_QUARANTINE_PEERS entries must be url|domain or url|domain|pubkey_hex"
+                    .into(),
+            );
+        }
+        if parts[0].is_empty() || parts[1].is_empty() {
+            return Err(
+                "FAIL_CLOSED: ARKHE_QUARANTINE_PEERS url and domain must be non-empty".into(),
+            );
+        }
+        if parts.len() == 3 && !parts[2].is_empty() {
+            let vk = parse_verifying_key_hex(parts[2], "ARKHE_QUARANTINE_PEERS")?;
+            if !signers.contains(&vk) {
+                signers.push(vk);
+            }
+        }
+        peers.push((parts[0].to_string(), parts[1].to_string()));
+    }
+    Ok(peers)
 }
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
@@ -237,6 +307,33 @@ impl FederationConfig {
                     hub.hub_id
                 )));
             }
+            if let Some(ref q_url) = hub.quarantine_url {
+                if !q_url.starts_with("https://") {
+                    return Err(FederationError::InvalidConfig(format!(
+                        "hub '{}' quarantine_url must use https:// (mTLS)",
+                        hub.hub_id
+                    )));
+                }
+                let domain_ok = hub
+                    .quarantine_server_domain
+                    .as_deref()
+                    .is_some_and(|d| !d.trim().is_empty());
+                if !domain_ok {
+                    return Err(FederationError::InvalidConfig(format!(
+                        "hub '{}' quarantine_server_domain is required when quarantine_url is set",
+                        hub.hub_id
+                    )));
+                }
+            }
+        }
+        if self.emergent_budget.max_risk_e6 == 0
+            || self.emergent_budget.max_resource_e6 == 0
+            || self.emergent_budget.max_blast_radius_bps == 0
+            || self.emergent_budget.max_blast_radius_bps > 10_000
+        {
+            return Err(FederationError::InvalidConfig(
+                "emergent_budget limits must be > 0 and max_blast_radius_bps <= 10_000".into(),
+            ));
         }
         Ok(())
     }
@@ -297,88 +394,190 @@ impl FederationConfig {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_RPC_TIMEOUT);
 
-        let (regional_hubs, quorum_k, trusted_quarantine_signers) =
-            if let Ok(raw_quorum) = env::var("ARKHE_VERIFIER_QUORUM") {
-                let mut hubs = Vec::new();
-                let mut signers = vec![gateway_verifying_key];
-                for (idx, entry) in raw_quorum
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .enumerate()
-                {
-                    let parts: Vec<&str> = entry.split('|').collect();
-                    if parts.len() != 3 {
-                        return Err(
-                            "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex"
+        let quarantine_listen_addr = env::var("ARKHE_QUARANTINE_GRPC_LISTEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let quarantine_allowed_peers: Vec<String> = match env::var("ARKHE_QUARANTINE_ALLOWED_PEERS")
+        {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect(),
+            _ => vec!["gateway.arkhe.local".into(), "runtime.arkhe.local".into()],
+        };
+
+        let correlated_audit_path = env::var("ARKHE_CORRELATED_AUDIT_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
+        let default_budget = EmergentPolicyBudget::default();
+        let emergent_budget = EmergentPolicyBudget {
+            max_risk_e6: parse_optional_u64_env(
+                "ARKHE_EMERGENT_MAX_RISK_E6",
+                default_budget.max_risk_e6,
+            )?,
+            max_resource_e6: parse_optional_u64_env(
+                "ARKHE_EMERGENT_MAX_RESOURCE_E6",
+                default_budget.max_resource_e6,
+            )?,
+            max_blast_radius_bps: parse_optional_u32_env(
+                "ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS",
+                default_budget.max_blast_radius_bps,
+            )?,
+            max_clock_skew: parse_optional_u64_env(
+                "ARKHE_EMERGENT_MAX_CLOCK_SKEW",
+                default_budget.max_clock_skew,
+            )?,
+        };
+
+        let single_quarantine_url = env::var("ARKHE_QUARANTINE_GRPC_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let single_quarantine_domain = if single_quarantine_url.is_some() {
+            Some(
+                env::var("ARKHE_QUARANTINE_SERVER_DOMAIN")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "runtime.arkhe.local".into()),
+            )
+        } else {
+            None
+        };
+
+        let mut extra_signers = Vec::new();
+        let quarantine_peers = parse_quarantine_peers_env(&mut extra_signers)?;
+        if let Ok(raw_signers) = env::var("ARKHE_QUARANTINE_TRUSTED_SIGNERS_HEX") {
+            for entry in raw_signers
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let vk = parse_verifying_key_hex(entry, "ARKHE_QUARANTINE_TRUSTED_SIGNERS_HEX")?;
+                if !extra_signers.contains(&vk) {
+                    extra_signers.push(vk);
+                }
+            }
+        }
+
+        let (regional_hubs, quorum_k, mut trusted_quarantine_signers) = if let Ok(raw_quorum) =
+            env::var("ARKHE_VERIFIER_QUORUM")
+        {
+            let mut hubs = Vec::new();
+            let mut signers = vec![gateway_verifying_key];
+            for (idx, entry) in raw_quorum
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let parts: Vec<&str> = entry.split('|').map(str::trim).collect();
+                if parts.len() != 3 && parts.len() != 5 {
+                    return Err(
+                            "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex or url|domain|pubkey_hex|quarantine_url|quarantine_domain"
                                 .into(),
                         );
-                    }
-                    let key_bytes = hex::decode(parts[2].trim())
-                        .map_err(|e| format!("FAIL_CLOSED: invalid quorum pubkey hex: {e}"))?;
-                    let arr: [u8; 32] = key_bytes
-                        .try_into()
-                        .map_err(|_| "FAIL_CLOSED: quorum pubkey must be 32 bytes".to_string())?;
-                    let verifying_key = VerifyingKey::from_bytes(&arr)
-                        .map_err(|e| format!("FAIL_CLOSED: invalid quorum Ed25519 key: {e}"))?;
-                    if !signers.contains(&verifying_key) {
-                        signers.push(verifying_key);
-                    }
-                    hubs.push(RegionalHubEndpoint {
-                        hub_id: format!("{hub_id}-{idx}"),
-                        region_id: region_id.clone(),
-                        cognition_url: cognition_url.clone(),
-                        cognition_server_domain: cognition_server_domain.clone(),
-                        cognition_verifying_key,
-                        verifier_url: parts[0].trim().to_string(),
-                        verifier_server_domain: parts[1].trim().to_string(),
-                        verifier_verifying_key: verifying_key,
-                        evidence_anchor: if idx == 0 {
-                            evidence_anchor.clone()
+                }
+                let verifying_key = parse_verifying_key_hex(parts[2], "ARKHE_VERIFIER_QUORUM")?;
+                if !signers.contains(&verifying_key) {
+                    signers.push(verifying_key);
+                }
+                let (quarantine_url, quarantine_server_domain) = if parts.len() == 5 {
+                    let q_url = (!parts[3].is_empty()).then(|| parts[3].to_string());
+                    let q_dom = if q_url.is_some() {
+                        Some(if parts[4].is_empty() {
+                            "runtime.arkhe.local".into()
                         } else {
-                            None
-                        },
-                        quarantine_url: None,
-                        quarantine_server_domain: None,
-                        hub_verifying_key: verifying_key,
-                    });
-                }
-                if hubs.is_empty() {
-                    return Err("FAIL_CLOSED: ARKHE_VERIFIER_QUORUM is empty".into());
-                }
-                let k = env::var("ARKHE_VERIFIER_QUORUM_THRESHOLD")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&k| k >= 1)
-                    .unwrap_or_else(|| (hubs.len() / 2) + 1);
-                (hubs, k, signers)
-            } else {
-                let verifier_url = env::var("ARKHE_VERIFIER_GRPC_URL").map_err(|_| {
-                    "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM or ARKHE_VERIFIER_GRPC_URL is required"
-                })?;
-                let verifier_server_domain = env::var("ARKHE_VERIFIER_SERVER_DOMAIN")
-                    .unwrap_or_else(|_| "verifier.arkhe.local".into());
-                let verifier_verifying_key = decode_verifying_key_env("ARKHE_VERIFIER_PUBKEY_HEX")?;
-                let hub = RegionalHubEndpoint {
-                    hub_id,
-                    region_id: region_id.clone(),
-                    cognition_url,
-                    cognition_server_domain,
-                    cognition_verifying_key,
-                    verifier_url,
-                    verifier_server_domain,
-                    verifier_verifying_key,
-                    evidence_anchor,
-                    quarantine_url: None,
-                    quarantine_server_domain: None,
-                    hub_verifying_key: verifier_verifying_key,
+                            parts[4].to_string()
+                        })
+                    } else {
+                        None
+                    };
+                    (q_url, q_dom)
+                } else if let Some((q_url, q_dom)) = quarantine_peers.get(idx) {
+                    (Some(q_url.clone()), Some(q_dom.clone()))
+                } else if idx == 0 {
+                    (
+                        single_quarantine_url.clone(),
+                        single_quarantine_domain.clone(),
+                    )
+                } else {
+                    (None, None)
                 };
-                (
-                    vec![hub],
-                    1,
-                    vec![gateway_verifying_key, verifier_verifying_key],
-                )
+                hubs.push(RegionalHubEndpoint {
+                    hub_id: format!("{hub_id}-{idx}"),
+                    region_id: region_id.clone(),
+                    cognition_url: cognition_url.clone(),
+                    cognition_server_domain: cognition_server_domain.clone(),
+                    cognition_verifying_key,
+                    verifier_url: parts[0].to_string(),
+                    verifier_server_domain: parts[1].to_string(),
+                    verifier_verifying_key: verifying_key,
+                    evidence_anchor: if idx == 0 {
+                        evidence_anchor.clone()
+                    } else {
+                        None
+                    },
+                    quarantine_url,
+                    quarantine_server_domain,
+                    hub_verifying_key: verifying_key,
+                });
+            }
+            if hubs.is_empty() {
+                return Err("FAIL_CLOSED: ARKHE_VERIFIER_QUORUM is empty".into());
+            }
+            let k = env::var("ARKHE_VERIFIER_QUORUM_THRESHOLD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&k| k >= 1)
+                .unwrap_or_else(|| (hubs.len() / 2) + 1);
+            (hubs, k, signers)
+        } else {
+            let verifier_url = env::var("ARKHE_VERIFIER_GRPC_URL").map_err(|_| {
+                "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM or ARKHE_VERIFIER_GRPC_URL is required"
+            })?;
+            let verifier_server_domain = env::var("ARKHE_VERIFIER_SERVER_DOMAIN")
+                .unwrap_or_else(|_| "verifier.arkhe.local".into());
+            let verifier_verifying_key = decode_verifying_key_env("ARKHE_VERIFIER_PUBKEY_HEX")?;
+            let (quarantine_url, quarantine_server_domain) =
+                if let Some((q_url, q_dom)) = quarantine_peers.first() {
+                    (Some(q_url.clone()), Some(q_dom.clone()))
+                } else {
+                    (single_quarantine_url, single_quarantine_domain)
+                };
+            let hub = RegionalHubEndpoint {
+                hub_id,
+                region_id: region_id.clone(),
+                cognition_url,
+                cognition_server_domain,
+                cognition_verifying_key,
+                verifier_url,
+                verifier_server_domain,
+                verifier_verifying_key,
+                evidence_anchor,
+                quarantine_url,
+                quarantine_server_domain,
+                hub_verifying_key: verifier_verifying_key,
             };
+            (
+                vec![hub],
+                1,
+                vec![gateway_verifying_key, verifier_verifying_key],
+            )
+        };
+
+        for vk in extra_signers {
+            if !trusted_quarantine_signers.contains(&vk) {
+                trusted_quarantine_signers.push(vk);
+            }
+        }
 
         let quorum_n = regional_hubs.len();
         let cfg = Self {
@@ -393,6 +592,10 @@ impl FederationConfig {
             mtls,
             tenant_id: tenant_id.to_string(),
             rpc_timeout,
+            quarantine_listen_addr,
+            quarantine_allowed_peers,
+            correlated_audit_path,
+            emergent_budget,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -502,13 +705,12 @@ impl FederationCoordinator {
     /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
         config.validate()?;
+        let emergent_budget = config.emergent_budget.clone();
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
             audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
-            emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
-                EmergentPolicyBudget::default(),
-            )),
+            emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(emergent_budget)),
             effect_profile: EffectProfile::default(),
             quarantine_state: RwLock::new(None),
             logical_clock: AtomicU64::new(0),
@@ -572,8 +774,8 @@ impl FederationCoordinator {
                 trusted.push(hub.hub_verifying_key);
             }
         }
-        let (order_digest, _) = verify_quarantine_order_any_trusted(&order, &trusted).map_err(
-            |err| match err {
+        let (order_digest, _) =
+            verify_quarantine_order_any_trusted(&order, &trusted).map_err(|err| match err {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -581,17 +783,17 @@ impl FederationCoordinator {
                     stage: "network_quarantine",
                     reason: other.to_string(),
                 },
-            },
-        )?;
+            })?;
 
         let active = order.expires_at_unix > now_unix;
         if active {
-            let mut guard = self.quarantine_state.write().map_err(|_| {
-                FederationError::ContractRejected {
-                    stage: "network_quarantine",
-                    reason: "quarantine_state lock poisoned".into(),
-                }
-            })?;
+            let mut guard =
+                self.quarantine_state
+                    .write()
+                    .map_err(|_| FederationError::ContractRejected {
+                        stage: "network_quarantine",
+                        reason: "quarantine_state lock poisoned".into(),
+                    })?;
             *guard = Some(order.clone());
         }
 
@@ -818,12 +1020,11 @@ impl FederationCoordinator {
         let (proposal, proposal_digest, cognition_vk) = match selected_proposal {
             Some(p) => p,
             None => {
-                let err = last_cognition_err.unwrap_or_else(|| {
-                    FederationError::ServiceUnavailable {
+                let err =
+                    last_cognition_err.unwrap_or_else(|| FederationError::ServiceUnavailable {
                         stage: "cognition",
                         reason: "no regional cognition hub available".into(),
-                    }
-                });
+                    });
                 self.record_block(
                     store,
                     &correlation_id,
@@ -1556,12 +1757,14 @@ impl FederationCoordinator {
         {
             return Err(FederationError::ProtocolVersionMismatch { expected, actual });
         }
-        let proposal = cog_resp.proposal.ok_or_else(|| FederationError::ContractRejected {
-            stage: "cognition",
-            reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
-        })?;
-        let proposal_digest = verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(
-            |e| match e {
+        let proposal = cog_resp
+            .proposal
+            .ok_or_else(|| FederationError::ContractRejected {
+                stage: "cognition",
+                reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
+            })?;
+        let proposal_digest =
+            verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(|e| match e {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -1569,8 +1772,7 @@ impl FederationCoordinator {
                     stage: "cognition",
                     reason: format!("hub={}: {other}", hub.hub_id),
                 },
-            },
-        )?;
+            })?;
         if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
             return Err(FederationError::ContractRejected {
                 stage: "cognition",

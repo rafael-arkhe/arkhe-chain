@@ -10,9 +10,11 @@
 
 use crate::daemon_client::SafetyDaemonClient;
 use arkhe_federation_proto::{
-    connect_mtls_channel, sign_quarantine_order, verify_coherence_report, verify_quarantine_ack,
-    CoherenceReport, FederationQuarantineServiceClient, MtlsMaterials, NetworkQuarantineOrder,
-    QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    connect_mtls_channel, sign_quarantine_ack, sign_quarantine_order,
+    validate_request_peer_identity, verify_coherence_report, verify_quarantine_ack,
+    verify_quarantine_order_any_trusted, CoherenceReport, FederationQuarantineService,
+    FederationQuarantineServiceClient, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
+    DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
@@ -20,10 +22,13 @@ pub use arkhe_lease_distributor::{
     EvmJsonRpcSafetyPlaneClient, EvmSafetyPlaneState, SafetyPlaneEvmClient, XClockHeartbeatState,
     XClockObserver,
 };
+use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tonic::{Request, Response, Status};
 
 /// Resultado de um ciclo do relayer de heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +64,64 @@ pub struct QuarantinePeerEndpoint {
     pub verifying_key: VerifyingKey,
 }
 
+impl QuarantinePeerEndpoint {
+    /// Faz parsing de lista separada por vírgulas no formato
+    /// `hub_id|region_id|url|server_domain|pubkey_hex` em modo fail-closed.
+    pub fn parse_list(raw: &str) -> Result<Vec<Self>, String> {
+        let mut peers = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = entry.split('|').map(str::trim).collect();
+            if parts.len() != 5 {
+                return Err(
+                    "FAIL_CLOSED: cada entrada de ARKHE_QUARANTINE_PEERS deve seguir hub_id|region_id|url|server_domain|pubkey_hex"
+                        .into(),
+                );
+            }
+            if parts[0].is_empty() || parts[1].is_empty() || parts[3].is_empty() {
+                return Err(
+                    "FAIL_CLOSED: hub_id, region_id e server_domain são obrigatórios em ARKHE_QUARANTINE_PEERS"
+                        .into(),
+                );
+            }
+            if !parts[2].starts_with("https://") {
+                return Err(format!(
+                    "FAIL_CLOSED: endpoint de quarentena do hub '{}' deve usar https:// (mTLS)",
+                    parts[0]
+                ));
+            }
+            let key_bytes = hex::decode(parts[4]).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: chave pública hex inválida para peer '{}': {e}",
+                    parts[0]
+                )
+            })?;
+            let arr: [u8; 32] = key_bytes.try_into().map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: chave pública do peer '{}' deve ter 32 bytes (64 hex)",
+                    parts[0]
+                )
+            })?;
+            let verifying_key = VerifyingKey::from_bytes(&arr).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: chave pública Ed25519 inválida para peer '{}': {e}",
+                    parts[0]
+                )
+            })?;
+            peers.push(Self {
+                hub_id: parts[0].to_string(),
+                region_id: parts[1].to_string(),
+                url: parts[2].to_string(),
+                server_domain: parts[3].to_string(),
+                verifying_key,
+            });
+        }
+        if peers.is_empty() {
+            return Err("FAIL_CLOSED: ARKHE_QUARANTINE_PEERS não pode estar vazio".into());
+        }
+        Ok(peers)
+    }
+}
+
 /// Configuration for propagating signed `NetworkQuarantineOrder`s across peer hubs.
 #[derive(Debug, Clone)]
 pub struct QuarantineMeshConfig {
@@ -76,6 +139,69 @@ impl QuarantineMeshConfig {
     #[must_use]
     pub fn default_timeout() -> Duration {
         DEFAULT_RPC_TIMEOUT
+    }
+
+    /// Carrega materiais mTLS do disco em modo fail-closed.
+    pub fn load_mtls(
+        ca_cert_path: &Path,
+        cert_path: &Path,
+        key_path: &Path,
+    ) -> Result<MtlsMaterials, String> {
+        Ok(MtlsMaterials {
+            ca_cert_pem: std::fs::read(ca_cert_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: falha ao ler CA mTLS {}: {e}",
+                    ca_cert_path.display()
+                )
+            })?,
+            cert_pem: std::fs::read(cert_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: falha ao ler certificado mTLS {}: {e}",
+                    cert_path.display()
+                )
+            })?,
+            key_pem: std::fs::read(key_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: falha ao ler chave mTLS {}: {e}",
+                    key_path.display()
+                )
+            })?,
+        })
+    }
+}
+
+/// Observador fail-closed usado quando apenas a malha de quarentena (sem RPC Juno) está ativa.
+pub struct UnconfiguredXClockObserver;
+
+#[async_trait]
+impl XClockObserver for UnconfiguredXClockObserver {
+    async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+        Err(DistributorError::Config(
+            "xclock-heartbeat-supervisor não configurado no arkhe-safety-gateway".into(),
+        ))
+    }
+}
+
+/// Cliente fail-closed usado quando apenas a malha de quarentena (sem RPC EVM) está ativa.
+pub struct UnconfiguredSafetyPlaneClient;
+
+#[async_trait]
+impl SafetyPlaneEvmClient for UnconfiguredSafetyPlaneClient {
+    async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+        Err(DistributorError::Config(
+            "SafetyPlane.sol EVM RPC não configurado no arkhe-safety-gateway".into(),
+        ))
+    }
+
+    async fn record_heartbeat(
+        &self,
+        _juno_height: u64,
+        _juno_timestamp: u64,
+        _proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "SafetyPlane.sol EVM RPC não configurado no arkhe-safety-gateway".into(),
+        ))
     }
 }
 
@@ -393,6 +519,98 @@ impl HeartbeatRelayer {
                 let _ = self.sync_once().await;
             }
         })
+    }
+
+    /// Constrói um servidor gRPC [`FederationQuarantineService`] apoiado por este relayer.
+    #[must_use]
+    pub fn quarantine_service(
+        self: &Arc<Self>,
+        allowed_peers: Vec<String>,
+    ) -> RelayerQuarantineService {
+        RelayerQuarantineService {
+            relayer: Arc::clone(self),
+            allowed_peers,
+        }
+    }
+}
+
+/// Servidor gRPC [`FederationQuarantineService`] exposto pelo `arkhe-safety-gateway`.
+pub struct RelayerQuarantineService {
+    relayer: Arc<HeartbeatRelayer>,
+    allowed_peers: Vec<String>,
+}
+
+#[tonic::async_trait]
+impl FederationQuarantineService for RelayerQuarantineService {
+    async fn report_coherence(
+        &self,
+        request: Request<CoherenceReport>,
+    ) -> Result<Response<QuarantineAck>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let report = request.into_inner();
+        let acks = self
+            .relayer
+            .report_coherence(report)
+            .await
+            .map_err(Status::permission_denied)?;
+        let mesh = self.relayer.quarantine_mesh.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "FAIL_CLOSED: quarantine mesh not configured on HeartbeatRelayer",
+            )
+        })?;
+        let now = current_unix_secs() as i64;
+        let order_id = acks.first().map(|a| a.order_id.clone()).unwrap_or_default();
+        let quarantine_active = acks.iter().any(|a| a.quarantine_active);
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: mesh.issuer_hub_id.clone(),
+            region_id: mesh.region_id.clone(),
+            order_id,
+            quarantine_active,
+            acked_at_unix: now,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &mesh.signing_key);
+        Ok(Response::new(ack))
+    }
+
+    async fn propagate_quarantine(
+        &self,
+        request: Request<NetworkQuarantineOrder>,
+    ) -> Result<Response<QuarantineAck>, Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let order = request.into_inner();
+        let mesh = self.relayer.quarantine_mesh.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "FAIL_CLOSED: quarantine mesh not configured on HeartbeatRelayer",
+            )
+        })?;
+        let mut trusted = mesh.trusted_coherence_signers.clone();
+        for peer in &mesh.peers {
+            if !trusted.contains(&peer.verifying_key) {
+                trusted.push(peer.verifying_key);
+            }
+        }
+        verify_quarantine_order_any_trusted(&order, &trusted)
+            .map_err(|e| Status::permission_denied(format!("FAIL_CLOSED: {e}")))?;
+        let now = current_unix_secs() as i64;
+        let active = order.expires_at_unix > now;
+        if active {
+            let _ = self.relayer.daemon.trigger_e_stop(&order.reason).await;
+        }
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: mesh.issuer_hub_id.clone(),
+            region_id: mesh.region_id.clone(),
+            order_id: order.order_id,
+            quarantine_active: active,
+            acked_at_unix: now,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &mesh.signing_key);
+        Ok(Response::new(ack))
     }
 }
 
