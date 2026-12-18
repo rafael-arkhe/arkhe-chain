@@ -186,7 +186,7 @@ async fn main() {
         let p_start = Instant::now();
         let mut mmr = Mmr::new();
         for h in &fetched {
-            mmr.append(&h.0);
+            mmr.append(h.0);
         }
         let (_root, _proof) = mmr.root_and_proof(fetched.len() - 1).unwrap();
         baseline_wer_proof_ms.push(p_start.elapsed().as_secs_f64() * 1000.0);

@@ -68,12 +68,12 @@ describe('App (Web Worker Offload & Debounce)', () => {
     expect(app.audioAComputedSha()).toBe(sha256Sync(audioABefore));
     expect(app.audioBComputedSha()).toBe(sha256Sync(audioBBefore));
 
-    // downloadWav reads intact buffer and produces non-empty Blob
+    // downloadAudio reads intact buffer and produces non-empty Blob
     const createObjectURLSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-wav');
     const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
 
-    app.downloadWav('A');
+    app.downloadAudio('A');
     expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
     const blobArg = createObjectURLSpy.mock.calls[0][0] as Blob;
     expect(blobArg.size).toBe(audioABefore.byteLength);

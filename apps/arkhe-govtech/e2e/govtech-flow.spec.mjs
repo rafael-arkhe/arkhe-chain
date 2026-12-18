@@ -291,4 +291,125 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
 
     await reviewerContext.close();
   });
+
+  test('flags stale authorized cases after policy change and lets owner request re-review', async ({ page, browserName }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const uniqueRef = `STALE-${browserName.toUpperCase()}-${Date.now().toString().slice(-6)}`;
+    const title = `Processo política alterada ${browserName}`;
+    const sourceDigest = createHash('sha256').update(`stale-source-${uniqueRef}`).digest('hex');
+
+    // 1. Author creates and submits a proposal
+    await loginAs(page, 'author');
+    await expect(page.locator('.gov-app')).toBeVisible();
+    await page.getByRole('button', { name: /Novo processo/i }).first().click();
+    await page.locator('input[name="title"]').fill(title);
+    await page.locator('input[name="reference"]').fill(uniqueRef);
+    await page.locator('textarea[name="body"]').fill(
+      'Justificativa sintética para validar autorização desatualizada após alteração de política.',
+    );
+    await page.locator('.gov-item-edit input').nth(0).fill('Servidor sintético');
+    await page.locator('.gov-item-edit input').nth(1).fill('400,00');
+    await page.locator('input[pattern="[a-f0-9]{64}"]').fill(sourceDigest);
+    await page.getByRole('button', { name: /Registrar rascunho/i }).click();
+    await expect(page.locator('.gov-detail-title')).toContainText(title);
+    await page.getByRole('button', { name: /Enviar para revisão/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Enviado para revisão/i);
+
+    // 2. Reviewer signs approval
+    await loginAs(page, 'reviewer');
+    await expect(page.locator('.gov-app')).toBeVisible();
+    await page.getByRole('button', { name: 'Processos', exact: true }).click();
+    await page.getByRole('button', { name: title, exact: true }).first().click();
+    await page.getByRole('button', { name: /Revisar e assinar/i }).click();
+    const reviewDialog = page.locator('dialog.gov-modal');
+    await expect(reviewDialog).toBeVisible();
+    await reviewDialog.locator('input[type="file"]').setInputFiles(privateKeyPath('reviewer'));
+    await reviewDialog.getByRole('button', { name: /Assinar aprovação/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Revisão assinada/i);
+
+    // 3. Owner updates agency policy, invalidating prior authorizations
+    await loginAs(page, 'owner');
+    await expect(page.locator('.gov-app')).toBeVisible();
+    await page.getByRole('button', { name: 'Políticas & alçadas', exact: true }).click();
+    const firstPolicyForm = page.locator('.gov-policy-grid form').first();
+    await firstPolicyForm.locator('input[name="limit"]').fill('95000,00');
+    await firstPolicyForm.getByRole('button', { name: /Salvar nova versão/i }).click();
+    const confirmDialog = page.locator('dialog.gov-modal');
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole('button', { name: /Confirmar operação/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Política atualizada/i);
+
+    // 4. Verify GovQueue labels stale card as requiring re-review instead of ready
+    await page.getByRole('button', { name: 'Aprovações', exact: true }).click();
+    const staleCard = page.locator('.gov-case-card', { hasText: title });
+    await expect(staleCard).toBeVisible();
+    await expect(staleCard).toContainText(/Política alterada · requer nova revisão/i);
+    await expect(staleCard).not.toContainText(/Pronta para simulação sob política vigente/i);
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-stale-queue.png', fullPage: true });
+    }
+
+    // 5. Verify GovExecution excludes stale cases from "Prontas para simular" and surfaces stale count
+    await page.getByRole('button', { name: 'Execuções', exact: true }).click();
+    const readyMetric = page.locator('.gov-metric', { hasText: /Prontas para simular/i });
+    await expect(readyMetric.locator('strong')).toHaveText('0');
+    await expect(readyMetric.locator('small')).toContainText(/requer(em)? nova revisão/i);
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-stale-execution.png', fullPage: true });
+    }
+
+    // 6. Verify detail view disables Execute, shows stale warning, and lets owner resubmit without 409
+    await page.getByRole('button', { name: 'Processos', exact: true }).click();
+    const caseRow = page.locator('tbody tr', { hasText: title });
+    await expect(caseRow).toContainText(/Nova revisão necessária/i);
+    await page.getByRole('button', { name: title, exact: true }).first().click();
+    await expect(page.locator('.gov-detail-title')).toContainText(title);
+    await expect(page.locator('.gov-pagehead .gov-badge')).toContainText(/Nova revisão necessária/i);
+    await expect(page.locator('.gov-message.error[role="status"]')).toContainText(/Solicite nova revisão antes de executar no simulador/i);
+    await expect(page.getByRole('button', { name: /Executar no simulador/i })).toBeDisabled();
+    const resubmitBtn = page.getByRole('button', { name: /Solicitar nova revisão/i });
+    await expect(resubmitBtn).toBeEnabled();
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-stale-detail.png', fullPage: true });
+    }
+
+    await resubmitBtn.click();
+    await expect(page.locator('.gov-message:not(.error)')).toContainText(/Nova revisão solicitada com a política atual/i);
+    await expect(page.locator('.gov-pagehead .gov-badge')).toContainText(/Em revisão/i);
+
+    // 7. Re-approve as reviewer, then verify emergency stop toggle + resume triggers same stale flow
+    await loginAs(page, 'reviewer');
+    await page.getByRole('button', { name: 'Processos', exact: true }).click();
+    await page.getByRole('button', { name: title, exact: true }).first().click();
+    await page.getByRole('button', { name: /Revisar e assinar/i }).click();
+    await expect(reviewDialog).toBeVisible();
+    await reviewDialog.locator('input[type="file"]').setInputFiles(privateKeyPath('reviewer'));
+    await reviewDialog.getByRole('button', { name: /Assinar aprovação/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Revisão assinada/i);
+
+    await loginAs(page, 'owner');
+    await page.getByRole('button', { name: 'Políticas & alçadas', exact: true }).click();
+    await page.getByRole('button', { name: /Suspender processamento/i }).click();
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole('button', { name: /Confirmar operação/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Parada de emergência ativada/i);
+
+    await page.getByRole('button', { name: /Retomar processamento/i }).click();
+    await expect(confirmDialog).toBeVisible();
+    await confirmDialog.getByRole('button', { name: /Confirmar operação/i }).click();
+    await expect(page.locator('.gov-message')).toContainText(/Processamento retomado/i);
+
+    await page.getByRole('button', { name: 'Processos', exact: true }).click();
+    await page.getByRole('button', { name: title, exact: true }).first().click();
+    await expect(page.locator('.gov-pagehead .gov-badge')).toContainText(/Nova revisão necessária/i);
+    await expect(page.getByRole('button', { name: /Executar no simulador/i })).toBeDisabled();
+    await expect(page.getByRole('button', { name: /Solicitar nova revisão/i })).toBeEnabled();
+    await page.getByRole('button', { name: /Solicitar nova revisão/i }).click();
+    await expect(page.locator('.gov-message:not(.error)')).toContainText(/Nova revisão solicitada com a política atual/i);
+    await expect(page.locator('.gov-pagehead .gov-badge')).toContainText(/Em revisão/i);
+
+    expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
+  });
 });

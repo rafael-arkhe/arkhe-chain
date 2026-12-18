@@ -440,4 +440,57 @@ describe('CockpitTabComponent', () => {
       ),
     ).toBeNull();
   });
+
+  it('hides demo artist and hardcoded 44.1kHz on local audio uploads', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('audioASizeKb', '1024.0');
+    fixture.componentRef.setInput('audioBSizeKb', '512.0');
+    fixture.componentRef.setInput('audioAComputedSha', 'aaa');
+    fixture.componentRef.setInput('audioBComputedSha', 'bbb');
+    fixture.componentRef.setInput('audioAName', 'capture_96k.flac');
+    fixture.componentRef.setInput('audioBName', 'pending_decode.mp3');
+    fixture.componentRef.setInput('audioAIsLocalUpload', true);
+    fixture.componentRef.setInput('audioBIsLocalUpload', true);
+    fixture.componentRef.setInput('audioAMeta', {
+      mimeType: 'audio/flac',
+      sampleRate: 96000,
+      durationSec: 14.2,
+      channels: 2,
+    });
+    fixture.componentRef.setInput('audioBMeta', {
+      mimeType: 'audio/mpeg',
+      sampleRate: null,
+      durationSec: null,
+      channels: null,
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const metaA = el.querySelector('[data-testid="cockpit-audio-a-meta"]')?.textContent ?? '';
+    const metaB = el.querySelector('[data-testid="cockpit-audio-b-meta"]')?.textContent ?? '';
+    const subA = el.querySelector('[data-testid="cockpit-audio-a-subtitle"]')?.textContent ?? '';
+    const subB = el.querySelector('[data-testid="cockpit-audio-b-subtitle"]')?.textContent ?? '';
+
+    expect(metaA).toContain('96kHz');
+    expect(metaA).not.toContain('44.1kHz');
+    expect(metaB).toContain('512.0 KB');
+    expect(metaB).not.toContain('44.1kHz');
+
+    expect(subA).toContain('Arquivo local · 14.2s');
+    expect(subA).not.toContain(scenarios[0].ledger.target_a.artist);
+    expect(subA).not.toContain(String(scenarios[0].ledger.target_a.year));
+
+    expect(subB).toContain('Arquivo local');
+    expect(subB).not.toContain(scenarios[0].ledger.target_b.artist);
+    expect(subB).not.toContain(String(scenarios[0].ledger.target_b.year));
+  });
 });

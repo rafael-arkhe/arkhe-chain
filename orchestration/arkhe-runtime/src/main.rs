@@ -285,6 +285,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state).merge(control_plane_routes);
 

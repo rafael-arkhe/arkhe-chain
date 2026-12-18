@@ -74,7 +74,14 @@ export interface ClopperPearsonResult {
   passesGate: boolean;
 }
 
-export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'unmeasured';
+export interface AudioDeckMetadata {
+  mimeType: string;
+  sampleRate: number | null;
+  durationSec: number | null;
+  channels: number | null;
+}
+
+export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'analyzing' | 'unmeasured';
 export type AudioMetricsSource = AudioComparativeMetricsSource;
 
 export interface AudioComparativeMetricCard {

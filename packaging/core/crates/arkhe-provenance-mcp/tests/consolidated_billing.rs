@@ -514,6 +514,7 @@ async fn consolidated_billing_self_serve_webhooks_402_and_meter_worker() {
 #[tokio::test]
 async fn offline_on_premise_deployment_serves_verify_without_stripe_config() {
     let state = AppState::default();
+    let wormgraph = state.wormgraph.clone();
     let addr = spawn_server(state).await;
 
     let verify_body = serde_json::to_string(&json!({
@@ -537,6 +538,25 @@ async fn offline_on_premise_deployment_serves_verify_without_stripe_config() {
     );
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["overall"], "INCONCLUSIVE");
+    assert_eq!(v["persistence"], "WORMGRAPH_RECORDED");
+    assert_eq!(wormgraph.mmr_len().await, 1);
+
+    let (repeat_status, repeat_body) = http_request(
+        &addr,
+        "POST",
+        "/v1/verify",
+        &[("Content-Type", "application/json")],
+        &verify_body,
+    )
+    .await;
+    assert_eq!(
+        repeat_status, 200,
+        "repeat offline /v1/verify must succeed idempotently: {repeat_body}"
+    );
+    let v2: Value = serde_json::from_str(&repeat_body).unwrap();
+    assert_eq!(v2["overall"], "INCONCLUSIVE");
+    assert_eq!(v2["persistence"], "WORMGRAPH_RECORDED");
+    assert_eq!(wormgraph.mmr_len().await, 1);
 }
 
 #[tokio::test]
