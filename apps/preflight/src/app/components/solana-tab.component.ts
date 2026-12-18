@@ -121,7 +121,7 @@ export const CANONICAL_EXAMPLE_SOLANA_SIGNATURE =
               <span class="text-xs text-slate-400">Saldo disponível</span>
               <div class="text-right font-mono">
                 <span class="text-lg font-bold text-emerald-400">{{ resolvedWallet().balanceSol.toFixed(4) }} SOL</span>
-                <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)] block">({{ resolvedWallet().balanceLamports.toLocaleString() }} lamports)</span>
+                <span class="text-[10px] text-[color:var(--arkhe-dark-text-muted)] block">({{ resolvedWallet().balanceLamports.toLocaleString('pt-BR') }} lamports)</span>
               </div>
             </div>
 
