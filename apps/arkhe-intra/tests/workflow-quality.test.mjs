@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-workflow-quality-'));
-const { allowed, createDocument, updateDocument, challenge, transition, summary } = await import('../lib/documents.mjs');
 const { events, auditIntegrity } = await import('../lib/store.mjs');
+const { allowed, createDocument, updateDocument, challenge, transition, summary } = await import('../lib/documents.mjs');
+const { computeRevisionDiff, MAX_LCS_LINES } = await import('../lib/revision-diff.mjs');
 function user(id, role) {
   const key = generateKeyPairSync('ed25519');
   return { id, role, publicKey: key.publicKey.export({ type: 'spki', format: 'pem' }), privateKey: key.privateKey };
@@ -76,6 +77,11 @@ test('event funnel: stale version, forged signature, duplicate click, rejection 
   assert.equal(doc.revisionHistory.length, 1);
   assert.equal(doc.revisionHistory[0].revision, 2);
   assert.equal(doc.revisionHistory[0].rejection.reason, secretReason);
+  assert.deepEqual(doc.revisionHistory[0].snapshot, {
+    title: fields.title,
+    department: fields.department,
+    body: fields.body + ' v2',
+  });
 
   doc = transition(author, doc.id, signed(author, doc, 'submit'));
   doc = transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
@@ -164,7 +170,7 @@ test('multi-cycle request_changes archives distinct snapshots without leaking bo
     { changedOnly: true },
   );
   assert.equal(changedOnlyDiff.sideBySideRows.every(row => row.changed), true);
-  assert.equal(changedOnlyDiff.hunks.every(hunk => hunk.lines.every(line => line.type !== 'context')), true);
+  assert.equal(changedOnlyDiff.hunks.every(hunk => hunk.lines.every(line => line.type !== 'unchanged' && line.type !== 'context')), true);
 
   // Performance guardrail: >2,000 lines or >=50,000 chars falls back to paragraph diffing
   const largeBase = Array.from({ length: MAX_LINE_DIFF_LINES + 50 }, (_, i) => `Linha ${i + 1}`).join('\n');
@@ -184,4 +190,65 @@ test('multi-cycle request_changes archives distinct snapshots without leaking bo
   );
   assert.equal(fiftyKDiff.mode, 'paragraph');
   assert.equal(fiftyKDiff.truncatedToParagraph, true);
+});
+
+test('revision diff: line hunks, metadata change flags, and paragraph fallback above 2000 lines', () => {
+  const previous = {
+    title: 'Política de Retenção v1',
+    department: 'Jurídico',
+    body: ['Cláusula 1: Escopo.', 'Cláusula 2: Retenção de 1 ano.', 'Cláusula 3: Vigência.'].join('\n'),
+  };
+  const current = {
+    title: 'Política de Retenção v2',
+    department: 'Jurídico & Compliance',
+    body: ['Cláusula 1: Escopo.', 'Cláusula 2: Retenção de 5 anos.', 'Cláusula 2.1: Auditoria.', 'Cláusula 3: Vigência.'].join('\n'),
+  };
+  const diff = computeRevisionDiff(previous, current);
+  assert.equal(diff.granularity, 'line');
+  assert.equal(diff.titleChanged, true);
+  assert.equal(diff.departmentChanged, true);
+  assert.equal(diff.bodyChanged, true);
+  assert.equal(diff.hasChanges, true);
+  assert.equal(diff.removedCount, 1);
+  assert.equal(diff.addedCount, 2);
+  assert.equal(diff.unchangedCount, 2);
+  assert.equal(diff.hunks.length, 1);
+  assert.deepEqual(
+    diff.hunks[0].lines.map(line => [line.type, line.text]),
+    [
+      ['unchanged', 'Cláusula 1: Escopo.'],
+      ['removed', 'Cláusula 2: Retenção de 1 ano.'],
+      ['added', 'Cláusula 2: Retenção de 5 anos.'],
+      ['added', 'Cláusula 2.1: Auditoria.'],
+      ['unchanged', 'Cláusula 3: Vigência.'],
+    ],
+  );
+
+  const unchanged = computeRevisionDiff(current, current);
+  assert.equal(unchanged.hasChanges, false);
+  assert.equal(unchanged.hunks.length, 0);
+
+  // > 2000 lines (~44,000 chars <= 50,000 limit) falls back to paragraph-level comparison within strict bounds
+  const blockCount = 120;
+  const linesPerBlock = Math.ceil((MAX_LCS_LINES + 200) / blockCount);
+  const prevParagraphs = Array.from({ length: blockCount }, (_, b) =>
+    Array.from({ length: linesPerBlock }, (_, l) => `P${b}-L${l}: norma`).join('\n'),
+  );
+  const currParagraphs = [...prevParagraphs];
+  currParagraphs[60] = currParagraphs[60].replace('norma', 'norma revisada');
+  const prevLargeBody = prevParagraphs.join('\n\n');
+  const currLargeBody = currParagraphs.join('\n\n');
+  assert.ok(prevLargeBody.length <= 50000 && prevLargeBody.split('\n').length > MAX_LCS_LINES);
+
+  const startedAt = Date.now();
+  const largeDiff = computeRevisionDiff(
+    { title: 'Grande', department: 'TI', body: prevLargeBody },
+    { title: 'Grande', department: 'TI', body: currLargeBody },
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(largeDiff.granularity, 'paragraph');
+  assert.equal(largeDiff.bodyChanged, true);
+  assert.equal(largeDiff.removedCount, 1);
+  assert.equal(largeDiff.addedCount, 1);
+  assert.ok(elapsedMs < 2000, `paragraph fallback took too long: ${elapsedMs}ms`);
 });

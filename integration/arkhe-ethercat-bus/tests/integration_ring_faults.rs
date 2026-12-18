@@ -10,17 +10,17 @@ use arkhe_barrier::preempt::Preemption;
 use arkhe_barrier::{BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS};
 #[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::{
-    coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle,
-    validate_domain_station_aliases, ActuatorGroup, ActuatorMap, Cia402State, DualRingTransport,
-    EtherCatMaster, InMemoryRedundantRing, JointCommand, JointId, MasterError, OperationMode,
-    RingDomain, RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress, SdoError,
-    SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, TxPdo, DOF_COUNT,
-    EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT, LOWER_RING_WKC,
-    MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
+    coe_index, reconcile_dual_group_ring_cycle, reconcile_group_ring_cycle, ActuatorGroup,
+    Cia402State, DualRingTransport, EtherCatMaster, InMemoryRedundantRing, JointCommand,
+    MasterError, OperationMode, RingHealth, RxPdo, SafeStopMode, SafetyViolation, SdoAddress,
+    SdoError, SdoOperation, SdoRequest, SdoValue, StationAliasTable, TransportMode, TxPdo,
+    DOF_COUNT, EXPECTED_LOWER_WKC, EXPECTED_RING_WKC, EXPECTED_UPPER_WKC, LOWER_DOF_COUNT,
+    LOWER_RING_WKC, MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 use arkhe_ethercat_bus::{
-    EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    validate_domain_station_aliases, ActuatorMap, EtherCrabDualRing, EtherCrabDualRingConfig,
+    EtherCrabRedundantRing, EtherCrabTransportError, JointId, RedundantRingTransport, RingDomain,
+    DEFAULT_PDU_TIMEOUT_US,
 };
 #[cfg(feature = "sim-test-only")]
 use ed25519_dalek::SigningKey;
@@ -346,6 +346,7 @@ fn station_alias_validation_fails_closed_on_zero_duplicate_or_cross_domain_alias
     ));
 }
 
+#[cfg(feature = "sim-test-only")]
 #[test]
 fn double_cable_break_triggers_sto_and_preempted_uncertain() {
     let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());

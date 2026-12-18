@@ -250,8 +250,9 @@ jobs:
           }
       - name: Verify pinned guest image ID and golden RISC Zero STARK SPDX proof
         run: |
-          cargo test --locked -p arkhe-verify-core --features zk-prover --lib spdx_zk::tests -- --nocapture
-          cargo test --locked -p arkhe-verify-core --features zk-prover --lib license::tests -- --nocapture
+          cargo test --locked --manifest-path prover/Cargo.toml -p arkhe-spdx-prover --lib -- --nocapture
+          cargo test --locked -p arkhe-verify-core --lib spdx_zk::tests -- --nocapture
+          cargo test --locked -p arkhe-verify-core --lib license::tests -- --nocapture
       - name: Verify arkhe-kernel normal dependencies exclude RISC Zero prover circuit crates
         shell: bash
         run: |

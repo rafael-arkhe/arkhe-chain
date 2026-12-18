@@ -3,14 +3,44 @@ export type Signature = { actorId: string; action: string; statement: string; si
 export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
 export type RevisionSnapshot = { title: string; department: string; body: string };
 export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null; snapshot?: RevisionSnapshot };
-export type DiffLineType = 'context' | 'added' | 'removed';
-export type DiffLine = { type: DiffLineType; text: string; baseLine: number | null; targetLine: number | null };
-export type DiffHunk = { baseStart: number; baseCount: number; targetStart: number; targetCount: number; lines: DiffLine[] };
+export type DiffLineType = 'unchanged' | 'context' | 'added' | 'removed';
+export type DiffLine = {
+  type: DiffLineType;
+  text: string;
+  oldLine: number | null;
+  newLine: number | null;
+  baseLine: number | null;
+  targetLine: number | null;
+};
+export type DiffHunk = {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  baseStart: number;
+  baseCount: number;
+  targetStart: number;
+  targetCount: number;
+  lines: DiffLine[];
+};
 export type SideBySideRow = { left: DiffLine | null; right: DiffLine | null; changed: boolean };
 export type FieldDiff = { field: 'title' | 'department'; label: string; before: string; after: string; changed: boolean };
 export type RevisionDiffMode = 'line' | 'paragraph';
 export type RevisionDiffResult = {
   mode: RevisionDiffMode;
+  granularity: RevisionDiffMode;
+  titleChanged: boolean;
+  departmentChanged: boolean;
+  bodyChanged: boolean;
+  hasChanges: boolean;
+  previousTitle: string;
+  currentTitle: string;
+  previousDepartment: string;
+  currentDepartment: string;
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+  lines: DiffLine[];
   hunks: DiffHunk[];
   sideBySideRows: SideBySideRow[];
   metadataDiffs: FieldDiff[];
