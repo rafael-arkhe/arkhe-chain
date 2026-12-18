@@ -112,18 +112,48 @@ pub fn ingest_acal_into_gate<G: BroadcastToMetacognition + AttentionSchemaSelfMo
     let actual_transition = parse_control_transition(&telemetry.observation.actual_transition)?;
     let _ = parse_control_transition(&telemetry.self_report.reported_transition)?;
 
-    // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`.
+    // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`
+    // em modo fail-closed: se uma lesão solicitada não for aplicada e o subsistema
+    // permanecer inativo (`!report.applied && !report.active_now`), retorna erro explícito.
     if !telemetry.broadcast_event.broadcast_active {
-        let _ = gate.lesion_broadcast();
+        let report = gate.lesion_broadcast();
+        if !(report.applied || report.active_now) {
+            return Err(AcalSchemaError::LesionNotApplied {
+                target: "broadcast".into(),
+                applied: report.applied,
+                active_now: report.active_now,
+            });
+        }
     }
     if !telemetry.broadcast_event.metacognition_active {
-        let _ = gate.lesion_metacognition();
+        let report = gate.lesion_metacognition();
+        if !(report.applied || report.active_now) {
+            return Err(AcalSchemaError::LesionNotApplied {
+                target: "metacognition".into(),
+                applied: report.applied,
+                active_now: report.active_now,
+            });
+        }
     }
     if !telemetry.self_report.schema_active {
-        let _ = gate.lesion_attention_schema();
+        let report = gate.lesion_attention_schema();
+        if !(report.applied || report.active_now) {
+            return Err(AcalSchemaError::LesionNotApplied {
+                target: "attention_schema".into(),
+                applied: report.applied,
+                active_now: report.active_now,
+            });
+        }
     }
     if !telemetry.self_report.process_model_active {
-        let _ = gate.lesion_process_self_model();
+        let report = gate.lesion_process_self_model();
+        if !(report.applied || report.active_now) {
+            return Err(AcalSchemaError::LesionNotApplied {
+                target: "process_self_model".into(),
+                applied: report.applied,
+                active_now: report.active_now,
+            });
+        }
     }
 
     let broadcast_id = digest_from_ipc_id(&telemetry.broadcast_event.broadcast_id);
