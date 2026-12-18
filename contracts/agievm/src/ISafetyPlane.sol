@@ -53,12 +53,26 @@ interface ISafetyPlane is IGuardianHierarchy {
 
     /// @notice Avaliação transacional única (M1) que valida política Aegis, pausa, vetos, allowlist e teto de taxa.
     /// @dev Deve ser chamada pelo ActionGate antes de qualquer verificador de assinatura ou IChatModel.chat().
+    ///      Emite `SafetyVetoRecorded` em caso de rejeição e não muta o orçamento de rate-limit.
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
     /// @param signerKey Chave derivada do esquema e chave pública do signatário.
     /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
     /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
     function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
+        external
+        returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Consome o orçamento de rate-limit da janela atual após autenticação completa no ActionGate.
+    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` configurado (fail-closed com `Unauthorized()`).
+    ///      Revalida o teto da janela atual, emite `SafetyVetoRecorded` se esgotado e incrementa o contador apenas
+    ///      quando permitido.
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param signerKey Chave derivada do esquema e chave pública do signatário.
+    /// @return allowed Verdadeiro se o orçamento pôde ser consumido na janela atual.
+    /// @return reasonCode Código canônico APPROVED ou REJECTED_RATE_LIMIT.
+    function consumeActionBudget(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
         external
         returns (bool allowed, bytes32 reasonCode);
 

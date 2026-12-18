@@ -469,6 +469,40 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "name": "consumeActionBudget",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes",
           "name": "payload",
           "type": "bytes"
@@ -2710,7 +2744,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "ac740476d94cce573b3750537b0ebd03f8217d4183709e28f031464edc249037",
+  "abi_sha256": "4a153558d299ea888a34d9f431c38bf318019d77846fb7b78b4c33e44d1d5208",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
