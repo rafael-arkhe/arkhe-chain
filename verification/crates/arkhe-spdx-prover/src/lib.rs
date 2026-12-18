@@ -6,8 +6,10 @@
 //! and `arkhe-governance` can never pull native C++ prover circuits into their
 //! trusted computing base via Cargo feature unification.
 
+#[cfg(feature = "local-prover")]
+use arkhe_core::formal_proof::ZkSpdxPublicInputs;
 use arkhe_core::formal_proof::{
-    LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkSpdxPublicInputs, ZkSpdxReceipt,
+    LicenseInput, LicensePolicy, SignedLicensePolicyRegistry, ZkSpdxReceipt,
 };
 use arkhe_spdx_eval::SpdxZkGuestInput;
 pub use arkhe_spdx_eval::{
@@ -21,6 +23,7 @@ use subtle::ConstantTimeEq;
 pub const SPDX_ZK_GUEST_ELF: &[u8] = include_bytes!("../../../spdx-zk-guest/elf/spdx-zk-guest.elf");
 
 /// Combined RISC Zero v2/v3 `ProgramBinary` (user ELF + `V1COMPAT_ELF` kernel).
+#[cfg(feature = "local-prover")]
 pub fn guest_program_binary() -> &'static [u8] {
     static PROGRAM_BINARY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PROGRAM_BINARY.get_or_init(|| {
@@ -31,14 +34,21 @@ pub fn guest_program_binary() -> &'static [u8] {
 
 /// Deterministic guest image ID derived from the compiled RISC Zero guest ELF.
 pub fn guest_image_id() -> [u8; 32] {
-    static IMAGE_ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
-    *IMAGE_ID.get_or_init(|| {
-        let digest = risc0_binfmt::compute_image_id(guest_program_binary())
-            .expect("compiled SPDX zkVM guest ELF must have a valid RISC Zero image ID");
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(digest.as_bytes());
-        bytes
-    })
+    #[cfg(feature = "local-prover")]
+    {
+        static IMAGE_ID: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        *IMAGE_ID.get_or_init(|| {
+            let digest = risc0_binfmt::compute_image_id(guest_program_binary())
+                .expect("compiled SPDX zkVM guest ELF must have a valid RISC Zero image ID");
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(digest.as_bytes());
+            bytes
+        })
+    }
+    #[cfg(not(feature = "local-prover"))]
+    {
+        arkhe_core::formal_proof::PINNED_SPDX_ZK_IMAGE_ID
+    }
 }
 
 /// Private witness supplied exclusively to the zkVM guest prover.
@@ -62,8 +72,6 @@ pub fn prove_spdx_zk(
     witness: &SpdxZkGuestWitness,
     policy: &LicensePolicy,
 ) -> Result<ZkSpdxReceipt, &'static str> {
-    use risc0_zkvm::{ExecutorEnv, LocalProver, Prover};
-
     // 1. Pre-flight bounds and policy checks before spawning zkVM proving cycles.
     if witness.input.spdx_json.len() > MAX_SBOM_BYTES
         || witness.input.artifact.len() > MAX_ARTIFACT_BYTES
@@ -94,55 +102,73 @@ pub fn prove_spdx_zk(
     };
     let expected_public_inputs = arkhe_spdx_eval::execute_spdx_zk_guest(&guest_input)?;
 
-    // 2. Encode private witness frame and execute the real RISC Zero STARK prover.
-    let encoded_input = arkhe_spdx_eval::encode_guest_input(&guest_input)?;
-    let input_len =
-        u32::try_from(encoded_input.len()).map_err(|_| "ZK guest input exceeds u32 frame cap")?;
-    let env = ExecutorEnv::builder()
-        .segment_limit_po2(18)
-        .write_slice(&input_len.to_le_bytes())
-        .write_slice(&encoded_input)
-        .build()
-        .map_err(|_| "failed to build RISC Zero ExecutorEnv")?;
-
-    let prover = LocalProver::new("arkhe-spdx-zk-prover");
-    let prove_info = prover
-        .prove(env, guest_program_binary())
-        .map_err(|_| "RISC Zero zkVM proving failed")?;
-    let risc0_receipt = prove_info.receipt;
-
-    let journal_bytes = risc0_receipt.journal.bytes;
-    let public_inputs: ZkSpdxPublicInputs =
-        postcard::from_bytes(&journal_bytes).map_err(|_| "failed to decode zkVM public journal")?;
-    if public_inputs != expected_public_inputs {
-        return Err("zkVM guest journal diverged from expected public inputs");
+    #[cfg(not(feature = "local-prover"))]
+    {
+        let _ = expected_public_inputs;
+        Err("local-prover feature disabled in arkhe-spdx-prover")
     }
-    let seal_bytes = postcard::to_allocvec(&risc0_receipt.inner)
-        .map_err(|_| "failed to serialize RISC Zero receipt seal")?;
-    let journal_digest = public_inputs.digest();
 
-    Ok(ZkSpdxReceipt {
-        guest_image_id: image_id,
-        public_inputs,
-        journal_digest,
-        journal_bytes,
-        seal_bytes,
-    })
+    #[cfg(feature = "local-prover")]
+    {
+        use risc0_zkvm::{ExecutorEnv, LocalProver, Prover};
+
+        // 2. Encode private witness frame and execute the real RISC Zero STARK prover.
+        let encoded_input = arkhe_spdx_eval::encode_guest_input(&guest_input)?;
+        let input_len = u32::try_from(encoded_input.len())
+            .map_err(|_| "ZK guest input exceeds u32 frame cap")?;
+        let env = ExecutorEnv::builder()
+            .segment_limit_po2(18)
+            .write_slice(&input_len.to_le_bytes())
+            .write_slice(&encoded_input)
+            .build()
+            .map_err(|_| "failed to build RISC Zero ExecutorEnv")?;
+
+        let prover = LocalProver::new("arkhe-spdx-zk-prover");
+        let prove_info = prover
+            .prove(env, guest_program_binary())
+            .map_err(|_| "RISC Zero zkVM proving failed")?;
+        let risc0_receipt = prove_info.receipt;
+
+        let journal_bytes = risc0_receipt.journal.bytes;
+        let public_inputs: ZkSpdxPublicInputs = postcard::from_bytes(&journal_bytes)
+            .map_err(|_| "failed to decode zkVM public journal")?;
+        if public_inputs != expected_public_inputs {
+            return Err("zkVM guest journal diverged from expected public inputs");
+        }
+        let seal_bytes = postcard::to_allocvec(&risc0_receipt.inner)
+            .map_err(|_| "failed to serialize RISC Zero receipt seal")?;
+        let journal_digest = public_inputs.digest();
+
+        Ok(ZkSpdxReceipt {
+            guest_image_id: image_id,
+            public_inputs,
+            journal_digest,
+            journal_bytes,
+            seal_bytes,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::formal_proof::{LicenseOutput, LicenseProof, ZkLicenseConfig};
+    use arkhe_core::formal_proof::ZkLicenseConfig;
+    #[cfg(feature = "local-prover")]
+    use arkhe_core::formal_proof::{LicenseOutput, LicenseProof};
+    #[cfg(feature = "local-prover")]
     use arkhe_core::work::{
         ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType,
     };
+    #[cfg(feature = "local-prover")]
     use arkhe_core::worker::{CognitiveOperation, WorkerExecutionRecord};
+    #[cfg(feature = "local-prover")]
     use arkhe_core::Digest32;
     use arkhe_verify_core::hash::sha256;
+    #[cfg(feature = "local-prover")]
     use arkhe_verify_core::license::verify;
     use arkhe_verify_core::spdx_zk;
     use ed25519_dalek::SigningKey;
+    #[cfg(feature = "local-prover")]
     use risc0_zkvm::{Executor, ExecutorEnv, LocalProver};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -297,22 +323,30 @@ mod tests {
             policy,
         };
         let encoded = arkhe_spdx_eval::encode_guest_input(&guest_input).unwrap();
-        let len = u32::try_from(encoded.len()).unwrap();
-        let env = ExecutorEnv::builder()
-            .write_slice(&len.to_le_bytes())
-            .write_slice(&encoded)
-            .build()
-            .unwrap();
-        let session = LocalProver::new("diag")
-            .execute(env, guest_program_binary())
-            .expect("guest execution must succeed");
-        let public_inputs: ZkSpdxPublicInputs = postcard::from_bytes(&session.journal.bytes)
-            .expect("guest journal must decode as ZkSpdxPublicInputs");
-        assert!(public_inputs.compatible);
-        assert_eq!(public_inputs.guest_image_id, img);
-        assert_eq!(public_inputs.checker, CHECKER_ZK);
+        #[cfg(not(feature = "local-prover"))]
+        {
+            assert!(!encoded.is_empty());
+        }
+        #[cfg(feature = "local-prover")]
+        {
+            let len = u32::try_from(encoded.len()).unwrap();
+            let env = ExecutorEnv::builder()
+                .write_slice(&len.to_le_bytes())
+                .write_slice(&encoded)
+                .build()
+                .unwrap();
+            let session = LocalProver::new("diag")
+                .execute(env, guest_program_binary())
+                .expect("guest execution must succeed");
+            let public_inputs: ZkSpdxPublicInputs = postcard::from_bytes(&session.journal.bytes)
+                .expect("guest journal must decode as ZkSpdxPublicInputs");
+            assert!(public_inputs.compatible);
+            assert_eq!(public_inputs.guest_image_id, img);
+            assert_eq!(public_inputs.checker, CHECKER_ZK);
+        }
     }
 
+    #[cfg(feature = "local-prover")]
     #[test]
     #[ignore = "full RISC Zero STARK proof generation is compute-intensive; run with --ignored"]
     fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {

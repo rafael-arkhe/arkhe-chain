@@ -39,7 +39,18 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
-exceptions = []
+exceptions = [
+    # expires: 2027-03-31 | upstream: https://github.com/risc0/risc0/issues (risc0-zkvm 3.1.0 -> risc0-circuit-rv32im 4.1.0 -> malachite 0.4.22; opt-in local-prover/zk-prover features only, unreachable in default SPDX graph and arkhe-kernel)
+    { allow = ["LGPL-3.0-only"], crate = "malachite@=0.4.22" },
+    # expires: 2027-03-31 | upstream: https://github.com/risc0/risc0/issues (risc0-zkvm 3.1.0 -> risc0-circuit-rv32im 4.1.0 -> malachite-base 0.4.22; opt-in local-prover/zk-prover features only, unreachable in default SPDX graph and arkhe-kernel)
+    { allow = ["LGPL-3.0-only"], crate = "malachite-base@=0.4.22" },
+    # expires: 2027-03-31 | upstream: https://github.com/risc0/risc0/issues (risc0-zkvm 3.1.0 -> risc0-circuit-rv32im 4.1.0 -> malachite-float 0.4.22; opt-in local-prover/zk-prover features only, unreachable in default SPDX graph and arkhe-kernel)
+    { allow = ["LGPL-3.0-only"], crate = "malachite-float@=0.4.22" },
+    # expires: 2027-03-31 | upstream: https://github.com/risc0/risc0/issues (risc0-zkvm 3.1.0 -> risc0-circuit-rv32im 4.1.0 -> malachite-nz 0.4.22; opt-in local-prover/zk-prover features only, unreachable in default SPDX graph and arkhe-kernel)
+    { allow = ["LGPL-3.0-only"], crate = "malachite-nz@=0.4.22" },
+    # expires: 2027-03-31 | upstream: https://github.com/risc0/risc0/issues (risc0-zkvm 3.1.0 -> risc0-circuit-rv32im 4.1.0 -> malachite-q 0.4.22; opt-in local-prover/zk-prover features only, unreachable in default SPDX graph and arkhe-kernel)
+    { allow = ["LGPL-3.0-only"], crate = "malachite-q@=0.4.22" },
+]
 
 [bans]
 multiple-versions = "warn"

@@ -4,14 +4,19 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Habilita prova STARK local RISC Zero 3.1.0 com disable-dev-mode.
+local-prover = ["dep:risc0-binfmt", "dep:risc0-zkvm", "dep:risc0-zkos-v1compat"]
+
 [dependencies]
 arkhe-core = { path = "../../../kernel/arkhe-core" }
 arkhe-spdx-eval = { path = "../arkhe-spdx-eval" }
 arkhe-verify-core = { path = "../arkhe-verify-core" }
 postcard.workspace = true
-risc0-binfmt = { version = "3.0.6", default-features = false }
-risc0-zkos-v1compat = "2.2.3"
-risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"] }
+risc0-binfmt = { version = "3.0.6", default-features = false, optional = true }
+risc0-zkos-v1compat = { version = "2.2.3", optional = true }
+risc0-zkvm = { version = "3.1.0", default-features = false, features = ["prove", "disable-dev-mode"], optional = true }
 subtle.workspace = true
 
 [dev-dependencies]
