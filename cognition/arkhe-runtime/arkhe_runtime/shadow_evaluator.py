@@ -21,6 +21,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 SHADOW_EVAL_DIVERGENCE_CODE = "shadow_eval_divergence"
 SHADOW_EVAL_BACKEND_ERROR_CODE = "shadow_eval_backend_error"
+SHADOW_BACKEND_ENV = "ARKHE_SHADOW_BACKEND"
 SHADOW_VM_BOOT_SCRIPT_ENV = "ARKHE_SHADOW_VM_BOOT_SCRIPT"
 SHADOW_BASE_DISK_ENV = "ARKHE_SHADOW_BASE_DISK"
 SHADOW_TIMEOUT_SECS_ENV = "ARKHE_SHADOW_TIMEOUT_SECS"
@@ -773,7 +774,25 @@ class KvmVirtaxShadowBackend:
             )
 
 
+def build_shadow_evaluator_from_env(
+    env: Mapping[str, str] | None = None,
+) -> DeterministicShadowEvaluator:
+    """Seleciona o avaliador sombra determinístico ou KVM air-gapped via ambiente."""
+    source = os.environ if env is None else env
+    raw_backend = (source.get(SHADOW_BACKEND_ENV) or "deterministic").strip().lower()
+    if raw_backend in {"", "deterministic", "in-process", "in_process"}:
+        return DeterministicShadowEvaluator(InProcessShadowBackend.deterministic())
+    if raw_backend in {"kvm", "kvm-virtax", "kvm_virtax"}:
+        cfg = KvmVirtaxConfig.from_env(source, require_existing_paths=True)
+        return DeterministicShadowEvaluator(KvmVirtaxShadowBackend(cfg))
+    raise ShadowBackendError(
+        f"FAIL_CLOSED: valor inválido para {SHADOW_BACKEND_ENV}: {raw_backend!r} "
+        "(valores aceitos: 'deterministic', 'in-process', 'kvm')"
+    )
+
+
 __all__ = [
+    "SHADOW_BACKEND_ENV",
     "SHADOW_BASE_DISK_ENV",
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
@@ -794,6 +813,7 @@ __all__ = [
     "ShadowEvaluator",
     "ShadowSimulator",
     "ShadowVerdict",
+    "build_shadow_evaluator_from_env",
     "canonical_effect_digest",
     "detect_shadow_divergence",
 ]

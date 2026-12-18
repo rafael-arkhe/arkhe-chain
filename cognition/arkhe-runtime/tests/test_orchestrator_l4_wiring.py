@@ -753,6 +753,36 @@ def test_shadow_evaluator_interface_contracts(tmp_path):
     assert kvm_cfg.base_disk == disk_file
     assert kvm_cfg.require_airgapped_nic_none is True
 
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_BACKEND_ENV,
+        KvmVirtaxShadowBackend,
+        build_shadow_evaluator_from_env,
+    )
+
+    default_eval = build_shadow_evaluator_from_env({})
+    assert default_eval.backend.name == "in-process-deterministic"
+
+    kvm_eval = build_shadow_evaluator_from_env(
+        {
+            SHADOW_BACKEND_ENV: "kvm",
+            SHADOW_VM_BOOT_SCRIPT_ENV: str(script_file),
+            SHADOW_BASE_DISK_ENV: str(disk_file),
+        }
+    )
+    assert isinstance(kvm_eval.backend, KvmVirtaxShadowBackend)
+
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        build_shadow_evaluator_from_env(
+            {
+                SHADOW_BACKEND_ENV: "kvm",
+                SHADOW_VM_BOOT_SCRIPT_ENV: str(script_file),
+                SHADOW_BASE_DISK_ENV: str(tmp_path / "missing.qcow2"),
+            }
+        )
+
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        build_shadow_evaluator_from_env({SHADOW_BACKEND_ENV: "unknown-backend"})
+
     expected = ShadowEffectSnapshot(
         action="THROTTLE_INGRESS",
         digest="b" * 64,
