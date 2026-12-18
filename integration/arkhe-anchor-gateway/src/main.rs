@@ -8,7 +8,7 @@ use arkhe_anchor_gateway::{
 };
 use arkhe_verify_core::anchor_attestation::AnchorTrustPolicy;
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -23,6 +23,68 @@ fn split_csv(var: &str) -> Vec<String> {
         .collect()
 }
 
+fn build_gateway_auth_with_tls(
+    bearer_tokens: Vec<String>,
+    allowed_mtls_subjects: Vec<String>,
+    trusted_proxy_ips_raw: Vec<String>,
+    proxy_hmac_secret_raw: Option<String>,
+    native_mtls_enabled: bool,
+) -> Result<GatewayAuth, String> {
+    if bearer_tokens.is_empty() && allowed_mtls_subjects.is_empty() {
+        return Err(
+            "FAIL_CLOSED: configure ARKHE_ANCHOR_GATEWAY_BEARER_TOKENS ou ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS"
+                .into(),
+        );
+    }
+
+    let trusted_proxy_ips: Vec<IpAddr> = trusted_proxy_ips_raw
+        .into_iter()
+        .map(|raw| {
+            raw.parse::<IpAddr>().map_err(|err| {
+                format!("FAIL_CLOSED: IP inválido em ARKHE_ANCHOR_TRUSTED_PROXY_IPS ({raw}): {err}")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    let proxy_hmac_secret = proxy_hmac_secret_raw
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+
+    if !allowed_mtls_subjects.is_empty()
+        && !native_mtls_enabled
+        && (trusted_proxy_ips.is_empty() || proxy_hmac_secret.is_none())
+    {
+        return Err(
+            "FAIL_CLOSED: ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS exige TLS/mTLS nativo (ARKHE_ANCHOR_TLS_CERT_PEM, ARKHE_ANCHOR_TLS_KEY_PEM e ARKHE_ANCHOR_MTLS_CLIENT_CA_PEM) ou ARKHE_ANCHOR_TRUSTED_PROXY_IPS e ARKHE_ANCHOR_PROXY_HMAC_SECRET configurados"
+                .into(),
+        );
+    }
+
+    Ok(GatewayAuth {
+        bearer_tokens,
+        allowed_mtls_subjects,
+        trusted_proxy_ips,
+        proxy_hmac_secret,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_gateway_auth(
+    bearer_tokens: Vec<String>,
+    allowed_mtls_subjects: Vec<String>,
+    trusted_proxy_ips_raw: Vec<String>,
+    proxy_hmac_secret_raw: Option<String>,
+) -> Result<GatewayAuth, String> {
+    build_gateway_auth_with_tls(
+        bearer_tokens,
+        allowed_mtls_subjects,
+        trusted_proxy_ips_raw,
+        proxy_hmac_secret_raw,
+        false,
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = env::var("ARKHE_ANCHOR_GATEWAY_BIND")
@@ -31,12 +93,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bearer_tokens = split_csv("ARKHE_ANCHOR_GATEWAY_BEARER_TOKENS");
     let allowed_mtls_subjects = split_csv("ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS");
-    if bearer_tokens.is_empty() && allowed_mtls_subjects.is_empty() {
-        return Err("FAIL_CLOSED: configure ARKHE_ANCHOR_GATEWAY_BEARER_TOKENS ou ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS".into());
-    }
+    let trusted_proxy_ips_raw = split_csv("ARKHE_ANCHOR_TRUSTED_PROXY_IPS");
+    let proxy_hmac_secret_raw = env::var("ARKHE_ANCHOR_PROXY_HMAC_SECRET").ok();
 
-    let tls_config = resolve_tls_config_from_env(&bearer_tokens, &allowed_mtls_subjects)
-        .map_err(|e| e.to_string())?;
+    let has_any_tls_env = [
+        arkhe_anchor_gateway::tls::ENV_TLS_CERT_PEM,
+        arkhe_anchor_gateway::tls::ENV_TLS_KEY_PEM,
+        arkhe_anchor_gateway::tls::ENV_MTLS_CLIENT_CA_PEM,
+    ]
+    .iter()
+    .any(|var| {
+        env::var(var)
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    });
+
+    let tls_config = if has_any_tls_env {
+        resolve_tls_config_from_env(&bearer_tokens, &allowed_mtls_subjects)
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let native_mtls_enabled = tls_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.client_ca_pem.is_some());
+    let gateway_auth = build_gateway_auth_with_tls(
+        bearer_tokens,
+        allowed_mtls_subjects,
+        trusted_proxy_ips_raw,
+        proxy_hmac_secret_raw,
+        native_mtls_enabled,
+    )?;
     let tls_acceptor = tls_config
         .as_ref()
         .map(build_tls_acceptor)
@@ -131,14 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let draining = Arc::new(AtomicBool::new(false));
     let health_registry = build_health_registry(Arc::clone(&gateway), Arc::clone(&draining));
-    let app = router_with_health(
-        gateway,
-        GatewayAuth {
-            bearer_tokens,
-            allowed_mtls_subjects,
-        },
-        Arc::clone(&health_registry),
-    );
+    let app = router_with_health(gateway, gateway_auth, Arc::clone(&health_registry));
     let listener = tokio::net::TcpListener::bind(bind).await?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -174,15 +255,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("arkhe-anchor-gateway ouvindo com TLS/mTLS nativo em {bind}");
         serve_tls(listener, acceptor, app, main_shutdown).await?;
     } else {
-        tracing::info!("arkhe-anchor-gateway ouvindo em {bind} (modo Bearer HTTP)");
-        axum::serve(listener, app)
-            .with_graceful_shutdown(main_shutdown)
-            .await?;
+        tracing::info!("arkhe-anchor-gateway ouvindo em {bind} (modo HTTP)");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(main_shutdown)
+        .await?;
     }
 
     if let Some(task) = health_task {
         let _ = task.await;
     }
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn startup_fails_closed_when_mtls_lacks_trusted_proxy_ips_or_hmac_secret() {
+        let missing_both =
+            build_gateway_auth(vec![], vec!["CN=arkhe-test-client".into()], vec![], None);
+        assert!(missing_both.unwrap_err().contains("FAIL_CLOSED"));
+
+        let missing_secret = build_gateway_auth(
+            vec![],
+            vec!["CN=arkhe-test-client".into()],
+            vec!["127.0.0.1".into()],
+            Some("   ".into()),
+        );
+        assert!(missing_secret.unwrap_err().contains("FAIL_CLOSED"));
+
+        let missing_ips = build_gateway_auth(
+            vec![],
+            vec!["CN=arkhe-test-client".into()],
+            vec![],
+            Some("super-secret".into()),
+        );
+        assert!(missing_ips.unwrap_err().contains("FAIL_CLOSED"));
+
+        let invalid_ip = build_gateway_auth(
+            vec![],
+            vec!["CN=arkhe-test-client".into()],
+            vec!["not-an-ip".into()],
+            Some("super-secret".into()),
+        );
+        assert!(invalid_ip.unwrap_err().contains("FAIL_CLOSED"));
+    }
+
+    #[test]
+    fn startup_accepts_valid_mtls_proxy_config_or_bearer_only() {
+        let mtls = build_gateway_auth(
+            vec![],
+            vec!["CN=arkhe-test-client".into()],
+            vec!["127.0.0.1".into()],
+            Some("super-secret".into()),
+        )
+        .expect("configuração mTLS com proxy confiável e HMAC deve ser aceita");
+        assert_eq!(
+            mtls.trusted_proxy_ips,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        assert_eq!(mtls.proxy_hmac_secret, Some(b"super-secret".to_vec()));
+
+        let bearer = build_gateway_auth(vec!["token-1".into()], vec![], vec![], None)
+            .expect("configuração somente Bearer deve continuar válida");
+        assert_eq!(bearer.bearer_tokens, vec!["token-1"]);
+    }
 }

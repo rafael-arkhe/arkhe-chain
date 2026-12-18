@@ -2,15 +2,77 @@
 
 use crate::{AnchorGateway, AnchorRequest, CheckpointCosignRequest, GatewayError};
 use arkhe_health::{AsyncHealthCheck, ComponentStatus, HealthRegistry, SyncHealthCheck};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
+use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::{Choice, ConstantTimeEq};
+
+/// Cabeçalho HTTP com a assinatura HMAC-SHA256 (hex) emitida pelo proxy reverso confiável.
+pub const PROXY_HMAC_SIG_HEADER: &str = "x-arkhe-proxy-sig";
+/// Cabeçalho HTTP com o timestamp Unix (segundos) assinado pelo proxy reverso confiável.
+pub const PROXY_HMAC_TS_HEADER: &str = "x-arkhe-proxy-ts";
+/// Janela máxima de tolerância (em segundos) para `x-arkhe-proxy-ts`.
+pub const PROXY_HMAC_MAX_SKEW_SECS: u64 = 60;
+
+/// Calcula HMAC-SHA256 (RFC 2104) sobre `"{ts}\n{verify}\n{subject_dn}"` e retorna em hexadecimal.
+pub fn compute_proxy_hmac_hex(secret: &[u8], ts: &str, verify: &str, subject_dn: &str) -> String {
+    hex::encode(compute_proxy_hmac_bytes(secret, ts, verify, subject_dn))
+}
+
+pub(crate) fn compute_proxy_hmac_bytes(
+    secret: &[u8],
+    ts: &str,
+    verify: &str,
+    subject_dn: &str,
+) -> [u8; 32] {
+    let mut message = Vec::with_capacity(ts.len() + verify.len() + subject_dn.len() + 2);
+    message.extend_from_slice(ts.as_bytes());
+    message.push(b'\n');
+    message.extend_from_slice(verify.as_bytes());
+    message.push(b'\n');
+    message.extend_from_slice(subject_dn.as_bytes());
+    hmac_sha256(secret, &message)
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
 
 /// Identidade de certificado cliente X.509 verificada criptograficamente pelo handshake TLS.
 ///
@@ -37,14 +99,24 @@ impl VerifiedClientIdentity {
 pub struct GatewayAuth {
     /// Tokens Bearer válidos (comparação em tempo constante).
     pub bearer_tokens: Vec<String>,
-    /// Lista opcional de DNs de certificado cliente mTLS aceitos (verificados via TLS nativo).
+    /// Lista opcional de DNs de certificado cliente mTLS aceitos (TLS nativo ou proxy reverso confiável com HMAC).
     pub allowed_mtls_subjects: Vec<String>,
+    /// Lista explícita de endereços IP de proxies reversos confiáveis autorizados a encaminhar cabeçalhos mTLS.
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    /// Segredo compartilhado para validar a assinatura HMAC-SHA256 (`x-arkhe-proxy-sig`) do proxy confiável.
+    pub proxy_hmac_secret: Option<Vec<u8>>,
 }
 
 impl GatewayAuth {
-    /// Autentica uma requisição via Bearer token ou identidade mTLS verificada pelo transporte TLS.
+    /// Autentica uma requisição por token Bearer, identidade mTLS verificada pelo transporte TLS
+    /// nativo ou asserção mTLS de proxy reverso confiável com HMAC-SHA256.
+    ///
+    /// Falha fechado caso `allowed_mtls_subjects` seja verificado sem `VerifiedClientIdentity`
+    /// do handshake TLS e sem `peer_ip` confiável + cabeçalhos HMAC-SHA256 válidos
+    /// (`x-arkhe-proxy-sig` + `x-arkhe-proxy-ts`).
     pub fn authenticate(
         &self,
+        peer_ip: Option<IpAddr>,
         headers: &HeaderMap,
         client_identity: Option<&VerifiedClientIdentity>,
     ) -> Result<(), GatewayError> {
@@ -80,12 +152,99 @@ impl GatewayAuth {
                 if matched {
                     return Ok(());
                 }
+            } else {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if self.verify_trusted_proxy_mtls(peer_ip, headers, now_secs) {
+                    return Ok(());
+                }
             }
         }
 
         Err(GatewayError::Unauthorized(
             "autenticação Bearer ou mTLS obrigatória".into(),
         ))
+    }
+
+    fn verify_trusted_proxy_mtls(
+        &self,
+        peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+        now_secs: u64,
+    ) -> bool {
+        let Some(peer_ip) = peer_ip else {
+            return false;
+        };
+        if self.trusted_proxy_ips.is_empty() {
+            return false;
+        }
+        let canonical_peer = peer_ip.to_canonical();
+        if !self
+            .trusted_proxy_ips
+            .iter()
+            .any(|allowed| allowed.to_canonical() == canonical_peer)
+        {
+            return false;
+        }
+
+        let Some(secret) = self.proxy_hmac_secret.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+
+        let Some(verify) = headers
+            .get("x-ssl-client-verify")
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let Some(subject) = headers.get("x-ssl-client-dn").and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Some(ts_raw) = headers
+            .get(PROXY_HMAC_TS_HEADER)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        let Some(sig_hex) = headers
+            .get(PROXY_HMAC_SIG_HEADER)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+
+        if verify.contains(['\n', '\r', '\0']) || subject.contains(['\n', '\r', '\0']) {
+            return false;
+        }
+        if ts_raw.is_empty() || !ts_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(ts_secs) = ts_raw.parse::<u64>() else {
+            return false;
+        };
+        if now_secs.abs_diff(ts_secs) > PROXY_HMAC_MAX_SKEW_SECS {
+            return false;
+        }
+
+        let Ok(provided_sig) = hex::decode(sig_hex) else {
+            return false;
+        };
+        if provided_sig.len() != 32 {
+            return false;
+        }
+
+        let expected_sig = compute_proxy_hmac_bytes(secret, ts_raw, verify, subject);
+        let sig_ok = expected_sig.as_slice().ct_eq(provided_sig.as_slice());
+        let verify_ok = verify.as_bytes().ct_eq(b"SUCCESS");
+
+        let mut subject_ok = Choice::from(0u8);
+        for allowed in &self.allowed_mtls_subjects {
+            subject_ok |= allowed.as_bytes().ct_eq(subject.as_bytes());
+        }
+
+        bool::from(sig_ok & verify_ok & subject_ok)
     }
 }
 
@@ -111,13 +270,17 @@ impl IntoResponse for GatewayError {
 
 async fn handle_anchor(
     State(state): State<AppState>,
-    identity: Option<Extension<VerifiedClientIdentity>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let client_identity = extensions.get::<VerifiedClientIdentity>();
     state
         .auth
-        .authenticate(&headers, identity.as_ref().map(|Extension(id)| id))?;
+        .authenticate(peer_ip, &headers, client_identity)?;
     let req: AnchorRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let attestation = state.gateway.anchor(req).await?;
@@ -126,13 +289,17 @@ async fn handle_anchor(
 
 async fn handle_timestamp_and_cosign(
     State(state): State<AppState>,
-    identity: Option<Extension<VerifiedClientIdentity>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let client_identity = extensions.get::<VerifiedClientIdentity>();
     state
         .auth
-        .authenticate(&headers, identity.as_ref().map(|Extension(id)| id))?;
+        .authenticate(peer_ip, &headers, client_identity)?;
     let req: CheckpointCosignRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;
@@ -210,4 +377,95 @@ pub fn router(gateway: Arc<AnchorGateway>, auth: GatewayAuth) -> Router {
     let health_registry =
         build_health_registry(Arc::clone(&gateway), Arc::new(AtomicBool::new(false)));
     router_with_health(gateway, auth, health_registry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_vectors() {
+        // RFC 4231 Test Case 2 (chave curta)
+        let mac_tc2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex::encode(mac_tc2),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // RFC 4231 Test Case 6 (chave > 64 bytes: 131 bytes de 0xaa)
+        let long_key = [0xaau8; 131];
+        let mac_tc6 = hmac_sha256(
+            &long_key,
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex::encode(mac_tc6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_mtls_accepts_ipv4_mapped_ipv6_and_rejects_invalid_cases() {
+        let secret = b"unit-test-secret".to_vec();
+        let auth = GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec!["CN=arkhe-client".into()],
+            trusted_proxy_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            proxy_hmac_secret: Some(secret.clone()),
+        };
+
+        let now = 1_760_000_000u64;
+        let ts = now.to_string();
+        let sig = compute_proxy_hmac_hex(&secret, &ts, "SUCCESS", "CN=arkhe-client");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ssl-client-verify", HeaderValue::from_static("SUCCESS"));
+        headers.insert(
+            "x-ssl-client-dn",
+            HeaderValue::from_static("CN=arkhe-client"),
+        );
+        headers.insert(PROXY_HMAC_TS_HEADER, HeaderValue::from_str(&ts).unwrap());
+        headers.insert(PROXY_HMAC_SIG_HEADER, HeaderValue::from_str(&sig).unwrap());
+
+        // IPv4-mapped IPv6 (::ffff:127.0.0.1) equivale a 127.0.0.1
+        let mapped = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1));
+        assert!(auth.verify_trusted_proxy_mtls(Some(mapped), &headers, now));
+
+        // Sem peer_ip falha fechado
+        assert!(!auth.verify_trusted_proxy_mtls(None, &headers, now));
+
+        // Timestamp fora da janela falha fechado
+        assert!(!auth.verify_trusted_proxy_mtls(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            &headers,
+            now + PROXY_HMAC_MAX_SKEW_SECS + 1
+        ));
+
+        // Verify != SUCCESS falha fechado mesmo com HMAC válido para FAILED
+        let failed_sig = compute_proxy_hmac_hex(&secret, &ts, "FAILED", "CN=arkhe-client");
+        let mut failed_headers = headers.clone();
+        failed_headers.insert("x-ssl-client-verify", HeaderValue::from_static("FAILED"));
+        failed_headers.insert(
+            PROXY_HMAC_SIG_HEADER,
+            HeaderValue::from_str(&failed_sig).unwrap(),
+        );
+        assert!(!auth.verify_trusted_proxy_mtls(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            &failed_headers,
+            now
+        ));
+
+        // Segredo vazio falha fechado
+        let empty_secret_auth = GatewayAuth {
+            proxy_hmac_secret: Some(Vec::new()),
+            ..auth.clone()
+        };
+        assert!(!empty_secret_auth.verify_trusted_proxy_mtls(
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            &headers,
+            now
+        ));
+    }
 }
