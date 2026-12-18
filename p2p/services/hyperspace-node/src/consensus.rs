@@ -66,6 +66,8 @@ pub trait ConsensusStateStore: Send + Sync {
         message_id: [u8; 32],
         timestamp_secs: u64,
     ) -> Result<(), ConsensusStateError>;
+    /// Remove entradas de replay mais antigas que `cutoff_secs`, retornando a quantidade podada.
+    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError>;
     fn put_anchored_afir_root(
         &self,
         inference_root: Digest32,
@@ -148,6 +150,9 @@ impl SqliteConsensusStateStore {
                 timestamp_secs INTEGER NOT NULL,
                 UNIQUE(sender, message_id)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_replay_entries_timestamp
+                ON replay_entries (timestamp_secs);
 
             CREATE TABLE IF NOT EXISTS anchored_afir_roots (
                 inference_root BLOB PRIMARY KEY,
@@ -391,6 +396,28 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
         tx.commit()
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
         Ok(())
+    }
+
+    fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| ConsensusStateError::LockPoisoned)?;
+        let cutoff = i64::try_from(cutoff_secs).map_err(|_| {
+            ConsensusStateError::Persistence("cutoff_secs fora do intervalo i64".into())
+        })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM replay_entries WHERE timestamp_secs < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        Ok(deleted)
     }
 
     fn put_anchored_afir_root(
