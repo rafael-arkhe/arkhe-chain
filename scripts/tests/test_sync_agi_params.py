@@ -203,6 +203,46 @@ class SyncAgiParamsTests(unittest.TestCase):
                 lock, Path("/tmp/nonexistent-arkhe-upstream-dir")
             )
 
+    def test_verify_bundle_provenance_rejects_source_rev_mismatch(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+        bundle_files = sync_agi_params.load_verified_bundle_files(ROOT, lock)
+        sync_agi_params.verify_bundle_provenance(lock, bundle_files)
+
+        drifted_lock = dict(lock, source_rev="a" * 40)
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: proveniência divergente"):
+            sync_agi_params.verify_bundle_provenance(drifted_lock, bundle_files)
+
+    def test_verify_upstream_arkhe_parity_detects_param_drift(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+        bundle_files = sync_agi_params.load_verified_bundle_files(ROOT, lock)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            upstream = Path(tmpdir)
+            (upstream / "agi_params.json").write_bytes(bundle_files["agi_params.json"])
+            (upstream / "agi_kernel_abi.json").write_bytes(bundle_files["agi_kernel_abi.json"])
+            vec_dst = upstream / "lean-llm-agi" / "agi_kernel_vectors.json"
+            vec_dst.parent.mkdir(parents=True, exist_ok=True)
+            vec_dst.write_bytes(bundle_files["agi_kernel_vectors.json"])
+
+            sync_agi_params.verify_upstream_arkhe_parity(upstream, lock)
+
+            # Simula drift upstream (0.50 em vez de 0.90)
+            tampered = bundle_files["agi_params.json"].replace(b"0.9", b"0.5", 1)
+            (upstream / "agi_params.json").write_bytes(tampered)
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: divergência entre upstream"):
+                sync_agi_params.verify_upstream_arkhe_parity(upstream, lock)
+
 
 if __name__ == "__main__":
     unittest.main()
