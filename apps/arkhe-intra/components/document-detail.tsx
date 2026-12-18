@@ -18,6 +18,7 @@ import { api, ApiError, signLocally } from '@/lib/client';
 import type { User, Document } from '@/lib/types';
 import { stateNames } from '@/lib/types';
 import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
+import { RevisionComparator } from './revision-comparator';
 
 type DecisionTab = 'approve' | 'request_changes';
 
@@ -636,6 +637,8 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           ) : null}
         </aside>
       </div>
+
+      {history.length > 0 ? <RevisionComparator document={d} /> : null}
 
       {canEdit ? (
         <details className="panel edit-section" open={d.state === 'changes_requested'}>

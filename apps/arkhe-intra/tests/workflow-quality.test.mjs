@@ -101,3 +101,87 @@ test('event funnel: stale version, forged signature, duplicate click, rejection 
   assert.equal(dashboard.documents.find(value => value.id === doc.id).state, 'approved');
   assert.equal(auditIntegrity(), true);
 });
+
+test('multi-cycle request_changes archives distinct snapshots without leaking body text into audit events', async () => {
+  const { computeRevisionDiff, MAX_LINE_DIFF_LINES, LARGE_DOCUMENT_CHAR_THRESHOLD } = await import('../lib/revision-diff.mjs');
+  const v1Fields = {
+    title: 'Norma de Acesso v1',
+    department: 'Segurança da Informação',
+    body: 'SYNTHETIC-BODY-CYCLE-ONE\nLinha comum A\nLinha comum B',
+  };
+  let doc = createDocument(author, v1Fields);
+  doc = transition(author, doc.id, signed(author, doc, 'submit'));
+  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'request_changes', { reason: 'Detalhar controles de MFA no parágrafo 1.' }));
+
+  const v2Fields = {
+    title: 'Norma de Acesso v2',
+    department: 'Segurança da Informação',
+    body: 'SYNTHETIC-BODY-CYCLE-TWO\nLinha comum A\nLinha comum B\nControle MFA obrigatório',
+  };
+  doc = updateDocument(author, doc.id, { ...v2Fields, revision: doc.revision });
+  doc = transition(author, doc.id, signed(author, doc, 'submit'));
+  doc = transition(reviewer, doc.id, signed(reviewer, doc, 'review'));
+  doc = transition(owner, doc.id, signed(owner, doc, 'request_changes', { reason: 'Atualizar departamento para Governança & Segurança.' }));
+
+  const v3Fields = {
+    title: 'Norma de Acesso v3',
+    department: 'Governança & Segurança',
+    body: 'SYNTHETIC-BODY-CYCLE-THREE\nLinha comum A\nControle MFA obrigatório\nAuditoria trimestral',
+  };
+  doc = updateDocument(author, doc.id, { ...v3Fields, revision: doc.revision });
+
+  assert.equal(doc.revision, 3);
+  assert.equal(doc.revisionHistory.length, 2);
+  assert.deepEqual(doc.revisionHistory[0].snapshot, v1Fields);
+  assert.deepEqual(doc.revisionHistory[1].snapshot, v2Fields);
+  assert.notEqual(doc.revisionHistory[0].snapshot.body, doc.revisionHistory[1].snapshot.body);
+
+  // Audit events must never leak archived snapshot body text
+  const docEvents = events().filter(row => row.event.documentId === doc.id);
+  for (const row of docEvents) {
+    assert.doesNotMatch(
+      JSON.stringify(row.event),
+      /SYNTHETIC-BODY-CYCLE-ONE|SYNTHETIC-BODY-CYCLE-TWO|SYNTHETIC-BODY-CYCLE-THREE/,
+    );
+  }
+
+  // Diff engine: unified hunks, side-by-side pairing, changed-only filter, and metadata diffs
+  const diff = computeRevisionDiff(doc.revisionHistory[0].snapshot, {
+    title: doc.title,
+    department: doc.department,
+    body: doc.body,
+  });
+  assert.equal(diff.mode, 'line');
+  assert.equal(diff.identical, false);
+  assert.equal(diff.metadataDiffs.find(m => m.field === 'title')?.changed, true);
+  assert.equal(diff.metadataDiffs.find(m => m.field === 'department')?.changed, true);
+  assert.ok(diff.hunks.length >= 1);
+  assert.ok(diff.sideBySideRows.some(row => row.changed && row.left?.type === 'removed' && row.right?.type === 'added'));
+
+  const changedOnlyDiff = computeRevisionDiff(
+    doc.revisionHistory[0].snapshot,
+    { title: doc.title, department: doc.department, body: doc.body },
+    { changedOnly: true },
+  );
+  assert.equal(changedOnlyDiff.sideBySideRows.every(row => row.changed), true);
+  assert.equal(changedOnlyDiff.hunks.every(hunk => hunk.lines.every(line => line.type !== 'context')), true);
+
+  // Performance guardrail: >2,000 lines or >=50,000 chars falls back to paragraph diffing
+  const largeBase = Array.from({ length: MAX_LINE_DIFF_LINES + 50 }, (_, i) => `Linha ${i + 1}`).join('\n');
+  const largeTarget = largeBase + '\n\nParágrafo final adicionado.';
+  const largeDiff = computeRevisionDiff(
+    { title: 'Doc Grande', department: 'TI', body: largeBase },
+    { title: 'Doc Grande', department: 'TI', body: largeTarget },
+  );
+  assert.equal(largeDiff.mode, 'paragraph');
+  assert.equal(largeDiff.truncatedToParagraph, true);
+  assert.equal(largeDiff.stats.added, 1);
+
+  const fiftyKBase = 'A'.repeat(LARGE_DOCUMENT_CHAR_THRESHOLD);
+  const fiftyKDiff = computeRevisionDiff(
+    { title: '50k', department: 'TI', body: fiftyKBase },
+    { title: '50k', department: 'TI', body: fiftyKBase + '\n\nNovo parágrafo' },
+  );
+  assert.equal(fiftyKDiff.mode, 'paragraph');
+  assert.equal(fiftyKDiff.truncatedToParagraph, true);
+});
