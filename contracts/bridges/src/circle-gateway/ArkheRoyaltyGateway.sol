@@ -288,9 +288,14 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         processedReceipts[receiptId] = true;
 
-        bool ok = messageTransmitter.receiveMessage(cctpMessage, attestation);
-        if (!ok) revert CctpMessageReceiveFailed();
+        bytes32 sourceAndNonce = keccak256(abi.encode(sourceDomain, sourceNonce));
+        if (messageTransmitter.usedNonces(sourceAndNonce) == 0) {
+            bool ok = messageTransmitter.receiveMessage(cctpMessage, attestation);
+            if (!ok) revert CctpMessageReceiveFailed();
+        }
 
+        // Protected by nonReentrant on external entrypoint.
+        // solhint-disable-next-line reentrancy
         inboundReceipts[receiptId] = InboundReceipt({
             receiptId: receiptId,
             workId: workId,

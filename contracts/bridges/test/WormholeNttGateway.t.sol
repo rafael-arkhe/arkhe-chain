@@ -48,6 +48,7 @@ contract WormholeNttGatewayTest is Test {
         vm.startPrank(admin);
         gateway.grantRole(relayerRole, relayer);
         gateway.setTrustedEmitter(SOLANA_CHAIN_ID, TRUSTED_EMITTER);
+        gateway.setTrustedSourceToken(SOLANA_CHAIN_ID, bytes32(uint256(uint160(address(token)))));
         vm.stopPrank();
 
         token.mint(sender, 20_000_000_000);
@@ -82,7 +83,9 @@ contract WormholeNttGatewayTest is Test {
         );
         bytes memory encodedManagerMsg = gateway.encodeNttManagerMessage(
             WormholeArkheRoyaltyGateway.NttManagerMessage({
-                id: bytes32(uint256(sequence)), sender: TRUSTED_EMITTER, payload: encodedNtt
+                id: bytes32(uint256(sequence)),
+                sender: TRUSTED_EMITTER,
+                payload: encodedNtt
             })
         );
         digest = gateway.computeNttManagerMessageDigest(sourceChainId, encodedManagerMsg);
@@ -444,5 +447,184 @@ contract WormholeNttGatewayTest is Test {
             )
         );
         gateway.decodeNttPayload(jsonPayload);
+    }
+
+    function test_bridgeRoyaltyTokens_trimsDustAndRefundsExcessValue() public {
+        // 9-decimal token trimmed to 8 decimals -> trailing digit 7 is dust and must not be transferred or locked.
+        uint256 rawAmountWithDust = 1_234_567_897;
+        uint256 expectedTrimmedAmount = 1_234_567_890;
+        uint256 deliveryFee = 0.01 ether;
+        uint256 sentValue = 0.05 ether;
+        uint256 expectedRefund = sentValue - deliveryFee;
+
+        nttManager.setDeliveryFee(deliveryFee);
+        vm.deal(sender, 1 ether);
+
+        uint256 senderTokensBefore = token.balanceOf(sender);
+        uint256 senderEthBefore = sender.balance;
+
+        vm.prank(sender);
+        (bytes32 transferId, uint64 nttSequence) = gateway.bridgeRoyaltyTokens{value: sentValue}(
+            WORK_ID,
+            PROVENANCE_HASH,
+            rawAmountWithDust,
+            SOLANA_CHAIN_ID,
+            SOLANA_RECIPIENT,
+            false,
+            keccak256("dust-and-refund-nonce")
+        );
+
+        assertEq(nttSequence, 1);
+        // Dust stays with sender, gateway holds 0 tokens, NttManager receives exact trimmed amount.
+        assertEq(token.balanceOf(sender), senderTokensBefore - expectedTrimmedAmount);
+        assertEq(token.balanceOf(address(gateway)), 0);
+        assertEq(token.balanceOf(address(nttManager)), expectedTrimmedAmount);
+
+        // Excess ETH refunded by NttManager via gateway.receive() and forwarded back to sender.
+        assertEq(address(gateway).balance, 0);
+        assertEq(address(nttManager).balance, deliveryFee);
+        assertEq(sender.balance, senderEthBefore - sentValue + expectedRefund);
+
+        // Encoded ARKHE_NTT_PAYLOAD_V1 carries the trimmed effectiveAmount so destination untrim matches.
+        bytes memory expectedPayload = gateway.encodeNttPayload(
+            WORK_ID,
+            PROVENANCE_HASH,
+            expectedTrimmedAmount,
+            SOLANA_RECIPIENT,
+            WormholeArkheRoyaltyGateway.NttMode.LOCKING,
+            keccak256("dust-and-refund-nonce")
+        );
+        assertEq(nttManager.lastAdditionalPayload(), expectedPayload);
+        (,,,, uint256 storedAmount,,,,,) = gateway.outboundTransfers(transferId);
+        assertEq(storedAmount, expectedTrimmedAmount);
+
+        // Pure dust (< 10 for 9-decimal token) reverts with ZeroAmount.
+        vm.prank(sender);
+        vm.expectRevert(WormholeArkheRoyaltyGateway.ZeroAmount.selector);
+        gateway.bridgeRoyaltyTokens(
+            WORK_ID, PROVENANCE_HASH, 7, SOLANA_CHAIN_ID, SOLANA_RECIPIENT, false, keccak256("pure-dust-nonce")
+        );
+    }
+
+    function test_verifyAndCompleteSettlement_revertsOnWrongToChainOrManager() public {
+        vm.prank(admin);
+        gateway.setNttMode(WormholeArkheRoyaltyGateway.NttMode.BURNING);
+        nttManager.setMode(MockNttManager.Mode.BURNING);
+
+        uint256 amount = 1_000_000_000;
+        bytes32 creatorBytes32 = bytes32(uint256(uint160(creator)));
+        bytes memory arkhePayload = gateway.encodeNttPayload(
+            WORK_ID, PROVENANCE_HASH, amount, creatorBytes32, WormholeArkheRoyaltyGateway.NttMode.BURNING, CLIENT_NONCE
+        );
+
+        // 1. Wrong recipientNttManagerAddress must revert
+        bytes memory validNtt = gateway.encodeNativeTokenTransfer(
+            WormholeArkheRoyaltyGateway.NativeTokenTransfer({
+                trimmedDecimals: 8,
+                trimmedAmount: uint64(amount / 10),
+                sourceToken: bytes32(uint256(uint160(address(token)))),
+                to: creatorBytes32,
+                toChain: 2,
+                additionalPayload: arkhePayload
+            })
+        );
+        bytes memory managerMsg = gateway.encodeNttManagerMessage(
+            WormholeArkheRoyaltyGateway.NttManagerMessage({
+                id: bytes32(uint256(101)),
+                sender: TRUSTED_EMITTER,
+                payload: validNtt
+            })
+        );
+        bytes memory wrongManagerEnv = gateway.encodeTransceiverMessage(
+            WormholeArkheRoyaltyGateway.TransceiverMessage({
+                sourceNttManagerAddress: TRUSTED_EMITTER,
+                recipientNttManagerAddress: bytes32(uint256(uint160(address(0xdead)))),
+                nttManagerPayload: managerMsg,
+                transceiverPayload: ""
+            })
+        );
+        bytes memory wrongManagerVm =
+            wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 101, wrongManagerEnv, true);
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WormholeArkheRoyaltyGateway.InvalidNttPayload.selector,
+                "TransceiverMessage recipientNttManagerAddress mismatch"
+            )
+        );
+        gateway.verifyAndCompleteSettlement(wrongManagerVm, WORK_ID, PROVENANCE_HASH);
+
+        // 2. Wrong toChain must revert
+        bytes memory wrongChainNtt = gateway.encodeNativeTokenTransfer(
+            WormholeArkheRoyaltyGateway.NativeTokenTransfer({
+                trimmedDecimals: 8,
+                trimmedAmount: uint64(amount / 10),
+                sourceToken: bytes32(uint256(uint160(address(token)))),
+                to: creatorBytes32,
+                toChain: 30, // Base instead of local Ethereum (2)
+                additionalPayload: arkhePayload
+            })
+        );
+        bytes memory wrongChainMgr = gateway.encodeNttManagerMessage(
+            WormholeArkheRoyaltyGateway.NttManagerMessage({
+                id: bytes32(uint256(102)),
+                sender: TRUSTED_EMITTER,
+                payload: wrongChainNtt
+            })
+        );
+        bytes memory wrongChainEnv = gateway.encodeTransceiverMessage(
+            WormholeArkheRoyaltyGateway.TransceiverMessage({
+                sourceNttManagerAddress: TRUSTED_EMITTER,
+                recipientNttManagerAddress: bytes32(uint256(uint160(address(nttManager)))),
+                nttManagerPayload: wrongChainMgr,
+                transceiverPayload: ""
+            })
+        );
+        bytes memory wrongChainVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 102, wrongChainEnv, true);
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WormholeArkheRoyaltyGateway.InvalidNttPayload.selector, "NativeTokenTransfer toChain mismatch"
+            )
+        );
+        gateway.verifyAndCompleteSettlement(wrongChainVm, WORK_ID, PROVENANCE_HASH);
+
+        // 3. Wrong sourceToken must revert
+        bytes memory wrongTokenNtt = gateway.encodeNativeTokenTransfer(
+            WormholeArkheRoyaltyGateway.NativeTokenTransfer({
+                trimmedDecimals: 8,
+                trimmedAmount: uint64(amount / 10),
+                sourceToken: bytes32(uint256(uint160(address(0xbad1)))),
+                to: creatorBytes32,
+                toChain: 2,
+                additionalPayload: arkhePayload
+            })
+        );
+        bytes memory wrongTokenMgr = gateway.encodeNttManagerMessage(
+            WormholeArkheRoyaltyGateway.NttManagerMessage({
+                id: bytes32(uint256(103)),
+                sender: TRUSTED_EMITTER,
+                payload: wrongTokenNtt
+            })
+        );
+        bytes memory wrongTokenEnv = gateway.encodeTransceiverMessage(
+            WormholeArkheRoyaltyGateway.TransceiverMessage({
+                sourceNttManagerAddress: TRUSTED_EMITTER,
+                recipientNttManagerAddress: bytes32(uint256(uint160(address(nttManager)))),
+                nttManagerPayload: wrongTokenMgr,
+                transceiverPayload: ""
+            })
+        );
+        bytes memory wrongTokenVm = wormhole.encodeMockVm(SOLANA_CHAIN_ID, TRUSTED_EMITTER, 103, wrongTokenEnv, true);
+
+        vm.prank(relayer);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                WormholeArkheRoyaltyGateway.InvalidNttPayload.selector, "NativeTokenTransfer sourceToken mismatch"
+            )
+        );
+        gateway.verifyAndCompleteSettlement(wrongTokenVm, WORK_ID, PROVENANCE_HASH);
     }
 }

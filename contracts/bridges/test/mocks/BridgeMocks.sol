@@ -127,7 +127,7 @@ contract MockTokenMessenger {
 contract MockMessageTransmitter {
     MockERC20 public immutable usdc;
     bytes32 public requiredAttestationHash;
-    mapping(bytes32 => bool) public usedNonces;
+    mapping(bytes32 => uint256) public usedNonces;
 
     event MessageReceived(
         bytes32 indexed messageHash, bytes32 indexed sourceNonce, address indexed recipient, uint256 amount
@@ -147,10 +147,10 @@ contract MockMessageTransmitter {
         uint32 sourceDomain = uint32(bytes4(message[4:8]));
         bytes32 sourceNonce = bytes32(message[12:44]);
         bytes32 nonceKey = keccak256(abi.encode(sourceDomain, sourceNonce));
-        if (usedNonces[nonceKey]) {
+        if (usedNonces[nonceKey] != 0) {
             return false;
         }
-        usedNonces[nonceKey] = true;
+        usedNonces[nonceKey] = 1;
 
         // Parse mintRecipient (bytes 184..216) and amount (bytes 216..248) from CCTP V2 BurnMessage.
         bytes32 mintRecipient = bytes32(message[184:216]);
@@ -246,6 +246,7 @@ contract MockNttManager {
     bool public failInboundDelivery;
     bool public queueInboundTransfers;
     uint256 public inboundShortfall;
+    uint256 public deliveryFee;
 
     mapping(bytes32 => InboundQueuedTransfer) private _inboundQueue;
     mapping(bytes32 => uint256) private _queuedUntrimmedAmount;
@@ -292,6 +293,10 @@ contract MockNttManager {
         inboundShortfall = shortfall_;
     }
 
+    function setDeliveryFee(uint256 fee_) external {
+        deliveryFee = fee_;
+    }
+
     function getCurrentOutboundCapacity() external view returns (uint256) {
         return outboundCapacity;
     }
@@ -327,6 +332,13 @@ contract MockNttManager {
         lastAdditionalPayload = additionalPayload;
         msgId = nextSequence++;
         emit NttTransferInitiated(msgId, amount, recipientChain, recipient, shouldQueue);
+
+        if (msg.value > deliveryFee) {
+            uint256 refund = msg.value - deliveryFee;
+            // solhint-disable-next-line avoid-call-value
+            (bool ok,) = payable(msg.sender).call{value: refund}("");
+            require(ok, "MockNttManager: refund failed");
+        }
     }
 
     /// @notice Called exclusively by the configured Wormhole transceiver on inbound attestation.
@@ -342,7 +354,9 @@ contract MockNttManager {
         if (queueInboundTransfers) {
             uint64 ts = uint64(block.timestamp);
             _inboundQueue[digest] = InboundQueuedTransfer({
-                amount: TrimmedAmount({amount: trimmedAmt, decimals: trimmedDec}), recipient: recipient, txTimestamp: ts
+                amount: TrimmedAmount({amount: trimmedAmt, decimals: trimmedDec}),
+                recipient: recipient,
+                txTimestamp: ts
             });
             _queuedUntrimmedAmount[digest] = amount;
             emit NttInboundQueued(digest, recipient, amount, ts);
