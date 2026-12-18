@@ -956,6 +956,10 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
                 },
                 focus_dwell_steps: 1,
                 focus_transitions_tracked: 0,
+                signature_mldsa65: None,
+                signer_key_id: None,
+                nonce: None,
+                fips204_context: None,
             }
         };
 
@@ -1105,6 +1109,10 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
         },
         focus_dwell_steps: 1,
         focus_transitions_tracked: 0,
+        signature_mldsa65: None,
+        signer_key_id: None,
+        nonce: None,
+        fips204_context: None,
     };
 
     let evaluate_lesion_effects = |monitor: &dyn AcalMonitor| -> bool {

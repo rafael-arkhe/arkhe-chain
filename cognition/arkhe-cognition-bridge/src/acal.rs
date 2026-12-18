@@ -11,6 +11,20 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Contexto FIPS 204 canônico obrigatório para assinaturas ML-DSA-65 de telemetria ACAL.
+pub const ACAL_TELEMETRY_FIPS204_CONTEXT: &[u8] = b"arkhe.acal.telemetry.v1";
+
+/// Representação textual UTF-8 do contexto FIPS 204 canônico de telemetria ACAL.
+pub const ACAL_TELEMETRY_FIPS204_CONTEXT_STR: &str = "arkhe.acal.telemetry.v1";
+
+/// Política de verificação de contexto FIPS 204 para assinaturas ML-DSA-65 de telemetria ACAL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ContextPolicy {
+    /// Modo estrito fail-closed: exige exclusivamente `b"arkhe.acal.telemetry.v1"` não vazio.
+    #[default]
+    Strict,
+}
+
 /// Proveniência estrutural obrigatória da telemetria ACAL no envelope `acal-ipc/v2`.
 ///
 /// Separa em tempo de compilação telemetria simulada em memória (restrita a
@@ -76,6 +90,8 @@ pub enum AcalTauLabel {
     Derivado,
     #[serde(rename = "HIPÓTESE")]
     Hipotese,
+    #[serde(rename = "INDETERMINADO")]
+    Indeterminado,
     #[serde(rename = "NÃO ENCONTRADO")]
     NaoEncontrado,
 }
@@ -87,6 +103,7 @@ impl AcalTauLabel {
             Self::Reportado => "REPORTADO",
             Self::Derivado => "DERIVADO",
             Self::Hipotese => "HIPÓTESE",
+            Self::Indeterminado => "INDETERMINADO",
             Self::NaoEncontrado => "NÃO ENCONTRADO",
         }
     }
@@ -177,6 +194,18 @@ pub struct AcalTelemetryIpc {
     pub broadcast_event: AcalBroadcastEventIpc,
     pub focus_dwell_steps: u64,
     pub focus_transitions_tracked: u64,
+    /// Assinatura ML-DSA-65 em hexadecimal (3309 bytes) obrigatória para `CONFIRMADO`.
+    #[serde(default)]
+    pub signature_mldsa65: Option<String>,
+    /// Identificador da chave pública ML-DSA-65 registrada que assinou o envelope.
+    #[serde(default)]
+    pub signer_key_id: Option<String>,
+    /// Nonce monotônico anti-replay obrigatório para `CONFIRMADO`.
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    /// Contexto FIPS 204 explícito (`"arkhe.acal.telemetry.v1"`).
+    #[serde(default)]
+    pub fips204_context: Option<String>,
 }
 
 fn is_valid_transition(value: &str) -> bool {
@@ -405,6 +434,10 @@ mod tests {
             },
             focus_dwell_steps: 1,
             focus_transitions_tracked: 0,
+            signature_mldsa65: None,
+            signer_key_id: None,
+            nonce: None,
+            fips204_context: None,
         }
     }
 
