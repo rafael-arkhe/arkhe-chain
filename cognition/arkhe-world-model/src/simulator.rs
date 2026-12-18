@@ -4,6 +4,9 @@
 //! Strictly adheres to ADR-001: produces only `WorkerExecutionRecord` forecasts
 //! and never claims causal validity outside measured synthetic benchmarks.
 use crate::Forecast;
+use arkhe_agi_invariant_plane::{
+    AgiCausalInterventionInput, AgiInvariantVerifier, InvariantError, VerifyCoreBackend,
+};
 use arkhe_cognition_sdk::{
     agi_invariants::{verdict_label, CODE_ERR_OVERFLOW},
     agi_params,
@@ -94,6 +97,7 @@ pub enum SimulationError {
     CycleDetected,
     ArithmeticOverflow,
     DuplicateIntervention(String),
+    FormalInvariantViolation(InvariantError),
     CausalInvariantRejected(u8),
     LeanGateRejected(AgiVerdictCode),
     LeanGateBridgeError(String),
@@ -109,6 +113,9 @@ impl fmt::Display for SimulationError {
             Self::ArithmeticOverflow => write!(f, "arithmetic overflow during SCM propagation"),
             Self::DuplicateIntervention(var) => {
                 write!(f, "duplicate intervention on variable: {var}")
+            }
+            Self::FormalInvariantViolation(err) => {
+                write!(f, "causal scenario violated formal AGI invariant: {err}")
             }
             Self::CausalInvariantRejected(code) => write!(
                 f,
@@ -187,7 +194,7 @@ impl LinearScmBaselineSimulator {
         scenario: &CausalScenario,
         calibration: Option<CalibrationSnapshotContext<'_>>,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
-        self.run_scm(scenario, calibration)
+        self.run_scm(scenario, calibration, &VerifyCoreBackend::new())
     }
 }
 
@@ -205,20 +212,24 @@ fn derive_causal_intervention_metrics(values: &BTreeMap<String, i64>) -> CausalI
     }
 }
 
-impl CausalSimulator for LinearScmBaselineSimulator {
-    fn engine_id(&self) -> &'static str {
-        "arkhe-world-model/linear-scm-baseline/v1"
-    }
-
-    fn capability_tier(&self) -> CapabilityTier {
-        CapabilityTier::BaselineDeterministic
-    }
-
-    fn simulate_causal(
+impl LinearScmBaselineSimulator {
+    /// Executes causal SCM simulation while enforcing formal `validate_causal_intervention`
+    /// invariants through the provided [`AgiInvariantVerifier`] and binding the resulting
+    /// [`arkhe_cognition_sdk::FormalInvariantProofRef`] to the emitted [`WorkerExecutionRecord`].
+    pub fn simulate_causal_with_verifier(
         &self,
         scenario: &CausalScenario,
+        verifier: &dyn AgiInvariantVerifier,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
-        self.run_scm(scenario, None)
+        self.run_simulation(scenario, verifier)
+    }
+
+    fn run_simulation(
+        &self,
+        scenario: &CausalScenario,
+        verifier: &dyn AgiInvariantVerifier,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.run_scm(scenario, None, verifier)
     }
 }
 
@@ -227,6 +238,7 @@ impl LinearScmBaselineSimulator {
         &self,
         scenario: &CausalScenario,
         calibration: Option<CalibrationSnapshotContext<'_>>,
+        verifier: &dyn AgiInvariantVerifier,
     ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
         if scenario.graph.nodes.is_empty() {
             return Err(SimulationError::EmptyGraph);
@@ -421,6 +433,15 @@ impl LinearScmBaselineSimulator {
             }
         }
 
+        // Emit FormalInvariantProofRef via the unified dual-backend invariant plane.
+        let invariant_proof = verifier
+            .check_causal_intervention(&AgiCausalInterventionInput {
+                safety_e6,
+                utility_e6,
+                error_bound_e6,
+            })
+            .map_err(SimulationError::FormalInvariantViolation)?;
+
         let scenario_digest = hash_scenario(
             &node_set,
             &sorted_edges,
@@ -520,9 +541,27 @@ impl LinearScmBaselineSimulator {
             confidence_bps,
             uncertainty_note,
             execution_id: format!("world-scm:{}", forecast_digest.to_hex()),
+            formal_invariant_proof: Some(invariant_proof),
         };
 
         Ok((outcome, record))
+    }
+}
+
+impl CausalSimulator for LinearScmBaselineSimulator {
+    fn engine_id(&self) -> &'static str {
+        "arkhe-world-model/linear-scm-baseline/v1"
+    }
+
+    fn capability_tier(&self) -> CapabilityTier {
+        CapabilityTier::BaselineDeterministic
+    }
+
+    fn simulate_causal(
+        &self,
+        scenario: &CausalScenario,
+    ) -> Result<(SimulationOutcome, WorkerExecutionRecord), SimulationError> {
+        self.simulate_causal_with_verifier(scenario, &VerifyCoreBackend::new())
     }
 }
 
@@ -844,6 +883,7 @@ pub fn verify_interventions(
             "deterministic causal simulation verified {steps_verified} interventions (prediction_agreement={prediction_matches}/{prediction_checks}, uncertainty_bps={uncertainty_bps})"
         )),
         execution_id: format!("world:{}", forecast_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((verdict, forecast, record))
 }

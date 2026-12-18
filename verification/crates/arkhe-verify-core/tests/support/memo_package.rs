@@ -61,6 +61,7 @@ pub fn package(evidence: MemoEvidence, invoices: Vec<Invoice>, case: &str) -> (M
         confidence_bps: None,
         uncertainty_note: Some("Real archived RPC memo; synthetic invoice and local checkpoint; source/consensus not independently authenticated".into()),
         execution_id: target.to_hex(),
+        formal_invariant_proof: None,
     };
     let record = Record {
         intent,

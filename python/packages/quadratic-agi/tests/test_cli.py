@@ -22,10 +22,20 @@ def _write_dual_op_worker(
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     body = "\n".join(
         [
-            "import json, sys",
+            "import json, os, sys",
             "req = json.loads(sys.stdin.read())",
             "op = req.get('op', 'propose')",
             "if op == 'verify_rsi_evidence':",
+            "    pubkeys = req.get('trusted_pubkeys')",
+            "    if (",
+            "        not isinstance(pubkeys, list)",
+            "        or not pubkeys",
+            "        or any(not isinstance(k, str) or len(k) != 64 for k in pubkeys)",
+            "        or 'bounds' in req",
+            "        or 'ARKHE_TRUSTED_NOSTR_PUBKEYS' in os.environ",
+            "    ):",
+            "        sys.stderr.write('missing or invalid trusted_pubkeys\\n')",
+            "        sys.exit(1)",
             f"    if not {verify_ok!r}:",
             "        sys.stderr.write('invalid rsi bundle\\n')",
             "        sys.exit(1)",
@@ -109,6 +119,22 @@ def test_cli_gate_approves_and_denies(
 
     ok_dir = _write_dual_op_worker(tmp_path / "worker_ok", l4_allowed=True, verify_ok=True)
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", ok_dir)
+    monkeypatch.delenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", raising=False)
+    rc_missing_keys = cli.main(
+        [
+            "gate",
+            "--bundle",
+            str(bundle_path),
+            "--checkpoint-digest",
+            "1" * 64,
+        ]
+    )
+    err_missing_keys = capsys.readouterr().err
+    assert rc_missing_keys == 1
+    assert "NEGADO" in err_missing_keys
+    assert "trusted_pubkeys" in err_missing_keys
+
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", "a" * 64)
     rc_ok = cli.main(
         [
             "gate",

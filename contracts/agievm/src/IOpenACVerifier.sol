@@ -2,13 +2,18 @@
 pragma solidity 0.8.28;
 
 /// @title IOpenACVerifier
-/// @notice Interface canônica da camada G0 (OpenAC+ Fase 0) para verificação de identidade
+/// @notice Interface canônica da camada G0 (OpenAC+) para verificação de identidade
 ///         anônima ou atribuível executada antes dos gates G1–G5 no `ActionGate`.
 /// @dev Qualquer implementação deve operar em modo fail-closed para nullifier anti-replay,
 ///      TTL/expiração, vínculo de política/ação, emissores autorizados e status de revogação.
+///      Para verificadores atribuíveis baseados em assinatura de titular, `IdentityProof.proof`
+///      deve carregar `abi.encode(bytes32 signatureScheme, bytes pubkey, bytes signature)` sobre
+///      o digest de domínio EIP-712 da `IdentityProof`, validado via `ISignatureVerifier`.
 interface IOpenACVerifier {
     /// @notice Prova estruturada de identidade OpenAC+ G0 vinculada à política, ação, TTL,
     ///         nullifier anti-replay e inclusão na árvore `LeanIMT+` de emissores/credenciais.
+    /// @dev Em verificadores atribuíveis de produção, o campo `proof` codifica
+    ///      `(bytes32 signatureScheme, bytes pubkey, bytes signature)` do titular vinculado à folha.
     struct IdentityProof {
         bytes32 nullifier;
         bytes32 policyId;
@@ -22,6 +27,11 @@ interface IOpenACVerifier {
         uint64 expiresAt;
         bytes proof;
     }
+
+    /// @notice Indica se o verificador implementa autenticação criptográfica apta para produção.
+    /// @dev Contratos simuladores ou mocks da Fase 0 devem retornar `false` para serem
+    ///      bloqueados por `ActionGate.setOpenACVerifier`.
+    function isProductionVerifier() external view returns (bool);
 
     /// @notice Verifica uma prova `IdentityProof` em modo somente leitura (fail-closed),
     ///         sem consumir o `nullifier`.

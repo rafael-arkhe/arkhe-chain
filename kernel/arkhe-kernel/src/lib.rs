@@ -1626,6 +1626,89 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         .await
     }
 
+    /// Autoriza uma proposta admitida com evidências opcionais de telemetria do host
+    /// (`SignedHostTelemetryBundle`) e de domínio (`SignedDomainEvidenceBundle`),
+    /// retornando o [`ConstitutionalAuthorizationReceipt`] completo.
+    ///
+    /// Impõe fail-closed quando `domain_evidence_verifying_key` ou `telemetry_verifying_key`
+    /// está configurada no `ContainmentGate` e o pacote correspondente é omitido, e verifica
+    /// `domain_evidence` sempre que `Some(bundle)` for fornecido — mesmo com `telemetry == None`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn authorize_admitted_with_evidence_and_receipt<
+        E: arkhe_core::evidence::EvidenceReader,
+    >(
+        &self,
+        intent: &WorkIntent,
+        worker: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        evidence: &E,
+        telemetry: Option<&SignedHostTelemetryBundle>,
+        domain_evidence: Option<&SignedDomainEvidenceBundle>,
+        agi_metrics: &agi_gate::AgiAuthorizationMetrics,
+    ) -> Result<ConstitutionalAuthorizationReceipt, AuthorizationDecision> {
+        if let Err(err) = &self.matrix_completeness {
+            return Err(AuthorizationDecision::Reject {
+                reason: format!("FAIL_CLOSED: {err}"),
+            });
+        }
+        if self.resolver.review_routing_required(intent, policy) {
+            return Err(AuthorizationDecision::Reject {
+                reason: "policy requires review routing".into(),
+            });
+        }
+        if self.telemetry_verifying_key.is_some() && telemetry.is_none() {
+            return Err(AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: signed host telemetry attestation required when telemetry_verifying_key is configured"
+                    .into(),
+            });
+        }
+        if self.domain_evidence_verifying_key.is_some() && domain_evidence.is_none() {
+            return Err(AuthorizationDecision::Reject {
+                reason: "FAIL_CLOSED: signed domain evidence bundle required when domain_evidence_verifying_key is configured"
+                    .into(),
+            });
+        }
+
+        let verified_host_telemetry = match telemetry {
+            Some(attestation) => Some(self.verify_host_telemetry(intent, attestation)?),
+            None => {
+                if let Err(err) = self.agi_gate.check(agi_metrics) {
+                    return Err(AuthorizationDecision::Reject {
+                        reason: format!("AGI formal gate rejected: {err}"),
+                    });
+                }
+                if classify(&intent.intent_type) == Classification::Protected {
+                    return Err(AuthorizationDecision::Reject {
+                        reason: "FAIL_CLOSED: protected intent requires a valid Ed25519 signed attestation (use authorize_admitted_with_attestation_and_receipt or authorize_admitted_with_host_telemetry_and_receipt)".into(),
+                    });
+                }
+                None
+            }
+        };
+
+        let verified_domain_evidence = domain_evidence
+            .map(|bundle| self.verify_domain_evidence(intent, bundle))
+            .transpose()?;
+
+        let (effective_metrics, effective_now) = match verified_host_telemetry.as_ref() {
+            Some(verified) => (verified.metrics(), Some(verified.payload().issued_at)),
+            None => (agi_metrics, Some(intent.claimed_created_at)),
+        };
+
+        self.authorize_admitted_inner_with_receipt(
+            intent,
+            worker,
+            policy,
+            evidence,
+            effective_metrics,
+            effective_now,
+            verified_host_telemetry.as_ref(),
+            None,
+            verified_domain_evidence.as_ref(),
+        )
+        .await
+    }
+
     async fn authorize_admitted_with_host_telemetry_optional_domain_evidence<
         E: arkhe_core::evidence::EvidenceReader,
     >(
@@ -2294,6 +2377,11 @@ impl<R: PolicyResolver> ContainmentGate<R> {
         if let Err(err) = &self.matrix_completeness {
             return reject(&format!("FAIL_CLOSED: {err}"));
         }
+        if self.domain_evidence_verifying_key.is_some() && domain_evidence.is_none() {
+            return reject(
+                "FAIL_CLOSED: signed domain evidence bundle required when domain_evidence_verifying_key is configured",
+            );
+        }
         if self.emergency_stop {
             return reject("emergency stop");
         }
@@ -2826,7 +2914,7 @@ mod agi_gate_containment_tests {
     };
     use arkhe_governance::EvidenceKindRequirement;
 
-    struct AlwaysAllowPolicy;
+    pub(super) struct AlwaysAllowPolicy;
 
     impl PolicyResolver for AlwaysAllowPolicy {
         fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
@@ -2873,6 +2961,7 @@ mod agi_gate_containment_tests {
             confidence_bps: Some(9500),
             uncertainty_note: None,
             execution_id: "exec-1".into(),
+            formal_invariant_proof: None,
         };
         let policy = PolicyBinding {
             policy_id: "pol-1".into(),
@@ -2996,6 +3085,7 @@ mod agi_gate_containment_tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-missing-conf".into(),
+            formal_invariant_proof: None,
         };
 
         let rejected = gate.authorize(&intent, Some(&worker), &policy);
@@ -3133,6 +3223,7 @@ mod agi_gate_containment_tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "lean4-exec-1".into(),
+            formal_invariant_proof: None,
         };
         let intent = WorkIntent {
             requested_by: "operator".into(),
@@ -3304,5 +3395,197 @@ mod agi_gate_containment_tests {
             AuthorizationDecision::Reject { ref reason }
                 if reason == "Lean 4 refinement proposal digest mismatch"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agi_gate_containment_tests::AlwaysAllowPolicy;
+    use super::*;
+    use crate::agi_gate::{AgiAuthorizationMetrics, AgiGateBinding};
+    use crate::kill_switch_model::EStopState;
+    use arkhe_core::{
+        work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
+        worker::{CognitiveOperation, WorkerExecutionRecord},
+        Digest32,
+    };
+    use arkhe_governance::PolicyBinding;
+
+    #[tokio::test]
+    async fn containment_gate_rejects_missing_domain_evidence_when_key_configured() {
+        use ed25519_dalek::SigningKey;
+
+        #[derive(Default)]
+        struct SingleEvidenceStore {
+            envelopes: std::collections::HashMap<Digest32, arkhe_core::evidence::EvidenceEnvelope>,
+        }
+
+        #[async_trait::async_trait]
+        impl arkhe_core::evidence::EvidenceReader for SingleEvidenceStore {
+            async fn get(
+                &self,
+                hash: Digest32,
+            ) -> Result<Option<arkhe_core::evidence::EvidenceEnvelope>, String> {
+                Ok(self.envelopes.get(&hash).cloned())
+            }
+        }
+
+        let domain_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let wrong_sk = SigningKey::from_bytes(&[0x45; 32]);
+        let policy = PolicyBinding {
+            policy_id: "test-domain-evidence-pol".into(),
+            version: 1,
+            policy_digest: Digest32::blake3(b"test:pol", b"domain-evidence"),
+        };
+        let source = Digest32::blake3(b"test:source", b"domain-ev-1");
+        let params = Digest32::blake3(b"test:params", b"domain-ev-1");
+        let worker = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "worker-mod".into(),
+            module_version: "1".into(),
+            input_digest: source,
+            output_digest: params,
+            evidence_refs: vec![source],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+            execution_id: "exec-domain-ev-1".into(),
+            formal_invariant_proof: None,
+        };
+        let intent = WorkIntent {
+            intent_type: WorkIntentType::DraftDocument,
+            requested_by: "agent-1".into(),
+            request_identity: RequestIdentity::new(b"req-domain-ev-1"),
+            target: Digest32::blake3(b"test:target", b"domain-ev-1"),
+            parameters_digest: params,
+            claimed_created_at: 100,
+            context_refs: vec![],
+            context: vec![
+                ContextEntry {
+                    kind: ContextKind::SourceReport,
+                    hash: source,
+                },
+                ContextEntry {
+                    kind: ContextKind::AnalysisRecord,
+                    hash: worker.digest(),
+                },
+            ],
+        };
+        let mut store = SingleEvidenceStore::default();
+        store.envelopes.insert(
+            worker.digest(),
+            arkhe_core::evidence::EvidenceEnvelope {
+                record_hash: worker.digest(),
+                kind: "WorkerExecutionRecord".into(),
+                payload_digest: worker.digest(),
+                subject: source,
+                policy_digest: Some(policy.policy_digest),
+                causal_parents: vec![source],
+            },
+        );
+        let mut metrics = AgiAuthorizationMetrics::from_admitted_worker(&worker).unwrap();
+        metrics.perturbed = Some(arkhe_agi_lean_bridge::AgiPerturbedStateMetrics {
+            state: metrics.transition.next,
+            radius_e6: 50_000,
+        });
+        metrics.rsi_step_delta = Some(arkhe_agi_lean_bridge::AgiRsiStepDeltaMetrics {
+            weight_norm_e6: 100_000,
+            loss_before_e6: 500_000,
+            loss_after_e6: 480_000,
+            entropy_e6: 500_000,
+        });
+
+        let gate = ContainmentGate::with_capability_gate(
+            AlwaysAllowPolicy,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, u64::MAX)],
+            },
+            EStopState::Nominal,
+        )
+        .with_agi_gate_binding(AgiGateBinding::embedded_wasm())
+        .with_safety_plane_client(Arc::new(
+            crate::safety_client::NominalTestSafetyPlaneClient::new(),
+        ))
+        .with_domain_evidence_verifying_key(domain_sk.verifying_key());
+
+        // 1. Sem domain_evidence quando domain_evidence_verifying_key está configurada -> fail-closed
+        let missing_unified = gate
+            .authorize_admitted_with_evidence_and_receipt(
+                &intent, &worker, &policy, &store, None, None, &metrics,
+            )
+            .await;
+        assert!(
+            matches!(
+                missing_unified,
+                Err(AuthorizationDecision::Reject { ref reason })
+                    if reason.contains("domain_evidence_verifying_key")
+            ),
+            "expected fail-closed rejection when domain_evidence is missing, got {missing_unified:?}"
+        );
+
+        // Qualquer outro chamador de ContainmentGate também falha fechado sem domain_evidence.
+        let missing_legacy = gate
+            .authorize_admitted_with_receipt(&intent, &worker, &policy, &store, &metrics)
+            .await;
+        assert!(
+            matches!(
+                missing_legacy,
+                Err(AuthorizationDecision::Reject { ref reason })
+                    if reason.contains("domain_evidence_verifying_key")
+            ),
+            "expected fail-closed rejection on legacy path when domain_evidence is missing, got {missing_legacy:?}"
+        );
+
+        // 2. Evidência de domínio assinada com chave errada sem telemetria -> rejeitada
+        let bad_bundle = SignedDomainEvidenceBundle::sign(
+            DomainEvidencePayload {
+                intent_digest: intent.digest(),
+                evidence: ConstitutionalDomainEvidence::default(),
+                issued_at: intent.claimed_created_at,
+            },
+            &wrong_sk,
+        )
+        .expect("signing bad bundle must succeed");
+        let bad_res = gate
+            .authorize_admitted_with_evidence_and_receipt(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                None,
+                Some(&bad_bundle),
+                &metrics,
+            )
+            .await;
+        assert!(
+            bad_res.is_err(),
+            "tampered/wrong-key domain_evidence must be rejected even without host telemetry"
+        );
+
+        // 3. Evidência de domínio válida sem telemetria do host -> verificada e autorizada
+        let valid_bundle = SignedDomainEvidenceBundle::sign(
+            DomainEvidencePayload {
+                intent_digest: intent.digest(),
+                evidence: ConstitutionalDomainEvidence::default(),
+                issued_at: intent.claimed_created_at,
+            },
+            &domain_sk,
+        )
+        .expect("signing valid bundle must succeed");
+        let ok_res = gate
+            .authorize_admitted_with_evidence_and_receipt(
+                &intent,
+                &worker,
+                &policy,
+                &store,
+                None,
+                Some(&valid_bundle),
+                &metrics,
+            )
+            .await;
+        assert!(
+            ok_res.is_ok(),
+            "valid domain_evidence without host telemetry should be authorized, got {ok_res:?}"
+        );
     }
 }

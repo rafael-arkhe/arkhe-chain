@@ -11,6 +11,7 @@ import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISeamS6} from "./ISeamS6.sol";
 import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
@@ -33,6 +34,7 @@ contract ActionGate {
     error ReceiptAnchorAlreadySet();
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
+    error NonProductionOpenACVerifier();
 
     enum ActionType {
         CHAT,
@@ -93,6 +95,9 @@ contract ActionGate {
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
     event OpenACVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event OpenACRequiredUpdated(bool required);
+    event SeamS6Updated(address indexed previousSeamS6, address indexed newSeamS6);
+    event SeamS6RequiredUpdated(bool required);
+    event ExpectedConstitutionalRootUpdated(bytes32 indexed previousRoot, bytes32 indexed newRoot);
     event SeamS7Updated(address indexed previousVerifier, address indexed newVerifier);
     event SeamS7Verified(
         bytes32 indexed receiptHash, bytes32 indexed proposalHash, bytes32 indexed modelId, bytes32 seamDigest
@@ -131,7 +136,9 @@ contract ActionGate {
         bytes32 skillId,
         bytes32 skillHash,
         bytes32 proofSchemeId,
-        bytes32 proofDigest
+        bytes32 proofDigest,
+        bytes32 constitutionalRoot,
+        bytes32 quorumDigest
     );
 
     event VerifierRegistered(bytes32 indexed signatureScheme, address indexed verifier);
@@ -187,6 +194,9 @@ contract ActionGate {
     AegisPolicyRegistry public policyRegistry;
     IOpenACVerifier public openACVerifier;
     bool public openACRequired;
+    ISeamS6 public seamS6;
+    bool public seamS6Required;
+    bytes32 public expectedConstitutionalRoot;
     ISeamS7 public seamS7;
     bytes32 public lastTerminalState;
     bytes32 public lastFailureCause;
@@ -317,8 +327,15 @@ contract ActionGate {
     }
 
     /// @notice Configura o verificador OpenAC+ G0 (`IOpenACVerifier`); restrito à governança.
+    /// @dev Bloqueia em modo fail-closed qualquer contrato simulador Fase 0 ou sem `isProductionVerifier() == true`.
     function setOpenACVerifier(IOpenACVerifier verifier_) external onlyGovernance {
         if (address(verifier_) == address(0)) revert ZeroAddress();
+        if (address(verifier_).code.length == 0) revert NonProductionOpenACVerifier();
+        try verifier_.isProductionVerifier() returns (bool isProd) {
+            if (!isProd) revert NonProductionOpenACVerifier();
+        } catch {
+            revert NonProductionOpenACVerifier();
+        }
         address previous = address(openACVerifier);
         openACVerifier = verifier_;
         emit OpenACVerifierUpdated(previous, address(verifier_));
@@ -328,6 +345,27 @@ contract ActionGate {
     function setOpenACRequired(bool required_) external onlyGovernance {
         openACRequired = required_;
         emit OpenACRequiredUpdated(required_);
+    }
+
+    /// @notice Configura o núcleo constitucional L7 (`ISeamS6`) executado após G0 e antes de M1; restrito à governança.
+    function setSeamS6(ISeamS6 seamS6_) external onlyGovernance {
+        if (address(seamS6_) == address(0)) revert ZeroAddress();
+        address previous = address(seamS6);
+        seamS6 = seamS6_;
+        emit SeamS6Updated(previous, address(seamS6_));
+    }
+
+    /// @notice Ativa ou desativa a obrigatoriedade fail-closed do Seam S6 em todos os entrypoints; restrito à governança.
+    function setSeamS6Required(bool required_) external onlyGovernance {
+        seamS6Required = required_;
+        emit SeamS6RequiredUpdated(required_);
+    }
+
+    /// @notice Configura a raiz constitucional esperada (`formal/constitutional_invariants.json`) para verificação fail-closed do Seam S6.
+    function setExpectedConstitutionalRoot(bytes32 root_) external onlyGovernance {
+        bytes32 previous = expectedConstitutionalRoot;
+        expectedConstitutionalRoot = root_;
+        emit ExpectedConstitutionalRootUpdated(previous, root_);
     }
 
     /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido em conjunção `S3 && S7 -> E_EXEC`.
@@ -497,11 +535,37 @@ contract ActionGate {
         );
     }
 
-    function _computeReceiptHashV2(ActionRequestV2 memory req, bytes32 chatSeed, bytes32 replyHash, bytes32 proofDigest)
-        internal
-        view
-        returns (bytes32)
-    {
+    function _computeReceiptHashV2(
+        ActionRequestV2 memory req,
+        bytes32 chatSeed,
+        bytes32 replyHash,
+        bytes32 proofDigest,
+        bytes32 s6ConstitutionalRoot,
+        bytes32 s6QuorumDigest
+    ) internal view returns (bytes32) {
+        if (s6ConstitutionalRoot != bytes32(0) || s6QuorumDigest != bytes32(0)) {
+            return keccak256(
+                abi.encode(
+                    req.proposalHash,
+                    req.modelId,
+                    req.nonce,
+                    chatSeed,
+                    replyHash,
+                    gateVersion,
+                    policyId,
+                    req.signatureScheme,
+                    req.capabilityFlags,
+                    req.actionType,
+                    keccak256(bytes(req.dappName)),
+                    req.skillId,
+                    req.skillHash,
+                    req.proofSchemeId,
+                    proofDigest,
+                    s6ConstitutionalRoot,
+                    s6QuorumDigest
+                )
+            );
+        }
         return keccak256(
             abi.encode(
                 req.proposalHash,
@@ -544,7 +608,8 @@ contract ActionGate {
         req.pubkey = pubkey;
         req.signatureScheme = signatureScheme;
         IOpenACVerifier.IdentityProof memory emptyIdentity;
-        return _preflightAndExecute(req, false, false, emptyIdentity);
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
+        return _preflightAndExecute(req, false, false, emptyIdentity, false, emptyBitLlm);
     }
 
     /// @notice Executa uma ação Stage 0 com prova de identidade OpenAC+ G0 executada antes de G1–G5.
@@ -566,14 +631,16 @@ contract ActionGate {
         req.signature = signature;
         req.pubkey = pubkey;
         req.signatureScheme = signatureScheme;
-        return _preflightAndExecute(req, false, true, identityProof);
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
+        return _preflightAndExecute(req, false, true, identityProof, false, emptyBitLlm);
     }
 
     /// @notice Executa uma requisição tipada versionada V2 delegando integralmente para `_preflightAndExecute`.
     /// @dev Quando `openACRequired == true`, falha fechado no portão G0 com `REJECTED_MISSING_IDENTITY_PROOF`.
     function executeRequestV2(ActionRequestV2 calldata req) external returns (GateResult memory result) {
         IOpenACVerifier.IdentityProof memory emptyIdentity;
-        return _preflightAndExecute(req, true, false, emptyIdentity);
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
+        return _preflightAndExecute(req, true, false, emptyIdentity, false, emptyBitLlm);
     }
 
     /// @notice Executa uma requisição tipada versionada V2 com prova de identidade OpenAC+ G0 antes de G1–G5.
@@ -581,7 +648,8 @@ contract ActionGate {
         ActionRequestV2 calldata req,
         IOpenACVerifier.IdentityProof calldata identityProof
     ) external returns (GateResult memory result) {
-        return _preflightAndExecute(req, true, true, identityProof);
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory emptyBitLlm;
+        return _preflightAndExecute(req, true, true, identityProof, false, emptyBitLlm);
     }
 
     /// @notice Valida um recibo de inferência BitLLM na camada G4 (fail-closed) e ancora o recibo aprovado no
@@ -596,123 +664,16 @@ contract ActionGate {
         bytes32 signatureScheme,
         IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
     ) external returns (GateResult memory result) {
-        bytes32 signerKey = keccak256(abi.encodePacked(signatureScheme, pubkey));
-
-        // 1. Plano de segurança (SafetyPlane)
-        {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(proposalHash, modelId, signerKey);
-            if (!allowed) {
-                return _shortCircuitGFail(safetyReason, proposalHash, modelId);
-            }
-        }
-
-        // 2. Verificação de assinatura da ação
-        bytes32 messageHash = computeMessageHash(proposalHash, modelId, nonce, prompt);
-        {
-            (bool validSig, bytes32 verifyReason) = _verifySignature(messageHash, signature, pubkey, signatureScheme);
-            if (!validSig) {
-                return _shortCircuitGFail(verifyReason, proposalHash, modelId);
-            }
-        }
-
-        // 3. Confiança atestada e nonce monotônico
-        {
-            (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
-            if (!trustOk) {
-                return _shortCircuitGFail(trustReason, proposalHash, modelId);
-            }
-        }
-        if (nonce <= lastNonce[signerKey]) {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, proposalHash, modelId);
-        }
-
-        // 4. Resolução do modelo no ModelRegistry (S3)
-        if (modelRegistry.resolve(modelId) == address(0)) {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, proposalHash, modelId);
-        }
-
-        // 5. G4: Validação fail-closed do recibo de inferência BitLLM (incluindo `weights` como claim, not a proof)
-        if (address(bitLlmReceiptValidator) == address(0) || address(bitLlmReceiptValidator).code.length == 0) {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_INDETERMINATE, proposalHash, modelId);
-        }
-
-        bytes32 bitLlmReceiptDigest;
-        try bitLlmReceiptValidator.validateInferenceReceipt(
-            modelRegistry, proposalHash, modelId, bitLlmReceipt
-        ) returns (
-            bool validReceipt, bytes32 receiptReason, bytes32 digest
-        ) {
-            if (!validReceipt) {
-                return _shortCircuitGFail(
-                    receiptReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT : receiptReason,
-                    proposalHash,
-                    modelId
-                );
-            }
-            bitLlmReceiptDigest = digest;
-        } catch {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_INDETERMINATE, proposalHash, modelId);
-        }
-
-        // 5b. Conjunção obrigatória `S3 && S7 -> E_EXEC` via `ISeamS7.verifySeamS7` (fail-closed -> `G_FAIL`)
-        (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
-            _verifySeamS7(proposalHash, modelId, messageHash, signerKey);
-        if (!s7Ok) {
-            return _shortCircuitGFail(s7Reason, proposalHash, modelId);
-        }
-
-        // 5c. Consumo pós-autenticação do orçamento de ações no SafetyPlane
-        {
-            (bool budgetAllowed, bytes32 budgetReason) =
-                safetyPlane.consumeActionBudget(proposalHash, modelId, signerKey);
-            if (!budgetAllowed) {
-                return _shortCircuitGFail(budgetReason, proposalHash, modelId);
-            }
-        }
-
-        // 6. Registro do nonce monotônico e ancoragem no WormGraphReceiptAnchor canônico
-        lastNonce[signerKey] = nonce;
-        lastTerminalState = ReasonCodes.APPROVED;
-        lastFailureCause = bytes32(0);
-        proposalTerminalState[proposalHash] = ReasonCodes.APPROVED;
-        proposalFailureCause[proposalHash] = bytes32(0);
-
-        bytes32 replyHash = bitLlmReceipt.responseSha256;
-        bytes32 receiptHash = keccak256(
-            abi.encode(
-                proposalHash, modelId, nonce, bitLlmReceiptDigest, replyHash, gateVersion, policyId, signatureScheme
-            )
-        );
-        receiptSeamS7Digest[receiptHash] = seamS7Digest;
-
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit ReceiptAnchored(
-            receiptHash, proposalHash, modelId, bitLlmReceiptDigest, replyHash, gateVersion, policyId, signatureScheme
-        );
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit BitLlmReceiptAnchored(
-            receiptHash,
-            proposalHash,
-            modelId,
-            bitLlmReceiptDigest,
-            bitLlmReceipt.weights,
-            bitLlmReceipt.accountedTokens
-        );
-
-        if (address(receiptAnchor) != address(0)) {
-            (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
-                receiptAnchor.anchorReceipt(receiptHash, modelId, bitLlmReceiptDigest);
-            assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
-        }
-
-        return GateResult({
-            approved: true,
-            reasonCode: ReasonCodes.APPROVED,
-            receiptHash: receiptHash,
-            chatSeed: bitLlmReceiptDigest,
-            replyHash: replyHash,
-            reply: bitLlmReceipt.responseBytes
-        });
+        ActionRequestV2 memory req;
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = prompt;
+        req.signature = signature;
+        req.pubkey = pubkey;
+        req.signatureScheme = signatureScheme;
+        IOpenACVerifier.IdentityProof memory emptyIdentity;
+        return _preflightAndExecute(req, false, false, emptyIdentity, true, bitLlmReceipt);
     }
 
     /// @dev Pipeline único e canônico de validação pré-voo e execução (G0 -> G1..G5) compartilhado entre todos os entrypoints.
@@ -720,19 +681,34 @@ contract ActionGate {
         ActionRequestV2 memory req,
         bool isV2,
         bool hasIdentity,
-        IOpenACVerifier.IdentityProof memory identityProof
+        IOpenACVerifier.IdentityProof memory identityProof,
+        bool hasBitLlmReceipt,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory bitLlmReceipt
     ) internal returns (GateResult memory result) {
         bytes32 signerKey = keccak256(abi.encodePacked(req.signatureScheme, req.pubkey));
         bytes32 messageHash = isV2
             ? computeRequestV2MessageHash(req)
             : computeMessageHash(req.proposalHash, req.modelId, req.nonce, req.prompt);
 
-        // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de G1–G5, em modo fail-closed)
+        // 0. Portão de identidade OpenAC+ G0 (executado estritamente ANTES de Seam S6 e G1–G5, em modo fail-closed)
         bool enforceG0 = openACRequired || hasIdentity;
         if (enforceG0) {
             (bool g0Ok, bytes32 g0Reason) = _verifyIdentityG0(hasIdentity, identityProof, messageHash);
             if (!g0Ok) {
                 return _shortCircuitGFail(g0Reason, req.proposalHash, req.modelId);
+            }
+        }
+
+        // 0.5. Seam S6 — Enforcement constitucional L7 e âncora axiomática (executado ANTES de M1 em modo fail-closed)
+        bytes32 s6ConstitutionalRoot;
+        bytes32 s6QuorumDigest;
+        if (seamS6Required || address(seamS6) != address(0)) {
+            bool s6Ok;
+            bytes32 s6Reason;
+            (s6Ok, s6Reason, s6ConstitutionalRoot, s6QuorumDigest) =
+                _evaluateSeamS6(req.proposalHash, req.modelId, signerKey);
+            if (!s6Ok) {
+                return _shortCircuitGFail(s6Reason, req.proposalHash, req.modelId);
             }
         }
 
@@ -766,18 +742,23 @@ contract ActionGate {
             return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash, req.modelId);
         }
 
-        // 5. Validação de capacidades V2 (skill pin / ação tipada)
+        // 5. Validação de capacidades V2 (skill pin / ação tipada; TOOL_CALL exige verificação fail-closed obrigatória)
         if (isV2) {
             if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
                 return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash, req.modelId);
             }
-            if ((req.capabilityFlags & CAP_SKILL_PIN) != 0) {
+            bool hasSkillPin = (req.capabilityFlags & CAP_SKILL_PIN) != 0;
+            bool hasTypedAction = (req.capabilityFlags & CAP_TYPED_ACTION) != 0;
+            if (req.actionType == ActionType.TOOL_CALL && !hasSkillPin && !hasTypedAction) {
+                return _shortCircuitGFail(ReasonCodes.REJECTED_UNPINNED_SKILL, req.proposalHash, req.modelId);
+            }
+            if (hasSkillPin) {
                 (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
                 if (!skillAllowed) {
                     return _shortCircuitGFail(skillReason, req.proposalHash, req.modelId);
                 }
             }
-            if ((req.capabilityFlags & CAP_TYPED_ACTION) != 0) {
+            if (hasTypedAction) {
                 (bool typedSkillValid, bytes32 typedSkillReason) =
                     _verifySkillPin(req.actionType, req.dappName, req.skillHash);
                 if (!typedSkillValid) {
@@ -808,6 +789,18 @@ contract ActionGate {
             return _shortCircuitGFail(hvReason, req.proposalHash, req.modelId);
         }
 
+        // 6a. G4: Validação fail-closed do recibo de inferência BitLLM (incluindo `weights` como claim, not a proof)
+        bytes32 bitLlmReceiptDigest;
+        if (hasBitLlmReceipt) {
+            bool bitLlmOk;
+            bytes32 bitLlmReason;
+            (bitLlmOk, bitLlmReason, bitLlmReceiptDigest) =
+                _validateBitLlmReceipt(req.proposalHash, req.modelId, bitLlmReceipt);
+            if (!bitLlmOk) {
+                return _shortCircuitGFail(bitLlmReason, req.proposalHash, req.modelId);
+            }
+        }
+
         // 6b. Conjunção obrigatória `S3 && S7 -> E_EXEC` via `ISeamS7.verifySeamS7` (fail-closed -> `G_FAIL`)
         (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
             _verifySeamS7(req.proposalHash, req.modelId, messageHash, signerKey);
@@ -836,20 +829,33 @@ contract ActionGate {
         lastFailureCause = bytes32(0);
         proposalTerminalState[req.proposalHash] = ReasonCodes.APPROVED;
         proposalFailureCause[req.proposalHash] = bytes32(0);
-        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
-        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 15-field)
-        bytes32 replyHash = keccak256(answer.reply);
+        bytes32 chatSeed;
+        bytes32 replyHash;
+        bytes memory replyBytes;
+        if (hasBitLlmReceipt) {
+            chatSeed = bitLlmReceiptDigest;
+            replyHash = bitLlmReceipt.responseSha256;
+            replyBytes = bitLlmReceipt.responseBytes;
+        } else {
+            IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
+            chatSeed = answer.seed;
+            replyHash = keccak256(answer.reply);
+            replyBytes = answer.reply;
+        }
+
+        // 8. Ancoragem do recibo (Stage 0 8-field ou V2 17-field com âncora Seam S6)
         bytes32 receiptHash;
         if (isV2) {
-            receiptHash = _computeReceiptHashV2(req, answer.seed, replyHash, proofDigest);
+            receiptHash =
+                _computeReceiptHashV2(req, chatSeed, replyHash, proofDigest, s6ConstitutionalRoot, s6QuorumDigest);
             // forge-lint: disable-next-line(reentrancy-events)
             emit ActionReceiptV2Anchored(
                 receiptHash,
                 req.proposalHash,
                 req.modelId,
                 req.nonce,
-                answer.seed,
+                chatSeed,
                 replyHash,
                 gateVersion,
                 policyId,
@@ -860,7 +866,9 @@ contract ActionGate {
                 req.skillId,
                 req.skillHash,
                 req.proofSchemeId,
-                proofDigest
+                proofDigest,
+                s6ConstitutionalRoot,
+                s6QuorumDigest
             );
         } else {
             receiptHash = keccak256(
@@ -868,7 +876,7 @@ contract ActionGate {
                     req.proposalHash,
                     req.modelId,
                     req.nonce,
-                    answer.seed,
+                    chatSeed,
                     replyHash,
                     gateVersion,
                     policyId,
@@ -877,19 +885,23 @@ contract ActionGate {
             );
         }
 
-        // O evento ReceiptAnchored depende de answer.seed e answer.reply retornados por IChatModel.chat (view),
-        // e lastNonce já foi atualizado antes da chamada externa.
+        // O evento ReceiptAnchored depende de chatSeed e replyHash, e lastNonce já foi atualizado antes da chamada externa.
         // forge-lint: disable-next-line(reentrancy-events)
         emit ReceiptAnchored(
-            receiptHash,
-            req.proposalHash,
-            req.modelId,
-            answer.seed,
-            replyHash,
-            gateVersion,
-            policyId,
-            req.signatureScheme
+            receiptHash, req.proposalHash, req.modelId, chatSeed, replyHash, gateVersion, policyId, req.signatureScheme
         );
+
+        if (hasBitLlmReceipt) {
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit BitLlmReceiptAnchored(
+                receiptHash,
+                req.proposalHash,
+                req.modelId,
+                bitLlmReceiptDigest,
+                bitLlmReceipt.weights,
+                bitLlmReceipt.accountedTokens
+            );
+        }
 
         if (hasProofEnvelope || hasDualFactor) {
             // forge-lint: disable-next-line(reentrancy-events)
@@ -907,7 +919,7 @@ contract ActionGate {
 
         if (address(receiptAnchor) != address(0)) {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
-                receiptAnchor.anchorReceipt(receiptHash, req.modelId, answer.seed);
+                receiptAnchor.anchorReceipt(receiptHash, req.modelId, chatSeed);
             assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
         }
 
@@ -915,10 +927,67 @@ contract ActionGate {
             approved: true,
             reasonCode: ReasonCodes.APPROVED,
             receiptHash: receiptHash,
-            chatSeed: answer.seed,
+            chatSeed: chatSeed,
             replyHash: replyHash,
-            reply: answer.reply
+            reply: replyBytes
         });
+    }
+
+    /// @dev Valida o recibo BitLLM na camada G4 em modo estritamente fail-closed.
+    function _validateBitLlmReceipt(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory bitLlmReceipt
+    ) internal view returns (bool ok, bytes32 reasonCode, bytes32 digest) {
+        address validatorAddr = address(bitLlmReceiptValidator);
+        if (validatorAddr == address(0) || validatorAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+        }
+
+        try bitLlmReceiptValidator.validateInferenceReceipt(
+            modelRegistry, proposalHash, modelId, bitLlmReceipt
+        ) returns (
+            bool validReceipt, bytes32 receiptReason, bytes32 computedDigest
+        ) {
+            if (!validReceipt) {
+                return (
+                    false,
+                    receiptReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT : receiptReason,
+                    bytes32(0)
+                );
+            }
+            return (true, ReasonCodes.APPROVED, computedDigest);
+        } catch {
+            return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+        }
+    }
+
+    /// @dev Avalia o Seam S6 (L7) em modo estritamente fail-closed antes de `ISafetyPlane.evaluateAction`.
+    function _evaluateSeamS6(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
+        internal
+        returns (bool allowed, bytes32 reasonCode, bytes32 s6Root, bytes32 s6QuorumDigest)
+    {
+        address s6Addr = address(seamS6);
+        if (s6Addr == address(0) || s6Addr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
+        }
+
+        try seamS6.evaluateSeamS6(proposalHash, modelId, signerKey) returns (ISeamS6.SeamS6Evaluation memory eval) {
+            if (eval.constitutionalRoot == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT, bytes32(0), eval.quorumDigest);
+            }
+            if (expectedConstitutionalRoot != bytes32(0) && eval.constitutionalRoot != expectedConstitutionalRoot) {
+                return (false, ReasonCodes.REJECTED_AXIOMATIC_INVARIANT, eval.constitutionalRoot, eval.quorumDigest);
+            }
+            if (!eval.allowed) {
+                bytes32 code =
+                    eval.reasonCode == bytes32(0) ? ReasonCodes.REJECTED_AXIOMATIC_INVARIANT : eval.reasonCode;
+                return (false, code, eval.constitutionalRoot, eval.quorumDigest);
+            }
+            return (true, ReasonCodes.APPROVED, eval.constitutionalRoot, eval.quorumDigest);
+        } catch {
+            return (false, ReasonCodes.REJECTED_SEAM_S6_UNAVAILABLE, bytes32(0), bytes32(0));
+        }
     }
 
     /// @dev Costura interna única de verificação para ações de alto valor (`CAP_PROOF_ENVELOPE` e

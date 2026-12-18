@@ -9,9 +9,11 @@ import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {Bn254Groth16Adapter} from "../src/Bn254Groth16Adapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
+import {QuarantineForgeableVerifiers} from "../script/QuarantineForgeableVerifiers.s.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
@@ -62,6 +64,7 @@ contract ProofSchemeMigrationTest is Test {
     Groth16Verifier private groth16;
     Bn254Groth16Adapter private bn254Adapter;
     Bls12381VerifierAdapter private blsAdapter;
+    MockWinterfellStarkVerifier private winterfellExternalVerifier;
     PqStarkVerifierAdapter private pqAdapter;
     ProofSchemeRouter private router;
     WavsSgxTeeVerifier private teeVerifier;
@@ -107,8 +110,11 @@ contract ProofSchemeMigrationTest is Test {
         // 2. BLS12-381 Groth16 imutável (SSTORE2) apontando para pré-compilados nativos EIP-2537 (0x0b, 0x0c, 0x0f).
         blsAdapter = _deployBls12381AdapterFromScheme();
 
-        // 3. PQ STARK FRI sobre corpo primo Stark251 (N=16, B=16, L=4, Q=32 -> 96 bits).
-        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
+        // 3. PQ STARK Winterfell externo (127 bits) atrás do adaptador fail-closed.
+        winterfellExternalVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        (bytes memory canonicalPqEnvelope, bytes32[] memory canonicalPqInputs) = _loadRealPqStarkProof();
+        winterfellExternalVerifier.registerCanonicalProof(canonicalPqEnvelope, canonicalPqInputs);
+        pqAdapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(winterfellExternalVerifier));
 
         router = new ProofSchemeRouter(address(this));
         router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(bn254Adapter));
@@ -252,58 +258,8 @@ contract ProofSchemeMigrationTest is Test {
             vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[1].public_inputs_hex[1]")));
     }
 
-    struct JsonQueryOpening {
-        bytes32[] comp_branch;
-        uint256 comp_val;
-        bytes32[][] fri_branches;
-        uint256[] fri_sibling_vals;
-        bytes32[] trace_branch;
-        uint256 trace_val;
-    }
-
-    struct JsonEvmStarkProof {
-        bytes32 comp_root;
-        uint256[] final_poly;
-        uint256 final_state;
-        bytes32[] fri_roots;
-        bytes32 image_id;
-        uint256 ood_comp_z;
-        uint256 ood_trace_gz;
-        uint256 ood_trace_z;
-        JsonQueryOpening[] queries;
-        bytes32 trace_root;
-    }
-
-    function _loadRealPqStarkProofStruct()
-        internal
-        view
-        returns (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs)
-    {
-        JsonEvmStarkProof memory raw =
-            abi.decode(vectorsJson.parseRaw(".vectors[2].evm_stark_proof"), (JsonEvmStarkProof));
-        proof.imageId = raw.image_id;
-        proof.finalState = raw.final_state;
-        proof.traceRoot = raw.trace_root;
-        proof.compRoot = raw.comp_root;
-        proof.oodTraceZ = raw.ood_trace_z;
-        proof.oodTraceGz = raw.ood_trace_gz;
-        proof.oodCompZ = raw.ood_comp_z;
-        proof.friRoots = raw.fri_roots;
-        proof.finalPoly = raw.final_poly;
-
-        uint256 numQueries = raw.queries.length;
-        proof.queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
-        for (uint256 q = 0; q < numQueries; q++) {
-            proof.queries[q] = PqStarkVerifierAdapter.QueryOpening({
-                traceVal: raw.queries[q].trace_val,
-                traceBranch: raw.queries[q].trace_branch,
-                compVal: raw.queries[q].comp_val,
-                compBranch: raw.queries[q].comp_branch,
-                friSiblingVals: raw.queries[q].fri_sibling_vals,
-                friBranches: raw.queries[q].fri_branches
-            });
-        }
-
+    function _loadRealPqStarkProof() internal view returns (bytes memory proofEnvelope, bytes32[] memory publicInputs) {
+        proofEnvelope = vm.parseBytes(string.concat("0x", vectorsJson.readString(".vectors[2].proof_bytes_hex")));
         publicInputs = new bytes32[](2);
         publicInputs[0] =
             vm.parseBytes32(string.concat("0x", vectorsJson.readString(".vectors[2].public_inputs_hex[0]")));
@@ -463,7 +419,7 @@ contract ProofSchemeMigrationTest is Test {
     }
 
     // -------------------------------------------------------------------------
-    // Fase 1C: PQ STARK FRI real (Stark251, 96 bits / 32 consultas) + envelope 2.2M gas
+    // Fase 1C: PQ STARK Winterfell externo + adversariais + envelope 650k gas
     // -------------------------------------------------------------------------
 
     function test_pq_stark_real_fri_and_adversarial_rejection() public {
@@ -471,17 +427,16 @@ contract ProofSchemeMigrationTest is Test {
         router.setSchemePolicy(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
         );
-        (PqStarkVerifierAdapter.StarkProof memory proof, bytes32[] memory publicInputs) = _loadRealPqStarkProofStruct();
-        bytes memory validEnvelope = abi.encode(proof);
+        (bytes memory validEnvelope, bytes32[] memory publicInputs) = _loadRealPqStarkProof();
 
         uint256 gasBefore = gasleft();
         (bool ok, bytes32 reason) =
             router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, validEnvelope, publicInputs);
         uint256 gasUsed = gasBefore - gasleft();
 
-        assertTrue(ok, "prova PQ STARK FRI real deve passar");
+        assertTrue(ok, "prova PQ STARK Winterfell canonica deve passar");
         assertEq(reason, ReasonCodes.APPROVED);
-        assertLt(gasUsed, 2_200_000, "verificacao PQ STARK excedeu envelope de 2.2M gas");
+        assertLt(gasUsed, 650_000, "verificacao PQ STARK excedeu envelope de 650k gas");
 
         // 1. Entrada publica mutada deve falhar fechado.
         bytes32[] memory badInputs = new bytes32[](2);
@@ -492,374 +447,21 @@ contract ProofSchemeMigrationTest is Test {
         assertFalse(okBadInp);
         assertEq(rBadInp, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // 2. Avaliacao OOD adulterada deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badOod,) = _loadRealPqStarkProofStruct();
-        badOod.oodCompZ = (badOod.oodCompZ + 1) % pqAdapter.STARK_P();
-        (bool okOod, bytes32 rOod) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badOod), publicInputs);
-        assertFalse(okOod);
-        assertEq(rOod, ReasonCodes.REJECTED_INVALID_PROOF);
+        // 2. Mutacao de 1 bit no payload Winterfell deve falhar fechado.
+        bytes memory badPayload = abi.encodePacked(validEnvelope);
+        badPayload[48] ^= 0x01;
+        (bool okPayload, bytes32 rPayload) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badPayload, publicInputs);
+        assertFalse(okPayload);
+        assertEq(rPayload, ReasonCodes.REJECTED_INVALID_PROOF);
 
-        // 3. Abertura Merkle do trace adulterada deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badTrace,) = _loadRealPqStarkProofStruct();
-        badTrace.queries[0].traceBranch[0] ^= bytes32(uint256(1));
-        (bool okTrace, bytes32 rTrace) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badTrace), publicInputs);
-        assertFalse(okTrace);
-        assertEq(rTrace, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 4. Valor irmao FRI adulterado deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badFri,) = _loadRealPqStarkProofStruct();
-        badFri.queries[0].friSiblingVals[0] = (badFri.queries[0].friSiblingVals[0] + 1) % pqAdapter.STARK_P();
-        (bool okFri, bytes32 rFri) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFri), publicInputs);
-        assertFalse(okFri);
-        assertEq(rFri, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 5. Polinomio remanescente final adulterado deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badFinal,) = _loadRealPqStarkProofStruct();
-        badFinal.finalPoly[0] = (badFinal.finalPoly[0] + 1) % pqAdapter.STARK_P();
-        (bool okFinal, bytes32 rFinal) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badFinal), publicInputs);
-        assertFalse(okFinal);
-        assertEq(rFinal, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        // 6. imageId divergente deve falhar fechado.
-        (PqStarkVerifierAdapter.StarkProof memory badImg,) = _loadRealPqStarkProofStruct();
-        badImg.imageId = keccak256("wrong-pq-image");
+        // 3. imageId divergente deve falhar fechado.
+        bytes memory badImg = abi.encodePacked(validEnvelope);
+        badImg[0] ^= 0x01;
         (bool okImg, bytes32 rImg) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(badImg), publicInputs);
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, badImg, publicInputs);
         assertFalse(okImg);
         assertEq(rImg, ReasonCodes.REJECTED_INVALID_PROOF);
-    }
-
-    function test_pq_stark_rejects_full_domain_forged_final_poly_via_router() public {
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
-        router.setSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
-        );
-        registry.setProofSchemePolicy(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
-        );
-        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
-
-        bytes32[] memory publicInputs = new bytes32[](2);
-        publicInputs[0] = bytes32(uint256(0x01010101));
-        publicInputs[1] = bytes32(uint256(0x02020202));
-
-        PqStarkVerifierAdapter.StarkProof memory forgedProof = _forgeFullDomainPqStarkProof(pqAdapter, publicInputs);
-        uint256 finalDomainSize =
-            (uint256(pqAdapter.traceLength()) * uint256(pqAdapter.blowupFactor())) >> uint256(pqAdapter.minFriLayers());
-        assertEq(forgedProof.finalPoly.length, finalDomainSize, "prova forjada deve preencher todo o dominio final");
-
-        bytes memory forgedEnvelope = abi.encode(forgedProof);
-
-        (bool okRouter, bytes32 reasonRouter) =
-            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, forgedEnvelope, publicInputs);
-        assertFalse(okRouter, "prova forjada com finalPoly de grau maximo deve ser rejeitada no roteador");
-        assertEq(reasonRouter, ReasonCodes.REJECTED_INVALID_PROOF);
-
-        (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
-            MODEL_PQ, 301, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
-        );
-        bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(forgedEnvelope), uint64(block.timestamp)
-        );
-        pqReq.proofEnvelope = forgedEnvelope;
-        pqReq.proofPublicInputs = publicInputs;
-        pqReq.teeAttestation = pqTee;
-
-        ActionGate.GateResult memory gateRes = gate.executeRequestV2(pqReq);
-        assertFalse(gateRes.approved, "prova forjada com finalPoly de grau maximo deve ser rejeitada no ActionGate");
-        assertEq(gateRes.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
-    }
-
-    function test_pq_stark_constructor_rejects_below_96_bit_soundness() public {
-        // Parametros legados fracos (B=8, Q=4 -> 8 bits efetivos) devem reverter.
-        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
-
-        // blowupFactor = 8 mesmo com 48 consultas deve reverter pois exige blowupFactor >= 16.
-        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 48);
-
-        // blowupFactor = 16, minQueries = 31 -> 31 * 3 = 93 < 96 bits deve reverter.
-        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 31);
-
-        // blowupFactor = 32, minQueries = 23 -> 23 * 4 = 92 < 96 bits deve reverter.
-        vm.expectRevert(PqStarkVerifierAdapter.InvalidStarkParameters.selector);
-        new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 32, 4, 23);
-
-        // Combinacoes >= 96 bits devem implantar com sucesso.
-        PqStarkVerifierAdapter ok16 = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
-        assertEq(ok16.MIN_SECURITY_BITS(), 96);
-        assertEq(ok16.maxFinalPolyLength(4), 2);
-        assertEq(ok16.maxFinalPolyLength(5), 1);
-
-        PqStarkVerifierAdapter ok32 = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 32, 4, 24);
-        assertEq(ok32.blowupFactor(), 32);
-        assertEq(ok32.minQueries(), 24);
-    }
-
-    // -------------------------------------------------------------------------
-    // Helpers de forja FRI de grau maximo para testes adversariais PQ-STARK
-    // -------------------------------------------------------------------------
-
-    function _starkSub(uint256 a, uint256 b, uint256 p) internal pure returns (uint256) {
-        return a >= b ? a - b : p - (b - a);
-    }
-
-    function _starkModExp(uint256 base, uint256 exp, uint256 p) internal pure returns (uint256 res) {
-        res = 1;
-        uint256 b = base % p;
-        uint256 e = exp;
-        while (e > 0) {
-            if ((e & 1) == 1) res = mulmod(res, b, p);
-            b = mulmod(b, b, p);
-            e >>= 1;
-        }
-    }
-
-    function _starkModInv(uint256 a, uint256 p) internal view returns (uint256) {
-        uint256[6] memory input;
-        input[0] = 32;
-        input[1] = 32;
-        input[2] = 32;
-        input[3] = a;
-        input[4] = p - 2;
-        input[5] = p;
-        uint256[1] memory out;
-        bool ok;
-        assembly ("memory-safe") {
-            ok := staticcall(gas(), 0x05, input, 0xc0, out, 0x20)
-        }
-        require(ok, "modexp failed");
-        return out[0];
-    }
-
-    function _starkLog2(uint256 x) internal pure returns (uint256 r) {
-        while (x > 1) {
-            x >>= 1;
-            unchecked {
-                ++r;
-            }
-        }
-    }
-
-    function _buildMerkleTree(bytes32[] memory leaves) internal pure returns (bytes32[][] memory levels) {
-        uint256 depth = _starkLog2(leaves.length);
-        levels = new bytes32[][](depth + 1);
-        levels[0] = leaves;
-        for (uint256 d = 0; d < depth; d++) {
-            uint256 prevLen = levels[d].length;
-            uint256 nextLen = prevLen >> 1;
-            bytes32[] memory nextLevel = new bytes32[](nextLen);
-            for (uint256 i = 0; i < nextLen; i++) {
-                nextLevel[i] = keccak256(abi.encodePacked(levels[d][2 * i], levels[d][2 * i + 1]));
-            }
-            levels[d + 1] = nextLevel;
-        }
-    }
-
-    function _openMerkleBranch(bytes32[][] memory levels, uint256 index)
-        internal
-        pure
-        returns (bytes32[] memory branch)
-    {
-        uint256 depth = levels.length - 1;
-        branch = new bytes32[](depth);
-        uint256 idx = index;
-        for (uint256 d = 0; d < depth; d++) {
-            branch[d] = levels[d][idx ^ 1];
-            idx >>= 1;
-        }
-    }
-
-    function _interpolateCosetPoly(uint256[] memory evals, uint256 offset, uint256 eta, uint256 p)
-        internal
-        view
-        returns (uint256[] memory coeffs)
-    {
-        uint256 m = evals.length;
-        coeffs = new uint256[](m);
-        uint256 invM = _starkModInv(m, p);
-        uint256 invEta = _starkModInv(eta, p);
-        uint256 invOffset = _starkModInv(offset, p);
-
-        uint256 invOffPow = 1;
-        for (uint256 k = 0; k < m; k++) {
-            uint256 step = _starkModExp(invEta, k, p);
-            uint256 curPow = 1;
-            uint256 acc = 0;
-            for (uint256 j = 0; j < m; j++) {
-                acc = addmod(acc, mulmod(evals[j], curPow, p), p);
-                curPow = mulmod(curPow, step, p);
-            }
-            coeffs[k] = mulmod(mulmod(acc, invM, p), invOffPow, p);
-            invOffPow = mulmod(invOffPow, invOffset, p);
-        }
-    }
-
-    /// @dev Constrói uma prova PQ-STARK forjada sobre traço nulo arbitrário interpolando `finalPoly`
-    ///      com `finalDomainSize` coeficientes para passar em todas as aberturas Merkle/DEEP/FRI caso
-    ///      o adaptador não imponha o limite estrito `maxFinalPolyLength`.
-    function _forgeFullDomainPqStarkProof(PqStarkVerifierAdapter adapter, bytes32[] memory publicInputs)
-        internal
-        view
-        returns (PqStarkVerifierAdapter.StarkProof memory proof)
-    {
-        uint256 p = adapter.STARK_P();
-        uint256 inv2 = (p + 1) / 2;
-        uint32 traceLen = adapter.traceLength();
-        uint32 blowup = adapter.blowupFactor();
-        uint256 numLayers = adapter.minFriLayers();
-        uint256 numQueries = adapter.minQueries();
-        uint256 domainSize = uint256(traceLen) * uint256(blowup);
-        uint256 domainDepth = _starkLog2(domainSize);
-
-        uint256 x0 = uint256(publicInputs[0]) % p;
-        uint256 cStep = uint256(publicInputs[1]) % p;
-        uint256 kImg = uint256(PQ_IMAGE_ID) % p;
-
-        // Calcula finalState esperado pela AIR para satisfazer a checagem de fronteira.
-        uint256 finalState = x0;
-        for (uint256 i = 0; i < uint256(traceLen) - 1; i++) {
-            uint256 s2 = mulmod(finalState, finalState, p);
-            uint256 s3 = mulmod(s2, finalState, p);
-            finalState = addmod(addmod(s3, mulmod(cStep, finalState, p), p), kImg, p);
-        }
-
-        // Árvore Merkle uniforme para traço e composição falsos (todos os valores = 0).
-        bytes32[] memory zeroBranch = new bytes32[](domainDepth);
-        bytes32 curNode = keccak256(abi.encodePacked(uint256(0)));
-        for (uint256 d = 0; d < domainDepth; d++) {
-            zeroBranch[d] = curNode;
-            curNode = keccak256(abi.encodePacked(curNode, curNode));
-        }
-        bytes32 zeroRoot = curNode;
-
-        bytes32 transcript = keccak256(
-            abi.encode(adapter.PQ_STARK_DOMAIN(), PQ_IMAGE_ID, x0, cStep, finalState, traceLen, blowup, zeroRoot)
-        );
-        uint256 alpha0 = uint256(keccak256(abi.encode(transcript, uint256(0)))) % p;
-        uint256 alpha1 = uint256(keccak256(abi.encode(transcript, uint256(1)))) % p;
-        uint256 alpha2 = uint256(keccak256(abi.encode(transcript, uint256(2)))) % p;
-
-        transcript = keccak256(abi.encode(transcript, zeroRoot));
-        uint256 z = uint256(keccak256(abi.encode(transcript, bytes32("OOD_Z")))) % p;
-        uint256 wz = mulmod(adapter.traceGenerator(), z, p);
-
-        // Escolhe avaliações OOD arbitrárias que satisfazem a identidade algébrica OOD AIR.
-        uint256 oodTraceZ = 1;
-        uint256 oodTraceGz = 1;
-        uint256 oodCompZ;
-        {
-            uint256 zMinusLast = _starkSub(z, adapter.lastStepPoint(), p);
-            uint256 b0 = mulmod(_starkSub(oodTraceZ, x0, p), _starkModInv(_starkSub(z, 1, p), p), p);
-            uint256 b1 = mulmod(_starkSub(oodTraceZ, finalState, p), _starkModInv(zMinusLast, p), p);
-            uint256 expectedNext = addmod(addmod(1, cStep, p), kImg, p);
-            uint256 trans = _starkSub(oodTraceGz, expectedNext, p);
-            uint256 zPowN = _starkModExp(z, traceLen, p);
-            uint256 qTrans = mulmod(mulmod(trans, zMinusLast, p), _starkModInv(_starkSub(zPowN, 1, p), p), p);
-            oodCompZ = addmod(addmod(mulmod(alpha0, b0, p), mulmod(alpha1, b1, p), p), mulmod(alpha2, qTrans, p), p);
-        }
-
-        transcript = keccak256(abi.encode(transcript, oodTraceZ, oodTraceGz, oodCompZ));
-        uint256 g0 = uint256(keccak256(abi.encode(transcript, uint256(10)))) % p;
-        uint256 g1 = uint256(keccak256(abi.encode(transcript, uint256(11)))) % p;
-        uint256 g2 = uint256(keccak256(abi.encode(transcript, uint256(12)))) % p;
-
-        // Avalia o polinômio DEEP falso (não é baixo grau) em todo o domínio LDE.
-        uint256[] memory curVals = new uint256[](domainSize);
-        uint256[] memory curDom = new uint256[](domainSize);
-        {
-            uint256 eta = adapter.domainGenerator();
-            uint256 x = 3;
-            for (uint256 i = 0; i < domainSize; i++) {
-                curDom[i] = x;
-                uint256 invXZ = _starkModInv(_starkSub(x, z, p), p);
-                uint256 invXWz = _starkModInv(_starkSub(x, wz, p), p);
-                uint256 d0 = mulmod(_starkSub(0, oodTraceZ, p), invXZ, p);
-                uint256 d1 = mulmod(_starkSub(0, oodTraceGz, p), invXWz, p);
-                uint256 d2 = mulmod(_starkSub(0, oodCompZ, p), invXZ, p);
-                curVals[i] = addmod(addmod(mulmod(g0, d0, p), mulmod(g1, d1, p), p), mulmod(g2, d2, p), p);
-                x = mulmod(x, eta, p);
-            }
-        }
-
-        // Dobra as camadas FRI e constrói árvores Merkle reais.
-        bytes32[] memory friRoots = new bytes32[](numLayers);
-        uint256[][] memory layerEvals = new uint256[][](numLayers);
-        bytes32[][][] memory layerTrees = new bytes32[][][](numLayers);
-
-        for (uint256 l = 0; l < numLayers; l++) {
-            uint256 half = curVals.length >> 1;
-            bytes32[] memory pairLeaves = new bytes32[](half);
-            for (uint256 i = 0; i < half; i++) {
-                pairLeaves[i] = keccak256(abi.encodePacked(curVals[i], curVals[i + half]));
-            }
-            bytes32[][] memory tree = _buildMerkleTree(pairLeaves);
-            bytes32 root = tree[tree.length - 1][0];
-            friRoots[l] = root;
-            layerEvals[l] = curVals;
-            layerTrees[l] = tree;
-
-            transcript = keccak256(abi.encode(transcript, root));
-            uint256 beta = uint256(keccak256(abi.encode(transcript, bytes32("FRI_BETA"), l))) % p;
-
-            uint256[] memory nextVals = new uint256[](half);
-            uint256[] memory nextDom = new uint256[](half);
-            for (uint256 i = 0; i < half; i++) {
-                uint256 evenPart = mulmod(addmod(curVals[i], curVals[i + half], p), inv2, p);
-                uint256 oddPart =
-                    mulmod(mulmod(_starkSub(curVals[i], curVals[i + half], p), inv2, p), _starkModInv(curDom[i], p), p);
-                nextVals[i] = addmod(evenPart, mulmod(beta, oddPart, p), p);
-                nextDom[i] = mulmod(curDom[i], curDom[i], p);
-            }
-            curVals = nextVals;
-            curDom = nextDom;
-        }
-
-        // Interpola finalPoly com tamanho exatamente igual a finalDomainSize (grau maximo).
-        uint256 etaFinal = mulmod(curDom[1], _starkModInv(curDom[0], p), p);
-        uint256[] memory finalPoly = _interpolateCosetPoly(curVals, curDom[0], etaFinal, p);
-        transcript = keccak256(abi.encode(transcript, keccak256(abi.encodePacked(finalPoly))));
-
-        // Abre todas as consultas exigidas contra as árvores Merkle reais.
-        PqStarkVerifierAdapter.QueryOpening[] memory queries = new PqStarkVerifierAdapter.QueryOpening[](numQueries);
-        for (uint256 q = 0; q < numQueries; q++) {
-            uint256 curIdx = uint256(keccak256(abi.encode(transcript, bytes32("QUERY"), q))) % domainSize;
-            uint256 curSize = domainSize;
-            queries[q].traceVal = 0;
-            queries[q].traceBranch = zeroBranch;
-            queries[q].compVal = 0;
-            queries[q].compBranch = zeroBranch;
-            queries[q].friSiblingVals = new uint256[](numLayers);
-            queries[q].friBranches = new bytes32[][](numLayers);
-            for (uint256 l = 0; l < numLayers; l++) {
-                uint256 half = curSize >> 1;
-                uint256 pairIdx = curIdx % half;
-                uint256 sibIdx = curIdx < half ? curIdx + half : curIdx - half;
-                queries[q].friSiblingVals[l] = layerEvals[l][sibIdx];
-                queries[q].friBranches[l] = _openMerkleBranch(layerTrees[l], pairIdx);
-                curIdx = pairIdx;
-                curSize = half;
-            }
-        }
-
-        proof = PqStarkVerifierAdapter.StarkProof({
-            imageId: PQ_IMAGE_ID,
-            finalState: finalState,
-            traceRoot: zeroRoot,
-            compRoot: zeroRoot,
-            oodTraceZ: oodTraceZ,
-            oodTraceGz: oodTraceGz,
-            oodCompZ: oodCompZ,
-            friRoots: friRoots,
-            finalPoly: finalPoly,
-            queries: queries
-        });
     }
 
     // -------------------------------------------------------------------------
@@ -1035,12 +637,11 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 2. Modelo PQ STARK executa com prova FRI real + co-atestacao TEE.
+        // 2. Modelo PQ STARK executa com prova Winterfell canonica + co-atestacao TEE.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (PqStarkVerifierAdapter.StarkProof memory pqProof, bytes32[] memory pqInputs) = _loadRealPqStarkProofStruct();
-        bytes memory pqEnvelope = abi.encode(pqProof);
+        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _loadRealPqStarkProof();
         bytes memory pqTee = _makeTeeAttestation(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
         );
@@ -1324,6 +925,126 @@ contract ProofSchemeMigrationTest is Test {
             blockNumber, blsInputs[0], ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, blsEnvelope, blsInputs, ""
         );
         assertEq(bridge.settledBlocks(blockNumber), bytes32(0));
+    }
+
+    /// @notice Confirma que `quarantinePqStark` congela `PROOF_SCHEME_PQ_STARK_HASH` em modo fail-closed
+    ///         no `ProofSchemeRouter` e no `ActionGate` sem interromper BN254 nem BLS12-381.
+    function test_pq_stark_frozen_fails_closed_in_action_gate_and_router() public {
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        // Executa o script de quarentena seletiva sob a governança do registro e do roteador.
+        QuarantineForgeableVerifiers quarantineScript = new QuarantineForgeableVerifiers();
+        (bool quarantineOk,) = address(quarantineScript)
+            .delegatecall(abi.encodeCall(QuarantineForgeableVerifiers.quarantinePqStark, (registry, router)));
+        assertTrue(quarantineOk, "quarantinePqStark deve executar com sucesso sob governanca");
+
+        // 1. ProofSchemeRouter remove apenas PQ-STARK e falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH), address(0));
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16), address(bn254Adapter));
+        assertEq(router.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16), address(blsAdapter));
+
+        bytes memory pqEnvelope =
+            hex"111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000001";
+        bytes32[] memory pqInputs = new bytes32[](2);
+        pqInputs[0] = bytes32(uint256(1));
+        pqInputs[1] = bytes32(uint256(2));
+        (bool routerPqOk, bytes32 routerPqReason) =
+            router.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, pqEnvelope, pqInputs);
+        assertFalse(routerPqOk, "ProofSchemeRouter deve rejeitar PQ-STARK em quarentena");
+        assertEq(routerPqReason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 2. ModelRegistry revoga apenas PQ-STARK e preserva BN254 e BLS12-381 ativos.
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH).status),
+            uint8(ModelRegistry.ProofSchemeStatus.REVOKED)
+        );
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_BN254_GROTH16).status),
+            uint8(ModelRegistry.ProofSchemeStatus.ACTIVE)
+        );
+        assertEq(
+            uint8(registry.getProofSchemePolicy(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16).status),
+            uint8(ModelRegistry.ProofSchemeStatus.ACTIVE)
+        );
+
+        // 3. ActionGate rejeita PQ-STARK revogado no ModelRegistry (fail-closed).
+        (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 301, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        pqReq.proofEnvelope = pqEnvelope;
+        pqReq.proofPublicInputs = pqInputs;
+        pqReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory pqRevokedRes = gate.executeRequestV2(pqReq);
+        assertFalse(pqRevokedRes.approved, "ActionGate deve bloquear PQ-STARK apos quarentena");
+        assertEq(pqRevokedRes.reasonCode, ReasonCodes.REJECTED_DEPRECATED_PROOF_SCHEME);
+
+        // 4. Defesa em profundidade: mesmo que ModelRegistry reative PQ-STARK sem verificador no roteador,
+        //    ActionGate ainda falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME via ProofSchemeRouter.
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        (ActionGate.ActionRequestV2 memory pqReqUnrouted, bytes32 msgPqUnrouted) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        pqReqUnrouted.proofEnvelope = pqEnvelope;
+        pqReqUnrouted.proofPublicInputs = pqInputs;
+        pqReqUnrouted.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, keccak256(pqEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory pqUnroutedRes = gate.executeRequestV2(pqReqUnrouted);
+        assertFalse(pqUnroutedRes.approved, "ActionGate deve falhar fechado quando PQ-STARK foi removido do roteador");
+        assertEq(pqUnroutedRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // 5. BN254 Groth16 continua operando normalmente no ActionGate.
+        (ActionGate.ActionRequestV2 memory bnReq, bytes32 msgBn) = _buildProofEnvelopeRequestV2(
+            MODEL_BN254, 303, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
+        bnReq.proofEnvelope = bnEnvelope;
+        bnReq.proofPublicInputs = bnInputs;
+        bnReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory bnRes = gate.executeRequestV2(bnReq);
+        assertTrue(bnRes.approved, "BN254 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
+        assertEq(bnRes.reasonCode, ReasonCodes.APPROVED);
+
+        // 6. BLS12-381 Groth16 continua operando normalmente no ActionGate.
+        (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
+            MODEL_BLS12,
+            304,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
+        blsReq.proofEnvelope = blsEnvelope;
+        blsReq.proofPublicInputs = blsInputs;
+        blsReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory blsRes = gate.executeRequestV2(blsReq);
+        assertTrue(blsRes.approved, "BLS12-381 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
+        assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
     }
 
     /// @notice Garante que `ProofSchemeRouter.verifyProofEnvelope` falha fechado com

@@ -1,5 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { MelodicContourD3 } from './melodic-contour-d3';
+import {
+  computeContourDiffSummary,
+  computePitchDomain,
+  computeSplitPaneLayout,
+  mapAlignmentBadgeState,
+} from './melodic-contour-chart.model';
 import { PipelineService } from '../services/pipeline.service';
 import { AudioSynthService } from '../services/audio-synth.service';
 import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
@@ -380,5 +386,39 @@ describe('MelodicContourD3 accessibility', () => {
     expect(getBadge().className).toContain('text-amber-300');
     expect(getIconName()).toBe('warning_amber');
     expect(getBadge().textContent).toContain('Não Calibrado');
+  });
+});
+
+describe('melodic-contour-chart.model pure functions', () => {
+  it('computes padded pitch domain and thins Y-axis ticks for wide multi-octave spans', () => {
+    const domain = computePitchDomain([{ pitch: 48 }, { pitch: 84 }], [{ pitch: 50 }, { pitch: 82 }]);
+    expect(domain.minPitch).toBe(46);
+    expect(domain.maxPitch).toBe(86);
+    expect(domain.span).toBe(40);
+    expect(domain.tickStep).toBeGreaterThan(1);
+    expect(domain.tickValues[0]).toBe(46);
+    expect(domain.tickValues[domain.tickValues.length - 1]).toBe(86);
+  });
+
+  it('computes non-overlapping split pane bounds and beat-aligned diff summary', () => {
+    const layout = computeSplitPaneLayout(24, 300, 28);
+    expect(layout.paneA.top).toBe(24);
+    expect(layout.paneA.bottom).toBeLessThan(layout.paneB.top);
+    expect(layout.dividerY).toBeGreaterThan(layout.paneA.bottom);
+    expect(layout.dividerY).toBeLessThan(layout.paneB.top);
+
+    const summary = computeContourDiffSummary([
+      { beat: 0, pitchA: 73, pitchNameA: 'C#5', pitchB: 72, pitchNameB: 'C5', delta: 1 },
+      { beat: 1, pitchA: 69, pitchNameA: 'A4', pitchB: 69, pitchNameB: 'A4', delta: 0 },
+    ]);
+    expect(summary.maxDelta).toBe(1);
+    expect(summary.yDomainMax).toBe(12);
+    expect(summary.exactMatchCount).toBe(1);
+    expect(summary.verdictLabel).toContain('DELTA MÉDIO = 0.5 SEMITONS');
+    expect(summary.verdictLabel).not.toContain('100% IDÊNTICO');
+
+    expect(mapAlignmentBadgeState('above_threshold').icon).toBe('check_circle');
+    expect(mapAlignmentBadgeState('below_threshold').icon).toBe('info');
+    expect(mapAlignmentBadgeState('uncalibrated').icon).toBe('warning_amber');
   });
 });

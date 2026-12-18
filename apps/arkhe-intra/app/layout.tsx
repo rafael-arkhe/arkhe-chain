@@ -6,6 +6,7 @@ import './equipe.css';
 import './auditoria.css';
 import './development.css';
 import './billing.css';
+import './editor-drafts.css';
 import { Providers } from '@/components/providers';
 import { Shell } from '@/components/shell';
 

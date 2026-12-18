@@ -152,7 +152,8 @@ async fn main() -> anyhow::Result<()> {
                 expect_invariant_version,
                 anchor_checkpoint,
                 anchor_inclusion,
-                pqc_envelope: None,
+                receipt_envelope: None,
+                receipt_envelope_mmr_proof: None,
             });
             println!("{}", serde_json::to_string_pretty(&verdict)?);
             std::process::exit(verdict.exit_code());

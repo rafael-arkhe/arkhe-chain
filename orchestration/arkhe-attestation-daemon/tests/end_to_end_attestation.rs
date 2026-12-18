@@ -159,6 +159,7 @@ fn build_fixture(
         confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: format!("exec-{}", hex::encode(req_id)),
+        formal_invariant_proof: None,
     };
     let worker_hash = worker.digest();
     let envelope = EvidenceEnvelope {

@@ -134,6 +134,7 @@ fn budget_pco_enforces_bounds_overflow_and_proposal_bindings() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "budget-1".into(),
+        formal_invariant_proof: None,
     };
     let policy_digest = Digest32([9; 32]);
     let proof = prove(input.clone(), &spec, policy_digest, &intent, &worker).unwrap();

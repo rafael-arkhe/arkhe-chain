@@ -205,6 +205,7 @@ async fn evaluate(input: Input) -> Result<Value, String> {
         confidence_bps: None,
         uncertainty_note: Some(uncertainty),
         execution_id: input.run_id,
+        formal_invariant_proof: None,
     };
     let policy = PolicyBinding {
         policy_id: "pilot-local-dev-unprotected-v1".into(),

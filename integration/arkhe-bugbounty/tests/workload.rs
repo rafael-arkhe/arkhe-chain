@@ -97,6 +97,7 @@ fn record() -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "one".into(),
+        formal_invariant_proof: None,
     }
 }
 #[tokio::test]

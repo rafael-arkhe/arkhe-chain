@@ -11,9 +11,9 @@ use crate::authorized_action_executor::{McuSafetyPlaneClient, McuTransport, McuT
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
     CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
-    DOF_COUNT as MCU_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
-    REJECTED_WATCHDOG_DE_ENERGIZED,
+    JointActuationCommand, McuCommandError, McuEstablishedSession, ProceedToken,
+    SafetyMcuController, DOF_COUNT as MCU_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION,
+    REJECTED_HARDWARE_ESTOP, REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 use arkhe_safety_transport::{
     load_required_signing_key, load_required_verifying_key, PeerUidPolicy, TransportError,
@@ -334,6 +334,7 @@ enum McuRpcRequest {
     },
     EstablishSession {
         frame: WireCanFdIntentFrame,
+        client_eph_pk: [u8; 32],
         now_ns: i64,
     },
     ExecuteActuationCycle {
@@ -360,6 +361,8 @@ enum McuRpcResponse {
     VerifyingKey([u8; 32]),
     SessionEstablished {
         session_id: u64,
+        mcu_eph_pk: [u8; 32],
+        expires_at_ms: u64,
         receipt: WireReceipt,
     },
     ActuationCycle {
@@ -708,19 +711,28 @@ impl McuTransport for UnixSocketMcuTransport {
     fn establish_session(
         &self,
         frame: &CanFdIntentFrame,
+        client_eph_pk: [u8; 32],
         now_ns: i64,
-    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+    ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         match self.rpc(&McuRpcRequest::EstablishSession {
             frame: WireCanFdIntentFrame::from(frame),
+            client_eph_pk,
             now_ns,
         })? {
             McuRpcResponse::SessionEstablished {
                 session_id,
+                mcu_eph_pk,
+                expires_at_ms,
                 receipt,
             } => {
                 let receipt = EtherCatMailboxReceipt::try_from(receipt)
                     .map_err(McuTransportError::BusError)?;
-                Ok(Some((session_id, receipt)))
+                Ok(Some(McuEstablishedSession {
+                    session_id,
+                    mcu_eph_pk,
+                    expires_at_ms,
+                    receipt,
+                }))
             }
             McuRpcResponse::Err(err) => Err(err.into()),
             other => Err(McuTransportError::BusError(format!(
@@ -1014,18 +1026,22 @@ fn handle_rpc(mcu_lock: &Mutex<ServerMcuState>, req: McuRpcRequest) -> McuRpcRes
         McuRpcRequest::TickWatchdog { now_ns: _ } => {
             McuRpcResponse::WatchdogStage(mcu.stage().as_u8())
         }
-        McuRpcRequest::EstablishSession { frame, now_ns: _ } => {
-            match CanFdIntentFrame::try_from(frame) {
-                Ok(parsed) => match mcu.establish_authenticated_session(&parsed) {
-                    Ok((session_id, receipt)) => McuRpcResponse::SessionEstablished {
-                        session_id,
-                        receipt: WireReceipt::from(receipt),
-                    },
-                    Err(err) => McuRpcResponse::Err(err.into()),
+        McuRpcRequest::EstablishSession {
+            frame,
+            client_eph_pk,
+            now_ns: _,
+        } => match CanFdIntentFrame::try_from(frame) {
+            Ok(parsed) => match mcu.establish_authenticated_session(&parsed, client_eph_pk) {
+                Ok(established) => McuRpcResponse::SessionEstablished {
+                    session_id: established.session_id,
+                    mcu_eph_pk: established.mcu_eph_pk,
+                    expires_at_ms: established.expires_at_ms,
+                    receipt: WireReceipt::from(established.receipt),
                 },
-                Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
-            }
-        }
+                Err(err) => McuRpcResponse::Err(err.into()),
+            },
+            Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
+        },
         McuRpcRequest::ExecuteActuationCycle {
             frame,
             requested,
