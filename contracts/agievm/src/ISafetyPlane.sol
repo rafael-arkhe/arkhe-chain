@@ -41,6 +41,11 @@ interface ISafetyPlane is IGuardianHierarchy {
         bytes32 signatureScheme
     );
 
+    /// @notice Emitido quando uma mutação administrativa sensível é executada sob quórum 2-de-3 do `Warden Triumvirate`.
+    event GovernanceMutationExecuted(
+        bytes32 indexed actionType, bytes32 indexed targetId, bytes32 indexed actionHash, address executor
+    );
+
     /// @notice Avaliação somente leitura para inspeção prévia de política, vetos e pausa.
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.

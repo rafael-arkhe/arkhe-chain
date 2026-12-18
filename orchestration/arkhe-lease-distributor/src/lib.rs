@@ -77,6 +77,28 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
         juno_timestamp: u64,
         proof_hash: [u8; 32],
     ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::placeProposalHold(bytes32 proposalHash, bytes32 reasonCode)`.
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::approveRecoveryAction(bytes32 actionHash)`.
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::releaseProposalHold(bytes32 proposalHash)`.
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::disarmCircuitBreaker()`.
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError>;
 }
 
 /// Computes the 4-byte Solidity function selector `keccak256(signature)[0..4]`.
@@ -101,6 +123,39 @@ pub fn encode_record_heartbeat_calldata(
     out.extend_from_slice(&word2);
     out.extend_from_slice(&proof_hash);
     out
+}
+
+/// ABI-encodes `SafetyPlane.sol::placeProposalHold(bytes32,bytes32)`.
+pub fn encode_place_proposal_hold_calldata(
+    proposal_hash: [u8; 32],
+    reason_code: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 * 2);
+    out.extend_from_slice(&solidity_selector("placeProposalHold(bytes32,bytes32)"));
+    out.extend_from_slice(&proposal_hash);
+    out.extend_from_slice(&reason_code);
+    out
+}
+
+/// ABI-encodes `SafetyPlane.sol::approveRecoveryAction(bytes32)`.
+pub fn encode_approve_recovery_action_calldata(action_hash: [u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&solidity_selector("approveRecoveryAction(bytes32)"));
+    out.extend_from_slice(&action_hash);
+    out
+}
+
+/// ABI-encodes `SafetyPlane.sol::releaseProposalHold(bytes32)`.
+pub fn encode_release_proposal_hold_calldata(proposal_hash: [u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32);
+    out.extend_from_slice(&solidity_selector("releaseProposalHold(bytes32)"));
+    out.extend_from_slice(&proposal_hash);
+    out
+}
+
+/// ABI-encodes `SafetyPlane.sol::disarmCircuitBreaker()`.
+pub fn encode_disarm_circuit_breaker_calldata() -> Vec<u8> {
+    solidity_selector("disarmCircuitBreaker()").to_vec()
 }
 
 /// CosmWasm REST smart-query observer for `xclock-heartbeat-supervisor`.
