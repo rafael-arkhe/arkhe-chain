@@ -15,9 +15,9 @@ use arkhe_agi_lean_bridge::{
     AgiTransitionMetrics,
 };
 use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
-use arkhe_cognition_sdk::EvidenceReader as ShadowEvidenceReader;
+use arkhe_cognition_sdk::EvidenceReader;
 use arkhe_core::{
-    evidence::{EvidenceEnvelope, EvidenceReader},
+    evidence::EvidenceEnvelope,
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
     Digest32,
@@ -27,9 +27,7 @@ use arkhe_kernel::{
     agi_gate::AgiAuthorizationMetrics,
     kill_switch_model::EStopState,
     wasm_verifier::{DEFAULT_WASM_FUEL, MAX_WASM_MEMORY_BYTES, PINNED_WASM_SHA256},
-    AuthorizationDecision, Capability, CapabilityChecker, CapabilityGate, ContainmentGate,
-    GateDecision, PreDispatchActuatorCommand, PreDispatchClampResult, SafetyClientError,
-    SafetyPlaneClient, SafetyPlaneStatus, SignedSafetyReceipt,
+    AuthorizationDecision, Capability, CapabilityGate, ContainmentGate,
 };
 use arkhe_learning::dream_rsi::{
     evaluate_shadow_run, evaluate_shadow_traces, host_eval_signing_message,
@@ -47,72 +45,77 @@ use arkhe_runtime::{
     Runtime,
 };
 use async_trait::async_trait;
-use ed25519_dalek::SigningKey;
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 struct MapEvidence(HashMap<Digest32, EvidenceEnvelope>);
 
 #[async_trait]
-impl EvidenceReader for MapEvidence {
+impl arkhe_core::evidence::EvidenceReader for MapEvidence {
     async fn get(&self, hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
         Ok(self.0.get(&hash).cloned())
     }
 }
 
-struct NominalSafetyPlane {
-    signing_key: SigningKey,
+struct NominalTestSafetyClient {
+    key: ed25519_dalek::SigningKey,
 }
 
-impl NominalSafetyPlane {
+impl NominalTestSafetyClient {
     fn new() -> Self {
         Self {
-            signing_key: SigningKey::from_bytes(&[0x71u8; 32]),
+            key: ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]),
         }
     }
 
-    fn sign_receipt(&self, phase: &str, subject: &str) -> SignedSafetyReceipt {
-        SignedSafetyReceipt::seal(
-            &self.signing_key,
-            1,
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            phase,
-            1_000,
-            subject,
-            0,
-            0.0,
-            true,
-            true,
-            arkhe_kernel::to_protocol_estop_state(EStopState::Nominal),
-            "NOMINAL",
-            false,
-        )
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: "0".repeat(64),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(EStopState::Nominal),
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
     }
 }
 
 #[async_trait]
-impl CapabilityChecker for NominalSafetyPlane {
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
     async fn check_capability(
         &self,
         _principal: &str,
         action: &str,
         _scope: &str,
         _now: u64,
-    ) -> GateDecision {
-        GateDecision::Allow {
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
             action: action.to_string(),
         }
     }
 }
 
 #[async_trait]
-impl SafetyPlaneClient for NominalSafetyPlane {
-    async fn fetch_status(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
-        self.fetch_status_blocking()
-    }
-
-    fn fetch_status_blocking(&self) -> Result<SafetyPlaneStatus, SafetyClientError> {
-        Ok(SafetyPlaneStatus {
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
             ok: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
@@ -121,20 +124,20 @@ impl SafetyPlaneClient for NominalSafetyPlane {
             hardware_estop_active: false,
             sto_latched: false,
             quick_stop_latched: false,
-            audit_healthy: true,
-            onchain_heartbeat_fresh: true,
             audit_events: 1,
+            audit_healthy: true,
             external_heartbeat_fresh: true,
             external_heartbeat_ttl_remaining_secs: Some(30),
+            onchain_heartbeat_fresh: true,
         })
     }
 
     async fn check_pre_dispatch_clamp(
         &self,
-        cmd: &PreDispatchActuatorCommand,
-    ) -> Result<PreDispatchClampResult, SafetyClientError> {
-        let receipt = self.sign_receipt("pre_dispatch_clamp", &cmd.joint_id);
-        Ok(PreDispatchClampResult {
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
             ok: true,
             code: "OK".into(),
             safety_state: EStopState::Nominal,
@@ -150,11 +153,11 @@ impl SafetyPlaneClient for NominalSafetyPlane {
 
     fn verify_signed_receipt(
         &self,
-        receipt: &SignedSafetyReceipt,
-    ) -> Result<(), SafetyClientError> {
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
         receipt
-            .verify(&self.signing_key.verifying_key())
-            .map_err(SafetyClientError::from)
+            .verify(&self.key.verifying_key())
+            .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
     }
 
     async fn pre_dispatch(
@@ -162,8 +165,8 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         _intent_digest: &str,
         action: &str,
         _principal: &str,
-    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
-        Ok(self.sign_receipt("pre_dispatch", action))
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
     }
 
     async fn record_post_execution(
@@ -171,8 +174,8 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         _intent_digest: &str,
         _authorization_ref: &str,
         outcome: &str,
-    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
-        Ok(self.sign_receipt("post_execution", outcome))
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
     }
 
     fn pre_dispatch_blocking(
@@ -180,8 +183,8 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         _intent_digest: &str,
         action: &str,
         _principal: &str,
-    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
-        Ok(self.sign_receipt("pre_dispatch", action))
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
     }
 
     fn record_post_execution_blocking(
@@ -189,8 +192,8 @@ impl SafetyPlaneClient for NominalSafetyPlane {
         _intent_digest: &str,
         _authorization_ref: &str,
         outcome: &str,
-    ) -> Result<SignedSafetyReceipt, SafetyClientError> {
-        Ok(self.sign_receipt("post_execution", outcome))
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
     }
 }
 
@@ -445,14 +448,14 @@ fn probe_11_host_derived_metrics_do_not_clamp_failing_signals_to_pass() {
 
 #[tokio::test]
 async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed() {
-    let mut records = HashMap::new();
+    let mut map = HashMap::new();
     let mut intent = sample_intent();
     let worker = sample_worker(&intent, Some(9_200));
     let policy = sample_policy();
 
     // Admit source evidence and analysis record, and bind ContextKind::AnalysisRecord.
     for ev_ref in &worker.evidence_refs {
-        records.insert(
+        map.insert(
             *ev_ref,
             EvidenceEnvelope {
                 record_hash: *ev_ref,
@@ -465,7 +468,7 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
         );
     }
     let worker_hash = worker.digest();
-    records.insert(
+    map.insert(
         worker_hash,
         EvidenceEnvelope {
             record_hash: worker_hash,
@@ -476,7 +479,7 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             causal_parents: worker.evidence_refs.clone(),
         },
     );
-    let store = MapEvidence(records);
+    let store = MapEvidence(map);
     intent.context.push(ContextEntry {
         kind: ContextKind::SourceReport,
         hash: worker.evidence_refs[0],
@@ -515,7 +518,7 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
             capability_gate,
             EStopState::Nominal,
         )
-        .with_safety_plane_client(Arc::new(NominalSafetyPlane::new()))
+        .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()))
         .with_telemetry_verifying_key(telemetry_signing_key.verifying_key()),
     };
     let ok_metrics = nominal_metrics();
@@ -686,7 +689,7 @@ fn probe_12_dream_rsi_rejects_forged_fields_tampered_payloads_and_safety_regress
         .to_bytes()
         .to_vec();
 
-    let reader = ShadowEvidenceReader::from_snapshot(vec![
+    let reader = EvidenceReader::from_snapshot(vec![
         EvidenceEnvelope {
             record_hash: base_case_ref,
             kind: "arkhe/shadow-case/v1".into(),

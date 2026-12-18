@@ -3,6 +3,7 @@ import { vi } from 'vitest';
 import { App } from './app';
 import { AudioPlayerBar } from './components/audio-player-bar';
 import { CalibrationView } from './components/calibration-view';
+import { CaseHero } from './components/case-hero';
 import { CUSTOM_BENCHMARK_DIALOG_TITLE_ID, CustomBenchmarkModal } from './components/custom-benchmark-modal';
 import { Header } from './components/header';
 import { MelodicContourD3 } from './components/melodic-contour-d3';
@@ -10,17 +11,7 @@ import { SCRIPT_VIEWER_DIALOG_TITLE_ID, ScriptViewerModal } from './components/s
 import { SmithWatermanView } from './components/smith-waterman-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
-
-function assertAllControlsLabeled(root: HTMLElement, expectedCount: number): void {
-  const controls = Array.from(root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select'));
-  expect(controls.length).toBe(expectedCount);
-  for (const control of controls) {
-    expect(control.id).toBeTruthy();
-    const label = root.querySelector<HTMLLabelElement>(`label[for="${control.id}"]`);
-    expect(label, `Missing <label for="${control.id}">`).toBeTruthy();
-    expect(label?.textContent?.trim().length).toBeGreaterThan(0);
-  }
-}
+import { expectLabeledFormControls } from './testing/wcag-token-contract';
 
 describe('Melodic Lab Accessibility', () => {
   beforeAll(() => {
@@ -205,7 +196,7 @@ describe('Melodic Lab Accessibility', () => {
       await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
       const fixture = TestBed.createComponent(Header);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
 
     it('labels all 8 inputs (2 MIDI file + 6 text) in CustomBenchmarkModal', async () => {
@@ -215,35 +206,35 @@ describe('Melodic Lab Accessibility', () => {
       }).compileComponents();
       const fixture = TestBed.createComponent(CustomBenchmarkModal);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 8);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 8);
     });
 
     it('labels all 4 parameter sliders in SmithWatermanView', async () => {
       await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
       const fixture = TestBed.createComponent(SmithWatermanView);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 4);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 4);
     });
 
-    it('labels both calibration sliders in CalibrationView', async () => {
+    it('labels both calibration sliders and benchmark select in CalibrationView', async () => {
       await TestBed.configureTestingModule({ imports: [CalibrationView] }).compileComponents();
       const fixture = TestBed.createComponent(CalibrationView);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 2);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 3);
     });
 
     it('labels tempo slider in AudioPlayerBar', async () => {
       await TestBed.configureTestingModule({ imports: [AudioPlayerBar] }).compileComponents();
       const fixture = TestBed.createComponent(AudioPlayerBar);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
 
     it('labels search input in YoutubeMusicExplorer', async () => {
       await TestBed.configureTestingModule({ imports: [YoutubeMusicExplorer] }).compileComponents();
       const fixture = TestBed.createComponent(YoutubeMusicExplorer);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
   });
 
@@ -481,6 +472,116 @@ describe('Melodic Lab Accessibility', () => {
       // No low-contrast slate text classes in SmithWatermanView
       const lowContrastNodes = el.querySelectorAll('.text-slate-500, .text-slate-600, .text-slate-700');
       expect(lowContrastNodes.length).toBe(0);
+    });
+  });
+
+  describe('Sequential heading hierarchy (WCAG 2.2 SC 1.3.1)', () => {
+    function assertNoSkippedHeadingLevels(root: HTMLElement, initialLevel = 0): void {
+      const headings = Array.from(root.querySelectorAll<HTMLHeadingElement>('h1, h2, h3, h4, h5, h6'));
+      let maxSeenLevel = initialLevel;
+      for (const heading of headings) {
+        const level = Number(heading.tagName.slice(1));
+        expect(
+          level,
+          `Heading <${heading.tagName.toLowerCase()}> ("${heading.textContent?.trim()}") skipped a level after h${maxSeenLevel}`,
+        ).toBeLessThanOrEqual(maxSeenLevel + 1);
+        if (level > maxSeenLevel) {
+          maxSeenLevel = level;
+        }
+      }
+    }
+
+    it('maintains sequential h1 to h2 to h3 heading hierarchy across CaseHero, tab panels, and modals', async () => {
+      await TestBed.configureTestingModule({
+        imports: [App, CaseHero, ScriptViewerModal, CustomBenchmarkModal],
+        providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+      }).compileComponents();
+
+      // CaseHero: h1 for case title, h2 for Target A & Target B cards
+      const heroFixture = TestBed.createComponent(CaseHero);
+      heroFixture.detectChanges();
+      const heroEl = heroFixture.nativeElement as HTMLElement;
+      expect(heroEl.querySelectorAll('h1').length).toBe(1);
+      expect(heroEl.querySelectorAll('h2').length).toBe(2);
+      expect(heroEl.querySelectorAll('h3').length).toBe(0);
+      assertNoSkippedHeadingLevels(heroEl);
+
+      // App tabs: calibration, cases, and youtube (custom session)
+      const appFixture = TestBed.createComponent(App);
+      appFixture.detectChanges();
+      const appEl = appFixture.nativeElement as HTMLElement;
+
+      // Calibration tab panel
+      appFixture.componentInstance.selectTab('calibration');
+      appFixture.detectChanges();
+      const calibrationPanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-calibration');
+      expect(calibrationPanel).toBeTruthy();
+      expect(calibrationPanel!.querySelector('h2')?.textContent).toContain('Pares Empíricos de Benchmark');
+      assertNoSkippedHeadingLevels(appEl);
+
+      // Cases tab panel: h2 section heading and h3 preset cards (zero h4)
+      await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
+      appFixture.componentInstance.selectTab('cases');
+      appFixture.detectChanges();
+      const casesPanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-cases');
+      expect(casesPanel).toBeTruthy();
+      expect(casesPanel!.querySelector('h2')?.textContent).toContain('Precedentes Históricos');
+      expect(casesPanel!.querySelectorAll('h3').length).toBeGreaterThan(0);
+      expect(casesPanel!.querySelectorAll('h4').length).toBe(0);
+      assertNoSkippedHeadingLevels(appEl);
+
+      // YouTube tab panel in custom session mode
+      const pipeline = appFixture.componentInstance.pipeline;
+      const customTargetA = pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Custom A',
+        artist: 'Autor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+        ],
+        bpm: 120,
+        inputMode: 'manual',
+        source: 'provided_notes',
+      });
+      const customTargetB = pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Custom B',
+        artist: 'Autor B',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 64, pitchName: 'E4', onset: 0.5, duration: 0.5 },
+        ],
+        bpm: 120,
+        inputMode: 'manual',
+        source: 'provided_notes',
+      });
+      pipeline.applyCustomTargets(customTargetA, customTargetB);
+      appFixture.componentInstance.selectTab('youtube');
+      appFixture.detectChanges();
+      const youtubePanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-youtube');
+      expect(youtubePanel).toBeTruthy();
+      expect(youtubePanel!.querySelector('h2')?.textContent).toContain('Provas oficiais do YouTube Music');
+      assertNoSkippedHeadingLevels(appEl);
+
+      // ScriptViewerModal title renders as h2 with titleId
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('def smith_waterman():\n  pass', { status: 200 }));
+      const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+      scriptFixture.detectChanges();
+      const scriptTitle = (scriptFixture.nativeElement as HTMLElement).querySelector(
+        `h2#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`,
+      );
+      expect(scriptTitle).toBeTruthy();
+      expect(scriptTitle?.textContent).toContain('arkhe_melodic_pipeline.py');
+
+      // CustomBenchmarkModal title renders as h2 with titleId
+      const customModalFixture = TestBed.createComponent(CustomBenchmarkModal);
+      customModalFixture.detectChanges();
+      const customTitle = (customModalFixture.nativeElement as HTMLElement).querySelector(
+        `h2#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`,
+      );
+      expect(customTitle).toBeTruthy();
+      expect(customTitle?.textContent).toContain('Comparador Melódico Personalizado');
     });
   });
 });

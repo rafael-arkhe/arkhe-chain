@@ -32,6 +32,10 @@ on:
         type: number
         default: 20
 
+concurrency:
+  group: reusable-foundry-ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.working_directory }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

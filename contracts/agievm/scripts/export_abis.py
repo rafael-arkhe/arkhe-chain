@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 SCHEMA_VERSION = "agievm-abi-v1"
+SEAMS_SCHEMA_VERSION = "agievm-seams-v1"
 SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
 CONTRACTS = (
@@ -36,9 +37,12 @@ CONTRACTS = (
     "PqStarkVerifierAdapter",
     "IOpenACVerifier",
     "LeanIMTPlus",
+    "ISeamS6",
+    "SeamS6AxiomaticCore",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = AGIEVM_ROOT / "src"
 ABI_DIR = AGIEVM_ROOT / "abi"
 README_PATH = AGIEVM_ROOT / "README.md"
 M4_FORK_CONFIG_PATH = AGIEVM_ROOT / "m4-fork-config.json"
@@ -52,6 +56,40 @@ FORBIDDEN_README_SUBSTRINGS = (
 )
 _HEX_ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 _ZERO_ADDRESS = "0x" + ("0" * 40)
+_REASON_CODE_CONST_RE = re.compile(
+    r'\bbytes32\s+(?:(?:internal|public|private)\s+)?constant\s+([A-Z][A-Z0-9_]*)\s*=\s*keccak256\(\s*"([^"]+)"\s*\)\s*;',
+    re.MULTILINE,
+)
+_STRUCT_ANSWER_HEADER_RE = re.compile(r"\bstruct\s+Answer\b")
+_STRUCT_FIELD_RE = re.compile(r"\b(?:bytes\d*|uint\d*|int\d*|bool|address|string)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;")
+_PREFLIGHT_FN_HEADER_RE = re.compile(r"\bfunction\s+_preflightAndExecute\s*\(")
+_IS_ACTION_ALLOWED_FN_HEADER_RE = re.compile(r"\bfunction\s+isActionAllowed\s*\(")
+_NON_DECISION_PREFIXES = ("PROOF_SCHEME_", "SCHEME_")
+_ACTION_GATE_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("verify_identity_g0", re.compile(r"\b_verifyIdentityG0\s*\(")),
+    ("safety_plane_evaluate_action", re.compile(r"\bsafetyPlane\.evaluateAction\s*\(")),
+    ("verify_signature", re.compile(r"\b_verifySignature\s*\(")),
+    ("verify_attested_trust", re.compile(r"\b_verifyAttestedTrust\s*\(")),
+    ("monotonic_nonce", re.compile(r"\breq\.nonce\s*<=\s*lastNonce\s*\[")),
+    ("capabilities_and_skill_pin", re.compile(r"\b_verifyAegisSkill\s*\(")),
+    ("model_registry_and_proof_scheme", re.compile(r"\bmodelRegistry\.resolve\s*\(")),
+    ("verify_seam_s7", re.compile(r"\b_verifySeamS7\s*\(")),
+    ("safety_plane_consume_action_budget", re.compile(r"\bsafetyPlane\.consumeActionBudget\s*\(")),
+    ("consume_identity_g0", re.compile(r"\b_consumeIdentityG0\s*\(")),
+    ("chat_model_chat", re.compile(r"\bIChatModel\s*\([^)]*\)\.chat\s*\(")),
+)
+_SAFETY_PLANE_CHECK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("permanent_safety_veto", re.compile(r"\bpermanentSafetyVeto\s*\[")),
+    ("circuit_breaker", re.compile(r"\bcircuitBreakerTripped\b")),
+    ("proposal_hold", re.compile(r"\bProposalHoldState\.HELD\b")),
+    ("heartbeat_fresh", re.compile(r"!\s*isHeartbeatFresh\s*\(")),
+    ("vetoed_proposal_or_paused_model", re.compile(r"\bvetoedProposal\s*\[")),
+    ("policy_version_active", re.compile(r"\bpolicyRegistry\.isPolicyVersionActive\s*\(")),
+    ("policy_model_match", re.compile(r"\brecord\.modelId\s*!=\s*modelId\b")),
+    ("require_registered_claim", re.compile(r"\brequireRegisteredClaim\b")),
+    ("allowed_models", re.compile(r"!\s*allowedModels\s*\[")),
+    ("action_budget_window", re.compile(r"\bwindowActionCount\s*\[")),
+)
 _MASK64 = (1 << 64) - 1
 _KECCAK_RC = (
     0x0000000000000001,
@@ -253,6 +291,190 @@ def update_readme_abi_block(readme_text: str, manifest_contracts: dict[str, dict
     return readme_text[:start_idx] + table_block + readme_text[end_idx:]
 
 
+def strip_solidity_comments(source: str) -> str:
+    """Remove comentários Solidity (`//` e `/* ... */`) preservando literais de string."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    in_string = False
+
+    while i < n:
+        if in_string:
+            if source[i] == "\\" and i + 1 < n:
+                out.append(source[i : i + 2])
+                i += 2
+                continue
+            if source[i] == '"':
+                in_string = False
+            out.append(source[i])
+            i += 1
+            continue
+
+        if source[i : i + 2] == "//":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        if source[i : i + 2] == "/*":
+            i += 2
+            while i + 1 < n and source[i : i + 2] != "*/":
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+
+        if source[i] == '"':
+            in_string = True
+            out.append(source[i])
+            i += 1
+            continue
+
+        out.append(source[i])
+        i += 1
+
+    return "".join(out)
+
+
+def extract_solidity_block(source: str, header_re: re.Pattern[str], label: str) -> str:
+    """Extrai o corpo delimitado por chaves `{ ... }` da primeira declaração que casar `header_re`."""
+    cleaned = strip_solidity_comments(source)
+    match = header_re.search(cleaned)
+    if not match:
+        raise ValueError(f"declaração Solidity ausente para {label}")
+    brace_start = cleaned.find("{", match.end())
+    if brace_start == -1:
+        raise ValueError(f"bloco `{{ ... }}` não encontrado para {label}")
+    depth = 0
+    in_string = False
+    i = brace_start
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return cleaned[brace_start + 1 : i]
+        i += 1
+    raise ValueError(f"bloco `{{ ... }}` não fechado para {label}")
+
+
+def extract_reason_codes(source: str) -> list[str]:
+    """Extrai os códigos canônicos de decisão de `ReasonCodes.sol` (excluindo esquemas de prova/assinatura)."""
+    cleaned = strip_solidity_comments(source)
+    codes: list[str] = []
+    seen: set[str] = set()
+    for match in _REASON_CODE_CONST_RE.finditer(cleaned):
+        name, literal = match.group(1), match.group(2)
+        if name.startswith(_NON_DECISION_PREFIXES):
+            continue
+        if name != literal:
+            raise ValueError(
+                f"constante `{name}` em ReasonCodes.sol diverge do literal keccak256(`{literal}`)"
+            )
+        if name in seen:
+            raise ValueError(f"constante duplicada em ReasonCodes.sol: `{name}`")
+        seen.add(name)
+        codes.append(name)
+    if not codes:
+        raise ValueError("nenhum código de decisão extraído de ReasonCodes.sol")
+    return codes
+
+
+def extract_answer_fields(source: str) -> list[str]:
+    """Extrai a lista ordenada de campos de `IChatModel.Answer`."""
+    body = extract_solidity_block(source, _STRUCT_ANSWER_HEADER_RE, "IChatModel.Answer")
+    fields = _STRUCT_FIELD_RE.findall(body)
+    if not fields:
+        raise ValueError("nenhum campo extraído de struct Answer em IChatModel.sol")
+    return fields
+
+
+def extract_ordered_steps(
+    body: str, patterns: tuple[tuple[str, re.Pattern[str]], ...], label: str
+) -> list[str]:
+    """Retorna os identificadores de etapas encontrados em `body` na ordem exata de aparição."""
+    located: list[tuple[int, str]] = []
+    for step_id, pattern in patterns:
+        match = pattern.search(body)
+        if match is not None:
+            located.append((match.start(), step_id))
+    located.sort(key=lambda item: item[0])
+    steps = [step_id for _, step_id in located]
+    if not steps:
+        raise ValueError(f"nenhuma etapa extraída de {label}")
+    return steps
+
+
+def build_seams_manifest(src_dir: Path = SRC_DIR) -> dict:
+    """Constrói o manifesto canônico de seams AGIEVM diretamente das fontes Solidity."""
+    source_files = (
+        ("ActionGate.sol", src_dir / "ActionGate.sol"),
+        ("IChatModel.sol", src_dir / "IChatModel.sol"),
+        ("ReasonCodes.sol", src_dir / "ReasonCodes.sol"),
+        ("SafetyPlane.sol", src_dir / "SafetyPlane.sol"),
+    )
+    texts: dict[str, str] = {}
+    sources_meta: dict[str, dict[str, str]] = {}
+    for filename, path in source_files:
+        if not path.is_file():
+            raise FileNotFoundError(f"fonte Solidity obrigatória ausente: {path}")
+        raw_bytes = path.read_bytes()
+        texts[filename] = raw_bytes.decode("utf-8")
+        sources_meta[filename] = {
+            "path": f"contracts/agievm/src/{filename}",
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+
+    reason_codes = extract_reason_codes(texts["ReasonCodes.sol"])
+    answer_fields = extract_answer_fields(texts["IChatModel.sol"])
+    preflight_body = extract_solidity_block(
+        texts["ActionGate.sol"],
+        _PREFLIGHT_FN_HEADER_RE,
+        "ActionGate._preflightAndExecute",
+    )
+    action_gate_steps = extract_ordered_steps(
+        preflight_body,
+        _ACTION_GATE_STEP_PATTERNS,
+        "ActionGate._preflightAndExecute",
+    )
+    safety_body = extract_solidity_block(
+        texts["SafetyPlane.sol"],
+        _IS_ACTION_ALLOWED_FN_HEADER_RE,
+        "SafetyPlane.isActionAllowed",
+    )
+    safety_plane_checks = extract_ordered_steps(
+        safety_body,
+        _SAFETY_PLANE_CHECK_PATTERNS,
+        "SafetyPlane.isActionAllowed",
+    )
+
+    seams_body = {
+        "schema_version": SEAMS_SCHEMA_VERSION,
+        "sources": sources_meta,
+        "reason_codes": reason_codes,
+        "answer_fields": answer_fields,
+        "action_gate_steps": action_gate_steps,
+        "safety_plane_checks": safety_plane_checks,
+    }
+    seams_sha256 = hashlib.sha256(
+        json.dumps(seams_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return {**seams_body, "seams_sha256": seams_sha256}
+
+
 def render_all() -> tuple[dict[Path, str], dict[str, dict[str, str]]]:
     """Gera todos os arquivos JSON determinísticos em memória."""
     outputs: dict[Path, str] = {}
@@ -274,6 +496,7 @@ def render_all() -> tuple[dict[Path, str], dict[str, dict[str, str]]]:
         "solc_version": SOLC_VERSION,
         "evm_version": EVM_VERSION,
         "contracts": manifest_contracts,
+        "seams": build_seams_manifest(),
     }
     outputs[ABI_DIR / "manifest.json"] = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     return outputs, manifest_contracts

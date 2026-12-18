@@ -1,5 +1,5 @@
 'use client';
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -15,9 +15,20 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { api, ApiError, signLocally } from '@/lib/client';
-import type { User, Document } from '@/lib/types';
+import {
+  clearLocalDraft,
+  clearStaleDocumentDrafts,
+  DRAFT_AUTOSAVE_DEBOUNCE_MS,
+  formatDraftSavedTime,
+  isDraftDirty,
+  readLocalDraft,
+  writeLocalDraft,
+} from '@/lib/document-drafts';
+import { computeRevisionDiff } from '@/lib/revision-diff.mjs';
+import type { User, Document, DraftStorageScope, LocalDocumentDraft } from '@/lib/types';
 import { stateNames } from '@/lib/types';
 import { PageTitle, Badge, Digest, Notice, LoadingCards } from './ui';
+import { RevisionComparator } from './revision-comparator';
 
 type DecisionTab = 'approve' | 'request_changes';
 
@@ -29,6 +40,7 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
   const [success, setSuccess] = useState('');
   const [decisionTab, setDecisionTab] = useState<DecisionTab>('approve');
   const [reason, setReason] = useState('');
+  const [viewModeChoice, setViewModeChoice] = useState<{ key: string; mode: 'diff' | 'full' } | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const doc = useQuery({ queryKey: ['document', id], queryFn: () => api<Document>('documents/' + id) });
@@ -101,6 +113,26 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
       ? [...d.signatures].reverse().find(sig => sig.action === 'request_changes')
       : null;
   const latestArchivedCycle = history.length > 0 ? history[history.length - 1] : null;
+  const hasArchivedSnapshot = Boolean(latestArchivedCycle?.snapshot);
+  const shouldDefaultToDiff =
+    hasArchivedSnapshot &&
+    (u?.role === 'reviewer' || u?.role === 'owner') &&
+    (d.state === 'review' || d.state === 'reviewed');
+  const viewModeKey = `${d.id}:${d.revision}:${d.state}`;
+  const activeViewMode: 'diff' | 'full' = hasArchivedSnapshot
+    ? viewModeChoice?.key === viewModeKey
+      ? viewModeChoice.mode
+      : shouldDefaultToDiff
+        ? 'diff'
+        : 'full'
+    : 'full';
+  const revisionDiff = latestArchivedCycle?.snapshot
+    ? computeRevisionDiff(latestArchivedCycle.snapshot, {
+        title: d.title,
+        department: d.department,
+        body: d.body,
+      })
+    : null;
   const canEdit = (d.state === 'draft' || d.state === 'changes_requested') && u?.id === d.authorId && !receipt;
 
   const hasSubmit = d.signatures.some(sig => sig.action === 'submit');
@@ -255,7 +287,149 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
           <p className="paper-subtitle">
             Versão {d.revision} · Autoria: {d.authorId} · {stateNames[d.state] || d.state}
           </p>
-          <div className="document-body">{d.body}</div>
+
+          {hasArchivedSnapshot && latestArchivedCycle ? (
+            <div className="revision-diff-toolbar" role="group" aria-label="Modo de visualização do documento">
+              <button
+                type="button"
+                className={activeViewMode === 'diff' ? 'revision-diff-toggle is-active' : 'revision-diff-toggle'}
+                aria-pressed={activeViewMode === 'diff'}
+                onClick={() => setViewModeChoice({ key: viewModeKey, mode: 'diff' })}
+              >
+                Alterações da revisão
+              </button>
+              <button
+                type="button"
+                className={activeViewMode === 'full' ? 'revision-diff-toggle is-active' : 'revision-diff-toggle'}
+                aria-pressed={activeViewMode === 'full'}
+                onClick={() => setViewModeChoice({ key: viewModeKey, mode: 'full' })}
+              >
+                Documento completo
+              </button>
+            </div>
+          ) : latestArchivedCycle ? (
+            <p className="revision-diff-legacy-notice" role="note">
+              Texto anterior indisponível para o ciclo arquivado v{latestArchivedCycle.revision}; exibindo o documento
+              completo.
+            </p>
+          ) : null}
+
+          {activeViewMode === 'diff' && revisionDiff && latestArchivedCycle ? (
+            <section className="panel revision-diff-panel" aria-label="Alterações da revisão">
+              <div className="revision-diff-header">
+                <strong>
+                  Comparando revisão v{d.revision} com o ciclo arquivado v{latestArchivedCycle.revision}
+                </strong>
+                <div className="revision-diff-stats">
+                  <span className="revision-diff-stat is-added">+{revisionDiff.addedCount}</span>
+                  <span className="revision-diff-stat is-removed">-{revisionDiff.removedCount}</span>
+                  {revisionDiff.granularity === 'paragraph' ? (
+                    <span className="revision-diff-granularity">Comparação por parágrafos</span>
+                  ) : null}
+                </div>
+              </div>
+
+              {revisionDiff.titleChanged || revisionDiff.departmentChanged ? (
+                <div className="revision-diff-meta" aria-label="Alterações de metadados">
+                  {revisionDiff.titleChanged ? (
+                    <div className="revision-diff-meta-group">
+                      <span className="revision-diff-meta-label">Título</span>
+                      <div className="revision-diff-line is-removed">
+                        <span className="revision-diff-prefix" aria-hidden="true">
+                          -
+                        </span>
+                        <span className="revision-diff-text">
+                          <span className="sr-only">Removido: </span>
+                          {revisionDiff.previousTitle}
+                        </span>
+                      </div>
+                      <div className="revision-diff-line is-added">
+                        <span className="revision-diff-prefix" aria-hidden="true">
+                          +
+                        </span>
+                        <span className="revision-diff-text">
+                          <span className="sr-only">Adicionado: </span>
+                          {revisionDiff.currentTitle}
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+                  {revisionDiff.departmentChanged ? (
+                    <div className="revision-diff-meta-group">
+                      <span className="revision-diff-meta-label">Departamento</span>
+                      <div className="revision-diff-line is-removed">
+                        <span className="revision-diff-prefix" aria-hidden="true">
+                          -
+                        </span>
+                        <span className="revision-diff-text">
+                          <span className="sr-only">Removido: </span>
+                          {revisionDiff.previousDepartment}
+                        </span>
+                      </div>
+                      <div className="revision-diff-line is-added">
+                        <span className="revision-diff-prefix" aria-hidden="true">
+                          +
+                        </span>
+                        <span className="revision-diff-text">
+                          <span className="sr-only">Adicionado: </span>
+                          {revisionDiff.currentDepartment}
+                        </span>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {revisionDiff.hunks.length > 0 ? (
+                <div className="revision-diff-hunks" role="region" aria-label="Diff unificado do corpo">
+                  {revisionDiff.hunks.map((hunk, hunkIndex) => (
+                    <div key={`${hunk.oldStart}-${hunk.newStart}-${hunkIndex}`} className="revision-diff-hunk">
+                      <div className="revision-diff-hunk-header">
+                        @@ -{hunk.oldStart},{hunk.oldCount} +{hunk.newStart},{hunk.newCount} @@
+                      </div>
+                      <div className="revision-diff-lines">
+                        {hunk.lines.map((line, lineIndex) => {
+                          const prefix = line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' ';
+                          const srLabel =
+                            line.type === 'added'
+                              ? 'Linha adicionada: '
+                              : line.type === 'removed'
+                                ? 'Linha removida: '
+                                : 'Linha mantida: ';
+                          return (
+                            <div
+                              key={`${hunkIndex}-${lineIndex}`}
+                              className={`revision-diff-line is-${line.type}`}
+                            >
+                              <span className="revision-diff-num" aria-hidden="true">
+                                {line.oldLine ?? ''}
+                              </span>
+                              <span className="revision-diff-num" aria-hidden="true">
+                                {line.newLine ?? ''}
+                              </span>
+                              <span className="revision-diff-prefix" aria-hidden="true">
+                                {prefix}
+                              </span>
+                              <span className="revision-diff-text">
+                                <span className="sr-only">{srLabel}</span>
+                                {line.text || ' '}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="revision-diff-empty">
+                  Nenhuma alteração no corpo do documento em relação ao ciclo arquivado v{latestArchivedCycle.revision}.
+                </p>
+              )}
+            </section>
+          ) : (
+            <div className="document-body">{d.body}</div>
+          )}
           <div className="paper-footer">
             Identidade de conteúdo BLAKE3 · <span className="mono">{d.digest}</span>
           </div>
@@ -637,46 +811,208 @@ export function DocumentDetail({ id, receipt = false }: { id: string; receipt?: 
         </aside>
       </div>
 
+      {history.length > 0 ? <RevisionComparator document={d} /> : null}
+
       {canEdit ? (
-        <details className="panel edit-section" open={d.state === 'changes_requested'}>
-          <summary>
-            {d.state === 'changes_requested' ? 'Corrigir documento e salvar nova revisão' : 'Editar rascunho'}
-          </summary>
-          <form
-            key={`${d.revision}-${d.state}`}
-            onSubmit={event => {
-              event.preventDefault();
-              const form = new FormData(event.currentTarget);
-              void operation(async () => {
-                await api(`documents/${id}`, { ...Object.fromEntries(form), revision: d.revision }, 'PUT');
-                setSuccess(
-                  d.state === 'changes_requested'
-                    ? 'Nova revisão salva. O ciclo anterior foi arquivado e o documento voltou a rascunho.'
-                    : 'Nova revisão salva.',
-                );
-              });
-            }}
-          >
-            <label>
-              Título
-              <input name="title" defaultValue={d.title} maxLength={180} required />
-            </label>
-            <label>
-              Departamento
-              <input name="department" defaultValue={d.department} maxLength={80} required />
-            </label>
-            <label>
-              Conteúdo
-              <textarea name="body" defaultValue={d.body} rows={12} maxLength={50000} required />
-            </label>
-            <button className="button" disabled={busy}>
-              <Save size={17} />
-              {d.state === 'changes_requested' ? 'Salvar revisão e retornar ao rascunho' : 'Salvar revisão'}
-            </button>
-          </form>
-        </details>
+        <InlineDraftEditor
+          key={`${d.id}-${d.revision}-${d.state}`}
+          doc={d}
+          busy={busy}
+          onSave={async payload => {
+            await operation(async () => {
+              await api(`documents/${id}`, payload, 'PUT');
+              clearLocalDraft({ kind: 'document', documentId: id, revision: d.revision });
+              setSuccess(
+                d.state === 'changes_requested'
+                  ? 'Nova revisão salva. O ciclo anterior foi arquivado e o documento voltou a rascunho.'
+                  : 'Nova revisão salva.',
+              );
+            });
+          }}
+        />
       ) : null}
     </>
+  );
+}
+
+function InlineDraftEditor({
+  doc,
+  busy,
+  onSave,
+}: {
+  doc: Document;
+  busy: boolean;
+  onSave: (payload: { title: string; department: string; body: string; revision: number }) => Promise<void>;
+}) {
+  const scope = useMemo<DraftStorageScope>(
+    () => ({ kind: 'document', documentId: doc.id, revision: doc.revision }),
+    [doc.id, doc.revision],
+  );
+  const serverBaseline = useMemo(
+    () => ({ title: doc.title, department: doc.department, body: doc.body }),
+    [doc.title, doc.department, doc.body],
+  );
+
+  const [title, setTitle] = useState(doc.title);
+  const [department, setDepartment] = useState(doc.department);
+  const [body, setBody] = useState(doc.body);
+  const [open, setOpen] = useState(doc.state === 'changes_requested');
+  const [hydrated, setHydrated] = useState(false);
+  const [recoveredDraft, setRecoveredDraft] = useState<LocalDocumentDraft | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+
+  const dirty = isDraftDirty({ title, department, body }, serverBaseline);
+
+  useEffect(() => {
+    clearStaleDocumentDrafts(doc.id, doc.revision);
+    const saved = readLocalDraft(scope);
+    if (saved && isDraftDirty(saved, serverBaseline)) {
+      setTitle(saved.title);
+      setDepartment(saved.department);
+      setBody(saved.body);
+      setRecoveredDraft(saved);
+      setLastSavedAt(saved.updatedAt);
+      setOpen(true);
+    }
+    setHydrated(true);
+  }, [doc.id, doc.revision, scope, serverBaseline]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(() => {
+      if (isDraftDirty({ title, department, body }, serverBaseline)) {
+        const written = writeLocalDraft(scope, { title, department, body });
+        if (written) setLastSavedAt(written.updatedAt);
+      } else {
+        clearLocalDraft(scope);
+        setLastSavedAt(null);
+      }
+    }, DRAFT_AUTOSAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [hydrated, title, department, body, scope, serverBaseline]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [dirty]);
+
+  function handleRestoreDraft() {
+    const latest = readLocalDraft(scope) ?? recoveredDraft;
+    if (!latest) return;
+    setTitle(latest.title);
+    setDepartment(latest.department);
+    setBody(latest.body);
+    setLastSavedAt(latest.updatedAt);
+  }
+
+  function handleDiscardDraft() {
+    clearLocalDraft(scope);
+    setTitle(doc.title);
+    setDepartment(doc.department);
+    setBody(doc.body);
+    setRecoveredDraft(null);
+    setLastSavedAt(null);
+  }
+
+  const savedTimeLabel = lastSavedAt ? formatDraftSavedTime(lastSavedAt) : '';
+  const recoveredTimeLabel = recoveredDraft ? formatDraftSavedTime(recoveredDraft.updatedAt) : '';
+
+  return (
+    <details
+      className="panel edit-section"
+      open={open}
+      onToggle={event => setOpen(event.currentTarget.open)}
+    >
+      <summary>
+        {doc.state === 'changes_requested' ? 'Corrigir documento e salvar nova revisão' : 'Editar rascunho'}
+      </summary>
+      {recoveredDraft ? (
+        <Notice>
+          <div className="draft-notice-row">
+            <span>
+              Rascunho local da revisão {doc.revision} recuperado
+              {recoveredTimeLabel ? ` (salvo às ${recoveredTimeLabel})` : ''}.
+            </span>
+            <span className="draft-recovery-actions">
+              <button
+                type="button"
+                className="draft-link-action restore"
+                onClick={handleRestoreDraft}
+                disabled={busy}
+              >
+                Restaurar rascunho
+              </button>
+              <button
+                type="button"
+                className="draft-link-action"
+                onClick={handleDiscardDraft}
+                disabled={busy}
+              >
+                Descartar rascunho
+              </button>
+            </span>
+          </div>
+        </Notice>
+      ) : null}
+      <form
+        onSubmit={event => {
+          event.preventDefault();
+          void onSave({ title, department, body, revision: doc.revision });
+        }}
+      >
+        <label>
+          Título
+          <input
+            name="title"
+            value={title}
+            onChange={event => setTitle(event.target.value)}
+            maxLength={180}
+            required
+            disabled={busy}
+          />
+        </label>
+        <label>
+          Departamento
+          <input
+            name="department"
+            value={department}
+            onChange={event => setDepartment(event.target.value)}
+            maxLength={80}
+            required
+            disabled={busy}
+          />
+        </label>
+        <label>
+          Conteúdo
+          <textarea
+            name="body"
+            value={body}
+            onChange={event => setBody(event.target.value)}
+            rows={12}
+            maxLength={50000}
+            required
+            disabled={busy}
+          />
+          <span className="field-help">
+            <span>
+              {savedTimeLabel
+                ? `Texto simples · Rascunho salvo localmente às ${savedTimeLabel}`
+                : 'Texto simples · alterações locais salvas automaticamente'}
+            </span>
+            <span>{body.length.toLocaleString('pt-BR')} / 50.000</span>
+          </span>
+        </label>
+        <button className="button" disabled={busy}>
+          <Save size={17} />
+          {doc.state === 'changes_requested' ? 'Salvar revisão e retornar ao rascunho' : 'Salvar revisão'}
+        </button>
+      </form>
+    </details>
   );
 }
 

@@ -1183,15 +1183,22 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower 0.5.3",
  "tracing",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]
@@ -1722,6 +1729,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2285,9 +2294,11 @@ dependencies = [
 name = "arkhe-p2p-guard"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "libp2p-connection-limits",
  "libp2p-identity",
+ "lru",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -2850,6 +2861,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2912,13 +2924,10 @@ dependencies = [
  "arkhe-core",
  "arkhe-spdx-eval",
  "arkhe-verify-core",
- "ed25519-dalek",
- "hex",
  "postcard",
  "risc0-binfmt",
  "risc0-zkos-v1compat",
  "risc0-zkvm",
- "serde_json",
  "subtle",
 ]
 
@@ -3198,8 +3207,6 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
- "risc0-binfmt",
- "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",
@@ -3289,45 +3296,6 @@ dependencies = [
  "sha3 0.10.8",
  "sqlx",
  "tokio",
-]
-
-[[package]]
-name = "arkhe-zkvm-guest"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ciborium",
- "ed25519-dalek",
- "fips204",
- "getrandom 0.2.17",
- "risc0-zkvm",
- "serde",
- "sp1-zkvm",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "arkhe-zkvm-prover"
-version = "0.1.0"
-dependencies = [
- "arkhe-afir",
- "arkhe-crypto",
- "arkhe-hyperspace-sdk",
- "arkhe-zkvm-guest",
- "ciborium",
- "ed25519-dalek",
- "fips204",
- "hex",
- "reqwest 0.12.28",
- "risc0-binfmt",
- "risc0-zkos-v1compat",
- "risc0-zkvm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7799,13 +7767,13 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
  "ed25519-dalek",
  "hex",
  "opentelemetry",
  "rand 0.8.8",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8408,7 +8376,6 @@ dependencies = [
  "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek",
  "hex",
@@ -10807,6 +10774,7 @@ dependencies = [
 name = "omninode-service"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "arkhe-afir",
  "arkhe-ann-spec",
  "arkhe-consensus-core",
@@ -10822,7 +10790,6 @@ dependencies = [
  "arkhe-spice",
  "arkhe-tee",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek",
  "futures",
@@ -15344,23 +15311,6 @@ dependencies = [
  "sha2 0.10.9",
  "substrate-bn-succinct",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sp1-zkvm"
-version = "5.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
-dependencies = [
- "cfg-if",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "lazy_static",
- "libm",
- "rand 0.8.8",
- "sha2 0.10.9",
- "sp1-lib",
- "sp1-primitives",
 ]
 
 [[package]]

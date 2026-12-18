@@ -58,8 +58,8 @@ pub fn package_license_zk(
     }))
 }
 
-/// Empacota um recibo TEE SPDX (Intel TDX DCAP) em `ProofCarryingOutput` sem expor bytes brutos
-/// de `spdx_json` ou do artefato.
+/// Empacota um recibo TEE SPDX (Intel TDX DCAP) em `ProofCarryingOutput` sem
+/// expor bytes brutos de `spdx_json` ou do artefato.
 pub fn package_license_tee(
     receipt: TeeSpdxReceipt,
     spec: &LicensePolicy,

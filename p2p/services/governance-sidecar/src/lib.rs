@@ -3,6 +3,7 @@ pub mod gate;
 pub mod ipc;
 pub mod lease;
 pub mod ledger;
+pub mod ledger_store;
 pub mod policy;
 pub mod promotion;
 pub mod prover;
@@ -29,7 +30,11 @@ pub use lease::{
     HumanQuorumSignature, LeaseError, SidecarVerifier, GATE_LEASE_DOMAIN, HUMAN_QUORUM_CERT_DOMAIN,
     HUMAN_QUORUM_SIG_DOMAIN,
 };
-pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
+pub use ledger::{
+    AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest, LedgerError,
+    LedgerHeadSnapshot, LedgerHealthSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
+};
+pub use ledger_store::SqliteWalAuditLedgerStore;
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,

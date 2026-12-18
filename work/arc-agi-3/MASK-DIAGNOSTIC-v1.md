@@ -1,100 +1,50 @@
-# User-script adaptation: grouped offline mask diagnostic
+# Adaptação de script de usuário: diagnóstico offline agrupado de máscaras
 
-`mask_diagnostic.py` adapts the supplied script; the original is retained under
-`references/user-mask-diagnostic/` with its SHA-256 and was not executed. This
-diagnostic does not change the live agent, gate or Kaggle notebook.
+`mask_diagnostic.py` adapta o script fornecido; o original é mantido em `references/user-mask-diagnostic/` com seu SHA-256 e não foi executado. Este diagnóstico não altera o agente ativo, o portão nem o notebook Kaggle.
 
-## Corrected contracts
+## Contratos corrigidos
 
-- Input frames must be 64x64 integer arrays in [0,255]. Invalid values/shapes are
-  rejected before uint8 conversion, rather than silently wrapping or truncating.
-- Actions are canonical JSON keys, including click coordinates. Dictionary
-  actions no longer fail as unhashable or collapse distinct clicks.
-- Legacy pre-action rows create a transition only for consecutive t values
-  within the same episode/level. Duplicate t values are rejected. Gaps and last
-  rows without successors are counted. Legacy data cannot reconstruct omitted
-  cross-level terminal transitions.
-- The archive adapter uses each stored explicit before/after pair, preserving
-  actual outcomes and visible state/level/available-action metadata. RESET is
-  excluded only when explicitly marked; generic action 0 in the synthetic test
-  is a legitimate movement, not an assumed ARC reset.
-- Episode splits keep whole episodes disjoint. Level splits hold out level
-  ordinals across all episodes, rather than episode/level instances. Such splits
-  may share episodes and are not independent episode tests. Cross-level boundary
-  transitions are excluded in level mode so a training target cannot import a
-  held-out level. Insufficient split units are reported explicitly.
-- Variance masks use only training transitions and a streaming change counter.
-  Thresholds .01/.05/.1/.5 are declared before evaluation, with no automatic
-  holdout-based selection. Completely erased masks are flagged as degenerate.
-- Observed projected conflicts are partitioned by the same raw source AND action.
-  Conflict on action A does not contaminate action B. The report distinguishes
-  within-raw-pair conflicts from disagreements only across merged raw sources;
-  neither label proves physical stochasticity or semantic equivalence.
-- Both unique-target lookup (abstains on conflicts) and empirical-mode lookup
-  are reported. Mode ties use a declared deterministic hash order, not confidence.
-  All prediction ratios have query/issued/correct/unseen counts. Retained-target
-  success and full-target success remain separate. Logical fragmentation stays
-  undefined without independent labels.
+- Os quadros de entrada devem ser matrizes inteiras 64x64 no intervalo [0,255]. Valores ou formatos inválidos são rejeitados antes da conversão para uint8, em vez de sofrerem overflow silencioso ou truncamento.
+- As ações são chaves JSON canônicas, incluindo coordenadas de clique. Ações em formato de dicionário não falham mais por não serem hasheáveis nem colapsam cliques distintos.
+- Linhas legadas pré-ação criam uma transição apenas para valores consecutivos de `t` dentro do mesmo episódio/nível. Valores duplicados de `t` são rejeitados. Lacunas e últimas linhas sem sucessores são contabilizadas. Dados legados não conseguem reconstruir transições terminais entre níveis que foram omitidas.
+- O adaptador de arquivo histórico utiliza cada par explícito antes/depois armazenado, preservando resultados reais e metadados visíveis de estado/nível/ações disponíveis. `RESET` é excluído apenas quando explicitamente marcado; a ação genérica 0 no teste sintético é um movimento legítimo, não um reset ARC presumido.
+- Divisões por episódio mantêm episódios inteiros disjuntos. Divisões por nível reservam ordinais de nível em todos os episódios, em vez de instâncias episódio/nível. Tais divisões podem compartilhar episódios e não constituem testes independentes de episódios. Transições de fronteira entre níveis são excluídas no modo nível para que um alvo de treinamento não importe um nível reservado. Unidades insuficientes para divisão são reportadas explicitamente.
+- Máscaras de variância utilizam apenas transições de treinamento e um contador incremental de mudanças. Os limiares .01/.05/.1/.5 são declarados antes da avaliação, sem seleção automática baseada em *holdout*. Máscaras completamente apagadas são sinalizadas como degeneradas.
+- Conflitos projetados observados são particionados pelo mesmo par de origem bruta E ação. Conflito na ação A não contamina a ação B. O relatório distingue conflitos dentro do mesmo par bruto de discordâncias ocorridas apenas entre origens brutas mescladas; nenhum dos rótulos prova estocasticidade física ou equivalência semântica.
+- Tanto a consulta por alvo único (que se abstém em conflitos) quanto a consulta por moda empírica são reportadas. Empates de moda usam uma ordem determinística de hash declarada, não confiança. Todas as razões de previsão trazem contagens de consultas/emitidas/corretas/nunca vistas. Sucesso em alvo retido e sucesso em alvo completo permanecem separados. A fragmentação lógica permanece indefinida sem rótulos independentes.
 
-## Synthetic control
+## Controle sintético
 
-Two episodes contain the same known sprite-motion mechanism and a changing top
-row with different HUD color between episodes. Splitting by episode gives 177
-training and 177 test transitions. Raw lookup has zero test coverage; border-2
-lookup predicts all 177 retained targets correctly. Full-frame correct coverage
-on unseen pairs is zero. These assertions are executed by `--selftest`.
+Dois episódios contêm o mesmo mecanismo conhecido de movimento de sprite e uma linha superior variável com cor de HUD diferente entre os episódios. A divisão por episódio gera 177 transições de treinamento e 177 de teste. A consulta bruta tem cobertura zero no teste; a consulta border-2 prevê corretamente todos os 177 alvos retidos. A cobertura correta de quadro completo em pares nunca vistos é zero. Essas asserções são executadas por `--selftest`.
 
-The variance-.1 mask deletes the six positions occupied by the moving sprite
-across three levels while retaining the low-frequency moving HUD indicator.
-Thus change frequency alone is not an oracle identifying UI. The variance-.5
-mask removes no cells in this fixture. No automatic mask promotion follows.
+A máscara `variance-.1` remove as seis posições ocupadas pelo sprite em movimento ao longo de três níveis, mantendo o indicador móvel de HUD de baixa frequência. Assim, frequência de mudança por si só não é um oráculo para identificar UI. A máscara `variance-.5` não remove células nesta fixture. Nenhuma promoção automática de máscara decorre disso.
 
-## Real archive: episode split
+## Arquivo real: divisão por episódio
 
-Input is the existing five-seed, 200-action archive: 4000 rows, 40 marked resets
-excluded, 3960 explicit observed transitions. Per policy/game, seeds 0/1 are
-training episodes and seeds 2/3/4 are test episodes. This is retrospective public
-development validation, not a new randomized experiment or private evaluation.
+A entrada é o arquivo existente de cinco sementes e 200 ações: 4000 linhas, 40 resets marcados excluídos, 3960 transições explícitas observadas. Por política/jogo, as sementes 0/1 são episódios de treinamento e as sementes 2/3/4 são episódios de teste. Trata-se de validação retrospectiva de desenvolvimento público, não de um novo experimento randomizado nem de avaliação privada.
 
-| Game/policy | Test queries | Correct retained: no mask | Correct retained: border-2 |
+| Jogo/política | Consultas de teste | Corretas retidas: sem máscara | Corretas retidas: border-2 |
 |---|---:|---:|---:|
 | ls20 frontier | 597 | 36 | 36 |
 | ls20 random | 597 | 40 | 40 |
 | vc33 frontier | 591 | 30 | 305 |
 | vc33 random | 591 | 22 | 283 |
 
-For unseen raw pairs, border-2 gives 277/561 correct retained targets for frontier
-vc33 and 263/569 for random vc33. Correct full targets are only 2/561 and 2/569.
-There are respectively 5 and 4 conflicting training pairs only across distinct
-raw sources, and zero within the same observed raw source/action in these data.
-These results scope the useful projection; they do not establish a sufficient
-world state, policy advantage or a causal reason for the ls20 result.
+Para pares brutos nunca vistos, border-2 produz 277/561 alvos retidos corretos para frontier vc33 e 263/569 para random vc33. Os alvos completos corretos são apenas 2/561 e 2/569. Há respectivamente 5 e 4 pares de treinamento conflitantes apenas entre origens brutas distintas, e zero dentro da mesma origem bruta/ação observada nesses dados. Esses resultados delimitam a projeção útil; eles não estabelecem um estado de mundo suficiente, vantagem de política nem uma razão causal para o resultado em ls20.
 
-## Level split and provenance
+## Divisão por nível e proveniência
 
-The level-mode report is partial: ls20 has only one observed level and cannot
-supply a held-out level. vc33 can supply a split, with boundary transitions
-excluded and shared episode identities disclosed. A partial/invalid split now
-produces nonzero exit status, while preserving its report.
+O relatório no modo nível é parcial: ls20 possui apenas um nível observado e não pode fornecer um nível reservado. vc33 pode fornecer uma divisão, com transições de fronteira excluídas e identidades compartilhadas de episódios divulgadas. Uma divisão parcial/inválida agora produz código de saída diferente de zero, preservando seu relatório.
 
-The first synthetic/episode reports retain their exact executed source as
-`source-used-in-first-reports.py`. Aggregate exit-status reporting was added
-afterwards. An initial level report is retained with its executed source but
-superseded by `level-report-r2.json`, which excludes cross-level outcomes. These
-repairs do not rewrite historical measurements or relabel source hashes.
+Os primeiros relatórios sintético/episódio preservam seu código-fonte exato executado como `source-used-in-first-reports.py`. O relato agregado de status de saída foi adicionado posteriormente. Um relatório inicial de nível é mantido com seu código-fonte executado, mas substituído por `level-report-r2.json`, que exclui resultados entre níveis. Essas correções não reescrevem medições históricas nem rotulam novamente hashes de origem.
 
-Outputs: `output/arc3-grouped-mask-diagnostic-20261027/`, including
-`synthetic-report.json`, `episode-report.json`, `episode-summary.json` and
-`level-report-r2.json`. Forty-seven Python tests pass, covering discontinuities,
-coordinate actions, real unit disjointness, level-boundary leakage, split
-insufficiency, action-specific conflict attribution and degenerate masks.
+Saídas: `output/arc3-grouped-mask-diagnostic-20261027/`, incluindo `synthetic-report.json`, `episode-report.json`, `episode-summary.json` e `level-report-r2.json`. Quarenta e sete testes Python passam, cobrindo descontinuidades, ações com coordenadas, disjunção real de unidades, vazamento na fronteira entre níveis, insuficiência de divisão, atribuição de conflito específica por ação e máscaras degeneradas.
 
-## Usage from the workspace root
+## Uso a partir da raiz do workspace
 
 ```powershell
 .\work\arc-agi-3\.venv\Scripts\python.exe work/arc-agi-3/mask_diagnostic.py --selftest --out output/new-synthetic-report.json
 .\work\arc-agi-3\.venv\Scripts\python.exe work/arc-agi-3/mask_diagnostic.py --archive-dir output/arc3-five-seeds-200-20261027 --split episode --out output/new-episode-report.json
 ```
 
-For user JSONL, use the positional input path with `--split episode` or `level`.
-Outputs are created exclusively so an existing report is not overwritten.
+Para JSONL de usuário, informe o caminho posicional de entrada com `--split episode` ou `level`. As saídas são criadas de forma exclusiva para que um relatório existente não seja sobrescrito.

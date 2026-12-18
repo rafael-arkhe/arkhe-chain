@@ -8,8 +8,9 @@
 use arkhe_ask::{
     custody::{BatchSealer, CustodyReceiptResponse, ReceiptStatus},
     events::{
-        AskCustodyConfig, DlqPublisher, EventPublisher, KafkaBus, PgProofJournal, ProofJournal,
-        SplitPgPoolsConfig, VerifiedEvent,
+        AskAnchorCustodyProof, AskCustodyConfig, DlqPublisher, EventPublisher, KafkaBus,
+        OutboxWorkerDriver, PgKafkaOutboxDriver, PgProofJournal, ProofJournal, SplitPgPoolsConfig,
+        VerifiedEvent,
     },
     pipeline::{AskResponse, StoredChunk},
     providers::{EchoProvider, InMemoryStore},
@@ -136,11 +137,12 @@ fn current_unix_secs() -> u64 {
 struct TestKmsSigner {
     key_id: String,
     signing_key: SigningKey,
-    observer: Option<(PgPool, String, tokio::runtime::Handle)>,
+    observer: Option<(PgPool, String)>,
     observed_tx_count: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
 }
 
+#[async_trait]
 impl WerSigner for TestKmsSigner {
     fn key_id(&self) -> Option<&str> {
         Some(&self.key_id)
@@ -150,10 +152,10 @@ impl WerSigner for TestKmsSigner {
         self.signing_key.verifying_key().to_bytes()
     }
 
-    fn sign(&self, message: &[u8]) -> Result<[u8; 64], String> {
+    async fn sign(&self, message: &[u8]) -> Result<[u8; 64], String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some((pool, app_name, handle)) = &self.observer {
-            let open = handle.block_on(count_open_transactions(pool, app_name));
+        if let Some((pool, app_name)) = &self.observer {
+            let open = count_open_transactions(pool, app_name).await;
             self.observed_tx_count
                 .fetch_add(open.max(0) as usize, Ordering::SeqCst);
         }
@@ -166,17 +168,13 @@ struct DelayedOrSpyTsa {
     tsa_der: Vec<u8>,
     tsa_seed: [u8; 32],
     delay: Duration,
-    observer: Option<(PgPool, String, tokio::runtime::Handle)>,
+    observer: Option<(PgPool, String)>,
     observed_tx_count: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
 }
 
 impl DelayedOrSpyTsa {
-    fn new(
-        now_secs: u64,
-        delay: Duration,
-        observer: Option<(PgPool, String, tokio::runtime::Handle)>,
-    ) -> Self {
+    fn new(now_secs: u64, delay: Duration, observer: Option<(PgPool, String)>) -> Self {
         let root_seed = [0x31u8; 32];
         let tsa_seed = [0x42u8; 32];
         let (root_der, tsa_der) = build_p256_tsa_chain_from_seeds(
@@ -198,17 +196,18 @@ impl DelayedOrSpyTsa {
     }
 }
 
+#[async_trait]
 impl TimestampProvider for DelayedOrSpyTsa {
-    fn timestamp_checkpoint(
+    async fn timestamp_checkpoint(
         &self,
         checkpoint: &SignedCheckpoint,
     ) -> Result<TimestampProof, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
+            tokio::time::sleep(self.delay).await;
         }
-        if let Some((pool, app_name, handle)) = &self.observer {
-            let open = handle.block_on(count_open_transactions(pool, app_name));
+        if let Some((pool, app_name)) = &self.observer {
+            let open = count_open_transactions(pool, app_name).await;
             self.observed_tx_count
                 .fetch_add(open.max(0) as usize, Ordering::SeqCst);
         }
@@ -273,7 +272,7 @@ struct SpyCustodyFixture {
 fn build_custody_config(
     now_secs: u64,
     tsa_delay: Duration,
-    observer: Option<(PgPool, String, tokio::runtime::Handle)>,
+    observer: Option<(PgPool, String)>,
 ) -> SpyCustodyFixture {
     let signing_key = SigningKey::from_bytes(&[0x77u8; 32]);
     let pk = signing_key.verifying_key().to_bytes();
@@ -533,7 +532,6 @@ async fn ac2_zero_open_postgres_transactions_during_external_io() {
         .unwrap();
 
     let now_secs = current_unix_secs();
-    let handle = tokio::runtime::Handle::current();
     let SpyCustodyFixture {
         cfg: custody_cfg,
         kms_tx_count,
@@ -543,7 +541,7 @@ async fn ac2_zero_open_postgres_transactions_during_external_io() {
     } = build_custody_config(
         now_secs,
         Duration::from_millis(50),
-        Some((admin.clone(), app_name.clone(), handle)),
+        Some((admin.clone(), app_name.clone())),
     );
     let journal = Arc::new(
         PgProofJournal::connect_with_custody(worker_pool.clone(), Some(custody_cfg.clone()))
@@ -1029,4 +1027,233 @@ async fn ac4_readyz_stays_green_during_worker_pool_saturation() {
     drop(_held_worker_conn);
     pools.http.close().await;
     pools.worker.close().await;
+}
+
+/// Epoch MMR batching acceptance test:
+/// Enqueues batches of verified citation proofs, runs `PgKafkaOutboxDriver::tick_classified`,
+/// asserts exactly one KMS sign + one RFC 3161 TSA call per batch (with zero open Postgres
+/// transactions during external I/O), verifies monotonic `leaf_count` and shared
+/// `batch_checkpoint_id` linkage across epochs, verifies offline startup replay of every
+/// event, and confirms tampering an event's MMR inclusion proof fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live PostgreSQL (DATABASE_URL) and Kafka (KAFKA_BROKERS)"]
+async fn outbox_worker_batches_epoch_mmr_checkpoint_and_verifies_replay() {
+    let database_url = env_database_url();
+    let brokers = env_kafka_brokers();
+    let app_name = format!("arkhe_epoch_mmr_{}", Uuid::new_v4().simple());
+
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("admin connect");
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let schema = format!("ask_epoch_mmr_test_{}", Uuid::new_v4().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "GRANT USAGE ON SCHEMA {schema} TO PUBLIC"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let search_path = format!("{schema},public");
+    let worker_opts = PgConnectOptions::from_str(&database_url)
+        .unwrap()
+        .application_name(&app_name)
+        .options([("search_path", search_path.as_str())]);
+    let worker_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(worker_opts)
+        .await
+        .unwrap();
+
+    let now_secs = current_unix_secs();
+    let SpyCustodyFixture {
+        cfg: custody_cfg,
+        kms_tx_count,
+        kms_calls,
+        tsa_tx_count,
+        tsa_calls,
+    } = build_custody_config(
+        now_secs,
+        Duration::from_millis(10),
+        Some((admin.clone(), app_name.clone())),
+    );
+
+    let journal = Arc::new(
+        PgProofJournal::connect_with_custody(worker_pool.clone(), Some(custody_cfg.clone()))
+            .await
+            .expect("connect journal with custody"),
+    );
+
+    // Provision a single-partition topic so all events in a batch land contiguously.
+    let topic = format!("arkhe.ask.epochmmr.{}", Uuid::new_v4().simple());
+    let client = ClientBuilder::new(brokers.clone()).build().await.unwrap();
+    client
+        .controller_client()
+        .unwrap()
+        .create_topic(topic.clone(), 1, 1, 5_000)
+        .await
+        .unwrap();
+    let driver = PgKafkaOutboxDriver::new(journal.clone(), brokers.clone(), topic.clone())
+        .with_max_batch_size(16);
+    let session = driver.connect().await.expect("connect kafka session");
+
+    // Epoch 1: enqueue 5 verified proofs and process in a single worker tick.
+    for idx in 0..5u32 {
+        let proof = arkhe_ask::pipeline::CitationProof {
+            tenant_id: "tenant-alpha".into(),
+            evidence_ids: vec![format!("doc-{idx}")],
+            record_digest: Digest32::blake3(
+                b"AKG:TEST:EPOCH1\0",
+                format!("batch-event-{idx}").as_bytes(),
+            ),
+        };
+        journal.record(&proof).await.unwrap();
+    }
+
+    let metrics1 = driver
+        .tick_classified(&session)
+        .await
+        .expect("epoch 1 tick");
+    assert_eq!(metrics1.pending_outbox_rows, 0);
+    assert_eq!(metrics1.quarantine_rows, 0);
+    assert_eq!(
+        kms_calls.load(Ordering::SeqCst),
+        1,
+        "epoch 1 batch of 5 events MUST invoke KMS signing exactly once"
+    );
+    assert_eq!(
+        tsa_calls.load(Ordering::SeqCst),
+        1,
+        "epoch 1 batch of 5 events MUST invoke RFC 3161 TSA exactly once"
+    );
+    assert_eq!(
+        kms_tx_count.load(Ordering::SeqCst),
+        0,
+        "batched KMS signing MUST hold zero open Postgres transactions"
+    );
+    assert_eq!(
+        tsa_tx_count.load(Ordering::SeqCst),
+        0,
+        "batched TSA timestamping MUST hold zero open Postgres transactions"
+    );
+
+    // Epoch 2: enqueue 3 more proofs to exercise incremental `advance_peaks` from persisted head.
+    for idx in 5..8u32 {
+        let proof = arkhe_ask::pipeline::CitationProof {
+            tenant_id: "tenant-alpha".into(),
+            evidence_ids: vec![format!("doc-{idx}")],
+            record_digest: Digest32::blake3(
+                b"AKG:TEST:EPOCH2\0",
+                format!("batch-event-{idx}").as_bytes(),
+            ),
+        };
+        journal.record(&proof).await.unwrap();
+    }
+
+    let metrics2 = driver
+        .tick_classified(&session)
+        .await
+        .expect("epoch 2 tick");
+    assert_eq!(metrics2.pending_outbox_rows, 0);
+    assert_eq!(metrics2.quarantine_rows, 0);
+    assert_eq!(
+        kms_calls.load(Ordering::SeqCst),
+        2,
+        "epoch 2 batch of 3 events MUST invoke KMS signing once more (total 2)"
+    );
+    assert_eq!(
+        tsa_calls.load(Ordering::SeqCst),
+        2,
+        "epoch 2 batch of 3 events MUST invoke RFC 3161 TSA once more (total 2)"
+    );
+    assert_eq!(kms_tx_count.load(Ordering::SeqCst), 0);
+    assert_eq!(tsa_tx_count.load(Ordering::SeqCst), 0);
+
+    // Verify monotonic `leaf_count`, shared `batch_checkpoint_id` per epoch, and per-event proofs.
+    let rows: Vec<(String, i64, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT event_id, leaf_count, batch_checkpoint_id, custody_proof \
+         FROM ask_proof_anchors \
+         ORDER BY leaf_count ASC",
+    )
+    .fetch_all(&worker_pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 8);
+
+    let epoch1_checkpoint_id = rows[0].2.clone();
+    let epoch2_checkpoint_id = rows[5].2.clone();
+    assert_ne!(
+        epoch1_checkpoint_id, epoch2_checkpoint_id,
+        "distinct epochs must produce distinct batch_checkpoint_id values"
+    );
+
+    for (idx, (_event_id, leaf_count, batch_cp_id, proof_json)) in rows.iter().enumerate() {
+        let expected_leaf_count = (idx + 1) as i64;
+        assert_eq!(*leaf_count, expected_leaf_count);
+        let parsed: AskAnchorCustodyProof =
+            serde_json::from_value(proof_json.clone()).expect("deserialize AskAnchorCustodyProof");
+        let epoch_proof = parsed
+            .epoch_proof
+            .as_ref()
+            .expect("batched anchor must carry epoch_proof");
+        assert_eq!(epoch_proof.leaf_index, idx as u64);
+        assert_eq!(epoch_proof.mmr_inclusion_proof.leaf_index, idx as u64);
+        assert_eq!(&epoch_proof.batch_checkpoint_id, batch_cp_id);
+        if idx < 5 {
+            assert_eq!(batch_cp_id, &epoch1_checkpoint_id);
+            assert_eq!(epoch_proof.leaf_count, 5);
+            assert_eq!(parsed.checkpoint.leaf_count, 5);
+        } else {
+            assert_eq!(batch_cp_id, &epoch2_checkpoint_id);
+            assert_eq!(epoch_proof.leaf_count, 8);
+            assert_eq!(parsed.checkpoint.leaf_count, 8);
+        }
+    }
+
+    // Offline startup replay verifies every epoch checkpoint and per-event MMR inclusion proof.
+    let _replayed =
+        PgProofJournal::connect_with_custody(worker_pool.clone(), Some(custody_cfg.clone()))
+            .await
+            .expect("startup replay must verify all batched epoch MMR proofs");
+
+    // Tamper with one event's inclusion proof and verify startup replay fails closed.
+    let target_event_id = rows[3].0.clone();
+    let mut tampered_proof: AskAnchorCustodyProof =
+        serde_json::from_value(rows[3].3.clone()).unwrap();
+    let tamper_proof = &mut tampered_proof
+        .epoch_proof
+        .as_mut()
+        .unwrap()
+        .mmr_inclusion_proof;
+    assert!(
+        !tamper_proof.hashes.is_empty(),
+        "leaf 3 in a 5-leaf MMR must have sibling hashes"
+    );
+    tamper_proof.hashes[0][0] ^= 0xff;
+    sqlx::query("UPDATE ask_proof_anchors SET custody_proof = $1 WHERE event_id = $2")
+        .bind(serde_json::to_value(&tampered_proof).unwrap())
+        .bind(&target_event_id)
+        .execute(&worker_pool)
+        .await
+        .unwrap();
+
+    let tamper_err =
+        PgProofJournal::connect_with_custody(worker_pool.clone(), Some(custody_cfg.clone()))
+            .await
+            .err()
+            .expect("startup replay MUST fail closed on tampered MMR inclusion proof");
+    assert!(
+        tamper_err.contains("epoch MMR inclusion verification failed"),
+        "unexpected tamper error message: {tamper_err}"
+    );
+
+    drop_schema(&worker_pool, &admin, &schema).await;
 }

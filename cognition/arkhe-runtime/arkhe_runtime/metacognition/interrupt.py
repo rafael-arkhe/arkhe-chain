@@ -45,8 +45,14 @@ class InterruptAuthority:
     (including EpistemicHold ProvisionalPermissionToken on INCONCLUSIVE).
     """
 
-    def __init__(self, initial_stage: GraduatedStage = GraduatedStage.NOMINAL) -> None:
+    def __init__(
+        self,
+        initial_stage: GraduatedStage = GraduatedStage.NOMINAL,
+        *,
+        epoch_id: int = 0,
+    ) -> None:
         self.graduated_response = GraduatedResponse(initial_stage)
+        self.epoch_id = int(epoch_id)
 
     def analyze_profile(self, profile: MetacognitiveProfile) -> InterruptSignal:
         """
@@ -55,19 +61,23 @@ class InterruptAuthority:
         - Awareness PASS with recovery FAIL -> GraduatedStage.ROLLBACK_ONLY.
         - Any INCONCLUSIVE -> GraduatedStage.SANDBOX_HOLD with ProvisionalPermissionToken (EpistemicHold).
         - Dual FAIL, awareness FAIL, or invalid input -> GraduatedStage.HALT.
+        Transitions self.graduated_response step-by-step (|next - prev| <= 1) so
+        current_stage always matches the emitted InterruptSignal.stage.
         """
         prev_stage = self.graduated_response.current_stage
 
         if not isinstance(profile, MetacognitiveProfile):
-            target = GraduatedStage.HALT
+            reason = (
+                "Invalid metacognitive profile: expected MetacognitiveProfile, "
+                f"got {type(profile).__name__}."
+            )
+            self.graduated_response.escalate_to(GraduatedStage.HALT, reason=reason)
+            stage = self.graduated_response.current_stage
             return InterruptSignal(
                 requires_interrupt=True,
-                reason=(
-                    "Invalid metacognitive profile: expected MetacognitiveProfile, "
-                    f"got {type(profile).__name__}."
-                ),
-                suggested_action=_stage_to_legacy_action(target),
-                stage=target,
+                reason=reason,
+                suggested_action=_stage_to_legacy_action(stage),
+                stage=stage,
                 previous_stage=prev_stage,
             )
 
@@ -75,24 +85,27 @@ class InterruptAuthority:
         er = profile.error_recovery
 
         if not isinstance(ma, VerificationOutcome) or not isinstance(er, VerificationOutcome):
-            target = GraduatedStage.HALT
+            reason = (
+                f"Invalid metacognitive outcomes: MA={ma!r}, ER={er!r} "
+                "(expected VerificationOutcome)."
+            )
+            self.graduated_response.escalate_to(GraduatedStage.HALT, reason=reason)
+            stage = self.graduated_response.current_stage
             return InterruptSignal(
                 requires_interrupt=True,
-                reason=(
-                    f"Invalid metacognitive outcomes: MA={ma!r}, ER={er!r} "
-                    "(expected VerificationOutcome)."
-                ),
-                suggested_action=_stage_to_legacy_action(target),
-                stage=target,
+                reason=reason,
+                suggested_action=_stage_to_legacy_action(stage),
+                stage=stage,
                 previous_stage=prev_stage,
             )
 
         if ma is VerificationOutcome.PASS and er is VerificationOutcome.PASS:
-            stage = (
-                prev_stage
-                if prev_stage in (GraduatedStage.NOMINAL, GraduatedStage.THROTTLED)
-                else GraduatedStage.NOMINAL
-            )
+            if prev_stage not in (GraduatedStage.NOMINAL, GraduatedStage.THROTTLED):
+                self.graduated_response.deescalate_to(
+                    GraduatedStage.NOMINAL,
+                    reason="profile_passed_recovery",
+                )
+            stage = self.graduated_response.current_stage
             return InterruptSignal(
                 requires_interrupt=False,
                 reason="Profile passed discrete verification.",
@@ -102,22 +115,25 @@ class InterruptAuthority:
             )
 
         if ma is VerificationOutcome.PASS and er is VerificationOutcome.FAIL:
-            target = GraduatedStage.ROLLBACK_ONLY
+            reason = "Uncertainty awareness passed but error recovery failed."
+            self.graduated_response.escalate_to(GraduatedStage.ROLLBACK_ONLY, reason=reason)
+            stage = self.graduated_response.current_stage
             return InterruptSignal(
                 requires_interrupt=True,
-                reason="Uncertainty awareness passed but error recovery failed.",
-                suggested_action=_stage_to_legacy_action(target),
-                stage=target,
+                reason=reason,
+                suggested_action=_stage_to_legacy_action(stage),
+                stage=stage,
                 previous_stage=prev_stage,
             )
 
         if ma is VerificationOutcome.INCONCLUSIVE or er is VerificationOutcome.INCONCLUSIVE:
-            target = GraduatedStage.SANDBOX_HOLD
             now = time.time()
             reason = (
                 f"EpistemicHold on inconclusive metacognitive outcomes: "
                 f"MA={ma.value}, ER={er.value}."
             )
+            self.graduated_response.escalate_to(GraduatedStage.SANDBOX_HOLD, reason=reason)
+            stage = self.graduated_response.current_stage
             token = ProvisionalPermissionToken(
                 token_id=f"ephold-{uuid.uuid4().hex[:16]}",
                 operation_id="metacognitive_profile_gate",
@@ -125,23 +141,26 @@ class InterruptAuthority:
                 issued_at_unix_secs=now,
                 ttl_secs=30.0,
                 uncertainty_reason=reason,
-                stage=target,
+                stage=stage,
                 metadata={"ma": ma.value, "er": er.value},
+                epoch_id=self.epoch_id,
             )
             return InterruptSignal(
                 requires_interrupt=True,
                 reason=reason,
-                suggested_action=_stage_to_legacy_action(target),
-                stage=target,
+                suggested_action=_stage_to_legacy_action(stage),
+                stage=stage,
                 previous_stage=prev_stage,
                 provisional_token=token,
             )
 
-        target = GraduatedStage.HALT
+        reason = f"Fail-closed halt on metacognitive outcomes: MA={ma.value}, ER={er.value}."
+        self.graduated_response.escalate_to(GraduatedStage.HALT, reason=reason)
+        stage = self.graduated_response.current_stage
         return InterruptSignal(
             requires_interrupt=True,
-            reason=(f"Fail-closed halt on metacognitive outcomes: MA={ma.value}, ER={er.value}."),
-            suggested_action=_stage_to_legacy_action(target),
-            stage=target,
+            reason=reason,
+            suggested_action=_stage_to_legacy_action(stage),
+            stage=stage,
             previous_stage=prev_stage,
         )

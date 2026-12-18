@@ -3,6 +3,7 @@ import Link from 'next/link';
 import * as Tabs from '@radix-ui/react-tabs';
 import { AccountManagement, type RoleChangePrefill } from '@/components/account-management';
 import { ApiKeysTab } from '@/components/api-keys-tab';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -50,6 +51,15 @@ type Overview = { requests: RequestRow[]; invitations: InvitationRow[] };
 type Invitation = { token: string; email: string; role: string; expiresAt: string };
 type CurrentCredential = User & { fingerprint: string; status: 'active' };
 type CredentialsTab = 'human' | 'api-keys';
+type CredentialsConfirmAction =
+  | { kind: 'revoke-invitation'; id: string; email: string; role: string }
+  | {
+      kind: 'reject-activation';
+      id: string;
+      name: string;
+      email: string;
+      role: 'author' | 'reviewer';
+    };
 
 function formatInviteValidity(row: InvitationRow) {
   if (row.status === 'consumed' && row.consumedAt) {
@@ -105,6 +115,9 @@ export default function Credentials() {
   const [reinviteGuide, setReinviteGuide] = useState<RoleChangePrefill | null>(null);
   const [selected, setSelected] = useState('');
   const [showInvite, setShowInvite] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<CredentialsConfirmAction | null>(null);
+  const [confirmError, setConfirmError] = useState('');
+  const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pending = overview.data?.requests.filter(row => row.status === 'pending') || [];
   const invitations = overview.data?.invitations || [];
   const reviewing = pending.find(row => row.id === selected);
@@ -139,6 +152,30 @@ export default function Credentials() {
     setReinviteGuide(prefill);
     setError('');
     setSuccess('');
+  }
+
+  async function executeConfirmAction() {
+    if (!confirmAction) return;
+    setBusy(true);
+    setConfirmError('');
+    try {
+      if (confirmAction.kind === 'revoke-invitation') {
+        await api(`credentials/invitations/${confirmAction.id}`, undefined, 'DELETE');
+        setSuccess(
+          `Convite para ${confirmAction.email} revogado. O código anterior foi invalidado.`,
+        );
+      } else {
+        await api(`credentials/requests/${confirmAction.id}/reject`, {});
+        setSelected('');
+        setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
+      }
+      setConfirmAction(null);
+      await refresh();
+    } catch (err) {
+      setConfirmError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -286,15 +323,18 @@ export default function Credentials() {
                                 <button
                                   type="button"
                                   className="directory-action-btn danger-soft"
+                                  aria-haspopup="dialog"
                                   disabled={busy}
-                                  onClick={() =>
-                                    void operation(async () => {
-                                      await api(`credentials/invitations/${row.id}`, undefined, 'DELETE');
-                                      setSuccess(
-                                        `Convite para ${row.email} revogado. O código anterior foi invalidado.`,
-                                      );
-                                    })
-                                  }
+                                  onClick={event => {
+                                    confirmTriggerRef.current = event.currentTarget;
+                                    setConfirmError('');
+                                    setConfirmAction({
+                                      kind: 'revoke-invitation',
+                                      id: row.id,
+                                      email: row.email,
+                                      role: row.role,
+                                    });
+                                  }}
                                 >
                                   Revogar
                                 </button>
@@ -580,14 +620,19 @@ export default function Credentials() {
                         <button
                           className="button secondary full reject-credential"
                           type="button"
+                          aria-haspopup="dialog"
                           disabled={busy}
-                          onClick={() =>
-                            void operation(async () => {
-                              await api(`credentials/requests/${reviewing.id}/reject`, {});
-                              setSelected('');
-                              setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
-                            })
-                          }
+                          onClick={event => {
+                            confirmTriggerRef.current = event.currentTarget;
+                            setConfirmError('');
+                            setConfirmAction({
+                              kind: 'reject-activation',
+                              id: reviewing.id,
+                              name: reviewing.name,
+                              email: reviewing.email,
+                              role: reviewing.role,
+                            });
+                          }}
                         >
                           <XCircle size={16} />
                           Rejeitar solicitação
@@ -672,6 +717,65 @@ export default function Credentials() {
           )}
         </Tabs.Content>
       </Tabs.Root>
+
+      <ConfirmDialog
+        id="credenciais-confirm-dialog"
+        open={Boolean(confirmAction)}
+        onOpenChange={open => {
+          if (!open && !busy) {
+            setConfirmAction(null);
+            setConfirmError('');
+          }
+        }}
+        eyebrow={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'CONFIRMAÇÃO DE REVOGAÇÃO'
+            : 'CONFIRMAÇÃO DE REJEIÇÃO'
+        }
+        title={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Revogar convite pendente'
+            : 'Rejeitar solicitação de ativação'
+        }
+        details={
+          confirmAction?.kind === 'revoke-invitation'
+            ? [
+                { label: 'E-mail', value: confirmAction.email },
+                {
+                  label: 'Papel',
+                  value: confirmAction.role === 'author' ? 'Autoria' : 'Revisão',
+                },
+              ]
+            : confirmAction
+              ? [
+                  { label: 'Identidade', value: confirmAction.name },
+                  { label: 'E-mail', value: confirmAction.email },
+                  {
+                    label: 'Papel',
+                    value:
+                      confirmAction.role === 'author' ? 'Autoria' : 'Revisão independente',
+                  },
+                ]
+              : undefined
+        }
+        warning={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Esta ação é irreversível. O código de convite emitido será invalidado imediatamente e não poderá ser reutilizado.'
+            : 'Esta ação é irreversível. A solicitação de ativação será rejeitada permanentemente e nenhum acesso será concedido.'
+        }
+        confirmLabel={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Confirmar revogação'
+            : 'Confirmar rejeição'
+        }
+        pendingLabel={
+          confirmAction?.kind === 'revoke-invitation' ? 'Revogando…' : 'Rejeitando…'
+        }
+        busy={busy}
+        error={confirmError}
+        returnFocusTo={confirmTriggerRef}
+        onConfirm={executeConfirmAction}
+      />
     </>
   );
 }

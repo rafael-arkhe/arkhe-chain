@@ -92,7 +92,7 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast on #112247',
   assert.ok(devCss.includes('.sr-only{'), 'development.css must define .sr-only for visually-hidden status spans');
 });
 
-test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectable grace window, and curl quickstart snippet', () => {
+test('api-keys-tab guards revoke and rotate with SlideOverDialog, selectable grace window, and curl quickstart snippet', () => {
   const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
 
   // Direct single-click destructive/rotation handlers must not be wired to row buttons
@@ -107,15 +107,19 @@ test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectab
     'api-keys-tab must not call handleRotate(item) directly from row buttons',
   );
 
-  // Native modal <dialog> with showModal(), onCancel, aria-labelledby, and focus restoration
-  assert.ok(apiKeysTab.includes('<dialog'), 'api-keys-tab must render a native <dialog>');
-  assert.ok(apiKeysTab.includes('element.showModal()'), 'api-keys-tab dialog must open via showModal()');
-  assert.ok(apiKeysTab.includes('onCancel={event => {'), 'api-keys-tab dialog must handle Escape via onCancel');
+  // Migrated from native <dialog>/showModal() to SlideOverDialog with inline error feedback and focus return
+  assert.equal(apiKeysTab.includes('<dialog'), false, 'api-keys-tab must not render a native <dialog>');
+  assert.equal(apiKeysTab.includes('showModal('), false, 'api-keys-tab must not call showModal()');
   assert.ok(
-    apiKeysTab.includes('aria-labelledby="api-key-action-dialog-title"'),
-    'api-keys-tab dialog must expose aria-labelledby',
+    apiKeysTab.includes("import { SlideOverDialog } from '@/components/slide-over-dialog'"),
+    'api-keys-tab must import SlideOverDialog',
   );
-  assert.ok(apiKeysTab.includes('previous.focus()'), 'api-keys-tab dialog must restore focus on close');
+  assert.ok(apiKeysTab.includes('<SlideOverDialog'), 'api-keys-tab must render SlideOverDialog');
+  assert.ok(apiKeysTab.includes('error={actionError}'), 'api-keys-tab must pass actionError to SlideOverDialog');
+  assert.ok(
+    apiKeysTab.includes('returnFocusTo={actionTriggerRef}'),
+    'api-keys-tab must restore focus to triggering button via SlideOverDialog',
+  );
 
   // Selectable grace presets up to 7 days (604800s) in pt-BR
   for (const preset of [
@@ -144,5 +148,64 @@ test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectab
     apiKeysTab,
     /<span[\s\S]*?className="sr-only"[\s\S]*?role="status"[\s\S]*?aria-live="polite"/,
     'api-keys-tab must mount a visually-hidden role="status" span for copy feedback',
+  );
+
+  // WCAG 2.2 SC 1.3.1 / 3.3.2: Scope checkboxes must be grouped with <fieldset> and <legend>
+  assert.ok(
+    apiKeysTab.includes('<fieldset className="api-key-scopes-fieldset">'),
+    'api-keys-tab must wrap authorized scopes in <fieldset className="api-key-scopes-fieldset">',
+  );
+  assert.ok(
+    apiKeysTab.includes('<legend className="api-key-scopes-label">Escopos autorizados</legend>'),
+    'api-keys-tab must label authorized scopes with <legend className="api-key-scopes-label">',
+  );
+  assert.equal(
+    apiKeysTab.includes('<div className="api-key-scopes-fieldset">'),
+    false,
+    'api-keys-tab must not wrap authorized scopes in a plain <div>',
+  );
+
+  // WCAG 2.2 SC 4.1.3: Reveal banner must not carry role="status" or aria-live
+  const bannerTagMatch = apiKeysTab.match(/<section\b[^>]*className="api-key-reveal-banner"[^>]*>/);
+  assert.ok(bannerTagMatch, 'api-keys-tab must render <section className="api-key-reveal-banner">');
+  assert.equal(
+    /role=["']status["']|aria-live=/.test(bannerTagMatch[0]),
+    false,
+    'api-key-reveal-banner must not carry role="status" or aria-live attributes',
+  );
+  assert.ok(
+    bannerTagMatch[0].includes('aria-labelledby="api-key-reveal-title"'),
+    'api-key-reveal-banner must reference its heading via aria-labelledby="api-key-reveal-title"',
+  );
+  assert.ok(
+    apiKeysTab.includes('<h2 id="api-key-reveal-title">'),
+    'api-key-reveal-banner heading must define id="api-key-reveal-title"',
+  );
+
+  // WCAG 2.2 SC 2.4.3: SlideOverDialog focus restoration must guard isConnected and disabled buttons,
+  // and handleRevoke must restore focus to newKeyButtonRef
+  const slideOverDialog = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
+  assert.ok(
+    slideOverDialog.includes('target?.isConnected'),
+    'SlideOverDialog focus restoration must check target?.isConnected before restoring focus',
+  );
+  assert.ok(
+    slideOverDialog.includes('target.disabled'),
+    'SlideOverDialog focus restoration must not restore focus to a disabled button',
+  );
+  assert.ok(
+    apiKeysTab.includes('ref={newKeyButtonRef}'),
+    'api-keys-tab must attach newKeyButtonRef to the + Nova chave de API button',
+  );
+  const revokeMatch = apiKeysTab.match(/async function handleRevoke\([\s\S]*?\n  \}/);
+  assert.ok(revokeMatch, 'api-keys-tab must define handleRevoke');
+  assert.match(
+    revokeMatch[0],
+    /await refresh\(\);[\s\S]*newKeyButtonRef\.current\?\.focus\(\)/,
+    'handleRevoke must await refresh() and restore focus to newKeyButtonRef.current',
+  );
+  assert.ok(
+    revokeMatch[0].includes('setCopyAnnouncement('),
+    'handleRevoke must announce revocation via the .sr-only status region',
   );
 });

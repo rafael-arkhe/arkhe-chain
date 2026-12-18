@@ -1,3 +1,4 @@
+use crate::handshake::{write_handshake_v2, HandshakeError, P2pHandshakeV2, HANDSHAKE_V2_TIMEOUT};
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
@@ -22,13 +23,18 @@ pub struct AfirReplaySnapshot {
 /// Maximum serialized P2P frame size (4 MiB) to prevent unbounded allocation DoS.
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Teto máximo de tamanho de frame antes da autenticação inicial da conexão (256 KiB),
+/// evitando alocação de 4 MiB por sockets anônimos antes da validação de ACL e taxa.
+pub const MAX_UNAUTHENTICATED_FRAME_BYTES: usize = 256 * 1024;
+
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
 const MMR_ANCHOR_DOMAIN: &[u8] = b"ARKHE:MMR_ANCHOR_COMMITMENT:v1:";
 
-/// Tempos limite de transporte P2P para conexão, escrita, leitura e ociosidade.
+/// Tempos limite de transporte P2P para conexão, handshake v2, escrita, leitura e ociosidade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P2pTimeouts {
     pub connect: Duration,
+    pub handshake: Duration,
     pub write: Duration,
     pub read: Duration,
     pub idle: Duration,
@@ -38,6 +44,7 @@ impl Default for P2pTimeouts {
     fn default() -> Self {
         Self {
             connect: Duration::from_secs(3),
+            handshake: HANDSHAKE_V2_TIMEOUT,
             write: Duration::from_secs(3),
             read: Duration::from_secs(5),
             idle: Duration::from_secs(30),
@@ -49,6 +56,7 @@ impl P2pTimeouts {
     /// Orçamento total para entrega em cauda destacada após atingimento do quórum.
     pub fn tail_budget(&self) -> Duration {
         self.connect
+            .saturating_add(self.handshake)
             .saturating_add(self.write)
             .saturating_add(self.read)
     }
@@ -60,6 +68,8 @@ pub enum P2pError {
     Io(#[from] std::io::Error),
     #[error("Erro de serialização na camada P2P: {0}")]
     Serialization(#[from] serde_json::Error),
+    #[error("Falha no handshake binário P2P v2: {0}")]
+    Handshake(#[from] HandshakeError),
     #[error("Frame P2P excede o limite máximo permitido ({size} > {max} bytes)")]
     FrameTooLarge { size: usize, max: usize },
     #[error("Chave pública Ed25519 inválida no frame P2P")]
@@ -70,6 +80,8 @@ pub enum P2pError {
     PeerIdentityMismatch,
     #[error("Peer ou cliente não autorizado: {0}")]
     UnauthorizedSender(String),
+    #[error("Limite de taxa excedido para o remetente: {0}")]
+    RateLimited(String),
     #[error("Requisição rejeitada pelo nó remoto: {0}")]
     RemoteRejected(String),
     #[error("Tempo limite excedido na operação P2P ({operation}) após {elapsed:?}")]
@@ -176,18 +188,42 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
 /// Reads and verifies a length-prefixed signed frame from an async stream.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_limit(reader, MAX_P2P_FRAME_BYTES).await
+}
+
+/// Lê e verifica um frame assinado com limite explícito de tamanho antes da alocação do buffer.
+pub async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<SignedP2pFrame, P2pError> {
+    read_frame_with_admission(reader, max_frame_bytes, |_| Ok(())).await
+}
+
+/// Lê um frame assinado aplicando o teto `max_frame_bytes` antes da alocação de memória e
+/// executando `admit_before_verify` (ACL e rate limit) antes da verificação Ed25519 completa.
+pub async fn read_frame_with_admission<R, F>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+    admit_before_verify: F,
+) -> Result<SignedP2pFrame, P2pError>
+where
+    R: AsyncRead + Unpin,
+    F: FnOnce(&SignedP2pFrame) -> Result<(), P2pError>,
+{
+    let effective_max = max_frame_bytes.min(MAX_P2P_FRAME_BYTES);
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_P2P_FRAME_BYTES {
+    if len > effective_max {
         return Err(P2pError::FrameTooLarge {
             size: len,
-            max: MAX_P2P_FRAME_BYTES,
+            max: effective_max,
         });
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     let frame: SignedP2pFrame = serde_json::from_slice(&buf)?;
+    admit_before_verify(&frame)?;
     verify_frame(&frame)?;
     Ok(frame)
 }
@@ -270,6 +306,16 @@ where
             elapsed: timeouts.connect,
         })??;
     let _ = stream.set_nodelay(true);
+    let handshake = P2pHandshakeV2::new_signed_random(signing_key, now_unix_secs());
+    tokio::time::timeout(
+        timeouts.handshake,
+        write_handshake_v2(&mut stream, &handshake),
+    )
+    .await
+    .map_err(|_| P2pError::Timeout {
+        operation: "handshake",
+        elapsed: timeouts.handshake,
+    })??;
     let payload = serde_json::to_vec(request)?;
     let frame = sign_frame(sender_id, signing_key, payload, now_unix_secs());
     send_signed_frame_on_stream(&mut stream, &frame, expected_peer_pubkey, timeouts).await
@@ -303,19 +349,21 @@ fn is_retryable_stale_socket_error(err: &P2pError) -> bool {
     )
 }
 
-/// Pool persistente de conexões TCP por peer com conexão sob demanda, TTL de ociosidade
-/// e descarte seguro em falhas ou timeouts.
+/// Pool persistente de conexões TCP por peer com conexão sob demanda, handshake binário v2,
+/// TTL de ociosidade e descarte seguro em falhas ou timeouts.
 #[derive(Clone)]
 pub struct PeerConnectionPool {
     timeouts: P2pTimeouts,
+    signing_key: Arc<SigningKey>,
     entries: Arc<std::sync::Mutex<HashMap<PeerPoolKey, PeerPoolEntry>>>,
 }
 
 impl PeerConnectionPool {
-    /// Cria um novo pool com os tempos limite configurados.
-    pub fn new(timeouts: P2pTimeouts) -> Self {
+    /// Cria um novo pool com os tempos limite e a chave Ed25519 obrigatória para handshake P2P v2.
+    pub fn new(timeouts: P2pTimeouts, signing_key: Arc<SigningKey>) -> Self {
         Self {
             timeouts,
+            signing_key,
             entries: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -337,13 +385,23 @@ impl PeerConnectionPool {
     }
 
     async fn connect(&self, addr: SocketAddr) -> Result<PooledStream, P2pError> {
-        let stream = tokio::time::timeout(self.timeouts.connect, TcpStream::connect(addr))
+        let mut stream = tokio::time::timeout(self.timeouts.connect, TcpStream::connect(addr))
             .await
             .map_err(|_| P2pError::Timeout {
                 operation: "connect",
                 elapsed: self.timeouts.connect,
             })??;
         let _ = stream.set_nodelay(true);
+        let handshake = P2pHandshakeV2::new_signed_random(&self.signing_key, now_unix_secs());
+        tokio::time::timeout(
+            self.timeouts.handshake,
+            write_handshake_v2(&mut stream, &handshake),
+        )
+        .await
+        .map_err(|_| P2pError::Timeout {
+            operation: "handshake",
+            elapsed: self.timeouts.handshake,
+        })??;
         Ok(PooledStream {
             stream,
             last_used: Instant::now(),
@@ -596,5 +654,43 @@ mod tests {
             verify_frame(&frame),
             Err(P2pError::InvalidSignature)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_read_frame_with_admission_checks_size_and_acl_before_ed25519() {
+        // 1. Frame acima do limite pré-auth é rejeitado antes de tentar ler o corpo.
+        let oversized_header = ((MAX_UNAUTHENTICATED_FRAME_BYTES as u32) + 1).to_be_bytes();
+        let mut cursor = std::io::Cursor::new(oversized_header.to_vec());
+        let err = read_frame_with_limit(&mut cursor, MAX_UNAUTHENTICATED_FRAME_BYTES)
+            .await
+            .expect_err("frame acima do limite deve falhar antes da alocação");
+        assert!(matches!(
+            err,
+            P2pError::FrameTooLarge { size, max }
+                if size == MAX_UNAUTHENTICATED_FRAME_BYTES + 1
+                    && max == MAX_UNAUTHENTICATED_FRAME_BYTES
+        ));
+
+        // 2. Frame com assinatura Ed25519 inválida deve retornar UnauthorizedSender (e não InvalidSignature)
+        // comprovando que a admissão (ACL/rate limit) executa antes da verificação Ed25519.
+        let sk = SigningKey::generate(&mut OsRng);
+        let mut bad_sig_frame = sign_frame("rogue-peer", &sk, b"payload".to_vec(), 1_700_000_000);
+        bad_sig_frame.signature = vec![0u8; 64];
+        let encoded = serde_json::to_vec(&bad_sig_frame).unwrap();
+        let mut wire = Vec::with_capacity(4 + encoded.len());
+        wire.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&encoded);
+
+        let mut reader = std::io::Cursor::new(wire);
+        let acl_err =
+            read_frame_with_admission(&mut reader, MAX_UNAUTHENTICATED_FRAME_BYTES, |candidate| {
+                Err(P2pError::UnauthorizedSender(candidate.sender_id.clone()))
+            })
+            .await
+            .expect_err("ACL deve rejeitar antes de verify_frame");
+        assert!(
+            matches!(acl_err, P2pError::UnauthorizedSender(ref id) if id == "rogue-peer"),
+            "esperado UnauthorizedSender antes de InvalidSignature, obtido {acl_err:?}"
+        );
     }
 }

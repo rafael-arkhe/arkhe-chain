@@ -32,7 +32,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
             <mat-icon class="text-xl" aria-hidden="true" svgIcon="music_note"></mat-icon>
           </div>
           <div>
-            <h3 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h3>
+            <h2 [id]="titleId" class="text-base font-bold text-white">Comparador Melódico Personalizado</h2>
             <p class="text-xs text-slate-400 mt-0.5">
               Importe áudio (.wav, .mp3, .ogg, .flac), MIDI (.mid) com durações reais ou digite notas manuais
             </p>
@@ -108,7 +108,7 @@ export const CUSTOM_BENCHMARK_DIALOG_TITLE_ID = 'custom-benchmark-dialog-title';
         <button
           type="button"
           (click)="dialogRef.close()"
-          class="px-4 py-2 rounded-lg border border-slate-700 bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
+          class="px-4 py-2 rounded-lg border melodic-control-border bg-slate-800 text-slate-200 text-xs font-medium hover:bg-slate-700 transition cursor-pointer"
         >
           Cancelar
         </button>

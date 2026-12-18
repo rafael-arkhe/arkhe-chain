@@ -3,6 +3,7 @@ name = "arkhe-zkvm-prover"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+workspace = "../../../../prover"
 description = "Embedded RISC Zero 3.1.0 BN254 Groth16 prover crate for Arkhe P2P services with local spawn_blocking and remote Bonsai HTTP backends."
 
 [features]

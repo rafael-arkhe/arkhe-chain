@@ -122,7 +122,7 @@
             type="button"
             aria-label="Abrir Comparador de Entrada Personalizada"
             (click)="openCustomModal()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono transition shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
           >
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="edit_note"></mat-icon>
             <span class="hidden sm:inline">Comparador Personalizado</span>
@@ -300,10 +300,10 @@
             <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
               <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div>
-                  <h3 class="text-base font-bold text-white flex items-center gap-2">
+                  <h2 class="text-base font-bold text-white flex items-center gap-2">
                     <mat-icon class="text-amber-400 text-lg" aria-hidden="true" svgIcon="dataset"></mat-icon>
                     Pares Empíricos de Benchmark de Calibração (Positivos e Negativos)
-                  </h3>
+                  </h2>
                   <p class="text-xs text-slate-400">
                     Conjunto de dados de referência usado para estimar a distribuição nula sem assumir distribuições normais.
                   </p>
@@ -392,10 +392,10 @@
           >
             <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
               <div>
-                <h3 class="text-base font-bold text-white flex items-center gap-2">
+                <h2 class="text-base font-bold text-white flex items-center gap-2">
                   <mat-icon class="text-sky-400 text-lg" aria-hidden="true" svgIcon="history_edu"></mat-icon>
                   Precedentes Históricos de Musicologia e Direitos Autorais
-                </h3>
+                </h2>
                 <p class="text-xs text-slate-400">
                   Selecione qualquer precedente histórico para inspecionar seu skyline melódico, alinhamento Smith-Waterman e métricas forenses.
                 </p>
@@ -433,7 +433,7 @@
                     type="button"
                     (click)="selectCasePreset(preset.id)"
                     class="p-4 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between space-y-3 w-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
-                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 border-slate-800 hover:border-slate-700'"
+                    [class]="!pipeline.isCustomSession() && pipeline.activePresetId() === preset.id ? 'bg-amber-500/10 border-amber-500/40 ring-1 ring-amber-500/30' : 'bg-slate-950 melodic-control-border'"
                   >
                     <div>
                       <div class="flex items-center justify-between text-[10px] text-slate-400">
@@ -442,7 +442,7 @@
                           <span class="text-amber-400 font-bold">ATIVO</span>
                         }
                       </div>
-                      <h4 class="text-sm font-bold text-white mt-1">{{ preset.name }}</h4>
+                      <h3 class="text-sm font-bold text-white mt-1">{{ preset.name }}</h3>
                       <p class="text-xs text-slate-400 font-sans mt-1 line-clamp-2">
                         {{ preset.shortDesc }}
                       </p>
@@ -507,9 +507,9 @@
                     <mat-icon class="text-xl" aria-hidden="true" svgIcon="play_circle_filled"></mat-icon>
                   </div>
                   <div>
-                    <h3 class="text-base font-bold text-white">
+                    <h2 class="text-base font-bold text-white">
                       Provas oficiais do YouTube Music disponíveis apenas para precedentes históricos
-                    </h3>
+                    </h2>
                     <p class="text-xs text-slate-400 mt-0.5">
                       Sessão personalizada ativa ({{ sessionCaseTitle() }}). Para inspecionar referências oficiais de áudio no YouTube Music, selecione um caso na Biblioteca de Casos.
                     </p>

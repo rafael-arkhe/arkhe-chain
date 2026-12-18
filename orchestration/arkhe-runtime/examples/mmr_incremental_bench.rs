@@ -620,10 +620,11 @@ async fn bench_wer_baseline(
         .fetch_all(&mut *tx)
         .await
         .unwrap();
-        let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(existing_rows.len() + 1);
+        let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(existing_rows.len() + 1);
         for row in &existing_rows {
             let h: Vec<u8> = row.get("record_hash");
-            leaves.push(h);
+            let arr: [u8; 32] = h.try_into().expect("record_hash must be 32 bytes");
+            leaves.push(arr);
         }
 
         let mut signed_wer = SignedWer {
@@ -639,10 +640,13 @@ async fn bench_wer_baseline(
         signed_wer.signature_hex = hex::encode(worker_signer.sign(&sig_bytes).await.unwrap());
         let record_hash = signed_wer.record_hash();
         let leaf_index = leaves.len();
-        leaves.push(record_hash.0.to_vec());
+        leaves.push(record_hash.0);
 
         // Legacy O(N) full MMR root + proof build:
-        let mmr = Mmr::from_raw_leaves(&leaves);
+        let mut mmr = Mmr::new();
+        for leaf in &leaves {
+            mmr.append(*leaf);
+        }
         let (root, proof) = mmr.root_and_proof(leaf_index).unwrap();
         let peaks = mmr.peaks();
         verify_inclusion_proof_bytes_checked(&record_hash.0, &proof, &root).unwrap();
