@@ -364,62 +364,15 @@ contract AgiN1GateFacade {
     ) private returns (FacadeDecision memory decision) {
         G3Eval memory g3 = _evaluateG1ToG3(proposal, compliance, signature);
         if (!g3.passed) {
-            return _finalize(
-                proposal,
-                compliance,
-                g3.safetyApproved,
-                g3.safetyReason,
-                g3.vetoHash,
-                g3.decisionCode,
-                g3.exactVersion,
-                g3.pinnedModelId
-            );
+            return _finalizeG3Failure(proposal, compliance, g3);
         }
 
-        if (
-            proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
-                || proposal.evidenceCoverage < minEvidenceCoverage
-        ) {
-            return _finalize(
-                proposal,
-                compliance,
-                true,
-                g3.safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE,
-                g3.exactVersion,
-                g3.pinnedModelId
-            );
-        }
+        bytes32 decisionCode = (proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
+                || proposal.evidenceCoverage < minEvidenceCoverage)
+            ? ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE
+            : ReasonCodes.APPROVED;
 
-        // ---------------------------------------------------------------------
-        // S7: Conjunção obrigatória `S3 && S7 -> E_EXEC` (fail-closed -> `G_FAIL`)
-        // ---------------------------------------------------------------------
-        (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
-            _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
-        if (!s7Ok) {
-            return _finalize(
-                proposal, compliance, true, g3.safetyReason, bytes32(0), s7Reason, g3.exactVersion, g3.pinnedModelId
-            );
-        }
-
-        // ---------------------------------------------------------------------
-        // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4 && S7
-        // ---------------------------------------------------------------------
-        decision = _finalize(
-            proposal,
-            compliance,
-            true,
-            g3.safetyReason,
-            bytes32(0),
-            ReasonCodes.APPROVED,
-            g3.exactVersion,
-            g3.pinnedModelId
-        );
-        receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
-        return decision;
+        return _completeEvaluation(proposal, compliance, g3, decisionCode);
     }
 
     function _evaluateProposalWithBitLlmInternal(
@@ -430,21 +383,11 @@ contract AgiN1GateFacade {
     ) private returns (FacadeDecision memory decision) {
         G3Eval memory g3 = _evaluateG1ToG3(proposal, compliance, signature);
         if (!g3.passed) {
-            return _finalize(
-                proposal,
-                compliance,
-                g3.safetyApproved,
-                g3.safetyReason,
-                g3.vetoHash,
-                g3.decisionCode,
-                g3.exactVersion,
-                g3.pinnedModelId
-            );
+            return _finalizeG3Failure(proposal, compliance, g3);
         }
 
         bytes32 decisionCode = ReasonCodes.APPROVED;
         bytes32 bitLlmReceiptDigest = bytes32(0);
-        bytes32 seamS7Digest = bytes32(0);
         bytes32 effectiveModelId = g3.pinnedModelId != bytes32(0) ? g3.pinnedModelId : proposal.modelId;
 
         if (proposal.evidenceRefs.length + 1 < minEvidenceRefs || proposal.evidenceCoverage < minEvidenceCoverage) {
@@ -459,23 +402,8 @@ contract AgiN1GateFacade {
             }
         }
 
-        if (decisionCode == ReasonCodes.APPROVED) {
-            (bool s7Ok, bytes32 s7Reason, bytes32 computedS7Digest) =
-                _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
-            if (!s7Ok) {
-                decisionCode = s7Reason;
-            } else {
-                seamS7Digest = computedS7Digest;
-            }
-        }
-
-        decision = _finalize(
-            proposal, compliance, true, g3.safetyReason, bytes32(0), decisionCode, g3.exactVersion, g3.pinnedModelId
-        );
+        decision = _completeEvaluation(proposal, compliance, g3, decisionCode);
         if (decision.approved) {
-            receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
-            // forge-lint: disable-next-line(reentrancy-events)
-            emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
             // forge-lint: disable-next-line(reentrancy-events)
             emit BitLlmInferenceEvidenceVerified(
                 decision.receipt.receiptHash,
@@ -487,6 +415,86 @@ contract AgiN1GateFacade {
             );
         }
         return decision;
+    }
+
+    function _finalizeG3Failure(Proposal calldata proposal, ComplianceContext calldata compliance, G3Eval memory g3)
+        private
+        returns (FacadeDecision memory)
+    {
+        return _finalize(
+            proposal,
+            compliance,
+            g3.safetyApproved,
+            g3.safetyReason,
+            g3.vetoHash,
+            g3.decisionCode,
+            g3.exactVersion,
+            g3.pinnedModelId
+        );
+    }
+
+    function _completeEvaluation(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        G3Eval memory g3,
+        bytes32 decisionCode
+    ) private returns (FacadeDecision memory decision) {
+        bool safetyApproved = true;
+        bytes32 safetyReason = g3.safetyReason;
+        bytes32 seamS7Digest = bytes32(0);
+
+        if (decisionCode == ReasonCodes.APPROVED) {
+            (bool s7Ok, bytes32 s7Reason, bytes32 computedS7Digest) =
+                _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
+            if (!s7Ok) {
+                decisionCode = s7Reason;
+            } else {
+                seamS7Digest = computedS7Digest;
+            }
+        }
+
+        if (decisionCode == ReasonCodes.APPROVED) {
+            (bool budgetOk, bool budgetSafetyApproved, bytes32 budgetSafetyReason, bytes32 budgetDecisionCode) =
+                _consumeActionBudget(proposal.proposalHash, g3.pinnedModelId, g3.signerKey);
+            if (!budgetOk) {
+                safetyApproved = budgetSafetyApproved;
+                safetyReason = budgetSafetyReason;
+                decisionCode = budgetDecisionCode;
+            }
+        }
+
+        decision = _finalize(
+            proposal,
+            compliance,
+            safetyApproved,
+            safetyReason,
+            bytes32(0),
+            decisionCode,
+            g3.exactVersion,
+            g3.pinnedModelId
+        );
+        if (decision.approved) {
+            receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
+        }
+    }
+
+    function _consumeActionBudget(bytes32 proposalHash, bytes32 pinnedModelId, bytes32 signerKey)
+        private
+        returns (bool allowed, bool safetyApproved, bytes32 safetyReason, bytes32 decisionCode)
+    {
+        try safetyPlane.consumeActionBudget(proposalHash, pinnedModelId, signerKey) returns (
+            bool budgetAllowed, bytes32 budgetReason
+        ) {
+            if (!budgetAllowed) {
+                bytes32 code = budgetReason == bytes32(0) ? ReasonCodes.REJECTED_RATE_LIMIT : budgetReason;
+                return (false, false, code, code);
+            }
+            return (true, true, bytes32(0), ReasonCodes.APPROVED);
+        } catch {
+            return (false, false, bytes32(0), ReasonCodes.REJECTED_INDETERMINATE);
+        }
     }
 
     function _evaluateG1ToG3(

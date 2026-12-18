@@ -15,12 +15,10 @@ import {ArkheZkVerifier} from "./ArkheZkVerifier.sol";
  */
 library Sp1Groth16VerifyingKey {
     /// @notice Hash do verificador SP1 Groth16 v5.0.0 (seletor `0xa4594c59`).
-    bytes32 internal constant SP1_V5_VERIFIER_HASH =
-        0xa4594c59bbc142f3b81c3ecb7f50a7c34bc9af7c4c444b5d48b795427e285913;
+    bytes32 internal constant SP1_V5_VERIFIER_HASH = 0xa4594c59bbc142f3b81c3ecb7f50a7c34bc9af7c4c444b5d48b795427e285913;
 
     /// @notice Hash do verificador SP1 Groth16 v4.0.0-rc.3 (seletor `0x11b6a09d`).
-    bytes32 internal constant SP1_V4_VERIFIER_HASH =
-        0x11b6a09d2c59202330880448a5b5835978d8b7d42989e8984c04861e8c4c3f01;
+    bytes32 internal constant SP1_V4_VERIFIER_HASH = 0x11b6a09d2c59202330880448a5b5835978d8b7d42989e8984c04861e8c4c3f01;
 
     /// @notice Retorna a `VerifyingKey` BN254 Groth16 de produção do SP1 v5.0.0.
     function sp1V5VerifyingKey() internal pure returns (ArkheZkVerifier.VerifyingKey memory vk) {

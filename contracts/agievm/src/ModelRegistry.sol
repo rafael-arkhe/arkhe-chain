@@ -10,7 +10,8 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///         ciclo de vida de esquemas de prova sob governança única no hub AGIEVM.
 /// @dev Preserva todos os mapeamentos históricos `modelId -> address` para que `replay(bytes,bytes32)`
 ///      permaneça verificável após rotações de `activeModelId` ou depreciação/revogação de esquemas.
-///      Rejeita aliases mutáveis ("latest", "prod", "stable", "default") na resolução por versão exata.
+///      Rejeita aliases mutáveis ("latest", "current", "stable", "prod", "production", "default",
+///      "canary", "staging", "head", "main") na resolução por versão exata.
 contract ModelRegistry is IModelVersionPromotionTarget {
     enum ProofSchemeStatus {
         UNREGISTERED,
@@ -164,9 +165,22 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     function isAlias(string calldata version) public pure returns (bool) {
         bytes memory b = bytes(version);
         if (b.length == 0) return true;
-        bytes32 h = keccak256(b);
-        return h == keccak256("latest") || h == keccak256("prod") || h == keccak256("stable")
-            || h == keccak256("default") || h == keccak256("current") || h == keccak256("head");
+        bytes32 h = keccak256(_toLowerAscii(b));
+        return h == keccak256("latest") || h == keccak256("current") || h == keccak256("stable")
+            || h == keccak256("prod") || h == keccak256("production") || h == keccak256("default")
+            || h == keccak256("canary") || h == keccak256("staging") || h == keccak256("head") || h == keccak256("main");
+    }
+
+    function _toLowerAscii(bytes memory input) private pure returns (bytes memory output) {
+        output = new bytes(input.length);
+        for (uint256 i = 0; i < input.length; i++) {
+            bytes1 c = input[i];
+            if (c >= 0x41 && c <= 0x5A) {
+                output[i] = bytes1(uint8(c) + 32);
+            } else {
+                output[i] = c;
+            }
+        }
     }
 
     /// @notice Retorna a política vigente de um esquema de prova.

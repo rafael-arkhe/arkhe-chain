@@ -313,7 +313,7 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     except ImportError as exc:
         raise RuntimeError(
             "arkhe_ann_py is unavailable in arkhe-runtime; build "
-            "rafael-arkhe/quadratic-agi/crates/arkhe-ann-py"
+            "arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py"
         ) from exc
 
     bundle = payload.get("bundle")
@@ -324,19 +324,35 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
     else:
         raise ValueError("bundle must be a JSON object or string")
 
-    bounds = payload.get("bounds")
-    if bounds is not None:
-        if not isinstance(bounds, dict):
-            raise ValueError("bounds must be a JSON object or null")
-        py_bounds = arkhe_ann_py.ConvergenceBounds(
-            max_weight_norm_fp=int(bounds["max_weight_norm_fp"]),
-            max_loss_delta_fp=int(bounds["max_loss_delta_fp"]),
-            min_entropy_fp=int(bounds["min_entropy_fp"]),
-            max_entropy_fp=int(bounds["max_entropy_fp"]),
+    raw_trusted = payload.get("trusted_pubkeys")
+    if (
+        not isinstance(raw_trusted, list)
+        or not raw_trusted
+        or not all(isinstance(pk, str) and pk.strip() for pk in raw_trusted)
+    ):
+        raise ValueError("trusted_pubkeys must be a non-empty list of non-empty strings")
+    trusted_pubkeys = [pk.strip() for pk in raw_trusted]
+
+    policy_ceiling = payload.get("policy_ceiling")
+    if policy_ceiling is None:
+        policy_ceiling = payload.get("bounds")
+
+    py_policy_ceiling = None
+    if policy_ceiling is not None:
+        if not isinstance(policy_ceiling, dict):
+            raise ValueError("policy_ceiling must be a JSON object or null")
+        py_policy_ceiling = arkhe_ann_py.ConvergenceBounds(
+            max_weight_norm_fp=int(policy_ceiling["max_weight_norm_fp"]),
+            max_loss_delta_fp=int(policy_ceiling["max_loss_delta_fp"]),
+            min_entropy_fp=int(policy_ceiling["min_entropy_fp"]),
+            max_entropy_fp=int(policy_ceiling["max_entropy_fp"]),
         )
-        state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, py_bounds)
-    else:
-        state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+
+    state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+        bundle_json,
+        trusted_pubkeys,
+        policy_ceiling=py_policy_ceiling,
+    )
 
     return {
         "verified": True,

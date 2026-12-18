@@ -544,6 +544,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor unlinkedBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade atomicGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        safetyPlane.setAuthorizedGate(address(atomicGate));
         atomicGate.setSeamS7(seamS7);
         atomicGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor unlinkedN1Anchor =
@@ -665,6 +666,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor secondBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade secondGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        safetyPlane.setAuthorizedGate(address(secondGate));
         secondGate.setSeamS7(seamS7);
         secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor secondN1Anchor = new WormGraphN1Anchor(secondBaseAnchor, verifier, safetyPlane, secondGate);

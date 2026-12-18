@@ -691,6 +691,7 @@ name = "arkhe-runtime"
 version = "0.1.0"
 source = { editable = "cognition/arkhe-runtime" }
 dependencies = [
+    { name = "arkhe-ann-py" },
     { name = "arkhe-attestation", extra = ["solidity"] },
     { name = "arkhe-native" },
     { name = "cryptography" },
@@ -708,6 +709,7 @@ agi-n1 = [
 [package.metadata]
 requires-dist = [
     { name = "agi-core", marker = "extra == 'agi-n1'", specifier = ">=0.1.0" },
+    { name = "arkhe-ann-py", editable = "p2p/crates/l4-governance/arkhe-ann-py" },
     { name = "arkhe-attestation", extras = ["solidity"], editable = "python/arkhe-attestation" },
     { name = "arkhe-native", editable = "python/arkhe-native" },
     { name = "cryptography", specifier = ">=42.0" },
