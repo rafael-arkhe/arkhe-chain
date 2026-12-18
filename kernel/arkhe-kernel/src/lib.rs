@@ -2923,7 +2923,7 @@ mod agi_gate_containment_tests {
     };
     use arkhe_governance::EvidenceKindRequirement;
 
-    struct AlwaysAllowPolicy;
+    pub(super) struct AlwaysAllowPolicy;
 
     impl PolicyResolver for AlwaysAllowPolicy {
         fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
@@ -3134,6 +3134,20 @@ mod agi_gate_containment_tests {
             "expected Allow with explicit AgiAuthorizationMetrics"
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agi_gate_containment_tests::AlwaysAllowPolicy;
+    use super::*;
+    use crate::agi_gate::{AgiAuthorizationMetrics, AgiGateBinding};
+    use crate::kill_switch_model::EStopState;
+    use arkhe_core::{
+        work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
+        worker::{CognitiveOperation, WorkerExecutionRecord},
+        Digest32,
+    };
+    use arkhe_governance::PolicyBinding;
 
     #[tokio::test]
     async fn containment_gate_rejects_missing_domain_evidence_when_key_configured() {
