@@ -159,109 +159,109 @@ spacing:
   space-2xl: 3rem
 ---
 
-## Brand & Style
+## Marca e Estilo
 
-This design system embodies the rigorous determinism, mathematical verifiability, and absolute integrity demanded by a mission-critical computational fiduciary layer and autonomous operating runtime. Designed explicitly for systems engineers, cryptographic auditors, and security architects, the visual language avoids decorative fluff in favor of high-density clarity, structural alignment, and sovereign execution transparency.
+Este design system materializa o determinismo rigoroso, a verificabilidade matemática e a integridade absoluta exigidos por uma camada fiduciária computacional de missão crítica e um runtime operacional autônomo. Projetada explicitamente para engenheiros de sistemas, auditores criptográficos e arquitetos de segurança, a linguagem visual evita adornos decorativos em favor de clareza de alta densidade, alinhamento estrutural e transparência de execução soberana.
 
-The aesthetic fuses **Modern Technical Architecture** with **Engineered Brutalism**:
-- **Absolute Precision**: Layouts reflect formal machine interfaces, micro-benchmarks, and kernel-level tracing rather than consumer application fluff.
-- **Fail-Closed Semantics**: Every state transition, cryptographic assertion, and capability grant is visually definitive; ambiguous UI states do not exist.
-- **Cryptographic Grounding**: Typography and spatial metrics optimize for continuous scanning of 256-bit hashes, zero-knowledge proofs, system capability manifests, and Rust memory-layout diagrams.
-- **Instrument-Grade Restraint**: Contrast ratios exceed enterprise accessibility benchmarks, pairing cold deep-obsidian baseplates with razor-sharp slate structural vectors and deterministic signal states.
+A estética funde **Arquitetura Técnica Moderna** com **Brutalismo de Engenharia**:
+- **Precisão Absoluta**: Os layouts refletem interfaces formais de máquina, microbenchmarks e rastreamento em nível de kernel em vez de recursos superficiais de aplicativos de consumo.
+- **Semântica Fail-Closed**: Cada transição de estado, asserção criptográfica e concessão de capacidade é visualmente definitiva; estados ambíguos de interface não existem.
+- **Ancoragem Criptográfica**: A tipografia e as métricas espaciais são otimizadas para leitura contínua de hashes de 256 bits, provas de conhecimento zero, manifestos de capacidades do sistema e diagramas de layout de memória Rust.
+- **Contenção de Grau Instrumental**: As razões de contraste superam os padrões corporativos de acessibilidade, combinando bases em obsidiana profunda fria com vetores estruturais em ardósia afiados e estados de sinalização determinísticos.
 
-## Colors
+## Cores
 
-The color palette is engineered specifically for sustained optical performance under dense data loads, using strict functional semantic mapping:
+A paleta de cores é projetada especificamente para desempenho óptico sustentado sob cargas densas de dados, utilizando mapeamento semântico funcional estrito:
 
-### Background Architecture & Structural Tiers
-- **Canvas Base (Deep Obsidian)**: `#0A0D12` — Primary non-emissive backdrop; eliminates screen glare and establishes terminal-grade depth.
-- **Surface Elevation 1 (Engine Bed)**: `#0E131B` — Primary container background for operational panels, memory maps, and execution tables.
-- **Surface Elevation 2 (Active Core)**: `#151C28` — Secondary interactive surfaces, toolbars, modal headers, and raised telemetry cards.
-- **Surface Elevation 3 (Focused State)**: `#1B2434` — Hover states, code line active highlights, and active breadcrumbs.
-- **Structural Boundaries (Slate Wire)**: `#243044` — 1px deterministic dividers, matrix grids, and bounding boxes.
-- **Subtle Partition**: `#1A2332` — Micro-borders for secondary structural tables and internal splitters.
+### Arquitetura de Fundo e Níveis Estruturais
+- **Canvas Base (Deep Obsidian)**: `#0A0D12` — Plano de fundo principal não emissivo; elimina reflexos na tela e estabelece profundidade de grau terminal.
+- **Elevação de Superfície 1 (Base do Motor)**: `#0E131B` — Fundo principal de contêineres para painéis operacionais, mapas de memória e tabelas de execução.
+- **Elevação de Superfície 2 (Núcleo Ativo)**: `#151C28` — Superfícies interativas secundárias, barras de ferramentas, cabeçalhos de modais e cartões de telemetria elevados.
+- **Elevação de Superfície 3 (Estado Focado)**: `#1B2434` — Estados de hover, destaques ativos de linha de código e trilhas de navegação ativas.
+- **Fronteiras Estruturais (Slate Wire)**: `#243044` — Divisores determinísticos de 1px, grades matriciais e caixas delimitadoras.
+- **Partição Sutil**: `#1A2332` — Microbordas para tabelas estruturais secundárias e divisores internos.
 
-### Deterministic State Signals
-- **Primary / Verified Attestation (Emerald Deterministic)**: `#10B981` — Validated cryptographic proofs, green-lit capability grants, operational health, and verified BLAKE3 hashes.
-- **Secondary / Kernel Subsystem (Cyber Blue)**: `#38BDF8` — Runtime primitives, active execution threads, memory pointers, Rust traits, and syscall triggers.
-- **Tertiary / Audit Telemetry (Audit Amber)**: `#F59E0B` — Memory pressure, uncommitted fiduciary proposals, audit warnings, and non-blocking invariant cautions.
-- **Critical Failure / Fail-Closed (Crimson Denied)**: `#EF4444` — Proof failure, capability revocation, untrusted environment assertion, and memory violations.
+### Sinais de Estado Determinísticos
+- **Primário / Atestação Verificada (Esmeralda Determinístico)**: `#10B981` — Provas criptográficas validadas, concessões de capacidade aprovadas, integridade operacional e hashes BLAKE3 verificados.
+- **Secundário / Subsistema de Kernel (Azul Cibernético)**: `#38BDF8` — Primitivas de runtime, threads de execução ativas, ponteiros de memória, traits Rust e gatilhos de syscall.
+- **Terciário / Telemetria de Auditoria (Âmbar de Auditoria)**: `#F59E0B` — Pressão de memória, propostas fiduciárias não confirmadas, alertas de auditoria e avisos de invariantes não bloqueantes.
+- **Falha Crítica / Fail-Closed (Carmesim Negado)**: `#EF4444` — Falha de prova, revogação de capacidade, asserção de ambiente não confiável e violações de memória.
 
-### Monochromatic Text & Readability Tiers
-- **Text Ultra-High (Primary Metric)**: `#F1F5F9` — Spec titles, hash values, execution metrics, and active syntax tokens.
-- **Text Balanced (Functional Data)**: `#94A3B8` — Table rows, body specifications, and architectural documentation.
-- **Text Low-Contrast (Metadata / Timestamps)**: `#64748B` — Memory offsets, invariant keys, line numbers, and deactivated states.
+### Texto Monocromático e Níveis de Legibilidade
+- **Texto Ultra-Alto (Métrica Primária)**: `#F1F5F9` — Títulos de especificação, valores de hash, métricas de execução e tokens de sintaxe ativos.
+- **Texto Equilibrado (Dados Funcionais)**: `#94A3B8` — Linhas de tabela, corpo de especificações e documentação arquitetural.
+- **Texto Baixo Contraste (Metadados / Carimbos de Tempo)**: `#64748B` — Deslocamentos de memória, chaves de invariantes, números de linha e estados desativados.
 
-## Typography
+## Tipografia
 
-The typographic hierarchy prioritizes technical legibility, optical differentiation of cryptographic strings, and structural scanning speed under operational tension.
+A hierarquia tipográfica prioriza legibilidade técnica, diferenciação óptica de cadeias criptográficas e velocidade de leitura estrutural sob tensão operacional.
 
-- **Dual-Engine Type System**:
-  - **Interface & Prose (`Inter`)**: Engineered for tabular clarity, crisp legibility at small sizes, and neutral rendering of technical prose. Figures must use tabular formatting (`font-variant-numeric: tabular-nums`) by default across all dashboards.
-  - **Runtime & Contracts (`JetBrains Mono`)**: Applied to all cryptographic hashes, memory addresses, byte offsets, Rust code snippets, capability matrices, and audit logs. Ensures unambiguous differentiation between `0` and `O`, `1` and `l`, and invariant indicators.
-- **Typographic Rules**:
-  - `label-caps` must strictly be set in `text-transform: uppercase` with deliberate micro-letter-spacing (`0.08em`) for hardware-inspired panel markings (e.g., `TCB_STATUS`, `HASH_VERIFIED`, `RING_0`).
-  - Cryptographic values (e.g., BLAKE3 digests) must never wrap mid-character; they must render in `code-sm` or `code-md` inside scrollable or truncated single-line containers with copy-on-click telemetry.
+- **Sistema Tipográfico de Motor Duplo**:
+  - **Interface e Prosa (`Inter`)**: Projetada para clareza tabular, legibilidade nítida em tamanhos reduzidos e renderização neutra de prosa técnica. Algarismos devem usar formatação tabular (`font-variant-numeric: tabular-nums`) por padrão em todos os painéis.
+  - **Runtime e Contratos (`JetBrains Mono`)**: Aplicada a todos os hashes criptográficos, endereços de memória, deslocamentos em bytes, trechos de código Rust, matrizes de capacidades e logs de auditoria. Garante diferenciação inequívoca entre `0` e `O`, `1` e `l`, e indicadores de invariantes.
+- **Regras Tipográficas**:
+  - `label-caps` deve ser definido estritamente em `text-transform: uppercase` com espaçamento microtipográfico deliberado (`0.08em`) para marcações de painel inspiradas em hardware (ex.: `TCB_STATUS`, `HASH_VERIFIED`, `RING_0`).
+  - Valores criptográficos (ex.: digests BLAKE3) nunca devem quebrar linha no meio de um caractere; devem ser renderizados em `code-sm` ou `code-md` dentro de contêineres de linha única roláveis ou truncados com telemetria de cópia ao clicar.
 
-## Layout & Spacing
+## Layout e Espaçamento
 
-The layout is built around high-density engineering workspaces, structural data docking, and interactive reference splitters:
+O layout é construído em torno de ambientes de engenharia de alta densidade, acoplamento estrutural de dados e divisores de referência interativos:
 
-- **Structural Grid Strategy**:
-  - **Desktop (>= 1280px)**: 12-column or 16-column continuous fluid workbench. Standard gutter of `1.5rem` (`24px`) and canvas margin of `2rem` (`32px`). Multi-pane docking architectures: Navigation Tree (240px fixed), Primary Engineering Workspace (fluid), and Real-Time Verification Telemetry Rail (320px fixed).
-  - **Tablet (768px – 1279px)**: 8-column layout with `1rem` (`16px`) gutters and margins. Telemetry rails collapse into bottom drawers or contextual sidebars.
-  - **Mobile (< 768px)**: 4-column layout with `1rem` margin. Panes stack strictly top-to-bottom: System Status Banner -> Primary Workspace -> Event Log Stream.
-- **Information Density Rhythm**:
-  - Spacing follows a modular 4px base (`0.25rem`). Critical tabular data and diagnostic terminals use condensed paddings (`space-xs` and `space-sm`) to maximize visible context without vertical displacement.
-  - Section-level separations maintain strict mathematical rhythm (`space-lg` to `space-2xl`) using 1px slate structural dividers rather than large swathes of empty negative space.
+- **Estratégia de Grade Estrutural**:
+  - **Desktop (>= 1280px)**: Bancada fluida contínua de 12 ou 16 colunas. Medianiz padrão de `1.5rem` (`24px`) e margem de canvas de `2rem` (`32px`). Arquiteturas de acoplamento multipainel: Árvore de Navegação (240px fixos), Área Principal de Engenharia (fluida) e Trilho de Telemetria de Verificação em Tempo Real (320px fixos).
+  - **Tablet (768px – 1279px)**: Layout de 8 colunas com medianizes e margens de `1rem` (`16px`). Os trilhos de telemetria recolhem-se em gavetas inferiores ou barras laterais contextuais.
+  - **Mobile (< 768px)**: Layout de 4 colunas com margem de `1rem`. Os painéis empilham-se estritamente de cima para baixo: Faixa de Estado do Sistema -> Área Principal -> Fluxo de Log de Eventos.
+- **Ritmo de Densidade Informacional**:
+  - O espaçamento segue uma base modular de 4px (`0.25rem`). Dados tabulares críticos e terminais de diagnóstico usam preenchimentos condensados (`space-xs` e `space-sm`) para maximizar o contexto visível sem deslocamento vertical.
+  - Separações em nível de seção mantêm ritmo matemático estrito (`space-lg` a `space-2xl`) utilizando divisores estruturais em ardósia de 1px em vez de amplas faixas de espaço negativo vazio.
 
-## Elevation & Depth
+## Elevação e Profundidade
 
-This design system avoids blurry drop-shadows and skeuomorphic lighting in favor of **Crisp Architectural Layering** and **Luminescent Border Highlights**:
+Este design system evita sombras projetadas desfocadas e iluminação esqueuomórfica em favor de **Camadas Arquiteturais Nítidas** e **Destaques Luminescentes de Borda**:
 
-- **Layer 0 (Base Canvas - `#0A0D12`)**: The unmovable kernel baseline. No borders, pure absorption.
-- **Layer 1 (Recessed/Embedded Wells - `#080A0E`)**: Inner viewports, code editors, terminal output, and log streaming consoles. Outlined with `1px solid #1A2332` with an inset shadow (`inset 0 1px 2px rgba(0, 0, 0, 0.6)`).
-- **Layer 2 (Primary Structures - `#0E131B`)**: Architectural cards, data tables, and tree diagrams. Framed with a precise `1px solid #243044` border. No drop shadow.
-- **Layer 3 (Active Overlays & Modals - `#151C28`)**: Context menus, cryptographic sign-off dialogs, and capability selectors. Bordered with `1px solid #38BDF8` (at 40% alpha) and elevated using a deep directional shadow: `0 8px 32px -4px rgba(0, 0, 0, 0.8)`.
-- **Luminescent Accent Strokes**: Interactive cards in hover or active execution states gain an inner glow effect via `box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.2)` or `rgba(56, 189, 248, 0.2)` rather than outward diffusion.
+- **Camada 0 (Canvas Base - `#0A0D12`)**: A linha de base inamovível do kernel. Sem bordas, absorção pura.
+- **Camada 1 (Poços Recuados/Embutidos - `#080A0E`)**: Viewports internos, editores de código, saída de terminal e consoles de transmissão de logs. Contornados com `1px solid #1A2332` e sombra interna (`inset 0 1px 2px rgba(0, 0, 0, 0.6)`).
+- **Camada 2 (Estruturas Primárias - `#0E131B`)**: Cartões arquiteturais, tabelas de dados e diagramas em árvore. Emoldurados com borda precisa de `1px solid #243044`. Sem sombra projetada.
+- **Camada 3 (Sobreposições Ativas e Modais - `#151C28`)**: Menus contextuais, diálogos de assinatura criptográfica e seletores de capacidade. Com borda de `1px solid #38BDF8` (40% de transparência) e elevados por sombra direcional profunda: `0 8px 32px -4px rgba(0, 0, 0, 0.8)`.
+- **Traços Luminescentes de Acento**: Cartões interativos em estado de hover ou execução ativa recebem efeito de brilho interno via `box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.2)` ou `rgba(56, 189, 248, 0.2)` em vez de difusão externa.
 
-## Shapes
+## Formas
 
-The shape grammar is calibrated for **Industrial Precision** (`roundedness: 1` — Soft / Ultra-compact corner radii):
+A gramática de formas é calibrada para **Precisão Industrial** (`roundedness: 1` — raios de canto suaves e ultracompactos):
 
-- **Corner Radii Rules**:
-  - `rounded-none` (`0px`): Outer console frames, code editor containers, data table headers, and split-pane dividers.
-  - `rounded-sm` (`2px` / `0.125rem`): Inline badges, code blocks, hash chips, progress segments, and micro-steppers.
-  - `rounded-md` (`4px` / `0.25rem`): Standard interactive targets including buttons, input fields, dropdown menus, and card perimeters.
-  - `rounded-lg` (`8px` / `0.5rem`): Dialog viewports and isolated system modals.
-  - Continuous circular geometries (`9999px`) are strictly forbidden, with the single exception of status beacon pulse dots (`6px` or `8px` indicators).
+- **Regras de Raio de Canto**:
+  - `rounded-none` (`0px`): Molduras externas de console, contêineres de editor de código, cabeçalhos de tabela de dados e divisores de painel dividido.
+  - `rounded-sm` (`2px` / `0.125rem`): Emblemas inline, blocos de código, chips de hash, segmentos de progresso e microindicadores de etapas.
+  - `rounded-md` (`4px` / `0.25rem`): Alvos interativos padrão, incluindo botões, campos de entrada, menus suspensos e perímetros de cartões.
+  - `rounded-lg` (`8px` / `0.5rem`): Viewports de diálogo e modais isolados do sistema.
+  - Geometrias circulares contínuas (`9999px`) são estritamente proibidas, com a única exceção dos pontos pulsantes de sinalização de estado (indicadores de `6px` ou `8px`).
 
-## Components
+## Componentes
 
-### Buttons & Cryptographic Actuators
-- **Primary / Authorize**: Solid `#10B981` with `#0A0D12` text in `Inter` Medium (`14px`). Hover transitions to `#059669`. Focused state triggers a `2px solid rgba(16, 185, 129, 0.4)` offset ring.
-- **Secondary / Syscall**: Background `#151C28`, border `1px solid #243044`, text `#38BDF8`. Hover updates border to `#38BDF8` and background to `#1B2434`.
-- **Fail-Closed / Revoke**: Background `rgba(239, 68, 68, 0.1)`, border `1px solid rgba(239, 68, 68, 0.4)`, text `#EF4444`. Hover switches to solid `#EF4444` with `#0A0D12` text.
-- **Button Sizing**: Compact height (`32px` standard, `26px` dense) to retain terminal efficiency.
+### Botões e Atuadores Criptográficos
+- **Primário / Autorizar**: `#10B981` sólido com texto `#0A0D12` em `Inter` Medium (`14px`). O hover transita para `#059669`. O estado focado aciona um anel deslocado de `2px solid rgba(16, 185, 129, 0.4)`.
+- **Secundário / Syscall**: Fundo `#151C28`, borda `1px solid #243044`, texto `#38BDF8`. O hover atualiza a borda para `#38BDF8` e o fundo para `#1B2434`.
+- **Fail-Closed / Revogar**: Fundo `rgba(239, 68, 68, 0.1)`, borda `1px solid rgba(239, 68, 68, 0.4)`, texto `#EF4444`. O hover alterna para `#EF4444` sólido com texto `#0A0D12`.
+- **Dimensionamento de Botões**: Altura compacta (`32px` padrão, `26px` densa) para preservar a eficiência de terminal.
 
-### Input Fields & Parameter Consoles
-- **Base Style**: Background `#080A0E`, border `1px solid #243044`, text `#F1F5F9` in `JetBrains Mono` (`13px`).
-- **Focus**: Border switches cleanly to `#38BDF8` with a subtle `box-shadow: 0 0 0 1px #38BDF8`. No default browser glow.
-- **Validation Indicators**: An immutable right-hand indicator showing BLAKE3 validation checkmark (`#10B981`) or invalid capability state (`#EF4444`).
+### Campos de Entrada e Consoles de Parâmetros
+- **Estilo Base**: Fundo `#080A0E`, borda `1px solid #243044`, texto `#F1F5F9` em `JetBrains Mono` (`13px`).
+- **Foco**: A borda muda de forma limpa para `#38BDF8` com `box-shadow: 0 0 0 1px #38BDF8` sutil. Sem brilho padrão do navegador.
+- **Indicadores de Validação**: Indicador imutável à direita exibindo marca de validação BLAKE3 (`#10B981`) ou estado de capacidade inválida (`#EF4444`).
 
-### Chips, Badges & Cryptographic Tags
-- **Hash / Capability Chip**: Mono font (`code-sm`), background `#0E131B`, border `1px solid #243044`, text `#94A3B8`. Displays a prefix icon (e.g., key, shield) and appends a copy icon on mouse hover.
-- **State Badges**:
-  - `VERIFIED`: Background `rgba(16, 185, 129, 0.1)`, border `rgba(16, 185, 129, 0.3)`, text `#10B981`.
-  - `KERNEL_EXEC`: Background `rgba(56, 189, 248, 0.1)`, border `rgba(56, 189, 248, 0.3)`, text `#38BDF8`.
-  - `AUDIT_HOLD`: Background `rgba(245, 158, 11, 0.1)`, border `rgba(245, 158, 11, 0.3)`, text `#F59E0B`.
-  - `FAIL_CLOSED`: Background `rgba(239, 68, 68, 0.1)`, border `rgba(239, 68, 68, 0.3)`, text `#EF4444`.
+### Chips, Emblemas e Etiquetas Criptográficas
+- **Chip de Hash / Capacidade**: Fonte monoespaçada (`code-sm`), fundo `#0E131B`, borda `1px solid #243044`, texto `#94A3B8`. Exibe um ícone prefixo (ex.: chave, escudo) e adiciona um ícone de cópia ao passar o cursor.
+- **Emblemas de Estado**:
+  - `VERIFIED`: Fundo `rgba(16, 185, 129, 0.1)`, borda `rgba(16, 185, 129, 0.3)`, texto `#10B981`.
+  - `KERNEL_EXEC`: Fundo `rgba(56, 189, 248, 0.1)`, borda `rgba(56, 189, 248, 0.3)`, texto `#38BDF8`.
+  - `AUDIT_HOLD`: Fundo `rgba(245, 158, 11, 0.1)`, borda `rgba(245, 158, 11, 0.3)`, texto `#F59E0B`.
+  - `FAIL_CLOSED`: Fundo `rgba(239, 68, 68, 0.1)`, borda `rgba(239, 68, 68, 0.3)`, texto `#EF4444`.
 
-### Data Tables & Invariant Matrices
-- **Table Headers**: Background `#0E131B`, text `label-caps` in `#64748B`, border-bottom `1px solid #243044`, height `32px`.
-- **Table Rows**: Monospace values formatted with `tabular-nums`. Height `36px`. Zebra striping avoided; row separation handled strictly via `1px solid #1A2332`. Hover state highlights full row in `#151C28`.
+### Tabelas de Dados e Matrizes de Invariantes
+- **Cabeçalhos de Tabela**: Fundo `#0E131B`, texto `label-caps` em `#64748B`, borda inferior `1px solid #243044`, altura `32px`.
+- **Linhas de Tabela**: Valores monoespaçados formatados com `tabular-nums`. Altura `36px`. Evita-se listrado zebrado; a separação entre linhas é feita estritamente via `1px solid #1A2332`. O estado de hover destaca toda a linha em `#151C28`.
 
-### Specialized Domain Components
-- **BLAKE3 Hash Inspector**: Dual-segment inline atom. Left segment holds the algorithm label `B3` in `#38BDF8` on `#080A0E`; right segment displays truncated digest `7a1f…c84e` in `#F1F5F9`. Hover expands to full 64-character hex with verification tooltip.
-- **TCB State Ledger**: Real-time event log featuring micro-status indicators (flashing green beacon for deterministic tick sync), monotonic counter offsets, and isolated Rust error traces rendered with colored syntax highlighting.
-- **Capability Access Matrix**: Split-grid card showing caller identity, memory page permissions (`r-x`, `rw-`, `---`), and zero-knowledge validity attestations enclosed in slate framing.
+### Componentes Especializados de Domínio
+- **Inspetor de Hash BLAKE3**: Átomo inline de segmento duplo. O segmento esquerdo traz o rótulo de algoritmo `B3` em `#38BDF8` sobre `#080A0E`; o segmento direito exibe o digest truncado `7a1f…c84e` em `#F1F5F9`. O hover expande para o hexadecimal completo de 64 caracteres com dica de verificação.
+- **Registro Imutável de Estado TCB**: Log de eventos em tempo real com microindicadores de estado (sinalizador verde pulsante para sincronização determinística de ticks), deslocamentos de contador monotônico e rastros de erro Rust isolados renderizados com realce de sintaxe colorido.
+- **Matriz de Acesso por Capacidades**: Cartão em grade dividida exibindo identidade do chamador, permissões de página de memória (`r-x`, `rw-`, `---`) e atestações de validade de conhecimento zero emolduradas em ardósia.

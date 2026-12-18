@@ -129,95 +129,95 @@ spacing:
   space-xl: 2rem
 ---
 
-## Brand & Style
-The design system establishes a high-integrity, mission-critical operational workspace engineered for cryptographic verification, formal methods tooling, and deterministic proof pipelines. Its aesthetic is grounded in **Technical Cybernetic Brutalism paired with Precision High-Density Telemetry**.
+## Marca e Estilo
+Este design system estabelece um ambiente operacional de alta integridade e missão crítica projetado para verificação criptográfica, ferramental de métodos formais e pipelines determinísticos de prova. Sua estética fundamenta-se em **Brutalismo Cibernético Técnico combinado com Telemetria de Alta Densidade e Precisão**.
 
-The target audience comprises cryptographers, security research engineers, and formal verification architects who interact with complex AST trees, zero-knowledge constraint circuits, and automated theorem provers. The interface avoids frivolous decorative flair, prioritizing low eye-strain, surgical information hierarchy, deterministic status recognition, and immediate visual feedback. 
+O público-alvo abrange criptógrafos, engenheiros de pesquisa em segurança e arquitetos de verificação formal que interagem com árvores AST complexas, circuitos de restrições de conhecimento zero e provadores automáticos de teoremas. A interface evita adornos decorativos supérfluos, priorizando baixo cansaço visual, hierarquia cirúrgica da informação, reconhecimento determinístico de estados e retorno visual imediato.
 
-Visual signatures include structural void surfaces, calibrated 1px technical divider grids, crisp monospace telemetry readouts, status glows with disciplined luminescence, and compact layout density that treats screen space with zero waste.
+As assinaturas visuais incluem superfícies estruturais em vazio escuro, grades divisoras técnicas calibradas de 1px, leituras de telemetria monoespaçadas nítidas, brilhos de estado com luminescência disciplinada e densidade de layout compacta que aproveita o espaço de tela sem desperdício.
 
-## Colors
-The color architecture relies on high-contrast tactical dark surfaces, deep void planes, and luminous signal colors that convey verified cryptographic states.
+## Cores
+A arquitetura de cores apoia-se em superfícies escuras táticas de alto contraste, planos de vazio profundo e cores de sinalização luminosas que comunicam estados criptográficos verificados.
 
-### Palette Architecture
-- **Obsidian Voids (Canvas & Foundation):** 
-  - Base canvas: `#090D14` (absolute low-luminescence base)
-  - Surface Tier 1 (Panels, Nav): `#0D1322`
-  - Surface Tier 2 (Cards, Interactive Drawers): `#0F172A`
-  - Surface Elevated (Popovers, Modals): `#151E34`
-- **Structural Dividers & Outlines:**
-  - Ghost border: `#1E293B`
-  - Active/Focused border: `#334155`
-  - Accent focus ring: `rgba(0, 240, 255, 0.45)`
-- **Core Signal Vectors:**
-  - **Terminal Cyan / Electric Pulse (`#00F0FF`):** Primary interactive focus, active AST nodes, active trace states, primary buttons.
-  - **Sub-Zero Blue (`#38BDF8`):** Secondary interactive components, hovered items, telemetry metrics, metadata links.
-  - **Integrity Emerald (`#10B981`):** Formally proven gates, passing constraint sets, verified zero-knowledge circuits, invariant matches.
-  - **Telemetry Amber (`#F59E0B`):** Unresolved lemmas, solver timeouts, structural warnings, unoptimized constraint weights.
-  - **Fail-Closed Crimson (`#EF4444`):** Verification rejections, proof disproofs, invalid circuit constraints, integrity breaches.
+### Arquitetura da Paleta
+- **Vazios de Obsidiana (Canvas e Fundação):**
+  - Canvas base: `#090D14` (base absoluta de baixa luminescência)
+  - Superfície Nível 1 (Painéis, Navegação): `#0D1322`
+  - Superfície Nível 2 (Cartões, Gavetas Interativas): `#0F172A`
+  - Superfície Elevada (Popovers, Modais): `#151E34`
+- **Divisores Estruturais e Contornos:**
+  - Borda fantasma: `#1E293B`
+  - Borda ativa/focada: `#334155`
+  - Anel de foco de acento: `rgba(0, 240, 255, 0.45)`
+- **Vetores de Sinalização Principais:**
+  - **Ciano Terminal / Pulso Elétrico (`#00F0FF`):** Foco interativo primário, nós AST ativos, estados de rastreamento ativos e botões primários.
+  - **Azul Subzero (`#38BDF8`):** Componentes interativos secundários, itens sob o cursor, métricas de telemetria e links de metadados.
+  - **Esmeralda de Integridade (`#10B981`):** Portões provados formalmente, conjuntos de restrições aprovados, circuitos de conhecimento zero verificados e invariantes atendidos.
+  - **Âmbar de Telemetria (`#F59E0B`):** Lemas não resolvidos, tempos limite de solucionador, alertas estruturais e pesos de restrição não otimizados.
+  - **Carmesim Fail-Closed (`#EF4444`):** Rejeições de verificação, refutações de prova, restrições de circuito inválidas e violações de integridade.
 
-Color is strictly functional: no colored glow or hue appears unless indicating state, structural verification, or direct user focus.
+A cor é estritamente funcional: nenhum brilho ou matiz colorido aparece a menos que indique estado, verificação estrutural ou foco direto do usuário.
 
-## Typography
-The typographic system pairs the cold geometric structure of **Space Grotesk** for structural section titles and system headers, the dense legibility of **Geist** for documentation and operational parameters, and the mathematical precision of **JetBrains Mono** for all code blocks, telemetry feeds, mathematical assertions, hashes, and gate statuses.
+## Tipografia
+O sistema tipográfico combina a estrutura geométrica fria da **Space Grotesk** para títulos estruturais de seção e cabeçalhos do sistema, a legibilidade densa da **Geist** para documentação e parâmetros operacionais, e a precisão matemática da **JetBrains Mono** para todos os blocos de código, fluxos de telemetria, asserções matemáticas, hashes e estados de portão.
 
-- All hashes, public keys, memory addresses, and proof constraints render exclusively in `JetBrains Mono` with tabular numerals (`tnum`) activated by default.
-- Structural status badges and micro-telemetry utilize uppercase `label-caps` for optimal legibility at micro scales.
+- Todos os hashes, chaves públicas, endereços de memória e restrições de prova são renderizados exclusivamente em `JetBrains Mono` com algarismos tabulares (`tnum`) ativados por padrão.
+- Emblemas de estado estrutural e microtelemetria utilizam `label-caps` em maiúsculas para legibilidade otimizada em microescalas.
 
-## Layout & Spacing
-The layout model employs an ultra-compact, high-efficiency pane architecture configured as a split-workbench. It utilizes a fluid CSS grid framework anchored to strict 4px grid intervals:
+## Layout e Espaçamento
+O modelo de layout emprega uma arquitetura de painéis ultracompacta e de alta eficiência configurada como bancada dividida (*split-workbench*). Utiliza um framework de grade CSS fluida ancorado a intervalos estritos de 4px:
 
-- **Desktop (>=1280px):** Multi-column workbench with a collapsible tree-explorer panel (260px fixed), primary interactive verification pipeline / canvas (fluid, spans remaining width), and a context-sensitive telemetry inspector sidebar (320px fixed).
-- **Tablet (768px - 1279px):** Two-pane view with collapsible secondary telemetry drawers, overlay inspector, and fixed 12px gutters.
-- **Mobile (<768px):** Single-column stacked mode with tabbed pane switching (`Explorer`, `Pipeline`, `Inspector`) and 8px compact edge margins.
+- **Desktop (>=1280px):** Bancada multicoluna com painel explorador em árvore recolhível (260px fixos), pipeline/canvas principal de verificação interativa (fluido, ocupando a largura restante) e barra lateral de inspeção de telemetria sensível ao contexto (320px fixos).
+- **Tablet (768px - 1279px):** Visualização em dois painéis com gavetas secundárias de telemetria recolhíveis, inspetor sobreposto e medianizes fixos de 12px.
+- **Mobile (<768px):** Modo empilhado em coluna única com alternância de painéis por abas (`Explorer`, `Pipeline`, `Inspector`) e margens externas compactas de 8px.
 
-Dense information packing is maintained across all views: gap allowances prioritize maximum code and node visibility over open void padding.
+O empacotamento denso de informações é mantido em todas as visualizações: os espaçamentos priorizam a máxima visibilidade de código e nós em detrimento de grandes áreas vazias.
 
-## Elevation & Depth
-Elevation in this system eschews soft, diffuse skeuomorphic drop shadows. Instead, it relies on **Tonal Stratification with Crisp Low-Contrast Outlines and Selective Photonic Back-Glows**:
+## Elevação e Profundidade
+A elevação neste sistema descarta sombras projetadas difusas e esqueuomórficas. Em vez disso, apoia-se em **Estratificação Tonal com Contornos Nítidos de Baixo Contraste e Retrobrilhos Fotônicos Seletivos**:
 
-- **Ground Zero (Canvas):** Pure `#090D14` back-surface.
-- **Tier 1 (Base Panels & Code Viewers):** `#0D1322` bounded by 1px solid `#1E293B`.
-- **Tier 2 (Cards, Gates & Nodes):** `#0F172A` with 1px border `#334155`.
-- **Active Node Accent Elevation:** When a verification gate, pipeline node, or telemetry block is actively focused, its border switches to `#00F0FF` with a tightly bounded linear photonic outline: `0 0 12px rgba(0, 240, 255, 0.25)`.
-- **Floating Overlays & Context Menus:** Layered at `#151E34` with a 1px border of `#38BDF8` (at 40% alpha) and a deep directional drop shadow: `0 8px 24px -4px rgba(0, 0, 0, 0.8)`.
+- **Marco Zero (Canvas):** Superfície de fundo pura `#090D14`.
+- **Nível 1 (Painéis Base e Visualizadores de Código):** `#0D1322` delimitado por `1px solid #1E293B`.
+- **Nível 2 (Cartões, Portões e Nós):** `#0F172A` com borda de 1px `#334155`.
+- **Elevação de Acento de Nó Ativo:** Quando um portão de verificação, nó de pipeline ou bloco de telemetria recebe foco ativo, sua borda muda para `#00F0FF` com contorno fotônico linear bem contido: `0 0 12px rgba(0, 240, 255, 0.25)`.
+- **Sobreposições Flutuantes e Menus Contextuais:** Posicionados em `#151E34` com borda de 1px `#38BDF8` (40% de transparência) e sombra direcional profunda: `0 8px 24px -4px rgba(0, 0, 0, 0.8)`.
 
-## Shapes
-A constrained roundedness level of `1` (Soft: 0.25rem / 4px default) enforces an engineered, machine-tooled profile across the entire workspace.
+## Formas
+Um nível restrito de arredondamento `1` (Suave: `0.25rem` / 4px padrão) impõe um perfil usinado e técnico em todo o ambiente de trabalho.
 
-- **Panels, Windows, & Cards:** 4px radius (`0.25rem`) to preserve strict architectural alignment.
-- **Interactive Badges & Status Chips:** 2px to 4px radius for a technical hardware tag look (avoiding soft organic capsules).
-- **Code Highlights & Inline Variables:** 2px radius.
-- **Pipeline Gate Connectors:** Square or chamfered terminals to preserve mechanical feel.
+- **Painéis, Janelas e Cartões:** Raio de 4px (`0.25rem`) para preservar o alinhamento arquitetural estrito.
+- **Emblemas Interativos e Etiquetas de Estado:** Raio de 2px a 4px para aparência técnica de etiqueta de hardware (evitando cápsulas orgânicas suaves).
+- **Destaques de Código e Variáveis Inline:** Raio de 2px.
+- **Conectores de Portão de Pipeline:** Terminais quadrados ou chanfrados para preservar o aspecto mecânico.
 
-## Components
+## Componentes
 
-### 1. Buttons
-- **Primary Cybernetic Action:** Background `#00F0FF`, text `#090D14` (semi-bold monospace), 4px border radius. On hover: background `#38BDF8`, subtle glow `0 0 8px rgba(0,240,255,0.4)`.
-- **Secondary Ghost Action:** Transparent background, 1px solid `#334155`, text `#F8FAFC`. On hover: border-color `#38BDF8`, background `rgba(56, 189, 248, 0.08)`.
-- **Destructive Fail-Closed Action:** Background `rgba(239, 68, 68, 0.1)`, 1px solid `#EF4444`, text `#EF4444`.
+### 1. Botões
+- **Ação Cibernética Primária:** Fundo `#00F0FF`, texto `#090D14` (monoespaçado seminegrito), raio de borda de 4px. No hover: fundo `#38BDF8`, brilho sutil `0 0 8px rgba(0,240,255,0.4)`.
+- **Ação Fantasma Secundária:** Fundo transparente, `1px solid #334155`, texto `#F8FAFC`. No hover: cor da borda `#38BDF8`, fundo `rgba(56, 189, 248, 0.08)`.
+- **Ação Destrutiva Fail-Closed:** Fundo `rgba(239, 68, 68, 0.1)`, `1px solid #EF4444`, texto `#EF4444`.
 
-### 2. Status Pill Badges
-- Compact inline components formatted with `label-caps`.
-- **Verified:** Background `rgba(16, 185, 129, 0.12)`, border `1px solid rgba(16, 185, 129, 0.3)`, text `#10B981`, leading pulse dot in solid `#10B981`.
-- **Warning / Lemma:** Background `rgba(245, 158, 11, 0.12)`, border `1px solid rgba(245, 158, 11, 0.3)`, text `#F59E0B`.
-- **Rejected / Invalid:** Background `rgba(239, 68, 68, 0.12)`, border `1px solid rgba(239, 68, 68, 0.3)`, text `#EF4444`.
+### 2. Emblemas de Estado em Cápsula
+- Componentes inline compactos formatados com `label-caps`.
+- **Verificado:** Fundo `rgba(16, 185, 129, 0.12)`, borda `1px solid rgba(16, 185, 129, 0.3)`, texto `#10B981`, ponto de pulso inicial sólido em `#10B981`.
+- **Alerta / Lema:** Fundo `rgba(245, 158, 11, 0.12)`, borda `1px solid rgba(245, 158, 11, 0.3)`, texto `#F59E0B`.
+- **Rejeitado / Inválido:** Fundo `rgba(239, 68, 68, 0.12)`, borda `1px solid rgba(239, 68, 68, 0.3)`, texto `#EF4444`.
 
-### 3. Verification Gate Pipeline Visualizer
-- Horizontal linked node sequence.
-- **Node Structure:** Rectangular 4px card containing gate title (`Space Grotesk`), proof duration in ms (`JetBrains Mono`), and pass/fail icon.
-- **Connecting Traces:** 2px lines in `#1E293B` when pending, animated luminous `#00F0FF` trace when executing, and solid `#10B981` when verified.
+### 3. Visualizador de Pipeline de Portões de Verificação
+- Sequência horizontal de nós encadeados.
+- **Estrutura do Nó:** Cartão retangular de 4px contendo título do portão (`Space Grotesk`), duração da prova em ms (`JetBrains Mono`) e ícone de aprovação/falha.
+- **Trilhas Conectoras:** Linhas de 2px em `#1E293B` quando pendentes, trilha luminosa animada `#00F0FF` durante a execução e `#10B981` sólido quando verificadas.
 
-### 4. Interactive Tabs & Navigation
-- Flat, industrial tabs bordered at the bottom by `#1E293B`.
-- Active tab features an underline of `#00F0FF` with a height of 2px and a text color of `#00F0FF`, while inactive tabs remain `#94A3B8`.
+### 4. Abas Interativas e Navegação
+- Abas planas e industriais com borda inferior em `#1E293B`.
+- A aba ativa apresenta sublinhado de `#00F0FF` com altura de 2px e cor de texto `#00F0FF`, enquanto as abas inativas permanecem em `#94A3B8`.
 
-### 5. Code & Tree Explorer
-- Vertical hierarchical file and invariant tree.
-- Indent guides: 1px continuous hairline `#1E293B`.
-- Active file/symbol node features a subtle `#00F0FF` left border notch (2px width) and background `rgba(0, 240, 255, 0.06)`.
+### 5. Explorador de Código e Árvore
+- Árvore hierárquica vertical de arquivos e invariantes.
+- Guias de indentação: linha fina contínua de 1px `#1E293B`.
+- O nó de arquivo/símbolo ativo exibe um entalhe sutil de borda esquerda em `#00F0FF` (largura de 2px) e fundo `rgba(0, 240, 255, 0.06)`.
 
-### 6. Inputs & Telemetry Fields
-- Dark input fields: `#090D14` background, `#1E293B` border, text `#F8FAFC` in `JetBrains Mono`.
-- Active focus state: Border `#00F0FF` with immediate box-shadow ring `0 0 0 1px #00F0FF`.
-- Integrated telemetry labels pinned inside the upper-right or upper-left corner using `label-caps` in `#64748B`.
+### 6. Entradas e Campos de Telemetria
+- Campos de entrada escuros: fundo `#090D14`, borda `#1E293B`, texto `#F8FAFC` em `JetBrains Mono`.
+- Estado de foco ativo: borda `#00F0FF` com anel `box-shadow` imediato `0 0 0 1px #00F0FF`.
+- Rótulos integrados de telemetria fixados no canto superior direito ou superior esquerdo usando `label-caps` em `#64748B`.
