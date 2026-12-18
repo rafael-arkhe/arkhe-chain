@@ -12,6 +12,9 @@ Checks all git-tracked files in the repository and fails with exit code 1 if:
 4. ``.gitmodules`` contains a submodule URL pointing to a placeholder domain or owner
    such as ``example`` (for example, ``https://github.com/example/lib.git`` or
    ``https://example.com/...``).
+5. Root ``Cargo.toml`` defines a virtual Cargo ``[workspace]`` (without ``[package]``)
+   and any git-tracked file lives under root ``src/`` or any git-tracked ``.rs`` file
+   lives under root ``tests/`` (including ``tests/common/*.rs``).
 
 Uses only the Python 3 standard library (offline, no external dependencies).
 
@@ -25,6 +28,7 @@ import argparse
 import configparser
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -227,10 +231,37 @@ def find_invalid_gitmodules(root: Path) -> list[tuple[str, str]]:
     return invalid
 
 
+def is_virtual_cargo_workspace(root: Path) -> bool:
+    """Return True if root Cargo.toml defines a virtual [workspace] without [package]."""
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return False
+    try:
+        manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return isinstance(manifest.get("workspace"), dict) and "package" not in manifest
+
+
+def find_orphaned_root_rust_files(root: Path, files: list[str]) -> list[str]:
+    """Return tracked root src/ files or root tests/*.rs files in a virtual Cargo workspace."""
+    if not is_virtual_cargo_workspace(root):
+        return []
+
+    offending: list[str] = []
+    for rel in files:
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[0] == "src":
+            offending.append(rel)
+        elif len(parts) >= 2 and parts[0] == "tests" and rel.endswith(".rs"):
+            offending.append(rel)
+    return offending
+
+
 def check_repo(
     root: Path,
     allowlist_file: Path | None = None,
-) -> tuple[list[str], list[str], list[str], list[tuple[str, str]], int, int]:
+) -> tuple[list[str], list[str], list[str], list[tuple[str, str]], list[str], int, int]:
     """Run all hygiene checks and return violations plus scan counts."""
     files = list_tracked_files(root)
     zero_allow, dir_allow, artifact_allow = load_allowlist(allowlist_file)
@@ -238,11 +269,13 @@ def check_repo(
     dir_offending = find_forbidden_dir_files(files, FORBIDDEN_TOP_LEVEL_DIRS, dir_allow)
     artifact_offending = find_forbidden_artifact_files(files, artifact_allow)
     invalid_submodules = find_invalid_gitmodules(root)
+    orphaned_root_rust = find_orphaned_root_rust_files(root, files)
     return (
         zero_offending,
         dir_offending,
         artifact_offending,
         invalid_submodules,
+        orphaned_root_rust,
         len(files),
         len(zero_allowlisted),
     )
@@ -252,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Validate repository hygiene (zero-byte files, forbidden dirs, "
-            "ephemeral artifacts, .gitmodules)."
+            "ephemeral artifacts, .gitmodules, virtual-workspace root Rust files)."
         )
     )
     parser.add_argument(
@@ -276,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         dir_offending,
         artifact_offending,
         invalid_submodules,
+        orphaned_root_rust,
         total_files,
         total_allowlisted,
     ) = check_repo(root, allowlist_path)
@@ -285,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         and not dir_offending
         and not artifact_offending
         and not invalid_submodules
+        and not orphaned_root_rust
     ):
         print(
             f"ok: repo hygiene guard passed ({total_files} tracked file(s) scanned; "
@@ -328,6 +363,21 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{section}]: {url!r}"
             )
             print(f"  - [{section}] url = {url!r}")
+
+    if orphaned_root_rust:
+        print(
+            f"repo hygiene FAILED: found {len(orphaned_root_rust)} orphaned root Rust file(s) "
+            "in a virtual Cargo workspace (move or edit active crate files under "
+            "kernel/arkhe-chain/):"
+        )
+        for rel in orphaned_root_rust[:20]:
+            print(
+                f"::error file={rel}::Orphaned root file in virtual Cargo workspace; "
+                f"use kernel/arkhe-chain/ instead: {rel}"
+            )
+            print(f"  - {rel}")
+        if len(orphaned_root_rust) > 20:
+            print(f"  ... and {len(orphaned_root_rust) - 20} more.")
 
     return 1
 

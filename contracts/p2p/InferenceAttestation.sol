@@ -67,10 +67,7 @@ contract InferenceAttestation {
     error AttestationAlreadyRevoked();
 
     event RouteVKeyRotated(
-        ProvenanceRoute indexed route,
-        uint256 indexed version,
-        bytes32 previousVKey,
-        bytes32 newVKey
+        ProvenanceRoute indexed route, uint256 indexed version, bytes32 previousVKey, bytes32 newVKey
     );
     event AttestationRevoked(bytes32 indexed attestationId, address indexed revokedBy);
     event InferenceAttested(
@@ -91,13 +88,7 @@ contract InferenceAttestation {
         _;
     }
 
-    constructor(
-        IZkVerifier _verifier,
-        address _governance,
-        bytes32 _afirVKey,
-        bytes32 _tdxVKey,
-        bytes32 _zkmlVKey
-    ) {
+    constructor(IZkVerifier _verifier, address _governance, bytes32 _afirVKey, bytes32 _tdxVKey, bytes32 _zkmlVKey) {
         if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
         if (_afirVKey == bytes32(0) || _tdxVKey == bytes32(0) || _zkmlVKey == bytes32(0)) {
             revert InvalidVKey();

@@ -114,7 +114,7 @@
         { "contains": { "const": "REJECTED_RATE_LIMIT_EXCEEDED" } },
         { "contains": { "const": "REJECTED_UNAUTHORIZED_RELAYER" } },
         { "contains": { "const": "REJECTED_SPONSOR_EXHAUSTED" } },
-        { "contains": { "const": "REJECTED_GMP_INACTIVE" } }
+        { "contains": { "const": "REJECTED_AXELAR_NOT_CONFIGURED" } }
       ]
     }
   }
