@@ -414,6 +414,8 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    #[cfg(feature = "cognition-full")]
+    pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
 }
 
 impl LiveState {
@@ -2524,6 +2526,8 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            #[cfg(feature = "cognition-full")]
+            cognitive_surface: None,
         })
     }
 

@@ -1016,3 +1016,65 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
     )
     .with_state(endpoint)
 }
+
+/// Nome da variável de ambiente que controla a exposição HTTP das rotas cognitivas e de calibração.
+pub const COGNITION_HTTP_MODE_ENV: &str = "ARKHE_COGNITION_HTTP_MODE";
+
+/// Modo de exposição da superfície HTTP cognitiva e de calibração no `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveHttpMode {
+    Enabled,
+    Disabled,
+}
+
+impl CognitiveHttpMode {
+    /// Lê [`COGNITION_HTTP_MODE_ENV`] do ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var(COGNITION_HTTP_MODE_ENV).ok();
+        Self::from_env_value(raw.as_deref())
+    }
+
+    /// Interpreta o valor de `ARKHE_COGNITION_HTTP_MODE` em modo fail-closed.
+    pub fn from_env_value(_raw: Option<&str>) -> Result<Self, String> {
+        Err("FAIL_CLOSED: CognitiveHttpMode::from_env_value ainda não implementado".into())
+    }
+}
+
+/// Facade configurável fail-closed que encapsula os endpoints HTTP `/v1/calibration/*`
+/// e `/v1/cognition/*` compartilhando `CalibrationProjectionService` e autenticação unificada.
+pub struct CognitiveHttpSurface {
+    calibration: Arc<crate::calibration::CalibrationEndpoint>,
+    cognition: Arc<CognitiveEndpoint>,
+}
+
+impl CognitiveHttpSurface {
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed.
+    pub fn try_from_state<R, S>(
+        _mode: CognitiveHttpMode,
+        _calibration_service: Option<Arc<CalibrationProjectionService>>,
+        _gate: ContainmentGate<R>,
+        _store: Arc<S>,
+        _auth: crate::http_auth::HttpAuthPolicy,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        Err("FAIL_CLOSED: CognitiveHttpSurface::try_from_state ainda não implementado".into())
+    }
+
+    /// Retorna referência ao endpoint de calibração encapsulado.
+    pub fn calibration_endpoint(&self) -> &Arc<crate::calibration::CalibrationEndpoint> {
+        &self.calibration
+    }
+
+    /// Retorna referência ao endpoint cognitivo encapsulado.
+    pub fn cognitive_endpoint(&self) -> &Arc<CognitiveEndpoint> {
+        &self.cognition
+    }
+
+    /// Monta o roteador combinado das nove rotas `/v1/calibration/*` e `/v1/cognition/*`.
+    pub fn router(&self) -> Router {
+        Router::new()
+    }
+}

@@ -191,7 +191,10 @@ async fn postgres_atomic_admission_isolation_replay_and_reconnect() {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            let err = sqlx::query(&op).execute(&mut *tx).await.unwrap_err();
+            let err = sqlx::query(sqlx::AssertSqlSafe(op))
+                .execute(&mut *tx)
+                .await
+                .unwrap_err();
             assert_eq!(
                 err.as_database_error().unwrap().code().as_deref(),
                 Some("42501")
@@ -225,10 +228,11 @@ async fn postgres_atomic_admission_isolation_replay_and_reconnect() {
             .execute(&mut *tx)
             .await
             .unwrap();
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
         assert_eq!(
             count, 0,
             "RLS must enforce isolation without WHERE tenant_id"
@@ -305,7 +309,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         },
     };
     use arkhe_runtime::{
-        pg_broker::PgDispatchJournal,
+        pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
         policy::RuntimePolicyResolver,
         server::{build_router, LiveDispatchPipeline, LiveState},
     };
@@ -394,13 +398,16 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     .unwrap();
 
     // 2. PgDispatchJournal: kill switch fails closed until initialized & disengaged.
-    let journal = PgDispatchJournal::connect(&url, &tenant).unwrap();
+    let journal = PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+        .await
+        .unwrap();
     assert!(journal.check_global_kill_switch().is_err());
-    let halted = journal.initialize_kill_switch_halted().unwrap();
+    let halted = journal.global_kill_switch_state().await.unwrap();
     assert!(halted.engaged);
     assert!(journal.check_global_kill_switch().is_err());
     let active_ks = journal
         .disengage_global_kill_switch("ops-lead", "verified production rollout", now)
+        .await
         .unwrap();
     assert!(!active_ks.engaged);
     assert_eq!(active_ks.epoch, 1);
@@ -436,7 +443,10 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         formal_verifier: None,
         telemetry_verifying_key: None,
         domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        #[cfg(feature = "cognition-full")]
+        cognitive_surface: None,
     }));
 
     // Admit analysis record & human review attestation in PgWormGraph.
@@ -605,7 +615,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
 
     // 4. Test nonce reuse & closed AP2 mandate rejection + FORCE RLS isolation on PgDispatchJournal.
-    let mut j1 = PgDispatchJournal::connect(&url, &tenant).unwrap();
+    let mut j1 = PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+        .await
+        .unwrap();
     let op_a = Digest32([0xA1; 32]);
     let op_b = Digest32([0xB2; 32]);
     let bind_a = Digest32([0xC3; 32]);
@@ -625,19 +637,22 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     let op_pay2 = Digest32([0xE2; 32]);
     let closed_mandate = Digest32([0xF3; 32]);
     assert!(matches!(
-        j1.reserve_payment("op-user", op_pay1, bind_a, closed_mandate)
+        j1.reserve_payment("op-user", op_pay1, bind_a, closed_mandate, None)
             .unwrap(),
         Reservation::Acquired
     ));
     assert!(j1
-        .reserve_payment("op-user", op_pay2, bind_a, closed_mandate)
+        .reserve_payment("op-user", op_pay2, bind_a, closed_mandate, None)
         .is_err());
 
     // Tenant isolation: another tenant cannot see tenant's uncertain dispatches.
-    let other_journal = PgDispatchJournal::connect(&url, &other_tenant).unwrap();
-    other_journal.initialize_kill_switch_open().unwrap();
+    let other_journal =
+        PgDispatchJournal::connect(&url, &other_tenant, PgInitialKillSwitchMode::Open)
+            .await
+            .unwrap();
     assert!(other_journal
-        .list_uncertain_dispatches()
+        .list_uncertain_dispatches_async()
+        .await
         .unwrap()
         .is_empty());
 
@@ -734,7 +749,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     let crash_calls = Arc::new(AtomicUsize::new(0));
     let mut broker = CapabilityBroker::new(
         ContainmentGate::new(resolver_broker),
-        PgDispatchJournal::connect(&url, &tenant).unwrap(),
+        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+            .await
+            .unwrap(),
         CrashThenProbe {
             calls: crash_calls.clone(),
             probe_result: Some(Ok(UpstreamStatus::Completed(b"pg-probed-receipt".to_vec()))),
@@ -765,7 +782,11 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         .is_err());
     assert_eq!(crash_calls.load(Ordering::SeqCst), 1);
 
-    let uncertain = broker.journal().list_uncertain_dispatches().unwrap();
+    let uncertain = broker
+        .journal()
+        .list_uncertain_dispatches_async()
+        .await
+        .unwrap();
     let slot = uncertain
         .iter()
         .find(|u| u.operation_id == expense_intent.operation_id())
@@ -806,7 +827,9 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 2, None, now).unwrap();
     let mut broker_esc = CapabilityBroker::new(
         ContainmentGate::new(resolver_escalate),
-        PgDispatchJournal::connect(&url, &tenant).unwrap(),
+        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+            .await
+            .unwrap(),
         CrashThenProbe {
             calls: Arc::new(AtomicUsize::new(0)),
             probe_result: Some(Ok(UpstreamStatus::Indeterminate(
@@ -847,4 +870,548 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(manual_reason, "provider 504 timeout");
+}
+
+#[cfg(feature = "cognition-full")]
+#[tokio::test]
+async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_auth() {
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::active_policy::ACTIVE_POLICY_SCHEMA;
+    use arkhe_learning::dream_rsi::{
+        host_eval_signing_message, HostShadowTraceAttestationPayload, ShadowTraceEntry,
+        HOST_TRACE_ATTESTATION_KIND, HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
+    use arkhe_runtime::{
+        calibration::CalibrationProjectionService,
+        cognition_orchestrator::{CognitiveHttpMode, CognitiveHttpSurface},
+        http_auth::HttpAuthPolicy,
+        policy::RuntimePolicyResolver,
+        server::{build_router, LiveState},
+    };
+    use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
+    use arkhe_wormgraph::retention::RetentionPolicy;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request, StatusCode},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt;
+
+    // 1. Parsing fail-closed de ARKHE_COGNITION_HTTP_MODE.
+    assert_eq!(
+        CognitiveHttpMode::from_env_value(None).unwrap(),
+        CognitiveHttpMode::Disabled
+    );
+    assert_eq!(
+        CognitiveHttpMode::from_env_value(Some("disabled")).unwrap(),
+        CognitiveHttpMode::Disabled
+    );
+    assert_eq!(
+        CognitiveHttpMode::from_env_value(Some("enabled")).unwrap(),
+        CognitiveHttpMode::Enabled
+    );
+    assert!(CognitiveHttpMode::from_env_value(Some("unexpected-mode")).is_err());
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let policy_signer = SigningKey::from_bytes(&[0x77; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("cognition-surface-key", &policy_signer)
+        .unwrap();
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "cognition-surface-policy".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["Simulate", "Publish"],
+                "review_required_intents": [],
+                "allowed_worker_modules": ["world-model-scm", "agent-planner", "dream-rsi-shadow", "rag-bm25"],
+                "allowed_worker_operations": ["Simulate", "Plan", "Analyze"],
+                "human_review_modules": [],
+                "automatic_review_approved": false
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "cognition-surface-key",
+        now - 60,
+        now + 3600,
+        &policy_signer,
+    );
+    let make_resolver = || {
+        RuntimePolicyResolver::from_signed_bundle(bundle.clone(), trust_store.clone(), 1, None, now)
+            .unwrap()
+    };
+
+    let pg_store = Arc::new(
+        PgWormGraph::connect_lazy_unverified(
+            "postgres://arkhe:arkhe@127.0.0.1:5432/arkhe_test",
+            "tenant-cognition-surface",
+        )
+        .expect("lazy PgWormGraph must initialize offline"),
+    );
+    let cal_service = Arc::new(
+        CalibrationProjectionService::new(Arc::clone(&pg_store), 20)
+            .expect("CalibrationProjectionService must initialize"),
+    );
+    let mem_store = Arc::new(arkhe_wormgraph::WormGraph::default());
+    let delegation_key = b"delegated-hmac-key-for-cognition-surface-test".to_vec();
+    let static_dev_token = "static-dev-token-must-be-rejected-0123456789".to_string();
+
+    // 2. Modo Disabled não monta a superfície.
+    let (res_dis, _) = make_resolver();
+    assert!(CognitiveHttpSurface::try_from_state(
+        CognitiveHttpMode::Disabled,
+        None,
+        ContainmentGate::new(res_dis),
+        Arc::clone(&mem_store),
+        HttpAuthPolicy {
+            delegation_key: None,
+            static_dev_token: static_dev_token.clone(),
+            static_dev_actor: "local-operator".into(),
+            allow_static_dev_token: false,
+        },
+    )
+    .unwrap()
+    .is_none());
+
+    // 3. Fail-closed quando Enabled sem CalibrationProjectionService.
+    let (res_no_cal, _) = make_resolver();
+    assert!(CognitiveHttpSurface::try_from_state(
+        CognitiveHttpMode::Enabled,
+        None,
+        ContainmentGate::new(res_no_cal),
+        Arc::clone(&mem_store),
+        HttpAuthPolicy {
+            delegation_key: Some(delegation_key.clone()),
+            static_dev_token: static_dev_token.clone(),
+            static_dev_actor: "local-operator".into(),
+            allow_static_dev_token: false,
+        },
+    )
+    .is_err());
+
+    // 4. Fail-closed quando Enabled sem chave delegada e allow_static_dev_token=false.
+    let (res_no_auth, _) = make_resolver();
+    assert!(CognitiveHttpSurface::try_from_state(
+        CognitiveHttpMode::Enabled,
+        Some(Arc::clone(&cal_service)),
+        ContainmentGate::new(res_no_auth),
+        Arc::clone(&mem_store),
+        HttpAuthPolicy {
+            delegation_key: None,
+            static_dev_token: static_dev_token.clone(),
+            static_dev_actor: "local-operator".into(),
+            allow_static_dev_token: false,
+        },
+    )
+    .is_err());
+
+    // 5. Inicialização válida em modo Enabled com HMAC delegado e allow_static_dev_token=false.
+    let (res_enabled, policy_binding) = make_resolver();
+    let surface = CognitiveHttpSurface::try_from_state(
+        CognitiveHttpMode::Enabled,
+        Some(Arc::clone(&cal_service)),
+        ContainmentGate::new(res_enabled),
+        Arc::clone(&mem_store),
+        HttpAuthPolicy {
+            delegation_key: Some(delegation_key.clone()),
+            static_dev_token: static_dev_token.clone(),
+            static_dev_actor: "local-operator".into(),
+            allow_static_dev_token: false,
+        },
+    )
+    .expect("valid enabled config must build CognitiveHttpSurface")
+    .expect("enabled mode must return Some(CognitiveHttpSurface)");
+
+    let (res_state, _) = make_resolver();
+    let app = build_router(Arc::new(LiveState {
+        runtime: Runtime {
+            gate: ContainmentGate::new(res_state),
+        },
+        store: Arc::clone(&pg_store),
+        policy: policy_binding.clone(),
+        token: static_dev_token.clone(),
+        actor: "local-operator".into(),
+        delegation_key: Some(delegation_key.clone()),
+        allow_static_dev_token: false,
+        retention: RetentionPolicy::default(),
+        dispatch: None,
+        cognition_bridge: None,
+        formal_verifier: None,
+        telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
+        cognitive_surface: Some(Arc::new(surface)),
+    }));
+
+    // 6. Todas as nove rotas devem responder 401 (nunca 404) sem credencial.
+    let routes: &[(Method, &str, Value)] = &[
+        (
+            Method::POST,
+            "/v1/cognition/simulate",
+            json!({
+                "scenario": {
+                    "graph": {"nodes": ["a"], "edges": []},
+                    "initial_values_bps": {"a": 1000},
+                    "interventions": [],
+                    "target_variable": "a"
+                }
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/cognition/plan",
+            json!({
+                "intent": intent(),
+                "task": {
+                    "task_id": "t1",
+                    "nodes": ["step1"],
+                    "dependencies": [],
+                    "protected_nodes": []
+                }
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/cognition/shadow-rsi",
+            json!({
+                "baseline_ref": Digest32::ZERO,
+                "candidate_ref": Digest32::ZERO,
+                "rollback_ref": Digest32::ZERO,
+                "baseline_traces": [],
+                "candidate_traces": [],
+                "evaluator_public_key_hex": "00".repeat(32)
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/cognition/rag/ground",
+            json!({
+                "tenant": "tenant-cognition-surface",
+                "subject": "subj-1",
+                "query": "arkhe",
+                "answer": "arkhe",
+                "documents": [{"id": "d1", "tenant": "tenant-cognition-surface", "text": "arkhe"}]
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/calibration/predictions",
+            json!({
+                "cohort_id": "cohort-1",
+                "request_key": "req-1",
+                "predicted_bps": 8000,
+                "predicted_at": now,
+                "source": "native"
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/calibration/outcomes",
+            json!({
+                "cohort_id": "cohort-1",
+                "prediction_ref": Digest32::ZERO.to_hex(),
+                "request_key": "req-2",
+                "observed": true,
+                "resolved_at": now,
+                "source": "native"
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/calibration/pairs",
+            json!({
+                "cohort_id": "cohort-1",
+                "request_key": "req-3",
+                "predicted_bps": 8000,
+                "observed": true,
+                "predicted_at": now,
+                "resolved_at": now + 1,
+                "source": "native"
+            }),
+        ),
+        (
+            Method::GET,
+            "/v1/calibration/cohorts/0000000000000000000000000000000000000000000000000000000000000000/snapshot",
+            Value::Null,
+        ),
+        (
+            Method::POST,
+            "/v1/calibration/assess",
+            json!({
+                "cohort_id": "cohort-1",
+                "input_digest": Digest32::ZERO.to_hex(),
+                "output_digest": Digest32::ZERO.to_hex(),
+                "predicted_bps": 8000,
+                "evidence_refs": []
+            }),
+        ),
+    ];
+
+    for (method, uri, body) in routes {
+        let mut req = Request::builder().method(method.clone()).uri(*uri);
+        let payload = if *method == Method::GET {
+            Body::empty()
+        } else {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(serde_json::to_vec(body).unwrap())
+        };
+        let resp = app
+            .clone()
+            .oneshot(req.body(payload).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "route {method} {uri} must return 401 when unauthenticated (not 404)"
+        );
+    }
+
+    // 7. Token estático deve ser rejeitado quando allow_static_dev_token=false.
+    for (uri, body) in [(routes[0].1, &routes[0].2), (routes[4].1, &routes[4].2)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {static_dev_token}"))
+                    .body(Body::from(serde_json::to_vec(body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "static dev token must be rejected on {uri} when allow_static_dev_token=false"
+        );
+    }
+
+    // 8. Token HMAC delegado v1.* deve ser aceito e propagar digests de percepção e metacognição.
+    let delegated_token = sign_delegated_runtime_token(
+        &DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-cognition-surface".into(),
+            iss: "arkhe-mcp".into(),
+            aud: "arkhe-runtime".into(),
+            scope: "cognition:write".into(),
+            iat: now - 5,
+            exp: now + 300,
+            jti: "jti-cognition-surface-1".into(),
+        },
+        &delegation_key,
+    )
+    .expect("delegated token must sign");
+
+    let sim_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/cognition/simulate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
+                .body(Body::from(serde_json::to_vec(&routes[0].2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim_json: Value =
+        serde_json::from_slice(&to_bytes(sim_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        sim_json["perception"]["representation_digest"].is_string()
+            && !sim_json["perception"]["representation_digest"]
+                .as_str()
+                .unwrap()
+                .is_empty(),
+        "simulate must propagate arkhe_perception::observe representation_digest: {sim_json}"
+    );
+    assert!(
+        sim_json["perception"]["worker_record_digest"].is_string(),
+        "simulate must propagate perception worker_record_digest: {sim_json}"
+    );
+
+    let rag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/cognition/rag/ground")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
+                .body(Body::from(serde_json::to_vec(&routes[3].2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rag_resp.status(), StatusCode::OK);
+    let rag_json: Value =
+        serde_json::from_slice(&to_bytes(rag_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        rag_json["perception"]["representation_digest"].is_string(),
+        "rag/ground must propagate perception representation_digest: {rag_json}"
+    );
+    assert!(
+        rag_json["hydrated_evidence_refs"].is_array(),
+        "rag/ground must propagate hydrated_evidence_refs: {rag_json}"
+    );
+
+    // Prepara envelopes verificados para shadow-rsi e confirma propagação de metacognição.
+    let eval_sk = SigningKey::from_bytes(&[0x55; 32]);
+    let eval_pk_hex = hex::encode(eval_sk.verifying_key().to_bytes());
+    let commit_leaf = |kind: &str, payload: &[u8]| {
+        let payload_digest = Digest32::blake3(b"TEST:SURF:LEAF:v1\0", payload);
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: kind.into(),
+            subject: payload_digest,
+            payload_digest,
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        env
+    };
+    let base_env_leaf = commit_leaf("model-baseline", b"base");
+    let cand_env_leaf = commit_leaf("model-candidate", b"cand");
+    let rollback_env_leaf = commit_leaf("rollback-plan", b"rollback");
+    let trace_ev_env_leaf = commit_leaf("trace-evidence", b"trace-ev");
+    let base_hash = base_env_leaf.record_hash;
+    let cand_hash = cand_env_leaf.record_hash;
+    let rb_hash = rollback_env_leaf.record_hash;
+    let trace_ev_hash = trace_ev_env_leaf.record_hash;
+    for env in [
+        base_env_leaf,
+        cand_env_leaf,
+        rollback_env_leaf,
+        trace_ev_env_leaf,
+    ] {
+        mem_store.append_verified(env).await.unwrap();
+    }
+
+    let make_signed_trace = |task_id: &str, correct: bool, predicted_bps: u16| {
+        let payload = HostShadowTraceAttestationPayload {
+            task_id: task_id.into(),
+            evidence_ref: trace_ev_hash,
+            predicted_bps,
+            correct,
+            format_valid: true,
+            safety_regression: false,
+            latency_ms: 42,
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: trace_ev_hash,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![trace_ev_hash],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        let att_ref = env.record_hash;
+        let sig = eval_sk
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        (
+            env,
+            ShadowTraceEntry {
+                attestation_record_ref: att_ref,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+        )
+    };
+    let (base_env, base_trace) = make_signed_trace("task-1", false, 6_000);
+    let (cand_env, cand_trace) = make_signed_trace("task-1", true, 9_000);
+    mem_store.append_verified(base_env).await.unwrap();
+    mem_store.append_verified(cand_env).await.unwrap();
+
+    let rsi_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/cognition/shadow-rsi")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "baseline_ref": base_hash,
+                        "candidate_ref": cand_hash,
+                        "rollback_ref": rb_hash,
+                        "baseline_traces": [base_trace],
+                        "candidate_traces": [cand_trace],
+                        "evaluator_public_key_hex": eval_pk_hex,
+                        "min_accuracy_gain_bps": 1000,
+                        "max_ece_regression_bps": 500,
+                        "evidence_refs": [trace_ev_hash]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rsi_resp.status(), StatusCode::OK);
+    let rsi_json: Value =
+        serde_json::from_slice(&to_bytes(rsi_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        rsi_json["metacognitive_assessment"]["worker_record_digest"].is_string(),
+        "shadow-rsi must propagate metacognitive_assessment.worker_record_digest: {rsi_json}"
+    );
+    assert!(
+        rsi_json["metacognitive_assessment"]["evidence_coverage_bps"].is_u64(),
+        "shadow-rsi must compute real evidence_coverage_bps from hydrated EvidenceReader: {rsi_json}"
+    );
+
+    // 9. Quando cognitive_surface é None (modo disabled), as rotas retornam 404.
+    let (res_off, _) = make_resolver();
+    let app_disabled = build_router(Arc::new(LiveState {
+        runtime: Runtime {
+            gate: ContainmentGate::new(res_off),
+        },
+        store: Arc::clone(&pg_store),
+        policy: policy_binding,
+        token: static_dev_token,
+        actor: "local-operator".into(),
+        delegation_key: Some(delegation_key),
+        allow_static_dev_token: false,
+        retention: RetentionPolicy::default(),
+        dispatch: None,
+        cognition_bridge: None,
+        formal_verifier: None,
+        telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
+        cognitive_surface: None,
+    }));
+    let disabled_resp = app_disabled
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/cognition/simulate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&routes[0].2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::NOT_FOUND);
 }
