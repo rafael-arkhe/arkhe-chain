@@ -84,7 +84,6 @@ async fn only_authenticated_external_verdicts_reach_the_gate() {
         key.verifying_key().to_bytes(),
         &request.spec,
         1000,
-        &agi_metrics,
     )
     .await
     .is_ok());
@@ -93,7 +92,6 @@ async fn only_authenticated_external_verdicts_reach_the_gate() {
         key.verifying_key().to_bytes(),
         &request.spec,
         1100,
-        &agi_metrics,
     )
     .await
     .is_err());

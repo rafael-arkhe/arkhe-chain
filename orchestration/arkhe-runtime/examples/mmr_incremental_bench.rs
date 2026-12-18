@@ -118,8 +118,7 @@ fn memo_with_nonce(base: &MemoPackage, nonce: &[u8]) -> MemoPackage {
     r.worker.input_digest = r.input.digest();
     r.worker.output_digest = r.decision.digest();
     p.local_trust.expected_intent = r.intent.digest();
-    let mut mmr = Mmr::new();
-    mmr.append(&r.leaf_bytes());
+    let mmr = Mmr::from_raw_leaves(&[r.leaf_bytes()]);
     let (root, proof) = mmr.root_and_proof(0).unwrap();
     p.local_trust.root = root;
     p.local_trust.leaf_count = 1;
@@ -643,10 +642,7 @@ async fn bench_wer_baseline(
         leaves.push(record_hash.0.to_vec());
 
         // Legacy O(N) full MMR root + proof build:
-        let mut mmr = Mmr::new();
-        for leaf in &leaves {
-            mmr.append(leaf);
-        }
+        let mmr = Mmr::from_raw_leaves(&leaves);
         let (root, proof) = mmr.root_and_proof(leaf_index).unwrap();
         let peaks = mmr.peaks();
         verify_inclusion_proof_bytes_checked(&record_hash.0, &proof, &root).unwrap();
