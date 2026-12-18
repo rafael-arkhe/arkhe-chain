@@ -347,6 +347,8 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
     let metrics_addr = metrics_handle.local_addr();
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let readiness =
+        arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(Duration::from_secs(5), 3);
     let hb_clone = hb_file.clone();
     let bridge_clone = Arc::clone(&bridge);
     let loop_handle = tokio::spawn(async move {
@@ -354,6 +356,7 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
             &bridge_clone,
             Duration::from_millis(50),
             Some(&hb_clone),
+            readiness,
             shutdown_rx,
         )
         .await;

@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 arkhe-core = { path = "../../kernel/arkhe-core" }
-arkhe-health = { workspace = true, features = ["axum"] }
+arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
 arkhe-mmr.workspace = true
 arkhe-observability.workspace = true
 arkhe-safety-transport.workspace = true

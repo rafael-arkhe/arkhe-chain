@@ -1769,6 +1769,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.9",
  "http-body-util",
+ "metrics",
  "serde",
  "serde_json",
  "tokio",

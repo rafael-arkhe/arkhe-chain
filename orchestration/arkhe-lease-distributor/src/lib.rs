@@ -546,8 +546,10 @@ pub async fn run_distributor_loop(
     distributor: &LeaseDistributor,
     poll_interval: std::time::Duration,
     heartbeat_file: Option<&std::path::Path>,
+    readiness: Arc<arkhe_health::heartbeat::DaemonReadinessHandle>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _ = &readiness;
     let mut interval =
         tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
@@ -902,6 +904,10 @@ mod tests {
         let metrics_addr = metrics_handle.local_addr();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let readiness = arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(
+            std::time::Duration::from_secs(5),
+            3,
+        );
         let dist_clone = Arc::clone(&distributor);
         let hb_clone = hb_file.clone();
         let loop_handle = tokio::spawn(async move {
@@ -909,6 +915,7 @@ mod tests {
                 &dist_clone,
                 std::time::Duration::from_millis(50),
                 Some(&hb_clone),
+                readiness,
                 shutdown_rx,
             )
             .await;

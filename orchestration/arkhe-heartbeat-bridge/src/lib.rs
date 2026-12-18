@@ -572,8 +572,10 @@ pub async fn run_bridge_loop(
     bridge: &HeartbeatBridge,
     poll_interval: Duration,
     heartbeat_file: Option<&Path>,
+    readiness: Arc<arkhe_health::heartbeat::DaemonReadinessHandle>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _ = &readiness;
     let mut interval = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
     loop {
         tokio::select! {

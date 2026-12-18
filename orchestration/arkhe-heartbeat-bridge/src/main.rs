@@ -194,10 +194,16 @@ async fn run(args: Args) -> Result<(), String> {
         let _ = signal_tx.send(true);
     });
 
+    let poll_interval = Duration::from_millis(args.poll_interval_ms.max(50));
+    let readiness_handle = arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(
+        poll_interval.saturating_mul(3),
+        3,
+    );
     run_bridge_loop(
         &bridge,
-        Duration::from_millis(args.poll_interval_ms.max(50)),
+        poll_interval,
         args.heartbeat_file.as_deref(),
+        readiness_handle,
         shutdown_rx,
     )
     .await;

@@ -81,6 +81,14 @@ impl EvidentialDaemonEngine {
         self.wal.full_scan_count()
     }
 
+    /// Executa sonda assíncrona de saúde do armazenamento SQLite WAL subjacente.
+    pub async fn probe_storage_health(&self) -> Result<(), EvidentialError> {
+        let wal = Arc::clone(&self.wal);
+        tokio::task::spawn_blocking(move || wal.probe_health())
+            .await
+            .map_err(|e| EvidentialError::Wal(format!("falha na tarefa de sonda do WAL: {e}")))?
+    }
+
     async fn snapshot_meta(&self) -> (String, usize, u64) {
         let root = self.graph.mmr_root().await.to_hex();
         let mmr_len = self.graph.mmr_len().await;

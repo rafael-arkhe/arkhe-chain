@@ -7,7 +7,7 @@ description = "Gateway federado de E-stop e relayer de heartbeat on-chain sobre 
 
 [dependencies]
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
-arkhe-health = { workspace = true, features = ["axum"] }
+arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
 arkhe-lease-distributor = { path = "../arkhe-lease-distributor" }
 arkhe-observability.workspace = true
