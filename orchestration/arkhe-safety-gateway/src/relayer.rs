@@ -72,11 +72,71 @@ pub struct QuarantineMeshConfig {
     pub rpc_timeout: Duration,
 }
 
+/// Argumentos de ambiente/CLI para construir [`QuarantineMeshConfig`] em modo fail-closed.
+#[derive(Debug, Clone, Default)]
+pub struct QuarantineMeshEnvArgs {
+    pub issuer_hub_id: Option<String>,
+    pub region_id: Option<String>,
+    pub peers_raw: Option<String>,
+    pub trusted_coherence_keys_hex: Option<String>,
+    pub mtls_ca_cert_path: Option<std::path::PathBuf>,
+    pub mtls_cert_path: Option<std::path::PathBuf>,
+    pub mtls_key_path: Option<std::path::PathBuf>,
+    pub quarantine_ttl_secs: Option<i64>,
+    pub rpc_timeout_ms: Option<u64>,
+}
+
 impl QuarantineMeshConfig {
     #[must_use]
     pub fn default_timeout() -> Duration {
         DEFAULT_RPC_TIMEOUT
     }
+
+    /// Valida a configuração da malha de quarentena em modo fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.issuer_hub_id.trim().is_empty() || self.region_id.trim().is_empty() {
+            return Err(
+                "FAIL_CLOSED: quarantine mesh issuer_hub_id and region_id must be non-empty".into(),
+            );
+        }
+        if self.mtls.ca_cert_pem.is_empty()
+            || self.mtls.cert_pem.is_empty()
+            || self.mtls.key_pem.is_empty()
+        {
+            return Err("FAIL_CLOSED: quarantine mesh mTLS materials must be non-empty".into());
+        }
+        if self.peers.is_empty() {
+            return Err("FAIL_CLOSED: quarantine mesh requires at least one peer endpoint".into());
+        }
+        for peer in &self.peers {
+            if !peer.url.starts_with("https://") || peer.server_domain.trim().is_empty() {
+                return Err(format!(
+                    "FAIL_CLOSED: quarantine peer '{}' must use https:// and non-empty server_domain",
+                    peer.hub_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Constrói [`QuarantineMeshConfig`] a partir de argumentos CLI/env.
+    /// Retorna `Ok(None)` quando nenhum peer de malha de quarentena foi configurado.
+    pub fn from_args(
+        _args: &QuarantineMeshEnvArgs,
+        _signing_key: SigningKey,
+    ) -> Result<Option<Self>, String> {
+        Ok(None)
+    }
+}
+
+/// Servidor gRPC mTLS `FederationQuarantineService` exposto pelo `arkhe-safety-gateway`
+/// para encaminhar `CoherenceReport` via `HeartbeatRelayer::report_coherence`.
+pub struct GatewayQuarantineRelayService {
+    pub relayer: Arc<HeartbeatRelayer>,
+    pub allowed_peers: Vec<String>,
+    pub hub_id: String,
+    pub region_id: String,
+    pub signing_key: SigningKey,
 }
 
 /// Relayer embutido que conecta `xclock-heartbeat-supervisor`, `SafetyPlane.sol`

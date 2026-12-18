@@ -41,6 +41,62 @@ impl Default for EmergentPolicyBudget {
     }
 }
 
+impl EmergentPolicyBudget {
+    /// Carrega limites do orçamento emergente de frota via variáveis de ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let mut budget = Self::default();
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_RISK_E6") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed
+                    .parse::<u64>()
+                    .map_err(|e| format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_RISK_E6: {e}"))?;
+                if parsed == 0 {
+                    return Err("FAIL_CLOSED: ARKHE_EMERGENT_MAX_RISK_E6 must be > 0".into());
+                }
+                budget.max_risk_e6 = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_RESOURCE_E6") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u64>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_RESOURCE_E6: {e}")
+                })?;
+                if parsed == 0 {
+                    return Err("FAIL_CLOSED: ARKHE_EMERGENT_MAX_RESOURCE_E6 must be > 0".into());
+                }
+                budget.max_resource_e6 = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u32>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS: {e}")
+                })?;
+                if parsed == 0 || parsed > 10_000 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS must be in 1..=10000"
+                            .into(),
+                    );
+                }
+                budget.max_blast_radius_bps = parsed;
+            }
+        }
+        if let Ok(raw) = std::env::var("ARKHE_EMERGENT_MAX_CLOCK_SKEW") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed.parse::<u64>().map_err(|e| {
+                    format!("FAIL_CLOSED: invalid ARKHE_EMERGENT_MAX_CLOCK_SKEW: {e}")
+                })?;
+                budget.max_clock_skew = parsed;
+            }
+        }
+        Ok(budget)
+    }
+}
+
 /// Durable append-only sink for signed cross-instance [`CorrelatedAuditRecord`] envelopes.
 #[async_trait]
 pub trait CorrelatedAuditSink: Send + Sync {
@@ -142,7 +198,12 @@ impl NdjsonCorrelatedAuditSink {
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|e| format!("failed to open correlated audit sink {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to open correlated audit sink {}: {e}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
@@ -163,6 +224,25 @@ impl NdjsonCorrelatedAuditSink {
     /// Reads all persisted correlated audit records from disk.
     pub fn read_all(&self) -> Result<Vec<CorrelatedAuditRecord>, String> {
         read_correlated_audit_log(&self.path)
+    }
+
+    /// Recovers the last logical clock and BLAKE3 canonical digest for `instance_id`
+    /// so restarts preserve strict `prev_hash` chaining across process lifetimes.
+    pub fn resume_chain_state(&self, instance_id: &str) -> Result<(u64, [u8; 32]), String> {
+        let records = self.read_all()?;
+        let mut last_clock = 0u64;
+        let mut last_hash = [0u8; 32];
+        for rec in records {
+            if rec.instance_id == instance_id {
+                last_clock = last_clock.max(rec.logical_clock);
+                if rec.canonical_digest.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&rec.canonical_digest);
+                    last_hash = arr;
+                }
+            }
+        }
+        Ok((last_clock, last_hash))
     }
 }
 
