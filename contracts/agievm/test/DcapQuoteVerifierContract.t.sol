@@ -658,6 +658,58 @@ contract AutomataDcapQuoteAdapterStubContractTest is Test {
         );
     }
 
+    /// @notice Regressão: garante rejeição fail-closed de enclave/TD com `DEBUG == 1`,
+    ///         rejeição de `TEE_TYPE_TDX` legado (`0x00000081`) e aceitação do TDX canônico
+    ///         (`TEE_TYPE_TDX = 0x81000000`) com status `"SWHardeningNeeded"`.
+    function test_rejects_debug_enclave_and_accepts_canonical_tdx() public {
+        // 1. Enclave SGX com `DEBUG == 1` (offset 13 + 48 = 61, bit 1 = 0x02) deve ser rejeitado.
+        bytes memory sgxDebugOutput = _buildSgxVerifiedOutput(3, 0, SGX_MR_ENCLAVE, SGX_MR_SIGNER, REPORT_DATA_HEAD);
+        sgxDebugOutput[13 + 48] = bytes1(uint8(sgxDebugOutput[13 + 48]) | 0x02);
+        StubAutomataDcapAttestation automata = new StubAutomataDcapAttestation(true, sgxDebugOutput);
+        AutomataDcapQuoteAdapter adapter =
+            new AutomataDcapQuoteAdapter(address(this), address(automata), address(0), 0, false);
+
+        _assertRejectsInvalidQuote(adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, SGX_MR_ENCLAVE, SGX_MR_SIGNER);
+
+        // 2. TD TDX v4 canônico (`TEE_TYPE_TDX = 0x81000000`) com `"SWHardeningNeeded"` deve ser aceito.
+        bytes memory mrTd48 =
+            abi.encodePacked(keccak256("tdx-canonical-mrtd-hi"), bytes16(keccak256("tdx-canonical-mrtd-lo")));
+        bytes memory mrSignerSeam48 = abi.encodePacked(
+            keccak256("tdx-canonical-mrsignerseam-hi"), bytes16(keccak256("tdx-canonical-mrsignerseam-lo"))
+        );
+        bytes32 expectedMrTdDigest = keccak256(mrTd48);
+        bytes32 expectedMrSignerSeamDigest = keccak256(mrSignerSeam48);
+
+        bytes memory canonicalTdxSwOutput = _buildTdxVerifiedOutput(1, mrTd48, mrSignerSeam48, REPORT_DATA_HEAD);
+        assertEq(adapter.TEE_TYPE_TDX(), bytes4(0x81000000));
+        automata.setResponse(true, canonicalTdxSwOutput, false);
+        _assertAcceptsValidQuote(
+            adapter,
+            SAMPLE_QUOTE,
+            REPORT_DATA_HEAD,
+            expectedMrTdDigest,
+            expectedMrSignerSeamDigest,
+            keccak256("SWHardeningNeeded")
+        );
+
+        // 3. TD TDX v4 com `DEBUG == 1` (offset 13 + 120 = 133, bit 0 = 0x01) deve ser rejeitado.
+        bytes memory tdxDebugOutput = _buildTdxVerifiedOutput(1, mrTd48, mrSignerSeam48, REPORT_DATA_HEAD);
+        tdxDebugOutput[13 + 120] = bytes1(uint8(tdxDebugOutput[13 + 120]) | 0x01);
+        automata.setResponse(true, tdxDebugOutput, false);
+        _assertRejectsInvalidQuote(
+            adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, expectedMrTdDigest, expectedMrSignerSeamDigest
+        );
+
+        // 4. TD TDX v4 com `teeType` legado incorreto (`0x00000081`) deve ser rejeitado.
+        bytes memory legacyTdxOutput = _buildTdxVerifiedOutput(1, mrTd48, mrSignerSeam48, REPORT_DATA_HEAD);
+        legacyTdxOutput[2] = 0x00;
+        legacyTdxOutput[5] = 0x81;
+        automata.setResponse(true, legacyTdxOutput, false);
+        _assertRejectsInvalidQuote(
+            adapter, SAMPLE_QUOTE, REPORT_DATA_HEAD, expectedMrTdDigest, expectedMrSignerSeamDigest
+        );
+    }
+
     function test_automata_interface_selector_is_stable() public pure {
         assertEq(
             IAutomataDcapAttestation.verifyAndAttestOnChain.selector, bytes4(keccak256("verifyAndAttestOnChain(bytes)"))
