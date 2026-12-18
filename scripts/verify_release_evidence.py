@@ -21,6 +21,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import datetime
@@ -116,6 +117,26 @@ FORBIDDEN_INDEPENDENCE_TOKENS = (
     "tbd",
     "n/a",
 )
+
+ACAL_EPISTEMIC_LABELS = (
+    "CONFIRMADO",
+    "REPORTADO",
+    "DERIVADO",
+    "HIPÓTESE",
+    "NÃO ENCONTRADO",
+)
+ACAL_FORBIDDEN_RELEASE_LABELS = ("HIPÓTESE", "NÃO ENCONTRADO")
+ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
+    {
+        "tau_floor",
+        "ablation_verdict",
+        "ablation_seed",
+        "ablation_report_sha256",
+        "epistemic_label",
+        "attestation_digest",
+    }
+)
+ZERO_SHA256 = "0" * 64
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
@@ -369,6 +390,189 @@ def _verify_signature_envelope(
             )
 
 
+def _validate_acal_epistemic_attestation(
+    bundle: dict[str, Any], errors: list[dict[str, Any]]
+) -> None:
+    """Fail-closed ACAL epistemic attestation validator for M1/M4 release bundles.
+
+    Required whenever `packages_cognitive_modules` is true or `epistemic_label` is
+    `CONFIRMADO`, and validated whenever `acal_epistemic_attestation` is present.
+    """
+    has_cognitive_flag = "packages_cognitive_modules" in bundle
+    packages_cognitive = bundle.get("packages_cognitive_modules", False)
+    if has_cognitive_flag and not isinstance(packages_cognitive, bool):
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_COGNITIVE_FLAG_INVALID",
+            "packages_cognitive_modules",
+            "packages_cognitive_modules must be a boolean",
+        )
+        packages_cognitive = True
+
+    top_label_present = "epistemic_label" in bundle
+    top_label = bundle.get("epistemic_label")
+    if top_label_present:
+        if not isinstance(top_label, str) or top_label not in ACAL_EPISTEMIC_LABELS:
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_EPISTEMIC_LABEL_INVALID",
+                "epistemic_label",
+                f"epistemic_label must be one of {ACAL_EPISTEMIC_LABELS!r}",
+            )
+        elif top_label in ACAL_FORBIDDEN_RELEASE_LABELS:
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_EPISTEMIC_LABEL_FORBIDDEN",
+                "epistemic_label",
+                f"epistemic_label={top_label!r} is forbidden for release gate closure",
+            )
+
+    has_attestation = "acal_epistemic_attestation" in bundle
+    attestation = bundle.get("acal_epistemic_attestation")
+    requires_attestation = (packages_cognitive is True) or (top_label == "CONFIRMADO")
+
+    if not has_attestation:
+        if top_label == "CONFIRMADO":
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_CONFIRMADO_UNATTESTED",
+                "acal_epistemic_attestation",
+                "epistemic_label='CONFIRMADO' requires a valid acal_epistemic_attestation with proof",
+            )
+        if packages_cognitive is True:
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_ATTESTATION_MISSING",
+                "acal_epistemic_attestation",
+                "packages_cognitive_modules=true requires acal_epistemic_attestation",
+            )
+        return
+
+    if not isinstance(attestation, dict):
+        if top_label == "CONFIRMADO":
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_CONFIRMADO_UNATTESTED",
+                "acal_epistemic_attestation",
+                "epistemic_label='CONFIRMADO' requires a valid acal_epistemic_attestation object",
+            )
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ATTESTATION_INVALID",
+            "acal_epistemic_attestation",
+            "acal_epistemic_attestation must be a JSON object",
+        )
+        return
+
+    if not requires_attestation and not attestation:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ATTESTATION_INVALID",
+            "acal_epistemic_attestation",
+            "acal_epistemic_attestation must not be empty when provided",
+        )
+        return
+
+    extra_keys = sorted(set(attestation.keys()) - ACAL_ATTESTATION_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ATTESTATION_INVALID",
+            "acal_epistemic_attestation",
+            f"Unexpected properties in acal_epistemic_attestation: {extra_keys!r}",
+        )
+
+    tau_floor = attestation.get("tau_floor")
+    if (
+        not isinstance(tau_floor, (int, float))
+        or isinstance(tau_floor, bool)
+        or not math.isfinite(tau_floor)
+        or tau_floor <= 0.0
+        or tau_floor > 1.0
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_TAU_FLOOR_INVALID",
+            "acal_epistemic_attestation.tau_floor",
+            "tau_floor must be a finite number in (0.0, 1.0]",
+        )
+
+    if attestation.get("ablation_verdict") != "PASS":
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ABLATION_VERDICT_INVALID",
+            "acal_epistemic_attestation.ablation_verdict",
+            "ablation_verdict must be 'PASS'",
+        )
+
+    ablation_seed = attestation.get("ablation_seed")
+    if not isinstance(ablation_seed, int) or isinstance(ablation_seed, bool) or ablation_seed < 0:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ABLATION_SEED_INVALID",
+            "acal_epistemic_attestation.ablation_seed",
+            "ablation_seed must be a non-negative integer",
+        )
+
+    ablation_sha = attestation.get("ablation_report_sha256")
+    if (
+        not isinstance(ablation_sha, str)
+        or not HEX64_RE.match(ablation_sha)
+        or ablation_sha == ZERO_SHA256
+    ):
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ABLATION_SHA256_INVALID",
+            "acal_epistemic_attestation.ablation_report_sha256",
+            "ablation_report_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+
+    att_label = attestation.get("epistemic_label")
+    if not isinstance(att_label, str) or att_label not in ACAL_EPISTEMIC_LABELS:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_EPISTEMIC_LABEL_INVALID",
+            "acal_epistemic_attestation.epistemic_label",
+            f"epistemic_label must be one of {ACAL_EPISTEMIC_LABELS!r}",
+        )
+    elif att_label in ACAL_FORBIDDEN_RELEASE_LABELS:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_EPISTEMIC_LABEL_FORBIDDEN",
+            "acal_epistemic_attestation.epistemic_label",
+            f"epistemic_label={att_label!r} is forbidden for release gate closure",
+        )
+    elif top_label_present and isinstance(top_label, str) and top_label != att_label:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_EPISTEMIC_LABEL_MISMATCH",
+            "acal_epistemic_attestation.epistemic_label",
+            f"Top-level epistemic_label ({top_label!r}) does not match attestation ({att_label!r})",
+        )
+
+    attestation_digest = attestation.get("attestation_digest")
+    has_valid_digest = (
+        isinstance(attestation_digest, str)
+        and bool(HEX64_RE.match(attestation_digest))
+        and attestation_digest != ZERO_SHA256
+    )
+    if att_label == "CONFIRMADO" or top_label == "CONFIRMADO":
+        if not has_valid_digest:
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_CONFIRMADO_UNATTESTED",
+                "acal_epistemic_attestation.attestation_digest",
+                "epistemic_label='CONFIRMADO' requires a non-zero 64-char lowercase hex attestation_digest",
+            )
+    elif "attestation_digest" in attestation and not has_valid_digest:
+        _add_error(
+            errors,
+            "EVIDENCE_ACAL_ATTESTATION_DIGEST_INVALID",
+            "acal_epistemic_attestation.attestation_digest",
+            "attestation_digest must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+
+
 def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "M1":
         _add_error(errors, "EVIDENCE_GATE_MISMATCH", "gate", "Expected gate='M1'")
@@ -446,6 +650,8 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
         if bundle.get(flag) is not True:
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
+    _validate_acal_epistemic_attestation(bundle, errors)
+
 
 def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "M4":
@@ -501,6 +707,8 @@ def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
                 field,
                 f"Forbidden token {tok!r} in M4 field {field}",
             )
+
+    _validate_acal_epistemic_attestation(bundle, errors)
 
 
 def _validate_salesforce_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
