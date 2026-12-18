@@ -126,8 +126,9 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(defaultPage.status, 200);
     assert.equal(Array.isArray(defaultPage.data.events), true);
     assert.ok(defaultPage.data.events.length >= 4);
-    assert.equal(typeof defaultPage.data.summary.totalEvents, 'number');
-    assert.equal(typeof defaultPage.data.summary.distinctDocuments, 'number');
+    assert.ok(defaultPage.data.summary.totalEvents >= 4);
+    assert.ok(defaultPage.data.summary.distinctDocuments >= 1);
+    assert.equal(typeof defaultPage.data.summary.latestAt, 'string');
     assert.equal(typeof defaultPage.data.auditIntegrity, 'boolean');
 
     const paged = await request('audit?page=1&pageSize=2&order=desc', { user: 'owner' });
@@ -376,6 +377,7 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
 
     const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
     const shellSrc = readFileSync(resolve(cwd, 'components/shell.tsx'), 'utf8');
+    const typesSrc = readFileSync(resolve(cwd, 'lib/types.ts'), 'utf8');
 
     // Every data?.<key>, data?.summary.<key>, and data?.facets.<key> consumed by auditoria/page.tsx must exist in GET /api/audit
     const topLevelProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
@@ -405,9 +407,12 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
       );
     }
 
+    assert.ok(typesSrc.includes('export type AuditQueryResponse'));
+    assert.ok(typesSrc.includes('distinctDocuments: number'));
     assert.ok(pageSrc.includes('AuditQueryResponse'), 'auditoria/page.tsx must consume AuditQueryResponse');
     assert.equal(pageSrc.includes('data?.items'), false, 'auditoria/page.tsx must not read legacy data?.items');
     assert.equal(pageSrc.includes('documentCount'), false, 'auditoria/page.tsx must not read legacy documentCount');
+    assert.ok(pageSrc.includes('enabled: isOwner'), 'auditoria/page.tsx must gate owner-only queries behind isOwner');
     assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
     assert.ok(pageSrc.includes('<ArkheDrawer'));
     assert.ok(pageSrc.includes('Exportar pacote de auditoria'));

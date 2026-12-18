@@ -441,7 +441,7 @@
 .billing-segmented {
   display: inline-flex;
   padding: 2px;
-  border: 1px solid var(--arkhe-border, #e2e8f0);
+  border: 1px solid var(--border-control);
   border-radius: 8px;
   background: #f8fafc;
 }

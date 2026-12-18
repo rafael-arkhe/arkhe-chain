@@ -383,7 +383,11 @@ export default function Audit() {
     return (
       <>
         <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
-        <Notice>A trilha global de auditoria exige uma credencial de governança.</Notice>
+        <Notice error>
+          A trilha de auditoria global é restrita à governança. Consulte seus documentos em{' '}
+          <Link href="/documentos">Documentos</Link> ou verifique provas em{' '}
+          <Link href="/verificar">Verificação offline</Link>.
+        </Notice>
       </>
     );
   }
@@ -842,6 +846,7 @@ export default function Audit() {
                       job.status === 'ready' &&
                       !job.signed &&
                       !job.expired &&
+                      job.downloadable &&
                       job.signStatement ? (
                         <button
                           type="button"
@@ -849,6 +854,7 @@ export default function Audit() {
                           aria-expanded={manualSignJobId === job.id}
                           onClick={() => {
                             setExportError('');
+                            setExportNotice('');
                             setManualPemFile(null);
                             setManualSignJobId(current => (current === job.id ? null : job.id));
                           }}
@@ -878,6 +884,7 @@ export default function Audit() {
                     job.status === 'ready' &&
                     !job.signed &&
                     !job.expired &&
+                    job.downloadable &&
                     job.signStatement ? (
                       <div className="auditoria-sign-box">
                         <label className="auditoria-pem-field">

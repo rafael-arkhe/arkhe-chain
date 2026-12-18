@@ -121,6 +121,7 @@ export type AuditQueryResponse = {
   summary: { totalEvents: number; distinctDocuments: number; latestAt: string | null };
   auditIntegrity: boolean;
 };
+export type AuditPageResponse = AuditQueryResponse;
 export type AuditExportFormat = 'bundle-json' | 'csv' | 'jsonl';
 export type AuditExportJob = {
   id: string;

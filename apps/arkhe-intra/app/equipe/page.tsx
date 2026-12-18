@@ -230,6 +230,9 @@ export default function EquipePage() {
   const [confirmAction, setConfirmAction] = useState<EquipeConfirmAction | null>(null);
   const [confirmError, setConfirmError] = useState('');
   const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const confirmFallbackRef = useRef<HTMLElement | null>(null);
+  const inviteSearchRef = useRef<HTMLInputElement | null>(null);
+  const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
@@ -1153,6 +1156,7 @@ export default function EquipePage() {
               <div className="equipe-search-wrap">
                 <Search size={16} className="equipe-search-icon" aria-hidden="true" />
                 <input
+                  ref={inviteSearchRef}
                   type="search"
                   aria-label="Filtrar convites"
                   placeholder="Filtrar convites por e-mail…"
@@ -1261,6 +1265,7 @@ export default function EquipePage() {
                                   disabled={busy}
                                   onClick={event => {
                                     confirmTriggerRef.current = event.currentTarget;
+                                    confirmFallbackRef.current = inviteSearchRef.current;
                                     setConfirmError('');
                                     setConfirmAction({
                                       kind: 'revoke-invitation',
@@ -1341,7 +1346,7 @@ export default function EquipePage() {
         <div role="tabpanel" id="panel-activations" aria-labelledby="tab-activations">
           <section className="credential-requests">
             <div className="section-heading">
-              <h2>
+              <h2 ref={activationsHeadingRef} tabIndex={-1}>
                 <Clock3 size={20} />
                 Solicitações de ativação
               </h2>
@@ -1452,6 +1457,7 @@ export default function EquipePage() {
                       disabled={busy}
                       onClick={event => {
                         confirmTriggerRef.current = event.currentTarget;
+                        confirmFallbackRef.current = activationsHeadingRef.current;
                         setConfirmError('');
                         setConfirmAction({
                           kind: 'reject-activation',
@@ -1583,6 +1589,7 @@ export default function EquipePage() {
         busy={busy}
         error={confirmError}
         returnFocusTo={confirmTriggerRef}
+        fallbackFocusRef={confirmFallbackRef}
         onConfirm={executeConfirmAction}
       />
     </>
