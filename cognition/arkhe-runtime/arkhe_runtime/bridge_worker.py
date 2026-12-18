@@ -307,7 +307,65 @@ def _handle_apply_restore(payload: dict) -> dict:
     }
 
 
+_LOWERCASE_HEX_CHARS = frozenset("0123456789abcdef")
+_POLICY_CEILING_FIELDS = (
+    "max_weight_norm_fp",
+    "max_loss_delta_fp",
+    "min_entropy_fp",
+    "max_entropy_fp",
+)
+
+
+def _validate_trusted_pubkeys(raw: object) -> list[str]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(
+            "trusted_pubkeys must be a non-empty list of 64-character lowercase hex strings"
+        )
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("trusted_pubkeys entries must be 64-character lowercase hex strings")
+        cleaned = item.strip()
+        if len(cleaned) != 64 or not all(ch in _LOWERCASE_HEX_CHARS for ch in cleaned):
+            raise ValueError(
+                f"invalid trusted_pubkeys entry {item!r}: expected 64-character lowercase hex"
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            validated.append(cleaned)
+    if not validated:
+        raise ValueError(
+            "trusted_pubkeys must be a non-empty list of 64-character lowercase hex strings"
+        )
+    return validated
+
+
+def _validate_policy_ceiling(raw: object) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("policy_ceiling must be a JSON object or null")
+    parsed: dict[str, int] = {}
+    for field_name in _POLICY_CEILING_FIELDS:
+        if field_name not in raw:
+            raise ValueError(f"policy_ceiling missing required field {field_name!r}")
+        value = raw[field_name]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"policy_ceiling.{field_name} must be an integer")
+        parsed[field_name] = int(value)
+    return parsed
+
+
 def _handle_verify_rsi_evidence(payload: dict) -> dict:
+    """Verify an RSI evidence bundle via `arkhe_ann_py`.
+
+    JSON payload contract (`op == "verify_rsi_evidence"`):
+    - `bundle` (required): JSON object or serialized JSON string.
+    - `trusted_pubkeys` (required): non-empty list of 64-character lowercase hex Nostr pubkeys.
+    - `policy_ceiling` (optional): JSON object with integer `max_weight_norm_fp`,
+      `max_loss_delta_fp`, `min_entropy_fp`, `max_entropy_fp` (or `null`).
+    """
     try:
         import arkhe_ann_py  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -323,6 +381,9 @@ def _handle_verify_rsi_evidence(payload: dict) -> dict:
         bundle_json = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
     else:
         raise ValueError("bundle must be a JSON object or string")
+
+    _validate_trusted_pubkeys(payload.get("trusted_pubkeys"))
+    _validate_policy_ceiling(payload.get("policy_ceiling"))
 
     bounds = payload.get("bounds")
     if bounds is not None:
