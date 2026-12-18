@@ -140,6 +140,20 @@ describe('CockpitTabComponent', () => {
     (el.querySelector('[data-testid="cockpit-inspect-c2pa-B"]') as HTMLButtonElement).click();
     expect(inspectSpy).toHaveBeenNthCalledWith(1, 'A');
     expect(inspectSpy).toHaveBeenNthCalledWith(2, 'B');
+
+    // Report export controls emit JSON, CSV, and Print events
+    const exportJsonSpy = vi.fn();
+    const exportCsvSpy = vi.fn();
+    const printSpy = vi.fn();
+    fixture.componentInstance.exportReportJson.subscribe(exportJsonSpy);
+    fixture.componentInstance.exportReportCsv.subscribe(exportCsvSpy);
+    fixture.componentInstance.printReport.subscribe(printSpy);
+    (el.querySelector('[data-testid="cockpit-export-report-json-btn"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-export-report-csv-btn"]') as HTMLButtonElement).click();
+    (el.querySelector('[data-testid="cockpit-print-report"]') as HTMLButtonElement).click();
+    expect(exportJsonSpy).toHaveBeenCalledTimes(1);
+    expect(exportCsvSpy).toHaveBeenCalledTimes(1);
+    expect(printSpy).toHaveBeenCalledTimes(1);
   });
 
   it('displays uploaded file names on playback buttons when localJumbfNotices are present', () => {
