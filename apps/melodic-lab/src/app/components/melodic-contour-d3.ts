@@ -14,6 +14,24 @@ import { MatIconModule } from '@angular/material/icon';
 import * as d3 from 'd3';
 import { PipelineService } from '../services/pipeline.service';
 import { AudioSynthService } from '../services/audio-synth.service';
+import {
+  computeContourDiffSummary,
+  computePitchDomain,
+  computeSplitPaneLayout,
+  mapAlignmentBadgeState,
+  type AlignmentBadgeState,
+  type ContourPitchDomain,
+  type ContourViewMode,
+} from './melodic-contour-chart.model';
+
+const CHART_MARGIN = { top: 25, right: 35, bottom: 35, left: 50 } as const;
+
+interface ChartNotePoint {
+  beat: number;
+  pitch: number;
+  name: string;
+  dur: number;
+}
 
 export interface ContourTableRow {
   beat: number;
@@ -122,10 +140,15 @@ export interface ContourTableRow {
         </div>
 
         <div class="flex items-center space-x-2 text-[11px]">
-          <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold flex items-center gap-1">
-            <mat-icon class="text-xs" aria-hidden="true" svgIcon="check_circle"></mat-icon>
+          <span
+            data-testid="alignment-status-badge"
+            [attr.data-status]="alignmentBadge().status"
+            class="px-2 py-0.5 rounded-full border font-bold flex items-center gap-1"
+            [class]="alignmentBadge().containerClasses"
+          >
+            <mat-icon class="text-xs" aria-hidden="true" [svgIcon]="alignmentBadge().icon"></mat-icon>
             Alinhamento Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
-            (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do Limiar' : 'Abaixo do Limiar' }})
+            (Status: {{ alignmentBadge().statusLabel }})
           </span>
         </div>
       </div>
@@ -307,10 +330,14 @@ export class MelodicContourD3 {
 
   readonly chartContainer = viewChild<ElementRef<HTMLDivElement>>('chartContainer');
 
-  readonly viewMode = signal<'superimposed' | 'split' | 'diff'>('superimposed');
+  readonly viewMode = signal<ContourViewMode>('superimposed');
   readonly isStepped = signal<boolean>(false);
   readonly showDataTable = signal<boolean>(false);
   readonly focusedRowIndex = signal<number>(-1);
+
+  readonly alignmentBadge = computed<AlignmentBadgeState>(() =>
+    mapAlignmentBadgeState(this.pipeline.decisionStatus()),
+  );
 
   readonly hoveredData = signal<{ beat: number; pitchA: number | null; pitchB: number | null } | null>(null);
   readonly tooltipPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -492,9 +519,8 @@ export class MelodicContourD3 {
     if (playhead.empty()) return;
 
     const width = el.clientWidth || 700;
-    const margin = { left: 45, right: 30 };
-    const innerWidth = width - margin.left - margin.right;
-    const x = margin.left + (progressPercent / 100) * innerWidth;
+    const innerWidth = width - CHART_MARGIN.left - CHART_MARGIN.right;
+    const x = CHART_MARGIN.left + (progressPercent / 100) * innerWidth;
 
     playhead.attr('x1', x).attr('x2', x).style('opacity', progressPercent > 0 && progressPercent < 100 ? 1 : 0);
     playheadGlow.attr('x1', x).attr('x2', x).style('opacity', progressPercent > 0 && progressPercent < 100 ? 0.6 : 0);
@@ -509,7 +535,7 @@ export class MelodicContourD3 {
 
     const width = container.clientWidth || 700;
     const height = container.clientHeight || 340;
-    const margin = { top: 25, right: 35, bottom: 35, left: 50 };
+    const margin = CHART_MARGIN;
     const innerWidth = width - margin.left - margin.right;
     const innerHeight = height - margin.top - margin.bottom;
 
@@ -518,12 +544,12 @@ export class MelodicContourD3 {
 
     if (!notesA.length && !notesB.length) return;
 
-    // Maximum beat length
+    // Comprimento máximo em tempos (beats)
     const maxBeatA = notesA.length ? notesA[notesA.length - 1].onset + notesA[notesA.length - 1].duration : 10;
     const maxBeatB = notesB.length ? notesB[notesB.length - 1].onset + notesB[notesB.length - 1].duration : 10;
     const maxBeat = Math.max(maxBeatA, maxBeatB, 9.5);
 
-    // Create SVG
+    // Criação do SVG sincronizado
     const svg = d3
       .select(container)
       .append('svg')
@@ -536,46 +562,21 @@ export class MelodicContourD3 {
 
     svg.append('title').text(this.chartSummary());
 
-    // Defs for gradients and glow filters
+    // Gradientes compartilhados
     const defs = svg.append('defs');
 
-    // Amber gradient (Target A)
     const gradA = defs.append('linearGradient').attr('id', 'grad-a').attr('x1', '0').attr('y1', '0').attr('x2', '0').attr('y2', '1');
     gradA.append('stop').attr('offset', '0%').attr('stop-color', '#f59e0b').attr('stop-opacity', 0.4);
     gradA.append('stop').attr('offset', '100%').attr('stop-color', '#f59e0b').attr('stop-opacity', 0.0);
 
-    // Rose gradient (Target B)
     const gradB = defs.append('linearGradient').attr('id', 'grad-b').attr('x1', '0').attr('y1', '0').attr('x2', '0').attr('y2', '1');
     gradB.append('stop').attr('offset', '0%').attr('stop-color', '#f43f5e').attr('stop-opacity', 0.35);
     gradB.append('stop').attr('offset', '100%').attr('stop-color', '#f43f5e').attr('stop-opacity', 0.0);
 
-    // Scales
     const xScale = d3.scaleLinear().domain([0, maxBeat]).range([margin.left, margin.left + innerWidth]);
-
-    const minPitch = 59; // B3
-    const maxPitch = 71; // B4
-    const yScale = d3.scaleLinear().domain([minPitch, maxPitch]).range([margin.top + innerHeight, margin.top]);
-
-    // Curve factory
     const curveFactory = this.isStepped() ? d3.curveStepAfter : d3.curveMonotoneX;
 
-    // Gridlines (Pitches / Horizontal)
-    const pitches = d3.range(minPitch, maxPitch + 1);
-    svg
-      .append('g')
-      .attr('class', 'grid-horizontal')
-      .selectAll('line')
-      .data(pitches)
-      .join('line')
-      .attr('x1', margin.left)
-      .attr('x2', margin.left + innerWidth)
-      .attr('y1', (d) => yScale(d))
-      .attr('y2', (d) => yScale(d))
-      .attr('stroke', (d) => (d % 12 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.4)'))
-      .attr('stroke-width', (d) => (d % 12 === 0 ? 1.5 : 1))
-      .attr('stroke-dasharray', (d) => (d % 12 === 0 ? 'none' : '2 3'));
-
-    // Gridlines (Beats / Vertical)
+    // Linhas de grade verticais (tempos)
     const beats = d3.range(0, Math.ceil(maxBeat) + 1);
     svg
       .append('g')
@@ -590,23 +591,7 @@ export class MelodicContourD3 {
       .attr('stroke', (d) => (d % 4 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.3)'))
       .attr('stroke-dasharray', '2 3');
 
-    // Y-Axis
-    const yAxis = d3
-      .axisLeft(yScale)
-      .tickValues(pitches)
-      .tickFormat((d) => this.pitchToName(d as number));
-
-    const yAxisGroup = svg
-      .append('g')
-      .attr('transform', `translate(${margin.left}, 0)`)
-      .call(yAxis)
-      .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
-      .attr('font-family', 'JetBrains Mono, monospace')
-      .attr('font-size', '10px');
-    yAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
-    yAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
-
-    // X-Axis
+    // Eixo X compartilhado por todos os modos
     const xAxis = d3
       .axisBottom(xScale)
       .ticks(Math.min(12, Math.ceil(maxBeat)))
@@ -614,6 +599,7 @@ export class MelodicContourD3 {
 
     const xAxisGroup = svg
       .append('g')
+      .attr('class', 'x-axis')
       .attr('transform', `translate(0, ${margin.top + innerHeight})`)
       .call(xAxis)
       .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
@@ -622,163 +608,46 @@ export class MelodicContourD3 {
     xAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
     xAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
 
-    // Data points converter
-    const dataPointsA = notesA.map((n) => ({ beat: n.onset, pitch: n.pitch, name: n.pitchName, dur: n.duration }));
-    const dataPointsB = notesB.map((n) => ({ beat: n.onset, pitch: n.pitch, name: n.pitchName, dur: n.duration }));
+    const dataPointsA: ChartNotePoint[] = notesA.map((n) => ({
+      beat: n.onset,
+      pitch: n.pitch,
+      name: n.pitchName || this.pitchToName(n.pitch),
+      dur: n.duration,
+    }));
+    const dataPointsB: ChartNotePoint[] = notesB.map((n) => ({
+      beat: n.onset,
+      pitch: n.pitch,
+      name: n.pitchName || this.pitchToName(n.pitch),
+      dur: n.duration,
+    }));
 
-    // Line and Area generators
-    const lineGenA = d3
-      .line<{ beat: number; pitch: number }>()
-      .x((d) => xScale(d.beat))
-      .y((d) => yScale(d.pitch))
-      .curve(curveFactory);
-
-    const areaGenA = d3
-      .area<{ beat: number; pitch: number }>()
-      .x((d) => xScale(d.beat))
-      .y0(margin.top + innerHeight)
-      .y1((d) => yScale(d.pitch))
-      .curve(curveFactory);
-
-    const lineGenB = d3
-      .line<{ beat: number; pitch: number }>()
-      .x((d) => xScale(d.beat))
-      .y((d) => yScale(d.pitch))
-      .curve(curveFactory);
-
-    const areaGenB = d3
-      .area<{ beat: number; pitch: number }>()
-      .x((d) => xScale(d.beat))
-      .y0(margin.top + innerHeight)
-      .y1((d) => yScale(d.pitch))
-      .curve(curveFactory);
-
+    const pitchDomain = computePitchDomain(notesA, notesB);
     const mode = this.viewMode();
 
-    if (mode === 'superimposed' || mode === 'split') {
-      // Area Fill Target A
-      svg
-        .append('path')
-        .datum(dataPointsA)
-        .attr('fill', 'url(#grad-a)')
-        .attr('d', areaGenA);
-
-      // Area Fill Target B
-      svg
-        .append('path')
-        .datum(dataPointsB)
-        .attr('fill', 'url(#grad-b)')
-        .attr('d', areaGenB);
-
-      // Target B Line (Rose, dashed or subtle offset)
-      svg
-        .append('path')
-        .datum(dataPointsB)
-        .attr('fill', 'none')
-        .attr('stroke', '#f43f5e')
-        .attr('stroke-width', 2.8)
-        .attr('stroke-dasharray', mode === 'superimposed' ? '5 4' : 'none')
-        .attr('d', lineGenB);
-
-      // Target A Line (Amber, solid glowing)
-      svg
-        .append('path')
-        .datum(dataPointsA)
-        .attr('fill', 'none')
-        .attr('stroke', '#f59e0b')
-        .attr('stroke-width', 3)
-        .attr('d', lineGenA);
-
-      // Circles for Target A
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(dataPointsA)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yScale(d.pitch))
-        .attr('r', 4.5)
-        .attr('fill', '#f59e0b')
-        .attr('stroke', '#1e293b')
-        .attr('stroke-width', 1.5);
-
-      // Circles for Target B
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(dataPointsB)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yScale(d.pitch))
-        .attr('r', 3.5)
-        .attr('fill', '#f43f5e')
-        .attr('stroke', '#1e293b')
-        .attr('stroke-width', 1.5);
-
-      // Pitch Name text labels at prominent peaks
-      svg
-        .append('g')
-        .selectAll('text')
-        .data(dataPointsA)
-        .join('text')
-        .attr('x', (d) => xScale(d.beat))
-        .attr('y', (d) => yScale(d.pitch) - 8)
-        .attr('text-anchor', 'middle')
-        .attr('fill', 'rgba(254, 240, 138, 0.9)')
-        .attr('font-size', '9px')
-        .attr('font-family', 'JetBrains Mono, monospace')
-        .attr('font-weight', 'bold')
-        .text((d) => d.name);
-    } else if (mode === 'diff') {
-      // Differential Ribbon mode: shows absolute pitch delta across time
-      const diffPoints: { beat: number; delta: number }[] = [];
-      const len = Math.min(dataPointsA.length, dataPointsB.length);
-      for (let i = 0; i < len; i++) {
-        const beat = dataPointsA[i].beat;
-        const delta = Math.abs(dataPointsA[i].pitch - dataPointsB[i].pitch);
-        diffPoints.push({ beat, delta });
-      }
-
-      const yDiffScale = d3.scaleLinear().domain([0, 12]).range([margin.top + innerHeight, margin.top]);
-
-      const diffAreaGen = d3
-        .area<{ beat: number; delta: number }>()
-        .x((d) => xScale(d.beat))
-        .y0(margin.top + innerHeight)
-        .y1((d) => yDiffScale(d.delta))
-        .curve(curveFactory);
-
-      const diffLineGen = d3
-        .line<{ beat: number; delta: number }>()
-        .x((d) => xScale(d.beat))
-        .y((d) => yDiffScale(d.delta))
-        .curve(curveFactory);
-
-      // Shaded area
-      svg.append('path').datum(diffPoints).attr('fill', 'rgba(16, 185, 129, 0.25)').attr('d', diffAreaGen);
-      svg.append('path').datum(diffPoints).attr('fill', 'none').attr('stroke', '#10b981').attr('stroke-width', 3).attr('d', diffLineGen);
-
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(diffPoints)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yDiffScale(d.delta))
-        .attr('r', 4)
-        .attr('fill', '#10b981')
-        .attr('stroke', '#064e3b');
-
-      // Zero delta baseline indicator
-      svg
-        .append('text')
-        .attr('x', margin.left + 15)
-        .attr('y', margin.top + innerHeight - 10)
-        .attr('fill', '#34d399')
-        .attr('font-size', '11px')
-        .attr('font-family', 'JetBrains Mono, monospace')
-        .attr('font-weight', 'bold')
-        .text('DELTA = 0 SEMITONS (CONTORNO MELÓDICO 100% IDÊNTICO)');
+    if (mode === 'superimposed') {
+      this.renderSuperimposedMode(
+        svg,
+        xScale,
+        pitchDomain,
+        dataPointsA,
+        dataPointsB,
+        curveFactory,
+        innerWidth,
+        innerHeight,
+      );
+    } else if (mode === 'split') {
+      this.renderSplitMode(
+        svg,
+        xScale,
+        pitchDomain,
+        dataPointsA,
+        dataPointsB,
+        curveFactory,
+        innerWidth,
+        innerHeight,
+      );
+    } else {
+      this.renderDiffMode(svg, xScale, curveFactory, innerWidth, innerHeight);
     }
 
     // Playhead glowing lines
@@ -851,5 +720,378 @@ export class MelodicContourD3 {
     overlay.on('mouseleave', () => {
       this.hoveredData.set(null);
     });
+  }
+
+  private renderSuperimposedMode(
+    svg: d3.Selection<SVGSVGElement, unknown, null, undefined>,
+    xScale: d3.ScaleLinear<number, number>,
+    pitchDomain: ContourPitchDomain,
+    dataPointsA: ChartNotePoint[],
+    dataPointsB: ChartNotePoint[],
+    curveFactory: d3.CurveFactory,
+    innerWidth: number,
+    innerHeight: number,
+  ): void {
+    const margin = CHART_MARGIN;
+    const yScale = d3
+      .scaleLinear()
+      .domain([pitchDomain.minPitch, pitchDomain.maxPitch])
+      .range([margin.top + innerHeight, margin.top]);
+
+    // Linhas de grade horizontais (alturas MIDI dinâmicas)
+    svg
+      .append('g')
+      .attr('class', 'grid-horizontal')
+      .selectAll('line')
+      .data(pitchDomain.gridPitches)
+      .join('line')
+      .attr('x1', margin.left)
+      .attr('x2', margin.left + innerWidth)
+      .attr('y1', (d) => yScale(d))
+      .attr('y2', (d) => yScale(d))
+      .attr('stroke', (d) => (d % 12 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.4)'))
+      .attr('stroke-width', (d) => (d % 12 === 0 ? 1.5 : 1))
+      .attr('stroke-dasharray', (d) => (d % 12 === 0 ? 'none' : '2 3'));
+
+    // Eixo Y de alturas MIDI
+    const yAxis = d3
+      .axisLeft(yScale)
+      .tickValues(pitchDomain.tickValues)
+      .tickFormat((d) => this.pitchToName(d as number));
+
+    const yAxisGroup = svg
+      .append('g')
+      .attr('class', 'y-axis')
+      .attr('transform', `translate(${margin.left}, 0)`)
+      .call(yAxis)
+      .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
+      .attr('font-family', 'JetBrains Mono, monospace')
+      .attr('font-size', '10px');
+    yAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+    yAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+
+    const lineGen = d3
+      .line<ChartNotePoint>()
+      .x((d) => xScale(d.beat))
+      .y((d) => yScale(d.pitch))
+      .curve(curveFactory);
+
+    const areaGen = d3
+      .area<ChartNotePoint>()
+      .x((d) => xScale(d.beat))
+      .y0(margin.top + innerHeight)
+      .y1((d) => yScale(d.pitch))
+      .curve(curveFactory);
+
+    // Preenchimentos de área
+    svg.append('path').datum(dataPointsA).attr('fill', 'url(#grad-a)').attr('d', areaGen);
+    svg.append('path').datum(dataPointsB).attr('fill', 'url(#grad-b)').attr('d', areaGen);
+
+    // Curva Alvo B (rosa, tracejada)
+    svg
+      .append('path')
+      .datum(dataPointsB)
+      .attr('fill', 'none')
+      .attr('stroke', '#f43f5e')
+      .attr('stroke-width', 2.8)
+      .attr('stroke-dasharray', '5 4')
+      .attr('d', lineGen);
+
+    // Curva Alvo A (âmbar, sólida)
+    svg
+      .append('path')
+      .datum(dataPointsA)
+      .attr('fill', 'none')
+      .attr('stroke', '#f59e0b')
+      .attr('stroke-width', 3)
+      .attr('d', lineGen);
+
+    // Pontos Alvo A
+    svg
+      .append('g')
+      .attr('data-series', 'target-a')
+      .selectAll('circle')
+      .data(dataPointsA)
+      .join('circle')
+      .attr('cx', (d) => xScale(d.beat))
+      .attr('cy', (d) => yScale(d.pitch))
+      .attr('r', 4.5)
+      .attr('fill', '#f59e0b')
+      .attr('stroke', '#1e293b')
+      .attr('stroke-width', 1.5);
+
+    // Pontos Alvo B
+    svg
+      .append('g')
+      .attr('data-series', 'target-b')
+      .selectAll('circle')
+      .data(dataPointsB)
+      .join('circle')
+      .attr('cx', (d) => xScale(d.beat))
+      .attr('cy', (d) => yScale(d.pitch))
+      .attr('r', 3.5)
+      .attr('fill', '#f43f5e')
+      .attr('stroke', '#1e293b')
+      .attr('stroke-width', 1.5);
+
+    // Rótulos de nota nos picos do Alvo A
+    svg
+      .append('g')
+      .selectAll('text')
+      .data(dataPointsA)
+      .join('text')
+      .attr('x', (d) => xScale(d.beat))
+      .attr('y', (d) => Math.max(margin.top + 10, yScale(d.pitch) - 8))
+      .attr('text-anchor', 'middle')
+      .attr('fill', 'rgba(254, 240, 138, 0.9)')
+      .attr('font-size', '9px')
+      .attr('font-family', 'JetBrains Mono, monospace')
+      .attr('font-weight', 'bold')
+      .text((d) => d.name);
+  }
+
+  private renderSplitMode(
+    svg: d3.Selection<SVGSVGElement, unknown, null, undefined>,
+    xScale: d3.ScaleLinear<number, number>,
+    pitchDomain: ContourPitchDomain,
+    dataPointsA: ChartNotePoint[],
+    dataPointsB: ChartNotePoint[],
+    curveFactory: d3.CurveFactory,
+    innerWidth: number,
+    innerHeight: number,
+  ): void {
+    const margin = CHART_MARGIN;
+    const layout = computeSplitPaneLayout(margin.top, innerHeight);
+
+    const splitTicks =
+      pitchDomain.tickValues.length > 7
+        ? pitchDomain.tickValues.filter((_, idx) => idx % 2 === 0)
+        : pitchDomain.tickValues;
+
+    // Linha divisória entre a faixa superior (Alvo A) e inferior (Alvo B)
+    svg
+      .append('line')
+      .attr('class', 'split-divider')
+      .attr('x1', margin.left)
+      .attr('x2', margin.left + innerWidth)
+      .attr('y1', layout.dividerY)
+      .attr('y2', layout.dividerY)
+      .attr('stroke', 'rgba(148, 163, 184, 0.35)')
+      .attr('stroke-width', 1)
+      .attr('stroke-dasharray', '4 4');
+
+    const renderPane = (
+      paneId: 'target-a' | 'target-b',
+      bounds: { top: number; bottom: number },
+      points: ChartNotePoint[],
+      strokeColor: string,
+      gradientId: string,
+      labelColor: string,
+      paneTitle: string,
+    ) => {
+      const yScale = d3
+        .scaleLinear()
+        .domain([pitchDomain.minPitch, pitchDomain.maxPitch])
+        .range([bounds.bottom, bounds.top]);
+
+      const paneGroup = svg.append('g').attr('data-pane', paneId);
+
+      // Grade horizontal da faixa
+      paneGroup
+        .append('g')
+        .attr('class', 'grid-horizontal')
+        .selectAll('line')
+        .data(splitTicks)
+        .join('line')
+        .attr('x1', margin.left)
+        .attr('x2', margin.left + innerWidth)
+        .attr('y1', (d) => yScale(d))
+        .attr('y2', (d) => yScale(d))
+        .attr('stroke', (d) => (d % 12 === 0 ? 'rgba(148, 163, 184, 0.25)' : 'rgba(51, 65, 85, 0.35)'))
+        .attr('stroke-dasharray', '2 3');
+
+      // Eixo Y da faixa
+      const yAxis = d3
+        .axisLeft(yScale)
+        .tickValues(splitTicks)
+        .tickFormat((d) => this.pitchToName(d as number));
+
+      const yAxisGroup = paneGroup
+        .append('g')
+        .attr('class', 'y-axis')
+        .attr('transform', `translate(${margin.left}, 0)`)
+        .call(yAxis)
+        .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
+        .attr('font-family', 'JetBrains Mono, monospace')
+        .attr('font-size', '9px');
+      yAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+      yAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+
+      // Rótulo identificador da faixa
+      paneGroup
+        .append('text')
+        .attr('x', margin.left + 8)
+        .attr('y', bounds.top + 11)
+        .attr('fill', labelColor)
+        .attr('font-size', '10px')
+        .attr('font-family', 'JetBrains Mono, monospace')
+        .attr('font-weight', 'bold')
+        .text(paneTitle);
+
+      const areaGen = d3
+        .area<ChartNotePoint>()
+        .x((d) => xScale(d.beat))
+        .y0(bounds.bottom)
+        .y1((d) => yScale(d.pitch))
+        .curve(curveFactory);
+
+      const lineGen = d3
+        .line<ChartNotePoint>()
+        .x((d) => xScale(d.beat))
+        .y((d) => yScale(d.pitch))
+        .curve(curveFactory);
+
+      paneGroup.append('path').datum(points).attr('fill', `url(#${gradientId})`).attr('d', areaGen);
+      paneGroup
+        .append('path')
+        .datum(points)
+        .attr('fill', 'none')
+        .attr('stroke', strokeColor)
+        .attr('stroke-width', 2.8)
+        .attr('d', lineGen);
+
+      paneGroup
+        .append('g')
+        .selectAll('circle')
+        .data(points)
+        .join('circle')
+        .attr('cx', (d) => xScale(d.beat))
+        .attr('cy', (d) => yScale(d.pitch))
+        .attr('r', 3.8)
+        .attr('fill', strokeColor)
+        .attr('stroke', '#1e293b')
+        .attr('stroke-width', 1.5);
+    };
+
+    renderPane(
+      'target-a',
+      layout.paneA,
+      dataPointsA,
+      '#f59e0b',
+      'grad-a',
+      '#fbbf24',
+      `Alvo A · ${this.targetA().title}`,
+    );
+
+    renderPane(
+      'target-b',
+      layout.paneB,
+      dataPointsB,
+      '#f43f5e',
+      'grad-b',
+      '#fb7185',
+      `Alvo B · ${this.targetB().title}`,
+    );
+  }
+
+  private renderDiffMode(
+    svg: d3.Selection<SVGSVGElement, unknown, null, undefined>,
+    xScale: d3.ScaleLinear<number, number>,
+    curveFactory: d3.CurveFactory,
+    innerWidth: number,
+    innerHeight: number,
+  ): void {
+    const margin = CHART_MARGIN;
+    const diffSummary = computeContourDiffSummary(this.contourRows());
+
+    const yDiffScale = d3
+      .scaleLinear()
+      .domain([0, diffSummary.yDomainMax])
+      .range([margin.top + innerHeight, margin.top]);
+
+    // Linhas de grade horizontais em semitons
+    svg
+      .append('g')
+      .attr('class', 'grid-horizontal')
+      .selectAll('line')
+      .data(diffSummary.tickValues)
+      .join('line')
+      .attr('x1', margin.left)
+      .attr('x2', margin.left + innerWidth)
+      .attr('y1', (d) => yDiffScale(d))
+      .attr('y2', (d) => yDiffScale(d))
+      .attr('stroke', (d) => (d === 0 ? 'rgba(16, 185, 129, 0.35)' : 'rgba(51, 65, 85, 0.4)'))
+      .attr('stroke-dasharray', (d) => (d === 0 ? 'none' : '2 3'));
+
+    // Eixo Y em semitons (st)
+    const yAxis = d3
+      .axisLeft(yDiffScale)
+      .tickValues(diffSummary.tickValues)
+      .tickFormat((d) => `${d} st`);
+
+    const yAxisGroup = svg
+      .append('g')
+      .attr('class', 'y-axis')
+      .attr('transform', `translate(${margin.left}, 0)`)
+      .call(yAxis)
+      .attr('color', 'var(--arkhe-chart-tick-text, #94a3b8)')
+      .attr('font-family', 'JetBrains Mono, monospace')
+      .attr('font-size', '10px');
+    yAxisGroup.select('.domain').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+    yAxisGroup.selectAll('.tick line').attr('stroke', 'var(--arkhe-chart-axis-stroke, #71717a)');
+
+    if (diffSummary.points.length > 0) {
+      const diffAreaGen = d3
+        .area<{ beat: number; delta: number }>()
+        .x((d) => xScale(d.beat))
+        .y0(margin.top + innerHeight)
+        .y1((d) => yDiffScale(d.delta))
+        .curve(curveFactory);
+
+      const diffLineGen = d3
+        .line<{ beat: number; delta: number }>()
+        .x((d) => xScale(d.beat))
+        .y((d) => yDiffScale(d.delta))
+        .curve(curveFactory);
+
+      svg
+        .append('path')
+        .datum(diffSummary.points)
+        .attr('fill', 'rgba(16, 185, 129, 0.22)')
+        .attr('d', diffAreaGen);
+
+      svg
+        .append('path')
+        .datum(diffSummary.points)
+        .attr('fill', 'none')
+        .attr('stroke', '#10b981')
+        .attr('stroke-width', 3)
+        .attr('d', diffLineGen);
+
+      svg
+        .append('g')
+        .attr('data-series', 'diff-points')
+        .selectAll('circle')
+        .data(diffSummary.points)
+        .join('circle')
+        .attr('cx', (d) => xScale(d.beat))
+        .attr('cy', (d) => yDiffScale(d.delta))
+        .attr('r', 4)
+        .attr('fill', (d) => (d.delta === 0 ? '#10b981' : '#f59e0b'))
+        .attr('stroke', '#0f172a')
+        .attr('stroke-width', 1.5);
+    }
+
+    // Banner calculado com média, máximo e taxa de correspondência exata
+    svg
+      .append('text')
+      .attr('data-testid', 'diff-summary-banner')
+      .attr('x', margin.left + 12)
+      .attr('y', margin.top + 14)
+      .attr('fill', diffSummary.maxDelta === 0 && diffSummary.points.length > 0 ? '#34d399' : '#fbbf24')
+      .attr('font-size', '11px')
+      .attr('font-family', 'JetBrains Mono, monospace')
+      .attr('font-weight', 'bold')
+      .text(diffSummary.verdictLabel);
   }
 }
