@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const AUDIT_LEDGER_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER:v1";
+const AUDIT_CHECKPOINT_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER_CHECKPOINT:v1";
+
+/// Intervalo padrão de entradas entre checkpoints criptográficos do ledger de auditoria.
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 64;
 
 #[derive(Error, Debug)]
 pub enum LedgerError {
@@ -15,6 +19,152 @@ pub enum LedgerError {
     Serialization(#[from] serde_json::Error),
     #[error("Integridade da cadeia de hashes violada na entrada {sequence}: {reason}")]
     ChainIntegrityViolation { sequence: u64, reason: String },
+    #[error("Erro de armazenamento no ledger de auditoria: {0}")]
+    Storage(String),
+}
+
+/// Resumo criptográfico periódico (checkpoint) ancorado a cada `K` entradas do ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointDigest {
+    pub checkpoint_sequence: u64,
+    pub entry_count: u64,
+    pub entry_hash: String,
+    pub previous_checkpoint_digest: String,
+    pub checkpoint_digest: String,
+    pub created_at_unix: u64,
+}
+
+/// Carga canônica ordenada lexicograficamente usada no cálculo do `checkpoint_digest`.
+#[derive(Serialize)]
+struct CanonicalCheckpointPayload<'a> {
+    checkpoint_sequence: u64,
+    entry_count: u64,
+    entry_hash: &'a str,
+    previous_checkpoint_digest: &'a str,
+}
+
+impl CheckpointDigest {
+    /// Recalcula o digest BLAKE3 com separação de domínio para este checkpoint.
+    pub fn compute_digest(&self) -> Result<Digest32, LedgerError> {
+        let canonical = CanonicalCheckpointPayload {
+            checkpoint_sequence: self.checkpoint_sequence,
+            entry_count: self.entry_count,
+            entry_hash: &self.entry_hash,
+            previous_checkpoint_digest: &self.previous_checkpoint_digest,
+        };
+        let bytes = serde_json::to_vec(&canonical)?;
+        Ok(hash_domain(AUDIT_CHECKPOINT_DOMAIN, &bytes))
+    }
+
+    /// Constrói um novo `CheckpointDigest` calculando seu digest canônico.
+    pub fn new(
+        checkpoint_sequence: u64,
+        entry_count: u64,
+        entry_hash: String,
+        previous_checkpoint_digest: String,
+        created_at_unix: u64,
+    ) -> Result<Self, LedgerError> {
+        let mut checkpoint = Self {
+            checkpoint_sequence,
+            entry_count,
+            entry_hash,
+            previous_checkpoint_digest,
+            checkpoint_digest: String::new(),
+            created_at_unix,
+        };
+        checkpoint.checkpoint_digest = checkpoint.compute_digest()?.to_hex();
+        Ok(checkpoint)
+    }
+}
+
+/// Snapshot O(1) do cabeçalho atual do ledger e do último checkpoint persistido.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerHeadSnapshot {
+    pub len: u64,
+    pub head_hash: Digest32,
+    pub latest_checkpoint: Option<CheckpointDigest>,
+}
+
+/// Verifica sequência, encadeamento `previous_hash`, `payload_hash` e `entry_hash` de uma entrada.
+pub fn verify_entry_link(
+    entry: &AuditLedgerEntry,
+    expected_sequence: u64,
+    expected_previous_hash: &str,
+) -> Result<(), LedgerError> {
+    if entry.sequence != expected_sequence {
+        return Err(LedgerError::ChainIntegrityViolation {
+            sequence: entry.sequence,
+            reason: format!(
+                "sequência esperada {expected_sequence}, obtida {}",
+                entry.sequence
+            ),
+        });
+    }
+    if entry.previous_hash != expected_previous_hash {
+        return Err(LedgerError::ChainIntegrityViolation {
+            sequence: entry.sequence,
+            reason: "divergência em previous_hash".to_string(),
+        });
+    }
+    let computed_payload_hash = hash_blake3(&serde_json::to_vec(&entry.payload)?).to_hex();
+    if entry.payload_hash != computed_payload_hash {
+        return Err(LedgerError::ChainIntegrityViolation {
+            sequence: entry.sequence,
+            reason: "divergência em payload_hash".to_string(),
+        });
+    }
+    let computed_entry_hash = entry.compute_entry_hash()?.to_hex();
+    if entry.entry_hash != computed_entry_hash {
+        return Err(LedgerError::ChainIntegrityViolation {
+            sequence: entry.sequence,
+            reason: "divergência em entry_hash".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Interface de armazenamento persistente ou em memória para o ledger de auditoria.
+pub trait AuditLedgerStore: Send {
+    /// Retorna metadados O(1) do cabeçalho atual e último checkpoint.
+    fn head_snapshot(&self) -> Result<LedgerHeadSnapshot, LedgerError>;
+
+    /// Persiste uma nova entrada já encadeada e retorna o checkpoint gerado, se houver.
+    fn append(&mut self, entry: AuditLedgerEntry) -> Result<Option<CheckpointDigest>, LedgerError>;
+
+    /// Verifica o último checkpoint e a janela limitada de entradas posteriores a ele.
+    fn verify_tail_since_checkpoint(&self) -> Result<LedgerHeadSnapshot, LedgerError>;
+
+    /// Lista entradas com `sequence > after_sequence.unwrap_or(0)`, opcionalmente limitadas a `limit`.
+    fn list_entries(
+        &self,
+        after_sequence: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Vec<AuditLedgerEntry>, LedgerError>;
+
+    /// Verifica toda a cadeia histórica de forma paginada com memória limitada.
+    fn verify_full_chain(&self) -> Result<(), LedgerError> {
+        const PAGE_SIZE: usize = 256;
+        let mut cursor = 0u64;
+        let mut expected_prev = Digest32::ZERO.to_hex();
+        let mut expected_seq = 1u64;
+
+        loop {
+            let page = self.list_entries(Some(cursor), Some(PAGE_SIZE))?;
+            if page.is_empty() {
+                break;
+            }
+            for entry in &page {
+                verify_entry_link(entry, expected_seq, &expected_prev)?;
+                expected_prev = entry.entry_hash.clone();
+                cursor = entry.sequence;
+                expected_seq += 1;
+            }
+            if page.len() < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

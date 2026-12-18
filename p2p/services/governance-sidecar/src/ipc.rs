@@ -125,7 +125,12 @@ pub enum IpcRequest {
         #[serde(default = "default_weight_gate_id")]
         gate_id: String,
     },
-    GetAuditLedger,
+    GetAuditLedger {
+        #[serde(default)]
+        after_sequence: Option<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,6 +144,10 @@ pub enum IpcResponse {
         human_quorum_threshold: usize,
         ledger_len: usize,
         ledger_head_hash: String,
+        #[serde(default)]
+        ledger_checkpoint_sequence: Option<u64>,
+        #[serde(default)]
+        ledger_checkpoint_digest: Option<String>,
         #[serde(default)]
         ready: bool,
         #[serde(default)]
@@ -208,7 +217,7 @@ pub async fn dispatch_request(
         IpcRequest::InitWeightGate { .. } => "init_weight_gate",
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
-        IpcRequest::GetAuditLedger => "get_audit_ledger",
+        IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
     };
     let mut guard = engine.lock().await;
     let response = match request {
@@ -234,6 +243,8 @@ pub async fn dispatch_request(
                     human_quorum_threshold: guard.human_quorum_threshold(),
                     ledger_len,
                     ledger_head_hash,
+                    ledger_checkpoint_sequence: None,
+                    ledger_checkpoint_digest: None,
                     ready: true,
                     components,
                 }
@@ -407,13 +418,26 @@ pub async fn dispatch_request(
                 message: err.to_string(),
             },
         },
-        IpcRequest::GetAuditLedger => {
+        IpcRequest::GetAuditLedger {
+            after_sequence,
+            limit,
+        } => {
             let ledger = guard.ledger();
             let chain_valid = ledger.verify_chain().is_ok();
+            let after = after_sequence.unwrap_or(0);
+            let iter = ledger
+                .entries()
+                .iter()
+                .filter(|entry| entry.sequence > after)
+                .cloned();
+            let entries: Vec<AuditLedgerEntry> = match limit {
+                Some(max) => iter.take(max).collect(),
+                None => iter.collect(),
+            };
             IpcResponse::AuditLedger {
                 chain_valid,
                 head_hash: ledger.head_hash().to_hex(),
-                entries: ledger.entries().to_vec(),
+                entries,
             }
         }
     };

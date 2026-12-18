@@ -29,7 +29,10 @@ pub use lease::{
     HumanQuorumSignature, LeaseError, SidecarVerifier, GATE_LEASE_DOMAIN, HUMAN_QUORUM_CERT_DOMAIN,
     HUMAN_QUORUM_SIG_DOMAIN,
 };
-pub use ledger::{AuditEventType, AuditLedger, AuditLedgerEntry, LedgerError};
+pub use ledger::{
+    AuditEventType, AuditLedger, AuditLedgerEntry, AuditLedgerStore, CheckpointDigest, LedgerError,
+    LedgerHeadSnapshot, DEFAULT_CHECKPOINT_INTERVAL,
+};
 pub use policy::AuthorityPolicyManifest;
 pub use promotion::{
     compute_weights_hash, PromotionRequest, ReferenceProbePayload, TensorData, WeightPayload,
