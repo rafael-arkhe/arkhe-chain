@@ -1949,10 +1949,12 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     let shared_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
     let coord_a = FederationCoordinator::try_new(cfg_a)
         .unwrap()
-        .with_audit_sink(shared_sink.clone());
+        .try_with_audit_sink(shared_sink.clone())
+        .expect("rehydrating coordinator A audit sink must succeed");
     let coord_b = FederationCoordinator::try_new(cfg_b)
         .unwrap()
-        .with_audit_sink(shared_sink);
+        .try_with_audit_sink(shared_sink)
+        .expect("rehydrating coordinator B audit sink must succeed");
 
     let gate = test_gate();
     let store = InMemoryEvidenceStore::default();
@@ -2106,5 +2108,179 @@ fn federation_config_from_env_fails_closed_without_audit_log_path() {
             None => std::env::remove_var(k),
         }
     }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn federated_audit_sink_preserves_hash_chain_across_restart() {
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, NdjsonCorrelatedAuditSink,
+    };
+    use std::collections::HashMap;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-fed-audit-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path = tmp_dir.join("restart_correlated_audit.ndjson");
+
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+    let instance_id = cfg.instance_id.clone();
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    // Lifecycle 1: emit records via first FederationCoordinator, then drop it.
+    {
+        let sink_1 = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+        let coord_1 = FederationCoordinator::try_new(cfg.clone())
+            .unwrap()
+            .try_with_audit_sink(sink_1)
+            .expect("initial NDJSON audit sink attachment must succeed");
+
+        let intent_1 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+        let outcome_1 = coord_1
+            .execute_federated_work(&gate, &store, &executor, &policy, intent_1)
+            .await
+            .expect("lifecycle 1 execution must succeed");
+        assert!(outcome_1.audit_event.logical_clock >= 1);
+    }
+
+    // Lifecycle 2: reopen same NDJSON sink with a new FederationCoordinator for the same instance_id.
+    {
+        let sink_2 = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone()).unwrap());
+        let coord_2 = FederationCoordinator::try_new(cfg)
+            .unwrap()
+            .try_with_audit_sink(sink_2)
+            .expect("restart NDJSON audit sink rehydration must succeed");
+
+        let mut intent_2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+        intent_2.request_identity = vec![9u8; 32];
+        sign_work_intent(&mut intent_2, &gateway_key);
+        let outcome_2 = coord_2
+            .execute_federated_work(&gate, &store, &executor, &policy, intent_2)
+            .await
+            .expect("lifecycle 2 execution must succeed");
+        assert!(
+            outcome_2.audit_event.logical_clock >= 2,
+            "logical_clock must advance past pre-restart tail, got {}",
+            outcome_2.audit_event.logical_clock
+        );
+    }
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert(instance_id.clone(), rt_key.verifying_key());
+
+    let verified = verify_correlated_audit_log(&audit_path, &trusted_keys)
+        .expect("verify_correlated_audit_log must pass across consecutive coordinator lifecycles");
+    let instance_records: Vec<_> = verified
+        .iter()
+        .filter(|r| r.instance_id == instance_id)
+        .collect();
+    assert!(
+        instance_records.len() >= 2,
+        "expected at least 2 records across restart, got {}",
+        instance_records.len()
+    );
+    for pair in instance_records.windows(2) {
+        assert!(
+            pair[1].logical_clock > pair[0].logical_clock,
+            "logical_clock must remain strictly monotonic across restart"
+        );
+        assert_eq!(
+            pair[1].prev_hash, pair[0].canonical_digest,
+            "prev_hash must chain continuously across restart"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn ndjson_sink_rehydration_rejects_corrupt_tail() {
+    use arkhe_federation_proto::{sign_correlated_audit_record, CorrelatedAuditRecord};
+    use arkhe_runtime::emergent_aggregator::{CorrelatedAuditSink, NdjsonCorrelatedAuditSink};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-fed-e2e-corrupt-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let sk = SigningKey::from_bytes(&[0x6B; 32]);
+    let vk = sk.verifying_key();
+
+    let mut rec1 = CorrelatedAuditRecord {
+        protocol_version: PROTOCOL_VERSION.into(),
+        instance_id: "inst-corrupt-test".into(),
+        region_id: "us-east-1".into(),
+        correlation_id: "corr-1".into(),
+        logical_clock: 1,
+        source_component: "arkhe-runtime".into(),
+        stage: "execution".into(),
+        intent_digest: vec![0xAA; 32],
+        error_code: String::new(),
+        payload_digest: vec![0xBB; 32],
+        prev_hash: vec![0u8; 32],
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    let d1 = sign_correlated_audit_record(&mut rec1, &sk);
+
+    // 1. Corrupt/truncated JSON on line 2 must fail closed and report line 2.
+    let path_json = tmp_dir.join("corrupt_json.ndjson");
+    let sink_json = NdjsonCorrelatedAuditSink::open(path_json.clone()).unwrap();
+    sink_json.append_record(rec1.clone()).await.unwrap();
+    let mut raw = std::fs::read_to_string(&path_json).unwrap();
+    raw.push_str("{\"protocol_version\":\"arkhe-fed-v1\",\"broken\":\n");
+    std::fs::write(&path_json, raw).unwrap();
+    let err_json = sink_json
+        .recover_tail_state("inst-corrupt-test", &vk)
+        .expect_err("corrupt JSON tail must fail closed");
+    assert!(
+        err_json.contains("line 2"),
+        "expected offending line 2, got: {err_json}"
+    );
+
+    // 2. Broken signature on line 2 must fail closed and report line 2.
+    let path_sig = tmp_dir.join("corrupt_sig.ndjson");
+    let sink_sig = NdjsonCorrelatedAuditSink::open(path_sig).unwrap();
+    sink_sig.append_record(rec1).await.unwrap();
+    let mut rec2 = CorrelatedAuditRecord {
+        protocol_version: PROTOCOL_VERSION.into(),
+        instance_id: "inst-corrupt-test".into(),
+        region_id: "us-east-1".into(),
+        correlation_id: "corr-2".into(),
+        logical_clock: 2,
+        source_component: "arkhe-runtime".into(),
+        stage: "execution".into(),
+        intent_digest: vec![0xCC; 32],
+        error_code: String::new(),
+        payload_digest: vec![0xDD; 32],
+        prev_hash: d1.to_vec(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    let _ = sign_correlated_audit_record(&mut rec2, &sk);
+    rec2.signature[0] ^= 0xFF;
+    sink_sig.append_record(rec2).await.unwrap();
+    let err_sig = sink_sig
+        .recover_tail_state("inst-corrupt-test", &vk)
+        .expect_err("broken signature must fail closed");
+    assert!(
+        err_sig.contains("line 2"),
+        "expected offending line 2, got: {err_sig}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

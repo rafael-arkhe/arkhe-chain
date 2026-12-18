@@ -211,10 +211,65 @@ impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
 
     fn recover_tail_state(
         &self,
-        _instance_id: &str,
-        _verifying_key: &VerifyingKey,
+        instance_id: &str,
+        verifying_key: &VerifyingKey,
     ) -> Result<Option<(u64, [u8; 32])>, String> {
-        Ok(None)
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        let file = File::open(&self.path).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed to open correlated audit sink {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let reader = BufReader::new(file);
+        let mut tail: Option<(u64, [u8; 32])> = None;
+        for (idx, line) in reader.lines().enumerate() {
+            let line_no = idx + 1;
+            let raw = line.map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: I/O error reading correlated audit log at line {line_no}: {e}"
+                )
+            })?;
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let parsed: PersistedCorrelatedAuditLine = serde_json::from_str(&raw).map_err(|e| {
+                format!("FAIL_CLOSED: invalid JSON in correlated audit log at line {line_no}: {e}")
+            })?;
+            let rec = parsed.to_proto().map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid hex field in correlated audit log at line {line_no}: {e}"
+                )
+            })?;
+            if rec.instance_id != instance_id {
+                continue;
+            }
+            let digest = verify_correlated_audit_record(&rec, verifying_key).map_err(|e| {
+                format!("FAIL_CLOSED: correlated audit verification failed at line {line_no}: {e}")
+            })?;
+            let expected_prev = tail.map(|(_, hash)| hash).unwrap_or([0u8; 32]);
+            if rec.prev_hash.as_slice() != expected_prev.as_slice() {
+                return Err(format!(
+                    "FAIL_CLOSED: broken BLAKE3 prev_hash chain for instance '{instance_id}' at line {line_no}"
+                ));
+            }
+            if let Some((prev_clock, _)) = tail {
+                if rec.logical_clock <= prev_clock {
+                    return Err(format!(
+                        "FAIL_CLOSED: non-monotonic logical_clock for instance '{instance_id}' at line {line_no} ({} <= {prev_clock})",
+                        rec.logical_clock
+                    ));
+                }
+            }
+            tail = Some((rec.logical_clock, digest));
+        }
+        Ok(tail)
     }
 }
 
@@ -313,10 +368,44 @@ impl CorrelatedAuditSink for InMemoryCorrelatedAuditSink {
 
     fn recover_tail_state(
         &self,
-        _instance_id: &str,
-        _verifying_key: &VerifyingKey,
+        instance_id: &str,
+        verifying_key: &VerifyingKey,
     ) -> Result<Option<(u64, [u8; 32])>, String> {
-        Ok(None)
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err("FAIL_CLOSED: correlated audit sink unavailable".into());
+        }
+        let guard = self
+            .records
+            .lock()
+            .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
+        let mut tail: Option<(u64, [u8; 32])> = None;
+        for (idx, rec) in guard.iter().enumerate() {
+            let line_no = idx + 1;
+            if rec.instance_id != instance_id {
+                continue;
+            }
+            let digest = verify_correlated_audit_record(rec, verifying_key).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: correlated audit verification failed at record {line_no}: {e}"
+                )
+            })?;
+            let expected_prev = tail.map(|(_, hash)| hash).unwrap_or([0u8; 32]);
+            if rec.prev_hash.as_slice() != expected_prev.as_slice() {
+                return Err(format!(
+                    "FAIL_CLOSED: broken BLAKE3 prev_hash chain for instance '{instance_id}' at record {line_no}"
+                ));
+            }
+            if let Some((prev_clock, _)) = tail {
+                if rec.logical_clock <= prev_clock {
+                    return Err(format!(
+                        "FAIL_CLOSED: non-monotonic logical_clock for instance '{instance_id}' at record {line_no} ({} <= {prev_clock})",
+                        rec.logical_clock
+                    ));
+                }
+            }
+            tail = Some((rec.logical_clock, digest));
+        }
+        Ok(tail)
     }
 }
 
@@ -441,5 +530,93 @@ impl EmergentEffectAggregator for FleetEmergentEffectAggregator {
             blast_radius_budget_bps: self.budget.max_blast_radius_bps,
             contributing_instances: instances.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_federation_proto::{sign_correlated_audit_record, PROTOCOL_VERSION};
+    use ed25519_dalek::SigningKey;
+
+    fn make_signed_record(
+        sk: &SigningKey,
+        instance_id: &str,
+        logical_clock: u64,
+        prev_hash: [u8; 32],
+    ) -> ([u8; 32], CorrelatedAuditRecord) {
+        let mut rec = CorrelatedAuditRecord {
+            protocol_version: PROTOCOL_VERSION.into(),
+            instance_id: instance_id.into(),
+            region_id: "us-east-1".into(),
+            correlation_id: format!("corr-{logical_clock}"),
+            logical_clock,
+            source_component: "arkhe-runtime".into(),
+            stage: "execution".into(),
+            intent_digest: vec![0xAA; 32],
+            error_code: String::new(),
+            payload_digest: vec![0xBB; 32],
+            prev_hash: prev_hash.to_vec(),
+            canonical_digest: Vec::new(),
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        let digest = sign_correlated_audit_record(&mut rec, sk);
+        (digest, rec)
+    }
+
+    #[tokio::test]
+    async fn ndjson_sink_rehydration_rejects_corrupt_tail() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-ndjson-rehydrate-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("audit.ndjson");
+
+        let sk = SigningKey::from_bytes(&[0x5A; 32]);
+        let vk = sk.verifying_key();
+        let sink = NdjsonCorrelatedAuditSink::open(path.clone()).unwrap();
+
+        assert_eq!(sink.recover_tail_state("inst-1", &vk).unwrap(), None);
+
+        let (d1, rec1) = make_signed_record(&sk, "inst-1", 1, [0u8; 32]);
+        sink.append_record(rec1).await.unwrap();
+        assert_eq!(
+            sink.recover_tail_state("inst-1", &vk).unwrap(),
+            Some((1, d1))
+        );
+        assert_eq!(sink.recover_tail_state("inst-other", &vk).unwrap(), None);
+
+        // 1. Truncated/invalid JSON at line 2 must fail closed and report line 2.
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str("{\"protocol_version\":\"arkhe-fed-v1\",\"truncated\":\n");
+        std::fs::write(&path, &raw).unwrap();
+        let err_json = sink
+            .recover_tail_state("inst-1", &vk)
+            .expect_err("invalid JSON tail must fail closed");
+        assert!(
+            err_json.contains("line 2"),
+            "expected offending line number 2, got: {err_json}"
+        );
+
+        // 2. Tampered signature / payload at line 2 must fail closed and report line 2.
+        let clean_path = tmp_dir.join("audit_tampered_sig.ndjson");
+        let sink_sig = NdjsonCorrelatedAuditSink::open(clean_path.clone()).unwrap();
+        let (d1_sig, rec1_sig) = make_signed_record(&sk, "inst-1", 1, [0u8; 32]);
+        let (_, mut rec2_bad_sig) = make_signed_record(&sk, "inst-1", 2, d1_sig);
+        rec2_bad_sig.signature[0] ^= 0xFF;
+        sink_sig.append_record(rec1_sig).await.unwrap();
+        sink_sig.append_record(rec2_bad_sig).await.unwrap();
+        let err_sig = sink_sig
+            .recover_tail_state("inst-1", &vk)
+            .expect_err("broken signature must fail closed");
+        assert!(
+            err_sig.contains("line 2"),
+            "expected offending line number 2, got: {err_sig}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
