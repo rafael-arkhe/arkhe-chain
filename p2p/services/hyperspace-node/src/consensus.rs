@@ -92,16 +92,44 @@ pub trait ConsensusStateStore: Send + Sync {
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
+/// Modo de durabilidade SQLite WAL para [`SqliteConsensusStateStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SqliteDurabilityMode {
+    /// Durabilidade estrita com `PRAGMA synchronous = FULL` (padrão fail-closed).
+    #[default]
+    Full,
+    /// `PRAGMA synchronous = NORMAL` em modo WAL para ambientes com checkpoint controlado.
+    WalNormal,
+}
+
+impl SqliteDurabilityMode {
+    fn pragma_synchronous(self) -> &'static str {
+        match self {
+            Self::Full => "FULL",
+            Self::WalNormal => "NORMAL",
+        }
+    }
+}
+
 /// Implementação SQLite WAL durável de [`ConsensusStateStore`] usando `PRAGMA journal_mode = WAL`,
-/// `PRAGMA synchronous = FULL` e transações `BEGIN IMMEDIATE`.
+/// `PRAGMA synchronous` configurável via [`SqliteDurabilityMode`] e transações `BEGIN IMMEDIATE`.
 pub struct SqliteConsensusStateStore {
     path: Option<PathBuf>,
+    durability: SqliteDurabilityMode,
     conn: Mutex<Connection>,
 }
 
 impl SqliteConsensusStateStore {
-    /// Abre (ou cria) o banco SQLite WAL de consenso em `path`.
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConsensusStateError> {
+        Self::open_with_durability(path, SqliteDurabilityMode::Full)
+    }
+
+    /// Abre (ou cria) o banco SQLite WAL de consenso em `path` com o [`SqliteDurabilityMode`] especificado.
+    pub fn open_with_durability(
+        path: impl AsRef<Path>,
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -111,31 +139,37 @@ impl SqliteConsensusStateStore {
         }
         let conn =
             Connection::open(&path).map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, Some(path))
+        Self::configure_and_init(conn, Some(path), durability)
     }
 
-    /// Cria um banco SQLite em memória (para testes unitários efêmeros).
+    /// Cria um banco SQLite em memória (para testes unitários efêmeros) com durabilidade padrão [`SqliteDurabilityMode::Full`].
     pub fn in_memory() -> Result<Self, ConsensusStateError> {
+        Self::in_memory_with_durability(SqliteDurabilityMode::Full)
+    }
+
+    /// Cria um banco SQLite em memória com o [`SqliteDurabilityMode`] especificado.
+    pub fn in_memory_with_durability(
+        durability: SqliteDurabilityMode,
+    ) -> Result<Self, ConsensusStateError> {
         let conn = Connection::open_in_memory()
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
-        Self::configure_and_init(conn, None)
+        Self::configure_and_init(conn, None, durability)
     }
 
     fn configure_and_init(
         conn: Connection,
         path: Option<PathBuf>,
+        durability: SqliteDurabilityMode,
     ) -> Result<Self, ConsensusStateError> {
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            ",
-        )
-        .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
+        let pragmas = format!(
+            "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = {};\nPRAGMA foreign_keys = ON;",
+            durability.pragma_synchronous()
+        );
+        conn.execute_batch(&pragmas)
+            .map_err(|e| ConsensusStateError::Persistence(e.to_string()))?;
 
         conn.execute_batch(
             "
@@ -181,12 +215,18 @@ impl SqliteConsensusStateStore {
 
         Ok(Self {
             path,
+            durability,
             conn: Mutex::new(conn),
         })
     }
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Retorna o modo de durabilidade SQLite WAL configurado nesta instância.
+    pub fn durability_mode(&self) -> SqliteDurabilityMode {
+        self.durability
     }
 }
 
