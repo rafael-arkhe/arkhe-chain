@@ -23,7 +23,9 @@ export function RepresentationDeclaration({
   const [error, setError] = useState('');
   const [recorded, setRecorded] = useState(false);
   const policy = data.representationPolicy;
-  const supported = policy.powersVerified;
+  const supported = Boolean(
+    policy.gatewayConfigured && policy.custodyConfigured && policy.powersVerified,
+  );
   const required = [
     'constitution',
     'identity',
@@ -41,6 +43,11 @@ export function RepresentationDeclaration({
     setBusy(true);
     setError('');
     try {
+      if (!supported) {
+        throw new Error(
+          'Os serviços de verificação ICP-Brasil e carimbo de tempo RFC 3161 não estão configurados no servidor.',
+        );
+      }
       if (!key || !certificateFile || !accepted || required.some(docKind => !files[docKind])) {
         throw new Error(
           'Selecione todos os documentos obrigatórios, o certificado ICP-Brasil (.pem), sua chave Ed25519 e confirme a declaração.',
@@ -49,16 +56,16 @@ export function RepresentationDeclaration({
       if (certificateFile.size === 0 || certificateFile.size > 65536) {
         throw new Error('O certificado ICP-Brasil PEM deve ter entre 1 byte e 64 KiB.');
       }
-      const certificatePem = await certificateFile.text();
+      const certificatePem = (await certificateFile.text()).trim();
       if (!certificatePem.includes('-----BEGIN CERTIFICATE-----')) {
-        throw new Error('Certificado ICP-Brasil PEM obrigatório.');
+        throw new Error('Certificado ICP-Brasil deve estar em formato PEM válido.');
       }
       const intermediatePems = await Promise.all(
         intermediateFiles.map(async file => {
           if (file.size === 0 || file.size > 65536) {
             throw new Error('Cada certificado intermediário PEM deve ter entre 1 byte e 64 KiB.');
           }
-          const pem = await file.text();
+          const pem = (await file.text()).trim();
           if (!pem.includes('-----BEGIN CERTIFICATE-----')) {
             throw new Error('Cada certificado intermediário deve estar em formato PEM válido.');
           }
@@ -89,7 +96,7 @@ export function RepresentationDeclaration({
         challengeId: challenge.id,
         signature,
         certificatePem,
-        intermediatePems,
+        ...(intermediatePems.length ? { intermediatePems } : {}),
       });
       onRecorded(result.id);
       setRecorded(true);
@@ -112,9 +119,15 @@ export function RepresentationDeclaration({
       </p>
       {!supported ? (
         <p className="ent-info">
-          A verificação de representação exige os serviços arkhe-pix-gateway (cadeia e revogação
-          ICP-Brasil) e arkhe-custody (carimbo do tempo RFC 3161) configurados no servidor.
-          Enquanto estiverem pendentes, a confirmação permanece bloqueada.
+          A verificação de representação ICP-Brasil está indisponível nesta instalação porque os
+          serviços obrigatórios do servidor não estão configurados (
+          {[
+            !policy.gatewayConfigured ? 'verificador ICP-Brasil (arkhe-pix-gateway)' : null,
+            !policy.custodyConfigured ? 'carimbo de tempo RFC 3161 (arkhe-custody)' : null,
+          ]
+            .filter(Boolean)
+            .join(' e ') || 'política de verificação de poderes'}
+          ). A confirmação do perfil permanece desabilitada.
         </p>
       ) : recorded ? (
         <p className="ent-info" role="status">
@@ -182,7 +195,9 @@ export function RepresentationDeclaration({
               accept=".pem,.crt,.cer"
               multiple
               disabled={busy}
-              onChange={event => setIntermediateFiles(Array.from(event.target.files || []))}
+              onChange={event =>
+                setIntermediateFiles(event.target.files ? Array.from(event.target.files) : [])
+              }
             />
           </label>
           <label>

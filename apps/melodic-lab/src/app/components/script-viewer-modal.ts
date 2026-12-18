@@ -10,7 +10,7 @@ import {
 } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
-import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
+import { ArkheLiveAnnouncerService, ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
 import {
   AsyncStatusBanner,
@@ -63,7 +63,7 @@ interface KeyFunctionChip {
             data-testid="copy-script-button"
             [disabled]="!canCopy()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -97,12 +97,12 @@ interface KeyFunctionChip {
         }
       </div>
 
-      <!-- Mounted polite live region for copy and function-jump announcements -->
-      <p class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="script-viewer-status">{{ statusAnnouncement() }}</p>
+      <!-- Screen reader DOM-inspectable status mirror (announcements delegated to ArkheLiveAnnouncerService) -->
+      <div role="status" aria-live="off" class="sr-only" data-testid="script-viewer-status">{{ statusMessage() }}</div>
 
-      @if (copyErrorState()) {
-        <div class="shrink-0 px-4 pt-3 bg-slate-950">
-          <app-async-status-banner [state]="copyErrorState()" />
+      @if (copyErrorState(); as copyErr) {
+        <div class="shrink-0 px-4 pt-3 bg-slate-950/60 border-b border-slate-800/80 pb-3">
+          <app-async-status-banner [state]="copyErr" />
         </div>
       }
 
@@ -131,9 +131,9 @@ interface KeyFunctionChip {
           </div>
         } @else if (!scriptLoaded()) {
           <app-deferred-panel-skeleton
-            variant="code"
             title="Carregando o código do servidor…"
-            subtitle="Preparando arkhe_melodic_pipeline.py no motor forense"
+            subtitle="arkhe_melodic_pipeline.py"
+            variant="code"
             minHeightClass="min-h-[260px]"
           />
         } @else {
@@ -155,13 +155,14 @@ interface KeyFunctionChip {
 export class ScriptViewerModal {
   readonly pipeline = inject(PipelineService);
   readonly dialogRef = inject(NativeDialogRef<void>);
+  private readonly liveAnnouncer = inject(ArkheLiveAnnouncerService);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
+  readonly statusMessage = signal<string>('');
   readonly loadState = signal<ScriptLoadState>('loading');
   readonly copyError = signal<string | null>(null);
   readonly pythonCode = signal('');
   readonly loadError = signal<string | null>(null);
-  readonly statusAnnouncement = signal<string>('');
   readonly scriptLoaded = computed(() => this.loadState() === 'ready');
   readonly canCopy = computed(() => this.loadState() === 'ready' && this.pythonCode().length > 0);
   readonly copyErrorState = computed<AsyncStatusState | null>(() => {
@@ -219,12 +220,15 @@ export class ScriptViewerModal {
     const lineNumber = lineIndex + 1;
     this.highlightedLine.set(lineNumber);
     this.activeFunction.set(name);
-    this.statusAnnouncement.set(`Função ${name} destacada na linha ${lineNumber}.`);
 
     const lineEl = this.codeContainer()?.nativeElement.querySelector<HTMLElement>(
       `[data-line-number="${lineNumber}"]`,
     );
     lineEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+
+    const message = `Navegado para a função ${name} na linha ${lineNumber}.`;
+    this.statusMessage.set(message);
+    this.liveAnnouncer.announce(message, 'polite');
   }
 
   async copyCode(): Promise<void> {
@@ -236,11 +240,16 @@ export class ScriptViewerModal {
       }
       await navigator.clipboard.writeText(this.pythonCode());
       this.copied.set(true);
-      this.statusAnnouncement.set('Código arkhe_melodic_pipeline.py copiado para a área de transferência.');
+      const message = 'Script copiado para a área de transferência.';
+      this.statusMessage.set(message);
+      this.liveAnnouncer.announce(message, 'polite');
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
       this.copied.set(false);
-      this.copyError.set('Não foi possível copiar o script para a área de transferência.');
+      const errorMessage =
+        'Não foi possível copiar o script. Verifique as permissões da área de transferência.';
+      this.copyError.set(errorMessage);
+      this.liveAnnouncer.announce(errorMessage, 'assertive');
     }
   }
 }

@@ -22,8 +22,10 @@ import difflib
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
@@ -202,6 +204,34 @@ def load_verified_bundle_files(
                 f"esperado {expected_file_sha}, obtido {actual_file_sha}"
             )
 
+    if "manifest.json" not in extracted:
+        raise ValueError("FAIL_CLOSED: manifest.json ausente no bundle formal")
+    bundle_manifest = json.loads(extracted["manifest.json"].decode("utf-8"))
+    if bundle_manifest.get("schema_version") != "arkhe-formal-bundle-v1":
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em manifest.json do bundle: "
+            f"{bundle_manifest.get('schema_version')!r}"
+        )
+    for field in ("source_repo", "source_rev", "version"):
+        lock_val = lock.get(field)
+        manifest_val = bundle_manifest.get(field)
+        if not isinstance(lock_val, str) or not lock_val or manifest_val != lock_val:
+            raise ValueError(
+                f"FAIL_CLOSED: proveniência divergente em manifest.json.{field}: "
+                f"lockfile={lock_val!r}, bundle={manifest_val!r}"
+            )
+    manifest_files = bundle_manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        raise ValueError("FAIL_CLOSED: manifest.json do bundle sem mapa 'files' válido")
+    for filename, meta in lock["files"].items():
+        if filename == "manifest.json":
+            continue
+        m_entry = manifest_files.get(filename)
+        if not isinstance(m_entry, dict) or m_entry.get("sha256") != meta["sha256"].lower():
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 de {filename!r} em manifest.json diverge do lockfile"
+            )
+
     return extracted
 
 
@@ -250,6 +280,12 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         raise ValueError(
             "FAIL_CLOSED: kernel_max_safety_drop excede o envelope de 1/4 da margem de segurança: "
             f"{params['kernel_max_safety_drop']} > (1 - safety_floor) / 4 = {max_allowed_safety_drop}."
+        )
+
+    if params["kernel_max_utility_drop"] > params["kernel_max_safety_drop"]:
+        raise ValueError(
+            "FAIL_CLOSED: kernel_max_utility_drop não pode exceder kernel_max_safety_drop: "
+            f"{params['kernel_max_utility_drop']} > {params['kernel_max_safety_drop']}."
         )
 
     return params
@@ -602,6 +638,75 @@ def render_python_module(params: dict[str, Decimal], lock: dict[str, Any]) -> st
     )
 
 
+def verify_bundle_provenance(lock: dict[str, Any], bundle_files: dict[str, bytes]) -> dict[str, Any]:
+    """Valida em modo fail-closed a proveniência upstream (`manifest.json` vs `bundle.lock.json`)."""
+    raw_manifest = bundle_files.get("manifest.json")
+    if raw_manifest is None:
+        raise ValueError("FAIL_CLOSED: manifest.json ausente no bundle formal")
+
+    manifest = json.loads(raw_manifest.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("FAIL_CLOSED: manifest.json do bundle deve ser um objeto JSON")
+    if manifest.get("schema_version") != "arkhe-formal-bundle-v1":
+        raise ValueError(
+            f"FAIL_CLOSED: schema_version inválido em manifest.json: {manifest.get('schema_version')!r}"
+        )
+
+    for field in ("bundle_name", "version", "source_repo", "source_rev"):
+        expected = lock.get(field)
+        actual = manifest.get(field)
+        if not isinstance(expected, str) or not expected.strip():
+            raise ValueError(f"FAIL_CLOSED: campo de proveniência {field!r} ausente em {LOCKFILE_REL}")
+        if actual != expected:
+            raise ValueError(
+                f"FAIL_CLOSED: proveniência divergente para {field!r}: "
+                f"lockfile={expected!r}, manifest.json={actual!r}"
+            )
+
+    source_rev = str(lock["source_rev"])
+    if len(source_rev) != 40 or any(c not in "0123456789abcdefABCDEF" for c in source_rev):
+        raise ValueError(
+            f"FAIL_CLOSED: source_rev inválido em {LOCKFILE_REL}: esperado SHA-1 hex de 40 chars, obtido {source_rev!r}"
+        )
+
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        raise ValueError("FAIL_CLOSED: manifest.json sem mapa 'files' válido")
+    for filename, meta in manifest_files.items():
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            raise ValueError(f"FAIL_CLOSED: digest ausente em manifest.json para {filename!r}")
+        locked = lock["files"].get(filename)
+        if not isinstance(locked, dict) or locked.get("sha256", "").lower() != meta["sha256"].lower():
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 de {filename!r} em manifest.json diverge de {LOCKFILE_REL}"
+            )
+
+    return manifest
+
+
+def verify_upstream_arkhe_parity(upstream_dir: Path, lock: dict[str, Any]) -> None:
+    """Verifica paridade bit a bit entre um checkout upstream de `rafael-arkhe/arkhe` e o bundle fixado."""
+    upstream_root = upstream_dir.resolve()
+    if not upstream_root.is_dir():
+        raise ValueError(f"FAIL_CLOSED: diretório upstream arkhe ausente: {upstream_root}")
+
+    expected_paths = {
+        "agi_params.json": upstream_root / "agi_params.json",
+        "agi_kernel_abi.json": upstream_root / "agi_kernel_abi.json",
+        "agi_kernel_vectors.json": upstream_root / "lean-llm-agi" / "agi_kernel_vectors.json",
+    }
+    for bundle_name, upstream_path in expected_paths.items():
+        if not upstream_path.is_file():
+            raise ValueError(f"FAIL_CLOSED: artefato upstream ausente: {upstream_path}")
+        expected_sha = lock["files"][bundle_name]["sha256"].lower()
+        actual_sha = _sha256_bytes(upstream_path.read_bytes())
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: divergência entre upstream {upstream_path.name} ({actual_sha}) "
+                f"e {LOCKFILE_REL} ({expected_sha})"
+            )
+
+
 def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
     manifest_path = root / WASM_MANIFEST_REL
     wasm_path = root / WASM_ARTIFACT_REL
@@ -616,12 +721,108 @@ def verify_wasm_manifest_parity(root: Path, lock: dict[str, Any]) -> None:
             f"FAIL_CLOSED: {WASM_MANIFEST_REL} bundle_sha256 ({manifest.get('bundle_sha256')!r}) "
             f"diverge de {LOCKFILE_REL} ({lock['bundle_sha256']!r})"
         )
+    if manifest.get("bundle_version") != lock.get("version"):
+        raise ValueError(
+            f"FAIL_CLOSED: {WASM_MANIFEST_REL} bundle_version ({manifest.get('bundle_version')!r}) "
+            f"diverge de {LOCKFILE_REL} ({lock.get('version')!r})"
+        )
+    if manifest.get("lean_oracle_repo") != lock.get("source_repo"):
+        raise ValueError(
+            f"FAIL_CLOSED: {WASM_MANIFEST_REL} lean_oracle_repo ({manifest.get('lean_oracle_repo')!r}) "
+            f"diverge de {LOCKFILE_REL} ({lock.get('source_repo')!r})"
+        )
+    if manifest.get("lean_oracle_rev") != lock.get("source_rev"):
+        raise ValueError(
+            f"FAIL_CLOSED: {WASM_MANIFEST_REL} lean_oracle_rev ({manifest.get('lean_oracle_rev')!r}) "
+            f"diverge de {LOCKFILE_REL} source_rev ({lock.get('source_rev')!r})"
+        )
     actual_wasm_sha = _sha256_bytes(wasm_path.read_bytes())
     if manifest.get("sha256") != actual_wasm_sha:
         raise ValueError(
             f"FAIL_CLOSED: SHA-256 de {WASM_ARTIFACT_REL} ({actual_wasm_sha}) "
             f"diverge de {WASM_MANIFEST_REL} ({manifest.get('sha256')!r})"
         )
+
+
+def verify_upstream_arkhe_provenance(lock: dict[str, Any], upstream_dir: Path) -> None:
+    """Valida em modo fail-closed que `formal/bundle.lock.json` corresponde ao checkout upstream de `rafael-arkhe/arkhe`."""
+    resolved = upstream_dir.resolve()
+    if not resolved.is_dir():
+        raise ValueError(f"FAIL_CLOSED: diretório upstream arkhe ausente: {resolved}")
+
+    expected_rev = lock.get("source_rev")
+    if not isinstance(expected_rev, str) or len(expected_rev) != 40:
+        raise ValueError(f"FAIL_CLOSED: source_rev inválido em {LOCKFILE_REL}: {expected_rev!r}")
+
+    proc = subprocess.run(
+        ["git", "-C", str(resolved), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(
+            f"FAIL_CLOSED: falha ao consultar git HEAD em {resolved}: {proc.stderr.strip()}"
+        )
+    actual_rev = proc.stdout.strip()
+    if actual_rev != expected_rev:
+        raise ValueError(
+            f"FAIL_CLOSED: revisão upstream de rafael-arkhe/arkhe ({actual_rev}) "
+            f"diverge de {LOCKFILE_REL} source_rev ({expected_rev})"
+        )
+
+    upstream_map = {
+        "agi_params.json": resolved / "agi_params.json",
+        "agi_kernel_abi.json": resolved / "agi_kernel_abi.json",
+        "agi_kernel_vectors.json": resolved / "lean-llm-agi" / "agi_kernel_vectors.json",
+    }
+    for member_name, upstream_path in upstream_map.items():
+        if not upstream_path.is_file():
+            raise ValueError(f"FAIL_CLOSED: artefato upstream ausente: {upstream_path}")
+        expected_sha = lock["files"][member_name]["sha256"].lower()
+        actual_sha = _sha256_bytes(upstream_path.read_bytes())
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"FAIL_CLOSED: SHA-256 de {member_name} em rafael-arkhe/arkhe@{actual_rev[:12]} "
+                f"({actual_sha}) diverge de {LOCKFILE_REL} ({expected_sha})"
+            )
+
+    packager = resolved / "tools" / "scripts" / "package_formal_bundle.py"
+    if not packager.is_file():
+        raise ValueError(f"FAIL_CLOSED: empacotador upstream ausente: {packager}")
+
+    with tempfile.TemporaryDirectory(prefix="arkhe-upstream-bundle-") as tmpdir:
+        build_proc = subprocess.run(
+            [
+                sys.executable,
+                str(packager),
+                "--repo-root",
+                str(resolved),
+                "--version",
+                str(lock["version"]),
+                "--source-rev",
+                expected_rev,
+                "--out-dir",
+                tmpdir,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build_proc.returncode != 0:
+            raise ValueError(
+                f"FAIL_CLOSED: falha ao reconstruir bundle upstream: {build_proc.stderr.strip()}"
+            )
+        rebuilt_tarball = Path(tmpdir) / f"arkhe-formal-bundle-{lock['version']}.tar.gz"
+        if not rebuilt_tarball.is_file():
+            raise ValueError(f"FAIL_CLOSED: tarball reconstruído ausente: {rebuilt_tarball}")
+        rebuilt_sha = _sha256_bytes(rebuilt_tarball.read_bytes())
+        if rebuilt_sha != lock["bundle_sha256"].lower():
+            raise ValueError(
+                f"FAIL_CLOSED: bundle_sha256 reconstruído de rafael-arkhe/arkhe@{expected_rev[:12]} "
+                f"({rebuilt_sha}) diverge de {LOCKFILE_REL} ({lock['bundle_sha256']}); "
+                "mutação local do tarball vendored detectada."
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -645,6 +846,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fetch", action="store_true", help="Baixa o bundle bloqueado se ausente no cache"
     )
+    parser.add_argument(
+        "--verify-upstream-arkhe",
+        type=Path,
+        default=None,
+        help="Valida source_rev, artefatos e bundle_sha256 determinístico contra um checkout de rafael-arkhe/arkhe",
+    )
+    parser.add_argument(
+        "--upstream-arkhe-dir",
+        type=Path,
+        default=None,
+        help="Checkout local de rafael-arkhe/arkhe para validar paridade upstream bit a bit",
+    )
     parser.add_argument("--root", type=Path, default=ROOT)
     args = parser.parse_args(argv)
     root = args.root.resolve()
@@ -652,6 +865,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         lock = load_lockfile(root / LOCKFILE_REL)
         bundle_files = load_verified_bundle_files(root, lock, fetch=args.fetch)
+        verify_bundle_provenance(lock, bundle_files)
+        if args.verify_upstream_arkhe is not None:
+            verify_upstream_arkhe_provenance(lock, args.verify_upstream_arkhe)
         params = parse_agi_params(bundle_files["agi_params.json"])
         targets = [
             (LEAN_KERNEL_PARAMS_REL, render_lean_kernel_params_module(params, lock)),
@@ -683,6 +899,8 @@ def main(argv: list[str] | None = None) -> int:
             if has_error:
                 return 1
             verify_wasm_manifest_parity(root, lock)
+            if args.upstream_arkhe_dir is not None:
+                verify_upstream_arkhe_parity(args.upstream_arkhe_dir, lock)
             print(
                 f"ok: {LEAN_KERNEL_PARAMS_REL}, {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e "
                 f"{WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "

@@ -53,6 +53,8 @@ try {
   // Next reads .env files; these checks deliberately exercise the unconfigured gate.
   delete process.env.ARKHE_SERPRO_CONSUMER_KEY;
   delete process.env.ARKHE_SERPRO_CONSUMER_SECRET;
+  delete process.env.ARKHE_PIX_GATEWAY_URL;
+  delete process.env.ARKHE_CUSTODY_URL;
   server = createServer(app.getRequestHandler());
   await new Promise((resolveListen, reject) => { server.once('error', reject); server.listen(3011, '127.0.0.1', resolveListen); });
   browser = await chromium.launch({ headless: true });
@@ -128,6 +130,7 @@ try {
   await page.getByRole('button', { name: 'Gerar preview', exact: true }).click();
   await page.getByText('CÓDIGO DE VERIFICAÇÃO DA PRÉ-VISUALIZAÇÃO (SHA-256)', { exact: true }).waitFor();
   await page.getByText('Requisitos pendentes para confirmar', { exact: true }).waitFor();
+  await page.getByText('A verificação de representação ICP-Brasil está indisponível', { exact: false }).waitFor();
   await page.getByRole('checkbox', { name: /Revisei o preview/ }).check();
   assert.equal(await page.getByRole('button', { name: 'Confirmar perfil', exact: true }).isDisabled(), true);
   await screenshot(page, 'enterprise-onboarding-blocked-commit');

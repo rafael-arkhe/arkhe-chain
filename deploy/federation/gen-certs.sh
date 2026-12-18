@@ -36,6 +36,7 @@ issue_cert "cognition" "cognition.arkhe.local"
 issue_cert "verifier" "verifier.arkhe.local"
 issue_cert "anchor" "anchor.arkhe.local"
 issue_cert "runtime" "runtime.arkhe.local"
+issue_cert "gateway" "gateway.arkhe.local"
 
 chmod 644 "$OUT_DIR"/*.crt "$OUT_DIR"/*.key
 echo "Generated mTLS certificates in $OUT_DIR"

@@ -11,12 +11,12 @@ import argparse
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
-import tomllib
-
 IGNORED_DIRS = {".git", "target", "node_modules", "__pycache__", ".venv", ".lake"}
-ALLOWED_WORKSPACES = ["Cargo.toml"]
+REQUIRED_WORKSPACES = {"Cargo.toml"}
+ALLOWED_WORKSPACES = ["Cargo.toml", "prover/Cargo.toml"]
 WORKSPACE_RE = re.compile(r"^\s*\[workspace(?:\]|\.)", re.MULTILINE)
 
 
@@ -57,17 +57,19 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(args.repo_root).resolve()
 
     workspaces = find_workspaces(repo_root)
-    if workspaces != ALLOWED_WORKSPACES:
+    workspace_set = set(workspaces)
+    allowed_set = set(ALLOWED_WORKSPACES)
+    if not REQUIRED_WORKSPACES.issubset(workspace_set) or not workspace_set.issubset(allowed_set):
         print(
             f"::error::Violação da política de workspaces Cargo: encontrados {len(workspaces)} "
-            f"manifestos com [workspace]: {workspaces}. Esperado exatamente {ALLOWED_WORKSPACES}.",
+            f"manifestos com [workspace]: {workspaces}. Permitidos: {ALLOWED_WORKSPACES} "
+            f"(obrigatório: {sorted(REQUIRED_WORKSPACES)}).",
             file=sys.stderr,
         )
         return 1
 
     print(
-        f"OK: exatamente {len(ALLOWED_WORKSPACES)} manifestos Cargo.toml com [workspace] "
-        f"permitidos: {ALLOWED_WORKSPACES}."
+        f"OK: {len(workspaces)} manifesto(s) Cargo.toml com [workspace] permitidos: {workspaces}."
     )
     return 0
 

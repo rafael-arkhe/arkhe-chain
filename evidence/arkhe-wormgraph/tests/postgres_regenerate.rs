@@ -7,7 +7,6 @@ use arkhe_wormgraph::{
     postgres::PgWormGraph,
     regenerate::{
         rebuild, regenerate_anchored, RegenerationLimits, RegenerationStatus, DEFAULT_STREAM_ID,
-        PROFILE_DIGEST_HEX,
     },
 };
 use ed25519_dalek::{Signer, SigningKey};

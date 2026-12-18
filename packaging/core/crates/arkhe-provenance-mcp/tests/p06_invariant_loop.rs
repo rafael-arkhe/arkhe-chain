@@ -12,8 +12,8 @@
 use arkhe_anonymize::{evaluate_no_direct_identifier_body, NO_DIRECT_IDENTIFIER_ID};
 use arkhe_flow::{
     agent_action_body, secret_from_seed, sha256_hex, sign_body_with, trust_from_secrets,
-    FileSigner, GATE0_AGENT, GATE0_ANCHOR_SEED, GATE0_FLOW_SEED, GATE0_INVARIANT_SEED,
-    GATE0_MODEL, GATE0_PLAN, GATE0_PURPOSE, GATE0_STORAGE_SEED,
+    FileSigner, GATE0_AGENT, GATE0_ANCHOR_SEED, GATE0_FLOW_SEED, GATE0_INVARIANT_SEED, GATE0_MODEL,
+    GATE0_PLAN, GATE0_PURPOSE, GATE0_STORAGE_SEED,
 };
 use arkhe_provenance_mcp::{judge, VerifyRequest};
 
@@ -86,9 +86,14 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
-        pqc_envelope: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
     });
-    assert_eq!(res_ok.components["llm_output"], "PASS", "{:?}", res_ok.notes);
+    assert_eq!(
+        res_ok.components["llm_output"], "PASS",
+        "{:?}",
+        res_ok.notes
+    );
     assert_eq!(res_ok.components["output"], "PASS");
     assert_eq!(res_ok.components["produced"], "PASS");
     assert_eq!(res_ok.overall, "PASS");
@@ -130,7 +135,8 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
-        pqc_envelope: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
     });
     assert_eq!(verdict_alone.components["signature"], "PASS");
     assert_eq!(verdict_alone.components["signer"], "PASS");
@@ -159,7 +165,8 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: None,
         anchor_checkpoint: None,
         anchor_inclusion: None,
-        pqc_envelope: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
     });
     assert_eq!(res_fail.components["llm_output"], "FAIL");
     assert_eq!(res_fail.overall, "FAIL");
@@ -191,7 +198,8 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         expect_invariant_version: Some("9.9.9".into()),
         anchor_checkpoint: None,
         anchor_inclusion: None,
-        pqc_envelope: None,
+        receipt_envelope: None,
+        receipt_envelope_mmr_proof: None,
     });
     assert_eq!(wrong_ver.components["llm_output"], "FAIL");
     assert_eq!(wrong_ver.overall, "FAIL");

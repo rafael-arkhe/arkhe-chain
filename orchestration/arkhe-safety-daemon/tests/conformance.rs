@@ -238,6 +238,18 @@ async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
 fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
     let (key, journal, _writer, dir) = spawn_test_audit_journal("cg4", 0x32);
+    let plc_key = [0x42u8; 32];
+    let sim_driver = Arc::new(
+        arkhe_safety_daemon::hardware::EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+            Arc::new(arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(
+                plc_key, 0,
+            )),
+            arkhe_safety_core::SafetyLayer::with_uniform_limits(
+                arkhe_safety_core::SafetyLimits::default(),
+                plc_key,
+            ),
+        ),
+    );
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
@@ -254,7 +266,8 @@ fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
         key,
         journal,
     )
-    .expect("SafetyPlaneEngine::new");
+    .expect("SafetyPlaneEngine::new")
+    .with_hardware_driver(sim_driver);
     let _dir_cleanup = dir;
 
     // 10 ms -> TickWarning, still Nominal

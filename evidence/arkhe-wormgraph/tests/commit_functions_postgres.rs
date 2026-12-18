@@ -82,6 +82,7 @@ fn make_proof(
             artifact_digest: Digest32([0xEE; 32]),
         },
         zk_receipt: None,
+        tee_receipt: None,
     }))
 }
 

@@ -997,9 +997,18 @@ pub fn verify_c2pa_asset_offline(
     }
 
     let claim_cbor_sha256 = Some(hex::encode(Sha256::digest(claim_cbor_raw)));
-    let claim_canonical_sha256 = cbor_value_to_json(&claim_val)
-        .and_then(|claim_json| encode_json(&claim_json).ok())
-        .map(|canonical| hex::encode(Sha256::digest(&canonical)));
+    let claim_canonical_sha256 = match compute_jumbf_claim_canonical_digest(claim_cbor_raw) {
+        Ok(digest) => digest,
+        Err(err) => {
+            return Ok(AssetVerificationOutcome::invalid(
+                manifest_label,
+                cose_outcome.signer_subject,
+                cose_outcome.signer_issuer,
+                sig_alg,
+                format!("failed to compute canonical JUMBF claim digest: {err}"),
+            ));
+        }
+    };
 
     let mut findings = cose_outcome.findings;
     findings.push(
@@ -1013,11 +1022,133 @@ pub fn verify_c2pa_asset_offline(
         signer_subject: cose_outcome.signer_subject,
         issuer: cose_outcome.signer_issuer,
         signature_algorithm: sig_alg,
-        claim_canonical_sha256,
+        claim_canonical_sha256: Some(claim_canonical_sha256),
         claim_cbor_sha256,
         trust_chain_valid: true,
         findings,
     })
+}
+
+pub(crate) fn cbor_value_to_json(val: &CborValue) -> Result<serde_json::Value, VerifyError> {
+    match val {
+        CborValue::Unsigned(u) => Ok(serde_json::Value::Number((*u).into())),
+        CborValue::Negative(n) => Ok(serde_json::Value::Number((*n).into())),
+        CborValue::Bytes(b) => Ok(serde_json::Value::String(hex::encode(b))),
+        CborValue::Text(s) => Ok(serde_json::Value::String(s.clone())),
+        CborValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(cbor_value_to_json(item)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        CborValue::Map(entries) => {
+            let mut map = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                let key = match k {
+                    CborValue::Text(s) => s.clone(),
+                    CborValue::Unsigned(u) => u.to_string(),
+                    CborValue::Negative(n) => n.to_string(),
+                    _ => {
+                        return Err(VerifyError::InvalidInput(
+                            "C2PA claim CBOR map contains unsupported key type".into(),
+                        ));
+                    }
+                };
+                if map.insert(key, cbor_value_to_json(v)?).is_some() {
+                    return Err(VerifyError::InvalidInput(
+                        "C2PA claim CBOR map contains duplicate key".into(),
+                    ));
+                }
+            }
+            Ok(serde_json::Value::Object(map))
+        }
+        CborValue::Tag(_, inner) => cbor_value_to_json(inner),
+        CborValue::Null => Ok(serde_json::Value::Null),
+        CborValue::Bool(b) => Ok(serde_json::Value::Bool(*b)),
+    }
+}
+
+/// Computes the canonical claim digest from raw C2PA claim CBOR bytes.
+///
+/// The decoded CBOR claim is projected deterministically into JSON (encoding CBOR byte
+/// strings as lowercase hex), canonically CBOR-encoded via `cbor::canonical::encode_json`,
+/// and hashed with SHA-256 to match `c2pa::signature::verify_with_c2pa_asset` and
+/// `c2pa::signature::verify_with_sidecar_verdict`.
+pub fn compute_jumbf_claim_canonical_digest(claim_cbor_raw: &[u8]) -> Result<String, VerifyError> {
+    let claim_val = decode_cbor_asset(claim_cbor_raw, false)?;
+    let claim_json = cbor_value_to_json(&claim_val)?;
+    let canonical = encode_json(&claim_json)?;
+    Ok(hex::encode(Sha256::digest(&canonical)))
+}
+
+/// Extracts and decodes the active C2PA claim from a media asset into a canonical JSON value.
+pub fn extract_jumbf_claim_json(
+    asset_bytes: &[u8],
+    mime_type: &str,
+) -> Result<serde_json::Value, VerifyError> {
+    let extracted =
+        extract_jumbf_from_asset(asset_bytes, mime_type).map_err(VerifyError::InvalidInput)?;
+    let mut box_counter = 0usize;
+    let top_boxes = parse_raw_boxes(&extracted.jumbf_bytes, &mut box_counter)
+        .map_err(VerifyError::InvalidInput)?;
+    let store_box = top_boxes
+        .first()
+        .filter(|b| &b.tbox == b"jumb")
+        .ok_or_else(|| {
+            VerifyError::InvalidInput("JUMBF payload missing top-level superbox".into())
+        })?;
+    let store_sb =
+        parse_superbox(store_box.body, 0, &mut box_counter).map_err(VerifyError::InvalidInput)?;
+    if store_sb.desc.type_uuid != UUID_C2PA_STORE {
+        return Err(VerifyError::InvalidInput(
+            "JUMBF top-level superbox is not a C2PA manifest store".into(),
+        ));
+    }
+
+    let mut active_manifest: Option<JumbfSuperbox<'_>> = None;
+    for child in &store_sb.children {
+        if &child.tbox == b"jumb" {
+            if let Ok(sb) = parse_superbox(child.body, 1, &mut box_counter) {
+                if sb.desc.type_uuid == UUID_C2PA_MANIFEST {
+                    active_manifest = Some(sb);
+                }
+            }
+        }
+    }
+    let manifest_sb = active_manifest.ok_or_else(|| {
+        VerifyError::InvalidInput("no active C2PA manifest found in JUMBF store".into())
+    })?;
+
+    for child in &manifest_sb.children {
+        if &child.tbox != b"jumb" {
+            continue;
+        }
+        let sb =
+            parse_superbox(child.body, 2, &mut box_counter).map_err(VerifyError::InvalidInput)?;
+        if sb.desc.type_uuid == UUID_C2PA_CLAIM
+            || sb.desc.type_uuid == UUID_C2PA_CLAIM_V2
+            || matches!(
+                sb.desc.label.as_deref(),
+                Some("c2pa.claim") | Some("c2pa.claim.v2")
+            )
+        {
+            let claim_cbor_box =
+                sb.children
+                    .iter()
+                    .find(|b| &b.tbox == b"cbor")
+                    .ok_or_else(|| {
+                        VerifyError::InvalidInput(
+                            "C2PA claim superbox missing cbor content box".into(),
+                        )
+                    })?;
+            let claim_val = decode_cbor_asset(claim_cbor_box.body, false)?;
+            return cbor_value_to_json(&claim_val);
+        }
+    }
+    Err(VerifyError::InvalidInput(
+        "active C2PA manifest missing claim superbox".into(),
+    ))
 }
 
 fn encode_box(tbox: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -1295,35 +1426,6 @@ where
     out.extend_from_slice(&final_app11);
     out.extend_from_slice(&source_jpeg[insert_offset..]);
     let claim_val = decode_cbor_asset(&claim_cbor, false)?;
-    let claim_json = cbor_value_to_json(&claim_val).ok_or_else(|| {
-        VerifyError::InvalidInput("C2PA claim CBOR cannot be projected to JSON".into())
-    })?;
+    let claim_json = cbor_value_to_json(&claim_val)?;
     Ok((out, claim_json))
-}
-
-pub(crate) fn cbor_value_to_json(val: &CborValue) -> Option<serde_json::Value> {
-    match val {
-        CborValue::Unsigned(u) => Some(serde_json::Value::Number((*u).into())),
-        CborValue::Negative(n) => Some(serde_json::Value::Number((*n).into())),
-        CborValue::Bytes(b) => Some(serde_json::Value::String(hex::encode(b))),
-        CborValue::Text(s) => Some(serde_json::Value::String(s.clone())),
-        CborValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(cbor_value_to_json(item)?);
-            }
-            Some(serde_json::Value::Array(out))
-        }
-        CborValue::Map(entries) => {
-            let mut map = serde_json::Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                let key = k.as_text()?.to_string();
-                map.insert(key, cbor_value_to_json(v)?);
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        CborValue::Tag(_, inner) => cbor_value_to_json(inner),
-        CborValue::Null => Some(serde_json::Value::Null),
-        CborValue::Bool(b) => Some(serde_json::Value::Bool(*b)),
-    }
 }

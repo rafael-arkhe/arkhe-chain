@@ -11,6 +11,10 @@ import {
   resolveRestoredStep,
   saveOnboardingDraft,
 } from '../lib/onboarding-draft.ts';
+import {
+  evaluateOnboardingReadiness,
+  evaluateStep5CommitReadiness,
+} from '../lib/onboarding-readiness.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -157,6 +161,167 @@ test('onboarding draft persists Steps 0-4 metadata, excludes Step 5 secrets, and
   );
 });
 
+test('onboarding draft excludes certificatePem and intermediatePems secrets from sessionStorage', () => {
+  const storage = createMemoryStorage();
+  const baseDraft = {
+    step: 4,
+    company: 'Arkhe Serviços Ltda',
+    cnpj: '11.222.333/0001-81',
+    cnae: '6201-5/01',
+    sectorId: 'technology',
+    departments: ['legal'],
+    integrations: [],
+  };
+
+  const sampleCertPem = '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+
+  assert.equal(
+    saveOnboardingDraft(
+      {
+        ...baseDraft,
+        certificatePem: sampleCertPem,
+        intermediatePems: [sampleCertPem],
+        representationId: 'rep-icp-01',
+      },
+      storage,
+    ),
+    true,
+  );
+  const stored = JSON.parse(storage.getItem(ONBOARDING_DRAFT_STORAGE_KEY));
+  assert.equal('certificatePem' in stored, false);
+  assert.equal('intermediatePems' in stored, false);
+  assert.equal('representationId' in stored, false);
+  assert.deepEqual(stored, baseDraft);
+
+  // Strip certificatePem and intermediatePems if injected directly into storage.
+  storage.setItem(
+    ONBOARDING_DRAFT_STORAGE_KEY,
+    JSON.stringify({
+      ...baseDraft,
+      certificatePem: sampleCertPem,
+      intermediatePems: [sampleCertPem],
+    }),
+  );
+  const loaded = loadOnboardingDraft(storage);
+  assert.deepEqual(loaded, baseDraft);
+
+  // Reject PEM certificate blocks embedded in draft text fields.
+  assert.equal(
+    saveOnboardingDraft({ ...baseDraft, company: sampleCertPem }, storage),
+    false,
+  );
+});
+
+test('evaluateOnboardingReadiness and evaluateStep5CommitReadiness enforce all server and form prerequisites', () => {
+  const allMissing = evaluateOnboardingReadiness({
+    registryConfigured: false,
+    representationPolicy: {
+      phase: 'external',
+      implemented: ['ECnpj', 'PowerOfAttorney'],
+      pending: ['Qsa'],
+      gatewayConfigured: false,
+      custodyConfigured: false,
+      powersVerified: false,
+    },
+  });
+  assert.equal(allMissing.ready, false);
+  assert.equal(allMissing.previewOnly, true);
+  assert.deepEqual(
+    allMissing.missingServices.map(item => item.id),
+    ['serpro', 'gateway', 'custody'],
+  );
+  assert.match(allMissing.summary, /Modo somente pré-visualização/);
+
+  const partialMissing = evaluateOnboardingReadiness({
+    registryConfigured: true,
+    representationPolicy: {
+      phase: 'external',
+      implemented: ['ECnpj', 'PowerOfAttorney'],
+      pending: ['Qsa'],
+      gatewayConfigured: false,
+      custodyConfigured: true,
+      powersVerified: false,
+    },
+  });
+  assert.equal(partialMissing.ready, false);
+  assert.equal(partialMissing.previewOnly, true);
+  assert.deepEqual(
+    partialMissing.missingServices.map(item => item.id),
+    ['gateway'],
+  );
+
+  const allReady = evaluateOnboardingReadiness({
+    registryConfigured: true,
+    representationPolicy: {
+      phase: 'external',
+      implemented: ['ECnpj', 'PowerOfAttorney'],
+      pending: ['Qsa'],
+      gatewayConfigured: true,
+      custodyConfigured: true,
+      powersVerified: true,
+    },
+  });
+  assert.equal(allReady.ready, true);
+  assert.equal(allReady.previewOnly, false);
+  assert.deepEqual(allReady.missingServices, []);
+
+  // Step 5 commit stays disabled whenever any prerequisite is missing.
+  assert.equal(
+    evaluateStep5CommitReadiness({
+      readiness: allMissing,
+      representationId: 'rep-1',
+      confirmed: true,
+      previewExpired: false,
+    }).canCommit,
+    false,
+  );
+  assert.equal(
+    evaluateStep5CommitReadiness({
+      readiness: partialMissing,
+      representationId: 'rep-1',
+      confirmed: true,
+      previewExpired: false,
+    }).canCommit,
+    false,
+  );
+  assert.equal(
+    evaluateStep5CommitReadiness({
+      readiness: allReady,
+      representationId: '',
+      confirmed: true,
+      previewExpired: false,
+    }).canCommit,
+    false,
+  );
+  assert.equal(
+    evaluateStep5CommitReadiness({
+      readiness: allReady,
+      representationId: 'rep-1',
+      confirmed: false,
+      previewExpired: false,
+    }).canCommit,
+    false,
+  );
+  assert.equal(
+    evaluateStep5CommitReadiness({
+      readiness: allReady,
+      representationId: 'rep-1',
+      confirmed: true,
+      previewExpired: true,
+    }).canCommit,
+    false,
+  );
+
+  const readyToCommit = evaluateStep5CommitReadiness({
+    readiness: allReady,
+    representationId: 'rep-1',
+    confirmed: true,
+    previewExpired: false,
+  });
+  assert.equal(readyToCommit.canCommit, true);
+  assert.deepEqual(readyToCommit.pending, []);
+});
+
 test('onboarding preflight gate, Step 5 readiness/representation guards, and plain pt-BR copy', () => {
   const onboardingSource = readFileSync(
     join(root, 'components/enterprise-onboarding.tsx'),
@@ -197,13 +362,34 @@ test('onboarding preflight gate, Step 5 readiness/representation guards, and pla
   );
 
   // Representation UI removes legacy phase/generic gating and supports ICP-Brasil ECnpj + PowerOfAttorney.
-  assert.equal(representationSource.includes("policy.phase === 'internal'"), false);
-  assert.equal(representationSource.includes("sectorId === 'generic'"), false);
-  assert.match(representationSource, /const supported = policy\.powersVerified/);
-  assert.match(representationSource, /'ECnpj'/);
-  assert.match(representationSource, /'PowerOfAttorney'/);
+  assert.equal(
+    representationSource.includes("policy.phase === 'internal'"),
+    false,
+    'Legacy phase === internal gate must be removed',
+  );
+  assert.equal(
+    representationSource.includes("sectorId === 'generic'"),
+    false,
+    'Legacy sectorId === generic gate must be removed',
+  );
+  assert.equal(
+    representationSource.includes('Poderes legais não verificados'),
+    false,
+    'Stale unverified powers message must be replaced',
+  );
+  assert.match(representationSource, /policy\.gatewayConfigured/);
+  assert.match(representationSource, /policy\.custodyConfigured/);
+  assert.match(representationSource, /policy\.powersVerified/);
+  assert.match(representationSource, /value="ECnpj"/);
+  assert.match(representationSource, /value="PowerOfAttorney"/);
+  assert.match(
+    representationSource,
+    /capacity === 'attorney' \|\| kind === 'PowerOfAttorney'/,
+  );
   assert.match(representationSource, /certificatePem/);
   assert.match(representationSource, /intermediatePems/);
+  assert.match(representationSource, /setCertificateFile\(null\)/);
+  assert.match(representationSource, /setIntermediateFiles\(\[\]\)/);
   assert.match(representationSource, /RFC 3161/);
 
   // Zero internal jargon across all enterprise UI components.
