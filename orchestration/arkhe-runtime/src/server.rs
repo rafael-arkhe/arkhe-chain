@@ -3,7 +3,7 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    acal_monitor::{AcalMonitor, AcalMonitorService, AcalMonitorSnapshot},
     calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
     cognition_orchestrator::{
         self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
@@ -509,12 +509,14 @@ impl LiveState {
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_state| {
             let store = Arc::clone(&self.store);
+            let acal_monitor: Arc<dyn AcalMonitor> = self.acal_monitor.clone();
             let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
                 DeterministicCognitiveOrchestrator::with_authorizer(
                     WeakLiveStateGate(weak_state.clone()),
                     store,
                 )
-                .with_calibration_provider(calibration.clone()),
+                .with_calibration_provider(calibration.clone())
+                .with_acal_monitor(acal_monitor),
             );
             Self {
                 calibration: Some(calibration),
@@ -2278,12 +2280,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     });
     let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
         state.cognition_orchestrator.clone().unwrap_or_else(|| {
+            let acal_monitor: Arc<dyn AcalMonitor> = state.acal_monitor.clone();
             Arc::new(
                 DeterministicCognitiveOrchestrator::with_authorizer(
                     WeakLiveStateGate(Arc::downgrade(&state)),
                     state.store.clone(),
                 )
-                .with_calibration_provider(calibration_service.clone()),
+                .with_calibration_provider(calibration_service.clone())
+                .with_acal_monitor(acal_monitor),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {

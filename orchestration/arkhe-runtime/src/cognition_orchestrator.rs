@@ -611,6 +611,25 @@ where
         self.acal_monitor.as_ref()
     }
 
+    fn observe_acal_route(&self, route: &str, record: &WorkerExecutionRecord) {
+        if let Some(ref monitor) = self.acal_monitor {
+            let obs = monitor.observe_cognitive_route_step(
+                route,
+                arkhe_core::Digest32(record.digest().0),
+                record.confidence_bps,
+            );
+            tracing::debug!(
+                service = "arkhe-runtime",
+                acal_route = %obs.route,
+                acal_step_index = obs.step_index,
+                acal_monitored_evaluations = obs.monitored_evaluations,
+                acal_tau_label = %obs.tau_label,
+                acal_effective_noise = obs.effective_noise,
+                "observação ACAL registrada na rota cognitiva sem alterar ContainmentGate"
+            );
+        }
+    }
+
     fn enforce_containment(
         &self,
         intent: &WorkIntent,
@@ -698,6 +717,8 @@ where
             )
             .await?;
 
+        self.observe_acal_route("/v1/cognition/simulate", &record);
+
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
         } else {
@@ -770,6 +791,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/plan", &record);
 
         let containment_decision = if requires_containment {
             Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
@@ -887,6 +910,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/shadow-rsi", &record);
 
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
@@ -1016,6 +1041,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/rag/ground", &record);
 
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
