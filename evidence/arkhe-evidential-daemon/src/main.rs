@@ -7,7 +7,10 @@ use arkhe_evidential_daemon::{
     server::{DEFAULT_DRAIN_TIMEOUT, DEFAULT_PEER_READ_TIMEOUT},
     EvidentialDaemonEngine, FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
 };
-use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
+use arkhe_health::{
+    axum::spawn_loopback_admin_server, AsyncHealthCheck, ComponentStatus, HealthRegistry,
+    SyncHealthCheck,
+};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -218,14 +221,22 @@ async fn run(cli: Cli) -> Result<(), String> {
         None
     };
 
-    let ready = Arc::new(AtomicBool::new(true));
+    let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = admin_listen {
-        let registry = Arc::new(HealthRegistry::new("arkhe-evidential-daemon").with_check(
-            SyncHealthCheck::new("evidential_socket", move || {
-                ready_flag.load(Ordering::SeqCst)
-            }),
-        ));
+        let engine_probe = Arc::clone(&engine);
+        let registry = Arc::new(
+            HealthRegistry::new("arkhe-evidential-daemon")
+                .with_check(SyncHealthCheck::new("evidential_socket", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                }))
+                .with_check(AsyncHealthCheck::new("evidential_storage", move || {
+                    let engine = Arc::clone(&engine_probe);
+                    async move {
+                        ComponentStatus::from_ready(engine.probe_storage_health().await.is_ok())
+                    }
+                })),
+        );
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await
@@ -245,6 +256,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    ready.store(true, Ordering::SeqCst);
 
     let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
         let mut hb_shutdown = shutdown_rx.clone();

@@ -171,7 +171,7 @@ async fn run(args: Args) -> Result<(), String> {
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let ready = Arc::new(AtomicBool::new(true));
+    let ready = Arc::new(AtomicBool::new(false));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = admin_listen {
         let registry = Arc::new(HealthRegistry::new("arkhe-heartbeat-bridge").with_check(

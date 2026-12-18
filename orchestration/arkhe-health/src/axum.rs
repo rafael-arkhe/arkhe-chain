@@ -83,6 +83,7 @@ pub async fn metrics_handler() -> Response {
 /// Monta um [`Router`] administrativo com `/healthz`, `/readyz` e `/metrics`,
 /// instrumentado por [`arkhe_telemetry::http::instrument`].
 pub fn admin_router(registry: Arc<HealthRegistry>) -> Router {
+    let _ = arkhe_observability::prometheus_handle();
     let app = router(registry).route("/metrics", get(metrics_handler));
     arkhe_telemetry::http::instrument(app)
 }
@@ -268,6 +269,43 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), handle)
             .await
             .expect("admin server must shut down gracefully on watch signal")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_server_records_metrics_before_first_scrape() {
+        let registry = Arc::new(
+            HealthRegistry::new("admin-startup-metrics")
+                .with_check(SyncHealthCheck::new("worker", || true)),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) =
+            spawn_loopback_admin_server("127.0.0.1:0".parse().unwrap(), registry, shutdown_rx)
+                .await
+                .unwrap();
+
+        // Emite contador diretamente via macro `metrics::counter!` antes da primeira coleta `/metrics`.
+        // Se `admin_router` não instalar o gravador Prometheus antecipadamente, esta amostra é descartada.
+        metrics::counter!(
+            "arkhe_health_startup_probe_total",
+            "phase" => "boot"
+        )
+        .increment(1);
+
+        let (metrics_status, metrics_body) = http_get(addr, "/metrics").await;
+        assert_eq!(
+            metrics_status, 200,
+            "admin server deve expor /metrics com HTTP 200"
+        );
+        assert!(
+            metrics_body.contains("arkhe_health_startup_probe_total"),
+            "primeira coleta /metrics deve conter contadores emitidos na inicialização, obtido: {metrics_body}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("admin server deve encerrar graciosamente ao receber sinal")
             .unwrap();
     }
 }

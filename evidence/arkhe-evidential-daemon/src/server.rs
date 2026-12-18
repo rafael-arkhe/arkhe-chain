@@ -83,6 +83,11 @@ impl EvidentialDaemonEngine {
 
     /// Verifica a acessibilidade do WAL SQLite e a consistência do ledger de ancoragem.
     pub async fn probe_storage_health(&self) -> Result<(), EvidentialError> {
+        let wal = Arc::clone(&self.wal);
+        let wal_tip = tokio::task::spawn_blocking(move || wal.probe_health())
+            .await
+            .map_err(|e| EvidentialError::Wal(format!("falha na tarefa de sonda do WAL: {e}")))??;
+        self.anchor.probe_health(&wal_tip).await?;
         Ok(())
     }
 
@@ -714,5 +719,160 @@ impl EvidentialDaemonClient {
 
     pub async fn status(&self) -> Result<EvidentialIpcResponse, EvidentialError> {
         self.send_command(&EvidentialIpcCommand::Status).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anchor::FileLedgerEvidenceAnchor;
+    use crate::crypto::MlDsa65DaemonSigner;
+    use arkhe_health::{
+        axum::spawn_loopback_admin_server, AsyncHealthCheck, ComponentStatus, HealthRegistry,
+        SyncHealthCheck,
+    };
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen, SerDes};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn evidential_daemon_readyz_checks_socket_and_wal_health() {
+        let tmp = TempDir::new().unwrap();
+        let wal_path = tmp.path().join("evidential.sqlite3");
+        let anchor_ledger_path = tmp.path().join("anchor.ndjson");
+        let socket_path = tmp.path().join("evidential.sock");
+
+        let daemon_seed = [0x11u8; 32];
+        let (daemon_pk, _) = ml_dsa_65::KG::keygen_from_seed(&daemon_seed);
+        let daemon_pk_hex = hex::encode(daemon_pk.into_bytes());
+        let daemon_signer = Arc::new(
+            MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+                &hex::encode(daemon_seed),
+                &daemon_pk_hex,
+            )
+            .unwrap(),
+        );
+
+        let anchor_seed = [0x22u8; 32];
+        let (anchor_pk, _) = ml_dsa_65::KG::keygen_from_seed(&anchor_seed);
+        let anchor_pk_hex = hex::encode(anchor_pk.into_bytes());
+        let anchor_signer = MlDsa65DaemonSigner::from_seed_hex_with_pinned_pk(
+            &hex::encode(anchor_seed),
+            &anchor_pk_hex,
+        )
+        .unwrap();
+        let anchor = Arc::new(FileLedgerEvidenceAnchor::new(
+            "test-anchor-v1",
+            &anchor_ledger_path,
+            anchor_signer,
+        ));
+
+        let policy = EvidentialPeerPolicy::new(vec![1000], None).unwrap();
+        let engine = Arc::new(
+            EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+                .await
+                .unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let engine_probe = Arc::clone(&engine);
+        let registry = Arc::new(
+            HealthRegistry::new("arkhe-evidential-daemon")
+                .with_check(SyncHealthCheck::new("evidential_socket", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                }))
+                .with_check(AsyncHealthCheck::new("evidential_storage", move || {
+                    let engine = Arc::clone(&engine_probe);
+                    async move {
+                        ComponentStatus::from_ready(engine.probe_storage_health().await.is_ok())
+                    }
+                })),
+        );
+        let (addr, admin_handle) = spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            shutdown_rx.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Antes do bind do socket Unix, /readyz deve responder HTTP 503.
+        let (pre_bind_status, pre_bind_body) = http_get(addr, "/readyz").await;
+        assert_eq!(pre_bind_status, 503);
+        let pre_bind_json: serde_json::Value = serde_json::from_str(&pre_bind_body).unwrap();
+        assert_eq!(pre_bind_json["ready"], false);
+        assert_eq!(
+            pre_bind_json["components"]["evidential_socket"],
+            "unavailable"
+        );
+        assert_eq!(pre_bind_json["components"]["evidential_storage"], "ready");
+
+        // 2. Após o bind do socket Unix com WAL saudável, /readyz deve responder HTTP 200.
+        let server_handle = serve_unix_socket(
+            &socket_path,
+            Arc::clone(&engine),
+            shutdown_rx.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        ready.store(true, Ordering::SeqCst);
+
+        let (ready_status, ready_body) = http_get(addr, "/readyz").await;
+        assert_eq!(ready_status, 200);
+        let ready_json: serde_json::Value = serde_json::from_str(&ready_body).unwrap();
+        assert_eq!(ready_json["ready"], true);
+        assert_eq!(ready_json["components"]["evidential_socket"], "ready");
+        assert_eq!(ready_json["components"]["evidential_storage"], "ready");
+
+        // 3. Ao remover o arquivo WAL SQLite, /readyz deve retornar HTTP 503 sem vazar erros SQL ou caminhos.
+        std::fs::remove_file(&wal_path).unwrap();
+        let (degraded_status, degraded_body) = http_get(addr, "/readyz").await;
+        assert_eq!(degraded_status, 503);
+        let degraded_json: serde_json::Value = serde_json::from_str(&degraded_body).unwrap();
+        assert_eq!(degraded_json["ready"], false);
+        assert_eq!(
+            degraded_json["components"]["evidential_storage"],
+            "unavailable"
+        );
+        assert!(
+            !degraded_body.contains("evidential.sqlite3"),
+            "resposta /readyz não deve vazar caminhos de arquivo: {degraded_body}"
+        );
+        assert!(
+            !degraded_body.to_ascii_lowercase().contains("sqlite"),
+            "resposta /readyz não deve vazar detalhes SQLite: {degraded_body}"
+        );
+
+        ready.store(false, Ordering::SeqCst);
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
     }
 }

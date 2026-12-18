@@ -317,4 +317,59 @@ impl EvidenceAnchor for FileLedgerEvidenceAnchor {
             reconciled_orphans,
         })
     }
+
+    async fn probe_health(&self, tip: &WalTip) -> Result<(), EvidentialError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| EvidentialError::AnchorFailed("lock da âncora envenenado".into()))?;
+
+        if self.ledger_path.is_dir() {
+            return Err(EvidentialError::AnchorFailed(
+                "caminho do ledger de ancoragem aponta para um diretório".into(),
+            ));
+        }
+
+        if !self.ledger_path.exists() {
+            if tip.wal_sequence > 0 {
+                return Err(EvidentialError::AnchorFailed(
+                    "ledger de ancoragem ausente para WAL não vazio".into(),
+                ));
+            }
+            if let Some(parent) = self.ledger_path.parent() {
+                if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                    return Err(EvidentialError::AnchorFailed(
+                        "diretório pai do ledger de ancoragem inacessível".into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+
+        let file = File::open(&self.ledger_path).map_err(|e| {
+            EvidentialError::AnchorFailed(format!("falha ao abrir ledger de ancoragem: {e}"))
+        })?;
+        let mut max_leaf_count = 0u64;
+        for line_res in BufReader::new(file).lines() {
+            let line = line_res.map_err(|e| {
+                EvidentialError::AnchorFailed(format!("falha ao ler ledger de ancoragem: {e}"))
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let proof: AnchorProof = serde_json::from_str(trimmed).map_err(|e| {
+                EvidentialError::AnchorFailed(format!("registro de âncora corrompido: {e}"))
+            })?;
+            max_leaf_count = max_leaf_count.max(proof.leaf_count);
+        }
+
+        if tip.wal_sequence > 0 && max_leaf_count < tip.wal_sequence {
+            return Err(EvidentialError::AnchorFailed(
+                "ledger de ancoragem atrasado em relação ao topo do WAL".into(),
+            ));
+        }
+
+        Ok(())
+    }
 }

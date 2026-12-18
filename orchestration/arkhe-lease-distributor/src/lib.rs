@@ -549,7 +549,7 @@ pub async fn run_distributor_loop(
     ready: Arc<std::sync::atomic::AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    let _ = &ready;
+    ready.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut interval =
         tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
@@ -562,6 +562,7 @@ pub async fn run_distributor_loop(
             _ = interval.tick() => {
                 match distributor.publish_once().await {
                     Ok(PublishOutcome::PublishedNominal { lease, relayed_on_chain }) => {
+                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(
                             epoch_id = lease.epoch_id,
                             height = lease.juno_block_height,
@@ -578,6 +579,7 @@ pub async fn run_distributor_loop(
                         }
                     }
                     Ok(PublishOutcome::PublishedRevocation { lease, reason }) => {
+                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::warn!(
                             epoch_id = lease.epoch_id,
                             reason = %reason,
@@ -593,6 +595,7 @@ pub async fn run_distributor_loop(
                         }
                     }
                     Ok(PublishOutcome::RenewalHaltedStalled { last_height, stalled_for_secs }) => {
+                        ready.store(false, std::sync::atomic::Ordering::SeqCst);
                         metrics::counter!(
                             "arkhe_lease_distributor_cycles_total",
                             "outcome" => "stalled"
@@ -605,6 +608,7 @@ pub async fn run_distributor_loop(
                         );
                     }
                     Err(err) => {
+                        ready.store(false, std::sync::atomic::Ordering::SeqCst);
                         metrics::counter!(
                             "arkhe_lease_distributor_cycles_total",
                             "outcome" => "error"
@@ -616,6 +620,7 @@ pub async fn run_distributor_loop(
             }
         }
     }
+    ready.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -950,5 +955,193 @@ mod tests {
         metrics_handle.shutdown();
         let _ = std::fs::remove_file(&lease_path);
         let _ = std::fs::remove_file(&hb_file);
+    }
+
+    #[tokio::test]
+    async fn lease_distributor_readyz_tracks_publish_and_stall_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct ToggleableXClock {
+            state: Mutex<XClockHeartbeatState>,
+            fail: AtomicBool,
+        }
+
+        #[async_trait]
+        impl XClockObserver for ToggleableXClock {
+            async fn fetch_heartbeat_state(
+                &self,
+            ) -> Result<XClockHeartbeatState, DistributorError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(DistributorError::XClock(
+                        "xclock indisponível simulado".into(),
+                    ));
+                }
+                Ok(self.state.lock().unwrap().clone())
+            }
+        }
+
+        async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            let status = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let body = raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_string())
+                .unwrap_or_default();
+            (status, body)
+        }
+
+        async fn wait_for_readyz_status(
+            addr: std::net::SocketAddr,
+            expected: u16,
+        ) -> serde_json::Value {
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                let (status, body) = http_get(addr, "/readyz").await;
+                if status == expected {
+                    return serde_json::from_str(&body).unwrap();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout aguardando /readyz retornar HTTP {expected}, último status={status}, body={body}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let lease_path = std::env::temp_dir().join(format!(
+            "arkhe-distributor-readyz-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let bus = SharedMemoryLeaseBus::new(&lease_path);
+        let key = SigningKey::from_bytes(&[0x7Cu8; 32]);
+
+        let xclock = Arc::new(ToggleableXClock {
+            state: Mutex::new(XClockHeartbeatState {
+                tick_count: 1,
+                last_block_height: 800,
+                last_block_time: now,
+                last_hash: "blockhash800".into(),
+                unjail_count: 0,
+                last_unjail_height: 0,
+                last_unjail_time: 0,
+            }),
+            fail: AtomicBool::new(false),
+        });
+        let evm = Arc::new(MockEvm {
+            state: Mutex::new(EvmSafetyPlaneState {
+                circuit_breaker_tripped: false,
+                safety_veto_active: false,
+                heartbeat_enforced: true,
+                heartbeat_ttl_seconds: 30,
+                last_heartbeat_block_height: 799,
+                is_heartbeat_fresh: true,
+            }),
+            recorded: Mutex::new(Vec::new()),
+        });
+
+        let cfg = default_single_signer_config("dist-readyz-v1", key, 15);
+        let distributor = Arc::new(
+            LeaseDistributor::new(xclock.clone(), evm.clone(), bus, cfg)
+                .expect("create distributor"),
+        );
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-lease-distributor").with_check(
+                arkhe_health::SyncHealthCheck::new("lease_publisher", move || {
+                    ready_flag.load(Ordering::SeqCst)
+                }),
+            ),
+        );
+        let (admin_shutdown_tx, admin_shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            admin_shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Antes do primeiro ciclo de publicação, /readyz deve responder HTTP 503.
+        let (initial_status, initial_body) = http_get(addr, "/readyz").await;
+        assert_eq!(initial_status, 503);
+        let initial_json: serde_json::Value = serde_json::from_str(&initial_body).unwrap();
+        assert_eq!(initial_json["ready"], false);
+        assert_eq!(initial_json["components"]["lease_publisher"], "unavailable");
+
+        // 2. Ao publicar lease nominal, /readyz deve passar para HTTP 200.
+        let (loop_shutdown_tx, loop_shutdown_rx) = tokio::sync::watch::channel(false);
+        let dist_clone = Arc::clone(&distributor);
+        let ready_for_loop = Arc::clone(&ready);
+        let loop_handle = tokio::spawn(async move {
+            run_distributor_loop(
+                &dist_clone,
+                std::time::Duration::from_millis(50),
+                None,
+                ready_for_loop,
+                loop_shutdown_rx,
+            )
+            .await;
+        });
+
+        let nominal_json = wait_for_readyz_status(addr, 200).await;
+        assert_eq!(nominal_json["ready"], true);
+        assert_eq!(nominal_json["components"]["lease_publisher"], "ready");
+
+        // 3. Quando o xclock estagna (RenewalHaltedStalled), /readyz deve voltar para HTTP 503.
+        xclock.state.lock().unwrap().last_block_height = 0;
+        let stalled_json = wait_for_readyz_status(addr, 503).await;
+        assert_eq!(stalled_json["ready"], false);
+        assert_eq!(stalled_json["components"]["lease_publisher"], "unavailable");
+
+        // 4. Quando publica revogação (PublishedRevocation), /readyz volta para HTTP 200.
+        evm.state.lock().unwrap().safety_veto_active = true;
+        let revocation_json = wait_for_readyz_status(addr, 200).await;
+        assert_eq!(revocation_json["ready"], true);
+
+        // 5. Quando ocorre erro de consulta (Err), /readyz volta para HTTP 503.
+        xclock.fail.store(true, Ordering::SeqCst);
+        let err_json = wait_for_readyz_status(addr, 503).await;
+        assert_eq!(err_json["ready"], false);
+        assert_eq!(err_json["components"]["lease_publisher"], "unavailable");
+
+        // 6. Recupera e encerra: no shutdown, /readyz deve ficar em HTTP 503.
+        xclock.fail.store(false, Ordering::SeqCst);
+        let _ = wait_for_readyz_status(addr, 200).await;
+
+        let _ = loop_shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), loop_handle)
+            .await
+            .expect("run_distributor_loop deve encerrar no shutdown")
+            .unwrap();
+        let (shutdown_status, _) = http_get(addr, "/readyz").await;
+        assert_eq!(shutdown_status, 503);
+
+        let _ = admin_shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), admin_handle)
+            .await
+            .expect("admin server deve encerrar graciosamente")
+            .unwrap();
+        let _ = std::fs::remove_file(&lease_path);
     }
 }
