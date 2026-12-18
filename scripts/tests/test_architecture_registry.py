@@ -950,6 +950,104 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 errors,
             )
 
+    def test_blocks_causal_topological_blockchain_outside_arkhe_chain(self) -> None:
+        """Valida propriedade canônica de causal-topological-blockchain em rafael-arkhe/arkhe-chain."""
+        registry = guard.load_registry(self.registry_path)
+        entry = registry.get("reserved_python_packages", {}).get("causal-topological-blockchain")
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertEqual(entry["owner_repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(
+            entry["canonical_path"], "python/packages/causal-topological-blockchain"
+        )
+        self.assertEqual(entry["kind"], "python")
+
+        # 1. O proprietário canônico rafael-arkhe/arkhe-chain aceita o pacote no caminho canônico.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            canonical_pkg = root / "python/packages/causal-topological-blockchain"
+            canonical_pkg.mkdir(parents=True)
+            (canonical_pkg / "pyproject.toml").write_text(
+                '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
+            )
+            self.assertFalse(
+                any("causal-topological-blockchain" in e for e in errors),
+                errors,
+            )
+
+        # 2. Cópia em diretório fora do caminho canônico dentro de arkhe-chain deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            rogue_dir = root / "causal-topological-blockchain"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "README.md").write_text("# cópia duplicada\n", encoding="utf-8")
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "causal-topological-blockchain" in e
+                    and "python/packages/causal-topological-blockchain" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # 3. Cópia de diretório causal-topological-blockchain/ em cada repositório satélite deve falhar fechado.
+        for foreign_repo in (
+            "rafael-arkhe/arkhe",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/quadratic-agi",
+        ):
+            with self.subTest(foreign_repo=foreign_repo):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    dup_dir = root / "causal-topological-blockchain"
+                    dup_dir.mkdir(parents=True)
+                    (dup_dir / "README.md").write_text("# cópia proibida\n", encoding="utf-8")
+                    errors = guard.validate_repository(
+                        root, foreign_repo, self.registry_path
+                    )
+                    self.assertTrue(
+                        any(
+                            "causal-topological-blockchain" in e
+                            and "rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain"
+                            in e
+                            for e in errors
+                        ),
+                        errors,
+                    )
+
+        # 4. pyproject.toml não registrado nomeando causal-topological-blockchain em outro diretório deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rogue_pkg = root / "research/ctb_copy"
+            rogue_pkg.mkdir(parents=True)
+            (rogue_pkg / "pyproject.toml").write_text(
+                '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "causal-topological-blockchain" in e
+                    and "research/ctb_copy/pyproject.toml" in e
+                    and "rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain"
+                    in e
+                    for e in errors
+                ),
+                errors,
+            )
+
     def test_allows_sunset_arkhe_solana_bridge_sol_files_and_blocks_new_ones(self) -> None:
         registry = guard.load_registry(self.registry_path)
 
