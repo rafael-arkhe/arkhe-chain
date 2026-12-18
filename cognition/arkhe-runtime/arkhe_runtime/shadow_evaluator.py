@@ -420,7 +420,9 @@ class DeterministicTierShadowSimulator:
             violated_invariants.append(f"unknown_shadow_action:{action or '<empty>'}")
 
         if action in _TIER3_ACTIONS and request.anchor not in {"CRITICAL_STRESS", "EMERGENCY"}:
-            violated_invariants.append(f"tier3_anchor_precondition_violated:{action}@{request.anchor}")
+            violated_invariants.append(
+                f"tier3_anchor_precondition_violated:{action}@{request.anchor}"
+            )
 
         telemetry = request.telemetry if isinstance(request.telemetry, dict) else {}
         metadata = request.metadata if isinstance(request.metadata, dict) else {}
@@ -489,7 +491,9 @@ class InProcessShadowBackend:
     def __init__(
         self,
         *,
-        simulator: ShadowSimulator | Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
+        simulator: ShadowSimulator
+        | Callable[[ShadowActionRequest], ShadowEffectSnapshot]
+        | None = None,
         backend_name: str = "in-process-deterministic",
     ) -> None:
         self._simulator = simulator
@@ -664,6 +668,12 @@ class KvmVirtaxShadowBackend:
         return "kvm-virtax-airgapped"
 
     def build_command(self, payload_path: Path, result_path: Path) -> list[str]:
+        if any(arg == "--dry-run" for arg in self.config.extra_args) and (
+            os.environ.get("ARKHE_SHADOW_ALLOW_DRY_RUN") != "1"
+        ):
+            raise ShadowBackendError(
+                "FAIL_CLOSED: --dry-run é restrito a testes e proibido em produção"
+            )
         timeout_int = max(1, int(math.ceil(self.config.timeout_secs)))
         cmd = [
             self.config.python_bin,

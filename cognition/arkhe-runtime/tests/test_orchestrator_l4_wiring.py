@@ -893,7 +893,9 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
     v_tier3 = evaluator.evaluate(tier3_req)
     assert v_tier3.is_converged is False
     assert v_tier3.divergence is not None
-    assert any("tier3_anchor_precondition_violated" in v for v in v_tier3.divergence.violated_invariants)
+    assert any(
+        "tier3_anchor_precondition_violated" in v for v in v_tier3.divergence.violated_invariants
+    )
 
     # 2. Alvo inesperado gera Diverged estruturado
     unexpected_target_eval = DeterministicShadowEvaluator(
@@ -1139,6 +1141,17 @@ def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         missing_backend.simulate(req)
 
+    # --dry-run é bloqueado fora de testes explícitos
+    dry_run_backend = KvmVirtaxShadowBackend(
+        KvmVirtaxConfig(
+            vm_boot_script=mock_vm_boot,
+            base_disk=fake_disk,
+            extra_args=("--dry-run",),
+        )
+    )
+    with pytest.raises(ShadowBackendError, match="--dry-run"):
+        dry_run_backend.simulate(req)
+
 
 def test_orchestrator_halts_when_in_process_shadow_unbound_or_diverged():
     from arkhe_runtime.shadow_evaluator import (
@@ -1234,5 +1247,3 @@ def test_broker_and_bridge_wire_kvm_backend_from_env(tmp_path, monkeypatch):
         bind_service(0)
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         handle_request({"op": "propose", "telemetry": NOMINAL})
-
-
