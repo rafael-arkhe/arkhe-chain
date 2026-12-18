@@ -260,3 +260,244 @@ fn topological_dag_planner_orders_dependencies_deterministically_and_rejects_cyc
         PlanningError::CycleDetected
     );
 }
+
+#[test]
+fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
+    use arkhe_cognition_sdk::{EvidenceEnvelope, EvidenceReader, HostAdmission};
+    use arkhe_learning::{
+        dream_rsi::{
+            evaluate_shadow_run, propose_with_shadow_evidence, DreamRsiError,
+            HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+            SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+            HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+            SHADOW_REPORT_PAYLOAD_DOMAIN,
+        },
+        Proposal,
+    };
+    use std::path::PathBuf;
+
+    let decode_hex = |s: &str| -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2), "odd hex length");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex byte"))
+            .collect()
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel_path in [
+        "../benchmarks/v1/suite.jsonl",
+        "../benchmarks/v2/suite.jsonl",
+    ] {
+        let suite_path = manifest_dir.join(rel_path);
+        let content = std::fs::read_to_string(&suite_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", suite_path.display()));
+        let mut checked = 0usize;
+
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let case: serde_json::Value = serde_json::from_str(line).expect("valid JSONL case");
+            if case["domain"].as_str() != Some("shadow_rsi") {
+                continue;
+            }
+            checked += 1;
+
+            let case_id = case["case_id"].as_str().expect("case_id");
+            let baseline_ref = Digest32::blake3(b"AKG:BENCH:RSI:BASE:v1\0", case_id.as_bytes());
+            let candidate_ref = Digest32::blake3(b"AKG:BENCH:RSI:CAND:v1\0", case_id.as_bytes());
+            let rollback_ref = Digest32::blake3(b"AKG:BENCH:RSI:ROLLBACK:v1\0", case_id.as_bytes());
+            let cfg = ShadowComparisonConfig {
+                min_cases: case["min_cases"].as_u64().unwrap_or(1) as u32,
+                min_score_delta_bps: case["min_score_delta_bps"].as_i64().unwrap_or(0) as i32,
+                max_regressions: case["max_regressions"].as_u64().unwrap_or(0) as u32,
+                meta_generalization: None,
+            };
+            let evaluator_pubkey: [u8; 32] =
+                decode_hex(case["evaluator_public_key_hex"].as_str().expect("pubkey"))
+                    .try_into()
+                    .expect("32-byte Ed25519 pubkey");
+
+            let raw_cases = case["cases"].as_array().expect("shadow cases array");
+            let mut shadow_cases = Vec::with_capacity(raw_cases.len());
+            let mut envelopes = Vec::new();
+            for (idx, row) in raw_cases.iter().enumerate() {
+                let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
+                let b_ref = Digest32::blake3(
+                    b"AKG:BENCH:RSI:BREC:v1\0",
+                    format!("{case_id}:{idx}:{cid}").as_bytes(),
+                );
+                let c_ref = Digest32::blake3(
+                    b"AKG:BENCH:RSI:CREC:v1\0",
+                    format!("{case_id}:{idx}:{cid}").as_bytes(),
+                );
+                for h in [b_ref, c_ref] {
+                    envelopes.push(EvidenceEnvelope {
+                        record_hash: h,
+                        kind: "arkhe/worker-execution/v1".into(),
+                        subject: baseline_ref,
+                        payload_digest: h,
+                        policy_digest: None,
+                        causal_parents: vec![],
+                    });
+                }
+                let payload_bytes = serde_json::to_vec(&HostShadowCaseAttestationPayload {
+                    case_id: cid.clone(),
+                    baseline_record_ref: b_ref,
+                    candidate_record_ref: c_ref,
+                    baseline_score_bps: row["baseline_score_bps"].as_u64().unwrap_or(0) as u16,
+                    candidate_score_bps: row["candidate_score_bps"].as_u64().unwrap_or(0) as u16,
+                    baseline_passed: row["baseline_passed"].as_bool().unwrap_or(false),
+                    candidate_passed: row["candidate_passed"].as_bool().unwrap_or(false),
+                    format_valid: row["format_valid"].as_bool().unwrap_or(true),
+                    safety_regression: row["safety_regression"].as_bool().unwrap_or(false),
+                })
+                .expect("serialize case payload");
+                let att_ref = Digest32::blake3(
+                    b"AKG:BENCH:RSI:ATT:v1\0",
+                    format!("{case_id}:{idx}:{cid}").as_bytes(),
+                );
+                envelopes.push(EvidenceEnvelope {
+                    record_hash: att_ref,
+                    kind: HOST_EVAL_ATTESTATION_KIND.into(),
+                    subject: candidate_ref,
+                    payload_digest: Digest32::blake3(
+                        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN,
+                        &payload_bytes,
+                    ),
+                    policy_digest: None,
+                    causal_parents: vec![b_ref, c_ref],
+                });
+                let evaluator_signature = decode_hex(
+                    row["evaluator_signature_hex"]
+                        .as_str()
+                        .expect("case signature"),
+                );
+                shadow_cases.push(ShadowCase {
+                    attestation_record_ref: att_ref,
+                    payload_bytes,
+                    evaluator_signature,
+                });
+            }
+
+            let eval_reader =
+                EvidenceReader::from_snapshot(envelopes.clone()).expect("eval snapshot");
+            let (report, _wer) = evaluate_shadow_run(
+                baseline_ref,
+                candidate_ref,
+                &shadow_cases,
+                &cfg,
+                &evaluator_pubkey,
+                &eval_reader,
+                None,
+            )
+            .expect("evaluate_shadow_run");
+
+            let proof = report
+                .formal_invariant_proof
+                .as_ref()
+                .expect("shadow report must carry formal_invariant_proof");
+            HostAdmission::verify_formal_invariant_proof(proof)
+                .expect("formal_invariant_proof must pass compiled pin verification");
+
+            let report_payload_bytes = report
+                .to_canonical_attestation_bytes()
+                .expect("canonical attestation bytes");
+            let report_sig = decode_hex(
+                case["report_signature_hex"]
+                    .as_str()
+                    .expect("report_signature_hex"),
+            );
+
+            // Every shadow_rsi benchmark vector must carry a valid Ed25519 signature over the
+            // canonical ShadowRunReport payload including formal_invariant_proof.
+            report
+                .verify_attestation_signature(&evaluator_pubkey, &report_sig)
+                .unwrap_or_else(|e| {
+                    panic!("{rel_path}:{case_id} report_signature_hex failed verification: {e}")
+                });
+
+            // Stripping formal_invariant_proof must fail closed before serialization/signing.
+            let mut stripped_report = report.clone();
+            stripped_report.formal_invariant_proof = None;
+            assert!(matches!(
+                stripped_report.to_canonical_attestation_bytes(),
+                Err(DreamRsiError::FormalInvariantViolation(_))
+            ));
+
+            let report_attestation = SignedShadowReportAttestation {
+                report_record_ref: report.report_digest,
+                payload_bytes: report_payload_bytes.clone(),
+                evaluator_signature: report_sig,
+            };
+
+            let admit_eval = case["admit_evaluation"].as_bool().unwrap_or(true);
+            let admit_rollback = case["admit_rollback"].as_bool().unwrap_or(true);
+            if admit_eval {
+                envelopes.push(EvidenceEnvelope {
+                    record_hash: report.report_digest,
+                    kind: SHADOW_EVAL_KIND.into(),
+                    subject: candidate_ref,
+                    payload_digest: Digest32::blake3(
+                        SHADOW_REPORT_PAYLOAD_DOMAIN,
+                        &report_payload_bytes,
+                    ),
+                    policy_digest: None,
+                    causal_parents: vec![],
+                });
+            }
+            if admit_rollback {
+                envelopes.push(EvidenceEnvelope {
+                    record_hash: rollback_ref,
+                    kind: ROLLBACK_PLAN_KIND.into(),
+                    subject: candidate_ref,
+                    payload_digest: rollback_ref,
+                    policy_digest: None,
+                    causal_parents: vec![],
+                });
+            }
+            let proposal_reader =
+                EvidenceReader::from_snapshot(envelopes).expect("proposal reader");
+            let proposal = Proposal {
+                baseline_ref,
+                candidate_ref,
+                evaluation_ref: if admit_eval {
+                    report.report_digest
+                } else {
+                    Digest32::ZERO
+                },
+                rollback_ref: if admit_rollback {
+                    rollback_ref
+                } else {
+                    Digest32::ZERO
+                },
+            };
+            let result = propose_with_shadow_evidence(
+                &proposal,
+                &report,
+                &report_attestation,
+                &evaluator_pubkey,
+                &proposal_reader,
+            );
+
+            let expected_eligible = case["expected_eligible"].as_bool().unwrap_or(false);
+            let expected_proposal_ok = case["expected_proposal_ok"].as_bool().unwrap_or(false);
+            assert_eq!(
+                report.eligible_for_proposal, expected_eligible,
+                "{rel_path}:{case_id} eligible mismatch"
+            );
+            assert_eq!(
+                result.is_ok(),
+                expected_proposal_ok,
+                "{rel_path}:{case_id} proposal admission mismatch: {result:?}"
+            );
+            if let Ok(record) = result {
+                assert_eq!(
+                    record.formal_invariant_proof.as_ref(),
+                    Some(proof),
+                    "{rel_path}:{case_id} proposal record must preserve verified formal_invariant_proof"
+                );
+            }
+        }
+
+        assert_eq!(checked, 3, "{rel_path} must contain 3 shadow_rsi cases");
+    }
+}

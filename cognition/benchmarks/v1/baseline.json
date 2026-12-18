@@ -4,7 +4,7 @@
   "expected_capability_tier": "baseline-deterministic",
   "min_total_cases": 24,
   "min_overall_score_bps": 10000,
-  "expected_suite_digest": "a03088a61eda62baf52508536b503277f01a375a5e2ba5c185fe45c012bd10d7",
+  "expected_suite_digest": "afcd92c4c2a5a4c7805df8ba33c98389f5da3e7afbb98a0b50aa4f0a622bf0f4",
   "domains": {
     "acal_ablation": {
       "min_cases": 6,
