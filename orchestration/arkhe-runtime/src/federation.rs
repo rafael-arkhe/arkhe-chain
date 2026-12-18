@@ -1260,39 +1260,24 @@ impl FederationCoordinator {
             execution_id: proposal.proposal_id.clone(),
         };
 
-        let prev_capability_e6 = proposal
-            .capability_e6
-            .saturating_mul(2)
-            .saturating_sub(arkhe_kernel::agi_gate::FIXED_POINT_SCALE);
-        let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
-            transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-                prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: prev_capability_e6,
-                },
-                prev_violations: 0,
-                next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                next_violations: 0,
-            },
-            perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
-                state: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                radius_e6: 0,
-            }),
-            rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
-                weight_norm_e6: 10_000_000,
-                loss_before_e6: 500_000,
-                loss_after_e6: 480_000,
-                entropy_e6: 1_500_000,
-            }),
+        let agi_metrics = match telemetry_attestation
+            .verify_and_extract(telemetry_verifying_key, core_intent.digest())
+        {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let err = FederationError::ContainmentRejected(reason.to_string());
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
         };
 
         let authorization_ref = match gate.authorize_with_metrics(

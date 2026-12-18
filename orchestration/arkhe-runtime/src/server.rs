@@ -1958,6 +1958,14 @@ async fn federated_work(
         )
         .await;
     };
+    let Some(attestation) = payload.telemetry_attestation.map(to_lean_telemetry_bundle) else {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "TELEMETRY_ATTESTATION_REQUIRED",
+            "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+        ));
+    };
     let decode_hex = |v: &str| {
         hex::decode(v).map_err(|_| {
             HttpApiError::new(
@@ -1994,6 +2002,14 @@ async fn federated_work(
         }),
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
+    let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FORMAL_VERIFIER_UNAVAILABLE",
+            "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+        ));
+    };
     let outcome = coordinator
         .execute_federated_work(
             &s.runtime.gate,
@@ -2001,6 +2017,8 @@ async fn federated_work(
             executor,
             &s.policy,
             proto_intent,
+            &attestation,
+            telemetry_verifying_key,
         )
         .await
         .map_err(|err| {
