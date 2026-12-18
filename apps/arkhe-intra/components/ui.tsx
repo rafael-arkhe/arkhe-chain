@@ -1,6 +1,7 @@
 'use client';
 
 import type { ReactNode } from 'react';
+import { LoadingCards, Notice } from '@arkhe/ui';
 
 export interface QueryPanelStateProps {
   isPending: boolean;
@@ -12,6 +13,48 @@ export interface QueryPanelStateProps {
   isEmpty?: boolean;
   emptyMessage?: string;
   children: ReactNode;
+}
+
+export function QueryPanelState({
+  isPending,
+  isError,
+  error,
+  errorMessage = 'Não foi possível carregar os dados deste painel.',
+  onRetry,
+  retryLabel = 'Tentar novamente',
+  isEmpty = false,
+  emptyMessage,
+  children,
+}: QueryPanelStateProps) {
+  if (isPending) {
+    return <LoadingCards />;
+  }
+  if (isError) {
+    const resolvedMessage =
+      error instanceof Error && error.message.trim() ? error.message : errorMessage;
+    return (
+      <div className="query-panel-error">
+        <Notice error>
+          <span className="query-panel-error-text">{resolvedMessage}</span>
+          {onRetry ? (
+            <button
+              type="button"
+              className="billing-retry-btn"
+              onClick={() => {
+                onRetry();
+              }}
+            >
+              {retryLabel}
+            </button>
+          ) : null}
+        </Notice>
+      </div>
+    );
+  }
+  if (isEmpty && emptyMessage) {
+    return <div className="billing-chart-empty">{emptyMessage}</div>;
+  }
+  return <>{children}</>;
 }
 
 export {

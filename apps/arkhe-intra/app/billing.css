@@ -855,3 +855,33 @@
   line-height: 1.5;
   color: var(--arkhe-on-surface);
 }
+
+.query-panel-error .notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.query-panel-error-text {
+  flex: 1 1 220px;
+}
+
+.billing-retry-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--arkhe-input-border, #64748b);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--arkhe-ink, #0f172a);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.billing-retry-btn:hover {
+  background: #f8fafc;
+}
+

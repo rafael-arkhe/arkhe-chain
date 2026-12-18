@@ -962,13 +962,23 @@ export async function billingUsage(params = {}, api = stripeRequest) {
   const divergenceUnits = stripeUnits === null ? 0 : localUnits - stripeUnits;
   const syncLagSeconds = lastReconciledAt === null ? null : Math.max(0, nowSec - lastReconciledAt);
 
-  const allDays = Array.from(new Set([...dailyLocal.keys(), ...dailyStripe.keys()])).sort();
+  const aggregateByMonth = source => {
+    const grouped = new Map();
+    for (const [date, value] of source.entries()) {
+      const month = date.slice(0, 7);
+      grouped.set(month, (grouped.get(month) || 0) + value);
+    }
+    return grouped;
+  };
+  const seriesLocal = granularity === 'month' ? aggregateByMonth(dailyLocal) : dailyLocal;
+  const seriesStripe = granularity === 'month' ? aggregateByMonth(dailyStripe) : dailyStripe;
+  const allPeriods = Array.from(new Set([...seriesLocal.keys(), ...seriesStripe.keys()])).sort();
   let cumLocal = 0;
   let cumStripe = 0;
-  const hasStripeSeries = dailyStripe.size > 0;
-  const series = allDays.map(date => {
-    cumLocal += dailyLocal.get(date) || 0;
-    if (hasStripeSeries) cumStripe += dailyStripe.get(date) || 0;
+  const hasStripeSeries = seriesStripe.size > 0;
+  const series = allPeriods.map(date => {
+    cumLocal += seriesLocal.get(date) || 0;
+    if (hasStripeSeries) cumStripe += seriesStripe.get(date) || 0;
     return {
       date,
       localUnits: cumLocal,
@@ -1227,11 +1237,20 @@ export function saveBillingAlerts(input, user) {
   if (input.tenantId !== undefined) {
     check(input.tenantId === id, 403, 'Não é permitido alterar alertas de outro tenant.');
   }
+  check(input && typeof input === 'object', 400, 'Payload de alertas inválido.');
   check(
-    Array.isArray(input.thresholds) && input.thresholds.length <= 20,
+    Array.isArray(input.thresholds) &&
+      input.thresholds.length <= BILLING_ALERTS_SAVE_CONTRACT.maxThresholds,
     400,
     'Envie uma lista válida de limites de cota (até 20 regras).',
   );
+  if (input.thresholds.length === 0) {
+    check(
+      input.clearAll === true,
+      400,
+      'Envie ao menos uma regra de alerta ou informe clearAll: true para limpar todas as regras.',
+    );
+  }
   const defaultChannel =
     typeof input.channel === 'string' ? input.channel.trim().toLowerCase() : 'email';
   const defaultDestination = typeof input.destination === 'string' ? input.destination.trim() : '';
