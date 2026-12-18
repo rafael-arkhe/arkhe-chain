@@ -499,13 +499,18 @@ pub struct FederationCoordinator {
 }
 
 impl FederationCoordinator {
-    /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode.
+    /// Constructs a validated multi-hub [`FederationCoordinator`] in fail-closed mode using a
+    /// volatile in-memory audit sink (restricted to test/dev builds or explicit
+    /// `ARKHE_ALLOW_VOLATILE_CORRELATED_AUDIT=true` override). Production callers must use
+    /// [`Self::try_new_with_audit_sink`] with a durable sink such as `PgCorrelatedAuditSink`.
     pub fn try_new(config: FederationConfig) -> Result<Self, FederationError> {
         config.validate()?;
+        let volatile_sink = InMemoryCorrelatedAuditSink::try_new_for_dev()
+            .map_err(FederationError::InvalidConfig)?;
         Ok(Self {
             config,
             round_counter: AtomicU64::new(1),
-            audit_sink: Arc::new(InMemoryCorrelatedAuditSink::new()),
+            audit_sink: Arc::new(volatile_sink),
             emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
                 EmergentPolicyBudget::default(),
             )),

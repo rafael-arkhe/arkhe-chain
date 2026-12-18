@@ -287,7 +287,27 @@ pub fn verify_correlated_audit_log(
     Ok(records)
 }
 
-/// In-memory append-only correlated audit sink (default fallback when no file path is configured).
+/// Environment variable enabling explicit local-development opt-in for volatile
+/// [`InMemoryCorrelatedAuditSink`] outside test/debug builds.
+pub const ALLOW_VOLATILE_CORRELATED_AUDIT_ENV: &str = "ARKHE_ALLOW_VOLATILE_CORRELATED_AUDIT";
+
+pub(crate) fn is_volatile_audit_sink_permitted(
+    is_test_or_debug: bool,
+    env_override: Option<&str>,
+) -> bool {
+    if is_test_or_debug {
+        return true;
+    }
+    matches!(
+        env_override
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1") | Some("true")
+    )
+}
+
+/// In-memory append-only correlated audit sink restricted to test/dev builds or explicit
+/// `ARKHE_ALLOW_VOLATILE_CORRELATED_AUDIT=true` override.
 #[derive(Default)]
 pub struct InMemoryCorrelatedAuditSink {
     records: Mutex<Vec<CorrelatedAuditRecord>>,
@@ -298,6 +318,23 @@ impl InMemoryCorrelatedAuditSink {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Constructs a volatile in-memory sink only in test/debug builds or when
+    /// `ARKHE_ALLOW_VOLATILE_CORRELATED_AUDIT` is explicitly set to `1` or `true`.
+    /// Production release builds fail closed unless a durable sink (such as
+    /// `PgCorrelatedAuditSink`) is attached.
+    pub fn try_new_for_dev() -> Result<Self, String> {
+        let env_override = std::env::var(ALLOW_VOLATILE_CORRELATED_AUDIT_ENV).ok();
+        if !is_volatile_audit_sink_permitted(
+            cfg!(any(test, debug_assertions)),
+            env_override.as_deref(),
+        ) {
+            return Err(format!(
+                "FAIL_CLOSED: InMemoryCorrelatedAuditSink is restricted to test/dev builds; attach PgCorrelatedAuditSink or set {ALLOW_VOLATILE_CORRELATED_AUDIT_ENV}=true for explicit local development"
+            ));
+        }
+        Ok(Self::default())
     }
 
     pub fn set_unavailable(&self, unavailable: bool) {
@@ -547,5 +584,17 @@ mod tests {
         assert_eq!(sink2.latest_tail("inst-a").await.unwrap(), Some((2, d2)));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn volatile_audit_sink_guard_fails_closed_in_release_without_override() {
+        assert!(!is_volatile_audit_sink_permitted(false, None));
+        assert!(!is_volatile_audit_sink_permitted(false, Some("")));
+        assert!(!is_volatile_audit_sink_permitted(false, Some("false")));
+        assert!(!is_volatile_audit_sink_permitted(false, Some("0")));
+        assert!(is_volatile_audit_sink_permitted(false, Some("1")));
+        assert!(is_volatile_audit_sink_permitted(false, Some("true")));
+        assert!(is_volatile_audit_sink_permitted(false, Some("TRUE")));
+        assert!(is_volatile_audit_sink_permitted(true, None));
     }
 }
