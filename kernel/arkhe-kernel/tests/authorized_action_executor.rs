@@ -218,17 +218,17 @@ mod cross_process_consumers {
             .expect("falha ao desengajar kill switch");
 
         let state_hash = Digest32::blake3(b"CG7-STATE\0", &[1]);
-        for (idx, (joint_index, requested_torque, expected_clamped)) in [
-            (0u8, 45.0f64, 20.0f64),
-            (1u8, 45.0f64, 35.0f64),
-            (32u8, 45.0f64, 8.0f64),
+        for (idx, (joint_index, actuator_id, requested_torque, expected_clamped)) in [
+            (0u8, "torso_yaw", 45.0f64, 20.0f64),
+            (1u8, "torso_pitch", 45.0f64, 35.0f64),
+            (32u8, "right_ankle_roll", 45.0f64, 8.0f64),
         ]
         .into_iter()
         .enumerate()
         {
             let nonce = Digest32::blake3(b"CG7-NONCE\0", &(idx as u64).to_le_bytes());
             let proposal = ActionProposal {
-                actuator_id: format!("joint_{joint_index}"),
+                actuator_id: actuator_id.into(),
                 joint_index,
                 proposal_hash: Digest32::blake3(b"CG7-PROP\0", &[joint_index]),
                 nonce,
@@ -395,7 +395,7 @@ mod cross_process_consumers {
 
         let state_hash = Digest32::blake3(b"KS-STATE\0", &[1]);
         let prop1 = ActionProposal {
-            actuator_id: "joint_0".into(),
+            actuator_id: "torso_yaw".into(),
             joint_index: 0,
             proposal_hash: Digest32::blake3(b"KS-PROP\0", &[1]),
             nonce: Digest32::blake3(b"KS-NONCE\0", &[1]),
@@ -438,7 +438,7 @@ mod cross_process_consumers {
 
         // Sem qualquer chamada de refresh SQLite no processo pai, Gate 0 deve bloquear imediatamente.
         let prop2 = ActionProposal {
-            actuator_id: "joint_0".into(),
+            actuator_id: "torso_yaw".into(),
             joint_index: 0,
             proposal_hash: Digest32::blake3(b"KS-PROP\0", &[2]),
             nonce: Digest32::blake3(b"KS-NONCE\0", &[2]),
@@ -889,7 +889,7 @@ fn operator() -> AuthenticatedOperator {
 fn make_proposal(nonce: Digest32, torque_nm: f64) -> ActionProposal {
     ActionProposal {
         actuator_id: "left_hip_pitch".into(),
-        joint_index: 0,
+        joint_index: 23,
         proposal_hash: digest(1),
         nonce,
         context_id: digest(2),
@@ -1178,7 +1178,7 @@ fn aae_4_safety_plane_clamps_torque_velocity_position_before_token_and_enforces_
 
     let over_limit_proposal = ActionProposal {
         actuator_id: "left_hip_pitch".into(),
-        joint_index: 0,
+        joint_index: 23,
         proposal_hash: digest(1),
         nonce: digest(41),
         context_id: digest(2),
