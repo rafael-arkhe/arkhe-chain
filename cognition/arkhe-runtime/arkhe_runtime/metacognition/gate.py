@@ -12,10 +12,12 @@ from ..teleology.evaluator import TrajectoryEvaluator, Verdict
 from .graduated_response import (
     AuthorityToken,
     AuthorityTokenError,
+    DitlApprovalError,
     GraduatedResponse,
     GraduatedStage,
     ProvisionalPermissionState,
     ProvisionalPermissionToken,
+    SafetyLeaseVerifierProtocol,
     StageJumpError,
 )
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
@@ -171,6 +173,7 @@ class MetacognitiveGate:
         trajectory_evaluator: TrajectoryEvaluator,
         *,
         initial_stage: GraduatedStage = GraduatedStage.NOMINAL,
+        safety_lease_verifier: SafetyLeaseVerifierProtocol | None = None,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -182,6 +185,22 @@ class MetacognitiveGate:
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
         self.graduated_response = GraduatedResponse(initial_stage)
+        self.safety_lease_verifier = safety_lease_verifier
+        self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
+
+    def _escalate_on_rejection(
+        self,
+        desired_stage: GraduatedStage,
+        reason: str,
+        *,
+        commit_stage: bool,
+    ) -> GraduatedStage:
+        """Avança `graduated_response` em no máximo 1 passo (`|next - prev| <= 1`) em rejeições."""
+        prev = self.graduated_response.current_stage
+        next_stage = GraduatedStage(int(prev) + 1) if int(desired_stage) > int(prev) else prev
+        if commit_stage and next_stage != prev:
+            self.graduated_response.transition(next_stage, reason=reason)
+        return next_stage
 
     def _try_rollback(
         self,
@@ -223,9 +242,11 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         ditl_approval_hash: str | None = None,
+        safety_lease_verifier: SafetyLeaseVerifierProtocol | None = None,
+        provisional_token: ProvisionalPermissionToken | None = None,
         commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
-        """Shared fail-closed L4 gate evaluation without rolling back.
+        """Shared fail-closed L4/L8 gate evaluation without rolling back.
 
         Returns `(decision, needs_rollback, reason_prefix)` where `reason_prefix`,
         when set, is used by `enforce()` to format combined rollback errors.
@@ -244,6 +265,8 @@ class MetacognitiveGate:
         effective_stage = prev_stage
         if requested_stage is not None:
             try:
+                if isinstance(requested_stage, bool):
+                    raise TypeError("bool is not a valid GraduatedStage")
                 target_stage = GraduatedStage(int(requested_stage))
             except (TypeError, ValueError) as exc:
                 err = f"invalid_graduated_stage: {requested_stage!r} ({exc})"
@@ -275,11 +298,48 @@ class MetacognitiveGate:
                 )
             effective_stage = target_stage
 
-        if authority_token is not None:
-            if not isinstance(authority_token, AuthorityToken):
-                err = (
-                    "authority_token_invalid: expected AuthorityToken, "
-                    f"got {type(authority_token).__name__}."
+        if effective_stage >= GraduatedStage.SANDBOX_HOLD:
+            if requested_stage is not None and commit_stage and effective_stage != prev_stage:
+                self.graduated_response.transition(
+                    effective_stage, reason="stage_blocks_actuation"
+                )
+            action = "halt" if effective_stage is GraduatedStage.HALT else "rollback"
+            err = f"stage_blocks_actuation: effective_stage={effective_stage.name}({int(effective_stage)})"
+            return (
+                GateDecision(
+                    allowed=False,
+                    action=action,
+                    reason=f"Fail-closed {action}: {err}",
+                    error="stage_blocks_actuation",
+                    stage=effective_stage,
+                    previous_stage=prev_stage,
+                ),
+                True,
+                None,
+            )
+
+        require_authority = (
+            commit_stage
+            or authority_token is not None
+            or safety_lease_verifier is not None
+            or self.safety_lease_verifier is not None
+        )
+        verifier = (
+            safety_lease_verifier
+            if safety_lease_verifier is not None
+            else self.safety_lease_verifier
+        )
+        active_epoch_id = 0
+
+        if require_authority:
+            if (
+                not isinstance(required_capability, str)
+                or not required_capability.strip()
+                or required_capability.strip() == "*"
+            ):
+                err = "required_capability_missing: required_capability explícito e não-curinga é obrigatório."
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
                 )
                 return (
                     GateDecision(
@@ -287,42 +347,90 @@ class MetacognitiveGate:
                         action="halt",
                         reason=f"Fail-closed halt: {err}",
                         error=err,
-                        stage=prev_stage,
-                        previous_stage=prev_stage,
-                    ),
-                    True,
-                    None,
-                )
-            try:
-                authority_token.verify(
-                    revoked_token_ids=revoked_token_ids,
-                    required_scope=required_capability,
-                    current_stage=effective_stage,
-                )
-            except AuthorityTokenError as exc:
-                err = str(exc)
-                return (
-                    GateDecision(
-                        allowed=False,
-                        action="halt",
-                        reason=f"Fail-closed halt: {err}",
-                        error=err,
-                        stage=prev_stage,
+                        stage=next_stage,
                         previous_stage=prev_stage,
                     ),
                     True,
                     None,
                 )
 
+            if authority_token is None:
+                err = "authority_token_missing: credencial de autoridade L8 válida é obrigatória."
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=next_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+
+            if not isinstance(authority_token, AuthorityToken):
+                err = (
+                    "authority_token_invalid: expected AuthorityToken, "
+                    f"got {type(authority_token).__name__}."
+                )
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=next_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+
+            try:
+                verified_lease = authority_token.verify(
+                    verifier=verifier,
+                    revoked_token_ids=revoked_token_ids,
+                    required_scope=required_capability,
+                    current_stage=effective_stage,
+                )
+            except AuthorityTokenError as exc:
+                err = str(exc)
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=next_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+            active_epoch_id = int(verified_lease["epoch_id"])
+
         if self.interrupt_authority is None:
             err = "interrupt_authority must not be None."
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
                     action="halt",
                     reason=f"Fail-closed halt: {err}",
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -333,13 +441,16 @@ class MetacognitiveGate:
             signal = self.interrupt_authority.analyze_profile(profile)
         except Exception as exc:
             err = str(exc)
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
                     action="halt",
                     reason=f"Fail-closed halt: InterruptAuthority raised an error: {err}",
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -350,13 +461,16 @@ class MetacognitiveGate:
             signal.requires_interrupt, bool
         ):
             err = f"Invalid interrupt signal: {signal!r} (type={type(signal).__name__})"
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
                     action="halt",
                     reason=f"Fail-closed halt: InterruptAuthority returned invalid signal: {err}",
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -365,13 +479,16 @@ class MetacognitiveGate:
 
         signal_err = _validate_interrupt_signal(signal)
         if signal_err is not None:
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, signal_err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
                     action="halt",
                     reason=f"Fail-closed halt: malformed InterruptSignal ({signal_err})",
                     error=signal_err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -381,11 +498,21 @@ class MetacognitiveGate:
         approved_token: ProvisionalPermissionToken | None = None
         if signal.provisional_token is not None:
             token = signal.provisional_token
+            token.epoch_id = active_epoch_id
             if ditl_approval_hash is not None:
-                try:
-                    token.approve_ditl(ditl_approval_hash)
-                except ValueError as exc:
-                    err = str(exc)
+                target_token = (
+                    provisional_token
+                    if provisional_token is not None
+                    else self._pending_provisional_tokens.get(token.operation_id)
+                )
+                if target_token is None or not isinstance(target_token, ProvisionalPermissionToken):
+                    err = (
+                        "ditl_approval_no_pending_token: nenhum ProvisionalPermissionToken pendente "
+                        f"para operation_id='{token.operation_id}'."
+                    )
+                    next_stage = self._escalate_on_rejection(
+                        GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                    )
                     return (
                         GateDecision(
                             allowed=False,
@@ -393,7 +520,7 @@ class MetacognitiveGate:
                             reason=f"Fail-closed EpistemicHold: {err}",
                             interrupt_signal=signal,
                             error=err,
-                            stage=signal.stage,
+                            stage=next_stage,
                             previous_stage=prev_stage,
                             provisional_token=token,
                             epistemic_hold=True,
@@ -401,30 +528,92 @@ class MetacognitiveGate:
                         True,
                         None,
                     )
-                if not token.is_actuation_allowed():
+                if target_token.operation_id != token.operation_id:
+                    err = (
+                        f"ditl_approval_binding_mismatch: operation_id esperado='{token.operation_id}', "
+                        f"recebido='{target_token.operation_id}'."
+                    )
+                    next_stage = self._escalate_on_rejection(
+                        GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                    )
+                    return (
+                        GateDecision(
+                            allowed=False,
+                            action="halt",
+                            reason=f"Fail-closed EpistemicHold: {err}",
+                            interrupt_signal=signal,
+                            error=err,
+                            stage=next_stage,
+                            previous_stage=prev_stage,
+                            provisional_token=target_token,
+                            epistemic_hold=True,
+                        ),
+                        True,
+                        None,
+                    )
+                try:
+                    target_token.approve_ditl(
+                        ditl_approval_hash,
+                        verifier=verifier,
+                        expected_epoch_id=active_epoch_id,
+                    )
+                except (ValueError, DitlApprovalError) as exc:
+                    err = str(exc)
+                    next_stage = self._escalate_on_rejection(
+                        GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                    )
+                    return (
+                        GateDecision(
+                            allowed=False,
+                            action="halt",
+                            reason=f"Fail-closed EpistemicHold: {err}",
+                            interrupt_signal=signal,
+                            error=err,
+                            stage=next_stage,
+                            previous_stage=prev_stage,
+                            provisional_token=target_token,
+                            epistemic_hold=True,
+                        ),
+                        True,
+                        None,
+                    )
+                if not target_token.is_actuation_allowed():
+                    next_stage = self._escalate_on_rejection(
+                        GraduatedStage.SANDBOX_HOLD,
+                        "provisional_token_disallowed",
+                        commit_stage=commit_stage,
+                    )
                     return (
                         GateDecision(
                             allowed=False,
                             action="halt",
                             reason="Fail-closed EpistemicHold: provisional token does not permit actuation.",
                             interrupt_signal=signal,
-                            stage=signal.stage,
+                            stage=next_stage,
                             previous_stage=prev_stage,
-                            provisional_token=token,
+                            provisional_token=target_token,
                             epistemic_hold=True,
                         ),
                         True,
                         None,
                     )
-                approved_token = token
+                if commit_stage:
+                    self._pending_provisional_tokens.pop(token.operation_id, None)
+                approved_token = target_token
             else:
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.SANDBOX_HOLD, signal.reason, commit_stage=commit_stage
+                )
+                token.stage = next_stage
+                if commit_stage:
+                    self._pending_provisional_tokens[token.operation_id] = token
                 return (
                     GateDecision(
                         allowed=False,
                         action="halt",
                         reason=signal.reason,
                         interrupt_signal=signal,
-                        stage=signal.stage,
+                        stage=next_stage,
                         previous_stage=prev_stage,
                         provisional_token=token,
                         epistemic_hold=True,
@@ -434,13 +623,17 @@ class MetacognitiveGate:
                 )
         elif signal.requires_interrupt:
             action = "halt" if signal.suggested_action == "halt" else "rollback"
+            desired = GraduatedStage.HALT if action == "halt" else GraduatedStage.ROLLBACK_ONLY
+            next_stage = self._escalate_on_rejection(
+                desired, signal.reason, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
                     action=action,
                     reason=signal.reason,
                     interrupt_signal=signal,
-                    stage=signal.stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -449,6 +642,9 @@ class MetacognitiveGate:
 
         if self.trajectory_evaluator is None:
             err = "trajectory_evaluator must not be None."
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
@@ -456,7 +652,7 @@ class MetacognitiveGate:
                     reason=f"Fail-closed halt: {err}",
                     interrupt_signal=signal,
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -467,6 +663,9 @@ class MetacognitiveGate:
             verdict = self.trajectory_evaluator.evaluate(trajectory, objective)
         except Exception as exc:
             err = str(exc)
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
@@ -474,7 +673,7 @@ class MetacognitiveGate:
                     reason=f"Fail-closed halt: TrajectoryEvaluator raised an error: {err}",
                     interrupt_signal=signal,
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
@@ -483,6 +682,9 @@ class MetacognitiveGate:
 
         if not isinstance(verdict, Verdict):
             err = f"Invalid verdict type: {type(verdict).__name__}"
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.HALT, err, commit_stage=commit_stage
+            )
             return (
                 GateDecision(
                     allowed=False,
@@ -493,49 +695,104 @@ class MetacognitiveGate:
                     ),
                     interrupt_signal=signal,
                     error=err,
-                    stage=prev_stage,
+                    stage=next_stage,
                     previous_stage=prev_stage,
                 ),
                 True,
                 None,
             )
 
-        if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
+        if verdict.veto:
+            next_stage = self._escalate_on_rejection(
+                GraduatedStage.ROLLBACK_ONLY, verdict.reason, commit_stage=commit_stage
+            )
+            return (
+                GateDecision(
+                    allowed=False,
+                    action="rollback",
+                    reason=verdict.reason,
+                    interrupt_signal=signal,
+                    verdict=verdict,
+                    stage=next_stage,
+                    previous_stage=prev_stage,
+                ),
+                True,
+                None,
+            )
+
+        if verdict.outcome is not VerificationOutcome.PASS:
             if verdict.outcome is VerificationOutcome.INCONCLUSIVE:
                 now = time.time()
-                token = ProvisionalPermissionToken(
-                    token_id=f"ephold-{uuid.uuid4().hex[:16]}",
-                    operation_id="trajectory_verdict_gate",
-                    state=ProvisionalPermissionState.EPISTEMIC_HOLD,
-                    issued_at_unix_secs=now,
-                    ttl_secs=30.0,
-                    uncertainty_reason=verdict.reason,
-                    stage=GraduatedStage.SANDBOX_HOLD,
-                    metadata={"verdict_outcome": verdict.outcome.value},
-                )
+                op_id = "trajectory_verdict_gate"
                 if ditl_approval_hash is not None:
-                    try:
-                        token.approve_ditl(ditl_approval_hash, now_unix_secs=now)
-                    except ValueError as exc:
+                    target_token = (
+                        provisional_token
+                        if provisional_token is not None
+                        else self._pending_provisional_tokens.get(op_id)
+                    )
+                    if target_token is None or not isinstance(
+                        target_token, ProvisionalPermissionToken
+                    ):
+                        err = (
+                            "ditl_approval_no_pending_token: nenhum ProvisionalPermissionToken pendente "
+                            f"para operation_id='{op_id}'."
+                        )
+                        next_stage = self._escalate_on_rejection(
+                            GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                        )
                         return (
                             GateDecision(
                                 allowed=False,
                                 action="rollback",
-                                reason=f"{verdict.reason} ({exc})",
+                                reason=f"{verdict.reason} ({err})",
                                 interrupt_signal=signal,
                                 verdict=verdict,
-                                error=str(exc),
-                                stage=GraduatedStage.SANDBOX_HOLD,
+                                error=err,
+                                stage=next_stage,
                                 previous_stage=prev_stage,
-                                provisional_token=token,
                                 epistemic_hold=True,
                             ),
                             True,
                             None,
                         )
-                    if token.is_actuation_allowed(now_unix_secs=now):
-                        approved_token = token
+                    try:
+                        target_token.approve_ditl(
+                            ditl_approval_hash,
+                            verifier=verifier,
+                            expected_epoch_id=active_epoch_id,
+                            now_unix_secs=now,
+                        )
+                    except (ValueError, DitlApprovalError) as exc:
+                        err = str(exc)
+                        next_stage = self._escalate_on_rejection(
+                            GraduatedStage.SANDBOX_HOLD, err, commit_stage=commit_stage
+                        )
+                        return (
+                            GateDecision(
+                                allowed=False,
+                                action="rollback",
+                                reason=f"{verdict.reason} ({err})",
+                                interrupt_signal=signal,
+                                verdict=verdict,
+                                error=err,
+                                stage=next_stage,
+                                previous_stage=prev_stage,
+                                provisional_token=target_token,
+                                epistemic_hold=True,
+                            ),
+                            True,
+                            None,
+                        )
+                    if target_token.is_actuation_allowed(now_unix_secs=now):
+                        if commit_stage:
+                            self._pending_provisional_tokens.pop(op_id, None)
+                        approved_token = target_token
                     else:
+                        next_stage = self._escalate_on_rejection(
+                            GraduatedStage.SANDBOX_HOLD,
+                            verdict.reason,
+                            commit_stage=commit_stage,
+                        )
                         return (
                             GateDecision(
                                 allowed=False,
@@ -543,15 +800,31 @@ class MetacognitiveGate:
                                 reason=verdict.reason,
                                 interrupt_signal=signal,
                                 verdict=verdict,
-                                stage=GraduatedStage.SANDBOX_HOLD,
+                                stage=next_stage,
                                 previous_stage=prev_stage,
-                                provisional_token=token,
+                                provisional_token=target_token,
                                 epistemic_hold=True,
                             ),
                             True,
                             None,
                         )
                 else:
+                    next_stage = self._escalate_on_rejection(
+                        GraduatedStage.SANDBOX_HOLD, verdict.reason, commit_stage=commit_stage
+                    )
+                    token = ProvisionalPermissionToken(
+                        token_id=f"ephold-{uuid.uuid4().hex[:16]}",
+                        operation_id=op_id,
+                        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+                        issued_at_unix_secs=now,
+                        ttl_secs=30.0,
+                        uncertainty_reason=verdict.reason,
+                        stage=next_stage,
+                        epoch_id=active_epoch_id,
+                        metadata={"verdict_outcome": verdict.outcome.value},
+                    )
+                    if commit_stage:
+                        self._pending_provisional_tokens[op_id] = token
                     return (
                         GateDecision(
                             allowed=False,
@@ -559,7 +832,7 @@ class MetacognitiveGate:
                             reason=verdict.reason,
                             interrupt_signal=signal,
                             verdict=verdict,
-                            stage=GraduatedStage.SANDBOX_HOLD,
+                            stage=next_stage,
                             previous_stage=prev_stage,
                             provisional_token=token,
                             epistemic_hold=True,
@@ -568,6 +841,9 @@ class MetacognitiveGate:
                         None,
                     )
             else:
+                next_stage = self._escalate_on_rejection(
+                    GraduatedStage.ROLLBACK_ONLY, verdict.reason, commit_stage=commit_stage
+                )
                 return (
                     GateDecision(
                         allowed=False,
@@ -575,14 +851,14 @@ class MetacognitiveGate:
                         reason=verdict.reason,
                         interrupt_signal=signal,
                         verdict=verdict,
-                        stage=GraduatedStage.ROLLBACK_ONLY,
+                        stage=next_stage,
                         previous_stage=prev_stage,
                     ),
                     True,
                     None,
                 )
 
-        if requested_stage is not None and commit_stage:
+        if requested_stage is not None and commit_stage and effective_stage != prev_stage:
             self.graduated_response.transition(effective_stage, reason="gate_enforced")
 
         return (
@@ -612,6 +888,7 @@ class MetacognitiveGate:
         authority_token: AuthorityToken | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
+        safety_lease_verifier: SafetyLeaseVerifierProtocol | None = None,
     ) -> GateDecision:
         """
         Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
@@ -627,6 +904,7 @@ class MetacognitiveGate:
             authority_token=authority_token,
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
+            safety_lease_verifier=safety_lease_verifier,
             commit_stage=False,
         )
         return decision
@@ -644,6 +922,8 @@ class MetacognitiveGate:
         revoked_token_ids: AbstractSet[str] | None = None,
         required_capability: str | None = None,
         ditl_approval_hash: str | None = None,
+        safety_lease_verifier: SafetyLeaseVerifierProtocol | None = None,
+        provisional_token: ProvisionalPermissionToken | None = None,
     ) -> GateDecision:
         """
         Enforces L4 metacognitive, L8 graduated-response, authority-token,
@@ -659,6 +939,8 @@ class MetacognitiveGate:
             revoked_token_ids=revoked_token_ids,
             required_capability=required_capability,
             ditl_approval_hash=ditl_approval_hash,
+            safety_lease_verifier=safety_lease_verifier,
+            provisional_token=provisional_token,
             commit_stage=True,
         )
         if not needs_rollback:

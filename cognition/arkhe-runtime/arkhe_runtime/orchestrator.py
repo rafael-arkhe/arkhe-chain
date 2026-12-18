@@ -408,6 +408,8 @@ class AgenticCognitiveCycle:
         htn_registry: HTNRegistry | None = None,
         strict_onchain_finality: bool = True,
         allow_simulation_fallback: bool = True,
+        safety_lease_verifier: Any | None = None,
+        default_required_capability: str = "actuate:runtime",
     ):
         self.encoder_seed = encoder_seed
         self.allow_simulation_fallback = bool(allow_simulation_fallback)
@@ -452,10 +454,17 @@ class AgenticCognitiveCycle:
             else DeterministicShadowEvaluator(InProcessShadowBackend())
         )
         self.strict_onchain_finality = bool(strict_onchain_finality)
+        self.safety_lease_verifier = safety_lease_verifier
+        self.default_required_capability = default_required_capability
 
         effective_gate = l4_gate if l4_gate is not None else metacognitive_gate
         if effective_gate is not None:
             self.l4_gate = effective_gate
+            if (
+                safety_lease_verifier is not None
+                and getattr(self.l4_gate, "safety_lease_verifier", None) is None
+            ):
+                self.l4_gate.safety_lease_verifier = safety_lease_verifier
             self.interrupt_authority = effective_gate.interrupt_authority
             self.rollback_manager = (
                 rollback_manager
@@ -476,6 +485,7 @@ class AgenticCognitiveCycle:
                 interrupt_authority=self.interrupt_authority,
                 rollback_manager=self.rollback_manager,
                 trajectory_evaluator=self.trajectory_evaluator,
+                safety_lease_verifier=safety_lease_verifier,
             )
         self.metacognitive_gate = self.l4_gate
         if self.rollback_manager is not None:
@@ -760,6 +770,10 @@ class AgenticCognitiveCycle:
         decision: dict[str, Any],
         *,
         profile: MetacognitiveProfile | None = None,
+        authority_token: Any | None = None,
+        revoked_token_ids: Any | None = None,
+        required_capability: str | None = None,
+        safety_lease_verifier: Any | None = None,
     ) -> dict[str, Any]:
         """
         Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
@@ -790,6 +804,18 @@ class AgenticCognitiveCycle:
             trajectory,
             objective,
             halted=self._halted,
+            authority_token=authority_token,
+            revoked_token_ids=revoked_token_ids,
+            required_capability=(
+                required_capability
+                if required_capability is not None
+                else self.default_required_capability
+            ),
+            safety_lease_verifier=(
+                safety_lease_verifier
+                if safety_lease_verifier is not None
+                else self.safety_lease_verifier
+            ),
         )
         return {
             "allowed": bool(gate_decision.allowed),
@@ -1087,7 +1113,10 @@ class AgenticCognitiveCycle:
         requested_stage: Any | None = None,
         authority_token: Any | None = None,
         revoked_token_ids: Any | None = None,
+        required_capability: str | None = None,
         ditl_approval_hash: str | None = None,
+        safety_lease_verifier: Any | None = None,
+        provisional_token: Any | None = None,
     ) -> dict:
         containment = self._check_containment(latch_on_failure=True, require_gate=True)
         if containment is not None:
@@ -1163,8 +1192,13 @@ class AgenticCognitiveCycle:
                 goal_progress=1.0 if anchor != "CRITICAL_STRESS" else -0.5,
             )
 
-            # Enforce L4 MetacognitiveGate before committing actuation or weight updates.
+            # Enforce L4/L8 MetacognitiveGate before committing actuation or weight updates.
             profile, trajectory, objective = self._build_l4_inputs(decision, metacognitive_profile)
+            effective_capability = (
+                required_capability
+                if required_capability is not None
+                else self.default_required_capability
+            )
             gate_decision = self.l4_gate.enforce(
                 profile=profile,
                 trajectory=trajectory,
@@ -1174,7 +1208,14 @@ class AgenticCognitiveCycle:
                 requested_stage=requested_stage,
                 authority_token=authority_token,
                 revoked_token_ids=revoked_token_ids,
+                required_capability=effective_capability,
                 ditl_approval_hash=ditl_approval_hash,
+                safety_lease_verifier=(
+                    safety_lease_verifier
+                    if safety_lease_verifier is not None
+                    else self.safety_lease_verifier
+                ),
+                provisional_token=provisional_token,
             )
             if not gate_decision.allowed or gate_decision.epistemic_hold:
                 if gate_decision.action == "halt" and not gate_decision.epistemic_hold:

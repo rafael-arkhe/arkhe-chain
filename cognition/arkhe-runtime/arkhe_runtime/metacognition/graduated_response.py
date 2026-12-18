@@ -189,52 +189,121 @@ class AuthorityToken:
     def verify(
         self,
         *,
+        verifier: SafetyLeaseVerifierProtocol | None = None,
         revoked_token_ids: AbstractSet[str] | None = None,
         required_scope: str | None = None,
         current_stage: GraduatedStage | None = None,
         now_unix_secs: float | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
+        require_native_safety_lease_module()
+
+        if verifier is None or not isinstance(verifier, SafetyLeaseVerifierProtocol):
+            raise SafetyLeaseVerificationError(
+                "safety_lease_verifier_missing: verificador nativo SafetyLeaseVerifier é obrigatório."
+            )
         if not isinstance(self.token_id, str) or not self.token_id.strip():
             raise AuthorityTokenError("authority_token_invalid: token_id must be non-empty.")
         if not isinstance(self.subject_did, str) or not self.subject_did.strip():
             raise AuthorityTokenError("authority_token_invalid: subject_did must be non-empty.")
-        if not isinstance(self.capability_scope, str) or not self.capability_scope.strip():
+        if (
+            not isinstance(self.capability_scope, str)
+            or not self.capability_scope.strip()
+            or self.capability_scope.strip() == "*"
+        ):
             raise AuthorityTokenError(
-                "authority_token_invalid: capability_scope must be non-empty."
+                "authority_token_invalid: capability_scope must be non-empty and non-wildcard."
             )
-        if not isinstance(self.signature_hex, str) or not self.signature_hex.strip():
-            raise AuthorityTokenError("authority_token_invalid: signature_hex must be non-empty.")
+        if (
+            not isinstance(required_scope, str)
+            or not required_scope.strip()
+            or required_scope.strip() == "*"
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: required_scope must be non-empty and non-wildcard."
+            )
+        if not isinstance(self.key_id, str) or not self.key_id.strip():
+            raise AuthorityTokenError("authority_token_invalid: key_id must be non-empty.")
         if (
             isinstance(self.epoch_id, bool)
             or not isinstance(self.epoch_id, int)
             or self.epoch_id < 0
         ):
             raise AuthorityTokenError("authority_token_invalid: epoch_id must be non-negative int.")
+        if (
+            not math.isfinite(self.issued_at_unix_secs)
+            or not math.isfinite(self.ttl_secs)
+            or self.issued_at_unix_secs < 0.0
+            or self.ttl_secs <= 0.0
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: issued_at_unix_secs and ttl_secs must be positive finite numbers."
+            )
         if revoked_token_ids is not None and self.token_id in revoked_token_ids:
             raise AuthorityTokenError(
                 f"authority_token_revoked: token '{self.token_id}' is revoked."
             )
-        if self.is_expired(now_unix_secs=now_unix_secs):
-            raise AuthorityTokenError(
-                f"authority_token_expired: token '{self.token_id}' has expired."
-            )
-        if (
-            required_scope is not None
-            and self.capability_scope != required_scope
-            and self.capability_scope != "*"
-        ):
+        if self.capability_scope != required_scope:
             raise AuthorityTokenError(
                 f"authority_token_scope_mismatch: required='{required_scope}', "
                 f"got='{self.capability_scope}'."
             )
+        ceiling = _coerce_stage(self.stage_ceiling)
         if current_stage is not None:
             stage = _coerce_stage(current_stage)
-            ceiling = _coerce_stage(self.stage_ceiling)
             if int(stage) > int(ceiling):
                 raise AuthorityTokenError(
                     f"authority_token_stage_ceiling_exceeded: stage={stage.name}({int(stage)}), "
                     f"ceiling={ceiling.name}({int(ceiling)})."
                 )
+
+        now_float = time.time() if now_unix_secs is None else float(now_unix_secs)
+        if not math.isfinite(now_float) or now_float < 0.0:
+            raise AuthorityTokenError("authority_token_invalid: now_unix_secs must be finite.")
+        now_int = int(now_float)
+
+        try:
+            active_lease: dict[str, Any]
+            if verifier.bus_path is not None:
+                active_lease = dict(verifier.verify_from_bus())
+                if self.lease_json is not None:
+                    token_lease = dict(verifier.verify_lease_at(self.lease_json, now_int))
+                    if int(token_lease["epoch_id"]) != int(active_lease["epoch_id"]):
+                        raise SafetyLeaseVerificationError(
+                            "authority_token_epoch_mismatch: lease_json epoch diverge do barramento."
+                        )
+            elif self.lease_json is not None:
+                active_lease = dict(verifier.verify_lease_at(self.lease_json, now_int))
+            else:
+                raise SafetyLeaseVerificationError(
+                    "safety_lease_missing: lease_json ou SharedMemoryLeaseBus é obrigatório."
+                )
+
+            lease_epoch_id = int(active_lease["epoch_id"])
+            if self.epoch_id != lease_epoch_id:
+                raise SafetyLeaseVerificationError(
+                    f"authority_token_epoch_mismatch: token epoch={self.epoch_id}, "
+                    f"lease epoch={lease_epoch_id}."
+                )
+
+            verifier.verify_authority_token(
+                self.token_id,
+                self.subject_did,
+                self.capability_scope,
+                int(self.epoch_id),
+                int(self.issued_at_unix_secs),
+                int(self.ttl_secs),
+                int(ceiling),
+                self.key_id,
+                self.signature_hex,
+                required_scope,
+                now_int,
+            )
+        except AuthorityTokenError:
+            raise
+        except Exception as exc:
+            raise SafetyLeaseVerificationError(str(exc)) from exc
+
+        return active_lease
 
 
 class ProvisionalPermissionState(str, Enum):
@@ -275,7 +344,7 @@ class ProvisionalPermissionToken:
     def is_actuation_allowed(self, now_unix_secs: float | None = None) -> bool:
         if self.state is not ProvisionalPermissionState.APPROVED:
             return False
-        if not isinstance(self.ditl_approval_hash, str) or not self.ditl_approval_hash.strip():
+        if not isinstance(self.ditl_approval_hash, str) or len(self.ditl_approval_hash) != 64:
             return False
         return not self.is_expired(now_unix_secs=now_unix_secs)
 
@@ -283,16 +352,49 @@ class ProvisionalPermissionToken:
         self,
         ditl_approval_hash: str,
         *,
+        verifier: SafetyLeaseVerifierProtocol | None = None,
+        expected_epoch_id: int | None = None,
         now_unix_secs: float | None = None,
     ) -> None:
+        require_native_safety_lease_module()
+
         if self.state is ProvisionalPermissionState.REJECTED:
-            raise ValueError("provisional_token_rejected: cannot approve a rejected token.")
+            raise DitlApprovalError("provisional_token_rejected: cannot approve a rejected token.")
         if self.is_expired(now_unix_secs=now_unix_secs):
             self.state = ProvisionalPermissionState.EXPIRED
-            raise ValueError("provisional_token_expired: DITL approval arrived after TTL expiry.")
+            raise DitlApprovalError(
+                "provisional_token_expired: DITL approval arrived after TTL expiry."
+            )
+        if verifier is None or not isinstance(verifier, SafetyLeaseVerifierProtocol):
+            raise DitlApprovalError(
+                "safety_lease_verifier_missing: verificador nativo é obrigatório para aprovação DITL."
+            )
         if not isinstance(ditl_approval_hash, str) or not ditl_approval_hash.strip():
-            raise ValueError("invalid_ditl_approval_hash: non-empty approval hash required.")
-        self.ditl_approval_hash = ditl_approval_hash.strip()
+            raise DitlApprovalError(
+                "invalid_ditl_approval_envelope: signed DITL approval envelope required."
+            )
+
+        epoch = self.epoch_id if expected_epoch_id is None else expected_epoch_id
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise DitlApprovalError("invalid_ditl_epoch_id: expected non-negative int.")
+
+        now_float = time.time() if now_unix_secs is None else float(now_unix_secs)
+        if not math.isfinite(now_float) or now_float < 0.0:
+            raise DitlApprovalError("invalid_ditl_timestamp: now_unix_secs must be finite.")
+
+        try:
+            verified_digest = verifier.verify_ditl_approval(
+                ditl_approval_hash,
+                self.token_id,
+                self.operation_id,
+                int(epoch),
+                int(now_float),
+            )
+        except Exception as exc:
+            raise DitlApprovalError(str(exc)) from exc
+
+        self.epoch_id = int(epoch)
+        self.ditl_approval_hash = verified_digest
         self.state = ProvisionalPermissionState.APPROVED
 
     def to_dict(self) -> dict[str, Any]:
@@ -305,5 +407,6 @@ class ProvisionalPermissionToken:
             "uncertainty_reason": self.uncertainty_reason,
             "ditl_approval_hash": self.ditl_approval_hash,
             "stage": int(self.stage),
+            "epoch_id": int(self.epoch_id),
             "metadata": dict(self.metadata),
         }
