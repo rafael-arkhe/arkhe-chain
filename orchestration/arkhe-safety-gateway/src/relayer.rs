@@ -27,6 +27,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[allow(dead_code)]
+const METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL: &str =
+    "arkhe_safety_gateway_relayer_estop_ipc_errors_total";
+#[allow(dead_code)]
+const METRIC_RELAYER_QUARANTINE_ERRORS_TOTAL: &str =
+    "arkhe_safety_gateway_relayer_quarantine_errors_total";
+#[allow(dead_code)]
+const METRIC_RELAYER_TICKS_TOTAL: &str = "arkhe_safety_gateway_relayer_ticks_total";
+
 /// Resultado de um ciclo do relayer de heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayerTickOutcome {
@@ -456,6 +465,106 @@ impl HeartbeatRelayer {
     pub fn with_quarantine_mesh(mut self, mesh: QuarantineMeshConfig) -> Self {
         self.quarantine_mesh = Some(mesh);
         self
+    }
+
+    #[allow(dead_code)]
+    async fn trigger_e_stop_logged(&self, reason: &str) {
+        match self.daemon.trigger_e_stop(reason).await {
+            Ok(resp) if resp.ok => {
+                tracing::warn!(
+                    reason = %reason,
+                    code = %resp.code,
+                    "E-stop acionado no arkhe-safety-daemon pelo relayer"
+                );
+            }
+            Ok(resp) => {
+                metrics::counter!(
+                    METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+                    "kind" => "daemon_rejected",
+                )
+                .increment(1);
+                tracing::error!(
+                    reason = %reason,
+                    code = %resp.code,
+                    error = ?resp.error,
+                    "arkhe-safety-daemon rejeitou trigger_e_stop do relayer"
+                );
+            }
+            Err(err) => {
+                metrics::counter!(
+                    METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+                    "kind" => "transport_error",
+                )
+                .increment(1);
+                tracing::error!(
+                    reason = %reason,
+                    error = %err,
+                    "falha de IPC ao acionar trigger_e_stop no arkhe-safety-daemon"
+                );
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    async fn broadcast_network_quarantine_logged(
+        &self,
+        reason: &str,
+        coherence_score_e6: u64,
+        threshold_e6: u64,
+    ) {
+        if let Err(err) = self
+            .broadcast_network_quarantine(reason, coherence_score_e6, threshold_e6)
+            .await
+        {
+            tracing::warn!(
+                reason = %reason,
+                error = %err,
+                "propagação de quarentena em rede falhou durante acionamento fail-closed do relayer"
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    fn record_tick_outcome(outcome: &RelayerTickOutcome) {
+        match outcome {
+            RelayerTickOutcome::Synced {
+                juno_height,
+                ttl_secs,
+            } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "synced",
+                )
+                .increment(1);
+                tracing::info!(
+                    juno_height,
+                    ttl_secs,
+                    "ciclo do relayer sincronizou heartbeat on-chain com arkhe-safety-daemon"
+                );
+            }
+            RelayerTickOutcome::HeartbeatAlreadyCurrent { juno_height } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "heartbeat_already_current",
+                )
+                .increment(1);
+                tracing::debug!(
+                    juno_height,
+                    "ciclo do relayer manteve heartbeat atual no arkhe-safety-daemon"
+                );
+            }
+            RelayerTickOutcome::EStopTriggered { reason } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "e_stop_triggered",
+                )
+                .increment(1);
+                tracing::warn!(
+                    reason = %reason,
+                    "ciclo do relayer acionou E-stop fail-closed"
+                );
+            }
+        }
     }
 
     /// Avalia um [`CoherenceReport`] assinado e propaga [`NetworkQuarantineOrder`] para todos
