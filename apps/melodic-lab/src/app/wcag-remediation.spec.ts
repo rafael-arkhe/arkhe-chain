@@ -14,13 +14,18 @@ import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { AudioSynthService } from './services/audio-synth.service';
 import { NativeDialogRef } from './shared/accessible-dialog';
 import { AccessibleSelect, AccessibleTextInput } from './shared/accessible-form-controls';
+import {
+  WCAG_TOKEN_CONTRACT,
+  expectContrastTokenClasses,
+  expectSvgAxisTokenAttrs,
+} from './testing/wcag-token-contract';
 
 describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('uses --arkhe-input-border token defaults on AccessibleTextInput and AccessibleSelect without changing public inputs', async () => {
+  it('uses canonical input-border token defaults on AccessibleTextInput and AccessibleSelect without changing public inputs', async () => {
     await TestBed.configureTestingModule({
       imports: [AccessibleTextInput, AccessibleSelect],
     }).compileComponents();
@@ -29,19 +34,17 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     textFixture.componentRef.setInput('label', 'Campo de teste');
     textFixture.detectChanges();
     const input = (textFixture.nativeElement as HTMLElement).querySelector('input');
-    expect(input?.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
-    expect(input?.className).not.toContain('border-slate-700');
+    expectContrastTokenClasses(input, { tokens: ['--arkhe-input-border'] });
 
     const selectFixture = TestBed.createComponent(AccessibleSelect);
     selectFixture.componentRef.setInput('label', 'Seleção de teste');
     selectFixture.componentRef.setInput('options', [{ value: 'a', label: 'Opção A' }]);
     selectFixture.detectChanges();
     const select = (selectFixture.nativeElement as HTMLElement).querySelector('select');
-    expect(select?.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
-    expect(select?.className).not.toContain('border-slate-700');
+    expectContrastTokenClasses(select, { tokens: ['--arkhe-input-border'] });
   });
 
-  it('removes outline-none and applies --arkhe-input-border with focus-visible outline on CustomBenchmarkModal text inputs', async () => {
+  it('renders 2 sr-only file inputs and 6 token-bordered text inputs with focus-visible outline in CustomBenchmarkModal', async () => {
     await TestBed.configureTestingModule({
       imports: [CustomBenchmarkModal],
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
@@ -50,21 +53,27 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     const fixture = TestBed.createComponent(CustomBenchmarkModal);
     fixture.detectChanges();
 
-    const allInputs = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('input'));
-    expect(allInputs.length).toBe(8);
-    const textInputs = allInputs.filter((input) => input.type !== 'file');
+    const inputs = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('input'));
+    expect(inputs.length).toBe(8);
+
+    const fileInputs = inputs.filter((input) => input.type === 'file');
+    const textInputs = inputs.filter((input) => input.type !== 'file');
+    expect(fileInputs.length).toBe(2);
     expect(textInputs.length).toBe(6);
+
+    for (const fileInput of fileInputs) {
+      expect(fileInput.classList.contains('sr-only')).toBe(true);
+    }
+
     for (const input of textInputs) {
-      expect(input.className).not.toContain('outline-none');
-      expect(input.className).not.toContain('border-slate-700');
-      expect(input.className).not.toContain('border-slate-800');
-      expect(input.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
-      expect(input.className).toContain('focus-visible:outline-2');
-      expect(input.className).toContain('focus-visible:outline-offset-2');
+      expectContrastTokenClasses(input, {
+        tokens: ['--arkhe-input-border'],
+        requiredClasses: ['focus-visible:outline-2', 'focus-visible:outline-offset-2'],
+      });
     }
   });
 
-  it('removes outline-none and applies --arkhe-input-border with focus-visible outline on YoutubeMusicExplorer search input', async () => {
+  it('removes outline-none and applies input-border token with focus-visible outline on YoutubeMusicExplorer search input', async () => {
     await TestBed.configureTestingModule({
       imports: [YoutubeMusicExplorer],
     }).compileComponents();
@@ -73,12 +82,10 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const input = (fixture.nativeElement as HTMLElement).querySelector('input');
-    expect(input).toBeTruthy();
-    expect(input!.className).not.toContain('outline-none');
-    expect(input!.className).not.toContain('border-slate-700');
-    expect(input!.className).toContain('border-[color:var(--arkhe-input-border,#71717a)]');
-    expect(input!.className).toContain('focus-visible:outline-2');
-    expect(input!.className).toContain('focus-visible:outline-offset-2');
+    expectContrastTokenClasses(input, {
+      tokens: ['--arkhe-input-border'],
+      requiredClasses: ['focus-visible:outline-2', 'focus-visible:outline-offset-2'],
+    });
   });
 
   it('exposes #codeContainer as a keyboard-focusable labeled region in ScriptViewerModal', async () => {
@@ -114,7 +121,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(jsonPre?.getAttribute('aria-label')).toBeTruthy();
   });
 
-  it('uses --arkhe-badge-accent tokens on threshold badge and native scatter buttons with inline caption in CalibrationView', async () => {
+  it('uses canonical badge accent tokens on threshold badge and native scatter buttons with inline caption in CalibrationView', async () => {
     await TestBed.configureTestingModule({
       imports: [CalibrationView],
     }).compileComponents();
@@ -123,12 +130,13 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const badge = Array.from(el.querySelectorAll('span')).find(
-      (span) =>
-        span.classList.contains('bg-[var(--arkhe-badge-accent-bg,#6d28d9)]') &&
-        span.classList.contains('text-[color:var(--arkhe-badge-accent-fg,#ffffff)]'),
-    );
-    expect(badge).toBeTruthy();
+    const badge =
+      Array.from(el.querySelectorAll('span')).find((span) =>
+        span.className.includes(WCAG_TOKEN_CONTRACT['--arkhe-badge-accent-bg'].cssVar),
+      ) ?? null;
+    expectContrastTokenClasses(badge, {
+      tokens: ['--arkhe-badge-accent-bg', '--arkhe-badge-accent-fg'],
+    });
     expect(el.querySelector('span.bg-purple-500.text-white')).toBeNull();
 
     const scatterButtons = Array.from(
@@ -194,7 +202,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(statusNode?.textContent).toContain('Inativo / Pronto');
   });
 
-  it('renders D3 axis tick labels with --arkhe-chart-tick-text and domain strokes with --arkhe-chart-axis-stroke in MelodicContourD3', async () => {
+  it('renders D3 axis tick labels and domain strokes with canonical chart contrast tokens in MelodicContourD3', async () => {
     await TestBed.configureTestingModule({
       imports: [MelodicContourD3],
     }).compileComponents();
@@ -205,18 +213,10 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const svg = (fixture.nativeElement as HTMLElement).querySelector('svg');
-    const axisGroups = Array.from(
-      svg?.querySelectorAll('g[color="var(--arkhe-chart-tick-text, #94a3b8)"]') ?? [],
-    );
-    expect(axisGroups.length).toBe(2);
-
-    for (const group of axisGroups) {
-      const domain = group.querySelector('.domain');
-      expect(domain?.getAttribute('stroke')).toBe('var(--arkhe-chart-axis-stroke, #71717a)');
-    }
+    expectSvgAxisTokenAttrs(svg, { expectedAxisCount: 2 });
   });
 
-  it('renders Target B piano roll notes with --arkhe-note-target-b contrast tokens', async () => {
+  it('renders Target B piano roll notes with canonical target-b contrast tokens', async () => {
     await TestBed.configureTestingModule({
       imports: [PianoRollView],
     }).compileComponents();
@@ -225,12 +225,16 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const targetBNotes = Array.from(el.querySelectorAll('div')).filter(
-      (node) =>
-        node.classList.contains('bg-[var(--arkhe-note-target-b-bg,#fb7185)]') &&
-        node.classList.contains('text-[color:var(--arkhe-note-target-b-fg,#09090b)]'),
+    const targetBNotes = Array.from(el.querySelectorAll('div')).filter((node) =>
+      node.className.includes(WCAG_TOKEN_CONTRACT['--arkhe-note-target-b-bg'].cssVar),
     );
     expect(targetBNotes.length).toBeGreaterThan(0);
+    for (const note of targetBNotes) {
+      expectContrastTokenClasses(note, {
+        tokens: ['--arkhe-note-target-b-bg', '--arkhe-note-target-b-fg'],
+        forbiddenClasses: ['bg-rose-500/85'],
+      });
+    }
     expect(el.querySelectorAll('.bg-rose-500\\/85').length).toBe(0);
   });
 

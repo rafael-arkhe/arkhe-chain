@@ -11,17 +11,7 @@ import { SCRIPT_VIEWER_DIALOG_TITLE_ID, ScriptViewerModal } from './components/s
 import { SmithWatermanView } from './components/smith-waterman-view';
 import { YoutubeMusicExplorer } from './components/youtube-music-explorer';
 import { NativeDialogRef, NativeDialogService } from './shared/accessible-dialog';
-
-function assertAllControlsLabeled(root: HTMLElement, expectedCount: number): void {
-  const controls = Array.from(root.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select'));
-  expect(controls.length).toBe(expectedCount);
-  for (const control of controls) {
-    expect(control.id).toBeTruthy();
-    const label = root.querySelector<HTMLLabelElement>(`label[for="${control.id}"]`);
-    expect(label, `Missing <label for="${control.id}">`).toBeTruthy();
-    expect(label?.textContent?.trim().length).toBeGreaterThan(0);
-  }
-}
+import { expectLabeledFormControls } from './testing/wcag-token-contract';
 
 describe('Melodic Lab Accessibility', () => {
   beforeAll(() => {
@@ -206,7 +196,7 @@ describe('Melodic Lab Accessibility', () => {
       await TestBed.configureTestingModule({ imports: [Header] }).compileComponents();
       const fixture = TestBed.createComponent(Header);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
 
     it('labels all 8 inputs (2 MIDI file + 6 text) in CustomBenchmarkModal', async () => {
@@ -216,35 +206,35 @@ describe('Melodic Lab Accessibility', () => {
       }).compileComponents();
       const fixture = TestBed.createComponent(CustomBenchmarkModal);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 8);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 8);
     });
 
     it('labels all 4 parameter sliders in SmithWatermanView', async () => {
       await TestBed.configureTestingModule({ imports: [SmithWatermanView] }).compileComponents();
       const fixture = TestBed.createComponent(SmithWatermanView);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 4);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 4);
     });
 
-    it('labels both calibration sliders and companion benchmark select in CalibrationView', async () => {
+    it('labels both calibration sliders and benchmark select in CalibrationView', async () => {
       await TestBed.configureTestingModule({ imports: [CalibrationView] }).compileComponents();
       const fixture = TestBed.createComponent(CalibrationView);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 3);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 3);
     });
 
     it('labels tempo slider in AudioPlayerBar', async () => {
       await TestBed.configureTestingModule({ imports: [AudioPlayerBar] }).compileComponents();
       const fixture = TestBed.createComponent(AudioPlayerBar);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
 
     it('labels search input in YoutubeMusicExplorer', async () => {
       await TestBed.configureTestingModule({ imports: [YoutubeMusicExplorer] }).compileComponents();
       const fixture = TestBed.createComponent(YoutubeMusicExplorer);
       fixture.detectChanges();
-      assertAllControlsLabeled(fixture.nativeElement as HTMLElement, 1);
+      expectLabeledFormControls(fixture.nativeElement as HTMLElement, 1);
     });
   });
 
