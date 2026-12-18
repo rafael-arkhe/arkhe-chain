@@ -41,6 +41,11 @@ pub use arkhe_gate::{
 };
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_safety_mcu::SafetyMcuController;
+pub use arkhe_safety_mcu::{
+    ActuatorTopology, BrakeState, DualChannelAdmitReceipt, DualChannelTorqueSample,
+    SafetyLayerDecision, SafetyLayerViolation, TorqueChannelKind, TorqueChannelReading,
+    DEFAULT_MAX_TORQUE_DIVERGENCE_NM, MAX_SAMPLE_AGE_US,
+};
 use arkhe_safety_mcu::{
     compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_key,
     CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
@@ -129,6 +134,14 @@ pub struct ActionProposal {
     pub payload: Vec<u8>,
 }
 
+/// Snapshot físico de canal duplo (ADR-001) e estado do freio SBC fornecido pelo integrador.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualChannelTelemetrySnapshot {
+    pub brake_state: BrakeState,
+    pub torque_samples: [DualChannelTorqueSample; MCU_DOF_COUNT],
+    pub sample_now_us: u64,
+}
+
 /// Comando validado e limitado pela `SafetyPlane` pré-token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SafeActuatorCommand {
@@ -145,6 +158,7 @@ pub struct SafeActuatorCommand {
     pub applied_position_rad: f64,
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
+    pub dual_channel_admit_receipt: Option<DualChannelAdmitReceipt>,
     pub payload: Vec<u8>,
 }
 
@@ -301,7 +315,8 @@ pub trait McuTransport: Send + Sync {
     ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
         Ok(None)
     }
-    /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
+    /// Executa ciclo rápido de 33 DOF sob sessão autenticada com verificação ADR-001 (`Ok(None)` usa fallback completo).
+    #[allow(clippy::too_many_arguments)]
     fn execute_fast_actuation_cycle(
         &self,
         _session_id: u64,
@@ -309,17 +324,37 @@ pub trait McuTransport: Send + Sync {
         _intent_digest: [u8; 32],
         _request_mac: &[u8; 32],
         _requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        _brake_state: BrakeState,
+        _torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        _sample_now_us: u64,
         _now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         Ok(None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError>;
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    >;
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -2489,6 +2524,7 @@ pub struct ExecutionReceipt {
     pub clamped: bool,
     pub watchdog_stage: WatchdogStage,
     pub safety_evaluated_before_token: bool,
+    pub dual_channel_admit_receipt: Option<DualChannelAdmitReceipt>,
     pub actuator_response: Vec<u8>,
 }
 

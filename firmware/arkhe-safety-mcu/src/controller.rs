@@ -493,6 +493,7 @@ impl<
         ) {
                 Ok(receipt) => receipt,
                 Err(violation) => {
+                    self.active_session = None;
                     zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
                     self.contactor.set_contactor_energized(false);
                     let intent_digest = intent_frame.map(|f| f.intent_digest).unwrap_or([0u8; 32]);
@@ -685,6 +686,56 @@ impl<
         };
         receipt.sign_in_place(&self.mcu_signing_key);
         Ok((session_id, receipt))
+    }
+
+    /// Executa a verificação fail-closed de canal duplo (`SafetyLayer::verify_dual_channel`, ADR-001)
+    /// para todas as 33 juntas antes de emitir `ADMIT` e rodar o ciclo rápido autenticado de 33 DOF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_dual_channel_and_execute_33dof_fast_cycle(
+        &mut self,
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; DOF_COUNT],
+        sample_now_us: u64,
+        session_id: u64,
+        seq: u64,
+        intent_digest: [u8; 32],
+        request_mac: &[u8; 32],
+        requested_joints: &[JointActuationCommand; DOF_COUNT],
+        clamped_out: &mut [ClampedJointCommand; DOF_COUNT],
+    ) -> Result<(CycleOutcome, DualChannelAdmitReceipt), McuCommandError> {
+        let estop_state = self.contactor.read_estop_input();
+        let admit_receipt = match self.safety_layer.verify_dual_channel(
+            brake_state,
+            estop_state,
+            torque_samples,
+            sample_now_us,
+        ) {
+            Ok(receipt) => receipt,
+            Err(violation) => {
+                self.active_session = None;
+                zero_clamped_outputs(clamped_out, WatchdogStage::DeEnergized);
+                self.contactor.set_contactor_energized(false);
+                self.emit_signed_event(
+                    ContainmentEventKind::EStopTripped,
+                    0xFF,
+                    0xD001,
+                    0,
+                    0,
+                    intent_digest,
+                );
+                return Err(McuCommandError::DualChannelTorqueRejected(violation));
+            }
+        };
+
+        let outcome = self.execute_33dof_fast_cycle(
+            session_id,
+            seq,
+            intent_digest,
+            request_mac,
+            requested_joints,
+            clamped_out,
+        )?;
+        Ok((outcome, admit_receipt))
     }
 
     /// Executa um ciclo rápido de 33 DOF sob sessão autenticada previamente ancorada em Ed25519.

@@ -10,8 +10,10 @@
 use crate::authorized_action_executor::{McuSafetyPlaneClient, McuTransport, McuTransportError};
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, SafetyMcuController,
+    ActuatorTopology, BrakeState, CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand,
+    CycleOutcome, DualChannelAdmitReceipt, DualChannelTorqueSample, EtherCatMailboxReceipt,
+    HardwareEStopState, JointActuationCommand, McuCommandError, ProceedToken, SafetyLayerDecision,
+    SafetyLayerViolation, SafetyMcuController, TorqueChannelKind, TorqueChannelReading,
     DOF_COUNT as MCU_DOF_COUNT, REJECTED_AUTHORITY_VIOLATION, REJECTED_HARDWARE_ESTOP,
     REJECTED_WATCHDOG_DE_ENERGIZED,
 };
@@ -266,6 +268,366 @@ fn stage_from_u8(raw: u8) -> Result<WatchdogStage, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireBrakeState {
+    Released,
+    Engaged,
+    Faulted,
+}
+
+impl From<BrakeState> for WireBrakeState {
+    fn from(v: BrakeState) -> Self {
+        match v {
+            BrakeState::Released => Self::Released,
+            BrakeState::Engaged => Self::Engaged,
+            BrakeState::Faulted => Self::Faulted,
+        }
+    }
+}
+
+impl From<WireBrakeState> for BrakeState {
+    fn from(v: WireBrakeState) -> Self {
+        match v {
+            WireBrakeState::Released => Self::Released,
+            WireBrakeState::Engaged => Self::Engaged,
+            WireBrakeState::Faulted => Self::Faulted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireHardwareEStopState {
+    Released,
+    Tripped,
+}
+
+impl From<HardwareEStopState> for WireHardwareEStopState {
+    fn from(v: HardwareEStopState) -> Self {
+        match v {
+            HardwareEStopState::Released => Self::Released,
+            HardwareEStopState::Tripped => Self::Tripped,
+        }
+    }
+}
+
+impl From<WireHardwareEStopState> for HardwareEStopState {
+    fn from(v: WireHardwareEStopState) -> Self {
+        match v {
+            WireHardwareEStopState::Released => Self::Released,
+            WireHardwareEStopState::Tripped => Self::Tripped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireActuatorTopology {
+    Qdd,
+    Sea,
+}
+
+impl From<ActuatorTopology> for WireActuatorTopology {
+    fn from(v: ActuatorTopology) -> Self {
+        match v {
+            ActuatorTopology::Qdd => Self::Qdd,
+            ActuatorTopology::Sea => Self::Sea,
+        }
+    }
+}
+
+impl From<WireActuatorTopology> for ActuatorTopology {
+    fn from(v: WireActuatorTopology) -> Self {
+        match v {
+            WireActuatorTopology::Qdd => Self::Qdd,
+            WireActuatorTopology::Sea => Self::Sea,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireTorqueChannelKind {
+    MotorCurrent,
+    JointTorqueStrainGauge,
+    SpringDeflection,
+    PositionEncoder,
+    JointStrainGauge,
+    PositionEncoderOnly,
+}
+
+impl From<TorqueChannelKind> for WireTorqueChannelKind {
+    fn from(v: TorqueChannelKind) -> Self {
+        match v {
+            TorqueChannelKind::MotorCurrent => Self::MotorCurrent,
+            TorqueChannelKind::JointTorqueStrainGauge => Self::JointTorqueStrainGauge,
+            TorqueChannelKind::SpringDeflection => Self::SpringDeflection,
+            TorqueChannelKind::PositionEncoder => Self::PositionEncoder,
+            TorqueChannelKind::JointStrainGauge => Self::JointStrainGauge,
+            TorqueChannelKind::PositionEncoderOnly => Self::PositionEncoderOnly,
+        }
+    }
+}
+
+impl From<WireTorqueChannelKind> for TorqueChannelKind {
+    fn from(v: WireTorqueChannelKind) -> Self {
+        match v {
+            WireTorqueChannelKind::MotorCurrent => Self::MotorCurrent,
+            WireTorqueChannelKind::JointTorqueStrainGauge => Self::JointTorqueStrainGauge,
+            WireTorqueChannelKind::SpringDeflection => Self::SpringDeflection,
+            WireTorqueChannelKind::PositionEncoder => Self::PositionEncoder,
+            WireTorqueChannelKind::JointStrainGauge => Self::JointStrainGauge,
+            WireTorqueChannelKind::PositionEncoderOnly => Self::PositionEncoderOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct WireTorqueChannelReading {
+    kind: WireTorqueChannelKind,
+    torque_nm: f64,
+    raw_adc_counts: i32,
+    valid: bool,
+}
+
+impl From<TorqueChannelReading> for WireTorqueChannelReading {
+    fn from(r: TorqueChannelReading) -> Self {
+        Self {
+            kind: WireTorqueChannelKind::from(r.kind),
+            torque_nm: r.torque_nm,
+            raw_adc_counts: r.raw_adc_counts,
+            valid: r.valid,
+        }
+    }
+}
+
+impl From<WireTorqueChannelReading> for TorqueChannelReading {
+    fn from(r: WireTorqueChannelReading) -> Self {
+        Self {
+            kind: TorqueChannelKind::from(r.kind),
+            torque_nm: r.torque_nm,
+            raw_adc_counts: r.raw_adc_counts,
+            valid: r.valid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct WireDualChannelTorqueSample {
+    joint_index: u8,
+    topology: WireActuatorTopology,
+    primary: WireTorqueChannelReading,
+    secondary: WireTorqueChannelReading,
+    sampled_at_us: u64,
+}
+
+impl From<DualChannelTorqueSample> for WireDualChannelTorqueSample {
+    fn from(s: DualChannelTorqueSample) -> Self {
+        Self {
+            joint_index: s.joint_index,
+            topology: WireActuatorTopology::from(s.topology),
+            primary: WireTorqueChannelReading::from(s.primary),
+            secondary: WireTorqueChannelReading::from(s.secondary),
+            sampled_at_us: s.sampled_at_us,
+        }
+    }
+}
+
+impl From<WireDualChannelTorqueSample> for DualChannelTorqueSample {
+    fn from(s: WireDualChannelTorqueSample) -> Self {
+        Self {
+            joint_index: s.joint_index,
+            topology: ActuatorTopology::from(s.topology),
+            primary: TorqueChannelReading::from(s.primary),
+            secondary: TorqueChannelReading::from(s.secondary),
+            sampled_at_us: s.sampled_at_us,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct WireDualChannelAdmitReceipt {
+    decision: u8,
+    receipt_hash: [u8; 32],
+    verified_joints: usize,
+    max_divergence_nm: f64,
+    max_sample_age_us: u64,
+    verified_at_us: u64,
+}
+
+impl From<DualChannelAdmitReceipt> for WireDualChannelAdmitReceipt {
+    fn from(r: DualChannelAdmitReceipt) -> Self {
+        Self {
+            decision: r.decision as u8,
+            receipt_hash: r.receipt_hash,
+            verified_joints: r.verified_joints,
+            max_divergence_nm: r.max_divergence_nm,
+            max_sample_age_us: r.max_sample_age_us,
+            verified_at_us: r.verified_at_us,
+        }
+    }
+}
+
+impl TryFrom<WireDualChannelAdmitReceipt> for DualChannelAdmitReceipt {
+    type Error = String;
+    fn try_from(r: WireDualChannelAdmitReceipt) -> Result<Self, Self::Error> {
+        let decision = match r.decision {
+            1 => SafetyLayerDecision::Admit,
+            other => {
+                return Err(format!(
+                    "SafetyLayerDecision inválido no wire ADR-001: {other}"
+                ))
+            }
+        };
+        if r.verified_joints != MCU_DOF_COUNT {
+            return Err(format!(
+                "quantidade inválida de juntas verificadas no recibo ADR-001: esperado {MCU_DOF_COUNT}, obtido {}",
+                r.verified_joints
+            ));
+        }
+        Ok(Self {
+            decision,
+            receipt_hash: r.receipt_hash,
+            verified_joints: r.verified_joints,
+            max_divergence_nm: r.max_divergence_nm,
+            max_sample_age_us: r.max_sample_age_us,
+            verified_at_us: r.verified_at_us,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum WireSafetyLayerViolation {
+    BrakeOrEStopBlocked {
+        estop: WireHardwareEStopState,
+        brake: WireBrakeState,
+    },
+    PrimaryChannelInvalid {
+        joint_index: u8,
+        kind: WireTorqueChannelKind,
+    },
+    SecondaryChannelInvalid {
+        joint_index: u8,
+        kind: WireTorqueChannelKind,
+    },
+    CrossCheckDivergence {
+        joint_index: u8,
+        divergence_nm_bits: u64,
+        tolerance_nm_bits: u64,
+    },
+    TorqueLimitExceeded {
+        joint_index: u8,
+        measured_nm_bits: u64,
+        max_torque_nm_bits: u64,
+    },
+    ToctouStaleSample {
+        joint_index: u8,
+        age_us: u64,
+        max_age_us: u64,
+    },
+}
+
+impl From<SafetyLayerViolation> for WireSafetyLayerViolation {
+    fn from(v: SafetyLayerViolation) -> Self {
+        match v {
+            SafetyLayerViolation::BrakeOrEStopBlocked { estop, brake } => {
+                Self::BrakeOrEStopBlocked {
+                    estop: WireHardwareEStopState::from(estop),
+                    brake: WireBrakeState::from(brake),
+                }
+            }
+            SafetyLayerViolation::PrimaryChannelInvalid { joint_index, kind } => {
+                Self::PrimaryChannelInvalid {
+                    joint_index,
+                    kind: WireTorqueChannelKind::from(kind),
+                }
+            }
+            SafetyLayerViolation::SecondaryChannelInvalid { joint_index, kind } => {
+                Self::SecondaryChannelInvalid {
+                    joint_index,
+                    kind: WireTorqueChannelKind::from(kind),
+                }
+            }
+            SafetyLayerViolation::CrossCheckDivergence {
+                joint_index,
+                divergence_nm,
+                tolerance_nm,
+            } => Self::CrossCheckDivergence {
+                joint_index,
+                divergence_nm_bits: divergence_nm.to_bits(),
+                tolerance_nm_bits: tolerance_nm.to_bits(),
+            },
+            SafetyLayerViolation::TorqueLimitExceeded {
+                joint_index,
+                measured_nm,
+                max_torque_nm,
+            } => Self::TorqueLimitExceeded {
+                joint_index,
+                measured_nm_bits: measured_nm.to_bits(),
+                max_torque_nm_bits: max_torque_nm.to_bits(),
+            },
+            SafetyLayerViolation::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            } => Self::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            },
+        }
+    }
+}
+
+impl From<WireSafetyLayerViolation> for SafetyLayerViolation {
+    fn from(v: WireSafetyLayerViolation) -> Self {
+        match v {
+            WireSafetyLayerViolation::BrakeOrEStopBlocked { estop, brake } => {
+                Self::BrakeOrEStopBlocked {
+                    estop: HardwareEStopState::from(estop),
+                    brake: BrakeState::from(brake),
+                }
+            }
+            WireSafetyLayerViolation::PrimaryChannelInvalid { joint_index, kind } => {
+                Self::PrimaryChannelInvalid {
+                    joint_index,
+                    kind: TorqueChannelKind::from(kind),
+                }
+            }
+            WireSafetyLayerViolation::SecondaryChannelInvalid { joint_index, kind } => {
+                Self::SecondaryChannelInvalid {
+                    joint_index,
+                    kind: TorqueChannelKind::from(kind),
+                }
+            }
+            WireSafetyLayerViolation::CrossCheckDivergence {
+                joint_index,
+                divergence_nm_bits,
+                tolerance_nm_bits,
+            } => Self::CrossCheckDivergence {
+                joint_index,
+                divergence_nm: f64::from_bits(divergence_nm_bits),
+                tolerance_nm: f64::from_bits(tolerance_nm_bits),
+            },
+            WireSafetyLayerViolation::TorqueLimitExceeded {
+                joint_index,
+                measured_nm_bits,
+                max_torque_nm_bits,
+            } => Self::TorqueLimitExceeded {
+                joint_index,
+                measured_nm: f64::from_bits(measured_nm_bits),
+                max_torque_nm: f64::from_bits(max_torque_nm_bits),
+            },
+            WireSafetyLayerViolation::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            } => Self::ToctouStaleSample {
+                joint_index,
+                age_us,
+                max_age_us,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum WireMcuError {
     AuthorityViolation,
@@ -273,6 +635,7 @@ enum WireMcuError {
     WatchdogDeEnergized,
     InvalidProceedToken,
     NonFiniteCommand,
+    DualChannelTorqueRejected(WireSafetyLayerViolation),
     BusError(String),
 }
 
@@ -285,7 +648,7 @@ impl From<McuCommandError> for WireMcuError {
             McuCommandError::InvalidProceedToken => Self::InvalidProceedToken,
             McuCommandError::NonFiniteCommand => Self::NonFiniteCommand,
             McuCommandError::DualChannelTorqueRejected(v) => {
-                Self::BusError(format!("dual-channel torque rejected: {}", v.code()))
+                Self::DualChannelTorqueRejected(WireSafetyLayerViolation::from(v))
             }
         }
     }
@@ -309,6 +672,9 @@ impl From<WireMcuError> for McuTransportError {
             WireMcuError::NonFiniteCommand => {
                 McuTransportError::McuRejected(McuCommandError::NonFiniteCommand)
             }
+            WireMcuError::DualChannelTorqueRejected(v) => McuTransportError::McuRejected(
+                McuCommandError::DualChannelTorqueRejected(SafetyLayerViolation::from(v)),
+            ),
             WireMcuError::BusError(msg) => McuTransportError::BusError(msg),
         }
     }
@@ -337,6 +703,9 @@ enum McuRpcRequest {
     ExecuteActuationCycle {
         frame: WireCanFdIntentFrame,
         requested: Vec<WireJointCommand>,
+        brake_state: WireBrakeState,
+        torque_samples: Vec<WireDualChannelTorqueSample>,
+        sample_now_us: u64,
         now_ns: i64,
     },
     ExecuteFastActuationCycle {
@@ -345,6 +714,9 @@ enum McuRpcRequest {
         intent_digest: [u8; 32],
         request_mac: [u8; 32],
         requested: Vec<WireJointCommand>,
+        brake_state: WireBrakeState,
+        torque_samples: Vec<WireDualChannelTorqueSample>,
+        sample_now_us: u64,
         now_ns: i64,
     },
 }
@@ -363,6 +735,7 @@ enum McuRpcResponse {
     ActuationCycle {
         outcome: WireCycleOutcome,
         clamped: Vec<WireClampedJoint>,
+        admit_receipt: WireDualChannelAdmitReceipt,
     },
     Err(WireMcuError),
 }
