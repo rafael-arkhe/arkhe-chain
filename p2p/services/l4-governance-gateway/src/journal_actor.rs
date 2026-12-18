@@ -1,4 +1,5 @@
 use crate::replay_store::{PersistentReplayStore, ReplayError};
+use arkhe_governance_journal::SlhDsaContingencyEntry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -57,6 +58,31 @@ pub struct RecordGatewayEventRequest {
     pub recorded_at: u64,
 }
 
+/// Parâmetros de verificação FIPS 205 e registro atômico de envelope de contingência SLH-DSA.
+#[derive(Debug, Clone)]
+pub struct RecordSlhDsaContingencyRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub payload: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub fips205_context: Vec<u8>,
+    pub quorum_root_commitment: [u8; 32],
+    pub recorded_at: u64,
+}
+
+/// Parâmetros de registro atômico de rotação emergencial constitucional SLH-DSA (I-WG-06).
+#[derive(Debug, Clone)]
+pub struct RecordSlhDsaEmergencyRotationRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub slh_dsa_quorum_root: String,
+    pub new_validator_set_hash: String,
+    pub recorded_at: u64,
+    pub issuer: String,
+}
+
 /// Comandos aceitos pelo ator escritor único [`ReplayJournalActor`].
 pub enum ReplayJournalCommand {
     /// Verifica invariantes de repetição e persiste o evento atomicamente no SQLite WAL,
@@ -64,6 +90,17 @@ pub enum ReplayJournalCommand {
     RecordGatewayEvent {
         request: RecordGatewayEventRequest,
         reply: ReplySender<Result<usize, ReplayError>>,
+    },
+    /// Verifica assinatura FIPS 205 SLH-DSA-SHA2-128s e persiste o envelope de contingência
+    /// atomicamente no SQLite WAL.
+    VerifyAndRecordSlhDsaContingency {
+        request: RecordSlhDsaContingencyRequest,
+        reply: ReplySender<Result<SlhDsaContingencyEntry, ReplayError>>,
+    },
+    /// Persiste atomicamente um evento de rotação emergencial constitucional SLH-DSA no SQLite WAL.
+    RecordSlhDsaEmergencyRotation {
+        request: RecordSlhDsaEmergencyRotationRequest,
+        reply: ReplySender<Result<(), ReplayError>>,
     },
     /// Executa uma verificação de integridade (`health_check`) no SQLite WAL.
     HealthCheck {
@@ -140,6 +177,45 @@ impl ReplayJournalActor {
                     }
                     reply.send(result);
                 }
+                ReplayJournalCommand::VerifyAndRecordSlhDsaContingency { request, reply } => {
+                    let result = self.store.verify_and_record_slh_dsa_contingency_envelope(
+                        &request.chain_id,
+                        request.rotation_epoch,
+                        &request.payload,
+                        &request.public_key,
+                        &request.signature,
+                        &request.fips205_context,
+                        request.quorum_root_commitment,
+                        request.recorded_at,
+                    );
+                    match &result {
+                        Ok(_) => self.healthy.store(true, Ordering::Release),
+                        Err(ReplayError::Persistence(_)) => {
+                            self.healthy.store(false, Ordering::Release);
+                        }
+                        Err(_) => {}
+                    }
+                    reply.send(result);
+                }
+                ReplayJournalCommand::RecordSlhDsaEmergencyRotation { request, reply } => {
+                    let result = self.store.record_slh_dsa_emergency_rotation(
+                        &request.chain_id,
+                        request.rotation_epoch,
+                        &request.envelope_hash,
+                        &request.slh_dsa_quorum_root,
+                        &request.new_validator_set_hash,
+                        request.recorded_at,
+                        &request.issuer,
+                    );
+                    match &result {
+                        Ok(_) => self.healthy.store(true, Ordering::Release),
+                        Err(ReplayError::Persistence(_)) => {
+                            self.healthy.store(false, Ordering::Release);
+                        }
+                        Err(_) => {}
+                    }
+                    reply.send(result);
+                }
                 ReplayJournalCommand::HealthCheck { reply } => {
                     let result = self.store.health_check();
                     self.healthy.store(result.is_ok(), Ordering::Release);
@@ -202,6 +278,95 @@ impl ReplayJournalHandle {
 
         match reply_rx.await {
             Ok(Ok(count)) => Ok(count),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Verifica e persiste atomicamente um envelope de contingência SLH-DSA-SHA2-128s
+    /// de forma assíncrona através do ator escritor único.
+    pub async fn verify_and_record_slh_dsa_contingency(
+        &self,
+        request: RecordSlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyEntry, JournalActorError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(JournalActorError::ActorUnavailable)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingency {
+            request,
+            reply: ReplySender::Async(reply_tx),
+        };
+        tx.send_timeout(cmd, self.backpressure_timeout)
+            .await
+            .map_err(map_send_timeout_err)?;
+
+        match reply_rx.await {
+            Ok(Ok(entry)) => Ok(entry),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Persiste atomicamente uma rotação emergencial constitucional SLH-DSA de forma assíncrona.
+    pub async fn record_slh_dsa_emergency_rotation(
+        &self,
+        request: RecordSlhDsaEmergencyRotationRequest,
+    ) -> Result<(), JournalActorError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(JournalActorError::ActorUnavailable)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = ReplayJournalCommand::RecordSlhDsaEmergencyRotation {
+            request,
+            reply: ReplySender::Async(reply_tx),
+        };
+        tx.send_timeout(cmd, self.backpressure_timeout)
+            .await
+            .map_err(map_send_timeout_err)?;
+
+        match reply_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Variante síncrona de [`Self::verify_and_record_slh_dsa_contingency`].
+    pub fn verify_and_record_slh_dsa_contingency_blocking(
+        &self,
+        request: RecordSlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyEntry, JournalActorError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingency {
+            request,
+            reply: ReplySender::Sync(reply_tx),
+        };
+        self.send_with_deadline_blocking(cmd)?;
+
+        match reply_rx.recv() {
+            Ok(Ok(entry)) => Ok(entry),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Variante síncrona de [`Self::record_slh_dsa_emergency_rotation`].
+    pub fn record_slh_dsa_emergency_rotation_blocking(
+        &self,
+        request: RecordSlhDsaEmergencyRotationRequest,
+    ) -> Result<(), JournalActorError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let cmd = ReplayJournalCommand::RecordSlhDsaEmergencyRotation {
+            request,
+            reply: ReplySender::Sync(reply_tx),
+        };
+        self.send_with_deadline_blocking(cmd)?;
+
+        match reply_rx.recv() {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
             Err(_) => Err(JournalActorError::ActorUnavailable),
         }

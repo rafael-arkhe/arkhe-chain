@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IZkVerifier} from "./IZkVerifier.sol";
+import {IProofSchemeVerifier} from "@agievm/IProofSchemeVerifier.sol";
 
 /**
  * @title Governance
@@ -79,13 +80,17 @@ contract Governance {
     uint256 public constant QUORUM_NUMERATOR = 2;
     uint256 public constant QUORUM_DENOMINATOR = 3;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
+    bytes32 public constant SLH_DSA_PROOF_SCHEME_ID = keccak256("PROOF_SCHEME_PQ_STARK_HASH");
+    bytes32 public constant PROOF_APPROVED = keccak256("APPROVED");
 
     IZkVerifier public immutable verifier;
     bytes32 public bftProgramVKey;
 
+    IProofSchemeVerifier public slhDsaVerifier;
     bytes32 public slhDsaQuorumRoot;
     bytes32 public slhDsaEmergencyProgramVKey;
     bool public slhDsaStarkVerificationEnabled;
+    bytes32 public pendingEmergencyRotationProposalId;
 
     bytes32 public validatorSetHash;
     uint64 public epoch;
@@ -120,12 +125,14 @@ contract Governance {
     error ExecutionFailed();
     error OnlySelf();
     error SlhDsaEmergencyVerificationDisabled();
+    error InvalidSlhDsaVerifier();
     error InvalidSlhDsaQuorumRoot();
     error SlhDsaQuorumRootMismatch();
     error InvalidEmergencyProposalKind();
     error EmergencyEnvelopeAlreadyConsumed();
     error EmergencyRotationEpochAlreadyConsumed();
     error EmergencyValidatorSetMismatch();
+    error EmergencyRotationPendingTimelock();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -154,6 +161,7 @@ contract Governance {
     event BftProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
     event TimelockDelayUpdated(uint256 previousDelay, uint256 newDelay);
     event SlhDsaEmergencyFallbackConfigured(
+        address indexed slhDsaVerifier,
         bytes32 slhDsaQuorumRoot,
         bytes32 slhDsaEmergencyProgramVKey,
         bool starkVerificationEnabled
@@ -545,22 +553,28 @@ contract Governance {
     }
 
     /**
-     * @notice Configures the SLH-DSA emergency quorum root, STARK verification key, and activation flag
-     *         via timelocked self-governance. Remains disabled by default until PQ-STARK soundness audit completes.
+     * @notice Configura o verificador plugável `IProofSchemeVerifier`, a raiz de quórum SLH-DSA,
+     *         a chave de programa STARK e a flag de ativação via autogovernança com timelock (`onlySelf`).
+     *         Permanece desabilitado por padrão (fail-closed) até que um verificador PQ-STARK auditado
+     *         para SLH-DSA-SHA2-128s seja implantado.
      */
     function configureSlhDsaEmergencyFallback(
+        IProofSchemeVerifier newSlhDsaVerifier,
         bytes32 newQuorumRoot,
         bytes32 newProgramVKey,
         bool enableStarkVerification
     ) external onlySelf {
         if (enableStarkVerification) {
+            if (address(newSlhDsaVerifier) == address(0)) revert InvalidSlhDsaVerifier();
             if (newQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
             if (newProgramVKey == bytes32(0)) revert InvalidVKey();
         }
+        slhDsaVerifier = newSlhDsaVerifier;
         slhDsaQuorumRoot = newQuorumRoot;
         slhDsaEmergencyProgramVKey = newProgramVKey;
         slhDsaStarkVerificationEnabled = enableStarkVerification;
         emit SlhDsaEmergencyFallbackConfigured(
+            address(newSlhDsaVerifier),
             newQuorumRoot,
             newProgramVKey,
             enableStarkVerification

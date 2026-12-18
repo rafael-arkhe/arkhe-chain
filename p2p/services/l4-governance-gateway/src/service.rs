@@ -10,6 +10,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
+use arkhe_governance_journal::SlhDsaContingencyEntry;
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use k256::schnorr::{
     signature::hazmat::{PrehashSigner, PrehashVerifier},
@@ -321,6 +322,43 @@ pub struct IngestRsiResponse {
     pub delta_bundle_digest: String,
     pub bundle_header_digest: String,
     pub nostr_event_id: String,
+}
+
+/// Requisição autenticada de contingência constitucional SLH-DSA-SHA2-128s (Fase 1 de I-WG-06).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlhDsaContingencyRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub payload_hex: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+    pub fips205_context: String,
+    pub quorum_root_commitment_hex: String,
+    #[serde(default)]
+    pub new_validator_set_hash: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub recorded_at: Option<u64>,
+}
+
+/// Resposta da verificação FIPS 205 e persistência WAL de contingência SLH-DSA-SHA2-128s.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlhDsaContingencyResponse {
+    pub entry: SlhDsaContingencyEntry,
+    pub emergency_rotation_recorded: bool,
+}
+
+/// Requisição explícita de registro de rotação emergencial constitucional SLH-DSA (I-WG-06).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlhDsaEmergencyRotationRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub slh_dsa_quorum_root: String,
+    pub new_validator_set_hash: String,
+    pub recorded_at: u64,
+    pub issuer: String,
 }
 
 struct VerifiedIngestStage {

@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
 import {Governance} from "../Governance.sol";
+import {IProofSchemeVerifier} from "@agievm/IProofSchemeVerifier.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
 
 contract TargetMock {
@@ -261,13 +262,14 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function _configureSlhDsaFallbackViaGovernance(
+        IProofSchemeVerifier slhVerifier,
         bytes32 quorumRoot,
         bytes32 slhDsaVKey,
         bool enableStark
     ) internal {
         bytes memory cfgCallData = abi.encodeCall(
             Governance.configureSlhDsaEmergencyFallback,
-            (quorumRoot, slhDsaVKey, enableStark)
+            (slhVerifier, quorumRoot, slhDsaVKey, enableStark)
         );
         bytes32 cfgId = governance.createActionProposal(
             keccak256("configure-slh-dsa-emergency-fallback"),
@@ -356,7 +358,12 @@ contract GovernanceTest is ZkTestHelper {
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proof);
 
         // Ativa o fallback constitucional via proposta com timelock.
-        _configureSlhDsaFallbackViaGovernance(slhDsaQuorumRoot, slhDsaVKey, true);
+        _configureSlhDsaFallbackViaGovernance(
+            IProofSchemeVerifier(address(0x514D5A)),
+            slhDsaQuorumRoot,
+            slhDsaVKey,
+            true
+        );
 
         // Rejeita prova forjada ou quorumRoot divergente.
         bytes memory forgedProof = _makeGroth16Proof(_vkey("wrong-slh-vkey"), pv);
