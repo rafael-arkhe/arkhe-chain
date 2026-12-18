@@ -82,6 +82,9 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     /// @notice Wormhole chain ID for Solana (chain 1).
     uint16 public constant SOLANA_WORMHOLE_CHAIN_ID = 1;
 
+    /// @notice Maximum decimal precision preserved by Wormhole NTT TrimmedAmount.
+    uint8 public constant NTT_TRIMMED_DECIMALS = 8;
+
     /// @notice Domain-separated tag identifying the canonical binary ARKHE_NTT_PAYLOAD_V1 format.
     bytes32 public constant ARKHE_NTT_PAYLOAD_V1_TAG = keccak256("ARKHE_NTT_PAYLOAD_V1");
 
@@ -166,9 +169,11 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     IWormholeCore public wormhole;
     IWormholeTransceiver public wormholeTransceiver;
     NttMode public nttMode;
+    uint16 public localWormholeChainId;
 
     mapping(uint16 => bool) public allowedChains;
     mapping(uint16 => bytes32) public trustedEmitters;
+    mapping(uint16 => bytes32) public trustedSourceTokens;
     mapping(address => mapping(bytes32 => bool)) public usedClientNonces;
     mapping(bytes32 => OutboundTransfer) public outboundTransfers;
 
@@ -193,6 +198,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error TokenDeliveryFailed(address recipient, uint256 expected, uint256 actual);
     error TransferAlreadyQueued(bytes32 nttManagerMessageDigest);
     error QueuedSettlementNotFound(bytes32 nttManagerMessageDigest);
+    error ValueRefundFailed(address recipient, uint256 amount);
+    error InvalidWormholeChainId(uint16 chainId);
 
     event RoyaltyTokensBridged(
         bytes32 indexed transferId,
@@ -229,6 +236,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     );
 
     event TrustedEmitterUpdated(uint16 indexed chainId, bytes32 emitterAddress);
+    event TrustedSourceTokenUpdated(uint16 indexed chainId, bytes32 sourceToken);
+    event LocalWormholeChainIdUpdated(uint16 previousChainId, uint16 newChainId);
     event ChainAllowedUpdated(uint16 indexed chainId, bool allowed);
     event NttModeUpdated(NttMode previousMode, NttMode newMode);
     event WormholeTransceiverUpdated(address indexed previousTransceiver, address indexed newTransceiver);
@@ -792,6 +801,18 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     function setTrustedEmitter(uint16 chainId, bytes32 emitterAddress) external onlyRole(GOVERNANCE_ROLE) {
         trustedEmitters[chainId] = emitterAddress;
         emit TrustedEmitterUpdated(chainId, emitterAddress);
+    }
+
+    function setTrustedSourceToken(uint16 chainId, bytes32 sourceToken) external onlyRole(GOVERNANCE_ROLE) {
+        trustedSourceTokens[chainId] = sourceToken;
+        emit TrustedSourceTokenUpdated(chainId, sourceToken);
+    }
+
+    function setLocalWormholeChainId(uint16 newChainId) external onlyRole(GOVERNANCE_ROLE) {
+        if (newChainId == 0) revert InvalidWormholeChainId(newChainId);
+        uint16 previous = localWormholeChainId;
+        localWormholeChainId = newChainId;
+        emit LocalWormholeChainIdUpdated(previous, newChainId);
     }
 
     function setChainAllowed(uint16 chainId, bool allowed) external onlyRole(GOVERNANCE_ROLE) {
