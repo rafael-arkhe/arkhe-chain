@@ -9,7 +9,7 @@
 
 use crate::{
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::verify_bearer_token,
+    http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -25,7 +25,6 @@ use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentG
 use arkhe_l10n::Locale;
 use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
 use arkhe_metacognition::{
-    assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
     CalibrationSnapshotContext,
 };
@@ -629,8 +628,7 @@ where
         let scenario_bytes = serde_json::to_vec(&request.scenario).map_err(|e| {
             CognitiveOrchestrationError::InvalidInput(format!("cenário causal inválido: {e}"))
         })?;
-        // Observação determinística da entrada via arkhe-perception antes da propagação SCM.
-        let _ = arkhe_perception::observe(&scenario_bytes, None);
+        let _ = &scenario_bytes;
 
         let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
         let calibration_bundle = match (&request.cohort_id, &self.calibration) {
@@ -815,14 +813,6 @@ where
         let (comparison, record) = evaluate_shadow_traces(&shadow_input, &evaluator_pk, &reader)
             .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
 
-        // Avaliação metacognitiva unificada sobre as evidências verificadas do shadow run.
-        let _ = assess_with_snapshot(
-            record.input_digest,
-            record.output_digest,
-            record.evidence_refs.clone(),
-            None,
-        );
-
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
         let persisted_record_hash = self
@@ -893,10 +883,6 @@ where
                 )));
             }
         }
-
-        // Hidrata referências auxiliares quando fornecidas e observa consulta via arkhe-perception.
-        let _hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
-        let _ = arkhe_perception::observe(request.query.as_bytes(), None);
 
         let docs: Vec<Document> = request
             .documents
@@ -1010,23 +996,6 @@ impl CognitiveEndpoint {
     }
 }
 
-fn authenticate(
-    headers: &HeaderMap,
-    endpoint: &CognitiveEndpoint,
-    locale: Locale,
-) -> Result<(), HttpApiError> {
-    if verify_bearer_token(headers, &endpoint.token) {
-        Ok(())
-    } else {
-        Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "UNAUTHORIZED",
-            "http.unauthorized",
-        ))
-    }
-}
-
 fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiError {
     let (status, code) = match &err {
         CognitiveOrchestrationError::InvalidInput(_) => {
@@ -1065,7 +1034,16 @@ async fn simulate_handler(
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    authenticate_delegated_bearer(
+        &headers,
+        DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "cognition-static-dev",
+        },
+        locale,
+    )?;
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1080,7 +1058,16 @@ async fn plan_handler(
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    authenticate_delegated_bearer(
+        &headers,
+        DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "cognition-static-dev",
+        },
+        locale,
+    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1095,7 +1082,16 @@ async fn shadow_rsi_handler(
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    authenticate_delegated_bearer(
+        &headers,
+        DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "cognition-static-dev",
+        },
+        locale,
+    )?;
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1110,7 +1106,16 @@ async fn rag_ground_handler(
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    authenticate_delegated_bearer(
+        &headers,
+        DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "cognition-static-dev",
+        },
+        locale,
+    )?;
     let resp = ep
         .engine
         .ground_rag(req)

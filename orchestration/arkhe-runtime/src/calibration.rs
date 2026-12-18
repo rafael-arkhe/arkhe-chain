@@ -1378,22 +1378,6 @@ pub struct CalibrationEndpoint {
     pub allow_static_dev_token: bool,
 }
 
-fn authenticate(
-    headers: &HeaderMap,
-    endpoint: &CalibrationEndpoint,
-    locale: Locale,
-) -> Result<(), HttpApiError> {
-    if !crate::http_auth::verify_bearer_token(headers, &endpoint.token) {
-        return Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        ));
-    }
-    Ok(())
-}
-
 fn map_http_error(err: CalibrationError, locale: Locale) -> HttpApiError {
     match err {
         CalibrationError::InvalidInput(detail) => HttpApiError::new(
@@ -1433,7 +1417,16 @@ async fn submit_prediction(
     Json(req): Json<PredictionSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::authenticate_delegated_bearer(
+        &headers,
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_prediction(&req)
@@ -1452,7 +1445,16 @@ async fn submit_outcome(
     Json(req): Json<OutcomeSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::authenticate_delegated_bearer(
+        &headers,
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_outcome(&req)
@@ -1467,7 +1469,16 @@ async fn submit_pair(
     Json(req): Json<ResolvedPairSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::authenticate_delegated_bearer(
+        &headers,
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
     let receipt = ep
         .service
         .ingest_pair(&req)
@@ -1482,7 +1493,16 @@ async fn get_cohort_snapshot(
     Path(cohort_hex): Path<String>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::authenticate_delegated_bearer(
+        &headers,
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
     let cohort_digest = parse_digest(&cohort_hex).map_err(|_| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1523,7 +1543,16 @@ async fn assess_handler(
     Json(req): Json<AssessRequest>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &ep, locale)?;
+    crate::http_auth::authenticate_delegated_bearer(
+        &headers,
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
     let cohort_digest = cohort_digest_for_id(&req.cohort_id)
         .map_err(|e| map_http_error(CalibrationError::InvalidInput(e), locale))?;
     let input_digest = parse_digest(&req.input_digest).map_err(|_| {
