@@ -105,6 +105,105 @@ def check_migration_prefixes(migrations_dir: Path) -> list[str]:
     return errors
 
 
+def _extract_compose_postgres_volumes(compose_text: str) -> list[str]:
+    """Extract volume mount strings declared under services.postgres.volumes in compose.yaml."""
+    volumes: list[str] = []
+    in_services = False
+    in_postgres = False
+    in_volumes = False
+    volumes_indent = -1
+
+    for raw_line in compose_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            in_services = stripped == "services:"
+            in_postgres = False
+            in_volumes = False
+            continue
+
+        if not in_services:
+            continue
+
+        if indent == 2 and stripped.endswith(":"):
+            in_postgres = stripped == "postgres:"
+            in_volumes = False
+            continue
+
+        if not in_postgres:
+            continue
+
+        if in_volumes:
+            if indent <= volumes_indent:
+                in_volumes = False
+            elif stripped.startswith("- "):
+                volumes.append(stripped[2:].strip().strip("'\""))
+                continue
+
+        if stripped.startswith("volumes:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                inner = rest[1:-1].strip()
+                if inner:
+                    for item in inner.split(","):
+                        entry = item.strip().strip("'\"")
+                        if entry:
+                            volumes.append(entry)
+            else:
+                in_volumes = True
+                volumes_indent = indent
+
+    return volumes
+
+
+def check_compose_initdb(compose_path: Path) -> list[str]:
+    """Fail closed if compose.yaml lacks a read-only /docker-entrypoint-initdb.d mount or ordered SQL."""
+    errors: list[str] = []
+    if not compose_path.is_file():
+        return [f"missing compose file: {compose_path}"]
+
+    volumes = _extract_compose_postgres_volumes(compose_path.read_text(encoding="utf-8"))
+    initdb_mounts: list[tuple[str, str]] = []
+    for entry in volumes:
+        parts = entry.split(":")
+        if len(parts) >= 2 and parts[1].strip() == "/docker-entrypoint-initdb.d":
+            mode = parts[2].strip() if len(parts) >= 3 else ""
+            initdb_mounts.append((parts[0].strip(), mode))
+
+    if not initdb_mounts:
+        return [f"{compose_path.name} postgres service must mount /docker-entrypoint-initdb.d:ro"]
+
+    for source_rel, mode in initdb_mounts:
+        if mode != "ro":
+            errors.append(
+                f"{compose_path.name} /docker-entrypoint-initdb.d mount must be read-only (:ro), got {mode or 'rw'}"
+            )
+        initdb_dir = (compose_path.parent / source_rel).resolve()
+        if not initdb_dir.is_dir():
+            errors.append(
+                f"{compose_path.name} initdb mount source does not exist or is not a directory: {source_rel}"
+            )
+            continue
+        sql_files = sorted(initdb_dir.glob("*.sql"))
+        if not sql_files:
+            errors.append(
+                f"{compose_path.name} initdb directory contains no .sql files: {source_rel}"
+            )
+            continue
+        errors.extend(check_migration_prefixes(initdb_dir))
+        combined_sql = "\n".join(p.read_text(encoding="utf-8") for p in sql_files)
+        for required_symbol in ("revoked_tokens", "arkhe_list_active_revoked_tokens"):
+            if required_symbol not in combined_sql:
+                errors.append(
+                    f"{compose_path.name} initdb SQL in {source_rel} missing required definition: {required_symbol}"
+                )
+
+    return errors
+
+
 def parse_ingress_routes(ingress_text: str) -> dict[str, tuple[str, str]]:
     """Extract (path -> (pathType, service_name)) pairs from ingress-tls-waf.yaml."""
     routes: dict[str, tuple[str, str]] = {}
@@ -315,9 +414,7 @@ def main() -> int:
             errors.append(f"invalid config/migrations.lock.json: {exc}")
             lock_data = {}
         cloud_suite = lock_data.get("suites", {}).get("cloud-billing", {})
-        expected_cloud = (
-            cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
-        )
+        expected_cloud = cloud_suite.get("migrations", {}) if isinstance(cloud_suite, dict) else {}
         for key in sorted(set(actual_checksums) - set(expected_cloud)):
             errors.append(f"unlocked cloud migration file: {CLOUD_MIGRATIONS_REL}/{key}")
         for key in sorted(set(expected_cloud) - set(actual_checksums)):
@@ -326,6 +423,7 @@ def main() -> int:
             if actual_checksums[key] != expected_cloud[key]:
                 errors.append(f"cloud migration checksum drift: {CLOUD_MIGRATIONS_REL}/{key}")
 
+    errors.extend(check_compose_initdb(CLOUD_DIR.parent / "compose.yaml"))
     errors.extend(check_container_rust_toolchain_parity(REPO_ROOT))
 
     if errors:

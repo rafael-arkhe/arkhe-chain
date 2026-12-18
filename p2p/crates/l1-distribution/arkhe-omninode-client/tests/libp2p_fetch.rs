@@ -39,6 +39,7 @@ fn build_stake_policy(admitted: &[(PeerId, u64, u32)]) -> Arc<StakeAdmissionPoli
         min_bonded_stake: 100_000,
         min_reputation_bps: 5_000,
         max_snapshot_age_secs: 300,
+        max_snapshot_future_skew_secs: 30,
         current_epoch: 2,
     };
     Arc::new(

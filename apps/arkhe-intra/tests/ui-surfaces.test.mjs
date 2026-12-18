@@ -215,3 +215,29 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
 });
+
+test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy notice, focus rings, and no orphan .card', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.equal(
+    /className="[^"]*(?:^|\s)card(?:\s|")/.test(docDetailSrc),
+    false,
+    'document-detail.tsx must not contain orphan .card classes; use .panel',
+  );
+  assert.ok(docDetailSrc.includes("from '@/lib/revision-diff.mjs'"), 'document-detail.tsx must import computeRevisionDiff');
+  assert.ok(docDetailSrc.includes('Alterações da revisão'), 'document-detail.tsx must render pt-BR diff toggle label');
+  assert.ok(docDetailSrc.includes('Documento completo'), 'document-detail.tsx must render pt-BR full document toggle label');
+  assert.ok(docDetailSrc.includes('aria-pressed={activeViewMode === \'diff\'}'), 'diff toggle must expose aria-pressed');
+  assert.ok(docDetailSrc.includes("u?.role === 'reviewer' || u?.role === 'owner'"), 'diff default must target reviewer and owner roles');
+  assert.ok(docDetailSrc.includes("d.state === 'review' || d.state === 'reviewed'"), 'diff default must target review and reviewed states');
+  assert.ok(docDetailSrc.includes("line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '"), 'diff lines must mark additions and deletions with + and - prefixes');
+  assert.ok(docDetailSrc.includes('Linha adicionada:') && docDetailSrc.includes('Linha removida:'), 'diff lines must expose screen-reader status labels');
+  assert.ok(docDetailSrc.includes('Texto anterior indisponível para o ciclo arquivado'), 'legacy cycles without snapshot must render a pt-BR notice');
+  assert.ok(docDetailSrc.includes('className="panel revision-diff-panel"'), 'diff container must reuse .panel styles');
+
+  const auditoriaCss = readFileSync(join(root, 'app/auditoria.css'), 'utf8');
+  assert.match(
+    auditoriaCss,
+    /\.revision-diff-toggle:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring/,
+    'auditoria.css must preserve 3px focus-visible outline on revision diff toggle buttons',
+  );
+});

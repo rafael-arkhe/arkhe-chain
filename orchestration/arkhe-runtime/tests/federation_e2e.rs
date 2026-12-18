@@ -2838,3 +2838,220 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
     verify_federated_execution_receipt(&outcome.bundle, &trust)
         .expect("offline receipt verification must succeed");
 }
+
+#[tokio::test]
+async fn federated_work_reuses_mtls_channels_across_requests() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::net::TcpStream;
+    use tokio_stream::Stream;
+
+    struct CountingTcpIncoming {
+        inner: TcpListenerStream,
+        accepts: Arc<AtomicUsize>,
+    }
+
+    impl Stream for CountingTcpIncoming {
+        type Item = Result<TcpStream, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let poll = Pin::new(&mut self.inner).poll_next(cx);
+            if let Poll::Ready(Some(Ok(_))) = &poll {
+                self.accepts.fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        }
+    }
+
+    let pki = TestPki::new();
+    let cog_tls = pki.issue("cognition.arkhe.local");
+    let anc_tls = pki.issue("anchor.arkhe.local");
+    let rt_tls = pki.issue("runtime.arkhe.local");
+
+    let gateway_key = SigningKey::from_bytes(&[81u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[82u8; 32]);
+    let ver_keys = vec![
+        SigningKey::from_bytes(&[83u8; 32]),
+        SigningKey::from_bytes(&[84u8; 32]),
+        SigningKey::from_bytes(&[85u8; 32]),
+    ];
+    let ver_vks: Vec<VerifyingKey> = ver_keys.iter().map(|k| k.verifying_key()).collect();
+    let anc_key = SigningKey::from_bytes(&[86u8; 32]);
+    let rt_key = SigningKey::from_bytes(&[87u8; 32]);
+
+    let cog_accepts = Arc::new(AtomicUsize::new(0));
+    let cog_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cog_addr = cog_listener.local_addr().unwrap();
+    let cog_svc = MockCognitionServer {
+        signing_key: cog_key.clone(),
+        trusted_gateway: gateway_key.verifying_key(),
+        allowed_peers: vec!["runtime.arkhe.local".into()],
+        tamper_signature: Arc::new(AtomicBool::new(false)),
+        unsafe_metrics: Arc::new(AtomicBool::new(false)),
+    };
+    let cog_incoming = CountingTcpIncoming {
+        inner: TcpListenerStream::new(cog_listener),
+        accepts: cog_accepts.clone(),
+    };
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(cog_tls.server_tls_config())
+            .unwrap()
+            .add_service(CognitionServiceServer::new(cog_svc))
+            .serve_with_incoming(cog_incoming)
+            .await
+            .unwrap();
+    });
+
+    let anc_accepts = Arc::new(AtomicUsize::new(0));
+    let anc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let anc_addr = anc_listener.local_addr().unwrap();
+    let anc_svc = MockAnchorServer {
+        signing_key: anc_key.clone(),
+        trusted_runtime: rt_key.verifying_key(),
+        allowed_peers: vec!["runtime.arkhe.local".into()],
+    };
+    let anc_incoming = CountingTcpIncoming {
+        inner: TcpListenerStream::new(anc_listener),
+        accepts: anc_accepts.clone(),
+    };
+    tokio::spawn(async move {
+        Server::builder()
+            .tls_config(anc_tls.server_tls_config())
+            .unwrap()
+            .add_service(EvidenceAnchorServiceServer::new(anc_svc))
+            .serve_with_incoming(anc_incoming)
+            .await
+            .unwrap();
+    });
+
+    let mut ver_accept_counters = Vec::new();
+    let mut regional_hubs = Vec::new();
+    let mut trusted_quarantine_signers = vec![gateway_key.verifying_key()];
+    for (idx, ver_key) in ver_keys.iter().enumerate() {
+        let domain = format!("verifier-pool-{idx}.arkhe.local");
+        let ver_tls = pki.issue(&domain);
+        let ver_accepts = Arc::new(AtomicUsize::new(0));
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_svc = MockVerifierServer {
+            node_id: format!("verifier-pool-{idx}"),
+            signing_key: ver_key.clone(),
+            trusted_gateway: gateway_key.verifying_key(),
+            trusted_cognition: cog_key.verifying_key(),
+            quorum_keys: ver_vks.clone(),
+            quorum_threshold: 2,
+            allowed_peers: vec!["runtime.arkhe.local".into()],
+            kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+            regress_clock: Arc::new(AtomicBool::new(false)),
+        };
+        let ver_incoming = CountingTcpIncoming {
+            inner: TcpListenerStream::new(ver_listener),
+            accepts: ver_accepts.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(ver_incoming)
+                .await
+                .unwrap();
+        });
+        ver_accept_counters.push(ver_accepts);
+        trusted_quarantine_signers.push(ver_key.verifying_key());
+        regional_hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-pool-{idx}"),
+            region_id: format!("region-{idx}"),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: "cognition.arkhe.local".into(),
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: domain,
+            verifier_verifying_key: ver_key.verifying_key(),
+            evidence_anchor: if idx == 0 {
+                Some(EvidenceAnchorEndpoint {
+                    url: format!("https://{anc_addr}"),
+                    server_domain: "anchor.arkhe.local".into(),
+                    verifying_key: anc_key.verifying_key(),
+                })
+            } else {
+                None
+            },
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_key.verifying_key(),
+        });
+    }
+
+    let cfg = FederationConfig {
+        instance_id: "runtime-pool-reuse".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers,
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key,
+        mtls: rt_tls,
+        tenant_id: "tenant-pool".into(),
+        rpc_timeout: Duration::from_secs(3),
+    };
+
+    let coordinator = FederationCoordinator::try_new(cfg).unwrap();
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let total_requests = 4u8;
+    for req_idx in 0..total_requests {
+        let mut intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+        intent.request_identity = vec![10u8 + req_idx; 32];
+        sign_work_intent(&mut intent, &gateway_key);
+        let outcome = coordinator
+            .execute_federated_work(&gate, &store, &executor, &policy, intent)
+            .await
+            .expect("pooled mTLS federated work request must succeed");
+        assert!(outcome.evidence_anchor_digest.is_some());
+    }
+
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        usize::from(total_requests)
+    );
+    assert_eq!(
+        cog_accepts.load(Ordering::SeqCst),
+        1,
+        "cognition hub must reuse a single pooled mTLS TCP/TLS connection across all {total_requests} requests"
+    );
+    assert_eq!(
+        anc_accepts.load(Ordering::SeqCst),
+        1,
+        "evidence anchor hub must reuse a single pooled mTLS TCP/TLS connection across all {total_requests} requests"
+    );
+    let mut active_verifiers = 0usize;
+    for (idx, counter) in ver_accept_counters.iter().enumerate() {
+        let count = counter.load(Ordering::SeqCst);
+        assert!(
+            count <= 1,
+            "verifier hub {idx} accepted {count} TCP/TLS connections; expected <= 1 with MtlsChannelPool"
+        );
+        if count == 1 {
+            active_verifiers += 1;
+        }
+    }
+    assert!(
+        active_verifiers >= 2,
+        "at least quorum_k=2 verifier hubs must have accepted a pooled connection (got {active_verifiers})"
+    );
+}

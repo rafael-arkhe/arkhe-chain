@@ -18,6 +18,7 @@ use arkhe_verify_core::pipeline_receipt::{
     KIND_EXECUTION_RECEIPT, KIND_FORMAL_VERDICT, KIND_WORK_AUTHORIZATION,
 };
 
+pub mod acal_monitor;
 pub mod ap2_role_connector;
 pub mod attestation_client;
 #[cfg(feature = "sqlite-dispatch")]

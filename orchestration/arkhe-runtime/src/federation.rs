@@ -1083,6 +1083,10 @@ impl FederationCoordinator {
             advance_logical_clock(None, Some(proposal_clock), &self.config.instance_id);
 
         enum ProposeHubFailure {
+            ProtocolVersionMismatch {
+                expected: String,
+                actual: String,
+            },
             RpcOrDigest(String),
             ClockViolation(String),
             KernelModeViolation(String),
@@ -1132,8 +1136,14 @@ impl FederationCoordinator {
                             ))
                         })?
                         .into_inner();
-                    ensure_protocol_version(&resp.protocol_version).map_err(|e| {
-                        ProposeHubFailure::RpcOrDigest(format!("version hub={}: {e}", hub.hub_id))
+                    ensure_protocol_version(&resp.protocol_version).map_err(|e| match e {
+                        ContractError::ProtocolVersionMismatch { expected, actual } => {
+                            ProposeHubFailure::ProtocolVersionMismatch { expected, actual }
+                        }
+                        other => ProposeHubFailure::RpcOrDigest(format!(
+                            "version hub={}: {other}",
+                            hub.hub_id
+                        )),
                     })?;
                     let vote = resp.vote.ok_or_else(|| {
                         ProposeHubFailure::RpcOrDigest(format!(
@@ -1141,12 +1151,17 @@ impl FederationCoordinator {
                             hub.hub_id
                         ))
                     })?;
-                    verify_prepare_vote(&vote, &hub.verifier_verifying_key).map_err(|e| {
-                        ProposeHubFailure::RpcOrDigest(format!(
-                            "invalid PrepareVote from hub={}: {e}",
-                            hub.hub_id
-                        ))
-                    })?;
+                    verify_prepare_vote(&vote, &hub.verifier_verifying_key).map_err(
+                        |e| match e {
+                            ContractError::ProtocolVersionMismatch { expected, actual } => {
+                                ProposeHubFailure::ProtocolVersionMismatch { expected, actual }
+                            }
+                            other => ProposeHubFailure::RpcOrDigest(format!(
+                                "invalid PrepareVote from hub={}: {other}",
+                                hub.hub_id
+                            )),
+                        },
+                    )?;
                     if vote.round != round
                         || vote.intent_digest.as_slice() != intent_digest.as_slice()
                         || vote.proposal_digest.as_slice() != proposal_digest.as_slice()
@@ -1212,6 +1227,7 @@ impl FederationCoordinator {
         let mut approved_votes: Vec<PrepareVote> = Vec::new();
         let mut seen_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
         let mut rejection_verdict: Option<(i32, String)> = None;
+        let mut protocol_version_mismatch: Option<(String, String)> = None;
         let mut clock_violation: Option<String> = None;
         let mut kernel_mode_violation: Option<String> = None;
         let mut failure_reasons: Vec<String> = Vec::new();
@@ -1223,14 +1239,20 @@ impl FederationCoordinator {
         }
         for (_, failure) in propose_outcome.failures {
             match failure {
+                ProposeHubFailure::ProtocolVersionMismatch { expected, actual } => {
+                    failure_reasons.push(format!(
+                        "protocol version mismatch: expected '{expected}', got '{actual}'"
+                    ));
+                    protocol_version_mismatch.get_or_insert((expected, actual));
+                }
                 ProposeHubFailure::RpcOrDigest(msg) => failure_reasons.push(msg),
                 ProposeHubFailure::ClockViolation(msg) => {
                     failure_reasons.push(msg.clone());
-                    clock_violation = Some(msg);
+                    clock_violation.get_or_insert(msg);
                 }
                 ProposeHubFailure::KernelModeViolation(msg) => {
                     failure_reasons.push(msg.clone());
-                    kernel_mode_violation = Some(msg);
+                    kernel_mode_violation.get_or_insert(msg);
                 }
                 ProposeHubFailure::VerdictRejected {
                     code,
@@ -1244,7 +1266,9 @@ impl FederationCoordinator {
         }
 
         if approved_votes.len() < self.config.quorum_k {
-            let err = if let Some(reason) = clock_violation {
+            let err = if let Some((expected, actual)) = protocol_version_mismatch {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            } else if let Some(reason) = clock_violation {
                 FederationError::ContractRejected {
                     stage: "formal_verification",
                     reason,
@@ -1338,6 +1362,11 @@ impl FederationCoordinator {
         }
 
         // Phase 2: Concurrent CommitVerdict fan-out over pre-warmed channels with early quorum exit.
+        enum CommitHubFailure {
+            ProtocolVersionMismatch { expected: String, actual: String },
+            Message(String),
+        }
+
         let commit_futs = self.config.regional_hubs.iter().map(|hub| {
             let hub = hub.clone();
             let registry = Arc::clone(&self.client_registry);
@@ -1350,12 +1379,11 @@ impl FederationCoordinator {
                 let spec = HubEndpointSpec::new(&hub.verifier_url, &hub.verifier_server_domain);
                 let result: Result<
                     (String, FormalVerdict, [u8; 32], CrossValidationAttestation),
-                    String,
+                    CommitHubFailure,
                 > = async {
-                    let ch = registry
-                        .get_channel(&spec)
-                        .await
-                        .map_err(|e| format!("connect hub={}: {e}", hub.hub_id))?;
+                    let ch = registry.get_channel(&spec).await.map_err(|e| {
+                        CommitHubFailure::Message(format!("connect hub={}: {e}", hub.hub_id))
+                    })?;
                     let mut client = FormalVerificationServiceClient::new(ch);
                     let mut req = tonic::Request::new(CommitVerdictRequest {
                         protocol_version: PROTOCOL_VERSION.into(),
@@ -1365,36 +1393,58 @@ impl FederationCoordinator {
                     let resp = client
                         .commit_verdict(req)
                         .await
-                        .map_err(|s| format!("commit_verdict hub={}: {s}", hub.hub_id))?
+                        .map_err(|s| {
+                            CommitHubFailure::Message(format!(
+                                "commit_verdict hub={}: {s}",
+                                hub.hub_id
+                            ))
+                        })?
                         .into_inner();
-                    ensure_protocol_version(&resp.protocol_version)
-                        .map_err(|e| format!("version hub={}: {e}", hub.hub_id))?;
-                    let verdict = resp
-                        .verdict
-                        .ok_or_else(|| format!("missing FormalVerdict from hub={}", hub.hub_id))?;
+                    ensure_protocol_version(&resp.protocol_version).map_err(|e| match e {
+                        ContractError::ProtocolVersionMismatch { expected, actual } => {
+                            CommitHubFailure::ProtocolVersionMismatch { expected, actual }
+                        }
+                        other => CommitHubFailure::Message(format!(
+                            "version hub={}: {other}",
+                            hub.hub_id
+                        )),
+                    })?;
+                    let verdict = resp.verdict.ok_or_else(|| {
+                        CommitHubFailure::Message(format!(
+                            "missing FormalVerdict from hub={}",
+                            hub.hub_id
+                        ))
+                    })?;
                     if verdict.kernel_mode != REQUIRED_LEAN_KERNEL_MODE {
-                        return Err(format!(
+                        return Err(CommitHubFailure::Message(format!(
                             "non-FFI kernel_mode '{}' from hub={}",
                             verdict.kernel_mode, hub.hub_id
-                        ));
+                        )));
                     }
-                    let vd =
-                        verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(|e| {
-                            format!("invalid FormalVerdict from hub={}: {e}", hub.hub_id)
-                        })?;
+                    let vd = verify_verdict(&verdict, &hub.verifier_verifying_key).map_err(
+                        |e| match e {
+                            ContractError::ProtocolVersionMismatch { expected, actual } => {
+                                CommitHubFailure::ProtocolVersionMismatch { expected, actual }
+                            }
+                            other => CommitHubFailure::Message(format!(
+                                "invalid FormalVerdict from hub={}: {other}",
+                                hub.hub_id
+                            )),
+                        },
+                    )?;
                     if verdict.intent_digest.as_slice() != intent_digest.as_slice()
                         || verdict.proposal_digest.as_slice() != proposal_digest.as_slice()
                     {
-                        return Err(format!(
+                        return Err(CommitHubFailure::Message(format!(
                             "hub={}: FormalVerdict causal digest binding mismatch",
                             hub.hub_id
-                        ));
+                        )));
                     }
                     if !verdict.approved || verdict.verdict_code != AgiVerdictCode::Ok as i32 {
-                        return Err(format!(
+                        return Err(CommitHubFailure::Message(format!(
                             "hub={}: CommitVerdict returned rejected verdict ({})",
                             hub.hub_id, verdict.reason
-                        ));
+                        )));
                     }
                     let mut attestation = CrossValidationAttestation {
                         protocol_version: PROTOCOL_VERSION.into(),
@@ -1429,13 +1479,23 @@ impl FederationCoordinator {
                 .into_iter()
                 .map(|(_, item)| item)
                 .collect();
-        let commit_errors: Vec<String> = commit_outcome
-            .failures
-            .into_iter()
-            .map(|(_, err)| err)
-            .collect();
+        let mut commit_errors: Vec<String> = Vec::new();
+        let mut commit_version_mismatch: Option<(String, String)> = None;
+        for (_, err) in commit_outcome.failures {
+            match err {
+                CommitHubFailure::ProtocolVersionMismatch { expected, actual } => {
+                    commit_errors.push(format!(
+                        "protocol version mismatch: expected '{expected}', got '{actual}'"
+                    ));
+                    commit_version_mismatch.get_or_insert((expected, actual));
+                }
+                CommitHubFailure::Message(msg) => commit_errors.push(msg),
+            }
+        }
         if committed_list.len() < self.config.quorum_k {
-            let err = if committed_list.is_empty() {
+            let err = if let Some((expected, actual)) = commit_version_mismatch {
+                FederationError::ProtocolVersionMismatch { expected, actual }
+            } else if committed_list.is_empty() {
                 FederationError::ServiceUnavailable {
                     stage: "formal_verification",
                     reason: format!("CommitVerdict failed across quorum: {:?}", commit_errors),
