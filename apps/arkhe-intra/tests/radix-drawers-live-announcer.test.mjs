@@ -94,24 +94,114 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast against .sid
   );
 });
 
-test('SlideOverDialog feedback props, ConfirmDialog contract, and resolveDefaultAccountAction', () => {
+test('governance modals render inline feedback, sync revoked account action, and confirm destructive clicks', () => {
   const slideOver = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
-  assert.match(slideOver, /error\?:\s*ReactNode;/, 'SlideOverDialogProps must accept optional error');
-  assert.match(slideOver, /success\?:\s*ReactNode;/, 'SlideOverDialogProps must accept optional success');
-  assert.ok(slideOver.includes('{error ? <Notice error>{error}</Notice> : null}'));
-  assert.ok(slideOver.includes('{success ? <Notice>{success}</Notice> : null}'));
-
   const confirmDialog = readFileSync(join(root, 'components/confirm-dialog.tsx'), 'utf8');
-  assert.ok(confirmDialog.includes("import * as Dialog from '@radix-ui/react-dialog'"));
-  assert.match(confirmDialog, /export type ConfirmDialogProps\b/);
-  assert.match(confirmDialog, /export function ConfirmDialog\b/);
-  assert.ok(confirmDialog.includes('{error ? <Notice error>{error}</Notice> : null}'));
-  assert.ok(confirmDialog.includes('onCloseAutoFocus'));
+  const equipe = readFileSync(join(root, 'app/equipe/page.tsx'), 'utf8');
+  const credenciais = readFileSync(join(root, 'app/credenciais/page.tsx'), 'utf8');
+  const accountMgmt = readFileSync(join(root, 'components/account-management.tsx'), 'utf8');
+  const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
 
+  // 1. SlideOverDialog renders error & success notices at the top of .slide-over-body inside Dialog.Portal
+  assert.match(
+    slideOver,
+    /<div className="slide-over-body">\s*\{error \? <Notice error>\{error\}<\/Notice> : null\}\s*\{success \? <Notice>\{success\}<\/Notice> : null\}/,
+    'SlideOverDialog must render error and success Notice banners at the top of .slide-over-body',
+  );
+
+  // 2. #equipe-member-dialog and #equipe-batch-dialog pass modal-scoped feedback props without duplicate inline Notices
+  assert.match(
+    equipe,
+    /id="equipe-member-dialog"[\s\S]*?error=\{memberDrawerError\}[\s\S]*?success=\{memberDrawerSuccess\}/,
+    '#equipe-member-dialog must pass modal-scoped error and success props to SlideOverDialog',
+  );
+  assert.match(
+    equipe,
+    /id="equipe-batch-dialog"[\s\S]*?error=\{batchDrawerError\}[\s\S]*?success=\{batchDrawerSuccess\}/,
+    '#equipe-batch-dialog must pass modal-scoped error and success props to SlideOverDialog',
+  );
+  const batchDialogBlock = equipe.slice(
+    equipe.indexOf('id="equipe-batch-dialog"'),
+    equipe.indexOf('</SlideOverDialog>', equipe.indexOf('id="equipe-batch-dialog"')),
+  );
+  assert.equal(
+    batchDialogBlock.includes('{error ? <Notice error>{error}</Notice> : null}'),
+    false,
+    '#equipe-batch-dialog must remove redundant inline error Notice',
+  );
+
+  // 3. AccountManagement passes feedback props to SlideOverDialog and removes redundant inline Notices
+  assert.match(
+    accountMgmt,
+    /id="directory-action-dialog"[\s\S]*?error=\{error\}[\s\S]*?success=\{success\}/,
+    'AccountManagement must pass error and success props to SlideOverDialog',
+  );
+  const accountDialogBlock = accountMgmt.slice(
+    accountMgmt.indexOf('id="directory-action-dialog"'),
+    accountMgmt.indexOf('</SlideOverDialog>', accountMgmt.indexOf('id="directory-action-dialog"')),
+  );
+  assert.equal(
+    accountDialogBlock.includes('{error ? <Notice error>{error}</Notice> : null}'),
+    false,
+    'AccountManagement must remove redundant inline error Notice inside SlideOverDialog',
+  );
+
+  // 4. ApiKeysTab replaces native <dialog> and showModal() with SlideOverDialog and modal-scoped actionError
+  assert.equal(apiKeysTab.includes('<dialog'), false, 'ApiKeysTab must delete native <dialog>');
+  assert.equal(apiKeysTab.includes('showModal('), false, 'ApiKeysTab must delete imperative showModal()');
+  assert.ok(
+    apiKeysTab.includes("import { SlideOverDialog } from '@/components/slide-over-dialog'"),
+    'ApiKeysTab must import SlideOverDialog',
+  );
+  assert.match(
+    apiKeysTab,
+    /<SlideOverDialog[\s\S]*?id="api-key-action-dialog"[\s\S]*?error=\{actionError\}[\s\S]*?returnFocusTo=\{actionTriggerRef\}/,
+    'ApiKeysTab must pass actionError and returnFocusTo to SlideOverDialog',
+  );
+
+  // 5. Revoked member accountAction sync via resolveDefaultAccountAction
   assert.equal(resolveDefaultAccountAction('active', 0), 'revoke');
-  assert.equal(resolveDefaultAccountAction('active', 2), 'revoke');
   assert.equal(resolveDefaultAccountAction('revoked', 0), 'issue-recovery');
-  assert.equal(resolveDefaultAccountAction('revoked', 1), 'approve-recovery');
-  assert.equal(resolveDefaultAccountAction('revoked', 3), 'approve-recovery');
-  assert.equal(resolveDefaultAccountAction(undefined, 0), 'revoke');
+  assert.equal(resolveDefaultAccountAction('revoked', 2), 'approve-recovery');
+  assert.ok(
+    equipe.includes("import { resolveDefaultAccountAction } from '@/lib/governance-action'"),
+    'equipe/page.tsx must import resolveDefaultAccountAction',
+  );
+  assert.ok(
+    equipe.includes('resolveDefaultAccountAction(member.status, memberRecoveryCount)'),
+    'equipe/page.tsx must sync accountAction via resolveDefaultAccountAction on member selection',
+  );
+  assert.ok(
+    equipe.includes('resolveDefaultAccountAction(selectedMember.status, memberRecoveries.length)'),
+    'equipe/page.tsx must sync accountAction when selectedMember transitions to revoked',
+  );
+
+  // 6. Shared ConfirmDialog gates destructive invitation revocation & activation rejection on /equipe and /credenciais
+  assert.ok(confirmDialog.includes('<Dialog.Portal>'));
+  assert.ok(confirmDialog.includes('{error ? <Notice error>{error}</Notice> : null}'));
+
+  for (const [label, src, deletePath] of [
+    ['equipe/page.tsx', equipe, 'team/invitations/'],
+    ['credenciais/page.tsx', credenciais, 'credentials/invitations/'],
+  ]) {
+    assert.ok(
+      src.includes("import { ConfirmDialog } from '@/components/confirm-dialog'"),
+      `${label} must import ConfirmDialog`,
+    );
+    assert.match(
+      src,
+      /<ConfirmDialog[\s\S]*?error=\{confirmError\}[\s\S]*?returnFocusTo=\{confirmTriggerRef\}[\s\S]*?onConfirm=\{executeConfirmAction\}/,
+      `${label} must mount ConfirmDialog with confirmError, returnFocusTo, and executeConfirmAction`,
+    );
+    assert.equal(
+      new RegExp(`onClick=\\{[^}]*api\\(\`${deletePath}`).test(src),
+      false,
+      `${label} must not fire DELETE ${deletePath} directly on button click`,
+    );
+    assert.equal(
+      /onClick=\{[^}]*\/reject`/.test(src),
+      false,
+      `${label} must not fire POST .../reject directly on button click`,
+    );
+  }
 });

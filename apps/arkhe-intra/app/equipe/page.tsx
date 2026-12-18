@@ -22,8 +22,9 @@ import {
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
-import { useAnnounce } from '@/components/providers';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import { resolveDefaultAccountAction } from '@/lib/governance-action';
 
 type RoleHistoryEntry = {
   role: 'owner' | 'author' | 'reviewer';
@@ -136,6 +137,15 @@ type CredentialsOverview = {
 };
 
 type EquipeTab = 'members' | 'invitations' | 'activations';
+type EquipeConfirmAction =
+  | { kind: 'revoke-invitation'; id: string; email: string; role: 'author' | 'reviewer' }
+  | {
+      kind: 'reject-activation';
+      id: string;
+      name: string;
+      email: string;
+      role: 'author' | 'reviewer';
+    };
 const EQUIPE_TABS: readonly EquipeTab[] = ['members', 'invitations', 'activations'];
 
 function roleLabel(role: string): string {
@@ -168,7 +178,6 @@ function formatDateShort(iso: string | null): string {
 
 export default function EquipePage() {
   const queryClient = useQueryClient();
-  const announce = useAnnounce();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
   const isOwner = user.data?.role === 'owner';
 
@@ -214,6 +223,13 @@ export default function EquipePage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [memberDrawerError, setMemberDrawerError] = useState('');
+  const [memberDrawerSuccess, setMemberDrawerSuccess] = useState('');
+  const [batchDrawerError, setBatchDrawerError] = useState('');
+  const [batchDrawerSuccess, setBatchDrawerSuccess] = useState('');
+  const [confirmAction, setConfirmAction] = useState<EquipeConfirmAction | null>(null);
+  const [confirmError, setConfirmError] = useState('');
+  const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
@@ -276,6 +292,15 @@ export default function EquipePage() {
     credentialsQuery.data?.requests.filter(row => row.status === 'pending') || [];
   const reviewingActivation = pendingActivations.find(row => row.id === selectedActivationId);
 
+  useEffect(() => {
+    if (!selectedMember) return;
+    if (selectedMember.status === 'revoked' && accountAction === 'revoke') {
+      setAccountAction(
+        resolveDefaultAccountAction(selectedMember.status, memberRecoveries.length),
+      );
+    }
+  }, [selectedMember?.id, selectedMember?.status, memberRecoveries.length, accountAction]);
+
   async function refreshAll() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['team'] }),
@@ -286,15 +311,55 @@ export default function EquipePage() {
     ]);
   }
 
-  async function runOperation(task: () => Promise<void>) {
+  async function runOperation(
+    task: () => Promise<void>,
+    scope: 'page' | 'member' | 'batch' = 'page',
+  ) {
     setBusy(true);
-    setError('');
-    setSuccess('');
+    if (scope === 'member') {
+      setMemberDrawerError('');
+      setMemberDrawerSuccess('');
+    } else if (scope === 'batch') {
+      setBatchDrawerError('');
+      setBatchDrawerSuccess('');
+    } else {
+      setError('');
+      setSuccess('');
+    }
     try {
       await task();
       await refreshAll();
     } catch (cause) {
-      setError((cause as Error).message);
+      const message = (cause as Error).message;
+      if (scope === 'member') {
+        setMemberDrawerError(message);
+      } else if (scope === 'batch') {
+        setBatchDrawerError(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executeConfirmAction() {
+    if (!confirmAction) return;
+    setBusy(true);
+    setConfirmError('');
+    try {
+      if (confirmAction.kind === 'revoke-invitation') {
+        await api(`team/invitations/${confirmAction.id}`, undefined, 'DELETE');
+        setSuccess(`Convite para ${confirmAction.email} revogado.`);
+      } else {
+        await api(`credentials/requests/${confirmAction.id}/reject`, {});
+        setSelectedActivationId('');
+        setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
+      }
+      setConfirmAction(null);
+      await refreshAll();
+    } catch (cause) {
+      setConfirmError((cause as Error).message);
     } finally {
       setBusy(false);
     }
@@ -346,8 +411,8 @@ export default function EquipePage() {
             onClick={event => {
               lastBatchTriggerRef.current = event.currentTarget;
               setShowBatchForm(open => !open);
-              setError('');
-              setSuccess('');
+              setBatchDrawerError('');
+              setBatchDrawerSuccess('');
             }}
           >
             <UserPlus size={16} aria-hidden="true" />
@@ -366,15 +431,21 @@ export default function EquipePage() {
       <SlideOverDialog
         id="equipe-batch-dialog"
         open={showBatchForm}
-        onOpenChange={setShowBatchForm}
+        onOpenChange={open => {
+          setShowBatchForm(open);
+          if (!open) {
+            setBatchDrawerError('');
+            setBatchDrawerSuccess('');
+          }
+        }}
         title="Convidar em lote"
         description="Emita códigos de uso único para autores e revisores de uma só vez. Nenhum convite concede governança."
         closeLabel="Fechar convite em lote"
         className="equipe-batch-dialog"
+        error={batchDrawerError}
+        success={batchDrawerSuccess}
         returnFocusTo={lastBatchTriggerRef}
       >
-        {error ? <Notice error>{error}</Notice> : null}
-        {success ? <Notice>{success}</Notice> : null}
         <form
           onSubmit={event => {
             event.preventDefault();
@@ -382,7 +453,7 @@ export default function EquipePage() {
               .map(row => ({ email: row.email.trim(), role: row.role }))
               .filter(row => row.email.length > 0);
             if (items.length === 0) {
-              setError('Informe ao menos um e-mail corporativo.');
+              setBatchDrawerError('Informe ao menos um e-mail corporativo.');
               return;
             }
             void runOperation(async () => {
@@ -394,10 +465,10 @@ export default function EquipePage() {
                 { email: '', role: 'author' },
                 { email: '', role: 'reviewer' },
               ]);
-              setSuccess(
+              setBatchDrawerSuccess(
                 `${result.issued.length} convite(s) emitido(s). Copie e entregue cada código por canal confiável.`,
               );
-            });
+            }, 'batch');
           }}
         >
           <div className="equipe-batch-rows">
@@ -526,7 +597,7 @@ export default function EquipePage() {
                       failedAnnouncement="Não foi possível copiar o código de convite."
                       className="button secondary"
                       onCopyError={() =>
-                        setError('Não foi possível copiar para a área de transferência.')
+                        setBatchDrawerError('Não foi possível copiar para a área de transferência.')
                       }
                     />
                   </div>
@@ -674,12 +745,21 @@ export default function EquipePage() {
                                 aria-expanded={isSelected}
                                 onClick={event => {
                                   lastMemberTriggerRef.current = event.currentTarget;
+                                  const memberRecoveryCount =
+                                    membersQuery.data?.recoveryRequests.filter(
+                                      req =>
+                                        req.targetId === member.id &&
+                                        req.revision === member.revision,
+                                    ).length ?? 0;
                                   setSelectedMemberId(member.id);
                                   setTargetRole(member.role === 'author' ? 'reviewer' : 'author');
+                                  setAccountAction(
+                                    resolveDefaultAccountAction(member.status, memberRecoveryCount),
+                                  );
                                   setRecoveryRequestId('');
                                   setRecoveryToken('');
-                                  setError('');
-                                  setSuccess('');
+                                  setMemberDrawerError('');
+                                  setMemberDrawerSuccess('');
                                 }}
                               >
                                 <span className="equipe-member-name">{member.name}</span>
@@ -756,6 +836,8 @@ export default function EquipePage() {
             onOpenChange={open => {
               if (!open) {
                 setSelectedMemberId(null);
+                setMemberDrawerError('');
+                setMemberDrawerSuccess('');
               }
             }}
             title={selectedMember?.name ?? ''}
@@ -769,6 +851,8 @@ export default function EquipePage() {
             description={selectedMember?.email}
             closeLabel="Fechar painel"
             className="equipe-drawer"
+            error={memberDrawerError}
+            success={memberDrawerSuccess}
             returnFocusTo={lastMemberTriggerRef}
           >
             {selectedMember ? (
@@ -792,7 +876,7 @@ export default function EquipePage() {
                       className="equipe-fp-copy-link"
                       iconSize={13}
                       onCopyError={() =>
-                        setError('Não foi possível copiar para a área de transferência.')
+                        setMemberDrawerError('Não foi possível copiar para a área de transferência.')
                       }
                     />
                   </div>
@@ -876,10 +960,10 @@ export default function EquipePage() {
                             signature,
                           });
                           form.reset();
-                          setSuccess(
+                          setMemberDrawerSuccess(
                             `Papel de ${selectedMember.name} atualizado para ${roleLabel(targetRole)} com assinatura local. Sessões anteriores foram encerradas.`,
                           );
-                        });
+                        }, 'member');
                       }}
                     >
                       <h3>Reatribuir papel</h3>
@@ -950,12 +1034,12 @@ export default function EquipePage() {
                           );
                           setRecoveryToken(result.token || '');
                           form.reset();
-                          setSuccess(
+                          setMemberDrawerSuccess(
                             result.token
                               ? 'Código de recuperação gerado (válido por 24h). Entregue-o por canal independente.'
                               : 'Decisão assinada registrada e sessões anteriores encerradas.',
                           );
-                        });
+                        }, 'member');
                       }}
                     >
                       <fieldset disabled={busy}>
@@ -1037,10 +1121,10 @@ export default function EquipePage() {
                           failedAnnouncement="Não foi possível copiar o código de recuperação."
                           className="button secondary"
                           onCopySuccess={() => {
-                            setSuccess('Código de recuperação copiado.');
+                            setMemberDrawerSuccess('Código de recuperação copiado.');
                           }}
                           onCopyError={() =>
-                            setError('Não foi possível copiar o código de recuperação.')
+                            setMemberDrawerError('Não foi possível copiar o código de recuperação.')
                           }
                         />
                       </div>
@@ -1173,13 +1257,18 @@ export default function EquipePage() {
                                 <button
                                   type="button"
                                   className="equipe-action-btn danger"
+                                  aria-haspopup="dialog"
                                   disabled={busy}
-                                  onClick={() =>
-                                    void runOperation(async () => {
-                                      await api(`team/invitations/${inv.id}`, undefined, 'DELETE');
-                                      setSuccess(`Convite para ${inv.email} revogado.`);
-                                    })
-                                  }
+                                  onClick={event => {
+                                    confirmTriggerRef.current = event.currentTarget;
+                                    setConfirmError('');
+                                    setConfirmAction({
+                                      kind: 'revoke-invitation',
+                                      id: inv.id,
+                                      email: inv.email,
+                                      role: inv.role,
+                                    });
+                                  }}
                                 >
                                   Revogar
                                 </button>
@@ -1199,8 +1288,8 @@ export default function EquipePage() {
                                       setIssuedInvites(res.issued);
                                       setBatchErrors(res.errors || []);
                                       setShowBatchForm(true);
-                                      setSuccess(`Novo convite emitido para ${inv.email}.`);
-                                    });
+                                      setBatchDrawerSuccess(`Novo convite emitido para ${inv.email}.`);
+                                    }, 'batch');
                                   }}
                                 >
                                   <RefreshCw size={12} style={{ marginRight: 4 }} />
@@ -1359,14 +1448,19 @@ export default function EquipePage() {
                     <button
                       className="button secondary full reject-credential"
                       type="button"
+                      aria-haspopup="dialog"
                       disabled={busy}
-                      onClick={() =>
-                        void runOperation(async () => {
-                          await api(`credentials/requests/${reviewingActivation.id}/reject`, {});
-                          setSelectedActivationId('');
-                          setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
-                        })
-                      }
+                      onClick={event => {
+                        confirmTriggerRef.current = event.currentTarget;
+                        setConfirmError('');
+                        setConfirmAction({
+                          kind: 'reject-activation',
+                          id: reviewingActivation.id,
+                          name: reviewingActivation.name,
+                          email: reviewingActivation.email,
+                          role: reviewingActivation.role,
+                        });
+                      }}
                     >
                       <XCircle size={16} />
                       Rejeitar solicitação
@@ -1439,6 +1533,58 @@ export default function EquipePage() {
           </section>
         </div>
       ) : null}
+
+      <ConfirmDialog
+        id="equipe-confirm-dialog"
+        open={Boolean(confirmAction)}
+        onOpenChange={open => {
+          if (!open && !busy) {
+            setConfirmAction(null);
+            setConfirmError('');
+          }
+        }}
+        eyebrow={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'CONFIRMAÇÃO DE REVOGAÇÃO'
+            : 'CONFIRMAÇÃO DE REJEIÇÃO'
+        }
+        title={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Revogar convite pendente'
+            : 'Rejeitar solicitação de ativação'
+        }
+        details={
+          confirmAction?.kind === 'revoke-invitation'
+            ? [
+                { label: 'E-mail', value: confirmAction.email },
+                { label: 'Papel', value: roleLabel(confirmAction.role) },
+              ]
+            : confirmAction
+              ? [
+                  { label: 'Identidade', value: confirmAction.name },
+                  { label: 'E-mail', value: confirmAction.email },
+                  { label: 'Papel', value: roleLabel(confirmAction.role) },
+                ]
+              : undefined
+        }
+        warning={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Esta ação é irreversível. O código de convite emitido será invalidado imediatamente e não poderá ser reutilizado.'
+            : 'Esta ação é irreversível. A solicitação de ativação será rejeitada permanentemente e nenhum acesso será concedido.'
+        }
+        confirmLabel={
+          confirmAction?.kind === 'revoke-invitation'
+            ? 'Confirmar revogação'
+            : 'Confirmar rejeição'
+        }
+        pendingLabel={
+          confirmAction?.kind === 'revoke-invitation' ? 'Revogando…' : 'Rejeitando…'
+        }
+        busy={busy}
+        error={confirmError}
+        returnFocusTo={confirmTriggerRef}
+        onConfirm={executeConfirmAction}
+      />
     </>
   );
 }

@@ -92,7 +92,7 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast on #112247',
   assert.ok(devCss.includes('.sr-only{'), 'development.css must define .sr-only for visually-hidden status spans');
 });
 
-test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectable grace window, and curl quickstart snippet', () => {
+test('api-keys-tab guards revoke and rotate with SlideOverDialog, selectable grace window, and curl quickstart snippet', () => {
   const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
 
   // Direct single-click destructive/rotation handlers must not be wired to row buttons
@@ -107,15 +107,19 @@ test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectab
     'api-keys-tab must not call handleRotate(item) directly from row buttons',
   );
 
-  // Native modal <dialog> with showModal(), onCancel, aria-labelledby, and focus restoration
-  assert.ok(apiKeysTab.includes('<dialog'), 'api-keys-tab must render a native <dialog>');
-  assert.ok(apiKeysTab.includes('element.showModal()'), 'api-keys-tab dialog must open via showModal()');
-  assert.ok(apiKeysTab.includes('onCancel={event => {'), 'api-keys-tab dialog must handle Escape via onCancel');
+  // Migrated from native <dialog>/showModal() to SlideOverDialog with inline error feedback and focus return
+  assert.equal(apiKeysTab.includes('<dialog'), false, 'api-keys-tab must not render a native <dialog>');
+  assert.equal(apiKeysTab.includes('showModal('), false, 'api-keys-tab must not call showModal()');
   assert.ok(
-    apiKeysTab.includes('aria-labelledby="api-key-action-dialog-title"'),
-    'api-keys-tab dialog must expose aria-labelledby',
+    apiKeysTab.includes("import { SlideOverDialog } from '@/components/slide-over-dialog'"),
+    'api-keys-tab must import SlideOverDialog',
   );
-  assert.ok(apiKeysTab.includes('previous.focus()'), 'api-keys-tab dialog must restore focus on close');
+  assert.ok(apiKeysTab.includes('<SlideOverDialog'), 'api-keys-tab must render SlideOverDialog');
+  assert.ok(apiKeysTab.includes('error={actionError}'), 'api-keys-tab must pass actionError to SlideOverDialog');
+  assert.ok(
+    apiKeysTab.includes('returnFocusTo={actionTriggerRef}'),
+    'api-keys-tab must restore focus to triggering button via SlideOverDialog',
+  );
 
   // Selectable grace presets up to 7 days (604800s) in pt-BR
   for (const preset of [
