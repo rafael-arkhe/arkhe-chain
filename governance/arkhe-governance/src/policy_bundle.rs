@@ -154,6 +154,8 @@ pub enum PolicyBundleError {
     NotYetValid,
     /// `now >= expires_at`.
     Expired,
+    /// Development-only key identifier (`NOT-FOR-PRODUCTION`) refused under `SignaturePolicy::Required`.
+    DevKeyForbiddenInProduction,
 }
 
 /// Versioned policy payload with issuer metadata and an Ed25519 signature
@@ -215,6 +217,9 @@ impl SignedPolicyBundle {
     ) -> Result<PolicyBinding, PolicyBundleError> {
         if policy == SignaturePolicy::Required && trust_store.is_empty() {
             return Err(PolicyBundleError::TrustStoreRequired);
+        }
+        if policy == SignaturePolicy::Required && self.key_id.contains("NOT-FOR-PRODUCTION") {
+            return Err(PolicyBundleError::DevKeyForbiddenInProduction);
         }
         if self.version == 0 || self.version < self.min_version {
             return Err(PolicyBundleError::MalformedVersion);
