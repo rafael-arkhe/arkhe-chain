@@ -1073,3 +1073,45 @@ def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
     )
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         missing_backend.simulate(req)
+
+
+def test_orchestrator_halts_when_in_process_shadow_unbound_or_diverged():
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+    )
+
+    # 1. InProcessShadowBackend sem simulador vinculado deve falhar fechado (HALT)
+    body_unbound = _RecordingBody()
+    cycle_unbound = AgenticCognitiveCycle(
+        body=body_unbound,  # type: ignore[arg-type]
+        shadow_evaluator=DeterministicShadowEvaluator(InProcessShadowBackend()),
+    )
+    report_unbound = cycle_unbound.step(NOMINAL)
+    assert report_unbound["halted"] is True
+    assert report_unbound["actuation_allowed"] is False
+    assert cycle_unbound.halted is True
+    assert cycle_unbound.halt_reason is not None
+    assert "FAIL_CLOSED" in cycle_unbound.halt_reason
+    assert len(body_unbound.apply_calls) == 0
+
+    # 2. Simulador determinístico real detecta divergência em ação Tier 2/3 sem ecoar expected_effect
+    body_diverged = _RecordingBody()
+    cycle_diverged = AgenticCognitiveCycle(
+        body=body_diverged,  # type: ignore[arg-type]
+    )
+    diverged_telemetry = {
+        **NOMINAL,
+        "external_egress": True,
+        "target_paths": ["fs:/etc/shadow"],
+    }
+    report_diverged = cycle_diverged.step(diverged_telemetry)
+    assert report_diverged["halted"] is True
+    assert report_diverged["actuation_allowed"] is False
+    assert report_diverged["shadow_evaluation"] is not None
+    assert report_diverged["shadow_evaluation"]["status"] == "Diverged"
+    assert cycle_diverged.halted is True
+    assert cycle_diverged.halt_reason is not None
+    assert "FAIL_CLOSED" in cycle_diverged.halt_reason
+    assert len(body_diverged.apply_calls) == 0
+
