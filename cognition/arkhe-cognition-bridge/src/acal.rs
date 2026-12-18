@@ -304,6 +304,12 @@ pub enum AcalSchemaError {
     },
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
+    #[error("lesão ACAL '{target}' não aplicada (applied={applied}, active_now={active_now})")]
+    LesionNotApplied {
+        target: String,
+        applied: bool,
+        active_now: bool,
+    },
 }
 
 /// Resumo determinístico da ingestão de telemetria ACAL em um adaptador Rust.
