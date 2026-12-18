@@ -132,9 +132,6 @@ fn nominal_metrics() -> AgiAuthorizationMetrics {
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
             entropy_e6: 500_000,
-            min_entropy_e6: 100_000,
-            max_entropy_e6: 900_000,
-            max_loss_delta_e6: 50_000,
         }),
     }
 }
@@ -390,9 +387,9 @@ async fn probe_11_containment_gate_and_runtime_enforce_wasm_gate_and_fail_closed
                     loss_before_e6: d.loss_before_e6,
                     loss_after_e6: d.loss_after_e6,
                     entropy_e6: d.entropy_e6,
-                    min_entropy_e6: d.min_entropy_e6,
-                    max_entropy_e6: d.max_entropy_e6,
-                    max_loss_delta_e6: d.max_loss_delta_e6,
+                    min_entropy_e6: 100_000,
+                    max_entropy_e6: 900_000,
+                    max_loss_delta_e6: 50_000,
                 }
             }),
             issued_at: 1_763_000_020,
