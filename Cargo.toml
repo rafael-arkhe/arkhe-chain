@@ -277,11 +277,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.risc0-circuit-rv32im]
 opt-level = 2
-[profile.dev.package.risc0-circuit-rv32im-sys]
-opt-level = 2
 [profile.dev.package.risc0-circuit-recursion]
-opt-level = 2
-[profile.dev.package.risc0-circuit-recursion-sys]
 opt-level = 2
 [profile.dev.package.risc0-zkvm]
 opt-level = 2
