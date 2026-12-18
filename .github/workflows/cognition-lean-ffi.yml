@@ -38,6 +38,9 @@ jobs:
             cognition/arkhe-world-model/Cargo.toml
             cognition/arkhe-learning/Cargo.toml
             cognition/arkhe-metacognition/Cargo.toml
+            integration/arkhe-federation-proto/Cargo.toml
+            verification/crates/arkhe-verify-core/Cargo.toml
+            orchestration/arkhe-runtime/Cargo.toml
           extra-paths: |
             scripts/sync_agi_params.py
             .github/workflows/cognition-lean-ffi.yml
@@ -58,7 +61,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe
-          ref: 37a2638c314a9b3fd75c7a930ce3b08aca9f1803
+          ref: b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c
           path: external/arkhe
           persist-credentials: false
 
@@ -108,3 +111,5 @@ jobs:
           cargo test --locked -p arkhe-world-model --test lean_ffi_causal_gate
           cargo test --locked -p arkhe-learning --test lean_ffi_meta_gate
           cargo test --locked -p arkhe-metacognition --test lean_ffi_alignment_gate
+          cargo test --locked -p arkhe-federation-proto
+          cargo test --locked -p arkhe-runtime --test federation_e2e

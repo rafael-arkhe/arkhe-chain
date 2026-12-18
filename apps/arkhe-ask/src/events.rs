@@ -43,6 +43,10 @@ pub const DEFAULT_WORKER_PG_MAX_CONNECTIONS: u32 = 3;
 pub const DEFAULT_EXTERNAL_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default lease duration held by an outbox relay worker while publishing to Kafka.
 pub const DEFAULT_OUTBOX_LEASE_DURATION: Duration = Duration::from_secs(30);
+/// Default maximum concurrent per-partition Kafka `OffsetAt::Latest` RPCs during lag checks.
+pub const DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY: usize = 16;
+/// Default per-partition timeout for Kafka `OffsetAt::Latest` RPCs during lag checks.
+pub const DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default cadence for background Kafka partition lag sampling.
 pub const DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Default maximum concurrency for per-partition `OffsetAt::Latest` RPC fan-out.
@@ -1726,47 +1730,107 @@ impl PgProofJournal {
     /// Reads all durable topic cursors in a single `ask_kafka_cursors` transaction and
     /// fans out per-partition `OffsetAt::Latest` RPCs concurrently with bounded concurrency.
     pub async fn kafka_offset_lag(&self, bus: &KafkaBus) -> Result<u64, String> {
+        compute_kafka_offset_lag(
+            self,
+            &bus.topic,
+            &bus.partitions,
+            DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await
+    }
+}
+
+/// Cursor lookup seam for computing Kafka consumer offset lag.
+#[async_trait]
+pub trait KafkaCursorStore: Send + Sync {
+    /// Fetch all durable `(partition, next_offset)` cursors for `topic` in a single query.
+    async fn fetch_topic_cursors(&self, topic: &str) -> Result<HashMap<i32, i64>, String>;
+}
+
+/// Per-partition Kafka high-watermark lookup seam for lag calculation.
+#[async_trait]
+pub trait KafkaPartitionOffsetClient: Send + Sync {
+    /// Fetch the latest high-watermark offset (`OffsetAt::Latest`) for this partition.
+    async fn latest_offset(&self) -> Result<i64, String>;
+}
+
+#[async_trait]
+impl KafkaCursorStore for PgProofJournal {
+    async fn fetch_topic_cursors(&self, topic: &str) -> Result<HashMap<i32, i64>, String> {
         let mut tx = self.pool.begin_system().await?;
         let rows: Vec<(i32, i64)> =
             sqlx::query_as("SELECT partition, next_offset FROM ask_kafka_cursors WHERE topic = $1")
-                .bind(&bus.topic)
+                .bind(topic)
                 .fetch_all(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
         tx.commit().await?;
-        let cursors: HashMap<i32, i64> = rows.into_iter().collect();
-
-        let partitions = Arc::new(bus.partitions.clone());
-        let partition_ids: Vec<i32> = bus.partitions.keys().copied().collect();
-        let per_partition = sample_partition_lags(
-            partition_ids,
-            &cursors,
-            DEFAULT_LAG_SAMPLE_CONCURRENCY,
-            move |partition_id| {
-                let partitions = Arc::clone(&partitions);
-                async move {
-                    let partition_client = partitions
-                        .get(&partition_id)
-                        .ok_or_else(|| format!("unknown Kafka partition {partition_id}"))?;
-                    tokio::time::timeout(
-                        Duration::from_secs(10),
-                        partition_client.get_offset(OffsetAt::Latest),
-                    )
-                    .await
-                    .map_err(|_| "Kafka latest offset timed out")?
-                    .map_err(|e| e.to_string())
-                }
-            },
-        )
-        .await?;
-
-        let mut total_lag = 0u64;
-        for (partition_id, lag) in per_partition {
-            crate::telemetry::record_kafka_partition_offset_lag(partition_id, lag);
-            total_lag = total_lag.saturating_add(lag);
-        }
-        Ok(total_lag)
+        Ok(rows.into_iter().collect())
     }
+}
+
+#[async_trait]
+impl KafkaPartitionOffsetClient for PartitionClient {
+    async fn latest_offset(&self) -> Result<i64, String> {
+        self.get_offset(OffsetAt::Latest)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Compute aggregate and per-partition non-negative Kafka offset lag for `topic`
+/// by fetching all partition cursors in one query and running per-partition
+/// `OffsetAt::Latest` RPCs concurrently with bounded concurrency and timeout.
+pub async fn compute_kafka_offset_lag<C, P>(
+    cursor_store: &C,
+    topic: &str,
+    partitions: &BTreeMap<i32, Arc<P>>,
+    rpc_timeout: Duration,
+    max_concurrency: usize,
+) -> Result<u64, String>
+where
+    C: KafkaCursorStore + ?Sized,
+    P: KafkaPartitionOffsetClient + 'static,
+{
+    if partitions.is_empty() {
+        return Ok(0);
+    }
+    let cursors = cursor_store.fetch_topic_cursors(topic).await?;
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrency.max(1)));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (&partition_id, partition_client) in partitions {
+        let next_offset = cursors.get(&partition_id).copied().unwrap_or(0);
+        let client = Arc::clone(partition_client);
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "Kafka offset semaphore closed".to_string())?;
+            let latest = tokio::time::timeout(rpc_timeout, client.latest_offset())
+                .await
+                .map_err(|_| "Kafka latest offset timed out".to_string())??;
+            let lag = latest.saturating_sub(next_offset).max(0) as u64;
+            Ok::<(i32, u64), String>((partition_id, lag))
+        });
+    }
+
+    let mut partition_lags = Vec::with_capacity(partitions.len());
+    while let Some(joined) = join_set.join_next().await {
+        let (partition_id, lag) =
+            joined.map_err(|e| format!("Kafka latest offset task failed: {e}"))??;
+        partition_lags.push((partition_id, lag));
+    }
+    partition_lags.sort_unstable_by_key(|&(partition_id, _)| partition_id);
+
+    let mut total_lag = 0u64;
+    for (partition_id, lag) in partition_lags {
+        crate::telemetry::record_kafka_partition_offset_lag(partition_id, lag);
+        total_lag = total_lag.saturating_add(lag);
+    }
+    Ok(total_lag)
 }
 
 /// Fan out per-partition `OffsetAt::Latest` fetches with bounded concurrency and compute
@@ -3201,6 +3265,215 @@ mod unit_tests {
         assert!(worker.max_connections >= 2);
         assert!(http.acquire_timeout > Duration::ZERO);
         assert!(worker.acquire_timeout > Duration::ZERO);
+    }
+
+    struct StubCursorStore {
+        cursors: HashMap<i32, i64>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl KafkaCursorStore for StubCursorStore {
+        async fn fetch_topic_cursors(&self, _topic: &str) -> Result<HashMap<i32, i64>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.cursors.clone())
+        }
+    }
+
+    struct CappedClient {
+        latest: i64,
+        delay: Duration,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        peak_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl KafkaPartitionOffsetClient for CappedClient {
+        async fn latest_offset(&self) -> Result<i64, String> {
+            let active = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.latest)
+        }
+    }
+
+    enum ScriptedPartitionOutcome {
+        FailAfter(Duration, &'static str),
+        HangUntilCancelled {
+            started: Arc<tokio::sync::Notify>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        },
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl KafkaPartitionOffsetClient for ScriptedPartitionOutcome {
+        async fn latest_offset(&self) -> Result<i64, String> {
+            match self {
+                Self::FailAfter(delay, msg) => {
+                    tokio::time::sleep(*delay).await;
+                    Err((*msg).to_string())
+                }
+                Self::HangUntilCancelled { started, cancelled } => {
+                    let _guard = DropFlag(Arc::clone(cancelled));
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_kafka_offset_lag_enforces_semaphore_concurrency_cap() {
+        let store = StubCursorStore {
+            cursors: HashMap::from([(0, 1), (1, 2), (2, 3), (3, 4)]),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut partitions = BTreeMap::new();
+        for pid in 0..8 {
+            partitions.insert(
+                pid,
+                Arc::new(CappedClient {
+                    latest: 10,
+                    delay: Duration::from_millis(15),
+                    in_flight: Arc::clone(&in_flight),
+                    peak_in_flight: Arc::clone(&peak_in_flight),
+                }),
+            );
+        }
+
+        let total = compute_kafka_offset_lag(
+            &store,
+            "arkhe.proofs.v1",
+            &partitions,
+            Duration::from_secs(2),
+            3,
+        )
+        .await
+        .unwrap();
+
+        // Partitions 0..4 have cursors 1..=4 -> lags 9+8+7+6 = 30.
+        // Partitions 4..8 default to cursor 0 -> lags 10*4 = 40.
+        assert_eq!(total, 70);
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let peak = peak_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&peak),
+            "expected bounded concurrency in 2..=3, got {peak}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_kafka_offset_lag_cancels_inflight_tasks_on_error_and_timeout() {
+        let store = StubCursorStore {
+            cursors: HashMap::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        // 1. Broker error parity + sibling cancellation via JoinSet drop.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut partitions = BTreeMap::new();
+        partitions.insert(
+            0,
+            Arc::new(ScriptedPartitionOutcome::FailAfter(
+                Duration::from_millis(15),
+                "simulated broker failure",
+            )),
+        );
+        partitions.insert(
+            1,
+            Arc::new(ScriptedPartitionOutcome::HangUntilCancelled {
+                started: Arc::clone(&started),
+                cancelled: Arc::clone(&cancelled),
+            }),
+        );
+
+        let err = compute_kafka_offset_lag(
+            &store,
+            "arkhe.proofs.v1",
+            &partitions,
+            Duration::from_secs(5),
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "simulated broker failure");
+        tokio::task::yield_now().await;
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "remaining in-flight partition task must be cancelled on JoinSet drop"
+        );
+
+        // 2. Per-partition timeout parity + sibling cancellation.
+        let started_t = Arc::new(tokio::sync::Notify::new());
+        let cancelled_t = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut timeout_partitions = BTreeMap::new();
+        timeout_partitions.insert(
+            0,
+            Arc::new(ScriptedPartitionOutcome::HangUntilCancelled {
+                started: Arc::clone(&started_t),
+                cancelled: Arc::clone(&cancelled_t),
+            }),
+        );
+        timeout_partitions.insert(
+            1,
+            Arc::new(ScriptedPartitionOutcome::FailAfter(
+                Duration::from_secs(5),
+                "too late",
+            )),
+        );
+
+        let timeout_err = compute_kafka_offset_lag(
+            &store,
+            "arkhe.proofs.v1",
+            &timeout_partitions,
+            Duration::from_millis(25),
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err, "Kafka latest offset timed out");
+        tokio::task::yield_now().await;
+        assert!(
+            cancelled_t.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out partition task must be cancelled on JoinSet drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn compute_kafka_offset_lag_empty_partitions_skips_cursor_query() {
+        let store = StubCursorStore {
+            cursors: HashMap::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let partitions: BTreeMap<i32, Arc<CappedClient>> = BTreeMap::new();
+        let total = compute_kafka_offset_lag(
+            &store,
+            "arkhe.proofs.v1",
+            &partitions,
+            DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT,
+            DEFAULT_KAFKA_OFFSET_LAG_CONCURRENCY,
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, 0);
+        assert_eq!(store.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

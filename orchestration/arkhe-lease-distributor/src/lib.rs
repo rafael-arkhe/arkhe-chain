@@ -712,7 +712,7 @@ mod tests {
         let verifier = SafetyEpochLeaseVerifier::with_single_key("dist-v1", key.verifying_key())
             .with_bus(bus.clone());
 
-        // 1. Nominal tick -> relays recordHeartbeat on-chain & writes valid lease
+        // 1. Nominal tick -> relays recordHeartbeat on-chain & writes valid v2 lease
         let out = distributor.publish_once_at(1_700_000_100).await.unwrap();
         match out {
             PublishOutcome::PublishedNominal {
@@ -720,14 +720,39 @@ mod tests {
                 relayed_on_chain,
             } => {
                 assert!(relayed_on_chain);
+                assert_eq!(lease.version, 2);
+                assert!(lease
+                    .canonical_signing_bytes()
+                    .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
                 assert_eq!(lease.juno_block_height, 100);
                 verifier
                     .verify_lease_at(&lease, 1_700_000_101, Instant::now())
                     .expect("published lease must verify");
+
+                // Legacy v1 leases must be rejected fail-closed
+                let mut legacy_v1 = lease.clone();
+                legacy_v1.version = 1;
+                assert_eq!(
+                    verifier.verify_lease_at(&legacy_v1, 1_700_000_101, Instant::now()),
+                    Err(SafetyLeaseError::UnsupportedVersion(1))
+                );
             }
             other => panic!("expected PublishedNominal, got {other:?}"),
         }
         assert_eq!(evm.recorded.lock().unwrap().len(), 1);
+
+        // Verify cross-repo v2 golden vector fixture compatibility
+        let golden: serde_json::Value =
+            serde_json::from_str(arkhe_kernel::safety_lease::GOLDEN_VECTORS_V2_JSON)
+                .expect("parse golden v2 vectors");
+        let golden_nominal: SafetyEpochLease =
+            serde_json::from_value(golden["nominal_none"]["lease"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(golden_nominal.canonical_signing_bytes()),
+            golden["nominal_none"]["canonical_signing_bytes_hex"]
+                .as_str()
+                .unwrap()
+        );
 
         // 2. Consensus stall -> distributor stops renewing so local TTL expires fail-closed
         let stall = distributor.publish_once_at(1_700_000_125).await.unwrap();

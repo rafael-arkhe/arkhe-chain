@@ -20,6 +20,8 @@ from .bundle import (
 from .co_attestation import (
     APPROVED,
     CO_ATTESTATION_DOMAIN,
+    CO_ATTESTATION_DOMAIN_V1,
+    CO_ATTESTATION_DOMAIN_V2,
     PQ_STARK_DOMAIN,
     REJECTED_DEPRECATED_PROOF_SCHEME,
     REJECTED_INVALID_PROOF,
@@ -34,6 +36,7 @@ from .co_attestation import (
     SchemeProofEnvelope,
     WavsSgxTeeAttestation,
     derive_co_attestation_report_data,
+    derive_co_attestation_report_data_with_domain,
 )
 from .contract import (
     SIG_ALG_ED25519,
@@ -73,6 +76,8 @@ __all__ = [
     "AuthorizationRejected",
     "BUNDLE_VERSION",
     "CO_ATTESTATION_DOMAIN",
+    "CO_ATTESTATION_DOMAIN_V1",
+    "CO_ATTESTATION_DOMAIN_V2",
     "CoAttestedProofBundle",
     "GateDecision",
     "MultiSchemeProverRelayer",
@@ -100,6 +105,7 @@ __all__ = [
     "canonicalize_rfc0002_object",
     "compute_ovb_mmr_root",
     "derive_co_attestation_report_data",
+    "derive_co_attestation_report_data_with_domain",
     "derive_ed25519_public_key",
     "evaluate",
     "evaluate_rfc0002_conformance",
