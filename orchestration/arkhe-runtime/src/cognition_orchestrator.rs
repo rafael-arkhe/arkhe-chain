@@ -43,7 +43,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -374,14 +373,13 @@ impl HydratedEvidenceSnapshot {
     }
 }
 
-const EVIDENCE_READ_CONCURRENCY: usize = 8;
-
 async fn hydrate_from_core_reader<E: CoreEvidenceReader>(
     reader: &E,
     evidence_refs: &[Digest32],
 ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+    let mut snapshot = HydratedEvidenceSnapshot::default();
     let mut seen = HashSet::with_capacity(evidence_refs.len());
-    let mut unique_hashes = Vec::with_capacity(evidence_refs.len());
+    let mut unique_refs = Vec::with_capacity(evidence_refs.len());
     for &digest in evidence_refs {
         if !seen.insert(digest) {
             continue;
@@ -391,28 +389,22 @@ async fn hydrate_from_core_reader<E: CoreEvidenceReader>(
                 "referência de evidência não pode ser Digest32::ZERO".into(),
             ));
         }
-        unique_hashes.push(digest);
+        unique_refs.push(digest);
     }
-
-    let mut snapshot = HydratedEvidenceSnapshot::default();
-    let mut reads = stream::iter(unique_hashes)
-        .map(|digest| async move {
-            let envelope = reader
-                .get(digest)
-                .await
-                .map_err(CognitiveOrchestrationError::Storage)?
-                .ok_or_else(|| {
-                    CognitiveOrchestrationError::EvidenceNotFound(format!(
-                        "envelope {} ausente no armazenamento de evidências",
-                        digest.to_hex()
-                    ))
-                })?;
-            Ok::<_, CognitiveOrchestrationError>((digest, envelope))
-        })
-        .buffer_unordered(EVIDENCE_READ_CONCURRENCY);
-
-    while let Some(result) = reads.next().await {
-        let (digest, envelope) = result?;
+    if unique_refs.is_empty() {
+        return Ok(snapshot);
+    }
+    let mut fetched = reader
+        .get_batch(&unique_refs)
+        .await
+        .map_err(CognitiveOrchestrationError::Storage)?;
+    for digest in unique_refs {
+        let envelope = fetched.remove(&digest).ok_or_else(|| {
+            CognitiveOrchestrationError::EvidenceNotFound(format!(
+                "envelope {} ausente no armazenamento de evidências",
+                digest.to_hex()
+            ))
+        })?;
         snapshot.envelopes.insert(digest, envelope);
     }
     Ok(snapshot)
@@ -427,38 +419,24 @@ async fn persist_via_committer<E: CoreEvidenceReader + EvidenceCommitter>(
 ) -> Result<Digest32, CognitiveOrchestrationError> {
     let payload_digest = record.digest();
     let mut seen = HashSet::with_capacity(record.evidence_refs.len());
-    let mut unique_parents = Vec::with_capacity(record.evidence_refs.len());
-    for &parent in &record.evidence_refs {
-        if seen.insert(parent) {
-            unique_parents.push(parent);
-        }
-    }
-
-    let mut existing_parents = HashSet::with_capacity(unique_parents.len());
-    {
-        let mut reads = stream::iter(unique_parents.iter().copied())
-            .map(|parent| async move {
-                let exists = store
-                    .get(parent)
-                    .await
-                    .map_err(CognitiveOrchestrationError::Storage)?
-                    .is_some();
-                Ok::<_, CognitiveOrchestrationError>((parent, exists))
-            })
-            .buffer_unordered(EVIDENCE_READ_CONCURRENCY);
-
-        while let Some(result) = reads.next().await {
-            let (parent, exists) = result?;
-            if exists {
-                existing_parents.insert(parent);
-            }
-        }
-    }
-
-    let causal_parents = unique_parents
-        .into_iter()
-        .filter(|parent| existing_parents.contains(parent))
+    let unique_parents: Vec<Digest32> = record
+        .evidence_refs
+        .iter()
+        .copied()
+        .filter(|parent| seen.insert(*parent))
         .collect();
+    let causal_parents = if unique_parents.is_empty() {
+        Vec::new()
+    } else {
+        let existing = store
+            .get_batch(&unique_parents)
+            .await
+            .map_err(CognitiveOrchestrationError::Storage)?;
+        unique_parents
+            .into_iter()
+            .filter(|parent| existing.contains_key(parent))
+            .collect()
+    };
     let mut envelope = EvidenceEnvelope {
         record_hash: Digest32::ZERO,
         kind: kind.to_string(),
@@ -1231,11 +1209,14 @@ mod tests {
     use arkhe_world_model::{CausalEdge, CausalGraph, Intervention};
     use axum::{
         body::{to_bytes, Body},
-        http::{header, Method, Request},
+        http::{header, Method, Request, StatusCode},
     };
     use std::{
         collections::HashMap,
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
         time::{Duration, Instant},
     };
     use tower::ServiceExt;
@@ -1246,11 +1227,11 @@ mod tests {
         fn authorize_cognition(
             &self,
             _intent: &WorkIntent,
-            _record: &WorkerExecutionRecord,
+            record: &WorkerExecutionRecord,
             _policy: &PolicyBinding,
         ) -> AuthorizationDecision {
             AuthorizationDecision::Allow {
-                authorization_ref: Digest32::blake3(b"TEST:AUTH:v1\0", b"ok"),
+                authorization_ref: record.digest(),
             }
         }
     }
@@ -1258,7 +1239,7 @@ mod tests {
     struct DelayedMockEvidenceStore {
         delay: Duration,
         envelopes: Mutex<HashMap<Digest32, EvidenceEnvelope>>,
-        get_counts: Mutex<HashMap<Digest32, usize>>,
+        lookup_counts: Mutex<HashMap<Digest32, usize>>,
         committed: Mutex<Vec<EvidenceEnvelope>>,
     }
 
@@ -1271,21 +1252,26 @@ mod tests {
             Self {
                 delay,
                 envelopes: Mutex::new(map),
-                get_counts: Mutex::new(HashMap::new()),
+                lookup_counts: Mutex::new(HashMap::new()),
                 committed: Mutex::new(Vec::new()),
             }
         }
 
         fn reset_counts(&self) {
-            self.get_counts.lock().unwrap().clear();
+            self.lookup_counts.lock().unwrap().clear();
         }
 
         fn call_count(&self, digest: Digest32) -> usize {
-            *self.get_counts.lock().unwrap().get(&digest).unwrap_or(&0)
+            *self
+                .lookup_counts
+                .lock()
+                .unwrap()
+                .get(&digest)
+                .unwrap_or(&0)
         }
 
         fn total_calls(&self) -> usize {
-            self.get_counts.lock().unwrap().values().sum()
+            self.lookup_counts.lock().unwrap().values().sum()
         }
     }
 
@@ -1293,11 +1279,32 @@ mod tests {
     impl CoreEvidenceReader for DelayedMockEvidenceStore {
         async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
             {
-                let mut counts = self.get_counts.lock().unwrap();
+                let mut counts = self.lookup_counts.lock().unwrap();
                 *counts.entry(record_hash).or_insert(0) += 1;
             }
             tokio::time::sleep(self.delay).await;
             Ok(self.envelopes.lock().unwrap().get(&record_hash).cloned())
+        }
+
+        async fn get_batch(
+            &self,
+            hashes: &[Digest32],
+        ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+            {
+                let mut counts = self.lookup_counts.lock().unwrap();
+                for &hash in hashes {
+                    *counts.entry(hash).or_insert(0) += 1;
+                }
+            }
+            tokio::time::sleep(self.delay).await;
+            let envelopes = self.envelopes.lock().unwrap();
+            let mut results = HashMap::with_capacity(hashes.len());
+            for &hash in hashes {
+                if let Some(envelope) = envelopes.get(&hash) {
+                    results.insert(hash, envelope.clone());
+                }
+            }
+            Ok(results)
         }
     }
 
@@ -1414,7 +1421,7 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert!(
             route_elapsed < Duration::from_millis(100),
-            "esperado <100ms para 10 hashes distintos em paralelo, obtido {route_elapsed:?}"
+            "esperado <100ms para 10 hashes distintos em lote, obtido {route_elapsed:?}"
         );
         for &h in &hashes {
             assert_eq!(
@@ -1448,14 +1455,14 @@ mod tests {
 
         assert!(
             persist_elapsed < Duration::from_millis(100),
-            "esperado <100ms para 10 pais distintos em paralelo, obtido {persist_elapsed:?}"
+            "esperado <100ms para 10 pais distintos em lote, obtido {persist_elapsed:?}"
         );
         assert_eq!(store.total_calls(), hashes.len());
         for &h in &hashes {
             assert_eq!(
                 store.call_count(h),
                 1,
-                "pai duplicado {} deveria gerar exatamente 1 chamada get()",
+                "pai duplicado {} deveria gerar exatamente 1 consulta",
                 h.to_hex()
             );
         }
@@ -1469,5 +1476,195 @@ mod tests {
             persisted_env.causal_parents, hashes,
             "causal_parents deve preservar ordem determinística de primeira aparição"
         );
+    }
+
+    struct CountingEvidenceStore {
+        inner: arkhe_wormgraph::WormGraph,
+        get_calls: AtomicUsize,
+        get_batch_calls: AtomicUsize,
+        batch_inputs: Mutex<Vec<Vec<Digest32>>>,
+    }
+
+    impl CountingEvidenceStore {
+        fn new() -> Self {
+            Self {
+                inner: arkhe_wormgraph::WormGraph::new(),
+                get_calls: AtomicUsize::new(0),
+                get_batch_calls: AtomicUsize::new(0),
+                batch_inputs: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CoreEvidenceReader for CountingEvidenceStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(record_hash).await
+        }
+
+        async fn get_batch(
+            &self,
+            hashes: &[Digest32],
+        ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+            self.get_batch_calls.fetch_add(1, Ordering::SeqCst);
+            self.batch_inputs.lock().unwrap().push(hashes.to_vec());
+            self.inner.get_batch(hashes).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceCommitter for CountingEvidenceStore {
+        async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+            self.inner.append_verified(evidence).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CognitiveEvidenceStore for CountingEvidenceStore {
+        async fn hydrate_snapshot(
+            &self,
+            evidence_refs: &[Digest32],
+        ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+            hydrate_from_core_reader(self, evidence_refs).await
+        }
+
+        async fn persist_worker_record(
+            &self,
+            record: &WorkerExecutionRecord,
+            kind: &str,
+            subject: Digest32,
+            policy_digest: Option<Digest32>,
+        ) -> Result<Digest32, CognitiveOrchestrationError> {
+            persist_via_committer(self, record, kind, subject, policy_digest).await
+        }
+    }
+
+    #[tokio::test]
+    async fn cognition_route_lineage_uses_batched_wormgraph_query() {
+        let store = Arc::new(CountingEvidenceStore::new());
+
+        // Semeia 20 registros encadeados com pais compartilhados (4 raízes + 16 filhos).
+        let mut shared_roots = Vec::with_capacity(4);
+        let mut all_seeded = Vec::with_capacity(20);
+        for idx in 0..4u32 {
+            let env = arkhe_wormgraph::WormGraph::build_canonical_envelope(
+                "arkhe/test-root/v1",
+                Digest32::blake3(b"TEST:ROOT:SUBJ:v1\0", &idx.to_le_bytes()),
+                Digest32::blake3(b"TEST:ROOT:PAYL:v1\0", &idx.to_le_bytes()),
+                None,
+                vec![],
+            );
+            let hash = store.inner.append_verified(env).await.unwrap();
+            shared_roots.push(hash);
+            all_seeded.push(hash);
+        }
+        for idx in 0..16u32 {
+            let parent_a = shared_roots[(idx as usize) % shared_roots.len()];
+            let parent_b = shared_roots[((idx as usize) + 1) % shared_roots.len()];
+            let env = arkhe_wormgraph::WormGraph::build_canonical_envelope(
+                "arkhe/test-child/v1",
+                Digest32::blake3(b"TEST:CHILD:SUBJ:v1\0", &idx.to_le_bytes()),
+                Digest32::blake3(b"TEST:CHILD:PAYL:v1\0", &idx.to_le_bytes()),
+                None,
+                vec![parent_a, parent_b],
+            );
+            let hash = store.inner.append_verified(env).await.unwrap();
+            all_seeded.push(hash);
+        }
+        assert_eq!(all_seeded.len(), 20);
+
+        // Inclui os 20 registros semeados mais duplicatas de pais compartilhados na requisição.
+        let mut request_refs = all_seeded.clone();
+        request_refs.extend_from_slice(&shared_roots);
+        request_refs.extend_from_slice(&shared_roots);
+        assert_eq!(request_refs.len(), 28);
+
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::with_authorizer(
+            AllowAllAuthorizer,
+            Arc::clone(&store),
+        ));
+        let token = "tok-batch-lineage-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        let body = serde_json::to_vec(&RagGroundRequest {
+            tenant: "tenant-batch".into(),
+            subject: "lineage-check".into(),
+            query: "auditoria causal em lote".into(),
+            answer: "evidencias auditadas em lote deterministico".into(),
+            documents: vec![RagDocumentInput {
+                id: "doc-1".into(),
+                tenant: "tenant-batch".into(),
+                text: "auditoria causal em lote com evidencias verificadas".into(),
+            }],
+            top_k: Some(1),
+            evidence_refs: request_refs,
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let parsed: RagGroundResponse =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(parsed.hydrated_evidence_refs.len(), 20);
+
+        // Deve usar get_batch (<= 2 chamadas: hidratação + persistência) e zero chamadas get individuais.
+        assert_eq!(
+            store.get_calls.load(Ordering::SeqCst),
+            0,
+            "rota cognitiva não deve executar consultas sequenciais CoreEvidenceReader::get"
+        );
+        let batch_calls = store.get_batch_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&batch_calls),
+            "esperado 1..=2 chamadas get_batch, obtido {batch_calls}"
+        );
+
+        let recorded_batches = store.batch_inputs.lock().unwrap().clone();
+        assert_eq!(recorded_batches.len(), batch_calls);
+        assert_eq!(
+            recorded_batches[0].len(),
+            20,
+            "hidratação deve deduplicar os 28 hashes de entrada em exatamente 20 únicos"
+        );
+        for batch in &recorded_batches {
+            let unique: HashSet<Digest32> = batch.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                batch.len(),
+                "chamada get_batch recebeu hashes duplicados"
+            );
+        }
+
+        let persisted = store
+            .inner
+            .get(parsed.persisted_record_hash)
+            .await
+            .unwrap()
+            .expect("envelope persistido deve existir no WormGraph");
+        let persisted_parents: HashSet<Digest32> =
+            persisted.causal_parents.iter().copied().collect();
+        for seeded_hash in &all_seeded {
+            assert!(
+                persisted_parents.contains(seeded_hash),
+                "pai semeado {} deve constar em causal_parents",
+                seeded_hash.to_hex()
+            );
+        }
     }
 }

@@ -2369,6 +2369,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",
  "serde",
@@ -2718,7 +2719,6 @@ dependencies = [
  "axum 0.8.9",
  "clap",
  "ed25519-dalek",
- "futures-util",
  "hex",
  "metrics",
  "metrics-exporter-prometheus",
@@ -2824,6 +2824,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "metrics",
  "rcgen",
  "serde",
  "serde_json",

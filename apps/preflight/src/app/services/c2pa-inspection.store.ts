@@ -84,6 +84,7 @@ export class C2paInspectionStore {
   // Inspector UI state
   readonly activeInspectorTarget = signal<'A' | 'B'>('A');
   readonly expandedTargetDetail = signal<'A' | 'B' | null>(null);
+  readonly pendingExternalFocusTarget = signal<'A' | 'B' | null>(null);
   readonly hasLocalFileA = signal<boolean>(false);
   readonly hasLocalFileB = signal<boolean>(false);
   readonly inspectionSettledSeq = signal<number>(0);
@@ -390,6 +391,7 @@ export class C2paInspectionStore {
     this.dropzoneError.set(null);
     this.intakeMessages.set([]);
     this.expandedTargetDetail.set(null);
+    this.pendingExternalFocusTarget.set(null);
   }
 
   /**
@@ -445,15 +447,21 @@ export class C2paInspectionStore {
   expandTargetDetail(target: 'A' | 'B'): void {
     this.activeInspectorTarget.set(target);
     this.expandedTargetDetail.set(target);
+    this.pendingExternalFocusTarget.set(target);
   }
 
   toggleTargetDetail(target: 'A' | 'B'): void {
+    this.pendingExternalFocusTarget.set(null);
     if (this.expandedTargetDetail() === target) {
       this.expandedTargetDetail.set(null);
       return;
     }
     this.activeInspectorTarget.set(target);
     this.expandedTargetDetail.set(target);
+  }
+
+  clearExternalFocusTarget(): void {
+    this.pendingExternalFocusTarget.set(null);
   }
 
   setDropzoneError(message: string | null): void {

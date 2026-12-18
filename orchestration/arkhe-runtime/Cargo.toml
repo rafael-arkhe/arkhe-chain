@@ -30,7 +30,6 @@ arkhe-exec-adapter = { path = "../../integration/arkhe-exec-adapter" }
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
 tokio = { workspace = true, features = ["net", "process", "io-util", "signal"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-futures-util.workspace = true
 tonic = { version = "0.12", features = ["transport", "tls"] }
 
 arkhe-wormgraph = { path = "../../evidence/arkhe-wormgraph" }

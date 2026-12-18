@@ -103,7 +103,7 @@ export function buildAudioPath(title: string, year: number | null): string {
             type="button"
             data-testid="copy-preflight-command"
             (click)="copyCommand()"
-            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
+            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
           >
             <mat-icon
               class="text-xs text-amber-400"
@@ -112,6 +112,13 @@ export function buildAudioPath(title: string, year: number | null): string {
             ></mat-icon>
             <span>{{ copyError() ? 'Erro ao copiar' : copiedCommand() ? 'Copiado!' : 'Copiar comando' }}</span>
           </button>
+          <span
+            class="sr-only"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="preflight-copy-status"
+          >{{ copyStatusMessage() }}</span>
         </div>
         <pre
           class="p-2.5 rounded-md bg-slate-950/90 border border-slate-800/80 text-[11px] overflow-x-auto select-all"
@@ -126,6 +133,7 @@ export class PreflightVerificationCard {
   readonly exportHash = input<string>('');
   readonly copiedCommand = signal<boolean>(false);
   readonly copyError = signal<boolean>(false);
+  readonly copyStatusMessage = signal<string>('');
 
   readonly preflightVerification: Signal<PreflightVerificationState> = computed(() => {
     const currentReport = this.report();
@@ -234,10 +242,15 @@ export class PreflightVerificationCard {
       await navigator.clipboard.writeText(this.cliPreflightCommand());
       this.copyError.set(false);
       this.copiedCommand.set(true);
-      setTimeout(() => this.copiedCommand.set(false), 2000);
+      this.copyStatusMessage.set('Comando de auditoria copiado para a área de transferência.');
+      setTimeout(() => {
+        this.copiedCommand.set(false);
+        this.copyStatusMessage.set('');
+      }, 2000);
     } catch {
       this.copiedCommand.set(false);
       this.copyError.set(true);
+      this.copyStatusMessage.set('Erro ao copiar o comando de auditoria.');
     }
   }
 }

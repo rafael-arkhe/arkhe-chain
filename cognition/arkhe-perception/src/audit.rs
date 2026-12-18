@@ -15,11 +15,141 @@ use crate::vision::{
     CalibratedStereoDatasetReader, CameraFaultMode, StereoCameraCaptureAdapter, StereoFrameSource,
     TensorRtYoloV8Config, VerificationMode, VisionPipeline, DEFAULT_VISION_STALE_THRESHOLD_NS,
 };
-#[cfg(not(target_arch = "wasm32"))]
 use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Amostra determinística de anomalia/perturbação sensorial coletada sobre
+/// replay gravado de IMU e visão para avaliação de ablação ACAL (GWT ↔ HOT).
+///
+/// # Disciplina epistemológica (τ)
+/// Amostras derivadas de replay gravado em memória (`RecordedImuFrameSource` e
+/// dataset estéreo calibrado) produzem evidência classificada como **`DERIVADO`**,
+/// nunca **`CONFIRMADO`** em hardware.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerceptionAnomalySample {
+    /// Seed determinística da execução pareada (acoplado vs. lesionado).
+    pub seed: u64,
+    /// Digest criptográfico BLAKE3 vinculando seed, `skew` e perturbação sensorial.
+    pub sample_digest: Digest32,
+    /// Módulo produtor do evento sensorial (ex.: `"arkhe-perception/audit"`).
+    pub source_module: String,
+    /// Skew temporal observado `|t_imu - t_visao|` em nanossegundos (`PC-1`).
+    pub skew_ns: u64,
+    /// Indica se o `TemporalAlignmentValidator` rejeitou o par por exceder `max_skew_ns`.
+    pub skew_rejected: bool,
+    /// Indica se a leitura da IMU violou finitude ou limites físicos (`PC-4`).
+    pub imu_invalid: bool,
+    /// Indica se o snapshot de visão estava obsoleto (`PC-6`).
+    pub vision_stale: bool,
+    /// Nível normalizado de perturbação/ruído sensorial (`>= 0.0`) encaminhado ao monitor.
+    pub sensory_noise_level: f64,
+    /// Saliência do evento sensorial em basis points (`0..=10_000`).
+    pub salience_bps: u16,
+    /// Taxa efetiva medida do loop EKF proprioceptivo (Hz).
+    pub ekf_effective_hz: f64,
+    /// Latência observada do pipeline de visão (ms).
+    pub vision_latency_ms: f64,
+}
+
+impl PerceptionAnomalySample {
+    /// Domínio canônico BLAKE3 para derivação determinística do digest da amostra.
+    pub const DIGEST_DOMAIN: &'static [u8] = b"AKG:PERCEPTION:ACAL_ANOMALY_SAMPLE:v1\0";
+
+    /// Constrói uma amostra de anomalia sensorial com `sample_digest` determinístico.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_recorded_replay(
+        seed: u64,
+        source_module: impl Into<String>,
+        skew_ns: u64,
+        skew_rejected: bool,
+        imu_invalid: bool,
+        vision_stale: bool,
+        sensory_noise_level: f64,
+        salience_bps: u16,
+        ekf_effective_hz: f64,
+        vision_latency_ms: f64,
+    ) -> Self {
+        let source_module = source_module.into();
+        let mut payload = Vec::with_capacity(48);
+        payload.extend_from_slice(&seed.to_le_bytes());
+        payload.extend_from_slice(&skew_ns.to_le_bytes());
+        payload.push(u8::from(skew_rejected));
+        payload.push(u8::from(imu_invalid));
+        payload.push(u8::from(vision_stale));
+        payload.extend_from_slice(&sensory_noise_level.to_bits().to_le_bytes());
+        payload.extend_from_slice(&salience_bps.to_le_bytes());
+        let sample_digest = Digest32::blake3(Self::DIGEST_DOMAIN, &payload);
+
+        Self {
+            seed,
+            sample_digest,
+            source_module,
+            skew_ns,
+            skew_rejected,
+            imu_invalid,
+            vision_stale,
+            sensory_noise_level,
+            salience_bps: salience_bps.min(10_000),
+            ekf_effective_hz,
+            vision_latency_ms,
+        }
+    }
+}
+
+/// Observação retornada pelo adaptador [`PerceptionMetacognitiveBridge`] após
+/// propagar uma [`PerceptionAnomalySample`] ao monitor metacognitivo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PerceptionBridgeObservation {
+    /// Digest da amostra sensorial atendida.
+    pub sample_digest: Digest32,
+    /// Indica se o evento sensorial foi atendido no canal de broadcast.
+    pub attended: bool,
+    /// Confiança calibrada emitida pelo monitor (`None` quando lesionado).
+    pub calibrated_confidence_bps: Option<u16>,
+    /// Ruído efetivo observado após o ponto de acoplamento metacognitivo.
+    pub effective_noise: f64,
+    /// Limiar de ruído ativo no monitor metacognitivo no momento da avaliação.
+    pub noise_threshold: f64,
+    /// Indica se `effective_noise` excedeu `noise_threshold`.
+    pub exceeds_noise_threshold: bool,
+    /// Indica se houve detecção de anomalia (limiar de ruído, `skew` ou IMU inválida).
+    pub anomaly_detected: bool,
+}
+
+/// Relatório determinístico retornado ao aplicar lesão metacognitiva via
+/// [`PerceptionMetacognitiveBridge::lesion_metacognition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerceptionLesionOutcome {
+    /// `true` se a chamada desativou efetivamente o monitor metacognitivo; `false` em no-op.
+    pub applied: bool,
+    /// Estado ativo anterior à chamada de lesão.
+    pub previous_active: bool,
+    /// Estado ativo após a chamada de lesão.
+    pub active_now: bool,
+}
+
+/// Adaptador de interface ablatável entre eventos de anomalia/skew de
+/// `arkhe-perception` e o monitor metacognitivo (`MetacognitiveGate`).
+///
+/// Mantém o núcleo de percepção desacoplado de `arkhe-metacognition` em tempo
+/// de produção (sem impactar o hot-path de 1 kHz nem `arkhe-kernel`), permitindo
+/// harnesses de ablação ACAL pareados (regime acoplado vs. `lesion_metacognition()`).
+pub trait PerceptionMetacognitiveBridge {
+    /// Propaga uma [`PerceptionAnomalySample`] ao monitor metacognitivo acoplado.
+    /// Retorna `None` quando o canal de broadcast está lesionado.
+    fn observe_anomaly(
+        &mut self,
+        sample: &PerceptionAnomalySample,
+    ) -> Option<PerceptionBridgeObservation>;
+
+    /// Aplica lesão explícita ao monitor metacognitivo (ablação ACAL).
+    fn lesion_metacognition(&mut self) -> PerceptionLesionOutcome;
+
+    /// Indica se o monitor metacognitivo permanece ativo neste adaptador.
+    fn is_metacognition_active(&self) -> bool;
+}
 
 /// Opções dinâmicas de execução da auditoria `PC-1`..`PC-6` (CPU PR, `real-vision` ONNX ou bancada Jetson Orin HIL).
 #[derive(Debug, Clone, Default)]
@@ -1082,12 +1212,94 @@ pub fn write_audit_artifacts(
 
 #[cfg(test)]
 mod tests {
-    use super::format_utc_timestamp;
+    use super::{
+        format_utc_timestamp, PerceptionAnomalySample, PerceptionBridgeObservation,
+        PerceptionLesionOutcome, PerceptionMetacognitiveBridge,
+    };
 
     #[test]
     fn formata_timestamps_utc_iso8601_deterministamente() {
         assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
         assert_eq!(format_utc_timestamp(1_765_521_900), "2025-12-12T06:45:00Z");
+    }
+
+    #[test]
+    fn perception_anomaly_sample_gera_digest_deterministico_e_clampa_saliencia() {
+        let a = PerceptionAnomalySample::from_recorded_replay(
+            7,
+            "arkhe-perception/audit",
+            6_200_000,
+            true,
+            false,
+            false,
+            0.105,
+            12_500,
+            1_000.0,
+            17.5,
+        );
+        let b = PerceptionAnomalySample::from_recorded_replay(
+            7,
+            "arkhe-perception/audit",
+            6_200_000,
+            true,
+            false,
+            false,
+            0.105,
+            12_500,
+            1_000.0,
+            17.5,
+        );
+        assert_eq!(a.sample_digest, b.sample_digest);
+        assert_eq!(a.salience_bps, 10_000);
+
+        struct StubBridge {
+            active: bool,
+        }
+
+        impl PerceptionMetacognitiveBridge for StubBridge {
+            fn observe_anomaly(
+                &mut self,
+                sample: &PerceptionAnomalySample,
+            ) -> Option<PerceptionBridgeObservation> {
+                let effective_noise = if self.active {
+                    sample.sensory_noise_level * 0.5
+                } else {
+                    sample.sensory_noise_level * 3.0
+                };
+                Some(PerceptionBridgeObservation {
+                    sample_digest: sample.sample_digest,
+                    attended: true,
+                    calibrated_confidence_bps: self.active.then_some(sample.salience_bps),
+                    effective_noise,
+                    noise_threshold: 0.177_479_194_022,
+                    exceeds_noise_threshold: effective_noise > 0.177_479_194_022,
+                    anomaly_detected: sample.skew_rejected || effective_noise > 0.177_479_194_022,
+                })
+            }
+
+            fn lesion_metacognition(&mut self) -> PerceptionLesionOutcome {
+                let previous_active = self.active;
+                self.active = false;
+                PerceptionLesionOutcome {
+                    applied: previous_active,
+                    previous_active,
+                    active_now: false,
+                }
+            }
+
+            fn is_metacognition_active(&self) -> bool {
+                self.active
+            }
+        }
+
+        let mut bridge = StubBridge { active: true };
+        assert!(bridge.is_metacognition_active());
+        let coupled = bridge.observe_anomaly(&a).expect("observação acoplada");
+        assert!(!coupled.exceeds_noise_threshold);
+        let lesion = bridge.lesion_metacognition();
+        assert!(lesion.applied && !lesion.active_now);
+        let lesioned = bridge.observe_anomaly(&a).expect("observação lesionada");
+        assert!(lesioned.exceeds_noise_threshold);
     }
 }
