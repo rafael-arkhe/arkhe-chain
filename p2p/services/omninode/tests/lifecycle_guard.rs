@@ -115,3 +115,117 @@ async fn omninode_requires_volatile_flag_exits_on_sigterm_and_serves_metrics() {
         "omninode deveria encerrar com código 0 em SIGTERM, obtido: {exit_status}"
     );
 }
+
+#[test]
+fn omninode_admission_prevalidates_snapshot_and_rejects_future_timestamp() {
+    use arkhe_consensus_core::{EquivocationEvidence, ValidatorRegistry};
+    use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+    use arkhe_p2p_guard::{
+        ed25519_pubkey_from_keypair, PeerAdmissionError, PeerAdmissionPolicy, StakeAdmissionConfig,
+    };
+    use libp2p_identity::Keypair;
+    use omninode_service::admission::{ReputationStakeAdmissionPolicy, ReputationStakeSnapshot};
+    use std::collections::HashSet;
+
+    let kp_ok = Keypair::generate_ed25519();
+    let peer_ok = kp_ok.public().to_peer_id();
+    let pk_ok = ed25519_pubkey_from_keypair(&kp_ok).expect("chave Ed25519 válida");
+
+    let kp_jailed = Keypair::generate_ed25519();
+    let peer_jailed = kp_jailed.public().to_peer_id();
+    let pk_jailed = ed25519_pubkey_from_keypair(&kp_jailed).expect("chave Ed25519 válida");
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(pk_ok, 250_000, 1)
+        .expect("inscrever validador ativo")
+        .record_successes(10);
+    tracker
+        .enroll_validator(pk_jailed, 250_000, 1)
+        .expect("inscrever validador encarcerado")
+        .record_successes(10);
+
+    let mut registry = ValidatorRegistry::new();
+    registry
+        .onboard_bonded("val-ok", pk_ok, 250_000)
+        .expect("onboard ok");
+    registry
+        .onboard_bonded("val-jailed", pk_jailed, 250_000)
+        .expect("onboard jailed");
+    let evidence =
+        EquivocationEvidence::new("val-jailed", 3, [1u8; 32], [2u8; 32]).expect("evidência");
+    registry
+        .record_equivocation(&evidence)
+        .expect("encarcerar validador");
+
+    let rep_snap =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+    let root = rep_snap.reputation_state_root();
+
+    let config = StakeAdmissionConfig {
+        min_bonded_stake: 100_000,
+        min_reputation_bps: 5_000,
+        max_snapshot_age_secs: 60,
+        max_snapshot_future_skew_secs: 15,
+        current_epoch: 5,
+    };
+
+    // 1. Pré-validação em update_snapshot rejeita raiz divergente imediatamente e falha fechado em check_peer.
+    let policy = ReputationStakeAdmissionPolicy::empty(config).with_clock(|| 2_000);
+    let wrong_root = arkhe_core::hash_blake3(b"raiz-divergente");
+    assert_eq!(
+        policy.update_snapshot(Some(ReputationStakeSnapshot::new(
+            rep_snap.clone(),
+            Some(registry.clone()),
+            2_000,
+            Some(wrong_root),
+        ))),
+        Err(PeerAdmissionError::StateRootMismatch)
+    );
+    assert_eq!(
+        policy.check_peer(&peer_ok),
+        Err(PeerAdmissionError::StateRootMismatch)
+    );
+
+    // 2. Snapshot com timestamp futuro além de max_snapshot_future_skew_secs é rejeitado em update_snapshot e check_peer.
+    assert_eq!(
+        policy.update_snapshot(Some(ReputationStakeSnapshot::new(
+            rep_snap.clone(),
+            Some(registry.clone()),
+            2_016,
+            Some(root),
+        ))),
+        Err(PeerAdmissionError::FutureSnapshot)
+    );
+    assert_eq!(
+        policy.check_peer(&peer_ok),
+        Err(PeerAdmissionError::FutureSnapshot)
+    );
+
+    // Também falha fechado quando carregado via with_snapshot com relógio atrasado.
+    let future_via_ctor = ReputationStakeAdmissionPolicy::with_snapshot(
+        config,
+        ReputationStakeSnapshot::new(rep_snap.clone(), Some(registry.clone()), 2_016, Some(root)),
+    )
+    .with_clock(|| 2_000);
+    assert_eq!(
+        future_via_ctor.check_peer(&peer_ok),
+        Err(PeerAdmissionError::FutureSnapshot)
+    );
+
+    // 3. Snapshot válido dentro da janela de desvio futuro é aceito e aplica o índice O(1) do ValidatorRegistry.
+    assert_eq!(
+        policy.update_snapshot(Some(ReputationStakeSnapshot::new(
+            rep_snap,
+            Some(registry),
+            2_015,
+            Some(root),
+        ))),
+        Ok(())
+    );
+    assert_eq!(policy.check_peer(&peer_ok), Ok(()));
+    assert!(matches!(
+        policy.check_peer(&peer_jailed),
+        Err(PeerAdmissionError::JailedPeer { .. })
+    ));
+}

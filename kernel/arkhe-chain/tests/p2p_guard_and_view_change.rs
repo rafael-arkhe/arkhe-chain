@@ -168,3 +168,75 @@ fn canonical_quorum_certificate_verifies_on_arkhe_chain_and_rejects_tampering() 
     cert.round = 2;
     assert!(n0.verify_quorum_certificate(&cert, 0).is_err());
 }
+
+#[test]
+fn p2p_guard_bounds_rate_limiter_and_evicts_replay_without_hol_blocking() {
+    use arkhe_p2p_guard::{AfirReplayGuard, ReplayError, TokenBucketRateLimiter};
+    use std::time::Instant;
+
+    let policy = P2pGuardPolicy {
+        rate_limit_capacity: 1,
+        rate_limit_refill_per_sec: 0.0,
+        rate_limit_max_buckets: 3,
+        replay_max_entries: 2,
+        replay_max_age_secs: 60,
+        replay_max_future_skew_secs: 30,
+        ..P2pGuardPolicy::default()
+    };
+
+    // 1. TokenBucketRateLimiter respeita o teto rate_limit_max_buckets e evicta por LRU.
+    let limiter = TokenBucketRateLimiter::<String>::from_policy(&policy);
+    let t0 = Instant::now();
+    assert!(limiter.check_and_consume_at(&"peer-a".to_string(), t0));
+    assert!(limiter.check_and_consume_at(&"peer-b".to_string(), t0));
+    assert!(limiter.check_and_consume_at(&"peer-c".to_string(), t0));
+    assert_eq!(limiter.len(), 3);
+
+    // Toca peer-a novamente para tornar peer-b o LRU; inserir peer-d deve evictar peer-b.
+    assert!(!limiter.check_and_consume_at(&"peer-a".to_string(), t0));
+    assert!(limiter.check_and_consume_at(&"peer-d".to_string(), t0));
+    assert_eq!(limiter.len(), 3);
+    assert!(!limiter.check_and_consume_at(&"peer-a".to_string(), t0));
+    // peer-b foi evictado, então ao retornar recebe novo bucket com capacidade cheia.
+    assert!(limiter.check_and_consume_at(&"peer-b".to_string(), t0));
+    assert_eq!(limiter.len(), 3);
+
+    // Rotação Sybil contínua nunca ultrapassa policy.rate_limit_max_buckets.
+    for i in 0..500u32 {
+        let _ = limiter.check_and_consume_at(&format!("sybil-peer-{i}"), t0);
+        assert!(
+            limiter.len() <= policy.rate_limit_max_buckets,
+            "rate limiter excedeu rate_limit_max_buckets: {} > {}",
+            limiter.len(),
+            policy.rate_limit_max_buckets
+        );
+    }
+
+    // 2. AfirReplayGuard evicta entradas expiradas por timestamp sem bloqueio head-of-line.
+    let mut replay_guard = AfirReplayGuard::new(policy.replay_policy());
+    let sender = [0x42u8; 32];
+    let msg_future = AfirReplayGuard::message_id(b"arkhe-chain", b"future-skew-first");
+    let msg_old = AfirReplayGuard::message_id(b"arkhe-chain", b"older-inserted-second");
+    let msg_fresh = AfirReplayGuard::message_id(b"arkhe-chain", b"fresh-after-expiry");
+
+    assert_eq!(
+        replay_guard.validate_and_record(sender, msg_future, 1_030, 1_000),
+        Ok(())
+    );
+    assert_eq!(
+        replay_guard.validate_and_record(sender, msg_old, 1_000, 1_000),
+        Ok(())
+    );
+    assert_eq!(replay_guard.len(), 2);
+
+    // Quando o relógio avança para 1_061, msg_old expira mesmo atrás de msg_future.
+    assert_eq!(
+        replay_guard.validate_and_record(sender, msg_fresh, 1_061, 1_061),
+        Ok(())
+    );
+    assert_eq!(replay_guard.len(), 2);
+    assert_eq!(
+        replay_guard.validate_and_record(sender, msg_future, 1_030, 1_061),
+        Err(ReplayError::ReplayDetected)
+    );
+}

@@ -24,6 +24,19 @@ fn pubkey_hex(pk: &ValidatorPubkey) -> String {
     hex::encode(pk)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistryPeerStatus {
+    Active { bond_amount: u64 },
+    Jailed,
+}
+
+#[derive(Clone, Debug)]
+enum ReputationSnapshotState {
+    Missing,
+    Invalid(PeerAdmissionError),
+    Valid(Box<ReputationStakeSnapshot>),
+}
+
 /// Instantâneo verificado de reputação e registro de validadores usado pela política de admissão.
 #[derive(Clone, Debug)]
 pub struct ReputationStakeSnapshot {
@@ -32,10 +45,12 @@ pub struct ReputationStakeSnapshot {
     pub captured_at_unix_secs: u64,
     pub expected_reputation_state_root: Option<Digest32>,
     peer_index: HashMap<PeerId, ValidatorPubkey>,
+    registry_peer_index: Option<HashMap<PeerId, RegistryPeerStatus>>,
 }
 
 impl ReputationStakeSnapshot {
-    /// Constrói o snapshot de admissão indexando os `PeerId` derivados das chaves Ed25519.
+    /// Constrói o snapshot de admissão indexando os `PeerId` derivados das chaves Ed25519
+    /// e o status de cada validador em [`ValidatorRegistry`] para consulta O(1).
     pub fn new(
         reputation_snapshot: ReputationStateSnapshot,
         validator_registry: Option<ValidatorRegistry>,
@@ -48,12 +63,42 @@ impl ReputationStakeSnapshot {
                 peer_index.insert(peer_id, *pubkey);
             }
         }
+        let registry_peer_index = validator_registry.as_ref().map(|registry| {
+            let mut index = HashMap::new();
+            for id in registry.active_validator_ids() {
+                if let Some(validator) = registry.get(&id) {
+                    if let Some(pubkey) = validator.ed25519_pubkey {
+                        if let Some(peer_id) = peer_id_from_ed25519_pubkey(&pubkey) {
+                            let status = if validator.jailed {
+                                RegistryPeerStatus::Jailed
+                            } else {
+                                RegistryPeerStatus::Active {
+                                    bond_amount: validator.bond_amount,
+                                }
+                            };
+                            index.insert(peer_id, status);
+                        }
+                    }
+                }
+            }
+            for id in registry.jailed_validators() {
+                if let Some(validator) = registry.get(id) {
+                    if let Some(pubkey) = validator.ed25519_pubkey {
+                        if let Some(peer_id) = peer_id_from_ed25519_pubkey(&pubkey) {
+                            index.insert(peer_id, RegistryPeerStatus::Jailed);
+                        }
+                    }
+                }
+            }
+            index
+        });
         Self {
             reputation_snapshot,
             validator_registry,
             captured_at_unix_secs,
             expected_reputation_state_root,
             peer_index,
+            registry_peer_index,
         }
     }
 }
@@ -61,31 +106,49 @@ impl ReputationStakeSnapshot {
 /// Implementação fail-closed de [`PeerAdmissionPolicy`] baseada em `AgentReputation`
 /// (`ReputationStateSnapshot`) e `ValidatorRegistry`.
 ///
-/// Rejeita novos pares quando o snapshot estiver ausente, expirado, com
+/// Rejeita novos pares quando o snapshot estiver ausente, expirado, futuro, com
 /// `reputation_state_root` divergente, sem stake mínimo, em período probatório,
 /// encarcerado (jailed) ou abaixo do limiar de `reputation_bps`.
 #[derive(Clone)]
 pub struct ReputationStakeAdmissionPolicy {
     config: StakeAdmissionConfig,
-    snapshot: Arc<RwLock<Option<ReputationStakeSnapshot>>>,
+    snapshot: Arc<RwLock<ReputationSnapshotState>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl ReputationStakeAdmissionPolicy {
+    fn validate_snapshot_integrity(
+        snapshot: ReputationStakeSnapshot,
+    ) -> Result<ReputationStakeSnapshot, PeerAdmissionError> {
+        if snapshot.reputation_snapshot.validate().is_err() {
+            return Err(PeerAdmissionError::StateRootMismatch);
+        }
+        if let Some(expected_root) = snapshot.expected_reputation_state_root {
+            if snapshot.reputation_snapshot.reputation_state_root() != expected_root {
+                return Err(PeerAdmissionError::StateRootMismatch);
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// Cria uma política sem snapshot ativo (fail-closed: nega todos os pares).
     pub fn empty(config: StakeAdmissionConfig) -> Self {
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(None)),
+            snapshot: Arc::new(RwLock::new(ReputationSnapshotState::Missing)),
             clock: Arc::new(current_unix_secs),
         }
     }
 
-    /// Cria uma política inicializada com um [`ReputationStakeSnapshot`].
+    /// Cria uma política inicializada com um [`ReputationStakeSnapshot`] pré-validado.
     pub fn with_snapshot(config: StakeAdmissionConfig, snapshot: ReputationStakeSnapshot) -> Self {
+        let state = match Self::validate_snapshot_integrity(snapshot) {
+            Ok(valid) => ReputationSnapshotState::Valid(Box::new(valid)),
+            Err(err) => ReputationSnapshotState::Invalid(err),
+        };
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(Some(snapshot))),
+            snapshot: Arc::new(RwLock::new(state)),
             clock: Arc::new(current_unix_secs),
         }
     }
@@ -99,17 +162,38 @@ impl ReputationStakeAdmissionPolicy {
         self
     }
 
-    /// Substitui atomicamente o snapshot de reputação e stake ativo.
+    /// Pré-valida e substitui atomicamente o snapshot de reputação e stake ativo.
+    ///
+    /// Em caso de raiz divergente ou timestamp futuro acima do desvio permitido,
+    /// transita para estado fail-closed e retorna o erro correspondente.
     pub fn update_snapshot(
         &self,
         snapshot: Option<ReputationStakeSnapshot>,
     ) -> Result<(), PeerAdmissionError> {
+        let (next_state, result) = match snapshot {
+            None => (ReputationSnapshotState::Missing, Ok(())),
+            Some(snap) => match Self::validate_snapshot_integrity(snap) {
+                Err(err) => (ReputationSnapshotState::Invalid(err.clone()), Err(err)),
+                Ok(valid) => {
+                    let now = (self.clock)();
+                    if valid.captured_at_unix_secs
+                        > now.saturating_add(self.config.max_snapshot_future_skew_secs)
+                    {
+                        let err = PeerAdmissionError::FutureSnapshot;
+                        (ReputationSnapshotState::Invalid(err.clone()), Err(err))
+                    } else {
+                        (ReputationSnapshotState::Valid(Box::new(valid)), Ok(()))
+                    }
+                }
+            },
+        };
+
         let mut guard = self
             .snapshot
             .write()
             .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
-        *guard = snapshot;
-        Ok(())
+        *guard = next_state;
+        result
     }
 
     /// Retorna a configuração de limiares desta política.
@@ -124,22 +208,20 @@ impl PeerAdmissionPolicy for ReputationStakeAdmissionPolicy {
             .snapshot
             .read()
             .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
-        let Some(active) = guard.as_ref() else {
-            return Err(PeerAdmissionError::MissingSnapshot);
+        let active = match &*guard {
+            ReputationSnapshotState::Missing => return Err(PeerAdmissionError::MissingSnapshot),
+            ReputationSnapshotState::Invalid(err) => return Err(err.clone()),
+            ReputationSnapshotState::Valid(active) => active.as_ref(),
         };
 
         let now = (self.clock)();
+        if active.captured_at_unix_secs
+            > now.saturating_add(self.config.max_snapshot_future_skew_secs)
+        {
+            return Err(PeerAdmissionError::FutureSnapshot);
+        }
         if now.saturating_sub(active.captured_at_unix_secs) > self.config.max_snapshot_age_secs {
             return Err(PeerAdmissionError::ExpiredSnapshot);
-        }
-
-        if active.reputation_snapshot.validate().is_err() {
-            return Err(PeerAdmissionError::StateRootMismatch);
-        }
-        if let Some(expected_root) = active.expected_reputation_state_root {
-            if active.reputation_snapshot.reputation_state_root() != expected_root {
-                return Err(PeerAdmissionError::StateRootMismatch);
-            }
         }
 
         let Some(pubkey) = active.peer_index.get(peer_id) else {
@@ -185,34 +267,21 @@ impl PeerAdmissionPolicy for ReputationStakeAdmissionPolicy {
             });
         }
 
-        if let Some(registry) = &active.validator_registry {
-            let matched = registry
-                .active_validator_ids()
-                .into_iter()
-                .filter_map(|id| registry.get(&id))
-                .find(|v| v.ed25519_pubkey == Some(*pubkey));
-
-            let Some(validator) = matched else {
-                let is_jailed_in_registry = registry.jailed_validators().iter().any(|id| {
-                    registry
-                        .get(id)
-                        .is_some_and(|v| v.ed25519_pubkey == Some(*pubkey))
-                });
-                if is_jailed_in_registry {
+        if let Some(registry_index) = &active.registry_peer_index {
+            match registry_index.get(peer_id) {
+                None => return Err(PeerAdmissionError::UnregisteredPeer { peer_id: peer_str }),
+                Some(RegistryPeerStatus::Jailed) => {
                     return Err(PeerAdmissionError::JailedPeer { peer_id: peer_str });
                 }
-                return Err(PeerAdmissionError::UnregisteredPeer { peer_id: peer_str });
-            };
-
-            if validator.jailed {
-                return Err(PeerAdmissionError::JailedPeer { peer_id: peer_str });
-            }
-            if validator.bond_amount < required_stake {
-                return Err(PeerAdmissionError::InsufficientStake {
-                    peer_id: peer_str,
-                    actual: validator.bond_amount,
-                    required: required_stake,
-                });
+                Some(RegistryPeerStatus::Active { bond_amount }) => {
+                    if *bond_amount < required_stake {
+                        return Err(PeerAdmissionError::InsufficientStake {
+                            peer_id: peer_str,
+                            actual: *bond_amount,
+                            required: required_stake,
+                        });
+                    }
+                }
             }
         }
 

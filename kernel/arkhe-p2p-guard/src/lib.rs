@@ -4,7 +4,8 @@
 //! limites de conexão libp2p, limitação de taxa por peer (token bucket),
 //! pool assíncrono limitado de workers e guarda contra replay (`AfirReplayGuard`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, RwLock};
@@ -319,34 +320,62 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "libp2p")]
+#[derive(Clone, Debug)]
+enum StakeSnapshotState {
+    Missing,
+    Invalid(PeerAdmissionError),
+    Valid(StakeSnapshot),
+}
+
 /// Política fail-closed de admissão por stake e reputação independente de `arkhe-openclaw`,
 /// adequada para camadas base como `arkhe-omninode-client`.
 #[cfg(feature = "libp2p")]
 #[derive(Clone)]
 pub struct StakeAdmissionPolicy {
     config: StakeAdmissionConfig,
-    snapshot: Arc<RwLock<Option<StakeSnapshot>>>,
+    snapshot: Arc<RwLock<StakeSnapshotState>>,
     expected_state_root: Arc<RwLock<Option<[u8; 32]>>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 #[cfg(feature = "libp2p")]
 impl StakeAdmissionPolicy {
+    fn validate_snapshot_root(
+        snapshot: StakeSnapshot,
+        expected_root: Option<[u8; 32]>,
+    ) -> Result<StakeSnapshot, PeerAdmissionError> {
+        let recomputed_root = StakeSnapshot::compute_state_root(&snapshot.records);
+        if snapshot.state_root != recomputed_root {
+            return Err(PeerAdmissionError::StateRootMismatch);
+        }
+        if let Some(expected) = expected_root {
+            if snapshot.state_root != expected {
+                return Err(PeerAdmissionError::StateRootMismatch);
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// Cria uma política vazia (fail-closed) que rejeita todos os pares até receber um snapshot válido.
     pub fn empty(config: StakeAdmissionConfig) -> Self {
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(None)),
+            snapshot: Arc::new(RwLock::new(StakeSnapshotState::Missing)),
             expected_state_root: Arc::new(RwLock::new(None)),
             clock: Arc::new(current_unix_secs),
         }
     }
 
-    /// Cria uma política inicializada com um snapshot de stake e reputação.
+    /// Cria uma política inicializada com um snapshot de stake e reputação pré-validado.
     pub fn with_snapshot(config: StakeAdmissionConfig, snapshot: StakeSnapshot) -> Self {
+        let state = match Self::validate_snapshot_root(snapshot, None) {
+            Ok(valid) => StakeSnapshotState::Valid(valid),
+            Err(err) => StakeSnapshotState::Invalid(err),
+        };
         Self {
             config,
-            snapshot: Arc::new(RwLock::new(Some(snapshot))),
+            snapshot: Arc::new(RwLock::new(state)),
             expected_state_root: Arc::new(RwLock::new(None)),
             clock: Arc::new(current_unix_secs),
         }
@@ -366,20 +395,55 @@ impl StakeAdmissionPolicy {
         if let Ok(mut guard) = self.expected_state_root.write() {
             *guard = Some(root);
         }
+        if let Ok(mut snap_guard) = self.snapshot.write() {
+            if let StakeSnapshotState::Valid(ref active) = *snap_guard {
+                if active.state_root != root {
+                    *snap_guard =
+                        StakeSnapshotState::Invalid(PeerAdmissionError::StateRootMismatch);
+                }
+            }
+        }
         self
     }
 
-    /// Atualiza o snapshot ativo de forma atômica.
+    /// Pré-valida e substitui atomicamente o snapshot ativo.
+    ///
+    /// Em caso de raiz divergente ou timestamp futuro acima do desvio permitido,
+    /// transita para estado fail-closed e retorna o erro correspondente.
     pub fn update_snapshot(
         &self,
         snapshot: Option<StakeSnapshot>,
     ) -> Result<(), PeerAdmissionError> {
+        let expected_root = self
+            .expected_state_root
+            .read()
+            .map_err(|_| PeerAdmissionError::MissingSnapshot)
+            .map(|g| *g)?;
+
+        let (next_state, result) = match snapshot {
+            None => (StakeSnapshotState::Missing, Ok(())),
+            Some(snap) => match Self::validate_snapshot_root(snap, expected_root) {
+                Err(err) => (StakeSnapshotState::Invalid(err.clone()), Err(err)),
+                Ok(valid) => {
+                    let now = (self.clock)();
+                    if valid.captured_at_unix_secs
+                        > now.saturating_add(self.config.max_snapshot_future_skew_secs)
+                    {
+                        let err = PeerAdmissionError::FutureSnapshot;
+                        (StakeSnapshotState::Invalid(err.clone()), Err(err))
+                    } else {
+                        (StakeSnapshotState::Valid(valid), Ok(()))
+                    }
+                }
+            },
+        };
+
         let mut guard = self
             .snapshot
             .write()
             .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
-        *guard = snapshot;
-        Ok(())
+        *guard = next_state;
+        result
     }
 }
 
@@ -390,25 +454,20 @@ impl PeerAdmissionPolicy for StakeAdmissionPolicy {
             .snapshot
             .read()
             .map_err(|_| PeerAdmissionError::MissingSnapshot)?;
-        let Some(snapshot) = guard.as_ref() else {
-            return Err(PeerAdmissionError::MissingSnapshot);
+        let snapshot = match &*guard {
+            StakeSnapshotState::Missing => return Err(PeerAdmissionError::MissingSnapshot),
+            StakeSnapshotState::Invalid(err) => return Err(err.clone()),
+            StakeSnapshotState::Valid(snapshot) => snapshot,
         };
 
         let now = (self.clock)();
+        if snapshot.captured_at_unix_secs
+            > now.saturating_add(self.config.max_snapshot_future_skew_secs)
+        {
+            return Err(PeerAdmissionError::FutureSnapshot);
+        }
         if now.saturating_sub(snapshot.captured_at_unix_secs) > self.config.max_snapshot_age_secs {
             return Err(PeerAdmissionError::ExpiredSnapshot);
-        }
-
-        let recomputed_root = StakeSnapshot::compute_state_root(&snapshot.records);
-        if snapshot.state_root != recomputed_root {
-            return Err(PeerAdmissionError::StateRootMismatch);
-        }
-        if let Ok(expected_guard) = self.expected_state_root.read() {
-            if let Some(expected) = *expected_guard {
-                if snapshot.state_root != expected {
-                    return Err(PeerAdmissionError::StateRootMismatch);
-                }
-            }
         }
 
         let Some(record) = snapshot.records.get(peer_id) else {
@@ -525,15 +584,73 @@ impl SubmitterAcl {
 struct Bucket {
     tokens: f64,
     last_refill: Instant,
+    last_seq: u64,
 }
 
-/// Limitador de taxa por chave (peer ou remetente) baseado em token bucket.
+#[derive(Clone, Debug)]
+struct RateLimiterState<K> {
+    buckets: HashMap<K, Bucket>,
+    lru_queue: VecDeque<(K, u64)>,
+    next_seq: u64,
+}
+
+impl<K: Eq + Hash> RateLimiterState<K> {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            lru_queue: VecDeque::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn evict_lru_to_fit(&mut self, max_buckets: usize) {
+        while self.buckets.len() >= max_buckets {
+            let Some((evict_key, evict_seq)) = self.lru_queue.pop_front() else {
+                break;
+            };
+            if self
+                .buckets
+                .get(&evict_key)
+                .is_some_and(|bucket| bucket.last_seq == evict_seq)
+            {
+                self.buckets.remove(&evict_key);
+            }
+        }
+    }
+
+    fn compact_queue_if_needed(&mut self, max_buckets: usize) {
+        while let Some((front_key, front_seq)) = self.lru_queue.front() {
+            match self.buckets.get(front_key) {
+                Some(bucket) if bucket.last_seq == *front_seq => break,
+                _ => {
+                    self.lru_queue.pop_front();
+                }
+            }
+        }
+        if self.lru_queue.len() > max_buckets.saturating_mul(4) {
+            let buckets = &self.buckets;
+            self.lru_queue.retain(|(key, seq)| {
+                buckets
+                    .get(key)
+                    .is_some_and(|bucket| bucket.last_seq == *seq)
+            });
+        }
+    }
+}
+
+/// Limitador de taxa por chave (peer ou remetente) baseado em token bucket com evicção LRU limitada.
 #[derive(Clone, Debug)]
 pub struct TokenBucketRateLimiter<K: Eq + Hash + Clone> {
     capacity: f64,
     refill_per_sec: f64,
     max_buckets: usize,
-    buckets: Arc<Mutex<HashMap<K, Bucket>>>,
+    state: Arc<Mutex<RateLimiterState<K>>>,
 }
 
 impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
@@ -552,7 +669,7 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
             capacity: cap,
             refill_per_sec: rate,
             max_buckets: max_buckets.max(1),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(RateLimiterState::new())),
         }
     }
 
@@ -569,7 +686,7 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
     }
 
     pub fn len(&self) -> usize {
-        self.buckets.lock().map(|g| g.len()).unwrap_or(0)
+        self.state.lock().map(|g| g.buckets.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -583,13 +700,29 @@ impl<K: Eq + Hash + Clone> TokenBucketRateLimiter<K> {
 
     /// Variante determinística para testes com instante explícito.
     pub fn check_and_consume_at(&self, key: &K, now: Instant) -> bool {
-        let Ok(mut map) = self.buckets.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let entry = map.entry(key.clone()).or_insert_with(|| Bucket {
-            tokens: self.capacity,
-            last_refill: now,
-        });
+        let seq = state.next_sequence();
+        if !state.buckets.contains_key(key) {
+            state.evict_lru_to_fit(self.max_buckets);
+            state.buckets.insert(
+                key.clone(),
+                Bucket {
+                    tokens: self.capacity,
+                    last_refill: now,
+                    last_seq: seq,
+                },
+            );
+        } else if let Some(entry) = state.buckets.get_mut(key) {
+            entry.last_seq = seq;
+        }
+        state.lru_queue.push_back((key.clone(), seq));
+        state.compact_queue_if_needed(self.max_buckets);
+
+        let Some(entry) = state.buckets.get_mut(key) else {
+            return false;
+        };
         let elapsed = now
             .saturating_duration_since(entry.last_refill)
             .as_secs_f64();
@@ -706,12 +839,15 @@ pub enum ReplayError {
     CapacityExceeded,
 }
 
+type ReplayHeapEntry = Reverse<(u64, u64, [u8; 32], [u8; 32])>;
+
 /// Guarda fail-closed contra ataques de replay para mensagens submetidas por peers/clientes.
 #[derive(Clone, Debug)]
 pub struct AfirReplayGuard {
     policy: AfirReplayPolicy,
     seen: HashMap<([u8; 32], [u8; 32]), u64>,
-    order: VecDeque<([u8; 32], [u8; 32], u64)>,
+    expiration_heap: BinaryHeap<ReplayHeapEntry>,
+    next_seq: u64,
 }
 
 impl AfirReplayGuard {
@@ -719,7 +855,8 @@ impl AfirReplayGuard {
         Self {
             policy,
             seen: HashMap::new(),
-            order: VecDeque::new(),
+            expiration_heap: BinaryHeap::new(),
+            next_seq: 0,
         }
     }
 
@@ -765,15 +902,18 @@ impl AfirReplayGuard {
             return Err(ReplayError::CapacityExceeded);
         }
 
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         self.seen.insert(key, timestamp_secs);
-        self.order.push_back((sender, message_id, timestamp_secs));
+        self.expiration_heap
+            .push(Reverse((timestamp_secs, seq, sender, message_id)));
         Ok(())
     }
 
     fn evict_expired(&mut self, now_secs: u64) {
-        while let Some(&(sender, msg_id, ts)) = self.order.front() {
+        while let Some(&Reverse((ts, _seq, sender, msg_id))) = self.expiration_heap.peek() {
             if now_secs.saturating_sub(ts) > self.policy.max_age_secs {
-                self.order.pop_front();
+                self.expiration_heap.pop();
                 if self.seen.get(&(sender, msg_id)).copied() == Some(ts) {
                     self.seen.remove(&(sender, msg_id));
                 }
@@ -992,12 +1132,105 @@ mod tests {
         );
 
         // 4. Divergent state root fails closed
-        let mut tampered = snapshot;
+        let mut tampered = snapshot.clone();
         tampered.state_root[0] ^= 0xff;
         let divergent = StakeAdmissionPolicy::with_snapshot(config, tampered).with_clock(|| 1_010);
         assert_eq!(
             divergent.check_peer(&peer_valid),
             Err(PeerAdmissionError::StateRootMismatch)
+        );
+
+        // 5. Future snapshot beyond max_snapshot_future_skew_secs fails closed
+        let future_policy = StakeAdmissionPolicy::with_snapshot(config, snapshot.clone())
+            .with_clock(move || 1_000 - config.max_snapshot_future_skew_secs - 1);
+        assert_eq!(
+            future_policy.check_peer(&peer_valid),
+            Err(PeerAdmissionError::FutureSnapshot)
+        );
+
+        // 6. update_snapshot rejects corrupted root and future timestamp immediately
+        let mut tampered_update = snapshot.clone();
+        tampered_update.state_root[1] ^= 0xff;
+        assert_eq!(
+            policy.update_snapshot(Some(tampered_update)),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
+        assert_eq!(
+            policy.check_peer(&peer_valid),
+            Err(PeerAdmissionError::StateRootMismatch)
+        );
+
+        let future_update_policy = StakeAdmissionPolicy::empty(config).with_clock(|| 900);
+        assert_eq!(
+            future_update_policy.update_snapshot(Some(snapshot)),
+            Err(PeerAdmissionError::FutureSnapshot)
+        );
+        assert_eq!(
+            future_update_policy.check_peer(&peer_valid),
+            Err(PeerAdmissionError::FutureSnapshot)
+        );
+    }
+
+    #[test]
+    fn token_bucket_evicts_lru_and_bounds_memory() {
+        let limiter = TokenBucketRateLimiter::<String>::with_max_buckets(1, 0.0, 2);
+        let t0 = Instant::now();
+        let peer_a = "peer-a".to_string();
+        let peer_b = "peer-b".to_string();
+        let peer_c = "peer-c".to_string();
+
+        assert!(limiter.check_and_consume_at(&peer_a, t0));
+        assert!(!limiter.check_and_consume_at(&peer_a, t0));
+        assert!(limiter.check_and_consume_at(&peer_b, t0));
+        assert_eq!(limiter.len(), 2);
+
+        // Re-acessa peer-a para tornar peer-b o menos recente (LRU)
+        assert!(!limiter.check_and_consume_at(&peer_a, t0));
+        // Inserir peer-c deve evictar peer-b, preservando peer-a (ainda esgotado)
+        assert!(limiter.check_and_consume_at(&peer_c, t0));
+        assert_eq!(limiter.len(), 2);
+        assert!(!limiter.check_and_consume_at(&peer_a, t0));
+
+        // Rotação contínua nunca ultrapassa max_buckets
+        for idx in 0..200u32 {
+            let key = format!("sybil-{idx}");
+            let _ = limiter.check_and_consume_at(&key, t0);
+            assert!(limiter.len() <= limiter.max_buckets());
+        }
+    }
+
+    #[test]
+    fn replay_guard_evicts_expired_entries_without_hol_blocking() {
+        let mut guard = AfirReplayGuard::new(AfirReplayPolicy {
+            max_entries: 2,
+            max_age_secs: 60,
+            max_future_skew_secs: 30,
+        });
+        let sender = [0x22u8; 32];
+        let msg_future = AfirReplayGuard::message_id(b"test", b"future-skew");
+        let msg_old = AfirReplayGuard::message_id(b"test", b"old-item");
+        let msg_new = AfirReplayGuard::message_id(b"test", b"new-item");
+
+        assert_eq!(
+            guard.validate_and_record(sender, msg_future, 1_030, 1_000),
+            Ok(())
+        );
+        assert_eq!(
+            guard.validate_and_record(sender, msg_old, 1_000, 1_000),
+            Ok(())
+        );
+        assert_eq!(guard.len(), 2);
+
+        // Em 1_061, msg_old expirou (1_061 - 1_000 = 61 > 60), enquanto msg_future ainda é válido.
+        // A evicção por heap deve remover msg_old mesmo inserido após msg_future.
+        assert_eq!(
+            guard.validate_and_record(sender, msg_new, 1_061, 1_061),
+            Ok(())
+        );
+        assert_eq!(guard.len(), 2);
+        assert_eq!(
+            guard.validate_and_record(sender, msg_future, 1_030, 1_061),
+            Err(ReplayError::ReplayDetected)
         );
     }
 }
