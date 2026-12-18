@@ -27,10 +27,12 @@ pub fn parse_acal_digest_hex(raw: &str) -> Result<[u8; 32], &'static str> {
     }
     let bytes = hex_part.as_bytes();
     let mut out = [0u8; 32];
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
-        let hi = decode_hex_nibble(chunk[0]).ok_or("digest ACAL contém caractere hex inválido")?;
-        let lo = decode_hex_nibble(chunk[1]).ok_or("digest ACAL contém caractere hex inválido")?;
-        out[idx] = (hi << 4) | lo;
+    for (idx, dst) in out.iter_mut().enumerate() {
+        let hi =
+            decode_hex_nibble(bytes[idx * 2]).ok_or("digest ACAL contém caractere hex inválido")?;
+        let lo = decode_hex_nibble(bytes[idx * 2 + 1])
+            .ok_or("digest ACAL contém caractere hex inválido")?;
+        *dst = (hi << 4) | lo;
     }
     if out.iter().all(|&b| b == 0) {
         return Err("digest ACAL não pode ser todo zeros");

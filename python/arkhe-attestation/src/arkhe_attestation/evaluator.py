@@ -3,6 +3,10 @@ from collections.abc import Sequence
 
 from . import contract as _contract
 from .contract import (
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    ACAL_PROVENANCE_VALUES,
+    ACAL_TAU_LABELS,
     SIG_ALG_ED25519,
     SIG_ALG_MLDSA65,
     SUPPORTED_SIGNATURE_ALGORITHMS,
@@ -11,9 +15,101 @@ from .contract import (
     SignedAttestation,
 )
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
 
 def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_acal_digest(raw: object) -> tuple[bool, str]:
+    """
+    Valida `acal_digest` em modo fail-closed.
+
+    Aceita 64 caracteres hexadecimais (32 bytes) com prefixo opcional
+    `blake3:` ou `sha256:`, rejeitando digests vazios, malformados ou nulos.
+    """
+    if not isinstance(raw, str):
+        return False, "acal_digest deve ser string hexadecimal de 32 bytes"
+    if not raw or raw != raw.strip():
+        return False, "acal_digest vazio ou com espaços em branco"
+
+    hex_part = raw
+    if hex_part.startswith("blake3:"):
+        hex_part = hex_part.removeprefix("blake3:")
+    elif hex_part.startswith("sha256:"):
+        hex_part = hex_part.removeprefix("sha256:")
+
+    if len(hex_part) != 64 or any(ch not in _HEX_CHARS for ch in hex_part):
+        return False, "acal_digest inválido: esperado hexadecimal de 64 caracteres (32 bytes)"
+
+    digest_bytes = bytes.fromhex(hex_part)
+    if all(b == 0 for b in digest_bytes):
+        return False, "acal_digest nulo (32 bytes zero) rejeitado"
+
+    return True, ""
+
+
+def _evaluate_acal_fields(att: Attestation) -> GateDecision:
+    """
+    Valida campos ACAL opcionais em modo fail-closed preservando retrocompatibilidade v1.
+    """
+    if att.acal_digest is None and att.acal_tau_status is None and att.acal_provenance is None:
+        return GateDecision(True, "ok")
+
+    if att.acal_tau_status is not None:
+        if not isinstance(att.acal_tau_status, str) or att.acal_tau_status not in ACAL_TAU_LABELS:
+            return GateDecision(
+                False,
+                f"FAIL_CLOSED: acal_tau_status inválido: {att.acal_tau_status!r}",
+            )
+
+    if att.acal_provenance is not None:
+        if (
+            not isinstance(att.acal_provenance, str)
+            or att.acal_provenance not in ACAL_PROVENANCE_VALUES
+        ):
+            return GateDecision(
+                False,
+                f"FAIL_CLOSED: acal_provenance inválido: {att.acal_provenance!r}",
+            )
+
+    if att.acal_digest is not None:
+        digest_ok, digest_err = _validate_acal_digest(att.acal_digest)
+        if not digest_ok:
+            return GateDecision(False, f"FAIL_CLOSED: {digest_err}")
+
+    if att.acal_tau_status == "CONFIRMADO":
+        if att.acal_provenance != ACAL_PROVENANCE_HARDWARE_ATTESTED:
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: acal_tau_status=CONFIRMADO exige acal_provenance=hardware_attested",
+            )
+        if att.acal_digest is None:
+            return GateDecision(
+                False,
+                "FAIL_CLOSED: acal_tau_status=CONFIRMADO exige acal_digest válido "
+                "de atestação em hardware",
+            )
+
+    if att.acal_provenance == ACAL_PROVENANCE_IN_MEMORY_SIMULATION and att.acal_tau_status not in (
+        None,
+        "DERIVADO",
+        "HIPÓTESE",
+    ):
+        return GateDecision(
+            False,
+            "FAIL_CLOSED: acal_provenance=in_memory_simulation não permite "
+            f"acal_tau_status={att.acal_tau_status!r}",
+        )
+
+    if att.acal_provenance == ACAL_PROVENANCE_HARDWARE_ATTESTED and att.acal_digest is None:
+        return GateDecision(
+            False,
+            "FAIL_CLOSED: acal_provenance=hardware_attested exige acal_digest válido",
+        )
+
+    return GateDecision(True, "ok")
 
 
 def _validate_trusted_keys(
@@ -86,6 +182,10 @@ def _evaluate_structural(att: Attestation) -> GateDecision:
         return GateDecision(False, "tree_commit vazio")
     if not isinstance(att.record_hash, str) or not att.record_hash.strip():
         return GateDecision(False, "record_hash vazio")
+
+    acal_decision = _evaluate_acal_fields(att)
+    if not acal_decision.allowed:
+        return acal_decision
 
     try:
         att.canonicalize_rfc0002()
