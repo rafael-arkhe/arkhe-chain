@@ -51,9 +51,9 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use sha2::{Digest as Sha2Digest, Sha512};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -1546,9 +1546,7 @@ impl MmapNonceJournal {
             let start_offset =
                 (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
-            guard
-                .write_buf
-                .reserve(batch.len() * JOURNAL_ENTRY_BYTES);
+            guard.write_buf.reserve(batch.len() * JOURNAL_ENTRY_BYTES);
             for (idx, item) in batch.iter().enumerate() {
                 let seq = start_seq + (idx as u64);
                 let encoded = encode_journal_entry(seq, &item.entry);
@@ -1794,6 +1792,74 @@ impl DurableNonceJournal for MmapNonceJournal {
 
     fn abort_handle(&self) {
         self.healthy.store(false, Ordering::Release);
+    }
+}
+
+/// Deriva o caminho canônico do arquivo de lock exclusivo do journal de nonces a partir de `nonce_db_path`.
+pub fn nonce_journal_lock_path_for_db(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.lock", db_path.display()))
+}
+
+/// Journal durável de nonces respaldado por SQLite WAL (`PRAGMA synchronous = FULL` e
+/// transações `BEGIN IMMEDIATE`) com proteção de escritor único via lock exclusivo do SO.
+pub struct SqliteNonceJournal {
+    db_path: PathBuf,
+    _lock_file: Option<File>,
+    conn: Mutex<Option<Connection>>,
+    healthy: AtomicBool,
+}
+
+impl SqliteNonceJournal {
+    /// Abre ou inicializa o journal SQLite WAL em `db_path`, adquirindo lock exclusivo
+    /// em `<db_path>.lock` e migrando eventual `.mmap-journal` legado antes de removê-lo.
+    pub fn open(_db_path: impl Into<PathBuf>) -> Result<Self, String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+}
+
+impl DurableNonceJournal for SqliteNonceJournal {
+    fn health_check(&self) -> Result<(), (BlockedCode, String)> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "journal SQLite WAL indisponível ou corrompido".into(),
+            ));
+        }
+        Err((
+            BlockedCode::BlockedDependencyUnavailable,
+            "SqliteNonceJournal ainda não implementado".into(),
+        ))
+    }
+
+    fn reserve_uncertain(&self, _entry: &DurableNonceEntry) -> Result<(), String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    fn mark_completed(&self, _entry: &DurableNonceEntry) -> Result<(), String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    fn sync_all(&self) -> Result<(), String> {
+        Err("SqliteNonceJournal ainda não implementado".into())
+    }
+
+    fn abort_handle(&self) {
+        self.healthy.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.conn.lock() {
+            let _ = guard.take();
+        }
     }
 }
 
@@ -3807,5 +3873,186 @@ mod contract_tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn write_legacy_mmap_journal_fixture(path: &Path, entries: &[DurableNonceEntry]) {
+        use std::io::Write;
+        let capacity = entries.len().max(64) as u64;
+        let total_bytes =
+            (JOURNAL_HEADER_BYTES as usize) + (capacity as usize) * JOURNAL_ENTRY_BYTES;
+        let mut buf = vec![0u8; total_bytes];
+        buf[0..8].copy_from_slice(JOURNAL_HEADER_MAGIC);
+        buf[8..12].copy_from_slice(&JOURNAL_SCHEMA_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&(JOURNAL_ENTRY_BYTES as u32).to_le_bytes());
+        buf[16..24].copy_from_slice(&capacity.to_le_bytes());
+        let header_crc = crc32c(&buf[0..60]);
+        buf[60..64].copy_from_slice(&header_crc.to_le_bytes());
+
+        for (seq, entry) in entries.iter().enumerate() {
+            let off = JOURNAL_HEADER_BYTES + seq * JOURNAL_ENTRY_BYTES;
+            let slot = &mut buf[off..off + JOURNAL_ENTRY_BYTES];
+            slot[0..4].copy_from_slice(JOURNAL_ENTRY_MAGIC);
+            slot[4..6].copy_from_slice(&(JOURNAL_SCHEMA_VERSION as u16).to_le_bytes());
+            slot[6] = entry.state as u8;
+            slot[7] = 0;
+            slot[8..16].copy_from_slice(&(seq as u64).to_le_bytes());
+            slot[16..48].copy_from_slice(&entry.nonce.0);
+            slot[48..80].copy_from_slice(&entry.proposal_hash.0);
+            slot[80..112].copy_from_slice(&entry.state_hash.0);
+            slot[112..144].copy_from_slice(&entry.context_id.0);
+            slot[144..152].copy_from_slice(&entry.consumed_at_ns.to_le_bytes());
+            let entry_crc = crc32c(&slot[0..156]);
+            slot[156..160].copy_from_slice(&entry_crc.to_le_bytes());
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        file.write_all(&buf).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    fn cleanup_sqlite_journal_files(db_path: &Path) {
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        let _ = std::fs::remove_file(nonce_journal_lock_path_for_db(db_path));
+        let _ = std::fs::remove_file(journal_path_for_db(db_path));
+    }
+
+    #[test]
+    fn seam_sqlite_nonce_journal_wal_full_and_corruption_fail_closed() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-sqlite-nonce-journal-seam-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry_uncertain = DurableNonceEntry {
+            nonce: Digest32([0xA1; 32]),
+            proposal_hash: Digest32([0xA2; 32]),
+            state_hash: Digest32([0xA3; 32]),
+            context_id: Digest32([0xA4; 32]),
+            consumed_at_ns: 10_000,
+            state: NonceRecordState::Uncertain,
+        };
+        let entry_completed = DurableNonceEntry {
+            nonce: Digest32([0xB1; 32]),
+            proposal_hash: Digest32([0xB2; 32]),
+            state_hash: Digest32([0xB3; 32]),
+            context_id: Digest32([0xB4; 32]),
+            consumed_at_ns: 20_000,
+            state: NonceRecordState::Uncertain,
+        };
+
+        {
+            let journal = SqliteNonceJournal::open(&db_path).unwrap();
+            assert!(!journal_path_for_db(&db_path).exists());
+            journal.reserve_uncertain(&entry_uncertain).unwrap();
+            journal.reserve_uncertain(&entry_completed).unwrap();
+            journal.mark_completed(&entry_completed).unwrap();
+            assert!(
+                journal.reserve_uncertain(&entry_uncertain).is_err(),
+                "nonce duplicado deve falhar fechado"
+            );
+        }
+
+        {
+            let reopened = SqliteNonceJournal::open(&db_path).unwrap();
+            let uncertain = reopened.list_uncertain().unwrap();
+            assert_eq!(uncertain.len(), 1);
+            assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
+
+            let all = reopened.replay_entries().unwrap();
+            assert_eq!(all.len(), 2);
+        }
+
+        std::fs::write(&db_path, b"corrupted-sqlite-wal-journal-bytes").unwrap();
+        let corrupted = SqliteNonceJournal::open(&db_path);
+        assert!(
+            corrupted.is_err(),
+            "banco SQLite corrompido deve falhar fechado na abertura"
+        );
+
+        cleanup_sqlite_journal_files(&db_path);
+    }
+
+    #[test]
+    fn seam_sqlite_nonce_journal_exclusive_lock_rejects_duplicate_open() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-sqlite-nonce-journal-lock-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+
+        let first = SqliteNonceJournal::open(&db_path).unwrap();
+        let second = SqliteNonceJournal::open(&db_path);
+        assert!(
+            second.is_err(),
+            "segunda abertura concorrente no mesmo db_path deve falhar fechado por lock exclusivo"
+        );
+        drop(first);
+
+        let reopened = SqliteNonceJournal::open(&db_path);
+        assert!(
+            reopened.is_ok(),
+            "após liberação do primeiro handle, reabertura deve suceder"
+        );
+        drop(reopened);
+
+        cleanup_sqlite_journal_files(&db_path);
+    }
+
+    #[test]
+    fn seam_sqlite_nonce_journal_migrates_legacy_mmap_journal_losslessly() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-sqlite-nonce-journal-migrate-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let legacy_path = journal_path_for_db(&db_path);
+
+        let entry_uncertain = DurableNonceEntry {
+            nonce: Digest32([0xC1; 32]),
+            proposal_hash: Digest32([0xC2; 32]),
+            state_hash: Digest32([0xC3; 32]),
+            context_id: Digest32([0xC4; 32]),
+            consumed_at_ns: 11_000,
+            state: NonceRecordState::Uncertain,
+        };
+        let entry_completed_u = DurableNonceEntry {
+            nonce: Digest32([0xD1; 32]),
+            proposal_hash: Digest32([0xD2; 32]),
+            state_hash: Digest32([0xD3; 32]),
+            context_id: Digest32([0xD4; 32]),
+            consumed_at_ns: 12_000,
+            state: NonceRecordState::Uncertain,
+        };
+        let entry_completed_c = DurableNonceEntry {
+            state: NonceRecordState::Completed,
+            ..entry_completed_u
+        };
+
+        write_legacy_mmap_journal_fixture(
+            &legacy_path,
+            &[entry_uncertain, entry_completed_u, entry_completed_c],
+        );
+        assert!(legacy_path.exists());
+
+        let journal = SqliteNonceJournal::open(&db_path).unwrap();
+        assert!(
+            !legacy_path.exists(),
+            "arquivo legado .mmap-journal deve ser removido após migração durável"
+        );
+
+        let uncertain = journal.list_uncertain().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].nonce, entry_uncertain.nonce);
+
+        let all = journal.replay_entries().unwrap();
+        assert_eq!(all.len(), 2);
+        drop(journal);
+
+        cleanup_sqlite_journal_files(&db_path);
     }
 }

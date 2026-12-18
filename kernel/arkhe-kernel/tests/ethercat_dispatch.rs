@@ -13,11 +13,11 @@ use arkhe_ethercat_bus::{
     EtherCatMaster, InMemoryRedundantRing, JointId, RingHealth, EXPECTED_RING_WKC,
 };
 use arkhe_kernel::authorized_action_executor::{
-    journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
-    ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
-    Ed25519AuthorizationStore, EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient,
-    SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage,
-    REJECTED_AUTHORITY_VIOLATION,
+    crc32c, journal_path_for_db, kill_switch_shm_path_for_db, nonce_journal_lock_path_for_db,
+    sign_authorization_token, ActionProposal, ActuatorDispatcher, AuthenticatedOperator,
+    AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore, EtherCatMailboxDispatcher,
+    ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision,
+    SafetyLimits, SafetyPlaneClient, SafetyRejection, WatchdogStage, REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ fn cleanup_db(path: &PathBuf) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    let _ = std::fs::remove_file(nonce_journal_lock_path_for_db(path));
     let _ = std::fs::remove_file(journal_path_for_db(path));
     let _ = std::fs::remove_file(kill_switch_shm_path_for_db(path));
 }
@@ -586,4 +587,307 @@ fn seam_mcu_loopback_transport_and_ethercat_pdo_cycle() {
         .enforce(&prop, 2_500_000_000)
         .expect_err("DeEnergized deve bloquear no cliente MCU");
     assert_eq!(de_err.0, BlockedCode::BlockedSafetyViolation);
+}
+
+#[test]
+#[ignore = "subprocess fault-injection helper, invoked by ethercat_sqlite_journal_abrupt_crash_preserves_uncertain_and_blocks_replay"]
+fn ethercat_crash_child() {
+    struct AbruptExitDispatcher;
+    impl ActuatorDispatcher for AbruptExitDispatcher {
+        fn dispatch(&self, _command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
+            // Simula queda abrupta de energia/processo sem unwinding nem Drop após reserve_uncertain.
+            std::process::exit(86);
+        }
+    }
+
+    let db_path = PathBuf::from(
+        std::env::var_os("ARKHE_ETHERCAT_CRASH_DB").expect("ARKHE_ETHERCAT_CRASH_DB ausente"),
+    );
+    let key = signing_key(0x77);
+    let state_hash = digest(77);
+    let limits = SafetyLimits::new(20.0, 4.0, -0.5, 0.5);
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        AbruptExitDispatcher,
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "teste de crash abrupto SQLite WAL", 1_000)
+        .unwrap();
+
+    let prop = make_joint_proposal(JointId::LeftHipPitch, digest_u64(7701), 10.0, 1.0, 0.1);
+    let tok = sign_authorization_token(
+        &key,
+        prop.proposal_hash,
+        state_hash,
+        prop.nonce,
+        prop.context_id,
+        i64::MAX,
+    );
+    let _ = executor.execute(&prop, &tok, state_hash, 2_000);
+    panic!("subprocesso deveria ter encerrado abruptamente em dispatch");
+}
+
+#[test]
+fn ethercat_sqlite_journal_abrupt_crash_preserves_uncertain_and_blocks_replay() {
+    let db_path = temp_db_path("sqlite-crash");
+    cleanup_db(&db_path);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "ethercat_crash_child",
+            "--nocapture",
+        ])
+        .env("ARKHE_ETHERCAT_CRASH_DB", &db_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(86),
+        "subprocesso de crash falhou: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        !journal_path_for_db(&db_path).exists(),
+        "SqliteNonceJournal não deve criar arquivo legado .mmap-journal"
+    );
+
+    let key = signing_key(0x77);
+    let state_hash = digest(77);
+    let limits = SafetyLimits::new(20.0, 4.0, -0.5, 0.5);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let restarted = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        EtherCatMailboxDispatcher::new(master.mailbox()),
+    )
+    .unwrap();
+
+    let prop = make_joint_proposal(JointId::LeftHipPitch, digest_u64(7701), 10.0, 1.0, 0.1);
+    let tok = sign_authorization_token(
+        &key,
+        prop.proposal_hash,
+        state_hash,
+        prop.nonce,
+        prop.context_id,
+        i64::MAX,
+    );
+
+    let uncertain = restarted.list_uncertain().unwrap();
+    assert_eq!(
+        uncertain.len(),
+        1,
+        "entrada UNCERTAIN deve sobreviver à queda abrupta em SQLite WAL"
+    );
+    assert_eq!(uncertain[0].nonce, prop.nonce);
+
+    let replay = restarted.execute(&prop, &tok, state_hash, 3_000);
+    assert_eq!(
+        replay.blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce),
+        "replay de nonce UNCERTAIN pós-crash deve ser bloqueado"
+    );
+
+    restarted.shutdown().unwrap();
+    drop(restarted);
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn ethercat_sqlite_journal_rejects_concurrent_duplicate_daemon() {
+    let db_path = temp_db_path("sqlite-dup-daemon");
+    cleanup_db(&db_path);
+
+    let key = signing_key(0x88);
+    let limits = SafetyLimits::new(20.0, 4.0, -0.5, 0.5);
+    let master1 = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let primary = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        EtherCatMailboxDispatcher::new(master1.mailbox()),
+    )
+    .unwrap();
+
+    let master2 = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let duplicate = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        EtherCatMailboxDispatcher::new(master2.mailbox()),
+    );
+    assert!(
+        duplicate.is_err(),
+        "segunda instância concorrente no mesmo banco deve falhar fechado imediatamente"
+    );
+
+    primary.shutdown().unwrap();
+    drop(primary);
+
+    let master3 = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let reopened = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        EtherCatMailboxDispatcher::new(master3.mailbox()),
+    );
+    assert!(
+        reopened.is_ok(),
+        "reabertura após encerramento do daemon primário deve suceder"
+    );
+    drop(reopened);
+    cleanup_db(&db_path);
+}
+
+fn write_legacy_mmap_journal_file(
+    path: &std::path::Path,
+    entries: &[(Digest32, Digest32, Digest32, Digest32, i64, u8)],
+) {
+    use std::io::Write;
+    const HEADER_BYTES: usize = 64;
+    const ENTRY_BYTES: usize = 160;
+    let capacity = entries.len().max(64) as u64;
+    let mut buf = vec![0u8; HEADER_BYTES + (capacity as usize) * ENTRY_BYTES];
+    buf[0..8].copy_from_slice(b"ARKHAAE1");
+    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&(ENTRY_BYTES as u32).to_le_bytes());
+    buf[16..24].copy_from_slice(&capacity.to_le_bytes());
+    let hcrc = crc32c(&buf[0..60]);
+    buf[60..64].copy_from_slice(&hcrc.to_le_bytes());
+
+    for (seq, (nonce, proposal_hash, state_hash, context_id, consumed_at_ns, state)) in
+        entries.iter().enumerate()
+    {
+        let off = HEADER_BYTES + seq * ENTRY_BYTES;
+        let slot = &mut buf[off..off + ENTRY_BYTES];
+        slot[0..4].copy_from_slice(b"AAER");
+        slot[4..6].copy_from_slice(&1u16.to_le_bytes());
+        slot[6] = *state;
+        slot[7] = 0;
+        slot[8..16].copy_from_slice(&(seq as u64).to_le_bytes());
+        slot[16..48].copy_from_slice(&nonce.0);
+        slot[48..80].copy_from_slice(&proposal_hash.0);
+        slot[80..112].copy_from_slice(&state_hash.0);
+        slot[112..144].copy_from_slice(&context_id.0);
+        slot[144..152].copy_from_slice(&consumed_at_ns.to_le_bytes());
+        let ecrc = crc32c(&slot[0..156]);
+        slot[156..160].copy_from_slice(&ecrc.to_le_bytes());
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.write_all(&buf).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn ethercat_sqlite_journal_migrates_legacy_mmap_journal_and_retires_file() {
+    let db_path = temp_db_path("sqlite-legacy-migrate");
+    cleanup_db(&db_path);
+
+    let key = signing_key(0x99);
+    let state_hash = digest(99);
+    let prop_uncertain =
+        make_joint_proposal(JointId::LeftHipPitch, digest_u64(9901), 10.0, 1.0, 0.1);
+    let prop_completed =
+        make_joint_proposal(JointId::RightHipPitch, digest_u64(9902), 10.0, 1.0, 0.1);
+    let legacy_path = journal_path_for_db(&db_path);
+
+    write_legacy_mmap_journal_file(
+        &legacy_path,
+        &[
+            (
+                prop_uncertain.nonce,
+                prop_uncertain.proposal_hash,
+                state_hash,
+                prop_uncertain.context_id,
+                10_000,
+                1, // UNCERTAIN
+            ),
+            (
+                prop_completed.nonce,
+                prop_completed.proposal_hash,
+                state_hash,
+                prop_completed.context_id,
+                20_000,
+                1, // UNCERTAIN
+            ),
+            (
+                prop_completed.nonce,
+                prop_completed.proposal_hash,
+                state_hash,
+                prop_completed.context_id,
+                20_000,
+                2, // COMPLETED
+            ),
+        ],
+    );
+    assert!(legacy_path.exists());
+
+    let limits = SafetyLimits::new(20.0, 4.0, -0.5, 0.5);
+    let master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        McuSafetyPlaneClient::new_loopback_energized_for_test(limits),
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        EtherCatMailboxDispatcher::new(master.mailbox()),
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(&operator(), "validando migração legada", 25_000)
+        .unwrap();
+
+    assert!(
+        !legacy_path.exists(),
+        "arquivo .mmap-journal legado deve ser aposentado após migração para SQLite"
+    );
+
+    let uncertain = executor.list_uncertain().unwrap();
+    assert_eq!(uncertain.len(), 1);
+    assert_eq!(uncertain[0].nonce, prop_uncertain.nonce);
+
+    // Ambos os nonces migrados (UNCERTAIN e COMPLETED) devem bloquear replay.
+    let tok_u = sign_authorization_token(
+        &key,
+        prop_uncertain.proposal_hash,
+        state_hash,
+        prop_uncertain.nonce,
+        prop_uncertain.context_id,
+        i64::MAX,
+    );
+    assert_eq!(
+        executor
+            .execute(&prop_uncertain, &tok_u, state_hash, 30_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
+    );
+
+    let tok_c = sign_authorization_token(
+        &key,
+        prop_completed.proposal_hash,
+        state_hash,
+        prop_completed.nonce,
+        prop_completed.context_id,
+        i64::MAX,
+    );
+    assert_eq!(
+        executor
+            .execute(&prop_completed, &tok_c, state_hash, 31_000)
+            .blocked_code(),
+        Some(BlockedCode::BlockedReplayNonce)
+    );
+
+    executor.shutdown().unwrap();
+    drop(executor);
+    cleanup_db(&db_path);
 }
