@@ -33,12 +33,7 @@ contract GovernanceTest is ZkTestHelper {
         bftVKey = _vkey("openclaw-bft-quorum-v1");
         verifier = new ArkheZkVerifier(address(this), _testVerifyingKey());
         governance = new Governance(
-            verifier,
-            bftVKey,
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            INITIAL_TOTAL_WEIGHT,
-            TIMELOCK_DELAY
+            verifier, bftVKey, genesisValidatorSetHash, INITIAL_EPOCH, INITIAL_TOTAL_WEIGHT, TIMELOCK_DELAY
         );
     }
 
@@ -68,11 +63,8 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function testRatifyWithValidBftProofAndGasUnderLimit() public {
-        bytes32 proposalId = governance.createProposal(
-            keccak256("upgrade-model-policy"),
-            "Approve OpenCLAW policy update",
-            1 days
-        );
+        bytes32 proposalId =
+            governance.createProposal(keccak256("upgrade-model-policy"), "Approve OpenCLAW policy update", 1 days);
 
         bytes memory pv = _encodeBftPublicValues(
             genesisValidatorSetHash,
@@ -95,20 +87,10 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function testRejectsForgedProof() public {
-        bytes32 proposalId = governance.createProposal(
-            keccak256("forged-proposal"),
-            "Forged proof test",
-            1 days
-        );
+        bytes32 proposalId = governance.createProposal(keccak256("forged-proposal"), "Forged proof test", 1 days);
 
         bytes memory pv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            proposalId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
+            genesisValidatorSetHash, INITIAL_EPOCH, proposalId, 1, true, 3, INITIAL_TOTAL_WEIGHT
         );
         // Proof generated for wrong vkey
         bytes memory forgedProof = _makeGroth16Proof(_vkey("wrong-vkey"), pv);
@@ -118,20 +100,10 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function testRejectsWrongValidatorSetHash() public {
-        bytes32 proposalId = governance.createProposal(
-            keccak256("wrong-valset"),
-            "Wrong validator set hash",
-            1 days
-        );
+        bytes32 proposalId = governance.createProposal(keccak256("wrong-valset"), "Wrong validator set hash", 1 days);
 
         bytes memory pv = _encodeBftPublicValues(
-            keccak256("attacker-validator-set"),
-            INITIAL_EPOCH,
-            proposalId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
+            keccak256("attacker-validator-set"), INITIAL_EPOCH, proposalId, 1, true, 3, INITIAL_TOTAL_WEIGHT
         );
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
@@ -140,11 +112,7 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function testRejectsStaleEpoch() public {
-        bytes32 proposalId = governance.createProposal(
-            keccak256("stale-epoch"),
-            "Stale epoch test",
-            1 days
-        );
+        bytes32 proposalId = governance.createProposal(keccak256("stale-epoch"), "Stale epoch test", 1 days);
 
         bytes memory pv = _encodeBftPublicValues(
             genesisValidatorSetHash,
@@ -162,21 +130,11 @@ contract GovernanceTest is ZkTestHelper {
     }
 
     function testRejectsBelowQuorumCertificate() public {
-        bytes32 proposalId = governance.createProposal(
-            keccak256("low-quorum"),
-            "Below 2/3 quorum test",
-            1 days
-        );
+        bytes32 proposalId = governance.createProposal(keccak256("low-quorum"), "Below 2/3 quorum test", 1 days);
 
         // 2 out of 4 is 50% (<= 2/3)
         bytes memory pv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            proposalId,
-            1,
-            true,
-            2,
-            INITIAL_TOTAL_WEIGHT
+            genesisValidatorSetHash, INITIAL_EPOCH, proposalId, 1, true, 2, INITIAL_TOTAL_WEIGHT
         );
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
 
@@ -186,22 +144,11 @@ contract GovernanceTest is ZkTestHelper {
 
     function testEpochTransitionUpdatesValidatorSetAndBlocksStaleEpoch() public {
         bytes32 nextValSet = keccak256("openclaw-validator-set-epoch-2");
-        bytes32 transitionId = governance.createEpochTransitionProposal(
-            nextValSet,
-            2,
-            7,
-            "Rotate committee to epoch 2",
-            1 days
-        );
+        bytes32 transitionId =
+            governance.createEpochTransitionProposal(nextValSet, 2, 7, "Rotate committee to epoch 2", 1 days);
 
         bytes memory pv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            transitionId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
+            genesisValidatorSetHash, INITIAL_EPOCH, transitionId, 1, true, 3, INITIAL_TOTAL_WEIGHT
         );
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
         governance.ratifyWithProof(transitionId, pv, proof);
@@ -212,15 +159,7 @@ contract GovernanceTest is ZkTestHelper {
 
         // Subsequent proposal cannot be ratified with old epoch 1
         bytes32 nextProp = governance.createProposal(keccak256("post-rotation"), "Epoch 2 prop", 1 days);
-        bytes memory stalePv = _encodeBftPublicValues(
-            nextValSet,
-            1,
-            nextProp,
-            1,
-            true,
-            5,
-            7
-        );
+        bytes memory stalePv = _encodeBftPublicValues(nextValSet, 1, nextProp, 1, true, 5, 7);
         bytes memory staleProof = _makeGroth16Proof(bftVKey, stalePv);
         vm.expectRevert(Governance.StaleOrInvalidEpoch.selector);
         governance.ratifyWithProof(nextProp, stalePv, staleProof);
@@ -231,22 +170,11 @@ contract GovernanceTest is ZkTestHelper {
         bytes memory callData = abi.encodeCall(TargetMock.setValue, (777));
 
         bytes32 actionId = governance.createActionProposal(
-            keccak256("set-value-777"),
-            "Set target value to 777",
-            1 days,
-            address(target),
-            callData
+            keccak256("set-value-777"), "Set target value to 777", 1 days, address(target), callData
         );
 
-        bytes memory pv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            actionId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
-        );
+        bytes memory pv =
+            _encodeBftPublicValues(genesisValidatorSetHash, INITIAL_EPOCH, actionId, 1, true, 3, INITIAL_TOTAL_WEIGHT);
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
         governance.ratifyWithProof(actionId, pv, proof);
 
@@ -260,15 +188,9 @@ contract GovernanceTest is ZkTestHelper {
         require(target.value() == 777, "timelocked action must execute");
     }
 
-    function _configureSlhDsaFallbackViaGovernance(
-        bytes32 quorumRoot,
-        bytes32 slhDsaVKey,
-        bool enableStark
-    ) internal {
-        bytes memory cfgCallData = abi.encodeCall(
-            Governance.configureSlhDsaEmergencyFallback,
-            (quorumRoot, slhDsaVKey, enableStark)
-        );
+    function _configureSlhDsaFallbackViaGovernance(bytes32 quorumRoot, bytes32 slhDsaVKey, bool enableStark) internal {
+        bytes memory cfgCallData =
+            abi.encodeCall(Governance.configureSlhDsaEmergencyFallback, (quorumRoot, slhDsaVKey, enableStark));
         bytes32 cfgId = governance.createActionProposal(
             keccak256("configure-slh-dsa-emergency-fallback"),
             "Configure SLH-DSA emergency fallback (I-WG-06)",
@@ -277,13 +199,7 @@ contract GovernanceTest is ZkTestHelper {
             cfgCallData
         );
         bytes memory pv = _encodeBftPublicValues(
-            governance.validatorSetHash(),
-            governance.epoch(),
-            cfgId,
-            1,
-            true,
-            3,
-            governance.totalValidatorWeight()
+            governance.validatorSetHash(), governance.epoch(), cfgId, 1, true, 3, governance.totalValidatorWeight()
         );
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
         governance.ratifyWithProof(cfgId, pv, proof);
@@ -326,29 +242,14 @@ contract GovernanceTest is ZkTestHelper {
         bytes32 envelopeHash = keccak256("slh-dsa-emergency-envelope-epoch-2");
 
         // Desabilitado por padrão antes da ativação via governança com timelock.
-        require(
-            !governance.slhDsaStarkVerificationEnabled(),
-            "SLH-DSA STARK verification must default to disabled"
-        );
+        require(!governance.slhDsaStarkVerificationEnabled(), "SLH-DSA STARK verification must default to disabled");
 
         bytes32 proposalId = governance.createEmergencySlhDsaRotationProposal(
-            emergencyValSet,
-            2,
-            5,
-            "Emergency I-WG-06 validator set rotation via SLH-DSA quorum",
-            1 days
+            emergencyValSet, 2, 5, "Emergency I-WG-06 validator set rotation via SLH-DSA quorum", 1 days
         );
 
         bytes memory pv = _encodeSlhDsaEmergencyPublicValues(
-            slhDsaQuorumRoot,
-            INITIAL_EPOCH,
-            2,
-            proposalId,
-            emergencyValSet,
-            5,
-            3,
-            4,
-            envelopeHash
+            slhDsaQuorumRoot, INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
         );
         bytes memory proof = _makeGroth16Proof(slhDsaVKey, pv);
 
@@ -364,15 +265,7 @@ contract GovernanceTest is ZkTestHelper {
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, forgedProof);
 
         bytes memory wrongRootPv = _encodeSlhDsaEmergencyPublicValues(
-            keccak256("attacker-slh-dsa-root"),
-            INITIAL_EPOCH,
-            2,
-            proposalId,
-            emergencyValSet,
-            5,
-            3,
-            4,
-            envelopeHash
+            keccak256("attacker-slh-dsa-root"), INITIAL_EPOCH, 2, proposalId, emergencyValSet, 5, 3, 4, envelopeHash
         );
         bytes memory wrongRootProof = _makeGroth16Proof(slhDsaVKey, wrongRootPv);
         vm.expectRevert(Governance.SlhDsaQuorumRootMismatch.selector);
@@ -392,19 +285,10 @@ contract GovernanceTest is ZkTestHelper {
         governance.executeEmergencySlhDsaRotation(proposalId);
 
         require(governance.epoch() == 2, "epoch must advance to 2");
-        require(
-            governance.validatorSetHash() == emergencyValSet,
-            "validatorSetHash must rotate to emergency set"
-        );
+        require(governance.validatorSetHash() == emergencyValSet, "validatorSetHash must rotate to emergency set");
         require(governance.totalValidatorWeight() == 5, "totalValidatorWeight must update");
-        require(
-            governance.consumedEmergencyEnvelopeHashes(envelopeHash),
-            "envelope hash must be marked consumed"
-        );
-        require(
-            governance.consumedEmergencyRotationEpochs(2),
-            "rotation epoch must be marked consumed"
-        );
+        require(governance.consumedEmergencyEnvelopeHashes(envelopeHash), "envelope hash must be marked consumed");
+        require(governance.consumedEmergencyRotationEpochs(2), "rotation epoch must be marked consumed");
     }
 
     function testEmergencySlhDsaCommitmentRequiresRatifiedTimelock() public {
@@ -417,11 +301,7 @@ contract GovernanceTest is ZkTestHelper {
         // Phase 2 STARK rotation hook must remain fail-closed (no fake/stubbed verifier in Phase 1).
         vm.expectRevert(Governance.SlhDsaStarkVerificationDeferredToPhase2.selector);
         governance.rotateEmergencyAuthorityWithSlhDsaStark(
-            keccak256("next-valset"),
-            INITIAL_EPOCH + 1,
-            INITIAL_TOTAL_WEIGHT,
-            "",
-            ""
+            keccak256("next-valset"), INITIAL_EPOCH + 1, INITIAL_TOTAL_WEIGHT, "", ""
         );
 
         bytes memory callData = abi.encodeCall(Governance.setEmergencySlhDsaQuorumRoot, (slhRoot));
@@ -437,15 +317,8 @@ contract GovernanceTest is ZkTestHelper {
         vm.expectRevert(Governance.ProposalNotPassed.selector);
         governance.executeProposal(actionId);
 
-        bytes memory pv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            actionId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
-        );
+        bytes memory pv =
+            _encodeBftPublicValues(genesisValidatorSetHash, INITIAL_EPOCH, actionId, 1, true, 3, INITIAL_TOTAL_WEIGHT);
         bytes memory proof = _makeGroth16Proof(bftVKey, pv);
         governance.ratifyWithProof(actionId, pv, proof);
 
@@ -468,13 +341,7 @@ contract GovernanceTest is ZkTestHelper {
             zeroCallData
         );
         bytes memory zeroPv = _encodeBftPublicValues(
-            genesisValidatorSetHash,
-            INITIAL_EPOCH,
-            zeroActionId,
-            1,
-            true,
-            3,
-            INITIAL_TOTAL_WEIGHT
+            genesisValidatorSetHash, INITIAL_EPOCH, zeroActionId, 1, true, 3, INITIAL_TOTAL_WEIGHT
         );
         bytes memory zeroProof = _makeGroth16Proof(bftVKey, zeroPv);
         governance.ratifyWithProof(zeroActionId, zeroPv, zeroProof);
