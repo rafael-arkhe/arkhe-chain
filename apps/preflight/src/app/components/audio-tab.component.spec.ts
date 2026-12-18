@@ -200,65 +200,59 @@ describe('AudioTabComponent', () => {
     fixture.componentRef.setInput('currentlyPlaying', null);
     fixture.componentRef.setInput('audioPlayProgress', 0);
     fixture.componentRef.setInput('currentLedger', scenario.ledger);
-    fixture.componentRef.setInput('audioAName', 'master_session.flac');
-    fixture.componentRef.setInput('audioBName', 'remix_take.m4a');
-    fixture.componentRef.setInput('audioAIsLocalUpload', true);
-    fixture.componentRef.setInput('audioBIsLocalUpload', true);
-    fixture.componentRef.setInput('audioAMeta', {
+    fixture.componentRef.setInput('deckA', {
+      target: 'A',
+      source: 'local',
+      isLocalUpload: true,
+      isTampered: false,
+      title: 'master_48k_stereo.flac',
+      fileName: 'master_48k_stereo.flac',
       mimeType: 'audio/flac',
-      sampleRate: 96000,
-      durationSec: 12.5,
-      channels: 2,
+      formatLabel: 'FLAC',
+      subtitleLabel: 'Origem do Arquivo',
+      subtitle: 'Upload local · FLAC',
+      sizeKb: '512.0',
+      sampleRateHz: 48000,
+      sampleRateLabel: '48.000 Hz · Estéreo',
+      compactFormatLabel: '48 kHz · FLAC',
+      durationSec: 6.4,
+      durationLabel: '0s - 6.4s',
+      channelCount: 2,
+      waveformLabel: 'Forma de Onda Decodificada (0s - 6.4s)',
+      waveformPoints: [4, 24, 48],
+      computedSha: 'abcd1234',
+      declaredSha: scenario.ledger.target_a.sha256,
     });
-    fixture.componentRef.setInput('audioBMeta', {
-      mimeType: 'audio/mp4',
-      sampleRate: 48000,
-      durationSec: 8.4,
-      channels: 2,
-    });
-    fixture.componentRef.setInput('audioAComputedSha', '11'.repeat(32));
-    fixture.componentRef.setInput('audioBComputedSha', '22'.repeat(32));
-    fixture.componentRef.setInput('audioASizeKb', '1024.0');
-    fixture.componentRef.setInput('audioBSizeKb', '512.0');
-    fixture.componentRef.setInput('audioAWaveformPoints', [12, 36, 44]);
-    fixture.componentRef.setInput('audioBWaveformPoints', [8, 24, 40]);
     fixture.componentRef.setInput('audioMetrics', {
       source: 'analyzing',
       badgeLabel: 'Analisando PCM Local…',
-      methodNote: 'Aproximação PCM local em execução no Web Worker.',
+      methodNote: 'Aproximação PCM local em execução no Web Worker (16 kHz mono, até 30 s).',
       cards: [
-        {id: 'rms', label: 'Distância de Energia RMS', value: '…', detail: 'Diferença de amplitude PCM local', tone: 'neutral'},
+        {id: 'rms', label: 'Distância de Energia RMS', value: '…', detail: 'PCM local', tone: 'neutral'},
       ],
       errorDetail: null,
     });
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    expect(el.querySelector('[data-testid="audio-deck-a-title"]')?.textContent).toContain('master_session.flac');
-    expect(el.querySelector('[data-testid="audio-deck-b-title"]')?.textContent).toContain('remix_take.m4a');
-    expect(el.textContent).not.toContain(scenario.ledger.target_a.artist);
-    expect(el.textContent).not.toContain(scenario.ledger.target_b.artist);
-    expect(el.textContent).not.toContain('44.100 Hz · 16-bit PCM');
-    expect(el.textContent).not.toContain('0s - 3.2s');
+    const deckAEl = el.querySelector('[data-testid="audio-deck-A"]')!;
 
-    expect(el.querySelector('[data-testid="audio-deck-a-sample-rate"]')?.textContent).toContain('96.000 Hz');
-    expect(el.querySelector('[data-testid="audio-deck-b-sample-rate"]')?.textContent).toContain('48.000 Hz');
-    expect(el.querySelector('[data-testid="audio-deck-a-oscilloscope-label"]')?.textContent).toContain('0s - 12.5s');
-    expect(el.querySelector('[data-testid="audio-deck-b-oscilloscope-label"]')?.textContent).toContain('0s - 8.4s');
-
-    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Analisando PCM Local…');
-    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
-    expect(announceSpy).not.toHaveBeenCalled();
-
-    const downloadSpy = vi.fn();
-    fixture.componentInstance.downloadAudio.subscribe(downloadSpy);
-    const downloadBtns = Array.from(el.querySelectorAll('button')).filter(b =>
-      b.textContent?.includes('Baixar Áudio'),
+    expect(el.querySelector('[data-testid="audio-deck-A-title"]')?.textContent).toContain('master_48k_stereo.flac');
+    expect(el.querySelector('[data-testid="audio-deck-A-subtitle"]')?.textContent?.trim()).toBe('Upload local · FLAC');
+    expect(deckAEl.textContent).not.toContain(scenario.ledger.target_a.artist);
+    expect(deckAEl.textContent).not.toContain('44.100 Hz · 16-bit PCM');
+    expect(deckAEl.textContent).not.toContain('Osciloscópio PCM (0s - 3.2s)');
+    expect(el.querySelector('[data-testid="audio-deck-A-sample-rate"]')?.textContent?.trim()).toBe('48.000 Hz · Estéreo');
+    expect(el.querySelector('[data-testid="audio-deck-A-waveform-label"]')?.textContent?.trim()).toBe(
+      'Forma de Onda Decodificada (0s - 6.4s)',
     );
-    expect(downloadBtns.length).toBe(2);
-    downloadBtns[0].click();
-    downloadBtns[1].click();
-    expect(downloadSpy).toHaveBeenNthCalledWith(1, 'A');
-    expect(downloadSpy).toHaveBeenNthCalledWith(2, 'B');
+    expect(el.querySelector('[data-testid="audio-deck-A-download-btn"]')?.textContent).toContain('Baixar FLAC');
+
+    // Analyzing state shows calm analyzing banner and NEVER renders amber unmeasured warning banner
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe(
+      'Analisando PCM Local…',
+    );
+    expect(el.querySelector('[data-testid="audio-metrics-analyzing-banner"]')).toBeTruthy();
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
   });
 });

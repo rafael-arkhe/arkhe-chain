@@ -8,7 +8,7 @@ import {
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger, PreflightVerificationReport} from '../models/arkhe.types';
 import {
-  AudioDeckMetadata,
+  AudioDeckView,
   C2paVerifiedStatus,
   INTAKE_SEVERITY_ICONS,
   INTAKE_SEVERITY_LABELS,
@@ -442,6 +442,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <!-- Audio A Mini -->
           <div
+            data-testid="cockpit-deck-A-card"
             class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between transition-colors">
             <div>
               <div class="flex items-center justify-between gap-2">
@@ -458,23 +459,23 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paAVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-audio-a-meta">{{ audioASizeAndRateLabel() }}</span>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-deck-A-format">{{ resolvedDeckA().sizeKb }} KB · {{ resolvedDeckA().compactFormatLabel }}</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ trackATitle() }}</div>
-              <div class="text-xs text-slate-400" data-testid="cockpit-audio-a-subtitle">{{ audioASubtitle() }}</div>
+              <div class="text-sm font-medium text-white mt-1" data-testid="cockpit-deck-A-title">{{ resolvedDeckA().title }}</div>
+              <div class="text-xs text-slate-400" data-testid="cockpit-deck-A-subtitle">{{ resolvedDeckA().subtitle }}</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
-                SHA-256: {{ audioAComputedSha() }}
+                SHA-256: {{ resolvedDeckA().computedSha }}
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
                 data-testid="cockpit-play-A"
-                [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle()"
+                [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + resolvedDeckA().title"
                 (click)="playAudio.emit('A')"
                 class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + trackATitle() }}</span>
+                <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + resolvedDeckA().title }}</span>
               </button>
               <button
                 type="button"
@@ -504,6 +505,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
 
           <!-- Audio B Mini -->
           <div
+            data-testid="cockpit-deck-B-card"
             class="bg-slate-950/40 border border-slate-800/80 rounded-xl p-4 flex flex-col justify-between transition-colors">
             <div>
               <div class="flex items-center justify-between gap-2">
@@ -520,23 +522,23 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                     {{ c2paStore.c2paBVerified().trust }}
                   </span>
                 </div>
-                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-audio-b-meta">{{ audioBSizeAndRateLabel() }}</span>
+                <span class="text-[10px] font-mono text-slate-400 shrink-0" data-testid="cockpit-deck-B-format">{{ resolvedDeckB().sizeKb }} KB · {{ resolvedDeckB().compactFormatLabel }}</span>
               </div>
-              <div class="text-sm font-medium text-white mt-1">{{ trackBTitle() }}</div>
-              <div class="text-xs text-slate-400" data-testid="cockpit-audio-b-subtitle">{{ audioBSubtitle() }}</div>
+              <div class="text-sm font-medium text-white mt-1" data-testid="cockpit-deck-B-title">{{ resolvedDeckB().title }}</div>
+              <div class="text-xs text-slate-400" data-testid="cockpit-deck-B-subtitle">{{ resolvedDeckB().subtitle }}</div>
               <div class="mt-2 text-[10px] font-mono text-slate-400 truncate">
-                SHA-256: {{ audioBComputedSha() }}
+                SHA-256: {{ resolvedDeckB().computedSha }}
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2 mt-4 pt-3 border-t border-slate-800/60">
               <button
                 type="button"
                 data-testid="cockpit-play-B"
-                [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle()"
+                [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + resolvedDeckB().title"
                 (click)="playAudio.emit('B')"
                 class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
-                <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + trackBTitle() }}</span>
+                <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + resolvedDeckB().title }}</span>
               </button>
               <button
                 type="button"
@@ -580,10 +582,12 @@ export class CockpitTabComponent {
   readonly failCount = input.required<number>();
   readonly warnCount = input.required<number>();
   readonly currentLedger = input.required<ArkheLedger>();
-  readonly audioASizeKb = input.required<string>();
-  readonly audioBSizeKb = input.required<string>();
-  readonly audioAComputedSha = input.required<string>();
-  readonly audioBComputedSha = input.required<string>();
+  readonly deckA = input<AudioDeckView | null>(null);
+  readonly deckB = input<AudioDeckView | null>(null);
+  readonly audioASizeKb = input<string>('0');
+  readonly audioBSizeKb = input<string>('0');
+  readonly audioAComputedSha = input<string>('—');
+  readonly audioBComputedSha = input<string>('—');
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly localJumbfNotices = input<readonly LocalJumbfNotice[]>([]);
   readonly dropzoneError = input<string | null>(null);
@@ -595,8 +599,6 @@ export class CockpitTabComponent {
   readonly audioBName = input<string>('');
   readonly audioAIsLocalUpload = input<boolean>(false);
   readonly audioBIsLocalUpload = input<boolean>(false);
-  readonly audioAMeta = input<AudioDeckMetadata | null>(null);
-  readonly audioBMeta = input<AudioDeckMetadata | null>(null);
   readonly c2paAVerified = input<C2paVerifiedStatus | null>(null);
 
   readonly statusA = computed<C2paVerifiedStatus>(() => this.c2paStore.c2paAVerified());
@@ -618,45 +620,69 @@ export class CockpitTabComponent {
     return this.currentLedger().target_b.title || fileName || 'Alvo B';
   });
 
-  readonly audioASizeAndRateLabel = computed<string>(() =>
-    this.formatSizeAndRate(this.audioASizeKb(), this.audioAMeta(), this.audioAIsLocalUpload()),
-  );
-
-  readonly audioBSizeAndRateLabel = computed<string>(() =>
-    this.formatSizeAndRate(this.audioBSizeKb(), this.audioBMeta(), this.audioBIsLocalUpload()),
-  );
-
-  readonly audioASubtitle = computed<string>(() => {
-    if (this.audioAIsLocalUpload()) {
-      return this.formatLocalSubtitle(this.audioAMeta());
-    }
+  readonly resolvedDeckA = computed<AudioDeckView>(() => {
+    const provided = this.deckA();
+    if (provided) return provided;
     const target = this.currentLedger().target_a;
-    return `${target.artist} (${target.year})`;
+    const notice = this.localJumbfNotices().find(n => n.target === 'A');
+    const isLocal = this.audioAIsLocalUpload() || Boolean(notice);
+    const fileName = this.audioAName().trim() || notice?.fileName || 'alvo_a.wav';
+    return {
+      target: 'A',
+      source: isLocal ? 'local' : 'demo',
+      isLocalUpload: isLocal,
+      isTampered: false,
+      title: this.trackATitle(),
+      fileName,
+      mimeType: 'audio/wav',
+      formatLabel: isLocal ? 'Áudio' : 'WAV',
+      subtitleLabel: isLocal ? 'Origem do Arquivo' : 'Compositor / Artista',
+      subtitle: isLocal ? 'Upload local' : `${target.artist} (${target.year})`,
+      sizeKb: this.audioASizeKb(),
+      sampleRateHz: isLocal ? null : 44100,
+      sampleRateLabel: isLocal ? 'Taxa não decodificada' : '44.100 Hz · 16-bit PCM',
+      compactFormatLabel: isLocal ? 'Áudio local' : '44.1 kHz',
+      durationSec: isLocal ? null : 3.2,
+      durationLabel: isLocal ? 'Duração indisponível' : '0s - 3.2s',
+      channelCount: isLocal ? null : 1,
+      waveformLabel: isLocal ? 'Forma de Onda Decodificada' : 'Osciloscópio PCM (0s - 3.2s)',
+      waveformPoints: [],
+      computedSha: this.audioAComputedSha(),
+      declaredSha: target.sha256,
+    };
   });
 
-  readonly audioBSubtitle = computed<string>(() => {
-    if (this.audioBIsLocalUpload()) {
-      return this.formatLocalSubtitle(this.audioBMeta());
-    }
+  readonly resolvedDeckB = computed<AudioDeckView>(() => {
+    const provided = this.deckB();
+    if (provided) return provided;
     const target = this.currentLedger().target_b;
-    return `${target.artist} (${target.year})`;
+    const notice = this.localJumbfNotices().find(n => n.target === 'B');
+    const isLocal = this.audioBIsLocalUpload() || Boolean(notice);
+    const fileName = this.audioBName().trim() || notice?.fileName || 'alvo_b.wav';
+    return {
+      target: 'B',
+      source: isLocal ? 'local' : 'demo',
+      isLocalUpload: isLocal,
+      isTampered: false,
+      title: this.trackBTitle(),
+      fileName,
+      mimeType: 'audio/wav',
+      formatLabel: isLocal ? 'Áudio' : 'WAV',
+      subtitleLabel: isLocal ? 'Origem do Arquivo' : 'Compositor / Artista',
+      subtitle: isLocal ? 'Upload local' : `${target.artist} (${target.year})`,
+      sizeKb: this.audioBSizeKb(),
+      sampleRateHz: isLocal ? null : 44100,
+      sampleRateLabel: isLocal ? 'Taxa não decodificada' : '44.100 Hz · 16-bit PCM',
+      compactFormatLabel: isLocal ? 'Áudio local' : '44.1 kHz',
+      durationSec: isLocal ? null : 3.2,
+      durationLabel: isLocal ? 'Duração indisponível' : '0s - 3.2s',
+      channelCount: isLocal ? null : 1,
+      waveformLabel: isLocal ? 'Forma de Onda Decodificada' : 'Osciloscópio PCM (0s - 3.2s)',
+      waveformPoints: [],
+      computedSha: this.audioBComputedSha(),
+      declaredSha: target.sha256,
+    };
   });
-
-  private formatSizeAndRate(sizeKb: string, meta: AudioDeckMetadata | null, isLocal: boolean): string {
-    const rate = meta?.sampleRate ?? (isLocal ? null : 44100);
-    if (!rate || rate <= 0) {
-      return `${sizeKb} KB`;
-    }
-    const khz = rate % 1000 === 0 ? `${rate / 1000}kHz` : `${(rate / 1000).toFixed(1)}kHz`;
-    return `${sizeKb} KB · ${khz}`;
-  }
-
-  private formatLocalSubtitle(meta: AudioDeckMetadata | null): string {
-    if (meta?.durationSec != null && Number.isFinite(meta.durationSec) && meta.durationSec > 0) {
-      return `Arquivo local · ${meta.durationSec.toFixed(1)}s`;
-    }
-    return 'Arquivo local';
-  }
 
   readonly intakeMessagesPoliteness = computed<'polite' | 'assertive'>(() =>
     this.c2paStore.intakeMessages().some(msg => msg.level === 'error') ? 'assertive' : 'polite',
