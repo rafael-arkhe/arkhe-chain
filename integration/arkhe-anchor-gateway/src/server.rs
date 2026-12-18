@@ -22,7 +22,6 @@ pub struct VerifiedClientIdentity {
 }
 
 impl VerifiedClientIdentity {
-    #[allow(dead_code)]
     pub(crate) fn from_verified_subject(subject: String) -> Self {
         Self { subject }
     }

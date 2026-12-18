@@ -391,3 +391,239 @@ async fn mtls_rejects_spoofed_proxy_headers_and_requires_verified_client_cert() 
         .unwrap();
     assert_eq!(cosign_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
+
+fn generate_ca(cn: &str) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    ca_params.distinguished_name = rcgen::DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_pem = ca_cert.pem();
+    let issuer = rcgen::Issuer::new(ca_params, ca_key);
+    (ca_pem, issuer)
+}
+
+fn generate_server_cert(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params =
+        rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = params.signed_by(&key, issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+fn generate_client_cert(cn: &str, issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> (String, String) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params.signed_by(&key, issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+fn build_mtls_reqwest_client(
+    server_ca_pem: &str,
+    client_cert_pem: &str,
+    client_key_pem: &str,
+) -> reqwest::Client {
+    let mut identity_pem = Vec::new();
+    identity_pem.extend_from_slice(client_cert_pem.as_bytes());
+    identity_pem.push(b'\n');
+    identity_pem.extend_from_slice(client_key_pem.as_bytes());
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .add_root_certificate(reqwest::Certificate::from_pem(server_ca_pem.as_bytes()).unwrap())
+        .identity(reqwest::Identity::from_pem(&identity_pem).unwrap())
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mtls_native_rustls_accepts_allowed_client_and_rejects_untrusted_or_unlisted() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let (trusted_ca_pem, trusted_ca) = generate_ca("arkhe-trusted-ca");
+    let (_untrusted_ca_pem, untrusted_ca) = generate_ca("arkhe-untrusted-ca");
+
+    let (server_cert_pem, server_key_pem) = generate_server_cert(&trusted_ca);
+    let (allowed_cert_pem, allowed_key_pem) =
+        generate_client_cert("arkhe-test-client", &trusted_ca);
+    let (unlisted_cert_pem, unlisted_key_pem) =
+        generate_client_cert("arkhe-other-client", &trusted_ca);
+    let (untrusted_cert_pem, untrusted_key_pem) =
+        generate_client_cert("arkhe-test-client", &untrusted_ca);
+
+    let sig =
+        "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+    let blockhash = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+    let make_sol_rpc = || {
+        spawn_mock_rpc(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "sendTransaction" => json!({"jsonrpc":"2.0","id":1,"result": sig}),
+                "getSignatureStatuses" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": { "value": [{ "slot": 12345, "confirmationStatus": "finalized", "err": null }] }
+                }),
+                "getTransaction" => json!({
+                    "jsonrpc":"2.0","id":1,
+                    "result": {
+                        "slot": 12345,
+                        "meta": { "err": null },
+                        "transaction": { "message": { "recentBlockhash": blockhash } }
+                    }
+                }),
+                _ => json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}),
+            }
+        })
+    };
+
+    let fin1 = make_sol_rpc().await;
+    let fin2 = make_sol_rpc().await;
+    let (gateway, policy) = build_gateway(vec![], vec![], vec![fin1, fin2]);
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec!["CN=arkhe-test-client".into()],
+        },
+    );
+
+    let acceptor = arkhe_anchor_gateway::build_tls_acceptor(&arkhe_anchor_gateway::TlsConfig {
+        cert_pem: server_cert_pem,
+        key_pem: server_key_pem,
+        client_ca_pem: Some(trusted_ca_pem.clone()),
+        require_client_cert: true,
+    })
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        let _ = arkhe_anchor_gateway::serve_tls(listener, acceptor, app, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let anchor_body = AnchorRequest {
+        chain_id: "solana:devnet".into(),
+        payload_digest: "ee".repeat(32),
+        target: AnchorChainRequest::Solana(SolanaAnchorInput {
+            raw_tx_base64: Some("AQ==".into()),
+            signature: None,
+        }),
+    };
+    let cosign_body = CheckpointCosignRequest {
+        checkpoint_digest_hex: "12".repeat(32),
+        timestamp_imprint_hex: "34".repeat(32),
+        witness_domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+    };
+
+    // 1. Valid client certificate signed by trusted CA with allowed subject succeeds on both endpoints.
+    let allowed_client =
+        build_mtls_reqwest_client(&trusted_ca_pem, &allowed_cert_pem, &allowed_key_pem);
+    let anchor_ok = allowed_client
+        .post(format!("https://127.0.0.1:{}/v1/anchor", addr.port()))
+        .json(&anchor_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anchor_ok.status(), reqwest::StatusCode::OK);
+    let att: AnchorAttestation = anchor_ok.json().await.unwrap();
+    att.verify(&policy).expect("offline verify mTLS anchor");
+
+    let cosign_ok = allowed_client
+        .post(format!(
+            "https://127.0.0.1:{}/v1/timestamp-and-cosign",
+            addr.port()
+        ))
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cosign_ok.status(), reqwest::StatusCode::OK);
+    let cosign: CheckpointCosignResponse = cosign_ok.json().await.unwrap();
+    assert_eq!(cosign.witness_signatures.len(), 2);
+
+    // 2. Client cert signed by trusted CA but with unlisted subject is rejected with 401
+    //    even if it also injects spoofed x-ssl-client-* headers.
+    let unlisted_client =
+        build_mtls_reqwest_client(&trusted_ca_pem, &unlisted_cert_pem, &unlisted_key_pem);
+    let unlisted_resp = unlisted_client
+        .post(format!("https://127.0.0.1:{}/v1/anchor", addr.port()))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", "CN=arkhe-test-client")
+        .json(&anchor_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlisted_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Client cert signed by an untrusted CA is rejected at TLS handshake.
+    let untrusted_client =
+        build_mtls_reqwest_client(&trusted_ca_pem, &untrusted_cert_pem, &untrusted_key_pem);
+    let untrusted_err = untrusted_client
+        .post(format!("https://127.0.0.1:{}/v1/anchor", addr.port()))
+        .json(&anchor_body)
+        .send()
+        .await;
+    assert!(
+        untrusted_err.is_err(),
+        "client certificate from untrusted CA must fail TLS handshake"
+    );
+
+    // 4. Plain HTTP request with spoofed headers against the TLS listener fails.
+    let plain_client = reqwest::Client::new();
+    let plain_err = plain_client
+        .post(format!("http://127.0.0.1:{}/v1/anchor", addr.port()))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", "CN=arkhe-test-client")
+        .json(&anchor_body)
+        .send()
+        .await;
+    assert!(
+        plain_err.is_err(),
+        "plain HTTP request must be rejected by native TLS listener"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+}
+
+#[test]
+fn main_fails_closed_when_mtls_subjects_configured_without_client_ca() {
+    let bin = env!("CARGO_BIN_EXE_arkhe-anchor-gateway");
+    let output = std::process::Command::new(bin)
+        .env_clear()
+        .env("ARKHE_ANCHOR_GATEWAY_BIND", "127.0.0.1:0")
+        .env("ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS", "CN=arkhe-test-client")
+        .env("ARKHE_ANCHOR_TLS_CERT_PEM", "-----BEGIN CERTIFICATE-----\n")
+        .env("ARKHE_ANCHOR_TLS_KEY_PEM", "-----BEGIN PRIVATE KEY-----\n")
+        .env("ARKHE_ANCHOR_TSA_URL", "http://127.0.0.1:1/tsa")
+        .output()
+        .expect("spawn arkhe-anchor-gateway binary");
+
+    assert!(
+        !output.status.success(),
+        "binary must fail closed when ARKHE_ANCHOR_MTLS_CLIENT_CA_PEM is missing"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("FAIL_CLOSED") && stderr.contains("ARKHE_ANCHOR_MTLS_CLIENT_CA_PEM"),
+        "expected FAIL_CLOSED error mentioning ARKHE_ANCHOR_MTLS_CLIENT_CA_PEM, got: {stderr}"
+    );
+}

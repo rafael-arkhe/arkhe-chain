@@ -1,7 +1,8 @@
 //! Binário do serviço stateless `arkhe-anchor-gateway`.
 
 use arkhe_anchor_gateway::{
-    build_health_registry, router_with_health, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum,
+    build_health_registry, build_tls_acceptor, resolve_tls_config_from_env, router_with_health,
+    serve_tls, validate_health_bind, AnchorGateway, BitcoinRpcQuorum, EthereumRpcQuorum,
     GatewayAuth, HttpRfc3161TsaProvider, HttpWitnessSigner, RpcQuorumConfig, SolanaRpcQuorum,
     WitnessQuorumCollector, WitnessSigner,
 };
@@ -10,6 +11,7 @@ use std::env;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
 
 fn split_csv(var: &str) -> Vec<String> {
     env::var(var)
@@ -32,6 +34,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if bearer_tokens.is_empty() && allowed_mtls_subjects.is_empty() {
         return Err("FAIL_CLOSED: configure ARKHE_ANCHOR_GATEWAY_BEARER_TOKENS ou ARKHE_ANCHOR_GATEWAY_MTLS_SUBJECTS".into());
     }
+
+    let tls_config = resolve_tls_config_from_env(&bearer_tokens, &allowed_mtls_subjects)
+        .map_err(|e| e.to_string())?;
+    let tls_acceptor = tls_config
+        .as_ref()
+        .map(build_tls_acceptor)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let health_bind = validate_health_bind(
+        env::var(arkhe_anchor_gateway::tls::ENV_HEALTH_BIND)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
 
     let witness_endpoints = split_csv("ARKHE_ANCHOR_WITNESS_ENDPOINTS");
     let witness_token = env::var("ARKHE_ANCHOR_WITNESS_TOKEN").unwrap_or_default();
@@ -121,17 +137,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bearer_tokens,
             allowed_mtls_subjects,
         },
-        health_registry,
+        Arc::clone(&health_registry),
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!("arkhe-anchor-gateway ouvindo em {bind}");
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let draining_signal = Arc::clone(&draining);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            arkhe_telemetry::shutdown_signal().await;
-            draining_signal.store(true, Ordering::SeqCst);
-            tracing::info!("arkhe-anchor-gateway encerrando; drenando requisições HTTP ativas");
-        })
-        .await?;
+    tokio::spawn(async move {
+        arkhe_telemetry::shutdown_signal().await;
+        draining_signal.store(true, Ordering::SeqCst);
+        tracing::info!("arkhe-anchor-gateway encerrando; drenando requisições HTTP ativas");
+        let _ = shutdown_tx.send(true);
+    });
+
+    let health_task = if let Some(hbind) = health_bind {
+        let health_listener = tokio::net::TcpListener::bind(hbind).await?;
+        let health_app = arkhe_health::axum::router(health_registry);
+        let mut health_shutdown_rx = shutdown_rx.clone();
+        tracing::info!("arkhe-anchor-gateway sondas de saúde ouvindo em loopback {hbind}");
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(health_listener, health_app)
+                .with_graceful_shutdown(async move {
+                    let _ = health_shutdown_rx.wait_for(|&v| v).await;
+                })
+                .await;
+        }))
+    } else {
+        None
+    };
+
+    let main_shutdown = async move {
+        let _ = shutdown_rx.wait_for(|&v| v).await;
+    };
+
+    if let Some(acceptor) = tls_acceptor {
+        tracing::info!("arkhe-anchor-gateway ouvindo com TLS/mTLS nativo em {bind}");
+        serve_tls(listener, acceptor, app, main_shutdown).await?;
+    } else {
+        tracing::info!("arkhe-anchor-gateway ouvindo em {bind} (modo Bearer HTTP)");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(main_shutdown)
+            .await?;
+    }
+
+    if let Some(task) = health_task {
+        let _ = task.await;
+    }
+
     Ok(())
 }
