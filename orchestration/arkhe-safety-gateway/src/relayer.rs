@@ -10,9 +10,11 @@
 
 use crate::daemon_client::SafetyDaemonClient;
 use arkhe_federation_proto::{
-    connect_mtls_channel, sign_quarantine_order, verify_coherence_report, verify_quarantine_ack,
-    CoherenceReport, FederationQuarantineServiceClient, MtlsMaterials, NetworkQuarantineOrder,
-    QuarantineAck, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
+    connect_mtls_channel, sign_quarantine_ack, sign_quarantine_order,
+    validate_request_peer_identity, verify_coherence_report, verify_quarantine_ack,
+    CoherenceReport, FederationQuarantineService, FederationQuarantineServiceClient,
+    FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
+    DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
 };
 pub use arkhe_kernel::safety_lease::derive_evm_proof_hash;
 pub use arkhe_lease_distributor::{
@@ -122,10 +124,145 @@ impl QuarantineMeshConfig {
     /// Constrói [`QuarantineMeshConfig`] a partir de argumentos CLI/env.
     /// Retorna `Ok(None)` quando nenhum peer de malha de quarentena foi configurado.
     pub fn from_args(
-        _args: &QuarantineMeshEnvArgs,
-        _signing_key: SigningKey,
+        args: &QuarantineMeshEnvArgs,
+        signing_key: SigningKey,
     ) -> Result<Option<Self>, String> {
-        Ok(None)
+        let peers_raw = args
+            .peers_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_mtls_arg = args.mtls_ca_cert_path.is_some()
+            || args.mtls_cert_path.is_some()
+            || args.mtls_key_path.is_some();
+        let Some(raw) = peers_raw else {
+            if has_mtls_arg {
+                return Err(
+                    "FAIL_CLOSED: quarantine mTLS args set without ARKHE_QUARANTINE_MESH_PEERS"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
+
+        let ca_path = args.mtls_ca_cert_path.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_QUARANTINE_MTLS_CA_CERT is required when quarantine mesh is enabled"
+                .to_string()
+        })?;
+        let cert_path = args.mtls_cert_path.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_QUARANTINE_MTLS_CERT is required when quarantine mesh is enabled"
+                .to_string()
+        })?;
+        let key_path = args.mtls_key_path.as_ref().ok_or_else(|| {
+            "FAIL_CLOSED: ARKHE_QUARANTINE_MTLS_KEY is required when quarantine mesh is enabled"
+                .to_string()
+        })?;
+
+        let mtls = MtlsMaterials {
+            ca_cert_pem: std::fs::read(ca_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: failed to read quarantine CA cert '{}': {e}",
+                    ca_path.display()
+                )
+            })?,
+            cert_pem: std::fs::read(cert_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: failed to read quarantine cert '{}': {e}",
+                    cert_path.display()
+                )
+            })?,
+            key_pem: std::fs::read(key_path).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: failed to read quarantine key '{}': {e}",
+                    key_path.display()
+                )
+            })?,
+        };
+
+        let mut peers = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parts: Vec<&str> = entry.split('|').collect();
+            if parts.len() != 5 {
+                return Err(
+                    "FAIL_CLOSED: ARKHE_QUARANTINE_MESH_PEERS entries must be hub_id|region_id|url|server_domain|verifying_key_hex".into(),
+                );
+            }
+            let key_bytes = hex::decode(parts[4].trim()).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid peer verifying key hex for '{}': {e}",
+                    parts[0]
+                )
+            })?;
+            let arr: [u8; 32] = key_bytes.try_into().map_err(|_| {
+                format!(
+                    "FAIL_CLOSED: peer '{}' verifying key must be 32 bytes (64 hex chars)",
+                    parts[0]
+                )
+            })?;
+            let verifying_key = VerifyingKey::from_bytes(&arr).map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: invalid Ed25519 verifying key for peer '{}': {e}",
+                    parts[0]
+                )
+            })?;
+            peers.push(QuarantinePeerEndpoint {
+                hub_id: parts[0].trim().to_string(),
+                region_id: parts[1].trim().to_string(),
+                url: parts[2].trim().to_string(),
+                server_domain: parts[3].trim().to_string(),
+                verifying_key,
+            });
+        }
+
+        let mut trusted_coherence_signers = Vec::new();
+        if let Some(keys_raw) = args
+            .trusted_coherence_keys_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            for entry in keys_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let bytes = hex::decode(entry).map_err(|e| {
+                    format!("FAIL_CLOSED: invalid hex in ARKHE_QUARANTINE_TRUSTED_COHERENCE_KEYS_HEX: {e}")
+                })?;
+                let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                    "FAIL_CLOSED: trusted coherence key must be 32 bytes (64 hex chars)".to_string()
+                })?;
+                let vk = VerifyingKey::from_bytes(&arr).map_err(|e| {
+                    format!("FAIL_CLOSED: invalid Ed25519 trusted coherence key: {e}")
+                })?;
+                if !trusted_coherence_signers.contains(&vk) {
+                    trusted_coherence_signers.push(vk);
+                }
+            }
+        } else {
+            trusted_coherence_signers.push(signing_key.verifying_key());
+        }
+
+        let cfg = Self {
+            issuer_hub_id: args
+                .issuer_hub_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "arkhe-safety-gateway-1".into()),
+            region_id: args
+                .region_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "region-default".into()),
+            signing_key,
+            trusted_coherence_signers,
+            mtls,
+            peers,
+            quarantine_ttl_secs: args.quarantine_ttl_secs.unwrap_or(3600).max(1),
+            rpc_timeout: args
+                .rpc_timeout_ms
+                .filter(|&ms| ms > 0)
+                .map(Duration::from_millis)
+                .unwrap_or_else(Self::default_timeout),
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
     }
 }
 
@@ -137,6 +274,150 @@ pub struct GatewayQuarantineRelayService {
     pub hub_id: String,
     pub region_id: String,
     pub signing_key: SigningKey,
+}
+
+impl GatewayQuarantineRelayService {
+    /// Sobe o servidor gRPC mTLS de entrada de coerência do gateway com desligamento gracioso.
+    pub async fn spawn_mtls_server(
+        self,
+        listen_addr: std::net::SocketAddr,
+        mtls: &MtlsMaterials,
+        rpc_timeout: Duration,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), String> {
+        let tls = mtls.server_tls_config();
+        let builder = tonic::transport::Server::builder()
+            .tls_config(tls)
+            .map_err(|e| format!("FAIL_CLOSED: invalid gateway quarantine mTLS config: {e}"))?;
+        let listener = tokio::net::TcpListener::bind(listen_addr)
+            .await
+            .map_err(|e| {
+                format!("FAIL_CLOSED: failed to bind gateway quarantine {listen_addr}: {e}")
+            })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("FAIL_CLOSED: failed to inspect gateway quarantine addr: {e}"))?;
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let handle = tokio::spawn(async move {
+            let shutdown_fut = async move {
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(err) = builder
+                .timeout(rpc_timeout)
+                .add_service(FederationQuarantineServiceServer::new(self))
+                .serve_with_incoming_shutdown(incoming, shutdown_fut)
+                .await
+            {
+                tracing::error!(
+                    error = %err,
+                    "gateway FederationQuarantineServiceServer terminated with error"
+                );
+            }
+        });
+        Ok((local_addr, handle))
+    }
+}
+
+#[tonic::async_trait]
+impl FederationQuarantineService for GatewayQuarantineRelayService {
+    async fn report_coherence(
+        &self,
+        request: tonic::Request<CoherenceReport>,
+    ) -> Result<tonic::Response<QuarantineAck>, tonic::Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let report = request.into_inner();
+        let acks = self.relayer.report_coherence(report).await.map_err(|e| {
+            if e.contains("untrusted") || e.contains("signature") {
+                tonic::Status::permission_denied(e)
+            } else {
+                tonic::Status::unavailable(e)
+            }
+        })?;
+        let now = current_unix_secs() as i64;
+        let active = !acks.is_empty() && acks.iter().all(|a| a.quarantine_active);
+        let order_id = acks.first().map(|a| a.order_id.clone()).unwrap_or_default();
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: self.hub_id.clone(),
+            region_id: self.region_id.clone(),
+            order_id,
+            quarantine_active: active,
+            acked_at_unix: now,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &self.signing_key);
+        Ok(tonic::Response::new(ack))
+    }
+
+    async fn propagate_quarantine(
+        &self,
+        request: tonic::Request<NetworkQuarantineOrder>,
+    ) -> Result<tonic::Response<QuarantineAck>, tonic::Status> {
+        validate_request_peer_identity(&request, &self.allowed_peers)?;
+        let order = request.into_inner();
+        let acks = self
+            .relayer
+            .broadcast_network_quarantine(
+                &order.reason,
+                order.coherence_score_e6,
+                order.threshold_e6,
+            )
+            .await
+            .map_err(tonic::Status::unavailable)?;
+        let now = current_unix_secs() as i64;
+        let mut ack = QuarantineAck {
+            protocol_version: PROTOCOL_VERSION.into(),
+            hub_id: self.hub_id.clone(),
+            region_id: self.region_id.clone(),
+            order_id: order.order_id,
+            quarantine_active: !acks.is_empty(),
+            acked_at_unix: now,
+            signer_public_key: Vec::new(),
+            signature: Vec::new(),
+        };
+        sign_quarantine_ack(&mut ack, &self.signing_key);
+        Ok(tonic::Response::new(ack))
+    }
+}
+
+/// Observador fail-closed usado quando o gateway opera a malha de quarentena sem polling on-chain.
+pub struct UnconfiguredXClockObserver;
+
+#[async_trait::async_trait]
+impl XClockObserver for UnconfiguredXClockObserver {
+    async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: xclock observer not configured on gateway".into(),
+        ))
+    }
+}
+
+/// Cliente fail-closed usado quando o gateway opera a malha de quarentena sem polling on-chain.
+pub struct UnconfiguredSafetyPlaneClient;
+
+#[async_trait::async_trait]
+impl SafetyPlaneEvmClient for UnconfiguredSafetyPlaneClient {
+    async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
+
+    async fn record_heartbeat(
+        &self,
+        _block_height: u64,
+        _block_time: u64,
+        _proof_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        Err(DistributorError::Config(
+            "FAIL_CLOSED: EVM SafetyPlane client not configured on gateway".into(),
+        ))
+    }
 }
 
 /// Relayer embutido que conecta `xclock-heartbeat-supervisor`, `SafetyPlane.sol`
