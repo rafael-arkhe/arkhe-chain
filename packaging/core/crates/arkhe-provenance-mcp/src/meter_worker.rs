@@ -14,6 +14,8 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -620,29 +622,58 @@ pub struct QuotaAlertNotification {
     pub triggered_at: DateTime<Utc>,
 }
 
-/// Sink for quota threshold notifications (logging/webhook/email in production, mock in tests).
-pub trait AlertNotifier: Send + Sync {
-    fn notify(&self, notification: &QuotaAlertNotification);
+/// Terminal or retryable error emitted when delivering a quota alert notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertDeliveryError {
+    pub message: String,
+    pub retryable: bool,
+    pub status_code: Option<u16>,
 }
 
-/// Default notifier emitting structured audit log entries for quota alerts.
+impl std::fmt::Display for AlertDeliveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(code) = self.status_code {
+            write!(f, "alert delivery failed (HTTP {code}): {}", self.message)
+        } else {
+            write!(f, "alert delivery failed: {}", self.message)
+        }
+    }
+}
+
+impl std::error::Error for AlertDeliveryError {}
+
+/// Sink for quota threshold notifications (HTTP webhook/email relay in production, mock/log in tests).
+pub trait AlertNotifier: Send + Sync {
+    fn notify<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AlertDeliveryError>> + Send + 'a>>;
+}
+
+/// Local-dev/test notifier emitting structured audit log entries for quota alerts.
 #[derive(Debug, Default)]
 pub struct LoggingAlertNotifier;
 
 impl AlertNotifier for LoggingAlertNotifier {
-    fn notify(&self, notification: &QuotaAlertNotification) {
-        tracing::warn!(
-            idempotency_key = %notification.idempotency_key,
-            tenant_id = %notification.tenant_id,
-            cycle_key = %notification.cycle_key,
-            threshold_percent = notification.threshold_percent,
-            current_units = notification.current_units,
-            included_units = notification.included_units,
-            usage_percent = notification.usage_percent,
-            channel = %notification.channel,
-            destination = %notification.destination,
-            "quota alert threshold crossed"
-        );
+    fn notify<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AlertDeliveryError>> + Send + 'a>> {
+        Box::pin(async move {
+            tracing::warn!(
+                idempotency_key = %notification.idempotency_key,
+                tenant_id = %notification.tenant_id,
+                cycle_key = %notification.cycle_key,
+                threshold_percent = notification.threshold_percent,
+                current_units = notification.current_units,
+                included_units = notification.included_units,
+                usage_percent = notification.usage_percent,
+                channel = %notification.channel,
+                destination = %notification.destination,
+                "quota alert threshold crossed"
+            );
+            Ok(())
+        })
     }
 }
 
@@ -947,11 +978,23 @@ impl QuotaAlertEvaluator {
                                         destination: rule.destination,
                                         triggered_at: now,
                                     };
-                                    notifier.notify(&notification);
-                                    metrics
-                                        .quota_alerts_triggered
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tenant_report.alerts_triggered += 1;
+                                    match notifier.notify(&notification).await {
+                                        Ok(()) => {
+                                            metrics
+                                                .quota_alerts_triggered
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            tenant_report.alerts_triggered += 1;
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(
+                                                tenant_id = %tenant_id,
+                                                idempotency_key = %notification.idempotency_key,
+                                                channel = %notification.channel,
+                                                error = %err,
+                                                "quota alert notification delivery failed"
+                                            );
+                                        }
+                                    }
                                 } else {
                                     tenant_report.alerts_skipped_idempotent += 1;
                                 }
@@ -1039,11 +1082,23 @@ impl QuotaAlertEvaluator {
                         destination: rule.destination,
                         triggered_at: now,
                     };
-                    self.notifier.notify(&notification);
-                    self.metrics
-                        .quota_alerts_triggered
-                        .fetch_add(1, Ordering::Relaxed);
-                    report.alerts_triggered += 1;
+                    match self.notifier.notify(&notification).await {
+                        Ok(()) => {
+                            self.metrics
+                                .quota_alerts_triggered
+                                .fetch_add(1, Ordering::Relaxed);
+                            report.alerts_triggered += 1;
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                tenant_id = %tenant_id,
+                                idempotency_key = %notification.idempotency_key,
+                                channel = %notification.channel,
+                                error = %err,
+                                "quota alert notification delivery failed"
+                            );
+                        }
+                    }
                 } else {
                     report.alerts_skipped_idempotent += 1;
                 }

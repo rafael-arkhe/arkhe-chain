@@ -745,11 +745,22 @@ impl RecordingAlertNotifier {
 }
 
 impl arkhe_provenance_mcp::meter_worker::AlertNotifier for RecordingAlertNotifier {
-    fn notify(&self, notification: &arkhe_provenance_mcp::meter_worker::QuotaAlertNotification) {
+    fn notify<'a>(
+        &'a self,
+        notification: &'a arkhe_provenance_mcp::meter_worker::QuotaAlertNotification,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<(), arkhe_provenance_mcp::meter_worker::AlertDeliveryError>,
+                > + Send
+                + 'a,
+        >,
+    > {
         self.notifications
             .lock()
             .unwrap()
             .push(notification.clone());
+        Box::pin(async { Ok(()) })
     }
 }
 
