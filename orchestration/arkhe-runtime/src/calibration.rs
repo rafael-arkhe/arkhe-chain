@@ -29,8 +29,10 @@ use arkhe_wormgraph::postgres::{
     PgWormGraph,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -1426,20 +1428,31 @@ fn map_http_error(err: CalibrationError, locale: Locale) -> HttpApiError {
     }
 }
 
+async fn require_calibration_auth(
+    State(ep): State<Arc<CalibrationEndpoint>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, HttpApiError> {
+    let locale = resolve_locale(request.headers());
+    crate::http_auth::authenticate_delegated_bearer(
+        request.headers(),
+        crate::http_auth::DelegatedAuthPolicy {
+            delegation_key: ep.delegation_key.as_deref(),
+            allow_static_dev_token: ep.allow_static_dev_token,
+            static_token: &ep.token,
+            static_actor: "calibration-static-dev",
+        },
+        locale,
+    )?;
+    Ok(next.run(request).await)
+}
+
 async fn submit_prediction(
     State(ep): State<Arc<CalibrationEndpoint>>,
     headers: HeaderMap,
     Json(req): Json<PredictionSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    crate::http_auth::verify_delegated_or_dev_token(
-        &headers,
-        ep.delegation_key.as_deref(),
-        &ep.token,
-        "calibration-dev",
-        ep.allow_static_dev_token,
-        locale,
-    )?;
     let receipt = ep
         .service
         .ingest_prediction(&req)
@@ -1458,14 +1471,6 @@ async fn submit_outcome(
     Json(req): Json<OutcomeSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    crate::http_auth::verify_delegated_or_dev_token(
-        &headers,
-        ep.delegation_key.as_deref(),
-        &ep.token,
-        "calibration-dev",
-        ep.allow_static_dev_token,
-        locale,
-    )?;
     let receipt = ep
         .service
         .ingest_outcome(&req)
@@ -1480,14 +1485,6 @@ async fn submit_pair(
     Json(req): Json<ResolvedPairSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    crate::http_auth::verify_delegated_or_dev_token(
-        &headers,
-        ep.delegation_key.as_deref(),
-        &ep.token,
-        "calibration-dev",
-        ep.allow_static_dev_token,
-        locale,
-    )?;
     let receipt = ep
         .service
         .ingest_pair(&req)
@@ -1502,14 +1499,6 @@ async fn get_cohort_snapshot(
     Path(cohort_hex): Path<String>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    crate::http_auth::verify_delegated_or_dev_token(
-        &headers,
-        ep.delegation_key.as_deref(),
-        &ep.token,
-        "calibration-dev",
-        ep.allow_static_dev_token,
-        locale,
-    )?;
     let cohort_digest = parse_digest(&cohort_hex).map_err(|_| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1550,14 +1539,6 @@ async fn assess_handler(
     Json(req): Json<AssessRequest>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    crate::http_auth::verify_delegated_or_dev_token(
-        &headers,
-        ep.delegation_key.as_deref(),
-        &ep.token,
-        "calibration-dev",
-        ep.allow_static_dev_token,
-        locale,
-    )?;
     let cohort_digest = cohort_digest_for_id(&req.cohort_id)
         .map_err(|e| map_http_error(CalibrationError::InvalidInput(e), locale))?;
     let input_digest = parse_digest(&req.input_digest).map_err(|_| {
@@ -1643,6 +1624,10 @@ pub(crate) fn router_raw(endpoint: Arc<CalibrationEndpoint>) -> Router {
         get(get_cohort_snapshot),
         post(assess_handler),
     )
+    .route_layer(middleware::from_fn_with_state(
+        endpoint.clone(),
+        require_calibration_auth,
+    ))
     .with_state(endpoint)
 }
 
@@ -1654,6 +1639,10 @@ pub fn router(endpoint: Arc<CalibrationEndpoint>) -> Router {
         get(get_cohort_snapshot),
         post(assess_handler),
     )
+    .route_layer(middleware::from_fn_with_state(
+        endpoint.clone(),
+        require_calibration_auth,
+    ))
     .with_state(endpoint)
 }
 

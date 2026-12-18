@@ -790,6 +790,8 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         separation.coupled_process_confidence_mean_bps
             > separation.lesioned_ast_process_confidence_mean_bps
     );
+    assert!(separation.ast_focus_error_separation.p_value_upper_bound < 0.05);
+    assert!(separation.mean_ast_lesioned_focus_error_bps > separation.mean_coupled_focus_error_bps);
 
     // 2. Controle negativo consumer-failing: um adaptador no-op que ignora lesões DEVE falhar.
     struct NoOpAcalAdapter;
@@ -807,7 +809,8 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
                 effective_noise: telemetry.broadcast_event.noise_level,
                 calibrated_confidence_bps: telemetry.broadcast_event.calibrated_confidence_bps,
                 exceeds_noise_threshold: false,
-                reported_focus_share_bps: telemetry.self_report.reported_focus_share_bps,
+                actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
+                reported_focus_share_bps: telemetry.observation.actual_focus_share_bps,
                 reported_competition_bps: telemetry.self_report.reported_competition_bps,
                 reported_transition: telemetry.self_report.reported_transition.clone(),
                 process_confidence_bps: telemetry.self_report.process_confidence_bps,
@@ -1010,7 +1013,20 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     ));
     assert_eq!(service.snapshot(), initial_snapshot);
 
-    // 4. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + `CONFIRMADO`).
+    // 4. Rejeita `effective_noise` NaN sem mutar estado.
+    let mut bad_noise = make_payload(
+        ACAL_IPC_SCHEMA_VERSION,
+        AcalProvenance::InMemorySimulation,
+        AcalTauLabel::Derivado,
+    );
+    bad_noise.broadcast_event.effective_noise = f64::NAN;
+    let noise_err = service
+        .ingest_acal_telemetry(&bad_noise)
+        .expect_err("effective_noise NaN deve ser rejeitado");
+    assert!(matches!(noise_err, AcalSchemaError::MalformedField(_)));
+    assert_eq!(service.snapshot(), initial_snapshot);
+
+    // 5. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + `CONFIRMADO`).
     let attested_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
@@ -2063,6 +2079,15 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert_eq!(sim_cal_body.confidence_bps, Some(8_000));
     assert_eq!(sim_cal_body.uncertainty_bps, Some(2_000));
     assert_eq!(sim_cal_body.worker_record.confidence_bps, Some(8_000));
+    assert_ne!(sim_cal_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(
+        sim_cal_body.perception.representation_digest,
+        Digest32::ZERO
+    );
+    assert_ne!(
+        sim_cal_body.perception.observation_record_digest,
+        Digest32::ZERO
+    );
 
     // 3a. RAG com violação de tenant: deve falhar fechado com 403 Forbidden.
     let rag_cross_tenant_resp = app
@@ -2131,6 +2156,10 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert!(rag_ok_body.grounded);
     assert_eq!(rag_ok_body.retrieved_doc_ids, vec!["doc-alpha-1"]);
     assert_eq!(rag_ok_body.citations.len(), 1);
+    assert_ne!(rag_ok_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(rag_ok_body.perception.representation_digest, Digest32::ZERO);
+    assert!(!rag_ok_body.perception.rejected);
+    assert!(rag_ok_body.perception.feature_count > 0);
     assert!(store
         .get(rag_ok_body.persisted_record_hash)
         .await
@@ -2316,7 +2345,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
         .unwrap();
     assert_eq!(rsi_bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 5b. Atestação Ed25519 válida -> 200 OK com recomendação de revisão e persistência.
+    // 5b. Atestação Ed25519 válida com coorte calibrada -> 200 OK com avaliação metacognitiva real.
     let rsi_ok_resp = app
         .oneshot(post_json(
             "/v1/cognition/shadow-rsi",
@@ -2330,8 +2359,8 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
                 evaluator_public_key_hex: eval_pk_hex,
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
-                cohort_id: None,
-                predicted_bps: None,
+                cohort_id: Some("scm-prod-cohort".into()),
+                predicted_bps: Some(8_000),
                 evidence_refs: vec![trace_ev_ref],
                 protected_intent: None,
                 policy: None,
@@ -2347,6 +2376,19 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert!(rsi_ok_body.candidate_recommended);
     assert!(rsi_ok_body.accuracy_delta_bps > 0);
     assert_eq!(rsi_ok_body.cases_evaluated, 1);
+    assert_eq!(
+        rsi_ok_body.metacognitive_assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(
+        rsi_ok_body.metacognitive_assessment.confidence_bps,
+        Some(8_000)
+    );
+    assert!(rsi_ok_body
+        .metacognitive_assessment
+        .evidence_coverage_bps
+        .is_some());
+    assert_eq!(rsi_ok_body.worker_record.confidence_bps, Some(8_000));
     assert!(store
         .get(rsi_ok_body.persisted_record_hash)
         .await

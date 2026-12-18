@@ -475,6 +475,7 @@ async fn build_real_ap2_payment_bundle(
         confidence_bps: Some(10000),
         uncertainty_note: None,
         execution_id: format!("exec-{}", closed_challenge.nonce),
+        formal_invariant_proof: None,
     };
     intent.context = vec![
         ContextEntry {

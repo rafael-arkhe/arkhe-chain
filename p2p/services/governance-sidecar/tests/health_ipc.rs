@@ -1,14 +1,17 @@
+use arkhe_core::Digest32;
 use arkhe_openclaw::GatewayTrustPolicy;
 use ed25519_dalek::SigningKey;
 use governance_sidecar::{
     AuditEventType, AuditLedger, GovernanceConfig, GovernanceEngine, IpcRequest, IpcResponse,
-    SidecarIpcClient, SidecarServer,
+    LedgerError, SidecarIpcClient, SidecarServer, DEFAULT_CHECKPOINT_INTERVAL,
 };
 use rand::rngs::OsRng;
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-fn build_test_engine(ledger_path: Option<std::path::PathBuf>) -> GovernanceEngine {
+fn build_test_engine(ledger_path: Option<PathBuf>) -> GovernanceEngine {
     let mut rng = OsRng;
     let sidecar_signing_key = SigningKey::generate(&mut rng);
     let validator_key = SigningKey::generate(&mut rng);
@@ -190,6 +193,258 @@ async fn concurrent_health_and_policy_reads_do_not_stall_during_ledger_verify() 
 }
 
 #[tokio::test]
+async fn ledger_checkpoint_health_and_paginated_query_after_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-gov-sidecar-checkpoint-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket_path = dir.join("sidecar.sock");
+    let ledger_path = dir.join("audit_ledger.sqlite");
+
+    // Escreve entradas abrangendo múltiplos checkpoints (2 * DEFAULT_CHECKPOINT_INTERVAL + 22).
+    let total_entries = (DEFAULT_CHECKPOINT_INTERVAL * 2 + 22) as usize;
+    let expected_checkpoint_seq = DEFAULT_CHECKPOINT_INTERVAL * 2;
+
+    let head_hash_before_restart = {
+        let engine = build_test_engine(Some(ledger_path.clone()));
+        let server = SidecarServer::bind(&socket_path, engine).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = server.serve(shutdown_rx).await;
+        });
+
+        let client = SidecarIpcClient::new(&socket_path);
+        for idx in 1..=total_entries {
+            let resp = client
+                .send(&IpcRequest::RecordRollback {
+                    runtime_id: "quadratic-agi".to_string(),
+                    checkpoint_id: format!("cp-{idx:04}"),
+                    checkpoint_digest: format!("{idx:064x}"),
+                    reason: "teste_checkpoint_wal".to_string(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp, IpcResponse::RollbackRecorded { .. }),
+                "esperado RollbackRecorded na entrada {idx}, obtido: {resp:?}"
+            );
+        }
+
+        let health_resp = client.send(&IpcRequest::Health).await.unwrap();
+        let head_hash = match health_resp {
+            IpcResponse::Health {
+                ledger_len,
+                ledger_head_hash,
+                ledger_checkpoint_sequence,
+                ledger_checkpoint_digest,
+                ready,
+                ..
+            } => {
+                assert!(ready);
+                assert_eq!(ledger_len, total_entries);
+                assert_eq!(ledger_checkpoint_sequence, Some(expected_checkpoint_seq));
+                assert!(
+                    ledger_checkpoint_digest
+                        .as_deref()
+                        .is_some_and(|d| d.len() == 64),
+                    "checkpoint_digest esperado no Health"
+                );
+                ledger_head_hash
+            }
+            other => panic!("esperado IpcResponse::Health, obtido {other:?}"),
+        };
+
+        let _ = shutdown_tx.send(());
+        let _ = handle.await;
+        head_hash
+    };
+
+    // Reinicia o sidecar a partir do mesmo arquivo SQLite WAL.
+    let restarted_engine = build_test_engine(Some(ledger_path.clone()));
+    let restarted_server = SidecarServer::bind(&socket_path, restarted_engine).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let restarted_handle = tokio::spawn(async move {
+        let _ = restarted_server.serve(shutdown_rx).await;
+    });
+
+    let client = SidecarIpcClient::new(&socket_path);
+
+    // 1. IpcRequest::Health após reinício deve completar em < 100 ms usando verificação por checkpoint.
+    let probe_start = Instant::now();
+    let health_after_restart = client.send(&IpcRequest::Health).await.unwrap();
+    let probe_elapsed = probe_start.elapsed();
+    assert!(
+        probe_elapsed < Duration::from_millis(100),
+        "IpcRequest::Health excedeu 100 ms após reinício: {probe_elapsed:?}"
+    );
+    match health_after_restart {
+        IpcResponse::Health {
+            ledger_len,
+            ledger_head_hash,
+            ledger_checkpoint_sequence,
+            ledger_checkpoint_digest,
+            ready,
+            ..
+        } => {
+            assert!(ready);
+            assert_eq!(ledger_len, total_entries);
+            assert_eq!(ledger_head_hash, head_hash_before_restart);
+            assert_eq!(ledger_checkpoint_sequence, Some(expected_checkpoint_seq));
+            assert!(
+                ledger_checkpoint_digest
+                    .as_deref()
+                    .is_some_and(|d| d.len() == 64),
+                "esperado digest de checkpoint verificado após reinício"
+            );
+        }
+        other => panic!("esperado IpcResponse::Health após reinício, obtido {other:?}"),
+    }
+
+    // 2. Paginação por cursor em GetAuditLedger retorna exatamente todas as entradas encadeadas por hash.
+    let mut collected = Vec::with_capacity(total_entries);
+    let mut cursor: Option<u64> = None;
+    let page_size = 25usize;
+    loop {
+        let resp = client
+            .send(&IpcRequest::GetAuditLedger {
+                after_sequence: cursor,
+                limit: Some(page_size),
+                verify_full: false,
+            })
+            .await
+            .unwrap();
+        match resp {
+            IpcResponse::AuditLedger {
+                chain_valid,
+                head_hash,
+                entries,
+            } => {
+                assert!(chain_valid);
+                assert_eq!(head_hash, head_hash_before_restart);
+                if entries.is_empty() {
+                    break;
+                }
+                assert!(entries.len() <= page_size);
+                cursor = entries.last().map(|e| e.sequence);
+                collected.extend(entries);
+            }
+            other => panic!("esperado IpcResponse::AuditLedger, obtido {other:?}"),
+        }
+    }
+
+    assert_eq!(collected.len(), total_entries);
+    let mut expected_prev = Digest32::ZERO.to_hex();
+    for (idx, entry) in collected.iter().enumerate() {
+        let expected_seq = (idx as u64) + 1;
+        assert_eq!(entry.sequence, expected_seq);
+        assert_eq!(entry.previous_hash, expected_prev);
+        assert_eq!(
+            entry.entry_hash,
+            entry.compute_entry_hash().unwrap().to_hex()
+        );
+        expected_prev = entry.entry_hash.clone();
+    }
+    assert_eq!(expected_prev, head_hash_before_restart);
+
+    // 3. Remover/adulterar o checkpoint persistido deve fazer IpcRequest::Health falhar (fail-closed).
+    {
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        conn.execute(
+            "UPDATE audit_checkpoints SET checkpoint_digest = ?1 WHERE checkpoint_sequence = ?2",
+            rusqlite::params!["00".repeat(32), expected_checkpoint_seq as i64],
+        )
+        .unwrap();
+    }
+    let tampered_health = client.send(&IpcRequest::Health).await.unwrap();
+    assert!(
+        matches!(
+            tampered_health,
+            IpcResponse::Health {
+                ready: false,
+                ref components,
+                ..
+            } if components.get("audit_ledger") == Some(&arkhe_health::ComponentStatus::Unavailable)
+        ),
+        "IpcRequest::Health deveria sinalizar audit_ledger indisponível após checkpoint adulterado, obtido: {tampered_health:?}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = restarted_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_ndjson_migration_preserves_head_hash_and_rejects_tampering() {
+    let dir = std::env::temp_dir().join(format!(
+        "arkhe-gov-sidecar-ndjson-migration-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Gera um conjunto de entradas legadas válidas no formato NDJSON.
+    let mut reference = AuditLedger::in_memory();
+    let mut legacy_entries = Vec::new();
+    for i in 1..=5u64 {
+        let entry = reference
+            .append(
+                AuditEventType::Rollback,
+                "legacy-runtime",
+                serde_json::json!({"checkpoint_id": format!("legacy-cp-{i}"), "step": i}),
+                1_770_100_000 + i,
+            )
+            .unwrap();
+        legacy_entries.push(entry);
+    }
+    let expected_head_hash = reference.head_hash();
+
+    let valid_ndjson = dir.join("valid_legacy.ndjson");
+    {
+        let mut f = std::fs::File::create(&valid_ndjson).unwrap();
+        for entry in &legacy_entries {
+            writeln!(f, "{}", serde_json::to_string(entry).unwrap()).unwrap();
+        }
+    }
+
+    let opened = AuditLedger::open(&valid_ndjson).unwrap();
+    assert_eq!(opened.len(), legacy_entries.len());
+    assert_eq!(opened.head_hash(), expected_head_hash);
+    assert!(opened.verify_tail_since_checkpoint().is_ok());
+    assert!(opened.verify_chain().is_ok());
+    drop(opened);
+
+    // Linha adulterada no NDJSON legado deve falhar fechado.
+    let tampered_ndjson = dir.join("tampered_legacy.ndjson");
+    {
+        let mut f = std::fs::File::create(&tampered_ndjson).unwrap();
+        for (idx, entry) in legacy_entries.iter().enumerate() {
+            let mut item = entry.clone();
+            if idx == 3 {
+                item.payload = serde_json::json!({"checkpoint_id": "forged", "step": 999});
+            }
+            writeln!(f, "{}", serde_json::to_string(&item).unwrap()).unwrap();
+        }
+    }
+    let err = AuditLedger::open(&tampered_ndjson)
+        .err()
+        .expect("NDJSON com linha adulterada deve ser rejeitado");
+    assert!(matches!(
+        err,
+        LedgerError::ChainIntegrityViolation { sequence: 4, .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn health_probe_stays_o1_and_unblocked_under_large_ledger_and_active_lock() {
     let dir = std::env::temp_dir().join(format!(
         "arkhe-gov-sidecar-o1-health-test-{}",
@@ -202,7 +457,6 @@ async fn health_probe_stays_o1_and_unblocked_under_large_ledger_and_active_lock(
     let socket_path = dir.join("sidecar.sock");
 
     let engine = build_test_engine(None);
-
     let server = SidecarServer::bind(&socket_path, engine).unwrap();
     let engine_arc = server.engine();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -326,11 +580,15 @@ async fn background_verifier_detects_tampering_and_open_rejects_tampered_file() 
     let initial = client.send(&IpcRequest::Health).await.unwrap();
     assert!(matches!(initial, IpcResponse::Health { ready: true, .. }));
 
-    // Tamper with the persisted ledger file on disk.
-    let contents = std::fs::read_to_string(&ledger_path).unwrap();
-    let tampered = contents.replacen("\"allowed\":true", "\"allowed\":false", 1);
-    assert_ne!(contents, tampered);
-    std::fs::write(&ledger_path, tampered).unwrap();
+    // Adultera a entrada persistida no banco SQLite WAL em disco.
+    {
+        let conn = rusqlite::Connection::open(&ledger_path).unwrap();
+        conn.execute(
+            "UPDATE audit_entries SET payload_json = ?1 WHERE sequence = 1",
+            [r#"{"allowed":false}"#],
+        )
+        .unwrap();
+    }
 
     // Background verifier must mark audit_ledger Unavailable and ready=false.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -356,7 +614,11 @@ async fn background_verifier_detects_tampering_and_open_rejects_tampered_file() 
     );
 
     match client
-        .send(&IpcRequest::GetAuditLedger { verify_full: false })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        })
         .await
         .unwrap()
     {
@@ -381,8 +643,6 @@ async fn background_verifier_detects_tampering_and_open_rejects_tampered_file() 
 
 #[tokio::test]
 async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeeds() {
-    use governance_sidecar::LedgerError;
-
     let dir = std::env::temp_dir().join(format!(
         "arkhe-gov-sidecar-tamper-verify-test-{}",
         std::time::SystemTime::now()
@@ -391,8 +651,8 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let valid_ledger_path = dir.join("valid_ledger.ndjson");
-    let tampered_ledger_path = dir.join("tampered_ledger.ndjson");
+    let valid_ledger_path = dir.join("valid_ledger.sqlite");
+    let tampered_ledger_path = dir.join("tampered_ledger.sqlite");
     let socket_path = dir.join("sidecar.sock");
 
     let expected_head_hash = {
@@ -416,15 +676,39 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
         ledger.head_hash().to_hex()
     };
 
-    // Adultera o payload da primeira entrada em disco e verifica rejeição fail-closed na abertura.
-    let raw = std::fs::read_to_string(&valid_ledger_path).unwrap();
-    let tampered_raw = raw.replacen("\"allowed\":true", "\"allowed\":false", 1);
-    assert_ne!(raw, tampered_raw);
-    std::fs::write(&tampered_ledger_path, tampered_raw).unwrap();
+    // Cria uma cópia em SQLite WAL e adultera o payload da primeira entrada em disco
+    // para verificar rejeição fail-closed na abertura.
+    {
+        let mut tampered_ledger = AuditLedger::open(&tampered_ledger_path).unwrap();
+        tampered_ledger
+            .append(
+                AuditEventType::GateDecision,
+                "runtime-alpha",
+                serde_json::json!({ "allowed": true, "step": 1 }),
+                1_770_100_001,
+            )
+            .unwrap();
+        tampered_ledger
+            .append(
+                AuditEventType::Rollback,
+                "runtime-alpha",
+                serde_json::json!({ "checkpoint_id": "cp-1" }),
+                1_770_100_002,
+            )
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&tampered_ledger_path).unwrap();
+        conn.execute(
+            "UPDATE audit_entries SET payload_json = ?1 WHERE sequence = 1",
+            [r#"{"allowed":false,"step":1}"#],
+        )
+        .unwrap();
+    }
 
     let open_err = AuditLedger::open(&tampered_ledger_path)
         .err()
-        .expect("AuditLedger::open deve rejeitar arquivo NDJSON adulterado");
+        .expect("AuditLedger::open deve rejeitar banco SQLite adulterado");
     assert!(
         matches!(open_err, LedgerError::ChainIntegrityViolation { .. }),
         "esperado ChainIntegrityViolation, obtido {open_err:?}"
@@ -458,11 +742,15 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
         "GovernanceEngine::new deve falhar fechado quando o ledger em disco está adulterado"
     );
 
-    // Verifica desserialização retrocompatível de GetAuditLedger sem verify_full explícito.
+    // Verifica desserialização retrocompatível de GetAuditLedger sem campos opcionais explícitos.
     let legacy_req: IpcRequest = serde_json::from_str(r#"{"type":"get_audit_ledger"}"#).unwrap();
     assert!(matches!(
         legacy_req,
-        IpcRequest::GetAuditLedger { verify_full: false }
+        IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        }
     ));
 
     let engine = GovernanceEngine::new(GovernanceConfig {
@@ -489,7 +777,11 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
     let client = SidecarIpcClient::new(&socket_path);
 
     let default_resp = client
-        .send(&IpcRequest::GetAuditLedger { verify_full: false })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: false,
+        })
         .await
         .unwrap();
     match default_resp {
@@ -506,7 +798,11 @@ async fn audit_ledger_open_rejects_tampered_entry_and_opt_in_verify_full_succeed
     }
 
     let full_resp = client
-        .send(&IpcRequest::GetAuditLedger { verify_full: true })
+        .send(&IpcRequest::GetAuditLedger {
+            after_sequence: None,
+            limit: None,
+            verify_full: true,
+        })
         .await
         .unwrap();
     match full_resp {

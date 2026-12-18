@@ -354,6 +354,20 @@ fn build_valid_observation(
         rejected: false,
         feature_count,
     };
+    let verifier = arkhe_agi_invariant_plane::VerifyCoreBackend::new();
+    let formal_invariant_proof = arkhe_cognition_sdk::invariant::AgiInvariantVerifier::check_state(
+        &verifier,
+        &arkhe_cognition_sdk::invariant::AgiStateInput {
+            safety_e6: 900_000,
+            utility_e6: (structured.quality_bps as u64)
+                .saturating_mul(100)
+                .clamp(500_000, 1_000_000),
+            capability_e6: (feature_count as u64)
+                .saturating_mul(10_000)
+                .min(1_000_000),
+        },
+    )
+    .ok();
     let note = format!(
         "structured perception ({} features, modality={}, quality={} bps)",
         feature_count, structured.modality, structured.quality_bps
@@ -369,6 +383,7 @@ fn build_valid_observation(
         confidence_bps: None,
         uncertainty_note: Some(note),
         execution_id: format!("perception:{}", representation_digest.to_hex()),
+        formal_invariant_proof,
     };
     (obs, record)
 }
@@ -406,6 +421,7 @@ fn observe_with_optional_timing(
                 confidence_bps: None,
                 uncertainty_note: Some(format!("rejected malformed observation: {reason}")),
                 execution_id: format!("perception:{}", representation_digest.to_hex()),
+                formal_invariant_proof: None,
             };
             (obs, record)
         }

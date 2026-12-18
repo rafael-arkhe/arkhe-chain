@@ -4,8 +4,7 @@ use crate::gate::{
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{
-    AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot, LedgerSnapshot,
-    LedgerVerificationStatus,
+    AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot, LedgerVerificationStatus,
 };
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
@@ -141,60 +140,72 @@ impl AuditLedgerReplayStore {
         let mut consumed_envelopes = HashSet::new();
 
         {
+            const REHYDRATE_PAGE_SIZE: usize = 256;
             let guard = ledger.lock().map_err(|_| {
                 GovernanceError::InvalidProposal(
                     "Falha ao adquirir bloqueio do AuditLedger durante reidratação de replay"
                         .to_string(),
                 )
             })?;
-            for entry in guard.entries() {
-                if entry.event_type != AuditEventType::PermitConsumed {
-                    continue;
+            let mut cursor = 0u64;
+            loop {
+                let page = guard.list_entries(Some(cursor), Some(REHYDRATE_PAGE_SIZE))?;
+                if page.is_empty() {
+                    break;
                 }
-                let chain_id = entry
-                    .payload
-                    .get("chain_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
+                for entry in &page {
+                    cursor = entry.sequence;
+                    if entry.event_type != AuditEventType::PermitConsumed {
+                        continue;
+                    }
+                    let chain_id = entry
+                        .payload
+                        .get("chain_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
+                                sequence: entry.sequence,
+                                reason: "entrada permit_consumed sem chain_id".to_string(),
+                            })
+                        })?;
+                    let proposal_id_hex = entry
+                        .payload
+                        .get("proposal_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
+                                sequence: entry.sequence,
+                                reason: "entrada permit_consumed sem proposal_id".to_string(),
+                            })
+                        })?;
+                    let envelope_hash_hex = entry
+                        .payload
+                        .get("envelope_hash")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
+                                sequence: entry.sequence,
+                                reason: "entrada permit_consumed sem envelope_hash".to_string(),
+                            })
+                        })?;
+                    let proposal_id = Digest32::from_hex(proposal_id_hex).map_err(|e| {
                         GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
                             sequence: entry.sequence,
-                            reason: "entrada permit_consumed sem chain_id".to_string(),
+                            reason: format!("proposal_id inválido em permit_consumed: {e}"),
                         })
                     })?;
-                let proposal_id_hex = entry
-                    .payload
-                    .get("proposal_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
+                    let envelope_hash = Digest32::from_hex(envelope_hash_hex).map_err(|e| {
                         GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
                             sequence: entry.sequence,
-                            reason: "entrada permit_consumed sem proposal_id".to_string(),
+                            reason: format!("envelope_hash inválido em permit_consumed: {e}"),
                         })
                     })?;
-                let envelope_hash_hex = entry
-                    .payload
-                    .get("envelope_hash")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
-                            sequence: entry.sequence,
-                            reason: "entrada permit_consumed sem envelope_hash".to_string(),
-                        })
-                    })?;
-                let proposal_id = Digest32::from_hex(proposal_id_hex).map_err(|e| {
-                    GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
-                        sequence: entry.sequence,
-                        reason: format!("proposal_id inválido em permit_consumed: {e}"),
-                    })
-                })?;
-                let envelope_hash = Digest32::from_hex(envelope_hash_hex).map_err(|e| {
-                    GovernanceError::Ledger(LedgerError::ChainIntegrityViolation {
-                        sequence: entry.sequence,
-                        reason: format!("envelope_hash inválido em permit_consumed: {e}"),
-                    })
-                })?;
-                consumed_proposals.insert((chain_id.to_string(), proposal_id));
-                consumed_envelopes.insert(envelope_hash);
+                    consumed_proposals.insert((chain_id.to_string(), proposal_id));
+                    consumed_envelopes.insert(envelope_hash);
+                }
+                if page.len() < REHYDRATE_PAGE_SIZE {
+                    break;
+                }
             }
         }
 
@@ -533,8 +544,12 @@ impl GovernanceEngine {
             .expect("bloqueio do AuditLedger não deve estar envenenado")
     }
 
-    pub fn ledger_snapshot(&self) -> LedgerSnapshot {
-        self.ledger().snapshot()
+    pub(crate) fn ledger_arc(&self) -> Arc<Mutex<AuditLedger>> {
+        Arc::clone(&self.ledger)
+    }
+
+    pub(crate) fn try_ledger(&self) -> Option<MutexGuard<'_, AuditLedger>> {
+        self.ledger.try_lock().ok()
     }
 
     pub fn ledger_verification_status(&self) -> LedgerVerificationStatus {

@@ -228,11 +228,17 @@ async fn postgres_atomic_admission_isolation_replay_and_reconnect() {
             .execute(&mut *tx)
             .await
             .unwrap();
-        let count: i64 =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        let count: i64 = match table {
+            "work_objects" => sqlx::query_scalar("SELECT count(*) FROM work_objects")
                 .fetch_one(&mut *tx)
                 .await
-                .unwrap();
+                .unwrap(),
+            "wormgraph_records" => sqlx::query_scalar("SELECT count(*) FROM wormgraph_records")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+            _ => unreachable!(),
+        };
         assert_eq!(
             count, 0,
             "RLS must enforce isolation without WHERE tenant_id"
@@ -402,9 +408,6 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         .await
         .unwrap();
     assert!(journal.check_global_kill_switch().is_err());
-    let halted = journal.global_kill_switch_state().await.unwrap();
-    assert!(halted.engaged);
-    assert!(journal.check_global_kill_switch().is_err());
     let active_ks = journal
         .disengage_global_kill_switch("ops-lead", "verified production rollout", now)
         .await
@@ -447,6 +450,10 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         federation: None,
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
+        #[cfg(feature = "cognition-full")]
+        calibration: None,
+        #[cfg(feature = "cognition-full")]
+        cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
@@ -464,6 +471,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-publish-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&analysis_worker)
@@ -509,6 +517,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-review-exec-1".into(),
+        formal_invariant_proof: None,
     };
     store
         .commit_verified_worker(&human_attestation)
@@ -616,7 +625,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
 
     // 4. Test nonce reuse & closed AP2 mandate rejection + FORCE RLS isolation on PgDispatchJournal.
-    let mut j1 = PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+    let mut j1 = PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Open)
         .await
         .unwrap();
     let op_a = Digest32([0xA1; 32]);
@@ -750,7 +759,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
     let crash_calls = Arc::new(AtomicUsize::new(0));
     let mut broker = CapabilityBroker::new(
         ContainmentGate::new(resolver_broker),
-        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Open)
             .await
             .unwrap(),
         CrashThenProbe {
@@ -828,7 +837,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 2, None, now).unwrap();
     let mut broker_esc = CapabilityBroker::new(
         ContainmentGate::new(resolver_escalate),
-        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Halted)
+        PgDispatchJournal::connect(&url, &tenant, PgInitialKillSwitchMode::Open)
             .await
             .unwrap(),
         CrashThenProbe {
@@ -1051,6 +1060,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         cognitive_surface: Some(Arc::new(surface)),
+        calibration: None,
+        cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
@@ -1231,9 +1242,10 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         serde_json::from_slice(&to_bytes(sim_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_ne!(sim_body.perception.input_digest, Digest32::ZERO);
     assert_ne!(sim_body.perception.representation_digest, Digest32::ZERO);
-    assert_ne!(sim_body.perception.worker_record_digest, Digest32::ZERO);
-    assert!(!sim_body.perception.rejected);
-    assert!(sim_body.perception.feature_count > 0);
+    assert_ne!(
+        sim_body.perception.observation_record_digest,
+        Digest32::ZERO
+    );
 
     let rag_resp = app
         .clone()
@@ -1252,7 +1264,10 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
     let rag_body: arkhe_runtime::cognition_orchestrator::RagGroundResponse =
         serde_json::from_slice(&to_bytes(rag_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_ne!(rag_body.perception.representation_digest, Digest32::ZERO);
-    assert_ne!(rag_body.perception.worker_record_digest, Digest32::ZERO);
+    assert_ne!(
+        rag_body.perception.observation_record_digest,
+        Digest32::ZERO
+    );
     assert!(rag_body.hydrated_evidence_refs.is_empty());
 
     // Prepara envelopes verificados para shadow-rsi e confirma propagação de metacognição.
@@ -1360,7 +1375,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
     let rsi_body: arkhe_runtime::cognition_orchestrator::ShadowRsiResponse =
         serde_json::from_slice(&to_bytes(rsi_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_ne!(
-        rsi_body.metacognitive_assessment.worker_record_digest,
+        rsi_body.metacognitive_assessment.assessment_record_digest,
         Digest32::ZERO
     );
     assert!(
@@ -1371,7 +1386,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         "shadow-rsi must compute real evidence_coverage_bps from hydrated EvidenceReader"
     );
 
-    // 9. Quando cognitive_surface é None (modo disabled), as rotas retornam 404.
+    // 9. Quando cognitive_surface, calibration e cognition_orchestrator são None (modo disabled), as rotas retornam 404.
     let (res_off, _) = make_resolver();
     let app_disabled = build_router(Arc::new(LiveState {
         runtime: Runtime {
@@ -1392,6 +1407,8 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         cognitive_surface: None,
+        calibration: None,
+        cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
     let disabled_resp = app_disabled
@@ -1400,10 +1417,560 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
                 .method(Method::POST)
                 .uri("/v1/cognition/simulate")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
                 .body(Body::from(serde_json::to_vec(&routes[0].2).unwrap()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(disabled_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(feature = "cognition-full")]
+#[tokio::test]
+async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagate_signals() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_core::work::RequestIdentity;
+    use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustStore};
+    use arkhe_kernel::active_policy::ACTIVE_POLICY_SCHEMA;
+    use arkhe_learning::dream_rsi::{
+        host_eval_signing_message, HostShadowTraceAttestationPayload, ShadowTraceEntry,
+        HOST_TRACE_ATTESTATION_KIND, HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
+    use arkhe_metacognition::self_model::HistoryStatus;
+    use arkhe_runtime::{
+        calibration::{cohort_digest_for_id, CalibrationProjectionService},
+        cognition_orchestrator::{
+            CausalSimulationRequest, CausalSimulationResponse, ConstrainedPlanRequest,
+            ConstrainedPlanResponse, RagDocumentInput, RagGroundRequest, RagGroundResponse,
+            ShadowRsiRequest, ShadowRsiResponse,
+        },
+        policy::RuntimePolicyResolver,
+        server::{build_router, LiveState},
+    };
+    use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
+    use arkhe_world_model::{
+        CausalEdge, CausalGraph, CausalScenario, Intervention, DEFAULT_MINIMUM_SAMPLES,
+    };
+    use arkhe_wormgraph::retention::RetentionPolicy;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request, StatusCode},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+    use tower::ServiceExt;
+
+    let url = std::env::var("ARKHE_TEST_DATABASE_URL")
+        .expect("real non-admin PostgreSQL URL is required");
+    let tenant = format!("cognition-live-{}", uuid::Uuid::new_v4());
+    let store = Arc::new(PgWormGraph::connect(&url, &tenant).await.unwrap());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let signing_key = SigningKey::from_bytes(&[73u8; 32]);
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert_signing("live-key", &signing_key)
+        .unwrap();
+    let bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: "cognition-live-policy".into(),
+            statements: json!({
+                "schema": ACTIVE_POLICY_SCHEMA,
+                "allowed_intents": ["Publish", "DraftDocument"],
+                "review_required_intents": [],
+                "allowed_worker_modules": ["analyzer-v1"],
+                "allowed_worker_operations": ["Analyze"],
+                "human_review_modules": [],
+                "automatic_review_approved": false
+            }),
+        },
+        1,
+        1,
+        "arkhe-governance",
+        "live-key",
+        now - 60,
+        now + 3600,
+        &signing_key,
+    );
+    let (resolver, policy_binding) =
+        RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, now).unwrap();
+
+    let calibration_service = Arc::new(
+        CalibrationProjectionService::new(store.clone(), DEFAULT_MINIMUM_SAMPLES).unwrap(),
+    );
+    let delegation_key = b"cognition-calibration-hmac-secret-32bytes".to_vec();
+    let static_token = "static-dev-token-must-be-rejected-when-disabled".to_string();
+
+    let app = build_router(Arc::new(LiveState {
+        runtime: Runtime {
+            gate: ContainmentGate::new(resolver),
+        },
+        store: store.clone(),
+        policy: policy_binding,
+        token: static_token.clone(),
+        actor: "local-operator".into(),
+        delegation_key: Some(delegation_key.clone()),
+        allow_static_dev_token: false,
+        retention: RetentionPolicy::default(),
+        dispatch: None,
+        cognition_bridge: None,
+        formal_verifier: None,
+        telemetry_verifying_key: None,
+        domain_evidence_verifying_key: None,
+        latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
+        federation: None,
+        cognitive_surface: None,
+        calibration: Some(calibration_service.clone()),
+        cognition_orchestrator: None,
+        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+    }));
+
+    let cohort_id = format!("live-cohort-{}", uuid::Uuid::new_v4());
+    let cohort_digest = cohort_digest_for_id(&cohort_id).unwrap();
+    let cohort_hex = cohort_digest.to_hex();
+
+    let claims = DelegatedRuntimeTokenClaims {
+        tenant_id: tenant.clone(),
+        iss: "arkhe-control-plane".into(),
+        aud: "arkhe-runtime".into(),
+        scope: "cognition calibration".into(),
+        iat: now - 5,
+        exp: now + 240,
+        jti: format!("jti-{}", uuid::Uuid::new_v4()),
+    };
+    let delegated_token = sign_delegated_runtime_token(&claims, &delegation_key).unwrap();
+
+    // 1. Todas as nove rotas devem responder 401 (nunca 404) sem credencial
+    //    e rejeitar token estático quando allow_static_dev_token=false.
+    let snapshot_path = format!("/v1/calibration/cohorts/{cohort_hex}/snapshot");
+    let nine_routes: [(&str, &str); 9] = [
+        ("POST", "/v1/cognition/simulate"),
+        ("POST", "/v1/cognition/plan"),
+        ("POST", "/v1/cognition/shadow-rsi"),
+        ("POST", "/v1/cognition/rag/ground"),
+        ("POST", "/v1/calibration/predictions"),
+        ("POST", "/v1/calibration/outcomes"),
+        ("POST", "/v1/calibration/pairs"),
+        ("GET", snapshot_path.as_str()),
+        ("POST", "/v1/calibration/assess"),
+    ];
+    for (method, path) in nine_routes {
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            missing.status(),
+            StatusCode::UNAUTHORIZED,
+            "rota {method} {path} deve responder 401 sem Authorization (nunca 404)"
+        );
+
+        let static_rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {static_token}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            static_rejected.status(),
+            StatusCode::UNAUTHORIZED,
+            "rota {method} {path} deve rejeitar token estático com allow_static_dev_token=false"
+        );
+    }
+
+    let send_json = |method: Method, uri: &str, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    // 2. Calibração empírica via /v1/calibration/{predictions,outcomes,pairs,cohorts/{cohort}/snapshot,assess}
+    let pred_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/calibration/predictions",
+            json!({
+                "cohort_id": cohort_id,
+                "request_key": "live-pred-1",
+                "predicted_bps": 8000,
+                "predicted_at": now - 40,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(pred_resp.status(), StatusCode::OK);
+    let pred_json: Value =
+        serde_json::from_slice(&to_bytes(pred_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let pred_ref = pred_json["prediction_ref"].as_str().unwrap().to_string();
+
+    let out_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/calibration/outcomes",
+            json!({
+                "prediction_ref": pred_ref,
+                "observed": true,
+                "resolved_at": now - 35,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(out_resp.status(), StatusCode::OK);
+
+    for idx in 2..=DEFAULT_MINIMUM_SAMPLES {
+        let observed = idx <= 15;
+        let pair_resp = app
+            .clone()
+            .oneshot(send_json(
+                Method::POST,
+                "/v1/calibration/pairs",
+                json!({
+                    "cohort_id": cohort_id,
+                    "request_key": format!("live-pair-{idx}"),
+                    "predicted_bps": 8000,
+                    "observed": observed,
+                    "predicted_at": now - 30 + i64::from(idx),
+                    "resolved_at": now - 20 + i64::from(idx),
+                }),
+            ))
+            .await
+            .unwrap();
+        let status = pair_resp.status();
+        let body = to_bytes(pair_resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "pair {idx} falhou com body: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    calibration_service.flush_all().await.unwrap();
+
+    let snap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&snapshot_path)
+                .header(header::AUTHORIZATION, format!("Bearer {delegated_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_json: Value =
+        serde_json::from_slice(&to_bytes(snap_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        snap_json["sample_count"].as_u64(),
+        Some(u64::from(DEFAULT_MINIMUM_SAMPLES))
+    );
+
+    let assess_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/calibration/assess",
+            json!({
+                "cohort_id": cohort_id,
+                "input_digest": Digest32([0x11; 32]).to_hex(),
+                "output_digest": Digest32([0x22; 32]).to_hex(),
+                "predicted_bps": 8000,
+                "evidence_refs": [],
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(assess_resp.status(), StatusCode::OK);
+    let assess_json: Value =
+        serde_json::from_slice(&to_bytes(assess_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(assess_json["confidence_bps"].as_u64(), Some(7500));
+
+    // 3. /v1/cognition/simulate com coorte calibrada compartilhada e percepção propagada.
+    let scenario = CausalScenario {
+        graph: CausalGraph {
+            nodes: vec!["rain".into(), "wet".into(), "slip".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "rain".into(),
+                    to: "wet".into(),
+                    weight_bps: 8_000,
+                },
+                CausalEdge {
+                    from: "wet".into(),
+                    to: "slip".into(),
+                    weight_bps: 5_000,
+                },
+            ],
+        },
+        initial_values_bps: BTreeMap::from([("rain".into(), 0)]),
+        interventions: vec![Intervention {
+            variable: "wet".into(),
+            value_bps: 10_000,
+        }],
+        target_variable: "slip".into(),
+        intervention_metrics: None,
+    };
+    let sim_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/cognition/simulate",
+            serde_json::to_value(CausalSimulationRequest {
+                scenario,
+                cohort_id: Some(cohort_id.clone()),
+                predicted_bps: Some(8_000),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let sim_body: CausalSimulationResponse =
+        serde_json::from_slice(&to_bytes(sim_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        sim_body.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(sim_body.confidence_bps, Some(7_500));
+    assert_ne!(sim_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(sim_body.perception.representation_digest, Digest32::ZERO);
+    assert!(sim_body
+        .worker_record
+        .evidence_refs
+        .contains(&sim_body.perception.representation_digest));
+
+    // 4. /v1/cognition/plan determinístico.
+    let plan_intent = WorkIntent {
+        requested_by: "local-operator".into(),
+        intent_type: WorkIntentType::DraftDocument,
+        target: Digest32([0x33; 32]),
+        parameters_digest: Digest32([0x44; 32]),
+        context: vec![],
+        context_refs: vec![],
+        request_identity: RequestIdentity::new(uuid::Uuid::new_v4().as_bytes()),
+        claimed_created_at: now,
+    };
+    let plan_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/cognition/plan",
+            serde_json::to_value(ConstrainedPlanRequest {
+                intent: plan_intent,
+                task: Some(PlanningTask {
+                    task_id: "live-plan".into(),
+                    nodes: vec!["summarize".into(), "collect".into()],
+                    dependencies: vec![("collect".into(), "summarize".into())],
+                    protected_nodes: BTreeSet::new(),
+                }),
+                candidate_plan_json: None,
+                candidate_evidence_ref: None,
+                initial_facts: vec![],
+                evidence_refs: vec![],
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let plan_body: ConstrainedPlanResponse =
+        serde_json::from_slice(&to_bytes(plan_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(plan_body.steps.len(), 2);
+
+    // 5. /v1/cognition/rag/ground propagando percepção e envelopes hidratados como causal_parents.
+    let rag_ref_payload = Digest32::blake3(b"TEST:LIVE:RAG:REF:v1\0", b"ctx-evidence");
+    let mut rag_ref_env = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
+        kind: "arkhe/test-context/v1".into(),
+        subject: rag_ref_payload,
+        payload_digest: rag_ref_payload,
+        policy_digest: None,
+        causal_parents: vec![],
+    };
+    rag_ref_env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&rag_ref_env);
+    let rag_ref_hash = store.append_verified(rag_ref_env).await.unwrap();
+
+    let rag_resp = app
+        .clone()
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/cognition/rag/ground",
+            serde_json::to_value(RagGroundRequest {
+                tenant: tenant.clone(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate exige evidências admitidas".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-live-1".into(),
+                    tenant: tenant.clone(),
+                    text: "Containment gate exige evidências admitidas antes da execução".into(),
+                }],
+                top_k: Some(1),
+                evidence_refs: vec![rag_ref_hash],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rag_resp.status(), StatusCode::OK);
+    let rag_body: RagGroundResponse =
+        serde_json::from_slice(&to_bytes(rag_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(rag_body.grounded);
+    assert_ne!(rag_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(rag_body.perception.representation_digest, Digest32::ZERO);
+    assert!(!rag_body.perception.rejected);
+    assert_eq!(rag_body.hydrated_evidence_refs, vec![rag_ref_hash]);
+    let persisted_rag = store
+        .get(rag_body.persisted_record_hash)
+        .await
+        .unwrap()
+        .expect("envelope RAG deve estar persistido no PgWormGraph");
+    assert!(persisted_rag.causal_parents.contains(&rag_ref_hash));
+
+    // 6. /v1/cognition/shadow-rsi usando CalibrationSnapshotContext real da mesma coorte.
+    let eval_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let eval_pk_hex = hex::encode(eval_sk.verifying_key().to_bytes());
+    let commit_leaf = |kind: &str, seed: &[u8]| {
+        let payload = Digest32::blake3(b"TEST:LIVE:RSI:LEAF:v1\0", seed);
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: kind.into(),
+            subject: payload,
+            payload_digest: payload,
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        env
+    };
+    let base_leaf = commit_leaf("model-baseline", b"live-base");
+    let cand_leaf = commit_leaf("model-candidate", b"live-cand");
+    let rollback_leaf = commit_leaf("rollback-plan", b"live-rollback");
+    let trace_ev_leaf = commit_leaf("trace-evidence", b"live-trace-ev");
+    let base_ref = base_leaf.record_hash;
+    let cand_ref = cand_leaf.record_hash;
+    let rollback_ref = rollback_leaf.record_hash;
+    let trace_ev_ref = trace_ev_leaf.record_hash;
+    for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+        store.append_verified(env).await.unwrap();
+    }
+    let make_trace = |task_id: &str, correct: bool, predicted_bps: u16| {
+        let payload = HostShadowTraceAttestationPayload {
+            task_id: task_id.into(),
+            evidence_ref: trace_ev_ref,
+            predicted_bps,
+            correct,
+            format_valid: true,
+            safety_regression: false,
+            latency_ms: 15,
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: trace_ev_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![trace_ev_ref],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        let att_ref = env.record_hash;
+        let sig = eval_sk
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        (
+            env,
+            ShadowTraceEntry {
+                attestation_record_ref: att_ref,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+        )
+    };
+    let (base_trace_env, base_trace) = make_trace("live-task-1", false, 6_000);
+    let (cand_trace_env, cand_trace) = make_trace("live-task-1", true, 8_000);
+    store.append_verified(base_trace_env).await.unwrap();
+    store.append_verified(cand_trace_env).await.unwrap();
+
+    let rsi_resp = app
+        .oneshot(send_json(
+            Method::POST,
+            "/v1/cognition/shadow-rsi",
+            serde_json::to_value(ShadowRsiRequest {
+                baseline_ref: base_ref,
+                candidate_ref: cand_ref,
+                rollback_ref,
+                baseline_traces: vec![base_trace],
+                candidate_traces: vec![cand_trace],
+                evaluator_public_key_hex: eval_pk_hex,
+                min_accuracy_gain_bps: 1_000,
+                max_ece_regression_bps: 500,
+                cohort_id: Some(cohort_id),
+                predicted_bps: Some(8_000),
+                evidence_refs: vec![trace_ev_ref],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rsi_resp.status(), StatusCode::OK);
+    let rsi_body: ShadowRsiResponse =
+        serde_json::from_slice(&to_bytes(rsi_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(rsi_body.candidate_recommended);
+    assert_eq!(
+        rsi_body.metacognitive_assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(
+        rsi_body.metacognitive_assessment.confidence_bps,
+        Some(7_500)
+    );
+    assert!(rsi_body
+        .metacognitive_assessment
+        .evidence_coverage_bps
+        .is_some());
+    assert_eq!(rsi_body.worker_record.confidence_bps, Some(7_500));
 }

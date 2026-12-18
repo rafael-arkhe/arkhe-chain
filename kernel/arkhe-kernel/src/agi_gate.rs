@@ -722,6 +722,7 @@ mod tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-missing-conf".into(),
+            formal_invariant_proof: None,
         };
         assert!(matches!(
             AgiAuthorizationMetrics::from_admitted_worker(&missing),

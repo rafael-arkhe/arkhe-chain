@@ -20,6 +20,14 @@ use crate::{
     GovernedPipelineError, ProtectedWorkStore, Runtime, WorkCommitError, KIND_FORMAL_VERDICT,
     KIND_WORK_AUTHORIZATION,
 };
+#[cfg(feature = "cognition-full")]
+use crate::{
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
+    cognition_orchestrator::{
+        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator,
+    },
+};
 use arkhe_cognition_bridge::{PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
@@ -49,6 +57,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(feature = "cognition-full")]
+use std::sync::Weak;
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -401,6 +411,58 @@ where
     }
 }
 
+/// Tipo de envelope observacional ACAL persistido sem autoridade de execução.
+pub const KIND_ACAL_OBSERVATION: &str = "acal-observation";
+
+/// Constrói o digest determinístico BLAKE3 e o resumo JSON somente leitura de
+/// `eval.acal_evaluation` e `eval.acal_monitoring`, preservando `ContainmentGate`
+/// como único portão de autorização.
+pub fn build_acal_observation_summary(
+    eval: &crate::cognition_bridge::CognitiveEvaluation,
+) -> (Digest32, Value) {
+    let evaluation_value = eval
+        .acal_evaluation
+        .as_ref()
+        .and_then(|report| serde_json::to_value(report).ok())
+        .unwrap_or(Value::Null);
+
+    #[cfg(feature = "cognition-full")]
+    let monitoring_value = json!({
+        "step_index": eval.acal_monitoring.attention_snapshot.step_index,
+        "tau_label": eval.acal_monitoring.tau_label,
+        "modeling_scope": format!("{:?}", eval.acal_monitoring.process_self_report.modeling_scope),
+        "schema_active": eval.acal_monitoring.process_self_report.schema_active,
+        "process_model_active": eval.acal_monitoring.process_self_report.process_model_active,
+        "process_confidence_bps": eval.acal_monitoring.process_self_report.process_confidence_bps,
+        "reported_focus_share_bps": eval.acal_monitoring.process_self_report.reported_focus_share_bps,
+        "reported_transition": format!("{:?}", eval.acal_monitoring.process_self_report.reported_transition),
+        "focus_dwell_steps": eval.acal_monitoring.attention_snapshot.focus_dwell_steps,
+        "focus_transitions_tracked": eval.acal_monitoring.attention_snapshot.focus_transitions_tracked,
+        "derived_noise_level": eval.acal_monitoring.derived_noise_level,
+        "broadcast_attended": eval
+            .acal_monitoring
+            .access_marker
+            .as_ref()
+            .is_some_and(|m| m.attended),
+    });
+    #[cfg(not(feature = "cognition-full"))]
+    let monitoring_value = Value::Null;
+
+    let payload = json!({
+        "proposal_digest": eval.proposal.proposal_digest.to_hex(),
+        "acal_evaluation": evaluation_value,
+        "acal_monitoring": monitoring_value,
+        "authority": "observational_only",
+    });
+    let canonical_bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let digest = Digest32::blake3(b"AKG:RUNTIME:ACAL:OBSERVATION:v1\0", &canonical_bytes);
+    let mut summary = payload;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("observation_digest".into(), Value::String(digest.to_hex()));
+    }
+    (digest, summary)
+}
+
 pub struct LiveState {
     pub runtime: Runtime<RuntimePolicyResolver>,
     pub store: Arc<PgWormGraph>,
@@ -419,10 +481,60 @@ pub struct LiveState {
     pub federation: Option<Arc<FederationCoordinator>>,
     #[cfg(feature = "cognition-full")]
     pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
+    #[cfg(feature = "cognition-full")]
+    pub calibration: Option<Arc<CalibrationProjectionService>>,
+    #[cfg(feature = "cognition-full")]
+    pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
+#[cfg(feature = "cognition-full")]
+struct WeakLiveStateGate(Weak<LiveState>);
+
+#[cfg(feature = "cognition-full")]
+impl ContainmentAuthorizer for WeakLiveStateGate {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        match self.0.upgrade() {
+            Some(state) => state.runtime.gate.authorize(intent, Some(record), policy),
+            None => AuthorizationDecision::Reject {
+                reason:
+                    "runtime state indisponível para autorização no ContainmentGate (fail-closed)"
+                        .into(),
+            },
+        }
+    }
+}
+
 impl LiveState {
+    /// Constrói `Arc<LiveState>` compartilhando `CalibrationProjectionService` e
+    /// `DeterministicCognitiveOrchestrator` sobre o mesmo `PgWormGraph` e `ContainmentGate`.
+    #[cfg(feature = "cognition-full")]
+    pub fn into_shared_with_cognition(
+        self,
+        calibration: Arc<CalibrationProjectionService>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak_state| {
+            let store = Arc::clone(&self.store);
+            let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
+                DeterministicCognitiveOrchestrator::with_authorizer(
+                    WeakLiveStateGate(weak_state.clone()),
+                    store,
+                )
+                .with_calibration_provider(calibration.clone()),
+            );
+            Self {
+                calibration: Some(calibration),
+                cognition_orchestrator: Some(orchestrator),
+                ..self
+            }
+        })
+    }
+
     /// Retorna o snapshot observacional atual do `AcalMonitorService` sem alterar
     /// qualquer decisão ou política do `ContainmentGate`.
     pub fn acal_snapshot(&self) -> AcalMonitorSnapshot {
@@ -760,6 +872,13 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "COGNITION_BRIDGE_UNAVAILABLE",
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
+        GovernedPipelineError::AcalSchemaInvalid(err) => HttpApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            locale,
+            "ACAL_SCHEMA_INVALID",
+            "http.error.ACAL_SCHEMA_INVALID",
+        )
+        .with_field("reason", Value::String(err.to_string())),
         GovernedPipelineError::TelemetryAttestationRejected(reason) => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1118,7 +1237,9 @@ async fn commit_proposed_work_inner(
                     "ACAL_SCHEMA_INVALID",
                     "http.error.ACAL_SCHEMA_INVALID",
                 )
+                .with_field("reason", Value::String(err.to_string()))
             })?;
+        let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
         tracing::info!(
@@ -1154,9 +1275,28 @@ async fn commit_proposed_work_inner(
                     "http.error.EVIDENCE_COMMIT_FAILED",
                 )
             })?;
+        s.store
+            .append_verified(EvidenceEnvelope {
+                record_hash: acal_digest,
+                kind: KIND_ACAL_OBSERVATION.into(),
+                subject: work.intent.digest(),
+                payload_digest: acal_digest,
+                policy_digest: Some(s.policy.policy_digest),
+                causal_parents: vec![eval.proposal.proposal_digest],
+            })
+            .await
+            .map_err(|_| {
+                HttpApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    locale,
+                    "EVIDENCE_COMMIT_FAILED",
+                    "http.error.EVIDENCE_COMMIT_FAILED",
+                )
+            })?;
         let obs_payload = json!({
             "acal_evaluation": eval.acal_evaluation,
             "acal_snapshot": snapshot,
+            "acal_summary": acal_summary,
         });
         (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
     } else {
@@ -1200,6 +1340,9 @@ async fn commit_proposed_work_inner(
         }
         if let Some(snap_val) = acal_obs.get("acal_snapshot") {
             obj.insert("acal_snapshot".into(), snap_val.clone());
+        }
+        if let Some(summary_val) = acal_obs.get("acal_summary") {
+            obj.insert("acal_summary".into(), summary_val.clone());
         }
     }
     Ok(response)
@@ -1425,6 +1568,7 @@ impl CognitionHandoffRecordDto {
             confidence_bps: self.confidence_bps,
             uncertainty_note: self.uncertainty_note,
             execution_id: self.execution_id,
+            formal_invariant_proof: None,
         };
         validate_handoff_record(&rec)?;
         Ok(rec)
@@ -1492,6 +1636,7 @@ async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter 
         confidence_bps: record.confidence_bps,
         uncertainty_note: record.uncertainty_note.clone(),
         execution_id: record.execution_id.clone(),
+        formal_invariant_proof: None,
     };
     let decision = runtime.authorize_proposed_work(handoff_intent, &review_record, policy);
     match decision {
@@ -2006,6 +2151,7 @@ async fn federated_work(
                 confidence_bps: None,
                 uncertainty_note: Some("proposta federada roteada pelo pipeline canônico".into()),
                 execution_id: format!("federated:{}", output_digest.to_hex()),
+                formal_invariant_proof: None,
             }
         });
         let telemetry = payload
@@ -2025,6 +2171,14 @@ async fn federated_work(
             None,
         )
         .await;
+    };
+    let Some(attestation) = payload.telemetry_attestation.map(to_lean_telemetry_bundle) else {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "TELEMETRY_ATTESTATION_REQUIRED",
+            "http.error.TELEMETRY_ATTESTATION_REQUIRED",
+        ));
     };
     let decode_hex = |v: &str| {
         hex::decode(v).map_err(|_| {
@@ -2062,6 +2216,14 @@ async fn federated_work(
         }),
     };
     let (_, executor) = s.require_sync_dispatch(locale)?;
+    let Some(telemetry_verifying_key) = s.telemetry_verifying_key.as_ref() else {
+        return Err(HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FORMAL_VERIFIER_UNAVAILABLE",
+            "http.error.FORMAL_VERIFIER_UNAVAILABLE",
+        ));
+    };
     let outcome = coordinator
         .execute_federated_work(
             &s.runtime.gate,
@@ -2069,6 +2231,8 @@ async fn federated_work(
             executor,
             &s.policy,
             proto_intent,
+            &attestation,
+            telemetry_verifying_key,
         )
         .await
         .map_err(|err| {
@@ -2110,6 +2274,45 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
+    #[cfg(feature = "cognition-full")]
+    let cognitive_routes: Option<Router> = if let Some(surface) = state.cognitive_surface.clone() {
+        Some(surface.router())
+    } else if state.calibration.is_some() || state.cognition_orchestrator.is_some() {
+        let calibration_service = state.calibration.clone().unwrap_or_else(|| {
+            Arc::new(
+                CalibrationProjectionService::new(
+                    state.store.clone(),
+                    arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+                )
+                .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
+            )
+        });
+        let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
+            state.cognition_orchestrator.clone().unwrap_or_else(|| {
+                Arc::new(
+                    DeterministicCognitiveOrchestrator::with_authorizer(
+                        WeakLiveStateGate(Arc::downgrade(&state)),
+                        state.store.clone(),
+                    )
+                    .with_calibration_provider(calibration_service.clone()),
+                )
+            });
+        let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
+            service: calibration_service,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
+            engine: cognition_orchestrator,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        Some(calibration_routes.merge(cognition_routes))
+    } else {
+        None
+    };
     let runs = run_report::router(Arc::new(RunEndpoint {
         store: state.store.clone(),
         token: state.token.clone(),
@@ -2164,8 +2367,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
-    #[cfg(feature = "cognition-full")]
-    let cognitive_surface = state.cognitive_surface.clone();
     let protected_routes = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
@@ -2188,8 +2389,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         .merge(runs)
         .merge(tasks);
     #[cfg(feature = "cognition-full")]
-    let router = if let Some(surface) = cognitive_surface {
-        router.merge(surface.router())
+    let router = if let Some(cognition_surface) = cognitive_routes {
+        router.merge(cognition_surface)
     } else {
         router
     };
@@ -2613,6 +2814,10 @@ mod probe_tests {
             federation,
             #[cfg(feature = "cognition-full")]
             cognitive_surface: None,
+            #[cfg(feature = "cognition-full")]
+            calibration: None,
+            #[cfg(feature = "cognition-full")]
+            cognition_orchestrator: None,
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
@@ -2654,6 +2859,10 @@ mod probe_tests {
                 },
                 tenant_id: "tenant-test".into(),
                 rpc_timeout: Duration::from_secs(1),
+                quarantine_listen_addr: None,
+                quarantine_allowed_peers: Vec::new(),
+                correlated_audit_path: None,
+                emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
             })
             .expect("valid test federation config"),
         )
@@ -2723,6 +2932,7 @@ mod probe_tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-fail-closed".into(),
+            formal_invariant_proof: None,
         };
         let attestation = SignedHostTelemetryBundle {
             payload: HostTelemetryPayload {
@@ -3256,6 +3466,7 @@ mod probe_tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-quarantine-403".into(),
+            formal_invariant_proof: None,
         };
         let worker_digest = quarantined_record.digest();
         let handoff_intent = WorkIntent {
@@ -3544,6 +3755,52 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
         assert_eq!(body["decision"], "EXCLUDED");
+    }
+
+    #[tokio::test]
+    async fn federated_work_with_coordinator_rejects_missing_telemetry_attestation() {
+        use ed25519_dalek::SigningKey;
+
+        let telemetry_sk = SigningKey::from_bytes(&[0x78; 32]);
+        let mut state = build_test_live_state(None, Some(build_test_federation_coordinator()));
+        Arc::get_mut(&mut state)
+            .expect("fresh Arc<LiveState> should be uniquely owned")
+            .telemetry_verifying_key = Some(telemetry_sk.verifying_key());
+
+        let app = build_router(state);
+        let digest_hex = "11".repeat(32);
+        let sig_hex = "22".repeat(64);
+        let payload = json!({
+            "protocol_version": "arkhe.federation.v1",
+            "requested_by": "agent-test",
+            "intent_type": "Publish",
+            "target_digest_hex": digest_hex,
+            "parameters_digest_hex": digest_hex,
+            "context_refs_hex": [],
+            "request_identity_hex": digest_hex,
+            "claimed_created_at": 100,
+            "prompt": "test federated missing telemetry_attestation",
+            "canonical_digest_hex": digest_hex,
+            "signer_public_key_hex": digest_hex,
+            "signature_hex": sig_hex
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/federated/work")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "TELEMETRY_ATTESTATION_REQUIRED");
     }
 }
 

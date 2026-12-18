@@ -33,6 +33,7 @@ fn wer(module: &str, id: &str) -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: id.into(),
+        formal_invariant_proof: None,
     }
 }
 

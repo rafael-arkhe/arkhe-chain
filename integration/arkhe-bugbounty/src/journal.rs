@@ -143,6 +143,7 @@ mod tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: intent.operation_id().to_hex(),
+            formal_invariant_proof: None,
         }
     }
 

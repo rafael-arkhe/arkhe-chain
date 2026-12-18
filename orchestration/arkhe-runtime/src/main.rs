@@ -245,16 +245,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|b| !b.is_empty());
     let federation = FederationConfig::from_env(&tenant_id)
         .map_err(std::io::Error::other)?
-        .map(FederationCoordinator::try_new)
+        .map(|cfg| FederationCoordinator::try_new_production(cfg, None))
         .transpose()
-        .map_err(std::io::Error::other)?
-        .map(Arc::new);
-    if federation.is_some() {
+        .map_err(std::io::Error::other)?;
+    let (quarantine_shutdown_tx, quarantine_shutdown_rx) = tokio::sync::watch::channel(false);
+    let quarantine_server = if let Some(ref coord) = federation {
+        let spawned = coord
+            .spawn_quarantine_grpc_server(quarantine_shutdown_rx)
+            .await
+            .map_err(std::io::Error::other)?;
+        if let Some((q_addr, _)) = &spawned {
+            tracing::info!(
+                tenant = %tenant_id,
+                quarantine_listen = %q_addr,
+                "FederationQuarantineServiceServer mTLS listening"
+            );
+        }
         tracing::info!(
             tenant = %tenant_id,
-            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+            audit_path = ?coord.config().correlated_audit_path,
+            "mTLS gRPC federation coordinator initialized fail-closed with durable NDJSON audit and FleetEmergentEffectAggregator"
         );
-    }
+        spawned
+    } else {
+        None
+    };
     #[cfg(feature = "cognition-full")]
     let cognitive_surface = {
         use arkhe_runtime::{
@@ -337,6 +352,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         federation,
         #[cfg(feature = "cognition-full")]
         cognitive_surface,
+        #[cfg(feature = "cognition-full")]
+        calibration: None,
+        #[cfg(feature = "cognition-full")]
+        cognition_orchestrator: None,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state).merge(control_plane_routes);
@@ -426,6 +445,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await;
+    let _ = quarantine_shutdown_tx.send(true);
+    if let Some((_, mut q_handle)) = quarantine_server {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut q_handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("quarantine gRPC server did not exit within timeout; aborting");
+            q_handle.abort();
+            let _ = q_handle.await;
+        }
+    }
     shutdown_mounted_gateways(
         #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
         mirror_worker,

@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "finite arithmetic only; no factual cost or payment guarantee".into(),
         ),
         execution_id: "offline-budget-1".into(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: "local-demo".into(),

@@ -99,6 +99,7 @@ fn sample_worker(input_digest: Digest32, output_digest: Digest32) -> WorkerExecu
         confidence_bps: Some(9500),
         uncertainty_note: None,
         execution_id: "exec-hardening-1".into(),
+        formal_invariant_proof: None,
     }
 }
 
@@ -419,7 +420,7 @@ async fn ap2_pg_nonce_store_survives_restart_rejects_replay_and_cleans_ttl() {
             .await
             .expect("provision restricted login role inheriting arkhe_ap2_nonce_app");
 
-            let mut parsed = url::Url::parse(&admin_url).expect("parse admin DATABASE_URL");
+            let mut parsed = reqwest::Url::parse(&admin_url).expect("parse admin DATABASE_URL");
             parsed
                 .set_username("arkhe_ap2_role_test_login")
                 .expect("set restricted username");

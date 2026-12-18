@@ -578,7 +578,8 @@ impl PgWormGraph {
         let mut tx = self.begin("arkhe_read").await?;
         let row = sqlx::query(
             "SELECT cohort_digest, snapshot_sequence, report_digest, history_digest,
-                    worker_record_hash, sample_count, minimum_samples, status
+                    worker_record_hash, sample_count, minimum_samples, status,
+                    last_pair_sequence, accumulator_state
              FROM public.calibration_snapshots
              WHERE tenant_id = $1 AND cohort_digest = $2
              ORDER BY snapshot_sequence DESC

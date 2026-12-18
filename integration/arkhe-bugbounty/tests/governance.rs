@@ -111,6 +111,7 @@ fn worker(policy: Digest32) -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: Some("synthetic admitted fixture".into()),
         execution_id: "test".into(),
+        formal_invariant_proof: None,
     }
 }
 fn intent(w: &WorkerExecutionRecord) -> WorkIntent {

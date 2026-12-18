@@ -356,6 +356,10 @@ impl CanonicalEncode for WorkerExecutionRecord {
             projection["classification"] =
                 serde_json::to_value(binding).expect("classification binding");
         }
+        if let Some(ref proof) = self.formal_invariant_proof {
+            projection["formal_invariant_proof"] =
+                serde_json::to_value(proof).expect("formal invariant proof");
+        }
         projection
     }
 }

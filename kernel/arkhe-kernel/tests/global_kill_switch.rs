@@ -85,6 +85,7 @@ fn fixture(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "l2-exec".into(),
+        formal_invariant_proof: None,
     };
     let hash = worker.digest();
     let intent = WorkIntent {
