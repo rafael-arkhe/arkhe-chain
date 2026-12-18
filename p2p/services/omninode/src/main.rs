@@ -1,8 +1,13 @@
+use arkhe_p2p_guard::StakeAdmissionConfig;
+use omninode_service::admission::ReputationStakeAdmissionPolicy;
 use omninode_service::health::{spawn_loopback_health_server, OmniNodeHealthMonitor};
+use omninode_service::libp2p_transport::load_or_create_persistent_keypair;
 use omninode_service::server::OmniNodeServer;
 use omninode_service::storage::ChunkStorage;
+use omninode_service::Multiaddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn parse_allow_volatile_flag() -> Result<bool, String> {
     let mut allow_volatile = false;
@@ -86,34 +91,49 @@ async fn main() {
     let health_addr: SocketAddr = std::env::var("OMNINODE_HEALTH_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:9002".into())
         .parse()
-        .expect("OMNINODE_HEALTH_ADDR deve ser um SocketAddr válido");
+        .expect("OMNINODE_HEALTH_ADDR deve ser um SocketAddr de loopback válido");
 
-    let server = OmniNodeServer::new(storage, port);
-    if let Ok(raw_clients) = std::env::var("OMNINODE_ALLOWED_CLIENTS") {
-        for entry in raw_clients
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match hex::decode(entry)
-                .ok()
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            {
-                Some(pubkey) => server.allow_client(pubkey),
-                None => tracing::warn!(
-                    service = "omninode",
-                    entry,
-                    "Ignorando chave pública inválida em OMNINODE_ALLOWED_CLIENTS"
-                ),
-            }
+    let listen_addr: Multiaddr = if let Ok(raw) = std::env::var("OMNINODE_LISTEN_ADDR") {
+        raw.parse()
+            .expect("OMNINODE_LISTEN_ADDR deve ser um Multiaddr libp2p válido")
+    } else if let Some(addr) = bind_addr {
+        let multiaddr_str = match addr.ip() {
+            std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/tcp/{}", addr.port()),
+            std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/tcp/{}", addr.port()),
+        };
+        multiaddr_str
+            .parse()
+            .expect("OMNINODE_BIND_ADDR convertido deve ser um Multiaddr libp2p válido")
+    } else {
+        format!("/ip4/127.0.0.1/tcp/{port}")
+            .parse()
+            .expect("endereço padrão deve ser um Multiaddr libp2p válido")
+    };
+
+    let identity_path = PathBuf::from(
+        std::env::var("OMNINODE_IDENTITY_KEY_PATH")
+            .unwrap_or_else(|_| "./omninode-identity.key".into()),
+    );
+    let identity = match load_or_create_persistent_keypair(&identity_path) {
+        Ok(kp) => kp,
+        Err(err) => {
+            tracing::error!(
+                service = "omninode",
+                path = %identity_path.display(),
+                error = %err,
+                "Falha ao carregar ou persistir identidade libp2p do OmniNode"
+            );
+            telemetry.shutdown().await;
+            std::process::exit(1);
         }
-    }
-    if server.submitter_acl().is_empty() {
-        tracing::warn!(
-            service = "omninode",
-            "SubmitterAcl do OmniNode está vazia (fail-closed): todas as requisições TCP remotas serão rejeitadas até configurar OMNINODE_ALLOWED_CLIENTS"
-        );
-    }
+    };
+
+    // Política fail-closed por padrão: recusa pares até o carregamento de um snapshot verificado.
+    let admission_policy = Arc::new(ReputationStakeAdmissionPolicy::empty(
+        StakeAdmissionConfig::default(),
+    ));
+
+    let server = OmniNodeServer::new(storage, listen_addr.clone(), identity, admission_policy);
     let health = OmniNodeHealthMonitor::new(&server);
 
     let health_task = match spawn_loopback_health_server(health_addr, health.registry()).await {
@@ -137,35 +157,16 @@ async fn main() {
         }
     };
 
-    let listener = match if let Some(addr) = bind_addr {
-        tokio::net::TcpListener::bind(addr).await
-    } else {
-        server.bind().await
-    } {
-        Ok(listener) => listener,
-        Err(err) => {
-            health.mark_unhealthy();
-            health_task.abort();
-            tracing::error!(
-                service = "omninode",
-                error = %err,
-                "Erro ao abrir listener TCP do OmniNode"
-            );
-            telemetry.shutdown().await;
-            std::process::exit(1);
-        }
-    };
-
-    let local_addr = listener.local_addr().ok();
     tracing::info!(
         service = "omninode",
-        listen = ?local_addr,
+        peer_id = %server.peer_id(),
+        listen_addr = %listen_addr,
         storage_path = ?storage_path,
-        "Servidor OmniNode inicializado"
+        "Servidor OmniNode libp2p inicializado com identidade persistente"
     );
 
     let exit_code = if let Err(err) = server
-        .serve_with_health_and_shutdown(listener, arkhe_telemetry::shutdown_signal(), &health)
+        .run_with_shutdown(&health, arkhe_telemetry::shutdown_signal())
         .await
     {
         health.mark_unhealthy();

@@ -33,6 +33,7 @@ jobs:
           manifests: |
             integration/arkhe-p2p/Cargo.toml
             kernel/arkhe-p2p-guard/Cargo.toml
+            governance/arkhe-rsi-verifier/Cargo.toml
             p2p/crates/common/arkhe-zkvm-guest/Cargo.toml
             p2p/crates/common/arkhe-sp1-prover/Cargo.toml
             p2p/crates/l1-distribution/arkhe-hyperspace-sdk/Cargo.toml
@@ -42,7 +43,7 @@ jobs:
             p2p/services/omninode/Cargo.toml
             evidence/arkhe-spice/Cargo.toml
           extra-paths: |
-            p2p/contracts/**
+            contracts/p2p/**
             p2p/scripts/**
             architecture-registry.toml
             .github/actions/setup-foundry/**
@@ -77,7 +78,9 @@ jobs:
         run: cargo clippy --locked -p arkhe-p2p -p arkhe-p2p-guard -- -D warnings
 
       - name: Run tests (arkhe-p2p & arkhe-p2p-guard)
-        run: cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+        run: |
+          cargo test --locked -p arkhe-p2p -p arkhe-p2p-guard
+          cargo test --locked -p arkhe-rsi-verifier
 
   foundry-contracts:
     name: Foundry Contracts & Golden SP1 Groth16 Gas Guard
@@ -95,7 +98,7 @@ jobs:
         uses: ./.github/actions/setup-foundry
 
       - name: Run Golden SP1 Groth16 Foundry tests and gas report
-        working-directory: p2p/contracts
+        working-directory: contracts/p2p
         run: forge test -vv --gas-report --match-path test/ArkheZkVerifier.t.sol --skip "InferenceAttestation" --skip "Governance" --skip "PaymentChannel"
 
   zkvm-guest:

@@ -266,28 +266,61 @@ def check_conflict_markers(repo_root: Path) -> tuple[list[str], int]:
     return errors, scanned
 
 
-_MANIFEST_PATH_RE = re.compile(r"""--manifest-path(?:=|\s+)(['"]?)([^\s'"\\]+)\1""")
-_YAML_PATHS_HEADER_RE = re.compile(r"^paths\s*:\s*(?:#.*)?$")
+_PATHS_BLOCK_RE = re.compile(r"^(\s*)(paths|paths-ignore)\s*:\s*(?:#.*)?$")
+_YAML_LIST_ITEM_RE = re.compile(r"^(\s*)-\s+(.+?)\s*$")
+_MANIFEST_PATH_RE = re.compile(
+    r"--manifest-path(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s'\"\\;#]+))"
+)
+_CHECK_MATCH_RE = re.compile(r"check_match\s+(['\"])(.*?)\1")
+_GLOB_META_RE = re.compile(r"[*?\[\{]")
+_REGEX_META_RE = re.compile(r"[*+?\[\]{}()\\]")
 
 
 def _strip_yaml_scalar(raw: str) -> str:
-    """Extract a single-line YAML list item scalar, stripping quotes and inline comments."""
-    val = raw.strip()
-    if not val:
+    """Strip quotes and unquoted trailing comments from a single-line YAML scalar."""
+    value = raw.strip()
+    if not value:
         return ""
-    if val[0] in ("'", '"'):
-        quote = val[0]
-        end_idx = val.find(quote, 1)
-        if end_idx != -1:
-            return val[1:end_idx]
-        return val.strip(quote)
-    if " #" in val:
-        val = val.split(" #", 1)[0].rstrip()
-    return val
+    if value[0] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            return value[1:end].strip()
+        return value.strip(quote).strip()
+    if " #" in value:
+        value = value.split(" #", 1)[0].strip()
+    return value
 
 
-def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
-    """Validate --manifest-path and path filter entries in .github/workflows/*.yml."""
+def _extract_regex_path_candidates(pattern: str) -> list[str]:
+    """Extract literal repo-relative path tokens from a change-detection regex."""
+    candidates: list[str] = []
+    body = pattern.strip()
+    if body.startswith("^(") and body.endswith(")"):
+        body = body[2:-1]
+    elif body.startswith("^"):
+        body = body[1:]
+
+    for branch in body.split("|"):
+        token = branch.strip().lstrip("^").rstrip("$")
+        if not token:
+            continue
+        unescaped = token.replace(r"\.", ".")
+        if _REGEX_META_RE.search(unescaped):
+            continue
+        cleaned = unescaped.rstrip("/")
+        if cleaned and ("/" in cleaned or "." in cleaned or cleaned == "os"):
+            candidates.append(cleaned)
+    return candidates
+
+
+def audit_all_workflows(repo_root: Path) -> list[str]:
+    """Audit all .github/workflows/*.yml files for stale paths and --manifest-path targets.
+
+    Validates trigger path filters (`paths:` / `paths-ignore:`), change-detection
+    regexes, and `--manifest-path` arguments against the repository tree using
+    only the Python standard library.
+    """
     workflows_dir = repo_root / ".github" / "workflows"
     if not workflows_dir.is_dir():
         return []
@@ -297,72 +330,80 @@ def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
     )
     errors: list[str] = []
 
-    for workflow in workflow_files:
-        rel_wf = workflow.relative_to(repo_root).as_posix()
+    for wf_path in workflow_files:
+        rel = wf_path.relative_to(repo_root).as_posix()
         try:
-            text = workflow.read_text(encoding="utf-8")
+            lines = wf_path.read_text(encoding="utf-8").splitlines()
         except OSError as exc:
-            errors.append(f"{rel_wf}: failed to read workflow file: {exc}")
+            errors.append(f"{rel}: failed to read workflow file: {exc}")
             continue
 
-        lines = text.splitlines()
-        in_paths = False
-        paths_indent = 0
+        in_paths_block = False
+        paths_indent = -1
 
         for lineno, line in enumerate(lines, start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
 
-            for match in _MANIFEST_PATH_RE.finditer(line):
-                manifest_ref = match.group(2)
-                if "$" in manifest_ref:
-                    continue
-                target = repo_root / manifest_ref
-                if not target.is_file():
-                    errors.append(
-                        f"{rel_wf}:{lineno}: --manifest-path points to missing file "
-                        f"{manifest_ref!r}"
-                    )
+            indent = len(line) - len(line.lstrip(" "))
+            if in_paths_block:
+                if indent <= paths_indent:
+                    in_paths_block = False
+                else:
+                    item_match = _YAML_LIST_ITEM_RE.match(line)
+                    if item_match:
+                        raw_pat = _strip_yaml_scalar(item_match.group(2))
+                        pat = raw_pat.lstrip("!")
+                        if pat and "$" not in pat:
+                            prefix = _GLOB_META_RE.split(pat, maxsplit=1)[0].rstrip("/")
+                            if prefix and not (repo_root / prefix).exists():
+                                errors.append(
+                                    f"{rel}:{lineno}: workflow path filter {raw_pat!r} "
+                                    f"references missing path {prefix!r}"
+                                )
+                        continue
+                    in_paths_block = False
 
-            indent = len(line) - len(line.lstrip())
-            if _YAML_PATHS_HEADER_RE.match(stripped):
-                in_paths = True
-                paths_indent = indent
+            block_match = _PATHS_BLOCK_RE.match(line)
+            if block_match:
+                in_paths_block = True
+                paths_indent = len(block_match.group(1))
                 continue
 
-            if in_paths:
-                if indent <= paths_indent and not stripped.startswith("-"):
-                    in_paths = False
+            for m in _MANIFEST_PATH_RE.finditer(line):
+                manifest_arg = next(g for g in m.groups() if g is not None)
+                if "$" in manifest_arg:
                     continue
-                if stripped.startswith("- "):
-                    entry = _strip_yaml_scalar(stripped[2:])
-                    if not entry or entry.startswith("!") or "$" in entry:
-                        continue
-                    if entry.endswith("/**"):
-                        base = entry[:-3].rstrip("/")
-                        if (
-                            base
-                            and not any(ch in base for ch in "*?[")
-                            and not (repo_root / base).exists()
-                        ):
-                            errors.append(
-                                f"{rel_wf}:{lineno}: paths filter references missing "
-                                f"directory {entry!r}"
-                            )
-                    elif not any(ch in entry for ch in "*?["):
-                        if not (repo_root / entry).exists():
-                            errors.append(
-                                f"{rel_wf}:{lineno}: paths filter references missing "
-                                f"path {entry!r}"
-                            )
+                if not (repo_root / manifest_arg).is_file():
+                    errors.append(
+                        f"{rel}:{lineno}: --manifest-path references missing manifest "
+                        f"{manifest_arg!r}"
+                    )
+
+            for m in _CHECK_MATCH_RE.finditer(line):
+                regex_body = m.group(2)
+                for candidate in _extract_regex_path_candidates(regex_body):
+                    if not (repo_root / candidate).exists():
+                        errors.append(
+                            f"{rel}:{lineno}: workflow change-detection regex references "
+                            f"missing path {candidate!r}"
+                        )
 
     return errors
 
 
+def check_workflow_manifest_paths(repo_root: Path) -> list[str]:
+    """Backwards-compatible alias for `audit_all_workflows`."""
+    return audit_all_workflows(repo_root)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate Cargo.toml manifests, workspace uniqueness, and conflict markers."
+        description=(
+            "Validate Cargo.toml manifests, workspace uniqueness, conflict markers, "
+            "and GitHub Actions workflow path references."
+        )
     )
     parser.add_argument(
         "--repo-root",
@@ -375,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest_errors, manifest_count, workspace_count = check_manifests(repo_root)
     conflict_errors, scanned_files = check_conflict_markers(repo_root)
-    workflow_errors = check_workflow_manifest_paths(repo_root)
+    workflow_errors = audit_all_workflows(repo_root)
     all_errors = manifest_errors + conflict_errors + workflow_errors
 
     if all_errors:
@@ -384,15 +425,15 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"FAILED: {len(all_errors)} issue(s) found across "
             f"{manifest_count} Cargo.toml manifest(s), {workspace_count} workspace(s), "
-            f"and {scanned_files} scanned file(s).",
+            f"{scanned_files} scanned file(s), and workflow audit.",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"OK: validated {manifest_count} Cargo.toml manifest(s) across "
-        f"{workspace_count} workspace(s), workflow manifest/path filters, "
-        f"and scanned {scanned_files} file(s) for conflict markers."
+        f"{workspace_count} workspace(s), scanned {scanned_files} file(s) "
+        "for conflict markers, and audited .github/workflows/."
     )
     return 0
 

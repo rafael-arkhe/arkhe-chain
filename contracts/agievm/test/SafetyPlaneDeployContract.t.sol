@@ -12,7 +12,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title SafetyPlaneDeployContractTest
 /// @notice Teste de contrato parametrizado do ciclo de vida completo de `ISafetyPlane` utilizado por `DeployLocal`.
@@ -277,6 +277,7 @@ contract SafetyPlaneDeployContractTest is Test {
 
         // 6. Portão de segurança integrado via ActionGate.
         ActionGate gate = new ActionGate(plane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         uint256 windowId;
         if (!isStub) {
             SafetyPlane prod = SafetyPlane(address(plane));
@@ -350,6 +351,7 @@ contract SafetyPlaneDeployContractTest is Test {
     /// @notice Valida que quórum 2-de-3 do Warden Triumvirate libera HOLD e restaura execução no consumidor ActionGate.
     function test_triumvirate_quorum_releases_hold_and_restores_execution() public {
         ActionGate gate = new ActionGate(prodPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         prodPlane.setAuthorizedGate(address(gate));
 
         // Guardian AI GAMMA suspende proposta em HOLD imediatamente (fail-closed).

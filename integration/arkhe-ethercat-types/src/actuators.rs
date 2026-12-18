@@ -397,7 +397,6 @@ impl Default for ActuatorMap {
 
 const fn default_limits_for(id: JointId) -> JointLimits {
     match id {
-        // Tronco: alto torque, amplitude moderada
         JointId::TorsoYaw | JointId::TorsoPitch | JointId::TorsoRoll => JointLimits {
             min_position_rad: -0.9,
             max_position_rad: 0.9,
@@ -405,7 +404,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 120.0,
             max_temperature_c: 85.0,
         },
-        // Pescoço: baixo torque, alta precisão
         JointId::NeckYaw | JointId::NeckPitch | JointId::NeckRoll => JointLimits {
             min_position_rad: -1.1,
             max_position_rad: 1.1,
@@ -413,7 +411,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 18.0,
             max_temperature_c: 80.0,
         },
-        // Ombros: grande amplitude
         JointId::LeftShoulderPitch
         | JointId::RightShoulderPitch
         | JointId::LeftShoulderRoll
@@ -426,7 +423,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 65.0,
             max_temperature_c: 85.0,
         },
-        // Cotovelos
         JointId::LeftElbowPitch | JointId::RightElbowPitch => JointLimits {
             min_position_rad: -2.4,
             max_position_rad: 0.2,
@@ -434,7 +430,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 45.0,
             max_temperature_c: 85.0,
         },
-        // Punhos
         JointId::LeftWristYaw
         | JointId::LeftWristPitch
         | JointId::RightWristYaw
@@ -445,7 +440,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 20.0,
             max_temperature_c: 80.0,
         },
-        // Pelve
         JointId::PelvisYaw | JointId::PelvisPitch | JointId::PelvisRoll => JointLimits {
             min_position_rad: -0.7,
             max_position_rad: 0.7,
@@ -453,7 +447,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 150.0,
             max_temperature_c: 85.0,
         },
-        // Quadris
         JointId::LeftHipYaw
         | JointId::LeftHipRoll
         | JointId::LeftHipPitch
@@ -466,7 +459,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 180.0,
             max_temperature_c: 90.0,
         },
-        // Joelhos
         JointId::LeftKneePitch | JointId::RightKneePitch => JointLimits {
             min_position_rad: -0.05,
             max_position_rad: 2.35,
@@ -474,7 +466,6 @@ const fn default_limits_for(id: JointId) -> JointLimits {
             max_torque_nm: 200.0,
             max_temperature_c: 90.0,
         },
-        // Tornozelos
         JointId::LeftAnklePitch
         | JointId::LeftAnkleRoll
         | JointId::RightAnklePitch

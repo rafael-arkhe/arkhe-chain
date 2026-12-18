@@ -1,16 +1,19 @@
 //! Binário `arkhe-safety-gateway` — gateway federado de E-stop e relayer on-chain.
 
+use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
 use arkhe_safety_gateway::{
     admin_socket::{
         serve_admin_socket, AdminEndpoint, DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
     },
     daemon_client::SafetyDaemonClient,
-    jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_BRIDGE_DRAIN_TIMEOUT},
+    jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_DRAIN_TIMEOUT},
     jules_wire::ContentHash,
 };
 use arkhe_safety_transport::load_required_signing_key;
 use clap::Parser;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -57,6 +60,22 @@ struct Cli {
     #[arg(long, env = "ARKHE_JULES_SIDECAR_TIMEOUT_MS", default_value_t = 2000)]
     sidecar_timeout_ms: u64,
 
+    /// Timeout de leitura/ociosidade em milissegundos no socket admin.
+    #[arg(
+        long,
+        env = "ARKHE_SAFETY_GATEWAY_ADMIN_READ_TIMEOUT_MS",
+        default_value_t = DEFAULT_ADMIN_READ_TIMEOUT.as_millis() as u64
+    )]
+    admin_read_timeout_ms: u64,
+
+    /// Timeout de drenagem graciosa em milissegundos ao receber SIGTERM/SIGINT.
+    #[arg(
+        long,
+        env = "ARKHE_SAFETY_GATEWAY_DRAIN_TIMEOUT_MS",
+        default_value_t = DEFAULT_DRAIN_TIMEOUT.as_millis() as u64
+    )]
+    drain_timeout_ms: u64,
+
     /// Identificador da chave Ed25519 usada pelo gateway para assinar `SafetyRejectionReceipt`.
     #[arg(
         long,
@@ -73,6 +92,10 @@ struct Cli {
     #[arg(long, env = "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE")]
     signing_key_file: Option<PathBuf>,
 
+    /// Endereço loopback opcional (`127.0.0.1:<porta>` ou `[::1]:<porta>`) para `/healthz`, `/readyz` e `/metrics`.
+    #[arg(long, env = "ARKHE_SAFETY_GATEWAY_ADMIN_LISTEN")]
+    admin_listen: Option<SocketAddr>,
+
     /// UIDs autorizados a consultar estado e acionar E-stop no socket admin (`SO_PEERCRED`).
     #[arg(long = "allowed-admin-uid", value_delimiter = ',')]
     allowed_admin_uids: Vec<u32>,
@@ -88,17 +111,20 @@ struct Cli {
 
 #[tokio::main]
 async fn main() {
+    let cli = Cli::parse();
     let telemetry =
         match arkhe_telemetry::init("arkhe-safety-gateway", "info,arkhe_safety_gateway=info").await
         {
             Ok(guard) => guard,
             Err(err) => {
-                eprintln!("arkhe-safety-gateway (telemetry init failed): {err}");
+                eprintln!(
+                    "arkhe-safety-gateway (fail-closed): falha ao inicializar telemetria: {err}"
+                );
                 std::process::exit(1);
             }
         };
 
-    let result = run().await;
+    let result = run(cli).await;
     if let Err(err) = &result {
         tracing::error!(
             service = "arkhe-safety-gateway",
@@ -113,16 +139,18 @@ async fn main() {
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
-
+async fn run(cli: Cli) -> Result<(), String> {
     let signing_key = load_required_signing_key(
         cli.signing_key_hex.as_deref(),
         cli.signing_key_file.as_deref(),
         "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX",
         "ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE",
     )
-    .map_err(|e| format!("FAIL_CLOSED: chave Ed25519 obrigatória ausente ou inválida: {e}"))?;
+    .map_err(|err| {
+        format!(
+            "FAIL_CLOSED: chave Ed25519 obrigatória ausente ou inválida (--signing-key-hex / --signing-key-file / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX / ARKHE_SAFETY_GATEWAY_SIGNING_KEY_FILE): {err}"
+        )
+    })?;
 
     let metrics_handle = if let Some(ref addr) = cli.metrics_addr {
         Some(
@@ -132,7 +160,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-
     let daemon = SafetyDaemonClient::new(
         &cli.daemon_socket,
         Duration::from_millis(cli.daemon_timeout_ms),
@@ -154,20 +181,42 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
 
+    let read_timeout = Duration::from_millis(cli.admin_read_timeout_ms.max(50));
+    let drain_timeout = Duration::from_millis(
+        cli.drain_timeout_ms
+            .max(DEFAULT_ADMIN_DRAIN_TIMEOUT.as_millis().min(100) as u64),
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ready = Arc::new(AtomicBool::new(true));
+    let ready_flag = Arc::clone(&ready);
+    let admin_server = if let Some(bind_addr) = cli.admin_listen {
+        let registry = Arc::new(HealthRegistry::new("arkhe-safety-gateway").with_check(
+            SyncHealthCheck::new("gateway_sockets", move || ready_flag.load(Ordering::SeqCst)),
+        ));
+        let (local_addr, handle) =
+            spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
+                .await
+                .map_err(|e| format!("falha ao iniciar servidor administrativo HTTP: {e}"))?;
+        tracing::info!(admin_listen = %local_addr, "listener administrativo loopback iniciado");
+        Some(handle)
+    } else {
+        None
+    };
+
     let jules_handle = serve_jules_bridge(
         &cli.gateway_socket,
         bridge,
         shutdown_rx.clone(),
-        DEFAULT_BRIDGE_DRAIN_TIMEOUT,
+        drain_timeout,
     )
     .await?;
     let admin_handle = serve_admin_socket(
         &cli.admin_socket,
         admin,
         shutdown_rx.clone(),
-        DEFAULT_ADMIN_READ_TIMEOUT,
-        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+        read_timeout,
+        drain_timeout,
     )
     .await?;
 
@@ -200,12 +249,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     arkhe_telemetry::shutdown_signal().await;
-    tracing::info!("arkhe-safety-gateway iniciando drenagem graciosa");
+    tracing::info!("sinal de encerramento recebido; drenando conexões IPC do gateway");
+    ready.store(false, Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
+
     let _ = jules_handle.await;
     let _ = admin_handle.await;
     if let Some(handle) = heartbeat_handle {
         let _ = handle.await;
+    }
+    if let Some(handle) = admin_server {
+        let _ = tokio::time::timeout(drain_timeout, handle).await;
     }
     if let Some(handle) = metrics_handle {
         handle.shutdown();

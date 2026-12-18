@@ -498,6 +498,47 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
         )
 
 
+class WorkflowAuditTests(unittest.TestCase):
+    def test_repository_workflows_pass_audit(self):
+        errors = check_cargo_manifests.audit_all_workflows(REPO_ROOT)
+        self.assertEqual(
+            errors,
+            [],
+            "Found stale workflow paths or --manifest-path targets:\n" + "\n".join(errors),
+        )
+
+    def test_audit_all_workflows_rejects_removed_paths_manifests_and_regexes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            (wf_dir / "sample.yml").write_text(
+                """
+name: sample
+on:
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "cognition/arkhe-metacognition-py/**"
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "python_runtime=$(check_match '^(Cargo\\.toml|kernel/arkhe-agi-lean-bridge/)')"
+          maturin build --manifest-path cognition/arkhe-metacognition-py/Cargo.toml
+""".lstrip(),
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.audit_all_workflows(root)
+            self.assertEqual(len(errors), 3, f"Expected 3 errors, got: {errors}")
+            joined = "\n".join(errors)
+            self.assertIn("cognition/arkhe-metacognition-py/**", joined)
+            self.assertIn("cognition/arkhe-metacognition-py/Cargo.toml", joined)
+            self.assertIn("kernel/arkhe-agi-lean-bridge", joined)
+
+
 class WorkflowManifestPathGuardTests(unittest.TestCase):
     def test_repository_workflows_have_valid_manifest_and_filter_paths(self):
         errors = check_cargo_manifests.check_workflow_manifest_paths(REPO_ROOT)

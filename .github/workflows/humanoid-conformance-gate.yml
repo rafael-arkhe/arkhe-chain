@@ -76,11 +76,50 @@ jobs:
             cognition/arkhe-runtime/arkhe_runtime/gate.py
             cognition/arkhe-runtime/arkhe_runtime/perception.py
             python/arkhe-attestation/**
+            pyproject.toml
+            uv.lock
+            .github/actions/setup-arkhe-native/**
             .github/workflows/humanoid-conformance-gate.yml
+
+  build-arkhe-native-wheel:
+    name: Build arkhe-native PyO3 wheel (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.affected == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust CI (1.100.1 + rust-cache + sccache)
+        uses: rafael-arkhe/arkhe/.github/actions/setup-rust-ci@6557b598a55d364db3ca9598356ed0f0039bf3db # main
+        with:
+          toolchain: "1.100.1"
+          enable-sccache: "true"
+
+      - name: Build arkhe-native PyO3 release wheel
+        run: |
+          python3 -m pip install --no-cache-dir maturin
+          maturin build --release --locked --manifest-path python/arkhe-native/Cargo.toml --out /tmp/arkhe-wheels
+          ls -lh /tmp/arkhe-wheels/arkhe_native-*.whl
+
+      - name: Upload arkhe-native PyO3 wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels/arkhe_native-*.whl
+          if-no-files-found: error
 
   humanoid-conformance-unit:
     name: Fast PR & unit conformance checks (ubuntu-latest)
-    needs: changes
+    needs: [changes, build-arkhe-native-wheel]
     if: needs.changes.outputs.affected == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -89,11 +128,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native)
-        uses: ./.github/actions/setup-arkhe-python-env
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          rust-toolchain: "1.100.1"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet cryptography numpy
+
+      - name: Install matching Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update
+
+      - name: Select Rust toolchain
+        run: rustup default 1.100.1
 
       - name: Install ARM Cortex-M7F target (STM32H7 no_std safety MCU)
         run: rustup target add thumbv7em-none-eabihf
@@ -108,7 +154,7 @@ jobs:
           test -f docs/humanoid/architecture-spec-v1.md
           test -f docs/humanoid/humanoid-invariants-v1.json
           test -f audits/humanoid/oidc_policy.json
-          uv run python scripts/verify_spec_lock.py
+          python3 scripts/verify_spec_lock.py
 
       - name: Test Rust AuthorizedActionExecutor release suite (AAE-1..AAE-6, p99 <= 100 us)
         run: |
@@ -165,16 +211,26 @@ jobs:
               )
           PY
 
+      - name: Download prebuilt arkhe-native PyO3 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels
+
+      - name: Install prebuilt arkhe-native PyO3 wheel and arkhe-runtime
+        run: |
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
+
       - name: Compile-check arkhe_runtime Python modules
-        run: uv run python -m compileall -q cognition/arkhe-runtime/arkhe_runtime
+        run: python3 -m compileall -q cognition/arkhe-runtime/arkhe_runtime
 
       - name: Test signed Ed25519 consolidator, HEAD freshness, tamper/replay/TTL checks, and Wave 1 blockers
-        run: uv run python -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
+        run: python3 -B -m unittest discover -s tests -p "test_humanoid_conformance_gate.py" -v
 
   sign-arkhe-chain-attestations:
     name: Keyless OIDC Sigstore attestation for AAE, MG & CG (arkhe-chain)
     if: github.event_name != 'pull_request'
-    needs: [humanoid-conformance-unit]
+    needs: [build-arkhe-native-wheel, humanoid-conformance-unit]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -186,18 +242,29 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Arkhe Python & Rust environment (uv + arkhe-native)
-        uses: ./.github/actions/setup-arkhe-python-env
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          rust-toolchain: "1.100.1"
+
+      - name: Download prebuilt arkhe-native PyO3 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arkhe-native-wheel-${{ github.sha }}
+          path: /tmp/arkhe-wheels
+
+      - name: Install Python dependencies, prebuilt arkhe-native wheel, and Rust toolchain
+        run: |
+          python3 -m pip install --quiet cryptography numpy
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          python3 -m pip install /tmp/arkhe-wheels/arkhe_native-*.whl -e "python/arkhe-attestation[solidity]" -e cognition/arkhe-runtime
 
       - name: Generate live AAE, MG & CG conformance predicates
         env:
           ARKHE_COMMIT_SHA: ${{ github.sha }}
         run: |
           mkdir -p /tmp/conformance-predicates /tmp/conformance-attestations
-          uv run python scripts/generate_humanoid_conformance_audits.py \
+          python3 scripts/generate_humanoid_conformance_audits.py \
             --output-dir /tmp/conformance-predicates \
             --components aae mgate containment
 

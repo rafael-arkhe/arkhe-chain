@@ -14,6 +14,7 @@ use arkhe_custody::service::{
     HttpKmsCheckpointSigner, HttpTsaClient, LiveBitcoinRail, LiveRekorRail, RekorRail,
 };
 use arkhe_custody::store::PgCustodyStore;
+use arkhe_custody::worker::{AnchorWorker, AnchorWorkerConfig};
 use arkhe_verify_core::snapshot_checkpoint::SnapshotCheckpointTrust;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sqlx::postgres::PgPoolOptions;
@@ -68,6 +69,24 @@ fn require_env(name: &str) -> Result<String, String> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("missing required environment variable {name}"))
+}
+
+fn parse_bool_env(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        None => default,
+    }
+}
+
+fn parse_sweep_tenants_env(raw: Option<&str>) -> Vec<String> {
+    raw.map(|v| {
+        v.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn validate_der_sequence(der: &[u8]) -> Result<(), String> {
@@ -210,7 +229,9 @@ async fn main() {
         }
     };
     let pool_for_shutdown = pool.clone();
-    let store = Arc::new(PgCustodyStore::new(pool));
+    let sweep_tenants =
+        parse_sweep_tenants_env(std::env::var("ARKHE_ANCHOR_SWEEP_TENANTS").ok().as_deref());
+    let store = Arc::new(PgCustodyStore::new(pool).with_sweep_tenants(sweep_tenants));
     if let Err(e) = store.verify_ready().await {
         error!("arkhe-custody schema readiness check failed (run arkhe-sql-migrate first): {e}");
         std::process::exit(1);
@@ -285,16 +306,39 @@ async fn main() {
         _ => None,
     };
 
-    let service = Arc::new(CustodyService::new(
-        store,
-        snapshot_trust,
-        kms_signer,
-        tsa_client,
-        tsa_trust_anchors_der,
-        revocation_fetcher,
-        rekor_rail,
-        bitcoin_rail,
-    ));
+    let eager_external_anchoring = parse_bool_env(
+        std::env::var("ARKHE_EAGER_EXTERNAL_ANCHORING")
+            .ok()
+            .as_deref(),
+        false,
+    );
+    let worker_config = AnchorWorkerConfig::default();
+    let (anchor_tx, anchor_rx) = AnchorWorker::channel(worker_config.channel_capacity);
+
+    let service = Arc::new(
+        CustodyService::new(
+            store,
+            snapshot_trust,
+            kms_signer,
+            tsa_client,
+            tsa_trust_anchors_der,
+            revocation_fetcher,
+            rekor_rail,
+            bitcoin_rail,
+        )
+        .with_eager_external_anchoring(eager_external_anchoring)
+        .with_anchor_sender(anchor_tx),
+    );
+    let worker_handle = if service.has_external_rails() {
+        Some(AnchorWorker::spawn(
+            Arc::clone(&service),
+            anchor_rx,
+            worker_config,
+        ))
+    } else {
+        drop(anchor_rx);
+        None
+    };
     let draining = Arc::new(AtomicBool::new(false));
     let health_registry = build_health_registry(Arc::clone(&service), Arc::clone(&draining));
     let state = Arc::new(CustodyAppState {
@@ -304,7 +348,10 @@ async fn main() {
     let app = build_router_with_health(state, health_registry);
 
     let bind_addr = std::env::var("ARKHE_CUSTODY_BIND").unwrap_or_else(|_| "127.0.0.1:8090".into());
-    info!("arkhe-custody listening on {bind_addr}");
+    info!(
+        eager_external_anchoring,
+        "arkhe-custody listening on {bind_addr}"
+    );
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("bind arkhe-custody listener");
@@ -317,6 +364,9 @@ async fn main() {
         })
         .await
         .expect("serve arkhe-custody");
+    if let Some(handle) = worker_handle {
+        handle.shutdown().await;
+    }
     pool_for_shutdown.close().await;
     info!("arkhe-custody PostgreSQL pool closed cleanly");
 }
@@ -346,5 +396,23 @@ mod tests {
         let parsed_multi = parse_tsa_trust_anchors_der(&multi).unwrap();
         assert_eq!(parsed_multi.len(), 2);
         assert_eq!(parsed_multi[0], root_der);
+    }
+
+    #[test]
+    fn parse_bool_env_and_sweep_tenants_work_as_expected() {
+        assert!(!parse_bool_env(None, false));
+        assert!(parse_bool_env(None, true));
+        assert!(parse_bool_env(Some("true"), false));
+        assert!(parse_bool_env(Some("1"), false));
+        assert!(parse_bool_env(Some("YES"), false));
+        assert!(!parse_bool_env(Some("false"), true));
+        assert!(!parse_bool_env(Some("0"), true));
+        assert!(!parse_bool_env(Some("  "), false));
+
+        assert_eq!(
+            parse_sweep_tenants_env(Some(" tenant-a, ,tenant-b , tenant-c ")),
+            vec!["tenant-a", "tenant-b", "tenant-c"]
+        );
+        assert!(parse_sweep_tenants_env(None).is_empty());
     }
 }

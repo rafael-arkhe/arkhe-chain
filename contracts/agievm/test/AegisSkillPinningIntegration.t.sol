@@ -9,7 +9,7 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock que reverte em `verifySkill` para validar o comportamento fail-closed do `ActionGate`.
 contract RevertingPolicyRegistry {
@@ -70,6 +70,7 @@ contract AegisSkillPinningIntegrationTest is Test {
         policyRegistry.setRelayer(relayer);
 
         gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         gate.setGovernance(governance);
         vm.prank(governance);
         gate.setPolicyRegistry(policyRegistry);

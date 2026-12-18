@@ -12,15 +12,40 @@
 
 use crate::{image_is_sha256_digest, BarrierQualification, HoldReason};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// Minimum Linux Landlock ABI version required when Landlock LSM is selected.
 pub const MIN_LANDLOCK_ABI_VERSION: u32 = 1;
 
-/// Minimum Linux Landlock ABI version required for TCP network restriction
+/// Minimum Linux Landlock ABI version required when `restrict_network` TCP confinement is enabled
 /// (`LANDLOCK_ACCESS_NET_BIND_TCP` / `LANDLOCK_ACCESS_NET_CONNECT_TCP`).
 pub const MIN_LANDLOCK_NET_ABI_VERSION: u32 = 4;
 
+/// Cgroup v2 `cpu.max` limit matching `config/runtime-unified-contract.json` (`cpu_quota: 0.5`).
+pub const FIRECRACKER_CGROUP_CPU_MAX: &str = "50000 100000";
+
+/// Cgroup v2 `pids.max` limit matching `config/runtime-unified-contract.json`.
+pub const FIRECRACKER_CGROUP_PIDS_MAX: u32 = 16;
+
+/// Cgroup v2 `memory.swap.max` limit matching `config/runtime-unified-contract.json`.
+pub const FIRECRACKER_CGROUP_SWAP_MAX: u64 = 0;
+
+/// Landlock ABI v4 TCP bind access right (`LANDLOCK_ACCESS_NET_BIND_TCP`).
+pub const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+
+/// Landlock ABI v4 TCP connect access right (`LANDLOCK_ACCESS_NET_CONNECT_TCP`).
+pub const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+/// Combined Landlock ABI v4 TCP access rights (bind + connect).
+pub const LANDLOCK_ACCESS_NET_TCP_ALL: u64 =
+    LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+
+/// Default KVM character device path on Linux hosts.
+pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
 /// Configuration for Linux Landlock LSM process confinement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandlockPolicy {
@@ -53,8 +78,12 @@ pub struct FirecrackerPolicy {
     pub jailer_binary: PathBuf,
     /// Absolute path to the Firecracker VMM binary.
     pub firecracker_binary: PathBuf,
+    /// Absolute path to the guest kernel image verified before launch.
+    pub kernel_image_path: PathBuf,
     /// Immutable SHA-256 digest (`sha256:<64 lowercase hex>`) of the guest kernel image.
     pub kernel_image_sha256: String,
+    /// Absolute path to the read-only guest rootfs image verified before launch.
+    pub rootfs_path: PathBuf,
     /// Immutable SHA-256 digest (`sha256:<64 lowercase hex>`) of the read-only guest rootfs.
     pub rootfs_sha256: String,
     /// Dedicated non-root UID used by the jailer.
@@ -83,10 +112,24 @@ pub enum HostIsolationPolicy {
 pub struct HostIsolationAttestation {
     pub backend: String,
     pub enforced: bool,
-    pub network_restricted: bool,
     pub kernel_lsm_list: Vec<String>,
     pub landlock_abi_version: Option<u32>,
     pub policy_digest: [u8; 32],
+    /// Whether TCP network confinement is enforced (Landlock ABI v4 or Firecracker microVM).
+    #[serde(default)]
+    pub network_restricted: bool,
+    /// PID of the spawned Firecracker `jailer` process when Firecracker backend is active.
+    #[serde(default)]
+    pub jailer_pid: Option<u32>,
+    /// Verified `sha256:<hex>` digest of the guest kernel image when Firecracker backend is active.
+    #[serde(default)]
+    pub verified_kernel_sha256: Option<String>,
+    /// Verified `sha256:<hex>` digest of the guest rootfs image when Firecracker backend is active.
+    #[serde(default)]
+    pub verified_rootfs_sha256: Option<String>,
+    /// Whether `/dev/kvm` availability was verified before microVM launch.
+    #[serde(default)]
+    pub kvm_verified: bool,
 }
 
 impl HostIsolationPolicy {
@@ -127,6 +170,12 @@ impl HostIsolationPolicy {
                 if !policy.jailer_binary.is_absolute() || !policy.firecracker_binary.is_absolute() {
                     return Err(
                         "FAIL_CLOSED: firecracker jailer_binary and firecracker_binary must be absolute paths"
+                            .into(),
+                    );
+                }
+                if !policy.kernel_image_path.is_absolute() || !policy.rootfs_path.is_absolute() {
+                    return Err(
+                        "FAIL_CLOSED: firecracker kernel_image_path and rootfs_path must be absolute paths"
                             .into(),
                     );
                 }
@@ -246,50 +295,6 @@ pub fn probe_landlock_abi() -> Option<u32> {
     None
 }
 
-#[cfg(target_os = "linux")]
-#[repr(C)]
-#[derive(Debug)]
-struct LandlockRulesetAttr {
-    handled_access_fs: u64,
-    handled_access_net: u64,
-}
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct LandlockPathBeneathAttr {
-    allowed_access: u64,
-    parent_fd: i32,
-}
-
-#[cfg(target_os = "linux")]
-const ACCESS_FS_READ: u64 = (1 << 0) // EXECUTE
-    | (1 << 2) // READ_FILE
-    | (1 << 3); // READ_DIR
-
-#[cfg(target_os = "linux")]
-const ACCESS_FS_RW: u64 = (1 << 0)
-    | (1 << 1) // WRITE_FILE
-    | (1 << 2)
-    | (1 << 3)
-    | (1 << 4) // REMOVE_DIR
-    | (1 << 5) // REMOVE_FILE
-    | (1 << 6) // MAKE_CHAR
-    | (1 << 7) // MAKE_DIR
-    | (1 << 8) // MAKE_REG
-    | (1 << 9) // MAKE_SOCK
-    | (1 << 10) // MAKE_FIFO
-    | (1 << 11) // MAKE_BLOCK
-    | (1 << 12); // MAKE_SYM
-
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
-
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
-
-#[cfg(target_os = "linux")]
-const ACCESS_NET_TCP: u64 = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
-
 /// Validate that a detected host Landlock ABI version satisfies the policy's
 /// minimum ABI requirement and ABI v4 TCP network confinement requirement.
 /// Never downgrades `restrict_network: true` to filesystem-only Landlock.
@@ -308,34 +313,72 @@ pub fn validate_landlock_abi(policy: &LandlockPolicy, abi: u32) -> Result<(), St
     Ok(())
 }
 
+/// Alias for [`validate_landlock_abi`] preserving compatibility with callers.
+pub fn validate_landlock_abi_for_policy(policy: &LandlockPolicy, abi: u32) -> Result<(), String> {
+    validate_landlock_abi(policy, abi)
+}
+
+/// Landlock ABI v1 filesystem read access rights (bits 0, 2, 3).
 #[cfg(target_os = "linux")]
-fn build_landlock_ruleset_attr(
+const ACCESS_FS_READ: u64 = (1 << 0) // EXECUTE
+    | (1 << 2) // READ_FILE
+    | (1 << 3); // READ_DIR
+
+/// Landlock ABI v1 filesystem read-write access rights (bits 0..=12).
+#[cfg(target_os = "linux")]
+const ACCESS_FS_RW: u64 = (1 << 0)
+    | (1 << 1) // WRITE_FILE
+    | (1 << 2)
+    | (1 << 3)
+    | (1 << 4) // REMOVE_DIR
+    | (1 << 5) // REMOVE_FILE
+    | (1 << 6) // MAKE_CHAR
+    | (1 << 7) // MAKE_DIR
+    | (1 << 8) // MAKE_REG
+    | (1 << 9) // MAKE_SOCK
+    | (1 << 10) // MAKE_FIFO
+    | (1 << 11) // MAKE_BLOCK
+    | (1 << 12); // MAKE_SYM
+
+/// Kernel UAPI `struct landlock_ruleset_attr` (ABI v4 layout with `handled_access_net`).
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LandlockRulesetAttr {
+    pub handled_access_fs: u64,
+    pub handled_access_net: u64,
+}
+
+/// Build the kernel `LandlockRulesetAttr` and byte size for the given policy and host ABI.
+/// Fails closed if `policy.restrict_network` is `true` and `abi < 4`.
+#[cfg(target_os = "linux")]
+pub fn build_landlock_ruleset_attr(
     policy: &LandlockPolicy,
     abi: u32,
 ) -> Result<(LandlockRulesetAttr, usize), String> {
     validate_landlock_abi(policy, abi)?;
-    if policy.restrict_network {
-        Ok((
-            LandlockRulesetAttr {
-                handled_access_fs: ACCESS_FS_RW,
-                handled_access_net: ACCESS_NET_TCP,
-            },
-            std::mem::size_of::<LandlockRulesetAttr>(),
-        ))
+    let handled_access_net = if policy.restrict_network {
+        LANDLOCK_ACCESS_NET_TCP_ALL
     } else {
-        let attr_size = if abi >= MIN_LANDLOCK_NET_ABI_VERSION {
-            std::mem::size_of::<LandlockRulesetAttr>()
-        } else {
-            std::mem::size_of::<u64>()
-        };
-        Ok((
-            LandlockRulesetAttr {
-                handled_access_fs: ACCESS_FS_RW,
-                handled_access_net: 0,
-            },
-            attr_size,
-        ))
-    }
+        0
+    };
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: ACCESS_FS_RW,
+        handled_access_net,
+    };
+    let attr_size = if policy.restrict_network || abi >= MIN_LANDLOCK_NET_ABI_VERSION {
+        std::mem::size_of::<LandlockRulesetAttr>()
+    } else {
+        std::mem::size_of::<u64>()
+    };
+    Ok((attr, attr_size))
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
 }
 
 #[cfg(target_os = "linux")]
@@ -448,10 +491,186 @@ fn enforce_landlock_kernel(policy: &LandlockPolicy, abi: u32) -> Result<(), Stri
     Ok(())
 }
 
+/// Stream-compute the SHA-256 digest of a file and verify it in constant time
+/// against an expected `sha256:<64 lowercase hex>` digest (fail-closed).
+pub fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<String, String> {
+    if !image_is_sha256_digest(expected_digest) {
+        return Err(format!(
+            "FAIL_CLOSED: expected SHA-256 digest for '{}' must be sha256:<64 lowercase hex>",
+            path.display()
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "FAIL_CLOSED: required image file not found at {}",
+            path.display()
+        ));
+    }
+    let mut file = File::open(path).map_err(|e| {
+        format!(
+            "FAIL_CLOSED: unable to open image '{}' for SHA-256 verification: {e}",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed reading image '{}' for SHA-256 verification: {e}",
+                path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
+    let actual_bytes = actual.as_bytes();
+    let expected_bytes = expected_digest.as_bytes();
+    let mut diff = (actual_bytes.len() ^ expected_bytes.len()) as u8;
+    for (a, b) in actual_bytes.iter().zip(expected_bytes.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(format!(
+            "FAIL_CLOSED: SHA-256 digest mismatch for '{}': expected {expected_digest}, got {actual}",
+            path.display()
+        ));
+    }
+    Ok(actual)
+}
+
+/// Probe KVM device availability (read/write open and, on Linux `/dev/kvm`,
+/// `KVM_GET_API_VERSION` ioctl returning version 12). Always fails closed.
+pub fn probe_kvm_device(kvm_path: &Path) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(kvm_path)
+        .map_err(|e| {
+            format!(
+                "FAIL_CLOSED: KVM device '{}' is unavailable or inaccessible: {e}",
+                kvm_path.display()
+            )
+        })?;
+    #[cfg(target_os = "linux")]
+    if kvm_path == Path::new(DEFAULT_KVM_DEVICE_PATH) {
+        use std::os::unix::io::AsRawFd;
+        // Linux UAPI `KVM_GET_API_VERSION` = _IO(KVMIO, 0x00) = 0xAE00; stable KVM API version is 12.
+        const KVM_GET_API_VERSION: libc::c_ulong = 0xAE00;
+        const EXPECTED_KVM_API_VERSION: libc::c_int = 12;
+        // SAFETY: `file.as_raw_fd()` is an open `/dev/kvm` descriptor and `KVM_GET_API_VERSION`
+        // takes no pointer arguments.
+        let version = unsafe { libc::ioctl(file.as_raw_fd(), KVM_GET_API_VERSION as libc::Ioctl) };
+        if version != EXPECTED_KVM_API_VERSION {
+            return Err(format!(
+                "FAIL_CLOSED: /dev/kvm KVM_GET_API_VERSION returned {version} (expected {EXPECTED_KVM_API_VERSION}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Construct the Firecracker `jailer` command-line arguments enforcing non-root UID/GID,
+/// strict seccomp level 2, and cgroup v2 resource limits matching `config/runtime-unified-contract.json`.
+pub fn build_jailer_args(fc: &FirecrackerPolicy, vm_id: &str) -> Vec<String> {
+    let memory_max_bytes = u64::from(fc.mem_size_mib) * 1024 * 1024;
+    vec![
+        "--id".into(),
+        vm_id.into(),
+        "--exec-file".into(),
+        fc.firecracker_binary.to_string_lossy().into_owned(),
+        "--uid".into(),
+        fc.uid.to_string(),
+        "--gid".into(),
+        fc.gid.to_string(),
+        "--cgroup-version".into(),
+        "2".into(),
+        "--cgroup".into(),
+        format!("memory.max={memory_max_bytes}"),
+        "--cgroup".into(),
+        format!("memory.swap.max={FIRECRACKER_CGROUP_SWAP_MAX}"),
+        "--cgroup".into(),
+        format!("cpu.max={FIRECRACKER_CGROUP_CPU_MAX}"),
+        "--cgroup".into(),
+        format!("pids.max={FIRECRACKER_CGROUP_PIDS_MAX}"),
+        "--".into(),
+        "--seccomp-level".into(),
+        "2".into(),
+    ]
+}
+
+/// Verify guest kernel/rootfs SHA-256 digests, probe `kvm_path`, and spawn the
+/// Firecracker `jailer` supervisor with strict seccomp level 2 and cgroup v2 limits.
+pub fn enforce_firecracker_with_kvm_path(
+    fc: &FirecrackerPolicy,
+    kvm_path: &Path,
+    lsms: Vec<String>,
+    policy_digest: [u8; 32],
+) -> Result<HostIsolationAttestation, String> {
+    HostIsolationPolicy::FirecrackerMicroVm(fc.clone()).validate()?;
+    if !fc.jailer_binary.is_file() {
+        return Err(format!(
+            "FAIL_CLOSED: Firecracker jailer binary not found at {}",
+            fc.jailer_binary.display()
+        ));
+    }
+    if !fc.firecracker_binary.is_file() {
+        return Err(format!(
+            "FAIL_CLOSED: Firecracker VMM binary not found at {}",
+            fc.firecracker_binary.display()
+        ));
+    }
+    let verified_kernel_sha256 =
+        verify_file_sha256(&fc.kernel_image_path, &fc.kernel_image_sha256)?;
+    let verified_rootfs_sha256 = verify_file_sha256(&fc.rootfs_path, &fc.rootfs_sha256)?;
+    probe_kvm_device(kvm_path)?;
+
+    let vm_id = format!("arkhe-{}", hex::encode(&policy_digest[..8]));
+    let args = build_jailer_args(fc, &vm_id);
+    let mut child = Command::new(&fc.jailer_binary)
+        .args(&args)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "FAIL_CLOSED: failed to spawn Firecracker jailer '{}': {e}",
+                fc.jailer_binary.display()
+            )
+        })?;
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    if let Some(status) = child.try_wait().map_err(|e| {
+        format!("FAIL_CLOSED: failed to check Firecracker jailer process status: {e}")
+    })? {
+        if !status.success() {
+            return Err(format!(
+                "FAIL_CLOSED: Firecracker jailer exited immediately with status {status}"
+            ));
+        }
+    }
+
+    Ok(HostIsolationAttestation {
+        backend: "firecracker-microvm".into(),
+        enforced: true,
+        kernel_lsm_list: lsms,
+        landlock_abi_version: probe_landlock_abi(),
+        policy_digest,
+        network_restricted: true,
+        jailer_pid: Some(child.id()),
+        verified_kernel_sha256: Some(verified_kernel_sha256),
+        verified_rootfs_sha256: Some(verified_rootfs_sha256),
+        kvm_verified: true,
+    })
+}
+
 /// Enforce the configured host isolation backend (Linux Landlock LSM or
 /// Firecracker microVM jailer). Always fails closed if the policy is invalid,
-/// the host kernel lacks Landlock or ABI v4 TCP support when `restrict_network`
-/// is enabled, or when an unimplemented Firecracker microVM backend is requested.
+/// the host kernel lacks the required Landlock ABI (ABI v4 when `restrict_network`
+/// is enabled), guest image SHA-256 digests do not match, `/dev/kvm` is unavailable,
+/// or the Firecracker `jailer` fails to launch.
 pub fn enforce_host_isolation(
     policy: &HostIsolationPolicy,
 ) -> Result<HostIsolationAttestation, String> {
@@ -473,15 +692,21 @@ pub fn enforce_host_isolation(
             Ok(HostIsolationAttestation {
                 backend: "landlock-lsm".into(),
                 enforced: true,
-                network_restricted: ll.restrict_network,
                 kernel_lsm_list: lsms,
                 landlock_abi_version: Some(abi),
                 policy_digest,
+                network_restricted: ll.restrict_network,
+                jailer_pid: None,
+                verified_kernel_sha256: None,
+                verified_rootfs_sha256: None,
+                kvm_verified: false,
             })
         }
-        HostIsolationPolicy::FirecrackerMicroVm(_) => Err(
-            "FAIL_CLOSED: Firecracker microVM jailer launcher is not implemented; refusing to emit false confinement attestation"
-                .to_owned(),
+        HostIsolationPolicy::FirecrackerMicroVm(fc) => enforce_firecracker_with_kvm_path(
+            fc,
+            Path::new(DEFAULT_KVM_DEVICE_PATH),
+            lsms,
+            policy_digest,
         ),
     }
 }
