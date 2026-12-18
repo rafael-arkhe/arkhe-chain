@@ -6,6 +6,8 @@
 //! tests in `tests/fail_closed.rs` exercise eight cases. They are not a Kani proof and they do not quantify over
 //! every input.
 
+pub mod behavioral_probe;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow { action: String },

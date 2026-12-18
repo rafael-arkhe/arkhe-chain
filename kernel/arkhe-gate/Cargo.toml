@@ -11,6 +11,13 @@ test-utils = []
 
 [dependencies]
 arkhe-safety-core = { path = "../arkhe-safety-core" }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "arkhe-gate-probe-runner"
+path = "src/bin/arkhe-gate-probe-runner.rs"
 
 [dev-dependencies]
 arkhe-gate = { path = ".", features = ["test-utils"] }

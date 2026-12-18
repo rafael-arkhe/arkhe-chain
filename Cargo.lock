@@ -1722,6 +1722,9 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
