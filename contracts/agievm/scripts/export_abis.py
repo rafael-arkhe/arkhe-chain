@@ -37,6 +37,8 @@ CONTRACTS = (
     "PqStarkVerifierAdapter",
     "IOpenACVerifier",
     "LeanIMTPlus",
+    "ISeamS6",
+    "SeamS6AxiomaticCore",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent
