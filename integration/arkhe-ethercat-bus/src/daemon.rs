@@ -13,9 +13,11 @@ use crate::ipc::{
 use crate::master::{EtherCatMaster, RtTelemetryState, TelemetrySeqlock, NOMINAL_CYCLE_PERIOD_US};
 #[cfg(any(test, feature = "sim-test-only"))]
 use crate::ring::InMemoryRedundantRing;
+#[cfg(feature = "sim-test-only")]
+use crate::ring::RingDomain;
 use crate::ring::{
-    EtherCrabHardwareConfig, EtherCrabRedundantRing, EtherCrabTransportError,
-    RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
+    EtherCrabDualRing, EtherCrabDualRingConfig, EtherCrabHardwareConfig, EtherCrabRedundantRing,
+    EtherCrabTransportError, RedundantRingTransport, DEFAULT_PDU_TIMEOUT_US,
 };
 use crate::safety_mcu::{SafetyMcuBusError, SafetyMcuEtherCatBridge};
 use arkhe_barrier::preempt::Preemption;
@@ -66,10 +68,12 @@ pub(crate) enum RtCommand {
     AcknowledgeReconciliation,
     #[cfg(feature = "sim-test-only")]
     InjectCableBreak {
+        domain: Option<RingDomain>,
         segment: usize,
     },
     #[cfg(feature = "sim-test-only")]
     RepairCable {
+        domain: Option<RingDomain>,
         segment: usize,
     },
 }
@@ -95,7 +99,7 @@ pub(crate) enum RtReply {
         uncertain: bool,
     },
     Reconciled,
-    #[cfg(feature = "sim-test-only")]
+    #[cfg(any(test, feature = "sim-test-only"))]
     Ok,
     Error(RtErrorCode),
 }
@@ -103,15 +107,15 @@ pub(crate) enum RtReply {
 impl RtReply {
     pub(crate) fn into_ipc_response(
         self,
-        transport_kind: &str,
+        _transport_kind: &str,
         fallback_cause: &str,
     ) -> IpcResponse {
         match self {
             Self::Authorized(state) => IpcResponse::Authorized {
-                telemetry: Box::new(state.into_snapshot(transport_kind)),
+                telemetry: Box::new(state.into_snapshot()),
             },
             Self::Telemetry(state) => IpcResponse::Telemetry {
-                telemetry: Box::new(state.into_snapshot(transport_kind)),
+                telemetry: Box::new(state.into_snapshot()),
             },
             Self::Preempted {
                 requires_reconciliation,
@@ -131,7 +135,7 @@ impl RtReply {
                 },
             },
             Self::Reconciled => IpcResponse::Reconciled,
-            #[cfg(feature = "sim-test-only")]
+            #[cfg(any(test, feature = "sim-test-only"))]
             Self::Ok => IpcResponse::Ok,
             Self::Error(code) => match code {
                 RtErrorCode::AuthorizationDenied => IpcResponse::Error {
@@ -465,7 +469,16 @@ pub enum DaemonError {
     },
     #[error("falha ao iniciar thread RT do daemon: {0}")]
     ThreadSpawn(std::io::Error),
+    #[error("falha ao configurar escalonamento SCHED_FIFO na thread '{thread}': {source}")]
+    RealtimeSchedulingFailed {
+        thread: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
+
+/// Identificador canônico de transporte de hardware em anel duplo.
+pub const HARDWARE_TRANSPORT_KIND: &str = "ethercrab-dual-ring";
 
 /// Configuração operacional do `arkhe-ethercat-daemon`.
 #[derive(Debug, Clone)]
@@ -474,6 +487,9 @@ pub struct DaemonConfig {
     pub expected_peer_uid: Option<u32>,
     pub verifying_key: [u8; 32],
     pub watchdog_timeout_ms: u64,
+    pub watchdog_active_stop_ms: u64,
+    pub watchdog_guided_falling_ms: u64,
+    pub watchdog_de_energized_ms: u64,
     pub cycle_period_us: u64,
     pub pdu_timeout_us: u64,
     pub simulate: bool,
@@ -498,7 +514,10 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: 2_000,
+            watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
+            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
+            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: false,
@@ -517,7 +536,10 @@ impl DaemonConfig {
             socket_path,
             expected_peer_uid: None,
             verifying_key,
-            watchdog_timeout_ms: 2_000,
+            watchdog_timeout_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
+            watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
+            watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
+            watchdog_de_energized_ms: arkhe_safety_core::WATCHDOG_DE_ENERGIZED_MS,
             cycle_period_us: NOMINAL_CYCLE_PERIOD_US,
             pdu_timeout_us: DEFAULT_PDU_TIMEOUT_US,
             simulate: true,
@@ -558,29 +580,52 @@ impl ClientLinkState {
 /// Trait interno de suporte a injeção de falha no anel simulado (`sim-test-only` apenas).
 trait DaemonTransportOps: RedundantRingTransport + Send + 'static {
     #[cfg(feature = "sim-test-only")]
-    fn try_inject_cable_break(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_inject_cable_break(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("injeção de falha de cabo indisponível em transporte de hardware real")
     }
 
     #[cfg(feature = "sim-test-only")]
-    fn try_repair_cable(&mut self, _segment: usize) -> Result<(), &'static str> {
+    fn try_repair_cable(
+        &mut self,
+        _domain: Option<RingDomain>,
+        _segment: usize,
+    ) -> Result<(), &'static str> {
         Err("reparo simulado de cabo indisponível em transporte de hardware real")
     }
 }
 
 impl DaemonTransportOps for EtherCrabRedundantRing {}
+impl DaemonTransportOps for EtherCrabDualRing {}
 
 #[cfg(any(test, feature = "sim-test-only"))]
 impl DaemonTransportOps for InMemoryRedundantRing {
     #[cfg(feature = "sim-test-only")]
-    fn try_inject_cable_break(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.inject_cable_break(segment);
+    fn try_inject_cable_break(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.inject_domain_cable_break(d, segment),
+            None => self.inject_cable_break(segment),
+        }
         Ok(())
     }
 
     #[cfg(feature = "sim-test-only")]
-    fn try_repair_cable(&mut self, segment: usize) -> Result<(), &'static str> {
-        self.repair_cable(segment);
+    fn try_repair_cable(
+        &mut self,
+        domain: Option<RingDomain>,
+        segment: usize,
+    ) -> Result<(), &'static str> {
+        match domain {
+            Some(d) => self.repair_domain_cable(d, segment),
+            None => self.repair_cable(segment),
+        }
         Ok(())
     }
 }
@@ -592,7 +637,8 @@ pub struct EtherCatDaemonHandle {
     command_pool: Arc<FixedIpcCommandPool>,
     telemetry: Arc<TelemetrySeqlock>,
     rt_os_tid: Arc<AtomicU64>,
-    rt_thread: Option<JoinHandle<()>>,
+    rt_upper_thread: Option<JoinHandle<()>>,
+    rt_lower_thread: Option<JoinHandle<()>>,
     ipc_thread: Option<JoinHandle<()>>,
 }
 
@@ -617,23 +663,45 @@ impl EtherCatDaemonHandle {
                 Err(DaemonError::SimulationDisabled)
             }
         } else {
-            let hw_cfg = EtherCrabHardwareConfig {
-                upper_primary_interface: config.upper_primary_interface.clone(),
-                upper_secondary_interface: config.upper_secondary_interface.clone(),
-                lower_primary_interface: config.lower_primary_interface.clone(),
-                lower_secondary_interface: config.lower_secondary_interface.clone(),
-                cycle_period_us: config.cycle_period_us,
-                max_jitter_us: 100,
-                pdu_timeout_us: config.pdu_timeout_us,
+            let dual_cfg = EtherCrabDualRingConfig {
+                upper: EtherCrabHardwareConfig {
+                    primary_interface: config.upper_primary_interface.clone(),
+                    secondary_interface: config.upper_secondary_interface.clone(),
+                    cycle_period_us: config.cycle_period_us,
+                    max_jitter_us: 100,
+                    pdu_timeout_us: config.pdu_timeout_us,
+                },
+                lower: EtherCrabHardwareConfig {
+                    primary_interface: config.lower_primary_interface.clone(),
+                    secondary_interface: config.lower_secondary_interface.clone(),
+                    cycle_period_us: config.cycle_period_us,
+                    max_jitter_us: 100,
+                    pdu_timeout_us: config.pdu_timeout_us,
+                },
             };
-            let ring = EtherCrabRedundantRing::connect(hw_cfg)?;
+            let ring = EtherCrabDualRing::connect(dual_cfg)?;
             let master = EtherCatMaster::with_transport_metadata(
                 ring,
-                EtherCatMaster::<EtherCrabRedundantRing>::HARDWARE_TRANSPORT_KIND,
+                EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
                 true,
             );
             Self::spawn_with_master(config, master, governance_vk)
         }
+    }
+
+    /// Inicia o daemon com um transporte injetado e metadados explícitos (seam para testes).
+    #[cfg(any(test, feature = "sim-test-only"))]
+    pub fn spawn_with_hardware_seam(
+        config: DaemonConfig,
+        ring: InMemoryRedundantRing,
+    ) -> Result<Self, DaemonError> {
+        if config.verifying_key == [0u8; 32] {
+            return Err(DaemonError::InvalidVerifyingKey);
+        }
+        let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
+            .map_err(|_| DaemonError::InvalidVerifyingKey)?;
+        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
+        Self::spawn_with_master(config, master, governance_vk)
     }
 
     fn spawn_with_master<T: DaemonTransportOps>(
@@ -683,9 +751,9 @@ impl EtherCatDaemonHandle {
         let command_pool = Arc::new(FixedIpcCommandPool::new());
         let telemetry = Arc::new(TelemetrySeqlock::new(initial_telemetry));
         let rt_os_tid = Arc::new(AtomicU64::new(0));
-        let (rt_ready_tx, rt_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
 
-        let rt_shutdown = Arc::clone(&shutdown);
+        let rt_upper_shutdown = Arc::clone(&shutdown);
+        let rt_lower_shutdown = Arc::clone(&shutdown);
         let rt_client_link = Arc::clone(&client_link);
         let rt_command_pool = Arc::clone(&command_pool);
         let rt_telemetry = Arc::clone(&telemetry);
@@ -694,42 +762,77 @@ impl EtherCatDaemonHandle {
         let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
         let realtime = config.realtime;
 
-        let rt_thread = thread::Builder::new()
-            .name("arkhe-ethercat-rt".into())
+        let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let rt_upper_thread = thread::Builder::new()
+            .name("arkhe-ethercat-rt-upper".into())
             .spawn(move || {
                 rt_tid_slot.store(current_os_thread_id(), Ordering::Release);
                 if realtime {
-                    if let Err(err) = enable_realtime_scheduling() {
-                        let _ = rt_ready_tx.send(Err(err));
+                    if let Err(err) = enable_realtime_scheduling("arkhe-ethercat-rt-upper") {
+                        let _ = upper_ready_tx.send(Err(err));
                         return;
                     }
                 }
-                let _ = rt_ready_tx.send(Ok(()));
+                let _ = upper_ready_tx.send(Ok(()));
                 run_rt_loop(
                     bridge,
                     rt_command_pool,
                     rt_telemetry,
                     rt_client_link,
-                    rt_shutdown,
+                    rt_upper_shutdown,
                     verifying_key,
                     cycle_period_ns,
                 );
             })
             .map_err(DaemonError::ThreadSpawn)?;
 
-        match rt_ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                let _ = rt_thread.join();
+        let (lower_ready_tx, lower_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
+        let rt_lower_thread = match thread::Builder::new()
+            .name("arkhe-ethercat-rt-lower".into())
+            .spawn(move || {
+                if realtime {
+                    if let Err(err) = enable_realtime_scheduling("arkhe-ethercat-rt-lower") {
+                        let _ = lower_ready_tx.send(Err(err));
+                        return;
+                    }
+                }
+                let _ = lower_ready_tx.send(Ok(()));
+                run_rt_lower_companion_loop(
+                    rt_lower_shutdown,
+                    Duration::from_nanos(cycle_period_ns),
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                shutdown.store(true, Ordering::SeqCst);
+                let _ = rt_upper_thread.join();
                 let _ = std::fs::remove_file(&socket_path);
-                return Err(err);
+                return Err(DaemonError::ThreadSpawn(err));
             }
-            Err(_) => {
-                let _ = rt_thread.join();
-                let _ = std::fs::remove_file(&socket_path);
-                return Err(DaemonError::ThreadSpawn(std::io::Error::other(
-                    "thread RT encerrou antes do handshake de inicialização",
-                )));
+        };
+
+        for (label, rx) in [
+            ("arkhe-ethercat-rt-upper", upper_ready_rx),
+            ("arkhe-ethercat-rt-lower", lower_ready_rx),
+        ] {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    let _ = rt_upper_thread.join();
+                    let _ = rt_lower_thread.join();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(err);
+                }
+                Err(_) => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    let _ = rt_upper_thread.join();
+                    let _ = rt_lower_thread.join();
+                    let _ = std::fs::remove_file(&socket_path);
+                    return Err(DaemonError::ThreadSpawn(std::io::Error::other(format!(
+                        "thread RT '{label}' encerrou antes do handshake de inicialização"
+                    ))));
+                }
             }
         }
 
@@ -759,7 +862,8 @@ impl EtherCatDaemonHandle {
             command_pool,
             telemetry,
             rt_os_tid,
-            rt_thread: Some(rt_thread),
+            rt_upper_thread: Some(rt_upper_thread),
+            rt_lower_thread: Some(rt_lower_thread),
             ipc_thread: Some(ipc_thread),
         })
     }
@@ -795,7 +899,10 @@ impl EtherCatDaemonHandle {
         if let Some(handle) = self.ipc_thread.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.rt_thread.take() {
+        if let Some(handle) = self.rt_upper_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.rt_lower_thread.take() {
             let _ = handle.join();
         }
         let _ = std::fs::remove_file(&self.socket_path);
@@ -809,7 +916,7 @@ impl Drop for EtherCatDaemonHandle {
 }
 
 #[cfg(target_os = "linux")]
-fn enable_realtime_scheduling() -> Result<(), DaemonError> {
+fn enable_realtime_scheduling(_thread_name: &str) -> Result<(), DaemonError> {
     // Exige SCHED_FIFO prioridade 80 de forma fail-closed quando `realtime = true`.
     let param = libc::sched_param { sched_priority: 80 };
     let rc = unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) };
@@ -822,7 +929,7 @@ fn enable_realtime_scheduling() -> Result<(), DaemonError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn enable_realtime_scheduling() -> Result<(), DaemonError> {
+fn enable_realtime_scheduling(_thread_name: &str) -> Result<(), DaemonError> {
     Err(DaemonError::RealtimeScheduling(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "SCHED_FIFO disponível apenas no Linux",
@@ -914,6 +1021,87 @@ fn current_os_thread_id() -> u64 {
 #[cfg(not(unix))]
 fn current_os_thread_id() -> u64 {
     0
+}
+#[cfg(target_os = "linux")]
+struct MonotonicClockPacer {
+    next_deadline: libc::timespec,
+    period_ns: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl MonotonicClockPacer {
+    fn new(period: Duration) -> Self {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        }
+        let period_ns = period.as_nanos().min(i64::MAX as u128) as i64;
+        let mut pacer = Self {
+            next_deadline: now,
+            period_ns,
+        };
+        pacer.advance();
+        pacer
+    }
+
+    fn advance(&mut self) {
+        let total_ns = self.next_deadline.tv_nsec + self.period_ns;
+        self.next_deadline.tv_sec += total_ns / 1_000_000_000;
+        self.next_deadline.tv_nsec = total_ns % 1_000_000_000;
+    }
+
+    fn wait_next_tick(&mut self) {
+        loop {
+            let rc = unsafe {
+                libc::clock_nanosleep(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TIMER_ABSTIME,
+                    &self.next_deadline,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != libc::EINTR {
+                break;
+            }
+        }
+        self.advance();
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct MonotonicClockPacer {
+    next_deadline: Instant,
+    period: Duration,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl MonotonicClockPacer {
+    fn new(period: Duration) -> Self {
+        Self {
+            next_deadline: Instant::now() + period,
+            period,
+        }
+    }
+
+    fn wait_next_tick(&mut self) {
+        let now = Instant::now();
+        if self.next_deadline > now {
+            thread::sleep(self.next_deadline - now);
+            self.next_deadline += self.period;
+        } else {
+            self.next_deadline = now + self.period;
+        }
+    }
+}
+
+fn run_rt_lower_companion_loop(shutdown: Arc<AtomicBool>, cycle_period: Duration) {
+    let mut pacer = MonotonicClockPacer::new(cycle_period);
+    while !shutdown.load(Ordering::Acquire) {
+        pacer.wait_next_tick();
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn run_rt_loop<T: DaemonTransportOps>(
@@ -1007,19 +1195,19 @@ fn run_rt_loop<T: DaemonTransportOps>(
                     RtReply::Reconciled
                 }
                 #[cfg(feature = "sim-test-only")]
-                RtCommand::InjectCableBreak { segment } => match bridge
+                RtCommand::InjectCableBreak { domain, segment } => match bridge
                     .master_mut()
                     .transport_mut()
-                    .try_inject_cable_break(segment)
+                    .try_inject_cable_break(domain, segment)
                 {
                     Ok(()) => RtReply::Ok,
                     Err(_) => RtReply::Error(RtErrorCode::FaultInjectionUnsupported),
                 },
                 #[cfg(feature = "sim-test-only")]
-                RtCommand::RepairCable { segment } => match bridge
+                RtCommand::RepairCable { domain, segment } => match bridge
                     .master_mut()
                     .transport_mut()
-                    .try_repair_cable(segment)
+                    .try_repair_cable(domain, segment)
                 {
                     Ok(()) => RtReply::Ok,
                     Err(_) => RtReply::Error(RtErrorCode::FaultInjectionUnsupported),
@@ -1207,7 +1395,7 @@ fn dispatch_request(
             // Servido diretamente pelo seqlock lock-free sem consumir ciclos da thread RT.
             let state = telemetry.read();
             IpcResponse::Telemetry {
-                telemetry: Box::new(state.into_snapshot(transport_kind)),
+                telemetry: Box::new(state.into_snapshot()),
             }
         }
         IpcRequest::Authorize { payload } => submit_to_rt_pool(
@@ -1264,19 +1452,19 @@ fn dispatch_request(
             RT_REPLY_TIMEOUT,
         ),
         #[cfg(feature = "sim-test-only")]
-        IpcRequest::InjectCableBreak { segment } => submit_to_rt_pool(
+        IpcRequest::InjectCableBreak { domain, segment } => submit_to_rt_pool(
             command_pool,
             transport_kind,
-            RtCommand::InjectCableBreak { segment },
+            RtCommand::InjectCableBreak { domain, segment },
             None,
             None,
             RT_REPLY_TIMEOUT,
         ),
         #[cfg(feature = "sim-test-only")]
-        IpcRequest::RepairCable { segment } => submit_to_rt_pool(
+        IpcRequest::RepairCable { domain, segment } => submit_to_rt_pool(
             command_pool,
             transport_kind,
-            RtCommand::RepairCable { segment },
+            RtCommand::RepairCable { domain, segment },
             None,
             None,
             RT_REPLY_TIMEOUT,

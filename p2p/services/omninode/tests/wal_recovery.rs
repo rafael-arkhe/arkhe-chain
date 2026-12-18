@@ -89,6 +89,10 @@ async fn omninode_persists_chunks_across_restart_and_survives_sigterm() {
     let bin = env!("CARGO_BIN_EXE_omninode-service");
     let mut child = Command::new(bin)
         .env("OMNINODE_STORAGE_PATH", &db_path)
+        .env(
+            "OMNINODE_IDENTITY_KEY_PATH",
+            dir.join("omninode-identity.key"),
+        )
         .env("OMNINODE_BIND_ADDR", bind_addr.to_string())
         .env("OMNINODE_HEALTH_ADDR", health_addr.to_string())
         .stdout(Stdio::null())

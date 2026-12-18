@@ -38,7 +38,7 @@ describe('Melodic Lab Accessibility', () => {
     dialog?.closeAll();
   });
 
-  describe('Angular Material MatTabsModule navigation', () => {
+  describe('Native WAI-ARIA tabs navigation', () => {
     it('renders tablist, tabs, linked tabpanel, roving tabindex, and switches tabs via keyboard and selection', async () => {
       await TestBed.configureTestingModule({ imports: [App] }).compileComponents();
       const fixture = TestBed.createComponent(App);

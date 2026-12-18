@@ -7,7 +7,7 @@ use arkhe_ann_spec::{
 use arkhe_core::Digest32;
 use arkhe_rsi_verifier::{
     CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
-    RsiVerifierError, SignedRsiEvidenceEnvelope,
+    RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
@@ -462,7 +462,8 @@ fn verify_rsi_evidence_bundle_json(
 }
 
 /// Verifica um envelope RSI assinado com Ed25519 (`arkhe.rsi.evidence_envelope.v2` ou `v3`)
-/// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`.
+/// em modo fail-closed via `arkhe_rsi_verifier::CanonicalRsiVerifier`, validando raízes de
+/// confiança Ed25519, chaves públicas Nostr BIP-340 e limites de convergência em ponto fixo.
 #[pyfunction]
 #[pyo3(signature = (
     envelope_json,
@@ -481,7 +482,6 @@ fn verify_rsi_evidence_envelope_json(
 ) -> PyResult<String> {
     let envelope: SignedRsiEvidenceEnvelope = serde_json::from_str(envelope_json)
         .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
-
     let mut trust_roots = Vec::with_capacity(trusted_ed25519_pubkeys.len());
     for pk_hex in &trusted_ed25519_pubkeys {
         let trimmed = pk_hex.trim();
@@ -668,6 +668,10 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(
         "RSI_STEP_DELTA_SCHEMA_VERSION",
         RSI_STEP_DELTA_SCHEMA_VERSION,
+    )?;
+    m.add(
+        "RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION",
+        RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
     )?;
     m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
     m.add("DEFAULT_MAX_GRAD_NORM_FP", DEFAULT_MAX_GRAD_NORM_FP)?;

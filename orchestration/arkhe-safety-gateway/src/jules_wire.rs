@@ -103,7 +103,7 @@ pub struct ContextEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkIntent {
+pub struct JulesWorkIntent {
     pub requested_by: Did,
     pub intent_type: WorkIntentType,
     pub target: ContentHash,
@@ -113,7 +113,7 @@ pub struct WorkIntent {
     pub created_at: Timestamp,
 }
 
-impl WorkIntent {
+impl JulesWorkIntent {
     /// OperationId = H(Domain || Type || Target || RequestIdentity) — sem `parameters`.
     pub fn operation_id(&self) -> ContentHash {
         let type_bytes = serde_json::to_vec(&self.intent_type).expect("serialize WorkIntentType");
@@ -143,7 +143,7 @@ impl WorkIntent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidecarEvalRequest {
-    pub intent: WorkIntent,
+    pub intent: JulesWorkIntent,
     pub policy_digest: ContentHash,
 }
 

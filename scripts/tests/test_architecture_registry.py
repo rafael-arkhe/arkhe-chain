@@ -586,11 +586,23 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                 encoding="utf-8",
             )
+            (wrong_dir / "SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                encoding="utf-8",
+            )
             errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
                     "AgiN1GateFacade" in e
                     and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "SafetyPlane" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/SafetyPlane.sol" in e
                     for e in errors
                 ),
                 errors,
@@ -611,11 +623,23 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                     encoding="utf-8",
                 )
+                (sol_dir / "SafetyPlane.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                    encoding="utf-8",
+                )
                 errors = guard.validate_solidity_boundaries(root, repo_name, registry)
                 self.assertTrue(
                     any(
                         "AgiN1GateFacade" in e
                         and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        "SafetyPlane" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/SafetyPlane.sol" in e
                         for e in errors
                     ),
                     (repo_name, errors),

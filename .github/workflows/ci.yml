@@ -612,8 +612,9 @@ jobs:
           name: adversarial-verdict-arkhe-chain-${{ github.run_attempt }}
           path: adversarial-evidence
       - name: Verify downloaded adversarial checksums
-        working-directory: adversarial-evidence
-        run: sha256sum --check --strict SHA256SUMS
+        run: |
+          cd adversarial-evidence
+          sha256sum --check --strict SHA256SUMS
       - name: Attest adversarial evaluation manifest and verdict report
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4

@@ -155,6 +155,10 @@ fn main() {
         expected_peer_uid,
         verifying_key,
         watchdog_timeout_ms,
+        watchdog_active_stop_ms: arkhe_safety_core::WATCHDOG_ACTIVE_STOP_MS,
+        watchdog_guided_falling_ms: arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS,
+        watchdog_de_energized_ms: watchdog_timeout_ms
+            .max(arkhe_safety_core::WATCHDOG_GUIDED_FALLING_MS),
         cycle_period_us: cli.cycle_period_us,
         pdu_timeout_us: cli.pdu_timeout_us,
         simulate,
