@@ -1505,6 +1505,63 @@ contract ActionGateTest is Test {
         assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierWin));
     }
 
+    /// 16. Teste de consumidor (seam G0): observador externo sem chave privada do titular não consegue
+    ///     forjar prova G0 apenas com dados públicos de `CredentialLeafRegistered`.
+    function test_openac_g0_rejects_forged_proof_without_holder_signature() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        bytes32 issuerId = keccak256("issuer.arkhe.forged.v1");
+        bytes32 leaf0 = keccak256("cred.forged.0");
+
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        (ActionGate.ActionRequestV2 memory req, bytes32 actionHash) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        bytes32 nullifier = keccak256("null-forged-no-secret");
+        bytes32 publicCommitment = keccak256(
+            abi.encode(
+                keccak256("ARKHE_OPENAC_G0_PHASE0_PROOF_V1"),
+                block.chainid,
+                address(leanImt),
+                nullifier,
+                POLICY_ID,
+                actionHash,
+                issuerId,
+                leaf0,
+                root1,
+                nowTs,
+                nowTs + 300
+            )
+        );
+        IOpenACVerifier.IdentityProof memory forgedProof = IOpenACVerifier.IdentityProof({
+            nullifier: nullifier,
+            policyId: POLICY_ID,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 300,
+            proof: abi.encode(publicCommitment)
+        });
+
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        ActionGate.GateResult memory resForged = gate.executeRequestV2WithIdentity(req, forgedProof);
+        assertFalse(resForged.approved, "prova forjada sem assinatura do titular deve ser rejeitada");
+        assertEq(resForged.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+    }
+
     /// @notice Guardrail 1 (teste de consumidor): `_preflightAndExecute` exige conjunção `S3 && S7 -> E_EXEC`
     ///         e faz curto-circuito para `G_FAIL` com `chat_calls = 0` quando S7 está ausente ou falha.
     function test_preflightAndExecute_requiresS3AndS7Conjunction() public {
