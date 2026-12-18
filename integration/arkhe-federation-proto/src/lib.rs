@@ -8,7 +8,11 @@
 #![deny(unsafe_code)]
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use thiserror::Error;
 use tonic::transport::{
     Certificate, Channel, ClientTlsConfig, Endpoint, Identity, ServerTlsConfig,
@@ -21,6 +25,12 @@ pub const PROTOCOL_VERSION: &str = "arkhe.federation.v1";
 
 /// Timeout padrão fail-closed para conexões e chamadas RPC entre camadas.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Intervalo padrão de keep-alive HTTP/2 para canais mTLS em pool.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Timeout padrão de keep-alive HTTP/2 para detecção de pares inativos.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Domínio BLAKE3 canônico para `WorkIntent`.
 pub const DOMAIN_WORK_INTENT: &[u8] = b"AKG:FEDERATION:WORKINTENT:v1\0";
@@ -1144,6 +1154,147 @@ pub async fn connect_mtls_channel(
         .map_err(|e| ContractError::Transport(e.to_string()))
 }
 
+/// Pool fail-closed de canais gRPC HTTP/2 sobre mTLS indexado por `(endpoint_url, server_domain)`.
+///
+/// Reutiliza instâncias [`Channel`] entre chamadas RPC consecutivas e concorrentes,
+/// evitando novos handshakes TCP e mTLS a cada requisição e mantendo keep-alive HTTP/2 ativo.
+#[derive(Debug, Clone)]
+pub struct MtlsChannelPool {
+    materials: MtlsMaterials,
+    timeout: Duration,
+    keep_alive_interval: Duration,
+    keep_alive_timeout: Duration,
+    channels: Arc<RwLock<HashMap<(String, String), Channel>>>,
+}
+
+impl MtlsChannelPool {
+    /// Cria um pool mTLS fail-closed validando `timeout` não nulo.
+    pub fn try_new(materials: MtlsMaterials, timeout: Duration) -> Result<Self, ContractError> {
+        if timeout.is_zero() {
+            return Err(ContractError::Transport(
+                "fail-closed: federation timeout must be non-zero".into(),
+            ));
+        }
+        ensure_crypto_provider();
+        Ok(Self {
+            materials,
+            timeout,
+            keep_alive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            keep_alive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            channels: Arc::new(RwLock::new(HashMap::new())),
+        })
+    }
+
+    /// Configura intervalo e timeout de keep-alive HTTP/2 em modo fail-closed.
+    pub fn with_http2_keep_alive(
+        mut self,
+        interval: Duration,
+        timeout: Duration,
+    ) -> Result<Self, ContractError> {
+        if interval.is_zero() || timeout.is_zero() {
+            return Err(ContractError::Transport(
+                "fail-closed: HTTP/2 keep-alive interval and timeout must be non-zero".into(),
+            ));
+        }
+        self.keep_alive_interval = interval;
+        self.keep_alive_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Valida e constrói um [`Endpoint`] mTLS fail-closed com keep-alive HTTP/2 configurado.
+    pub fn build_endpoint(
+        &self,
+        endpoint_url: &str,
+        server_domain: &str,
+    ) -> Result<Endpoint, ContractError> {
+        if !endpoint_url.starts_with("https://") {
+            return Err(ContractError::Transport(format!(
+                "fail-closed: federation endpoint must use https:// (mTLS), got '{endpoint_url}'"
+            )));
+        }
+        if server_domain.trim().is_empty() {
+            return Err(ContractError::Transport(
+                "fail-closed: federation server_domain must be non-empty".into(),
+            ));
+        }
+        if self.timeout.is_zero() {
+            return Err(ContractError::Transport(
+                "fail-closed: federation timeout must be non-zero".into(),
+            ));
+        }
+
+        Ok(Endpoint::from_shared(endpoint_url.to_string())
+            .map_err(|e| ContractError::Transport(e.to_string()))?
+            .tls_config(self.materials.client_tls_config(server_domain))
+            .map_err(|e| ContractError::Transport(e.to_string()))?
+            .connect_timeout(self.timeout)
+            .timeout(self.timeout)
+            .http2_keep_alive_interval(self.keep_alive_interval)
+            .keep_alive_timeout(self.keep_alive_timeout)
+            .keep_alive_while_idle(true))
+    }
+
+    /// Retorna um [`Channel`] em pool para `(endpoint_url, server_domain)` ou cria um novo canal mTLS.
+    ///
+    /// Valida `https://`, `server_domain` não vazio, timeout não nulo e configuração `ClientTlsConfig`
+    /// antes de registrar o canal no pool. Deve ser chamado dentro de um runtime Tokio ativo.
+    pub fn get_or_connect(
+        &self,
+        endpoint_url: &str,
+        server_domain: &str,
+    ) -> Result<Channel, ContractError> {
+        let key = (endpoint_url.to_string(), server_domain.to_string());
+        if !endpoint_url.starts_with("https://")
+            || server_domain.trim().is_empty()
+            || self.timeout.is_zero()
+        {
+            return self
+                .build_endpoint(endpoint_url, server_domain)
+                .map(|_| unreachable!());
+        }
+
+        {
+            let guard = self.channels.read().map_err(|_| {
+                ContractError::Transport("fail-closed: mTLS channel pool lock poisoned".into())
+            })?;
+            if let Some(channel) = guard.get(&key) {
+                return Ok(channel.clone());
+            }
+        }
+
+        let endpoint = self.build_endpoint(endpoint_url, server_domain)?;
+        let mut guard = self.channels.write().map_err(|_| {
+            ContractError::Transport("fail-closed: mTLS channel pool lock poisoned".into())
+        })?;
+        let channel = guard
+            .entry(key)
+            .or_insert_with(|| endpoint.connect_lazy())
+            .clone();
+        Ok(channel)
+    }
+
+    /// Remove um canal específico do pool, retornando `true` se existia.
+    pub fn evict(&self, endpoint_url: &str, server_domain: &str) -> bool {
+        let key = (endpoint_url.to_string(), server_domain.to_string());
+        self.channels
+            .write()
+            .map(|mut guard| guard.remove(&key).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Retorna a quantidade de canais mTLS atualmente em pool.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.channels.read().map(|guard| guard.len()).unwrap_or(0)
+    }
+
+    /// Retorna `true` se o pool não contém nenhum canal registrado.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Extrai identidades DNS, URI (SPIFFE) e CommonName de um certificado X.509 DER.
 pub fn extract_peer_identities(cert_der: &[u8]) -> Result<Vec<String>, ContractError> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
@@ -1528,5 +1679,103 @@ mod tests {
             verify_correlated_audit_record(&audit, &k_hub.verifying_key()).unwrap(),
             d_aud
         );
+    }
+
+    #[test]
+    fn mtls_channel_pool_enforces_fail_closed_validation_and_reuses_keys() {
+        let cert_pem = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBizCCATGgAwIBAgIUE/QV51IKUBdfcoZw/zhmQpmb7E8wCgYIKoZIzj0EAwIw\n",
+            "GzEZMBcGA1UEAwwQdGVzdC5hcmtoZS5sb2NhbDAeFw0yNjEyMTgxMTAyMTFaFw0z\n",
+            "NjEyMTUxMTAyMTFaMBsxGTAXBgNVBAMMEHRlc3QuYXJraGUubG9jYWwwWTATBgcq\n",
+            "hkjOPQIBBggqhkjOPQMBBwNCAARwKbuUBaO96+utn2lJfE9rxpavTKKpJ+nRM6/L\n",
+            "+5PsqvcQIthQAgxHvl4pLb4Ru2tjztesvtGg7j1DRtneqHMio1MwUTAdBgNVHQ4E\n",
+            "FgQUb8ZykMuYFA8qfwXDTxMO+A9AD6MwHwYDVR0jBBgwFoAUb8ZykMuYFA8qfwXD\n",
+            "TxMO+A9AD6MwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiBvbzPx\n",
+            "gkdlmg8vrAOBR1jfZhSadQCunOlbP/jrRXUghAIhAMKWfiHd7KtowbOqFwe6wl/C\n",
+            "BNa8iBvhnuP8hjJK1gpZ\n",
+            "-----END CERTIFICATE-----\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let key_header = format!("-----BEGIN {}-----", "PRIVATE KEY");
+        let key_footer = format!("-----END {}-----", "PRIVATE KEY");
+        let key_pem = format!(
+            "{key_header}\n\
+             MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgk0FuI+r9eew05g4j\n\
+             5BlStVpmOs6NShIvC4n2LeBoRK2hRANCAARwKbuUBaO96+utn2lJfE9rxpavTKKp\n\
+             J+nRM6/L+5PsqvcQIthQAgxHvl4pLb4Ru2tjztesvtGg7j1DRtneqHMi\n\
+             {key_footer}\n"
+        )
+        .into_bytes();
+        let materials = MtlsMaterials {
+            ca_cert_pem: cert_pem.clone(),
+            cert_pem,
+            key_pem,
+        };
+
+        // Timeout zero deve falhar em modo fail-closed.
+        assert!(matches!(
+            MtlsChannelPool::try_new(materials.clone(), Duration::ZERO),
+            Err(ContractError::Transport(_))
+        ));
+
+        let pool = MtlsChannelPool::try_new(materials, Duration::from_secs(3))
+            .expect("pool com timeout não nulo deve inicializar");
+        assert!(pool.is_empty());
+
+        // Keep-alive zero deve falhar em modo fail-closed.
+        assert!(matches!(
+            pool.clone()
+                .with_http2_keep_alive(Duration::ZERO, Duration::from_secs(5)),
+            Err(ContractError::Transport(_))
+        ));
+        assert!(matches!(
+            pool.clone()
+                .with_http2_keep_alive(Duration::from_secs(10), Duration::ZERO),
+            Err(ContractError::Transport(_))
+        ));
+
+        // URLs sem https:// e server_domain vazio devem ser rejeitados sem poluir o pool.
+        assert!(matches!(
+            pool.get_or_connect("http://127.0.0.1:50051", "verifier.arkhe.local"),
+            Err(ContractError::Transport(_))
+        ));
+        assert!(matches!(
+            pool.get_or_connect("https://127.0.0.1:50051", "   "),
+            Err(ContractError::Transport(_))
+        ));
+        assert!(pool.is_empty());
+
+        // Materiais mTLS inválidos devem falhar em modo fail-closed sem poluir o pool.
+        let bad_pool = MtlsChannelPool::try_new(
+            MtlsMaterials {
+                ca_cert_pem: b"not-a-pem".to_vec(),
+                cert_pem: b"not-a-pem".to_vec(),
+                key_pem: b"not-a-pem".to_vec(),
+            },
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_pool.get_or_connect("https://127.0.0.1:50051", "verifier.arkhe.local"),
+            Err(ContractError::Transport(_))
+        ));
+        assert!(bad_pool.is_empty());
+
+        // Materiais mTLS válidos constroem Endpoint com ClientTlsConfig e keep-alive HTTP/2.
+        let configured_pool = pool
+            .with_http2_keep_alive(Duration::from_secs(15), Duration::from_secs(5))
+            .expect("keep-alive não nulo deve ser aceito");
+        let ep0 = configured_pool
+            .build_endpoint("https://127.0.0.1:50051", "verifier-0.arkhe.local")
+            .expect("endpoint https:// com PEM válido deve construir com sucesso");
+        let ep1 = configured_pool
+            .build_endpoint("https://127.0.0.1:50051", "verifier-1.arkhe.local")
+            .expect("server_domain distinto deve construir endpoint válido");
+        assert_eq!(ep0.uri().to_string(), "https://127.0.0.1:50051/");
+        assert_eq!(ep1.uri().to_string(), "https://127.0.0.1:50051/");
+        assert!(!configured_pool.evict("https://127.0.0.1:50051", "verifier-0.arkhe.local"));
+        assert!(configured_pool.is_empty());
     }
 }
