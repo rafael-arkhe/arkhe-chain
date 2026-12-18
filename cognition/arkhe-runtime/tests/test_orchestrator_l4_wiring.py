@@ -1180,3 +1180,59 @@ def test_orchestrator_halts_when_in_process_shadow_unbound_or_diverged():
     assert "FAIL_CLOSED" in cycle_diverged.halt_reason
     assert len(body_diverged.apply_calls) == 0
 
+
+def test_broker_and_bridge_wire_kvm_backend_from_env(tmp_path, monkeypatch):
+    from arkhe_runtime import bridge_worker
+    from arkhe_runtime.shadow_evaluator import (
+        SHADOW_BACKEND_ENV,
+        SHADOW_BASE_DISK_ENV,
+        SHADOW_VM_BOOT_SCRIPT_ENV,
+        KvmVirtaxShadowBackend,
+        ShadowBackendError,
+    )
+
+    script_file = tmp_path / "vm-boot.py"
+    disk_file = tmp_path / "base.qcow2"
+    script_file.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    disk_file.write_bytes(b"FAKE_QCOW2")
+
+    monkeypatch.setenv(SHADOW_BACKEND_ENV, "kvm")
+    monkeypatch.setenv(SHADOW_VM_BOOT_SCRIPT_ENV, str(script_file))
+    monkeypatch.setenv(SHADOW_BASE_DISK_ENV, str(disk_file))
+
+    # 1. Orchestrator e broker_service selecionam KvmVirtaxShadowBackend via ambiente
+    cycle = AgenticCognitiveCycle()
+    assert isinstance(cycle.shadow_evaluator.backend, KvmVirtaxShadowBackend)  # type: ignore[attr-defined]
+    assert cycle.shadow_evaluator.backend.config.vm_boot_script == script_file  # type: ignore[attr-defined]
+    assert cycle.shadow_evaluator.backend.config.base_disk == disk_file  # type: ignore[attr-defined]
+
+    broker = bind_service(0)
+    try:
+        assert isinstance(broker.cycle.shadow_evaluator.backend, KvmVirtaxShadowBackend)  # type: ignore[attr-defined]
+        assert broker.cycle.shadow_evaluator.backend.config.base_disk == disk_file  # type: ignore[attr-defined]
+    finally:
+        broker.server_close()
+
+    # 2. bridge_worker propaga o avaliador KVM configurado via ambiente
+    seen_evaluators = []
+    orig_build = bridge_worker.build_shadow_evaluator_from_env
+
+    def _spy_build(*args, **kwargs):
+        ev = orig_build(*args, **kwargs)
+        seen_evaluators.append(ev)
+        return ev
+
+    monkeypatch.setattr(bridge_worker, "build_shadow_evaluator_from_env", _spy_build)
+    resp = handle_request({"op": "propose", "telemetry": NOMINAL})
+    assert resp["l4_gate"]["allowed"] is True
+    assert len(seen_evaluators) == 1
+    assert isinstance(seen_evaluators[0].backend, KvmVirtaxShadowBackend)
+
+    # 3. Disco base inexistente falha fechado na inicialização do broker e do bridge
+    monkeypatch.setenv(SHADOW_BASE_DISK_ENV, str(tmp_path / "missing-disk.qcow2"))
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        bind_service(0)
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        handle_request({"op": "propose", "telemetry": NOMINAL})
+
+
