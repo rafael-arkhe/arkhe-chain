@@ -267,7 +267,8 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         })
     }
 
-    /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` e `HumanQuorumRegistry`
+    /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` (via
+    /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals`
     /// sem redefinir o estado de [`AgentReputationTracker`] (preservando cauções, cortes por
     /// equivocação e prazos probatórios).
     pub fn advance_epoch(
@@ -279,6 +280,7 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             .next_epoch(&HashSet::new(), self.human_registry.threshold())?;
         self.bft.rotate_epoch(byzantine_nodes)?;
         self.human_registry = next_registry;
+        self.admitted_proposals.clear();
         Ok(self.bft.validator_set())
     }
 

@@ -639,8 +639,7 @@ impl BftVote {
         })
     }
 
-    /// Verifies domain binding, validator membership, and strict Ed25519 signature.
-    pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+    fn verify_cbor_signature(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
         validator_set.validate()?;
 
         if self.chain_id != validator_set.chain_id() {
@@ -684,6 +683,22 @@ impl BftVote {
             .map_err(|_| BftError::InvalidSignature {
                 voter_id: self.voter_id.clone(),
             })
+    }
+
+    fn verify_consensus_core_signature(
+        &self,
+        validator_set: &ValidatorSet,
+    ) -> Result<(), BftError> {
+        let core_vs = validator_set.to_consensus_core()?;
+        let core_vote = self.to_consensus_core(validator_set)?;
+        core_vote.verify(&core_vs).map_err(map_consensus_core_error)
+    }
+
+    /// Verifica vínculo de domínio, pertencimento ao conjunto de validadores e ambas as
+    /// assinaturas Ed25519 estritas (CBOR OpenCLAW e `consensus_core_signature` canônica).
+    pub fn verify(&self, validator_set: &ValidatorSet) -> Result<(), BftError> {
+        self.verify_cbor_signature(validator_set)?;
+        self.verify_consensus_core_signature(validator_set)
     }
 }
 
@@ -1370,29 +1385,21 @@ impl BftConsensusSimulator {
         Ok(())
     }
 
-    /// Rotaciona o `ValidatorSet` para `epoch + 1` excluindo validadores encarcerados ou
-    /// penalizados por equivocação, preservando intacto o `AgentReputationTracker` (cauções,
-    /// cortes por equivocação e prazos probatórios).
+    /// Rotaciona o `ValidatorSet` para `epoch + 1` delegando diretamente a
+    /// [`Self::next_epoch_validator_set`], limpando votos, certificados, jails,
+    /// provas de equivocação e `admitted_proposals`, enquanto preserva intacto o
+    /// `AgentReputationTracker` (cauções, cortes por equivocação e prazos probatórios).
     pub(crate) fn rotate_epoch(
         &mut self,
         byzantine_nodes: usize,
     ) -> Result<&ValidatorSet, BftError> {
-        let mut excluded = self.jailed_validators.clone();
-        for (voter_id, pubkey) in self.validator_set.validators() {
-            if self
-                .reputation
-                .get(pubkey)
-                .is_some_and(|rep| rep.equivocation_slashes() > 0)
-            {
-                excluded.insert(voter_id.clone());
-            }
-        }
-        let next_set = self.validator_set.next_epoch(&excluded, byzantine_nodes)?;
+        let next_set = self.next_epoch_validator_set(byzantine_nodes)?;
         self.validator_set = next_set;
         self.votes.clear();
         self.certificates.clear();
         self.jailed_validators.clear();
         self.equivocation_proofs.clear();
+        self.admitted_proposals.clear();
         Ok(&self.validator_set)
     }
 
@@ -1487,12 +1494,24 @@ impl BftConsensusSimulator {
             .admitted_proposals
             .get(proposal_id)
             .ok_or(BftError::ProposalNotAdmitted(*proposal_id))?;
-        if self.evaluate_proposal(proposal_id, round) != BftRoundState::FinalizedCommit {
+        let cert = self.certificates.get(&(*proposal_id, round)).ok_or(
+            BftError::ProposalNotCommitted {
+                proposal_id: *proposal_id,
+                round,
+            },
+        )?;
+        if cert.verdict() != BftRoundState::FinalizedCommit {
             return Err(BftError::ProposalNotCommitted {
                 proposal_id: *proposal_id,
                 round,
             });
         }
+        cert.verify_with_reputation(
+            &self.validator_set,
+            &self.reputation,
+            &self.jailed_validators,
+            self.min_reputation_bps,
+        )?;
 
         if admitted.scope.requires_human_quorum() {
             let permit = execution_permit.ok_or(BftError::HumanQuorumRequired {
@@ -1673,12 +1692,17 @@ impl BftConsensusSimulator {
         self.jailed_validators.contains(voter_id)
     }
 
-    /// Produces a rotated `ValidatorSet` for `epoch + 1`, excluding all jailed,
-    /// slashed, and below-threshold reputation validators.
+    /// Produz o `ValidatorSet` rotacionado para `epoch + 1`, excluindo validadores
+    /// encarcerados, penalizados por equivocação ou inelegíveis na próxima época.
     pub fn next_epoch_validator_set(
         &self,
         byzantine_nodes: usize,
     ) -> Result<ValidatorSet, BftError> {
+        let next_epoch = self
+            .validator_set
+            .epoch()
+            .checked_add(1)
+            .ok_or(BftError::EpochOverflow)?;
         let mut excluded = self.jailed_validators.clone();
         for (voter_id, pubkey) in self.validator_set.validators() {
             let is_slashed = self
@@ -1688,7 +1712,7 @@ impl BftConsensusSimulator {
             if is_slashed
                 || !self.reputation.is_eligible_at_epoch(
                     pubkey,
-                    self.validator_set.epoch(),
+                    next_epoch,
                     self.min_reputation_bps,
                 )
             {
@@ -1719,25 +1743,70 @@ impl BftConsensusSimulator {
         })
     }
 
-    /// Verifies and applies external slashing evidence, permanently jailing the offending
-    /// validator for the current epoch across all rounds and proposals and slashing its reputation.
-    ///
-    /// Already-sealed `QuorumCertificate`s remain immutable.
+    /// Verifica e aplica evidência externa de equivocação, encarcerando permanentemente o
+    /// validador infrator na época atual, aplicando slashing na reputação e invalidando
+    /// imediatamente qualquer certificado em cache cujo subconjunto remanescente caia abaixo
+    /// de `2f + 1`.
     pub fn apply_equivocation_proof(&mut self, proof: EquivocationProof) -> Result<(), BftError> {
         proof.verify(&self.validator_set)?;
         self.jail_validator(proof);
         Ok(())
     }
 
-    fn jail_validator(&mut self, proof: EquivocationProof) {
-        let voter_id = proof.voter_id.clone();
-        if self.jailed_validators.insert(voter_id.clone()) {
-            self.votes.retain(|(_, _, vid), _| vid != &voter_id);
-            if let Some(pubkey) = self.validator_set.pubkey_bytes(&voter_id) {
+    fn invalidate_certificates_for_punished_validator(&mut self, voter_id: &str) {
+        let min_bft_quorum = self
+            .validator_set
+            .byzantine_nodes()
+            .saturating_mul(2)
+            .saturating_add(1);
+        let jailed = &self.jailed_validators;
+        let reputation = &self.reputation;
+        let validator_set = &self.validator_set;
+        let min_reputation_bps = self.min_reputation_bps;
+        self.certificates.retain(|_, cert| {
+            let depends_on_punished = cert.votes.iter().any(|v| v.voter_id == voter_id);
+            if !depends_on_punished {
+                return true;
+            }
+            let remaining_eligible = cert
+                .votes
+                .iter()
+                .filter(|v| {
+                    !jailed.contains(&v.voter_id)
+                        && validator_set.pubkey_bytes(&v.voter_id).is_some_and(|pk| {
+                            reputation
+                                .get(&pk)
+                                .is_some_and(|rep| rep.equivocation_slashes() == 0)
+                                && reputation.is_eligible_at_epoch(
+                                    &pk,
+                                    validator_set.epoch(),
+                                    min_reputation_bps,
+                                )
+                        })
+                })
+                .count();
+            remaining_eligible >= min_bft_quorum
+        });
+    }
+
+    fn punish_validator(&mut self, voter_id: &str) -> bool {
+        if self.jailed_validators.insert(voter_id.to_string()) {
+            self.votes.retain(|(_, _, vid), _| vid != voter_id);
+            if let Some(pubkey) = self.validator_set.pubkey_bytes(voter_id) {
                 if let Some(rep) = self.reputation.get_mut(&pubkey) {
                     rep.slash_equivocation();
                 }
             }
+            self.invalidate_certificates_for_punished_validator(voter_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn jail_validator(&mut self, proof: EquivocationProof) {
+        let voter_id = proof.voter_id.clone();
+        if self.punish_validator(&voter_id) {
             self.equivocation_proofs.insert(voter_id, proof);
         }
     }
@@ -1751,7 +1820,11 @@ impl BftConsensusSimulator {
             return Err(BftError::ProposalNotAdmitted(vote.proposal_id));
         }
 
-        vote.verify(&self.validator_set)?;
+        vote.verify_cbor_signature(&self.validator_set)?;
+        if let Err(err) = vote.verify_consensus_core_signature(&self.validator_set) {
+            self.punish_validator(&vote.voter_id);
+            return Err(err);
+        }
 
         if self.jailed_validators.contains(&vote.voter_id) {
             return Err(BftError::ValidatorJailed {
