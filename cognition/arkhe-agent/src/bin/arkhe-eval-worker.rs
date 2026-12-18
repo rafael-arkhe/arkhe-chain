@@ -1099,7 +1099,9 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             )
             .map_err(|e| e.to_string())?;
 
-            let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+            let report_payload_bytes = report
+                .to_canonical_attestation_bytes()
+                .map_err(|e| e.to_string())?;
             let report_sig = case["report_signature_hex"]
                 .as_str()
                 .and_then(decode_hex)
