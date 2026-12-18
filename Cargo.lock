@@ -1136,6 +1136,7 @@ name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-crypto",

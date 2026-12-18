@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arkhe-cognition-bridge = { path = "../../../../cognition/arkhe-cognition-bridge" }
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
 arkhe-kernel-core = { package = "arkhe-core", path = "../../../../kernel/arkhe-core" }
 arkhe-crypto.workspace = true

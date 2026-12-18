@@ -9,6 +9,7 @@
 use crate::receipt::{AfirReceipt, ReceiptError};
 use crate::signer::AfirSigner;
 use crate::verifier::{AfirVerifier, VerificationError};
+use arkhe_cognition_bridge::{AcalProvenance, AcalTauLabel};
 use arkhe_core::Digest32;
 use arkhe_crypto::MlDsa65PublicKey;
 use arkhe_kernel_core::agi_params_digest::{COMPILED_AGI_ABI_VERSION, COMPILED_AGI_PARAMS_DIGEST};
@@ -159,5 +160,97 @@ impl AfirVerifier {
             return Err(InvariantReceiptError::BindingMismatch);
         }
         Ok(())
+    }
+}
+
+/// Domínio canônico BLAKE3 que vincula `worker_record_digest` e [`AcalEvidenceBinding`]
+/// ao `inference_root` assinado pelo recibo AFiR ML-DSA-65.
+pub const AFIR_ACAL_ROOT_DOMAIN: &[u8] = b"AFIR:ACAL:ROOT:v1\0";
+
+/// Erros fail-closed na emissão ou verificação de recibos AFiR vinculados a evidências ACAL.
+#[derive(thiserror::Error, Debug)]
+pub enum AcalReceiptError {
+    #[error("FAIL_CLOSED: erro ao enquadrar recibo AFiR: {0}")]
+    Receipt(#[from] ReceiptError),
+    #[error("FAIL_CLOSED: falha na verificação criptográfica AFiR: {0}")]
+    Verification(#[from] VerificationError),
+    #[error("FAIL_CLOSED: acal_digest zerado no vínculo ACAL")]
+    ZeroAcalDigest,
+    #[error("FAIL_CLOSED: mmr_leaf_hash zerado no vínculo ACAL")]
+    ZeroMmrLeafHash,
+    #[error("FAIL_CLOSED: proveniência/τ ACAL inválida: {0}")]
+    InvalidProvenanceTau(String),
+    #[error("FAIL_CLOSED: tau_label CONFIRMADO exige tee_quote_digest de 32 bytes não-zero")]
+    MissingOrZeroTeeQuoteDigest,
+    #[error(
+        "FAIL_CLOSED: tee_quote_digest não corresponde ao attestation_digest em AcalProvenance::HardwareAttested"
+    )]
+    AttestationQuoteMismatch,
+    #[error("FAIL_CLOSED: inference_root do recibo AFiR não corresponde ao binding ACAL")]
+    BindingMismatch,
+}
+
+/// Vínculo criptográfico entre uma execução ACAL, seu rótulo epistêmico `τ`,
+/// sua proveniência, a folha canônica do `WormGraph` MMR e eventual quote TEE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalEvidenceBinding {
+    pub acal_digest: [u8; 32],
+    pub tau_label: AcalTauLabel,
+    pub provenance: AcalProvenance,
+    pub mmr_leaf_hash: [u8; 32],
+    pub tee_quote_digest: Option<[u8; 32]>,
+}
+
+/// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a um
+/// [`AcalEvidenceBinding`] e ao digest canônico do [`WorkerExecutionRecord`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalBoundAfirReceipt {
+    pub receipt: AfirReceipt,
+    pub worker_record_digest: [u8; 32],
+    pub acal_binding: AcalEvidenceBinding,
+}
+
+/// Valida fail-closed um [`AcalEvidenceBinding`] antes de emitir ou aceitar um recibo AFiR.
+pub fn validate_acal_evidence_binding(
+    _binding: &AcalEvidenceBinding,
+) -> Result<(), AcalReceiptError> {
+    todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+}
+
+/// Calcula o `inference_root` canônico (domínio `AFIR:ACAL:ROOT:v1\0`) que vincula
+/// `worker_record_digest` e [`AcalEvidenceBinding`] no payload assinado por ML-DSA-65.
+pub fn compute_acal_inference_root(
+    _worker_record_digest: &[u8; 32],
+    _binding: &AcalEvidenceBinding,
+) -> Digest32 {
+    todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+}
+
+impl AfirSigner {
+    /// Emite um recibo AFiR ML-DSA-65 vinculado ao [`WorkerExecutionRecord`] e ao
+    /// [`AcalEvidenceBinding`], falhando fechado se o binding violar disciplina `τ` ou TEE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_acal_bound_receipt(
+        &self,
+        _session_id: &str,
+        _sequence_number: u64,
+        _timestamp: u64,
+        _nonce: [u8; 16],
+        _model_weights_cid: &str,
+        _worker_record: &WorkerExecutionRecord,
+        _acal_binding: &AcalEvidenceBinding,
+    ) -> Result<AcalBoundAfirReceipt, AcalReceiptError> {
+        todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+    }
+}
+
+impl AfirVerifier {
+    /// Verifica offline a assinatura ML-DSA-65 do recibo AFiR, a validade fail-closed do
+    /// [`AcalEvidenceBinding`] e a correspondência exata do `inference_root`.
+    pub fn verify_acal_bound_receipt(
+        _bound: &AcalBoundAfirReceipt,
+        _trusted_keys: &[MlDsa65PublicKey],
+    ) -> Result<(), AcalReceiptError> {
+        todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
     }
 }

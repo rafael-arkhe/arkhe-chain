@@ -1026,11 +1026,12 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     assert!(matches!(noise_err, AcalSchemaError::MalformedField(_)));
     assert_eq!(service.snapshot(), initial_snapshot);
 
-    // 5. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + `CONFIRMADO`).
+    // 5. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest de 32 bytes + `CONFIRMADO`).
     let attested_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
-            attestation_digest: "sha256:9f86d081884c7d659a2feaa0c55ad015".into(),
+            attestation_digest:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         },
         AcalTauLabel::Confirmado,
     );
