@@ -530,6 +530,7 @@ describe('Melodic Lab Accessibility', () => {
       assertNoSkippedHeadingLevels(appEl);
 
       // Cases tab panel: h2 section heading and h3 preset cards (zero h4)
+      await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
       appFixture.componentInstance.selectTab('cases');
       appFixture.detectChanges();
       const casesPanel = appEl.querySelector<HTMLElement>('#melodic-tabpanel-cases');

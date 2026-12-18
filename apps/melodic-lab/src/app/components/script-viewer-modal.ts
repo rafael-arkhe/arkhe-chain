@@ -54,6 +54,7 @@ interface KeyFunctionChip {
         <div class="flex items-center space-x-2">
           <button
             type="button"
+            data-testid="copy-script-button"
             [disabled]="!scriptLoaded()"
             (click)="copyCode()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
@@ -91,7 +92,7 @@ interface KeyFunctionChip {
       </div>
 
       <!-- Screen reader DOM-inspectable status mirror (announcements delegated to ArkheLiveAnnouncerService) -->
-      <div role="status" aria-live="off" class="sr-only">{{ statusMessage() }}</div>
+      <div role="status" aria-live="off" class="sr-only" data-testid="script-viewer-status">{{ statusMessage() }}</div>
 
       @if (copyError(); as copyErr) {
         <div
