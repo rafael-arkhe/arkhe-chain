@@ -37,7 +37,23 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             ),
             {t.key for t in covered},
         )
-        self.assertEqual(len(allowlisted), 11)
+        self.assertEqual(len(allowlisted), 10)
+        self.assertIn(
+            (
+                "arkhe-spdx-prover",
+                "lib",
+                "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+            ),
+            {t.key for t in allowlisted},
+        )
+        self.assertNotIn(
+            (
+                "arkhe-verify-core",
+                "lib",
+                "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+            ),
+            gate.ALLOWLIST,
+        )
         self.assertEqual(
             {t.function for t in allowlisted},
             {
@@ -71,7 +87,7 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
                 workflow_path=tmp_workflow
             )
             self.assertEqual(stale, [])
-            self.assertEqual(len(allowlisted), 11)
+            self.assertEqual(len(allowlisted), 10)
             self.assertGreaterEqual(len(covered), 41)
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
@@ -126,6 +142,51 @@ class CheckCiIgnoredTestsSuite(unittest.TestCase):
             self.assertEqual(
                 [(t.package, t.target, t.function) for t in uncovered],
                 [("arkhe-cloud-test", "rls", "cloud_rls_test")],
+            )
+
+    def test_discovers_ignored_tests_in_prover_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            prover_root = root / "prover"
+            prover_root.mkdir()
+            (prover_root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["../verification/crates/arkhe-spdx-prover"]\n',
+                encoding="utf-8",
+            )
+            crate_dir = root / "verification" / "crates" / "arkhe-spdx-prover"
+            (crate_dir / "src").mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "arkhe-spdx-prover"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (crate_dir / "src" / "lib.rs").write_text(
+                '#[test]\n#[ignore = "compute-intensive"]\n'
+                "fn zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom() {}\n",
+                encoding="utf-8",
+            )
+            workflow = root / "ci.yml"
+            workflow.write_text("jobs:\n  test:\n    steps: []\n", encoding="utf-8")
+
+            _, _, uncovered, _ = gate.evaluate_inventory(
+                repo_root=root,
+                workflow_path=workflow,
+                crates=None,
+                allowlist={},
+            )
+            self.assertEqual(
+                [(t.package, t.target, t.function) for t in uncovered],
+                [
+                    (
+                        "arkhe-spdx-prover",
+                        "lib",
+                        "zk_spdx_proving_and_verification_succeeds_without_disclosing_sbom",
+                    )
+                ],
+            )
+            self.assertEqual(
+                uncovered[0].rel_path,
+                "verification/crates/arkhe-spdx-prover/src/lib.rs",
             )
 
     def test_dynamically_discovers_unmapped_ignored_test_from_workspace_cargo_toml(self):
