@@ -800,7 +800,11 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
         canonical_effect_digest,
     )
 
-    metrics = {"cpu_usage": 30.0, "network_latency": 20.0}
+    metrics = {
+        "cpu_usage": float(NOMINAL["cpu_usage"]),
+        "network_latency": float(NOMINAL["network_latency"]),
+        "memory_usage": float(NOMINAL["memory_usage"]),
+    }
     digest = canonical_effect_digest(
         action="THROTTLE_INGRESS",
         modified_targets=("body.telemetry",),
@@ -817,18 +821,49 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
     req = ShadowActionRequest(
         action="THROTTLE_INGRESS",
         goal="STABILIZE",
-        anchor="NOMINAL",
+        anchor="NOMINAL_ACTIVE",
         step_index=1,
         telemetry=dict(NOMINAL),
         expected_effect=expected,
     )
 
-    # 1. Backend in-process converge de forma determinística em < 10 ms
-    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend())
+    # 0. Backend in-process sem simulador vinculado falha fechado (FAIL_CLOSED)
+    unbound_eval = DeterministicShadowEvaluator(InProcessShadowBackend())
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        unbound_eval.evaluate(req)
+
+    # 1. Backend in-process com simulador determinístico converge em < 10 ms
+    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend.deterministic())
     verdict = evaluator.evaluate(req)
     assert verdict.is_converged is True
     assert verdict.elapsed_ms < 10.0
     assert len(verdict.shadow_eval_digest) == 64
+
+    # 1b. Ação Tier 3 em âncora não crítica diverge sem ecoar expected_effect
+    tier3_digest = canonical_effect_digest(
+        action="TRIGGER_AGRESSIVE_PURGE",
+        modified_targets=("body.telemetry",),
+        safety_invariants_ok=True,
+        metrics=metrics,
+    )
+    tier3_req = ShadowActionRequest(
+        action="TRIGGER_AGRESSIVE_PURGE",
+        goal="STABILIZE",
+        anchor="NOMINAL_ACTIVE",
+        step_index=2,
+        telemetry=dict(NOMINAL),
+        expected_effect=ShadowEffectSnapshot(
+            action="TRIGGER_AGRESSIVE_PURGE",
+            digest=tier3_digest,
+            modified_targets=("body.telemetry",),
+            safety_invariants_ok=True,
+            metrics=metrics,
+        ),
+    )
+    v_tier3 = evaluator.evaluate(tier3_req)
+    assert v_tier3.is_converged is False
+    assert v_tier3.divergence is not None
+    assert any("tier3_anchor_precondition_violated" in v for v in v_tier3.divergence.violated_invariants)
 
     # 2. Alvo inesperado gera Diverged estruturado
     unexpected_target_eval = DeterministicShadowEvaluator(
