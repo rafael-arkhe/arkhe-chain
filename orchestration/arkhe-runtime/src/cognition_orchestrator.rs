@@ -8,6 +8,7 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
+    acal_monitor::AcalMonitor,
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
     http_error::{resolve_locale, HttpApiError},
@@ -556,6 +557,7 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+    acal_monitor: Option<Arc<dyn AcalMonitor>>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -580,6 +582,7 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
+            acal_monitor: None,
         }
     }
 
@@ -594,6 +597,18 @@ where
     ) -> Self {
         self.calibration = Some(provider);
         self
+    }
+
+    /// Conecta o serviço observacional [`AcalMonitor`] compartilhado sem conceder
+    /// autoridade de autorização fora do `ContainmentGate`.
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = Some(monitor);
+        self
+    }
+
+    /// Retorna o monitor ACAL observacional acoplado, se configurado.
+    pub fn acal_monitor(&self) -> Option<&Arc<dyn AcalMonitor>> {
+        self.acal_monitor.as_ref()
     }
 
     fn enforce_containment(

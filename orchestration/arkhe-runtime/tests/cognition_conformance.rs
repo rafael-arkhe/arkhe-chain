@@ -1053,7 +1053,9 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
         AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
         ACAL_IPC_SCHEMA_VERSION,
     };
-    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService, AcalMonitorSnapshot};
+    use arkhe_runtime::acal_monitor::{
+        AcalMonitor, AcalMonitorService, AcalMonitorSnapshot, AcalRouteObservation,
+    };
 
     let sample = AcalTelemetryIpc {
         schema_version: ACAL_IPC_SCHEMA_VERSION.into(),
@@ -1157,6 +1159,18 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
             telemetry: &AcalTelemetryIpc,
         ) -> Result<arkhe_cognition_bridge::AcalBridgeIngestReport, AcalSchemaError> {
             self.inner.ingest_acal_telemetry(telemetry)
+        }
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: Digest32,
+            confidence_bps: Option<u16>,
+        ) -> AcalRouteObservation {
+            let mut obs =
+                self.inner
+                    .observe_cognitive_route_step(route, record_digest, confidence_bps);
+            obs.tau_label = "HIPÓTESE".into();
+            obs
         }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             self.inner.snapshot()
