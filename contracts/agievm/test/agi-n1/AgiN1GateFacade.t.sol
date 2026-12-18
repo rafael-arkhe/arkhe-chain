@@ -91,6 +91,10 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function consumeActionBudget(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("safety-plane-unavailable");
+    }
+
     function recordSignedSafetyVeto(bytes32, bytes32, bytes calldata, bytes calldata, bytes32)
         external
         pure

@@ -631,6 +631,15 @@ contract ActionGate {
             return _rejected(ReasonCodes.REJECTED_INDETERMINATE);
         }
 
+        // 5b. Consumo pós-autenticação do orçamento de ações no SafetyPlane
+        {
+            (bool budgetAllowed, bytes32 budgetReason) =
+                safetyPlane.consumeActionBudget(proposalHash, modelId, signerKey);
+            if (!budgetAllowed) {
+                return _rejected(budgetReason);
+            }
+        }
+
         // 6. Registro do nonce monotônico e ancoragem no WormGraphReceiptAnchor canônico
         lastNonce[signerKey] = nonce;
 
@@ -762,6 +771,15 @@ contract ActionGate {
             _verifyHighValueProof(req, messageHash, hasProofEnvelope, hasDualFactor);
         if (!hvOk) {
             return _rejected(hvReason);
+        }
+
+        // 6b. Consumo pós-autenticação do orçamento de ações no SafetyPlane
+        {
+            (bool budgetAllowed, bytes32 budgetReason) =
+                safetyPlane.consumeActionBudget(req.proposalHash, req.modelId, signerKey);
+            if (!budgetAllowed) {
+                return _rejected(budgetReason);
+            }
         }
 
         // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes)
