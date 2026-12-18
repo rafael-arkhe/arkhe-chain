@@ -27,10 +27,53 @@ from typing import Any
 from urllib import request as urllib_request
 
 import numpy as np
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 FIXED_SCALE: int = 1_000_000
+ACAL_MIN_SEEDS: int = 20
+ACAL_MAX_P_VALUE_FP: int = 50_000
+ACAL_ABLATION_DOMAIN_TAG = b"ARKHE_ACAL_ABLATION_EVIDENCE_V1"
+ACAL_SUPPORTED_LESION_TARGETS: frozenset[str] = frozenset(
+    {"lesion_metacognition", "lesion_broadcast"}
+)
+_ZERO_BYTES32 = b"\x00" * 32
+
+_KECCAK_RC: tuple[int, ...] = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+_KECCAK_ROT: tuple[tuple[int, ...], ...] = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
 
 WEIGHTS_HASH_DOMAIN = b"arkhe:fp-weights:v1"
 SCOPE_HASH_DOMAIN = b"arkhe:stylus-gate:scope:v1"
@@ -74,7 +117,60 @@ STATUS_CODE_NAMES: dict[int, str] = {
     9: "REJECTED_BUDGET_EXHAUSTED",
     10: "REJECTED_CATASTROPHIC_FORGETTING_RISK",
     11: "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+    12: "REJECTED_MISSING_ABLATION_EVIDENCE",
+    13: "REJECTED_ABLATION_NOT_SIGNIFICANT",
 }
+
+
+def _rotl64(val: int, shift: int) -> int:
+    return ((val << shift) & _MASK64) | (val >> (64 - shift))
+
+
+def _keccak_f1600(state: list[int]) -> None:
+    for rc in _KECCAK_RC:
+        c = [
+            state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+            for x in range(5)
+        ]
+        d = [c[(x - 1) % 5] ^ _rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+        for i in range(25):
+            state[i] ^= d[i % 5]
+        b = [0] * 25
+        for x in range(5):
+            for y in range(5):
+                b[y + 5 * ((2 * x + 3 * y) % 5)] = _rotl64(state[x + 5 * y], _KECCAK_ROT[x][y])
+        for x in range(5):
+            for y in range(5):
+                state[x + 5 * y] = b[x + 5 * y] ^ (
+                    (~b[((x + 1) % 5) + 5 * y] & _MASK64) & b[((x + 2) % 5) + 5 * y]
+                )
+        state[0] ^= rc
+
+
+def _keccak256(data: bytes) -> bytes:
+    """Calcula Keccak-256 padrão Ethereum/Solidity em Python puro (sem dependências externas)."""
+    rate = 136
+    padded = bytearray(data)
+    padded.append(0x01)
+    while len(padded) % rate != 0:
+        padded.append(0x00)
+    padded[-1] |= 0x80
+    state = [0] * 25
+    for offset in range(0, len(padded), rate):
+        block = padded[offset : offset + rate]
+        for i in range(rate // 8):
+            state[i] ^= int.from_bytes(block[i * 8 : (i + 1) * 8], "little")
+        _keccak_f1600(state)
+    out = bytearray()
+    for i in range(4):
+        out.extend(state[i].to_bytes(8, "little"))
+    return bytes(out)
+
+
+def _abi_encode_int256(value: int) -> bytes:
+    if value < -(1 << 255) or value >= (1 << 255):
+        raise ValueError(f"Valor int256 fora da faixa: {value}")
+    return int(value).to_bytes(32, "big", signed=True)
 
 
 def _compact_hash32(*chunks: bytes) -> bytes:
@@ -383,6 +479,224 @@ class StylusResponseIntegrityError(ValueError):
     """Erro fail-closed quando a resposta do coprocessador Stylus viola invariantes de integridade."""
 
 
+class AcalAblationRejectedError(ValueError):
+    """Erro fail-closed quando o recibo de ablação ACAL está ausente ou não separa estatisticamente."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(f"{reason_code}: {message}")
+        self.reason_code = reason_code
+
+
+@dataclass(frozen=True)
+class AcalAblationEvidence:
+    """Espelho canônico em ponto fixo (escala 1e6) de `IAcalAblationAttestor.AblationEvidence`.
+
+    Disciplina epistêmica (tau): registra exclusivamente degradação funcional observada
+    entre execução acoplada (`baseline`) e lesionada (`lesion_metacognition` ou `lesion_broadcast`).
+    """
+
+    benchmark_id: bytes
+    baseline_anchor: bytes
+    lesioned_anchor: bytes
+    seed_count: int
+    p_value_fp: int
+    effect_size_fp: int
+    lesion_degraded: bool
+
+
+@dataclass(frozen=True)
+class SignedAcalAblationReceipt:
+    """Recibo assinado em Ed25519 de evidência pareada de ablação ACAL para promoção de modelo."""
+
+    evidence: AcalAblationEvidence
+    ablation_digest: bytes
+    signature: bytes
+    signer_pubkey: bytes
+    lesion_target: str
+
+
+def compute_ablation_digest(evidence: AcalAblationEvidence) -> bytes:
+    """Reproduz exatamente `MetacognitiveGate.computeAblationDigest(AblationEvidence)` em Solidity."""
+    for name, raw in (
+        ("benchmark_id", evidence.benchmark_id),
+        ("baseline_anchor", evidence.baseline_anchor),
+        ("lesioned_anchor", evidence.lesioned_anchor),
+    ):
+        if len(raw) != 32:
+            raise ValueError(f"{name} deve ter exatamente 32 bytes, recebido {len(raw)}")
+    if not (0 <= evidence.seed_count <= 0xFFFF):
+        raise ValueError(f"seed_count fora da faixa uint16: {evidence.seed_count}")
+    if not (0 <= evidence.p_value_fp <= 0xFFFF_FFFF):
+        raise ValueError(f"p_value_fp fora da faixa uint32: {evidence.p_value_fp}")
+    if not (-(1 << 31) <= evidence.effect_size_fp < (1 << 31)):
+        raise ValueError(f"effect_size_fp fora da faixa int32: {evidence.effect_size_fp}")
+
+    domain_hash = _keccak256(ACAL_ABLATION_DOMAIN_TAG)
+    encoded = b"".join(
+        [
+            domain_hash,
+            evidence.benchmark_id,
+            evidence.baseline_anchor,
+            evidence.lesioned_anchor,
+            _abi_encode_uint256(int(evidence.seed_count)),
+            _abi_encode_uint256(int(evidence.p_value_fp)),
+            _abi_encode_int256(int(evidence.effect_size_fp)),
+            _abi_encode_uint256(1 if evidence.lesion_degraded else 0),
+        ]
+    )
+    return _keccak256(encoded)
+
+
+def build_signed_ablation_receipt_from_eval_report(
+    report: Mapping[str, Any],
+    signing_key: bytes | Ed25519PrivateKey,
+    *,
+    baseline_anchor: bytes | None = None,
+    lesioned_anchor: bytes | None = None,
+) -> SignedAcalAblationReceipt:
+    """Constrói e assina um `SignedAcalAblationReceipt` a partir de `AcalCaseReport` (`arkhe-eval-worker.rs`)."""
+    priv = _load_ed25519_private_key(signing_key)
+    pubkey = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    case_id = str(report.get("case_id", "")).strip()
+    if not case_id:
+        raise AcalAblationRejectedError(
+            "REJECTED_MISSING_ABLATION_EVIDENCE",
+            "Relatório ACAL sem `case_id` válido",
+        )
+    lesion_target = str(report.get("lesion_target", "")).strip()
+    seed_count = int(report.get("seed_count", 0))
+
+    raw_p = report.get("p_value_upper_bound")
+    if raw_p is None or not math.isfinite(float(raw_p)):
+        p_value_fp = FIXED_SCALE
+    else:
+        p_value_fp = min(FIXED_SCALE, max(0, quantize_scalar_fp(float(raw_p))))
+
+    coupled_mean = report.get("coupled_mean")
+    lesioned_mean = report.get("lesioned_mean")
+    if (
+        coupled_mean is None
+        or lesioned_mean is None
+        or not math.isfinite(float(coupled_mean))
+        or not math.isfinite(float(lesioned_mean))
+    ):
+        effect_size_fp = 0
+        functional_degradation = False
+    else:
+        c_val = float(coupled_mean)
+        l_val = float(lesioned_mean)
+        if lesion_target == "lesion_metacognition":
+            # Sob `lesion_metacognition`, o ruído efetivo aumenta (`lesioned_mean > coupled_mean`).
+            diff = l_val - c_val
+            effect_size_fp = quantize_scalar_fp(diff)
+            functional_degradation = diff > 0.0
+        elif lesion_target == "lesion_broadcast":
+            # Sob `lesion_broadcast`, a confiança calibrada cai (`coupled_mean > lesioned_mean`).
+            diff = c_val - l_val
+            effect_size_fp = quantize_scalar_fp(diff)
+            functional_degradation = diff > 0.0
+        else:
+            effect_size_fp = quantize_scalar_fp(c_val - l_val)
+            functional_degradation = False
+
+    fail_closed_triggered = bool(report.get("fail_closed_triggered", True))
+    passed = bool(report.get("passed", False))
+    lesion_degraded = (
+        lesion_target in ACAL_SUPPORTED_LESION_TARGETS
+        and functional_degradation
+        and not fail_closed_triggered
+        and passed
+    )
+
+    benchmark_id = _keccak256(case_id.encode("utf-8"))
+    b_anchor = (
+        baseline_anchor
+        if baseline_anchor is not None
+        else _keccak256(f"acal:baseline:{case_id}:{coupled_mean!r}:{seed_count}".encode())
+    )
+    l_anchor = (
+        lesioned_anchor
+        if lesioned_anchor is not None
+        else _keccak256(
+            f"acal:lesioned:{case_id}:{lesion_target}:{lesioned_mean!r}:{seed_count}".encode()
+        )
+    )
+
+    evidence = AcalAblationEvidence(
+        benchmark_id=benchmark_id,
+        baseline_anchor=b_anchor,
+        lesioned_anchor=l_anchor,
+        seed_count=seed_count,
+        p_value_fp=p_value_fp,
+        effect_size_fp=effect_size_fp,
+        lesion_degraded=lesion_degraded,
+    )
+    digest = compute_ablation_digest(evidence)
+    signature = priv.sign(digest)
+    return SignedAcalAblationReceipt(
+        evidence=evidence,
+        ablation_digest=digest,
+        signature=signature,
+        signer_pubkey=pubkey,
+        lesion_target=lesion_target,
+    )
+
+
+def verify_ablation_receipt(
+    receipt: SignedAcalAblationReceipt | None,
+    *,
+    authorized_pubkeys: Sequence[bytes] | None = None,
+) -> tuple[bool, str]:
+    """Valida em modo fail-closed um `SignedAcalAblationReceipt` em paridade com `MetacognitiveGate.sol`."""
+    if receipt is None:
+        return False, "REJECTED_MISSING_ABLATION_EVIDENCE"
+
+    ev = receipt.evidence
+    if (
+        len(ev.benchmark_id) != 32
+        or ev.benchmark_id == _ZERO_BYTES32
+        or len(ev.baseline_anchor) != 32
+        or ev.baseline_anchor == _ZERO_BYTES32
+        or len(ev.lesioned_anchor) != 32
+        or ev.lesioned_anchor == _ZERO_BYTES32
+        or len(receipt.ablation_digest) != 32
+        or receipt.ablation_digest == _ZERO_BYTES32
+        or len(receipt.signature) == 0
+        or len(receipt.signer_pubkey) == 0
+    ):
+        return False, "REJECTED_MISSING_ABLATION_EVIDENCE"
+
+    expected_digest = compute_ablation_digest(ev)
+    if receipt.ablation_digest != expected_digest:
+        return False, "REJECTED_MISSING_ABLATION_EVIDENCE"
+
+    if len(receipt.signer_pubkey) != 32:
+        return False, "REJECTED_UNAUTHORIZED_SIGNER"
+    if authorized_pubkeys is not None and receipt.signer_pubkey not in authorized_pubkeys:
+        return False, "REJECTED_UNAUTHORIZED_SIGNER"
+    if len(receipt.signature) != 64:
+        return False, "REJECTED_INVALID_SIGNATURE"
+
+    try:
+        Ed25519PublicKey.from_public_bytes(receipt.signer_pubkey).verify(
+            receipt.signature, receipt.ablation_digest
+        )
+    except (InvalidSignature, ValueError):
+        return False, "REJECTED_INVALID_SIGNATURE"
+
+    if (
+        ev.seed_count < ACAL_MIN_SEEDS
+        or ev.p_value_fp >= ACAL_MAX_P_VALUE_FP
+        or not ev.lesion_degraded
+        or ev.baseline_anchor == ev.lesioned_anchor
+        or ev.effect_size_fp == 0
+    ):
+        return False, "REJECTED_ABLATION_NOT_SIGNIFICANT"
+
+    return True, "AUTHORIZED_FOR_INTEGRATION"
+
+
 def validate_stylus_submission_result(
     payload: StylusTransitionPayload,
     result: StylusSubmissionResult,
@@ -624,6 +938,30 @@ class StylusGateClient:
         current_cumulative_delta_fp: int = 0,
     ) -> StylusSubmissionResult:
         """Alias compatível para `verify_transition_invariants` no coprocessador stateless."""
+        return self.verify_transition_invariants(
+            payload,
+            policy_fp=policy_fp,
+            current_cumulative_delta_fp=current_cumulative_delta_fp,
+        )
+
+    def verify_promotion_with_ablation(
+        self,
+        payload: StylusTransitionPayload,
+        ablation_receipt: SignedAcalAblationReceipt | None,
+        *,
+        authorized_pubkeys: Sequence[bytes] | None = None,
+        policy_fp: Sequence[int] | None = None,
+        current_cumulative_delta_fp: int = 0,
+    ) -> StylusSubmissionResult:
+        """Valida em modo fail-closed o recibo assinado de ablação ACAL antes de autorizar promoção."""
+        valid, reason = verify_ablation_receipt(
+            ablation_receipt, authorized_pubkeys=authorized_pubkeys
+        )
+        if not valid:
+            raise AcalAblationRejectedError(
+                reason,
+                "Promoção bloqueada fail-closed: recibo de ablação pareada ACAL inválido ou não significativo",
+            )
         return self.verify_transition_invariants(
             payload,
             policy_fp=policy_fp,
