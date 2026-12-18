@@ -1,177 +1,207 @@
-"""Testes unitários para scripts/verify_lake_module_coverage.py e manifesto canônico AGI Lean."""
+"""Testes unitários para scripts/verify_lake_module_coverage.py."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "verify_lake_module_coverage.py"
-FORMAL_PKG = ROOT / "formal" / "lean-llm-agi"
-CANONICAL_MANIFEST = FORMAL_PKG / "canonical-agi-kernel.json"
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-EXPECTED_CANONICAL_REV = "0473c2658a5c101b179b1953e9e64d0494598b8c"
-EXPECTED_AGI_KERNEL_SHA256 = "5984bc71cb89ef8d77f0dfc425d543615c2abae0d2df65d07967abfbccc3a8b1"
-EXPECTED_AGI_VALIDATORS_SHA256 = "dbba3849ec48fc43ceaa3223467ba0e8fb65d5df295d93290a10d91eeb3c8e0a"
-REQUIRED_ABI_SYMBOL_COUNT = 15
-
-sys.path.insert(0, str(ROOT / "scripts"))
-try:
-    import verify_lake_module_coverage as coverage
-finally:
-    sys.path.pop(0)
+import verify_lake_module_coverage as vlmc  # noqa: E402
 
 
-def validate_canonical_agi_manifest(data: dict[str, object]) -> list[str]:
-    """Valida o pin canônico do AGIKernel e os 15 símbolos ABI obrigatórios."""
-    errors: list[str] = []
-    if data.get("canonical_rev") != EXPECTED_CANONICAL_REV:
-        errors.append(
-            f"canonical_rev divergente: esperado {EXPECTED_CANONICAL_REV}, obtido {data.get('canonical_rev')!r}"
-        )
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    sources = data.get("sources")
-    if not isinstance(sources, dict):
-        errors.append("Campo 'sources' ausente ou inválido em canonical-agi-kernel.json")
-    else:
-        kernel_src = sources.get("AGIKernel.lean")
-        header_src = sources.get("agi_validators.h")
-        if (
-            not isinstance(kernel_src, dict)
-            or kernel_src.get("sha256") != EXPECTED_AGI_KERNEL_SHA256
-        ):
-            errors.append("Digest SHA-256 de AGIKernel.lean divergente do pin canônico")
-        if (
-            not isinstance(header_src, dict)
-            or header_src.get("sha256") != EXPECTED_AGI_VALIDATORS_SHA256
-        ):
-            errors.append("Digest SHA-256 de agi_validators.h divergente do pin canônico")
 
-    symbols = data.get("required_abi_symbols")
-    if not isinstance(symbols, list) or len(symbols) < REQUIRED_ABI_SYMBOL_COUNT:
-        count = len(symbols) if isinstance(symbols, list) else 0
-        errors.append(
-            f"required_abi_symbols incompleto: esperado pelo menos {REQUIRED_ABI_SYMBOL_COUNT}, obtido {count}"
-        )
-    elif "arkhe_agi_validate_neural_cert" not in symbols:
-        errors.append(
-            "Símbolo obrigatório 'arkhe_agi_validate_neural_cert' ausente em required_abi_symbols"
-        )
+def _write_canonical_fixture(
+    pkg_dir: Path,
+    *,
+    include_extra_unbuilt: bool = False,
+    manifest_override: dict | None = None,
+) -> None:
+    kernel_src = (
+        "import Init\n"
+        "@[export arkhe_agi_abi_version]\n"
+        "def abiVersion (_ : Unit) : UInt64 := 2\n"
+        "@[export arkhe_agi_validate_neural_cert]\n"
+        "def validateNeuralCert (_ : UInt64) : UInt8 := 0\n"
+    )
+    header_src = (
+        "#pragma once\n"
+        "#include <stdint.h>\n"
+        "extern uint64_t arkhe_agi_abi_version(uint8_t unit);\n"
+        "extern uint8_t arkhe_agi_validate_neural_cert(uint64_t x);\n"
+    )
+    (pkg_dir / "AGIKernel.lean").write_text(kernel_src, encoding="utf-8")
+    (pkg_dir / "agi_validators.h").write_text(header_src, encoding="utf-8")
+    (pkg_dir / "Main.lean").write_text(
+        "import AGIKernel\ndef main : IO Unit := pure ()\n", encoding="utf-8"
+    )
+    if include_extra_unbuilt:
+        (pkg_dir / "Orphan.lean").write_text("def orphan : Nat := 1\n", encoding="utf-8")
 
-    return errors
+    (pkg_dir / "lakefile.toml").write_text(
+        'name = "test_pkg"\n'
+        'defaultTargets = ["AGIKernel", "run_main"]\n\n'
+        "[[lean_lib]]\n"
+        'name = "AGIKernel"\n\n'
+        "[[lean_exe]]\n"
+        'name = "run_main"\n'
+        'root = "Main"\n',
+        encoding="utf-8",
+    )
+
+    manifest = {
+        "schema_version": "arkhe-canonical-agi-kernel-pin-v2",
+        "canonical_repo": "rafael-arkhe/arkhe",
+        "canonical_rev": "0473c2658a5c101b179b1953e9e64d0494598b8c",
+        "canonical_subdir": "lean-llm-agi",
+        "abi_version": 2,
+        "fixed_point_scale": 1000000,
+        "sources": {
+            "AGIKernel.lean": {"sha256": _sha256(kernel_src)},
+            "agi_validators.h": {"sha256": _sha256(header_src)},
+        },
+        "required_abi_symbols": [
+            "arkhe_agi_abi_version",
+            "arkhe_agi_validate_neural_cert",
+        ],
+    }
+    if manifest_override:
+        manifest.update(manifest_override)
+    (pkg_dir / "canonical-agi-kernel.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
 
 
 class VerifyLakeModuleCoverageTests(unittest.TestCase):
-    def test_repository_formal_package_has_full_coverage(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, str(SCRIPT), "--package", "formal/lean-llm-agi"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-        self.assertIn("5/5", proc.stdout)
-
-    def test_omitted_lean_file_fails_closed(self) -> None:
+    def test_toml_plan_and_canonical_manifest_pass_when_100_percent_covered(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            pkg = Path(tmpdir) / "pkg"
-            pkg.mkdir(parents=True)
-            (pkg / "lean-toolchain").write_text(
-                (FORMAL_PKG / "lean-toolchain").read_text(encoding="utf-8"),
+            pkg_dir = Path(tmpdir)
+            _write_canonical_fixture(pkg_dir)
+
+            planned = vlmc.resolve_toml_module_plan(pkg_dir)
+            errors, covered, total = vlmc.verify_package_module_coverage(
+                pkg_dir, pkg_dir, planned_modules=planned
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(covered, 2)
+            self.assertEqual(total, 2)
+
+            manifest_errors = vlmc.verify_canonical_agi_kernel(
+                pkg_dir, pkg_dir, require_manifest=True
+            )
+            self.assertEqual(manifest_errors, [])
+
+    def test_fails_closed_when_lean_file_is_omitted_from_default_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            _write_canonical_fixture(pkg_dir, include_extra_unbuilt=True)
+
+            planned = vlmc.resolve_toml_module_plan(pkg_dir)
+            errors, covered, total = vlmc.verify_package_module_coverage(
+                pkg_dir, pkg_dir, planned_modules=planned
+            )
+            self.assertEqual(covered, 2)
+            self.assertEqual(total, 3)
+            self.assertTrue(any("Orphan.lean" in err for err in errors), errors)
+
+    def test_fails_closed_on_canonical_source_hash_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            _write_canonical_fixture(pkg_dir)
+
+            (pkg_dir / "AGIKernel.lean").write_text(
+                (pkg_dir / "AGIKernel.lean").read_text(encoding="utf-8") + "-- tampered\n",
                 encoding="utf-8",
             )
-            (pkg / "lakefile.toml").write_text(
-                'name = "demo"\n'
-                'defaultTargets = ["Alpha"]\n'
-                "\n"
-                "[[lean_lib]]\n"
-                'name = "Alpha"\n'
-                "\n"
-                "[[lean_lib]]\n"
-                'name = "Orphan"\n',
-                encoding="utf-8",
-            )
-            (pkg / "Alpha.lean").write_text("def alpha : Nat := 1\n", encoding="utf-8")
-            (pkg / "Orphan.lean").write_text("def orphan : Nat := 2\n", encoding="utf-8")
+            errors = vlmc.verify_canonical_agi_kernel(pkg_dir, pkg_dir, require_manifest=True)
+            self.assertTrue(any("SHA-256 divergente" in err for err in errors), errors)
 
-            errors, covered, total = coverage.verify_package_module_coverage(pkg, root=Path(tmpdir))
-            self.assertEqual((covered, total), (1, 2))
-            self.assertTrue(errors)
-            self.assertTrue(any("Orphan.lean" in err for err in errors))
+    def test_fails_closed_on_missing_synced_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            _write_canonical_fixture(pkg_dir)
+            (pkg_dir / "agi_validators.h").unlink()
 
-            proc = subprocess.run(
-                [sys.executable, str(SCRIPT), "--root", tmpdir, "--package", str(pkg)],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
+            errors = vlmc.verify_canonical_agi_kernel(pkg_dir, pkg_dir, require_manifest=True)
+            self.assertTrue(any("arquivo sincronizado ausente" in err for err in errors), errors)
+
+    def test_fails_closed_on_abi_symbol_drift_between_manifest_and_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = Path(tmpdir)
+            _write_canonical_fixture(
+                pkg_dir,
+                manifest_override={"required_abi_symbols": ["arkhe_agi_abi_version"]},
             )
-            self.assertEqual(proc.returncode, 1)
-            self.assertIn("Orphan.lean", proc.stderr)
+            errors = vlmc.verify_canonical_agi_kernel(pkg_dir, pkg_dir, require_manifest=True)
+            self.assertTrue(any("arkhe_agi_validate_neural_cert" in err for err in errors), errors)
+
+    def test_repository_formal_package_has_100_percent_coverage_and_valid_canonical_kernel(
+        self,
+    ) -> None:
+        pkg_dir = ROOT / "formal" / "lean-llm-agi"
+        planned = vlmc.resolve_toml_module_plan(pkg_dir)
+        cov_errors, covered, total = vlmc.verify_package_module_coverage(
+            pkg_dir, ROOT, planned_modules=planned
+        )
+        self.assertEqual(cov_errors, [], msg="\n".join(cov_errors))
+        self.assertEqual(covered, total)
+        self.assertGreaterEqual(total, 9)
+
+        manifest_errors = vlmc.verify_canonical_agi_kernel(pkg_dir, ROOT, require_manifest=True)
+        self.assertEqual(manifest_errors, [], msg="\n".join(manifest_errors))
 
     def test_transitive_local_import_is_covered(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            pkg = Path(tmpdir) / "pkg"
-            pkg.mkdir(parents=True)
-            (pkg / "lean-toolchain").write_text(
-                (FORMAL_PKG / "lean-toolchain").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            (pkg / "lakefile.toml").write_text(
+            pkg_dir = Path(tmpdir)
+            (pkg_dir / "lakefile.toml").write_text(
                 'name = "demo"\n'
-                'defaultTargets = ["Top"]\n'
-                "\n"
+                'defaultTargets = ["Top"]\n\n'
                 "[[lean_lib]]\n"
-                'name = "Top"\n'
-                "\n"
+                'name = "Top"\n\n'
                 "[[lean_lib]]\n"
                 'name = "Helper"\n',
                 encoding="utf-8",
             )
-            (pkg / "Helper.lean").write_text("def helper : Nat := 1\n", encoding="utf-8")
-            (pkg / "Top.lean").write_text(
+            (pkg_dir / "Helper.lean").write_text("def helper : Nat := 1\n", encoding="utf-8")
+            (pkg_dir / "Top.lean").write_text(
                 "import Helper\ndef top : Nat := helper\n", encoding="utf-8"
             )
 
-            errors, covered, total = coverage.verify_package_module_coverage(pkg, root=Path(tmpdir))
+            planned = vlmc.resolve_toml_module_plan(pkg_dir)
+            errors, covered, total = vlmc.verify_package_module_coverage(
+                pkg_dir, pkg_dir, planned_modules=planned
+            )
             self.assertEqual(errors, [])
             self.assertEqual((covered, total), (2, 2))
 
     def test_nested_lake_package_and_dot_lake_are_excluded(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            pkg = Path(tmpdir) / "pkg"
-            (pkg / ".lake" / "packages" / "dep").mkdir(parents=True)
-            (pkg / "nested").mkdir(parents=True)
-            (pkg / "lakefile.toml").write_text(
+            pkg_dir = Path(tmpdir)
+            (pkg_dir / ".lake" / "packages" / "dep").mkdir(parents=True)
+            (pkg_dir / "nested").mkdir(parents=True)
+            (pkg_dir / "lakefile.toml").write_text(
                 'name = "demo"\ndefaultTargets = ["MainMod"]\n\n[[lean_lib]]\nname = "MainMod"\n',
                 encoding="utf-8",
             )
-            (pkg / "MainMod.lean").write_text("def mainMod : Nat := 1\n", encoding="utf-8")
-            (pkg / ".lake" / "packages" / "dep" / "Dep.lean").write_text(
+            (pkg_dir / "MainMod.lean").write_text("def mainMod : Nat := 1\n", encoding="utf-8")
+            (pkg_dir / ".lake" / "packages" / "dep" / "Dep.lean").write_text(
                 "def dep : Nat := 0\n", encoding="utf-8"
             )
-            (pkg / "nested" / "lakefile.toml").write_text('name = "nested"\n', encoding="utf-8")
-            (pkg / "nested" / "Sub.lean").write_text("def sub : Nat := 0\n", encoding="utf-8")
+            (pkg_dir / "nested" / "lakefile.toml").write_text('name = "nested"\n', encoding="utf-8")
+            (pkg_dir / "nested" / "Sub.lean").write_text("def sub : Nat := 0\n", encoding="utf-8")
 
-            discovered = coverage.discover_package_lean_files(pkg)
-            self.assertEqual(discovered, [(pkg / "MainMod.lean").resolve()])
-
-    def test_canonical_agi_kernel_manifest_has_15_abi_symbols_and_pinned_digests(self) -> None:
-        manifest = json.loads(CANONICAL_MANIFEST.read_text(encoding="utf-8"))
-        self.assertEqual(validate_canonical_agi_manifest(manifest), [])
-        self.assertEqual(len(manifest["required_abi_symbols"]), REQUIRED_ABI_SYMBOL_COUNT)
-
-        # Falha fechada quando um símbolo ABI é removido (< 15 símbolos)
-        truncated = dict(manifest)
-        truncated["required_abi_symbols"] = list(manifest["required_abi_symbols"])[:-1]
-        errors = validate_canonical_agi_manifest(truncated)
-        self.assertTrue(errors)
-        self.assertTrue(any("required_abi_symbols incompleto" in err for err in errors))
+            discovered = vlmc.discover_package_lean_files(pkg_dir)
+            self.assertEqual(discovered, [(pkg_dir / "MainMod.lean").resolve()])
 
     def test_workflows_wire_coverage_gate_and_expanded_axiom_checks(self) -> None:
         formal_yml = (ROOT / ".github" / "workflows" / "formal.yml").read_text(encoding="utf-8")
@@ -179,15 +209,27 @@ class VerifyLakeModuleCoverageTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        gate_cmd = "scripts/verify_lake_module_coverage.py --package formal/lean-llm-agi"
-        self.assertIn(gate_cmd, formal_yml)
-        self.assertIn(gate_cmd, monorepo_yml)
-        self.assertLess(formal_yml.index(gate_cmd), formal_yml.index("lake build"))
-        self.assertLess(monorepo_yml.index(gate_cmd), monorepo_yml.index("lake build"))
-
-        for module_import in ("import Boundary", "import LLM", "import Percolation"):
-            self.assertIn(module_import, formal_yml)
-        self.assertIn("sorryAx", formal_yml)
+        gate_cmd = (
+            "scripts/verify_lake_module_coverage.py --package . "
+            "--require-lean --require-canonical-manifest"
+        )
+        for workflow_text in (formal_yml, monorepo_yml):
+            self.assertIn(gate_cmd, workflow_text)
+            self.assertLess(workflow_text.index(gate_cmd), workflow_text.index("lake build"))
+            for module_import in (
+                "import Boundary",
+                "import LLM",
+                "import Percolation",
+                "import AGI",
+                "import AGIKernel",
+            ):
+                self.assertIn(module_import, workflow_text)
+            self.assertIn(
+                "#print axioms Boundary.BoundarySystem.cycle_reduces_stress", workflow_text
+            )
+            self.assertIn("#print axioms LLM.contract_embedding_idempotent", workflow_text)
+            self.assertIn("#print axioms Percolation.zeno_measure_step_refinement", workflow_text)
+            self.assertIn("sorryAx", workflow_text)
 
 
 if __name__ == "__main__":
