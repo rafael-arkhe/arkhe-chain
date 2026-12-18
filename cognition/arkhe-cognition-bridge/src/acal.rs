@@ -9,7 +9,61 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
-pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v1";
+pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
+
+/// Proveniência estrutural obrigatória da telemetria ACAL no envelope `acal-ipc/v2`.
+///
+/// Separa em tempo de compilação telemetria simulada em memória (restrita a
+/// `DERIVADO | HIPÓTESE`) de medições atestadas por hardware (obrigatórias
+/// para `CONFIRMADO`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "snake_case")]
+pub enum AcalProvenance {
+    /// Telemetria produzida por simulação determinística em memória.
+    /// Nunca pode carregar `AcalTauLabel::Confirmado`.
+    InMemorySimulation,
+    /// Telemetria respaldada por atestação criptográfica de hardware.
+    /// Obrigatória para emitir `AcalTauLabel::Confirmado`.
+    HardwareAttested {
+        #[serde(default)]
+        attestation_digest: String,
+    },
+}
+
+impl AcalProvenance {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::InMemorySimulation => "in_memory_simulation",
+            Self::HardwareAttested { .. } => "hardware_attested",
+        }
+    }
+
+    /// Valida a compatibilidade epistemológica (`τ`) com a proveniência declarada
+    /// em modo estritamente fail-closed.
+    pub fn validate_tau(&self, tau_status: AcalTauLabel) -> Result<(), AcalSchemaError> {
+        match self {
+            Self::InMemorySimulation => match tau_status {
+                AcalTauLabel::Derivado | AcalTauLabel::Hipotese => Ok(()),
+                other => Err(AcalSchemaError::InvalidProvenanceTau {
+                    provenance: self.as_str().to_string(),
+                    tau_status: other.as_str().to_string(),
+                    reason: "simulação em memória permite apenas DERIVADO ou HIPÓTESE".into(),
+                }),
+            },
+            Self::HardwareAttested { attestation_digest } => {
+                if attestation_digest.trim().is_empty() {
+                    return Err(AcalSchemaError::InvalidProvenanceTau {
+                        provenance: self.as_str().to_string(),
+                        tau_status: tau_status.as_str().to_string(),
+                        reason: "proveniência hardware_attested exige attestation_digest não vazio"
+                            .into(),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Rótulo epistemológico explícito (`τ`) associado a cada telemetria ou métrica ACAL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +168,8 @@ pub struct AcalBroadcastEventIpc {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AcalTelemetryIpc {
     pub schema_version: String,
+    #[serde(flatten)]
+    pub provenance: AcalProvenance,
     pub tau_status: AcalTauLabel,
     pub modeling_scope: String,
     pub observation: AcalProcessObservationIpc,
@@ -144,6 +200,7 @@ impl AcalTelemetryIpc {
                 observed: self.schema_version.clone(),
             });
         }
+        self.provenance.validate_tau(self.tau_status)?;
         if !is_valid_scope(&self.modeling_scope) {
             return Err(AcalSchemaError::MalformedField(format!(
                 "modeling_scope inválido: '{}'",
@@ -239,6 +296,12 @@ impl AcalTelemetryIpc {
 pub enum AcalSchemaError {
     #[error("versão de esquema ACAL inválida: esperado '{expected}', observado '{observed}'")]
     InvalidSchemaVersion { expected: String, observed: String },
+    #[error("rótulo τ '{tau_status}' incompatível com proveniência '{provenance}': {reason}")]
+    InvalidProvenanceTau {
+        provenance: String,
+        tau_status: String,
+        reason: String,
+    },
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
 }
@@ -246,6 +309,7 @@ pub enum AcalSchemaError {
 /// Resumo determinístico da ingestão de telemetria ACAL em um adaptador Rust.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AcalBridgeIngestReport {
+    pub provenance: AcalProvenance,
     pub tau_status: AcalTauLabel,
     pub modeling_scope: String,
     pub broadcast_attended: bool,

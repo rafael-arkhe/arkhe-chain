@@ -10,9 +10,16 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
-from typing import Any, Protocol, TypedDict, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
-ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v1"
+ACAL_IPC_SCHEMA_VERSION = "acal-ipc/v2"
+ACAL_PROVENANCE_IN_MEMORY_SIMULATION = "in_memory_simulation"
+ACAL_PROVENANCE_HARDWARE_ATTESTED = "hardware_attested"
+ACAL_PROVENANCE_VALUES = (
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+)
+IN_MEMORY_ALLOWED_TAU_VALUES = ("DERIVADO", "HIPÓTESE")
 TAU_STATUS_VALUES = (
     "CONFIRMADO",
     "REPORTADO",
@@ -79,6 +86,8 @@ class AcalBroadcastEventPayload(TypedDict):
 
 class AcalTelemetryPayload(TypedDict):
     schema_version: str
+    provenance: str
+    attestation_digest: NotRequired[str]
     tau_status: str
     modeling_scope: str
     observation: AcalProcessObservationPayload
@@ -96,7 +105,13 @@ class AblatableAcalSelfModel(Protocol):
 
     def metacognitive_self_report(self) -> AcalSelfReportPayload: ...
 
-    def export_acal_telemetry(self, *, tau_status: str = "CONFIRMADO") -> AcalTelemetryPayload: ...
+    def export_acal_telemetry(
+        self,
+        *,
+        tau_status: str = "DERIVADO",
+        provenance: str = ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+        attestation_digest: str | None = None,
+    ) -> AcalTelemetryPayload: ...
 
     def lesion_metacognition(self) -> dict: ...
 
