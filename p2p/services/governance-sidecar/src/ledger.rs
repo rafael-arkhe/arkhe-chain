@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tokio::sync::watch;
 
 const AUDIT_LEDGER_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER:v1";
 
@@ -71,11 +72,32 @@ impl AuditLedgerEntry {
     }
 }
 
+/// Instantâneo verificado em O(1) do estado de saúde do `AuditLedger`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerHealthSnapshot {
+    pub len: usize,
+    pub head_hash: String,
+    pub chain_valid: bool,
+    pub last_verified_sequence: u64,
+}
+
+impl Default for LedgerHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            head_hash: Digest32::ZERO.to_hex(),
+            chain_valid: true,
+            last_verified_sequence: 0,
+        }
+    }
+}
+
 /// Append-only hash-chained audit ledger with optional durable NDJSON file backing.
 pub struct AuditLedger {
     entries: Vec<AuditLedgerEntry>,
     head_hash: Digest32,
     path: Option<PathBuf>,
+    health_tx: watch::Sender<LedgerHealthSnapshot>,
 }
 
 impl Default for AuditLedger {
@@ -86,10 +108,12 @@ impl Default for AuditLedger {
 
 impl AuditLedger {
     pub fn in_memory() -> Self {
+        let (health_tx, _) = watch::channel(LedgerHealthSnapshot::default());
         Self {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: None,
+            health_tx,
         }
     }
 
@@ -97,10 +121,12 @@ impl AuditLedger {
     /// verifies the hash chain of any existing entries on startup.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LedgerError> {
         let path_buf = path.as_ref().to_path_buf();
+        let (health_tx, _) = watch::channel(LedgerHealthSnapshot::default());
         let mut ledger = Self {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: Some(path_buf.clone()),
+            health_tx,
         };
 
         if path_buf.exists() {
@@ -142,6 +168,16 @@ impl AuditLedger {
 
     pub fn entries(&self) -> &[AuditLedgerEntry] {
         &self.entries
+    }
+
+    /// Retorna um receptor `watch` para leituras em O(1) do instantâneo verificado do ledger.
+    pub fn health_snapshot_receiver(&self) -> watch::Receiver<LedgerHealthSnapshot> {
+        self.health_tx.subscribe()
+    }
+
+    /// Retorna uma cópia do instantâneo de saúde mais recente publicado pelo ledger.
+    pub fn health_snapshot(&self) -> LedgerHealthSnapshot {
+        self.health_tx.borrow().clone()
     }
 
     /// Appends a new event to the hash-chained ledger and flushes to disk if persistent.

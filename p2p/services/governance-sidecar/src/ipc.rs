@@ -125,7 +125,10 @@ pub enum IpcRequest {
         #[serde(default = "default_weight_gate_id")]
         gate_id: String,
     },
-    GetAuditLedger,
+    GetAuditLedger {
+        #[serde(default)]
+        verify_full: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,7 +211,7 @@ pub async fn dispatch_request(
         IpcRequest::InitWeightGate { .. } => "init_weight_gate",
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
-        IpcRequest::GetAuditLedger => "get_audit_ledger",
+        IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
     };
     let mut guard = engine.lock().await;
     let response = match request {
@@ -407,7 +410,7 @@ pub async fn dispatch_request(
                 message: err.to_string(),
             },
         },
-        IpcRequest::GetAuditLedger => {
+        IpcRequest::GetAuditLedger { verify_full: _ } => {
             let ledger = guard.ledger();
             let chain_valid = ledger.verify_chain().is_ok();
             IpcResponse::AuditLedger {
