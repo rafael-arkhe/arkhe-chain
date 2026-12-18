@@ -2173,4 +2173,115 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn deploy_script_dry_run_matches_cosmwasm_schema() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let schema_path = manifest_dir.join("schema").join("receipt-anchor.json");
+        let schema_raw = std::fs::read_to_string(&schema_path).expect(
+            "schema/receipt-anchor.json deve existir e ser gerado via cargo run --bin schema",
+        );
+
+        // Confirma que o schema versionado coincide exatamente com a API atual gerada por cosmwasm-schema.
+        let expected_api = cosmwasm_schema::generate_api! {
+            instantiate: InstantiateMsg,
+            execute: ExecuteMsg,
+            query: QueryMsg,
+        }
+        .render();
+        let expected_json = expected_api
+            .to_string()
+            .expect("API gerada deve serializar em JSON");
+        assert_eq!(
+            schema_raw.trim(),
+            expected_json.trim(),
+            "schema/receipt-anchor.json divergiu dos tipos Rust; execute `cargo run --bin schema`"
+        );
+
+        let instantiate_schema = cosmwasm_schema::schema_for!(InstantiateMsg);
+        let instantiate_obj = instantiate_schema
+            .schema
+            .object
+            .as_ref()
+            .expect("subschema instantiate deve ser um objeto JSON Schema");
+        assert!(
+            matches!(
+                instantiate_obj.additional_properties.as_deref(),
+                Some(cosmwasm_schema::schemars::schema::Schema::Bool(false))
+            ),
+            "InstantiateMsg deve impor additionalProperties=false"
+        );
+        assert!(instantiate_obj.properties.contains_key("rate_limit"));
+        assert!(!instantiate_obj
+            .properties
+            .contains_key("rate_limit_max_receipts"));
+        assert!(!instantiate_obj
+            .properties
+            .contains_key("rate_limit_window_secs"));
+
+        // Executa deploy_juno_feepay.sh --dry-run e extrai o JSON passado a `junod tx wasm instantiate`.
+        let script_path = manifest_dir.join("scripts").join("deploy_juno_feepay.sh");
+        let output = Command::new("bash")
+            .arg(&script_path)
+            .arg("--dry-run")
+            .output()
+            .expect("falha ao executar scripts/deploy_juno_feepay.sh --dry-run");
+        assert!(
+            output.status.success(),
+            "deploy_juno_feepay.sh --dry-run falhou: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("stdout deve ser UTF-8 válido");
+        let instantiate_line = stdout
+            .lines()
+            .find(|line| line.contains("junod tx wasm instantiate"))
+            .expect("dry-run deve emitir comando `junod tx wasm instantiate`");
+
+        let json_start = instantiate_line
+            .find('{')
+            .expect("linha instantiate deve conter payload JSON");
+        let json_end = instantiate_line
+            .rfind('}')
+            .expect("linha instantiate deve conter fechamento do JSON");
+        let raw_init_msg = &instantiate_line[json_start..=json_end];
+        let unescaped_init_msg = raw_init_msg
+            .replace("\\\"", "\"")
+            .replace("\\{", "{")
+            .replace("\\}", "}")
+            .replace("\\[", "[")
+            .replace("\\]", "]")
+            .replace("\\:", ":")
+            .replace("\\,", ",");
+
+        // Deserialização estrita com #[cw_serde] (deny_unknown_fields) contra InstantiateMsg.
+        let parsed: InstantiateMsg = from_json(unescaped_init_msg.as_bytes()).unwrap_or_else(|e| {
+            panic!("INIT_MSG do deploy_juno_feepay.sh divergiu de InstantiateMsg ({e}): {unescaped_init_msg}")
+        });
+        assert_eq!(parsed.rate_limit, Some(RateLimitConfig::default()));
+        assert!(!parsed.allowed_relayers.is_empty());
+        assert!(!parsed.emitter_addresses.is_empty());
+
+        // Valida axelar-trust-declaration.v1.json contra nomes canônicos do contrato e error.rs.
+        let manifest_raw =
+            std::fs::read_to_string(manifest_dir.join("axelar-trust-declaration.v1.json"))
+                .expect("axelar-trust-declaration.v1.json deve existir");
+        assert!(
+            !manifest_raw.contains("AddAllowedRelayer")
+                && !manifest_raw.contains("ConfigureGmpReceiver")
+                && !manifest_raw.contains("REJECTED_GMP_INACTIVE"),
+            "axelar-trust-declaration.v1.json não pode conter nomes obsoletos"
+        );
+        assert!(manifest_raw.contains("ExecuteMsg::UpdateAllowedRelayers"));
+        assert!(manifest_raw.contains("ExecuteMsg::UpdateAxelarConfig"));
+        assert!(manifest_raw.contains("REJECTED_AXELAR_NOT_CONFIGURED"));
+
+        let trust_schema_raw =
+            std::fs::read_to_string(manifest_dir.join("axelar-trust-declaration.schema.json"))
+                .expect("axelar-trust-declaration.schema.json deve existir");
+        assert!(!trust_schema_raw.contains("REJECTED_GMP_INACTIVE"));
+        assert!(trust_schema_raw.contains("REJECTED_AXELAR_NOT_CONFIGURED"));
+    }
 }

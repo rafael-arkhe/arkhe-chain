@@ -82,7 +82,10 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
     };
 
-    let now_secs = 1_770_000_200u64;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let afir_kp = MlDsa65KeyPair::generate();
     let afir_pubkey = afir_kp.public.clone();
     let afir_signer = AfirSigner::new(afir_kp);
