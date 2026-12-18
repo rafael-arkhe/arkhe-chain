@@ -37,6 +37,12 @@ pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
 pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
 
+/// Teto máximo de validade (em segundos) aceito para tokens delegados HMAC-SHA256.
+pub const MAX_DELEGATED_TOKEN_TTL_SECS: i64 = 300;
+
+/// Tolerância máxima (em segundos) para `iat` no futuro por desvio de relógio.
+pub const MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS: i64 = 30;
+
 /// Audiência canônica exigida pelo `arkhe-runtime` nos tokens delegados.
 pub const RUNTIME_TOKEN_AUDIENCE: &str = "arkhe-runtime";
 
@@ -1260,6 +1266,53 @@ mod tests {
         assert!(verify_delegated_runtime_token(&token, key, 1_700_000_060).is_err());
         assert!(verify_delegated_runtime_token(&token, b"wrong-key", 1_700_000_030).is_err());
         assert!(verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err());
+
+        // Claims obrigatórios: iss, jti e scope não podem ser vazios ou apenas espaços
+        for (label, bad_claims) in [
+            (
+                "iss vazio",
+                DelegatedRuntimeTokenClaims {
+                    iss: "   ".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "jti vazio",
+                DelegatedRuntimeTokenClaims {
+                    jti: "".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "scope vazio",
+                DelegatedRuntimeTokenClaims {
+                    scope: " \t ".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "TTL acima do teto de 300s",
+                DelegatedRuntimeTokenClaims {
+                    iat: 1_700_000_000,
+                    exp: 1_700_000_000 + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
+                    ..claims.clone()
+                },
+            ),
+            (
+                "iat no futuro acima da tolerância de relógio",
+                DelegatedRuntimeTokenClaims {
+                    iat: 1_700_000_030 + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 1,
+                    exp: 1_700_000_030 + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 61,
+                    ..claims.clone()
+                },
+            ),
+        ] {
+            let bad_token = sign_delegated_runtime_token(&bad_claims, key).unwrap();
+            assert!(
+                verify_delegated_runtime_token(&bad_token, key, 1_700_000_030).is_err(),
+                "token delegado com {label} deve ser rejeitado fail-closed"
+            );
+        }
     }
 
     #[test]

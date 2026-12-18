@@ -466,6 +466,16 @@ type ApiError = HttpApiError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthenticatedActor {
     actor: String,
+    scopes: Vec<String>,
+    issuer: String,
+    jti: String,
+}
+
+impl AuthenticatedActor {
+    #[allow(dead_code)]
+    fn has_scope(&self, required_scope: &str) -> bool {
+        self.scopes.iter().any(|scope| scope == required_scope)
+    }
 }
 
 fn authenticate(
@@ -498,8 +508,12 @@ fn authenticate(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
+            scopes,
+            issuer: claims.iss,
+            jti: claims.jti,
         });
     }
 
@@ -507,10 +521,23 @@ fn authenticate(
     {
         return Ok(AuthenticatedActor {
             actor: state.actor.clone(),
+            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            issuer: "static-dev-token".into(),
+            jti: "static-dev".into(),
         });
     }
 
     Err(unauthorized())
+}
+
+#[allow(dead_code)]
+fn authenticate_with_scope(
+    headers: &HeaderMap,
+    state: &LiveState,
+    locale: Locale,
+    _required_scope: &str,
+) -> Result<AuthenticatedActor, ApiError> {
+    authenticate(headers, state, locale)
 }
 
 fn digest(s: &str, locale: Locale) -> Result<Digest32, ApiError> {
@@ -1453,6 +1480,62 @@ pub fn validate_handoff_record(record: &WorkerExecutionRecord) -> Result<(), &'s
     Ok(())
 }
 
+async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter + ?Sized>(
+    runtime: &Runtime<RuntimePolicyResolver>,
+    store: &C,
+    policy: &PolicyBinding,
+    handoff_intent: &WorkIntent,
+    record: &WorkerExecutionRecord,
+    worker_digest: Digest32,
+    locale: Locale,
+) -> Result<(String, String), ApiError> {
+    let review_record = WorkerExecutionRecord {
+        classification: record.classification,
+        operation: record.operation.or(Some(CognitiveOperation::Analyze)),
+        module_id: record.module_id.clone(),
+        module_version: record.module_version.clone(),
+        input_digest: record.input_digest,
+        output_digest: record.output_digest,
+        evidence_refs: record.evidence_refs.clone(),
+        confidence_bps: record.confidence_bps,
+        uncertainty_note: record.uncertainty_note.clone(),
+        execution_id: record.execution_id.clone(),
+    };
+    let decision = runtime.authorize_proposed_work(handoff_intent, &review_record, policy);
+    let (kind, status_label, envelope_hash) = match decision {
+        AuthorizationDecision::Allow { authorization_ref } => {
+            (KIND_WORK_AUTHORIZATION, "admitted", authorization_ref)
+        }
+        AuthorizationDecision::Reject { ref reason } => (
+            "containment-denial",
+            "quarantined",
+            Digest32::blake3(
+                b"AKG:RUNTIME:HANDOFF_CONTAINMENT:v1\0",
+                format!("{}:{reason}", worker_digest.to_hex()).as_bytes(),
+            ),
+        ),
+    };
+    store
+        .append_verified(EvidenceEnvelope {
+            record_hash: envelope_hash,
+            kind: kind.into(),
+            subject: handoff_intent.digest(),
+            payload_digest: worker_digest,
+            policy_digest: Some(policy.policy_digest),
+            causal_parents: vec![worker_digest],
+        })
+        .await
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
+            )
+        })?;
+    Ok((envelope_hash.to_hex(), status_label.to_string()))
+}
+
 async fn cognition_handoff(
     State(s): State<Arc<LiveState>>,
     headers: HeaderMap,
@@ -1674,54 +1757,18 @@ async fn cognition_handoff(
     } else {
         // Sem atestação de telemetria assinada: registra decisão de contenção consultiva
         // sem conceder execução automática (fail-closed).
-        let review_record = WorkerExecutionRecord {
-            classification: record.classification,
-            operation: record.operation.or(Some(CognitiveOperation::Analyze)),
-            module_id: record.module_id.clone(),
-            module_version: record.module_version.clone(),
-            input_digest: record.input_digest,
-            output_digest: record.output_digest,
-            evidence_refs: record.evidence_refs.clone(),
-            confidence_bps: record.confidence_bps,
-            uncertainty_note: record.uncertainty_note.clone(),
-            execution_id: record.execution_id.clone(),
-        };
-        let decision =
-            s.runtime
-                .authorize_proposed_work(&handoff_intent, &review_record, &s.policy);
-        let (kind, status_label, envelope_hash) = match decision {
-            AuthorizationDecision::Allow { authorization_ref } => {
-                (KIND_WORK_AUTHORIZATION, "admitted", authorization_ref)
-            }
-            AuthorizationDecision::Reject { ref reason } => (
-                "containment-denial",
-                "quarantined",
-                Digest32::blake3(
-                    b"AKG:RUNTIME:HANDOFF_CONTAINMENT:v1\0",
-                    format!("{}:{reason}", worker_digest.to_hex()).as_bytes(),
-                ),
-            ),
-        };
-        s.store
-            .append_verified(EvidenceEnvelope {
-                record_hash: envelope_hash,
-                kind: kind.into(),
-                subject: handoff_intent.digest(),
-                payload_digest: worker_digest,
-                policy_digest: Some(s.policy.policy_digest),
-                causal_parents: vec![worker_digest],
-            })
-            .await
-            .map_err(|_| {
-                HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
-                )
-            })?;
-        causal_envelopes.push(envelope_hash.to_hex());
-        containment_status = status_label.to_string();
+        let (envelope_hash_hex, status_label) = evaluate_unattested_handoff(
+            &s.runtime,
+            s.store.as_ref(),
+            &s.policy,
+            &handoff_intent,
+            &record,
+            worker_digest,
+            locale,
+        )
+        .await?;
+        causal_envelopes.push(envelope_hash_hex);
+        containment_status = status_label;
     }
 
     let mut response = json!({
@@ -3087,6 +3134,84 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(handoff_resp.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(handoff_body["code"], "INVALID_WORKER_EXECUTION_RECORD");
+
+        // Rejeição pela contenção em handoff sem atestação deve persistir containment-denial e retornar HTTP 403 CONTAINMENT_QUARANTINED
+        struct InMemoryCommitter {
+            envelopes: std::sync::Mutex<Vec<EvidenceEnvelope>>,
+        }
+        #[async_trait::async_trait]
+        impl arkhe_core::evidence::EvidenceCommitter for InMemoryCommitter {
+            async fn append_verified(
+                &self,
+                evidence: EvidenceEnvelope,
+            ) -> Result<Digest32, String> {
+                let hash = evidence.record_hash;
+                self.envelopes.lock().unwrap().push(evidence);
+                Ok(hash)
+            }
+        }
+
+        let quarantine_state = build_test_live_state(None, None);
+        let committer = InMemoryCommitter {
+            envelopes: std::sync::Mutex::new(Vec::new()),
+        };
+        let d1 = Digest32::blake3(b"test", b"handoff-in");
+        let d2 = Digest32::blake3(b"test", b"handoff-out");
+        let quarantined_record = WorkerExecutionRecord {
+            classification: None,
+            operation: Some(CognitiveOperation::Analyze),
+            module_id: "rsi-worker".into(),
+            module_version: "0.1.0".into(),
+            input_digest: d1,
+            output_digest: d2,
+            evidence_refs: vec![d1, d2],
+            confidence_bps: Some(9_500),
+            uncertainty_note: None,
+            execution_id: "exec-quarantine-403".into(),
+        };
+        let worker_digest = quarantined_record.digest();
+        let handoff_intent = WorkIntent {
+            requested_by: "delegated-router-tenant".into(),
+            intent_type: WorkIntentType::Publish,
+            target: quarantined_record.output_digest,
+            parameters_digest: quarantined_record.output_digest,
+            context: vec![],
+            context_refs: quarantined_record.evidence_refs.clone(),
+            request_identity: RequestIdentity::new(quarantined_record.execution_id.as_bytes()),
+            claimed_created_at: now,
+        };
+        let quarantine_err = evaluate_unattested_handoff(
+            &quarantine_state.runtime,
+            &committer,
+            &quarantine_state.policy,
+            &handoff_intent,
+            &quarantined_record,
+            worker_digest,
+            Locale::PtBr,
+        )
+        .await
+        .expect_err("handoff rejeitado por authorize_proposed_work deve falhar fechado com 403");
+        use axum::response::IntoResponse;
+        let quarantine_resp = quarantine_err.into_response();
+        assert_eq!(quarantine_resp.status(), StatusCode::FORBIDDEN);
+        let quarantine_body: Value =
+            serde_json::from_slice(&to_bytes(quarantine_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(quarantine_body["code"], "CONTAINMENT_QUARANTINED");
+        assert_eq!(quarantine_body["record_hash"], worker_digest.to_hex());
+        assert!(quarantine_body["denial_envelope_hash"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty()));
+        assert!(quarantine_body["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()));
+        let persisted = committer.envelopes.lock().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].kind, "containment-denial");
+        assert_eq!(
+            persisted[0].record_hash.to_hex(),
+            quarantine_body["denial_envelope_hash"].as_str().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -3166,6 +3291,66 @@ mod probe_tests {
                 assert_eq!(body["code"], "AUTH_REQUIRED");
             }
         }
+
+        // Token somente leitura (evidence:read) deve receber HTTP 403 em rotas mutantes (work:submit)
+        let readonly_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: "evidence:read".into(),
+            jti: "jti-readonly".into(),
+            ..valid_claims.clone()
+        };
+        let readonly_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&readonly_claims, &key).unwrap();
+        for (uri, payload) in &routes {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(*uri)
+                        .header("authorization", format!("Bearer {readonly_token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "token somente leitura deve ser rejeitado com HTTP 403 em {uri}"
+            );
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["code"], "INSUFFICIENT_SCOPE");
+        }
+
+        // Token apenas work:submit deve receber HTTP 403 em rota de leitura (evidence:read)
+        let write_only_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: "work:submit".into(),
+            jti: "jti-write-only".into(),
+            ..valid_claims
+        };
+        let write_only_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&write_only_claims, &key).unwrap();
+        let read_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/retention")
+                    .header("authorization", format!("Bearer {write_only_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_resp.status(),
+            StatusCode::FORBIDDEN,
+            "token sem evidence:read deve ser rejeitado com HTTP 403 em /v1/retention"
+        );
+        let read_body: Value =
+            serde_json::from_slice(&to_bytes(read_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(read_body["code"], "INSUFFICIENT_SCOPE");
     }
 
     #[tokio::test]
