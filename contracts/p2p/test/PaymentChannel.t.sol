@@ -20,21 +20,15 @@ contract PaymentChannelTest is ZkTestHelper {
     function setUp() public {
         settlementVKey = _vkey("mldsa65-streaming-settlement-v1");
         verifier = new ArkheZkVerifier(governance, _testVerifyingKey());
-        channelContract = new PaymentChannel(
-            verifier,
-            settlementVKey,
-            governance,
-            CHALLENGE_PERIOD
-        );
+        channelContract = new PaymentChannel(verifier, settlementVKey, governance, CHALLENGE_PERIOD);
         vm.deal(sender, 10 ether);
     }
 
-    function _encodeSettlementPV(
-        bytes32 channelId,
-        bytes32 pubkeyHash,
-        uint256 cumulativeAmount,
-        uint64 nonce
-    ) internal view returns (bytes memory) {
+    function _encodeSettlementPV(bytes32 channelId, bytes32 pubkeyHash, uint256 cumulativeAmount, uint64 nonce)
+        internal
+        view
+        returns (bytes memory)
+    {
         return abi.encode(
             PaymentChannel.SettlementPublicValues({
                 chainId: block.chainid,

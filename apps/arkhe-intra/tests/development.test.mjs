@@ -206,8 +206,9 @@ test('haltRun and POST /api/development/runs/:id/halt enforce owner role, reject
 
 test('desenvolvimento page formats native challenge expiration with explicit pt-BR locale', () => {
   const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
-  assert.ok(
-    pageSource.includes("new Date(nativeChallenge.expires_at * 1000).toLocaleString('pt-BR')"),
+  assert.match(
+    pageSource,
+    /new Date\(nativeChallenge\.expires_at \* 1000\)\.toLocaleString\(['"]pt-BR['"]\)/,
     "expected nativeChallenge.expires_at to be formatted with toLocaleString('pt-BR')",
   );
   assert.doesNotMatch(

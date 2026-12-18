@@ -63,6 +63,7 @@ export function updateDocument(user, id, input) {
           archivedAt: new Date().toISOString(),
           signatures: doc.signatures,
           rejection: rejectionSig ? { actorId: rejectionSig.actorId, reason: rejectionSig.reason, reasonDigest: rejectionSig.reasonDigest, at: rejectionSig.at } : null,
+          snapshot: { title: doc.title, department: doc.department, body: doc.body },
         },
       ];
       doc.signatures = [];

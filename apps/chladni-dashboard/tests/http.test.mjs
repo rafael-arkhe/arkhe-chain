@@ -61,6 +61,7 @@ test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrat
  assert.ok(!html.includes('#8a6d3b'));
  assert.ok(js.includes('!e.altKey || !e.shiftKey'));
  assert.ok(js.includes('renderSubstratesList()'));
+ assert.match(js, /new Date\(\)\.toLocaleTimeString\(['"]pt-BR['"]\)/);
  const ptBrTimeCalls = js.match(/\.toLocaleTimeString\(\s*['"]pt-BR['"]\s*\)/g) ?? [];
  assert.equal(ptBrTimeCalls.length, 3, 'expected all 3 toLocaleTimeString calls in dashboard.js to pass pt-BR');
  assert.doesNotMatch(
