@@ -241,6 +241,88 @@ test('Enterprise: authenticated onboarding, verified ICP-Brasil + RFC 3161 repre
     assert.equal(suggestSector('6201-5/01'), 'technology');
   });
 
+  await t.test('GET /api/enterprise returns structured onboardingReadiness reflecting Serpro, gateway and custody configuration', async (t) => {
+    const envKeys = [
+      'ARKHE_SERPRO_CONSUMER_KEY',
+      'ARKHE_SERPRO_CONSUMER_SECRET',
+      'ARKHE_PIX_GATEWAY_URL',
+      'ARKHE_PIX_GATEWAY_CLIENT_KEY_ID',
+      'ARKHE_PIX_GATEWAY_CLIENT_KEY_HEX',
+      'ARKHE_PIX_GATEWAY_KEY_ID',
+      'ARKHE_PIX_GATEWAY_PUBLIC_KEY_HEX',
+      'ARKHE_CUSTODY_URL',
+      'ARKHE_CUSTODY_BEARER_TOKEN',
+    ];
+    const prev = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+    t.after(() => {
+      for (const k of envKeys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
+    });
+    for (const k of envKeys) delete process.env[k];
+
+    const noneConfigured = await request('enterprise', 'owner');
+    assert.equal(noneConfigured.status, 200);
+    assert.equal(noneConfigured.value.registryConfigured, false);
+    assert.equal(noneConfigured.value.representationPolicy.gatewayConfigured, false);
+    assert.equal(noneConfigured.value.representationPolicy.custodyConfigured, false);
+    assert.equal(noneConfigured.value.representationPolicy.powersVerified, false);
+    assert.equal(noneConfigured.value.onboardingReadiness.canCommit, false);
+    assert.equal(noneConfigured.value.onboardingReadiness.mode, 'preview_only');
+    assert.deepEqual(
+      noneConfigured.value.onboardingReadiness.blockers.map((item) => item.code),
+      ['serpro_unconfigured', 'gateway_unconfigured', 'custody_unconfigured'],
+    );
+    for (const blocker of noneConfigured.value.onboardingReadiness.blockers) {
+      assert.equal(typeof blocker.title, 'string');
+      assert.ok(blocker.title.length > 0);
+      assert.equal(typeof blocker.detail, 'string');
+      assert.ok(blocker.detail.length > 0);
+    }
+
+    await startComplianceMocks(t);
+    const missingSerpro = await request('enterprise', 'owner');
+    assert.equal(missingSerpro.value.registryConfigured, false);
+    assert.equal(missingSerpro.value.representationPolicy.powersVerified, true);
+    assert.equal(missingSerpro.value.onboardingReadiness.canCommit, false);
+    assert.equal(missingSerpro.value.onboardingReadiness.mode, 'preview_only');
+    assert.deepEqual(
+      missingSerpro.value.onboardingReadiness.blockers.map((item) => item.code),
+      ['serpro_unconfigured'],
+    );
+
+    configureRegistry(t);
+    const allReady = await request('enterprise', 'owner');
+    assert.equal(allReady.value.registryConfigured, true);
+    assert.equal(allReady.value.representationPolicy.gatewayConfigured, true);
+    assert.equal(allReady.value.representationPolicy.custodyConfigured, true);
+    assert.equal(allReady.value.representationPolicy.powersVerified, true);
+    assert.equal(allReady.value.onboardingReadiness.canCommit, true);
+    assert.equal(allReady.value.onboardingReadiness.mode, 'ready');
+    assert.deepEqual(allReady.value.onboardingReadiness.blockers, []);
+
+    const savedCustodyUrl = process.env.ARKHE_CUSTODY_URL;
+    delete process.env.ARKHE_CUSTODY_URL;
+    const missingCustody = await request('enterprise', 'owner');
+    assert.equal(missingCustody.value.onboardingReadiness.canCommit, false);
+    assert.equal(missingCustody.value.onboardingReadiness.mode, 'preview_only');
+    assert.deepEqual(
+      missingCustody.value.onboardingReadiness.blockers.map((item) => item.code),
+      ['custody_unconfigured'],
+    );
+    process.env.ARKHE_CUSTODY_URL = savedCustodyUrl;
+
+    delete process.env.ARKHE_PIX_GATEWAY_URL;
+    const missingGateway = await request('enterprise', 'owner');
+    assert.equal(missingGateway.value.onboardingReadiness.canCommit, false);
+    assert.equal(missingGateway.value.onboardingReadiness.mode, 'preview_only');
+    assert.deepEqual(
+      missingGateway.value.onboardingReadiness.blockers.map((item) => item.code),
+      ['gateway_unconfigured'],
+    );
+  });
+
   await t.test('executive persona never grants owner privileges or changes another user', async () => {
     assert.equal((await request('enterprise/personas', 'author', { available: ['executive', 'audit'], active: 'executive', role: 'owner' })).status, 200);
     assert.equal((await request('enterprise', 'author')).value.preferences.active, 'executive');
