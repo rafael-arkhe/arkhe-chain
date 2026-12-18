@@ -6,24 +6,33 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Plus,
   RefreshCw,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { api, ApiError } from '@/lib/client';
-import type {
-  BillingCheckoutResponse,
-  BillingCurrency,
-  BillingPlansResponse,
-  BillingPortalResponse,
-  BillingState,
-  User,
+import {
+  canAccessRoute,
+  type BillingCheckoutResponse,
+  type BillingCurrency,
+  type BillingPlansResponse,
+  type BillingPortalResponse,
+  type BillingState,
+  type User,
 } from '@/lib/types';
 import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
 import {
+  MAX_BILLING_ALERT_THRESHOLDS,
   aggregateMonthlySeries,
   buildStripePath,
   computeQuotaBarSegments,
+  createAlertRowDraft,
   resolvePanelState,
+  toAlertRowDrafts,
+  validateAlertRowDrafts,
+  type AlertRowDraft,
+  type AlertThresholdRow,
   type BillingUsagePoint,
 } from '@/lib/billing-view';
 
@@ -70,16 +79,6 @@ type InvoiceRow = {
 type BillingInvoicesResponse = {
   tenantId: string;
   invoices: InvoiceRow[];
-};
-
-type AlertThresholdRow = {
-  thresholdPercent: number;
-  enabled: boolean;
-  channel: string;
-  destination: string;
-  triggered: boolean;
-  lastTriggeredCycle: string | null;
-  lastTriggeredAt: number | null;
 };
 
 type BillingAlertsResponse = {
@@ -410,7 +409,13 @@ export default function FaturamentoPage() {
   const [checkoutError, setCheckoutError] = useState('');
   const [checkoutNotice, setCheckoutNotice] = useState<string>('');
 
-  const [alertRows, setAlertRows] = useState<AlertThresholdRow[]>([]);
+  const alertClientIdSeq = useRef(0);
+  const nextAlertClientId = () => {
+    alertClientIdSeq.current += 1;
+    return `alert-row-${alertClientIdSeq.current}`;
+  };
+
+  const [alertRows, setAlertRows] = useState<AlertRowDraft[]>([]);
   const [alertChannel, setAlertChannel] = useState<'email' | 'webhook'>('email');
   const [alertDestination, setAlertDestination] = useState('');
   const [alertsHydrated, setAlertsHydrated] = useState(false);
@@ -425,7 +430,7 @@ export default function FaturamentoPage() {
     queryFn: () => api<User>('me'),
   });
 
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/faturamento', user.data?.role);
 
   const billingStateQuery = useQuery({
     queryKey: ['billing', 'state'],
@@ -479,7 +484,7 @@ export default function FaturamentoPage() {
 
   useEffect(() => {
     if (!alertsQuery.isSuccess || !alertsQuery.data) return;
-    setAlertRows(alertsQuery.data.thresholds);
+    setAlertRows(toAlertRowDrafts(alertsQuery.data.thresholds, () => nextAlertClientId()));
     setAlertChannel(alertsQuery.data.channel === 'webhook' ? 'webhook' : 'email');
     setAlertDestination(alertsQuery.data.destination || '');
     setAlertsHydrated(true);
@@ -557,12 +562,62 @@ export default function FaturamentoPage() {
     }
   }
 
+  function handleAddAlertRow() {
+    if (
+      !alertsHydrated ||
+      !alertsQuery.isSuccess ||
+      alertsQuery.isPending ||
+      alertsQuery.isError ||
+      savingAlerts ||
+      alertRows.length >= MAX_BILLING_ALERT_THRESHOLDS
+    ) {
+      return;
+    }
+    const draft = createAlertRowDraft(alertRows, {
+      clientId: nextAlertClientId(),
+      channel: alertChannel,
+      destination: alertDestination.trim(),
+    });
+    if (!draft) return;
+    setAlertRows(prev => [...prev, draft]);
+    setConfirmClearAlerts(false);
+    setAlertFeedback(null);
+  }
+
+  function handleRemoveAlertRow(clientId: string) {
+    if (
+      !alertsHydrated ||
+      !alertsQuery.isSuccess ||
+      alertsQuery.isPending ||
+      alertsQuery.isError ||
+      savingAlerts
+    ) {
+      return;
+    }
+    setAlertRows(prev => {
+      const next = prev.filter(item => item.clientId !== clientId);
+      if (next.length > 0) {
+        setConfirmClearAlerts(false);
+      }
+      return next;
+    });
+    setAlertFeedback(null);
+  }
+
   async function handleSaveAlerts(event: React.FormEvent) {
     event.preventDefault();
     if (!alertsHydrated || !alertsQuery.isSuccess || alertsQuery.isPending || alertsQuery.isError) {
       setAlertFeedback({
         kind: 'error',
         text: 'Aguarde o carregamento dos alertas salvos antes de enviar alterações.',
+      });
+      return;
+    }
+    const validation = validateAlertRowDrafts(alertRows);
+    if (!validation.valid) {
+      setAlertFeedback({
+        kind: 'error',
+        text: validation.error || 'Corrija os limites de cota antes de salvar.',
       });
       return;
     }
@@ -662,6 +717,7 @@ export default function FaturamentoPage() {
   });
   const alertsDisabled =
     !alertsHydrated || !alertsQuery.isSuccess || alertsQuery.isPending || alertsQuery.isError || savingAlerts;
+  const alertValidation = validateAlertRowDrafts(alertRows);
 
   const catalogSection = (
     <section
@@ -1128,10 +1184,26 @@ export default function FaturamentoPage() {
               retryLabel="Tentar novamente"
             >
               <form onSubmit={handleSaveAlerts}>
+                <div className="billing-alerts-toolbar">
+                  <span className="billing-alerts-count">
+                    {alertRows.length} de {MAX_BILLING_ALERT_THRESHOLDS} limites
+                  </span>
+                  <button
+                    type="button"
+                    className="billing-alert-add-btn"
+                    onClick={handleAddAlertRow}
+                    disabled={alertsDisabled || alertRows.length >= MAX_BILLING_ALERT_THRESHOLDS}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    <span>Adicionar limite</span>
+                  </button>
+                </div>
+
                 <div className="billing-alerts-list">
                   {alertRows.length === 0 ? (
                     <div className="billing-chart-empty">
-                      Nenhum limite de alerta configurado para este tenant.
+                      Nenhum limite de alerta configurado para este tenant. Use &ldquo;Adicionar
+                      limite&rdquo; para criar um gatilho de consumo.
                     </div>
                   ) : (
                     alertRows.map((row, index) => {
@@ -1145,53 +1217,82 @@ export default function FaturamentoPage() {
                         : row.enabled
                           ? 'billing-pill--ok'
                           : 'billing-pill--muted';
+                      const isRowInvalid =
+                        alertValidation.invalidIndices.includes(index) ||
+                        alertValidation.duplicatePercents.includes(Number(row.thresholdPercent));
                       return (
-                        <div className="billing-alert-row" key={index}>
+                        <div className="billing-alert-row" key={row.clientId}>
                           <div className="billing-alert-left">
-                            <span className="billing-pct-input-wrap">
+                            <span
+                              className={`billing-pct-input-wrap${isRowInvalid ? ' billing-pct-input-wrap--invalid' : ''}`}
+                            >
                               <input
                                 type="number"
                                 min={1}
                                 max={100}
                                 step={1}
                                 aria-label={`Percentual do alerta ${index + 1}`}
+                                aria-invalid={isRowInvalid || undefined}
                                 className="billing-pct-input"
-                                value={row.thresholdPercent}
+                                value={Number.isFinite(row.thresholdPercent) ? row.thresholdPercent : ''}
                                 disabled={alertsDisabled}
                                 onChange={e => {
-                                  const nextPct = Number(e.target.value);
+                                  const raw = e.target.value;
+                                  const nextPct = raw === '' ? Number.NaN : Number(raw);
                                   setAlertRows(prev =>
-                                    prev.map((item, i) =>
-                                      i === index ? { ...item, thresholdPercent: nextPct } : item,
+                                    prev.map(item =>
+                                      item.clientId === row.clientId
+                                        ? { ...item, thresholdPercent: nextPct }
+                                        : item,
                                     ),
                                   );
+                                  setAlertFeedback(null);
                                 }}
                               />
                               <span className="billing-pct-suffix">%</span>
                             </span>
                             <span className={`billing-pill ${statusTone}`}>{statusLabel}</span>
                           </div>
-                          <label className="billing-toggle">
-                            <input
-                              type="checkbox"
-                              aria-label={`Ativar alerta de ${row.thresholdPercent}%`}
-                              checked={row.enabled}
+                          <div className="billing-alert-actions">
+                            <label className="billing-toggle">
+                              <input
+                                type="checkbox"
+                                aria-label={`Ativar alerta de ${row.thresholdPercent}%`}
+                                checked={row.enabled}
+                                disabled={alertsDisabled}
+                                onChange={e => {
+                                  const checked = e.target.checked;
+                                  setAlertRows(prev =>
+                                    prev.map(item =>
+                                      item.clientId === row.clientId
+                                        ? { ...item, enabled: checked }
+                                        : item,
+                                    ),
+                                  );
+                                  setAlertFeedback(null);
+                                }}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="billing-alert-remove-btn"
+                              aria-label={`Remover limite de ${row.thresholdPercent}%`}
                               disabled={alertsDisabled}
-                              onChange={e => {
-                                const checked = e.target.checked;
-                                setAlertRows(prev =>
-                                  prev.map((item, i) =>
-                                    i === index ? { ...item, enabled: checked } : item,
-                                  ),
-                                );
-                              }}
-                            />
-                          </label>
+                              onClick={() => handleRemoveAlertRow(row.clientId)}
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
+                              <span>Remover</span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })
                   )}
                 </div>
+
+                {!alertValidation.valid && alertValidation.error ? (
+                  <Notice error>{alertValidation.error}</Notice>
+                ) : null}
 
                 <div className="billing-alert-field">
                   <label htmlFor="billing-alert-channel">Canal de notificação</label>
@@ -1243,7 +1344,11 @@ export default function FaturamentoPage() {
                 <button
                   type="submit"
                   className="billing-save-btn"
-                  disabled={alertsDisabled || (alertRows.length === 0 && !confirmClearAlerts)}
+                  disabled={
+                    alertsDisabled ||
+                    !alertValidation.valid ||
+                    (alertRows.length === 0 && !confirmClearAlerts)
+                  }
                 >
                   {savingAlerts ? 'Salvando…' : 'Salvar alertas'}
                 </button>
