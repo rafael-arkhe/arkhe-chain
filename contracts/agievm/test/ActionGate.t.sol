@@ -1786,10 +1786,11 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        leanImt.setSignatureVerifier(verifier);
         bytes32 issuerId = keccak256("issuer.arkhe.toolcall.v1");
         bytes32 leaf0 = keccak256("cred.toolcall.0");
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+        (, bytes32 root1) = leanImt.registerHolderCredentialLeaf(issuerId, leaf0, signer);
 
         gate.setOpenACVerifier(leanImt);
         gate.setOpenACRequired(true);
@@ -1812,8 +1813,9 @@ contract ActionGateTest is Test {
             zeroFlagsReq.signature = abi.encodePacked(r, s, v);
         }
         bytes32 nullifierZero = keccak256("null-toolcall-zero-flags");
-        IOpenACVerifier.IdentityProof memory proofZero = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proofZero = _buildSignedIdentityProof(
             leanImt,
+            SIGNER_PK,
             nullifierZero,
             POLICY_ID,
             zeroFlagsHash,
@@ -1846,8 +1848,9 @@ contract ActionGateTest is Test {
             proofOnlyReq.signature = abi.encodePacked(r, s, v);
         }
         bytes32 nullifierProofOnly = keccak256("null-toolcall-proof-only");
-        IOpenACVerifier.IdentityProof memory proofOnlyIdentity = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proofOnlyIdentity = _buildSignedIdentityProof(
             leanImt,
+            SIGNER_PK,
             nullifierProofOnly,
             POLICY_ID,
             proofOnlyHash,

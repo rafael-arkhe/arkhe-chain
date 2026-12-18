@@ -11,6 +11,7 @@ import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
+import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
 
 /// @title VerifierContractTest
 /// @notice Suíte parametrizada de contrato `IProofSchemeVerifier` executada sobre os adaptadores
@@ -80,16 +81,26 @@ contract VerifierContractTest is Test {
     }
 
     function test_pq_stark_adapter_contract_invariants() public {
-        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
+        PqStarkVerifierAdapter unconfigured = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(0));
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
         inputs[1] = bytes32(uint256(44));
 
-        _assertRejectsWrongScheme(adapter, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, hex"01", inputs);
-        _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
-        _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
+        _assertRejectsWrongScheme(unconfigured, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, hex"01", inputs);
+        _assertRejectsEmptyInputs(unconfigured, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
+        _assertRejectsMalformedEnvelope(unconfigured, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
 
-        // Qualquer payload PQ-STARK malformado/forjado falha fechado com REJECTED_INVALID_PROOF.
+        // Sem verificador externo configurado, qualquer payload falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
+        (bool okUnconf, bytes32 reasonUnconf) = unconfigured.verifyProofEnvelope(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
+        );
+        assertFalse(okUnconf);
+        assertEq(reasonUnconf, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+
+        // Com verificador externo configurado, qualquer payload malformado/forjado falha fechado com REJECTED_INVALID_PROOF.
+        MockWinterfellStarkVerifier externalVerifier = new MockWinterfellStarkVerifier(PQ_IMAGE_ID, 127);
+        PqStarkVerifierAdapter adapter =
+            new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(externalVerifier));
         (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
         );

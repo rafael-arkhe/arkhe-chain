@@ -3,7 +3,9 @@ use crate::gate::{
     GateAction, GateDecision, L4GovernanceGate, MetacognitiveProfile, VerificationOutcome,
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
-use crate::ledger::{AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot};
+use crate::ledger::{
+    AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot, LedgerVerificationStatus,
+};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
     resolve_weight_payload, PromotionMetrics, PromotionRequest, PromotionTracker, WeightChunkStore,
@@ -31,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -323,7 +325,8 @@ pub struct GovernanceEngine {
     max_attestation_age_secs: u64,
     lease_ttl_secs: u64,
     ledger: Arc<Mutex<AuditLedger>>,
-    replay_journal: GovernanceReplayJournal,
+    ledger_verification_status: Arc<RwLock<LedgerVerificationStatus>>,
+    replay_journal: Mutex<GovernanceReplayJournal>,
     proposals: HashMap<Digest32, ProposalRecord>,
     lease_counter: u64,
     policy: AuthorityPolicyManifest,
@@ -339,11 +342,14 @@ impl GovernanceEngine {
             Some(path) => AuditLedger::open(path)?,
             None => AuditLedger::in_memory(),
         };
+        let initial_verification_status =
+            LedgerVerificationStatus::valid(ledger.len(), ledger.head_hash().to_hex());
         let ledger = Arc::new(Mutex::new(ledger));
-        let replay_journal = match config.replay_journal_path {
+        let ledger_verification_status = Arc::new(RwLock::new(initial_verification_status));
+        let replay_journal = Mutex::new(match config.replay_journal_path {
             Some(path) => GovernanceReplayJournal::open(path)?,
             None => GovernanceReplayJournal::in_memory()?,
-        };
+        });
         let replay_store = AuditLedgerReplayStore::from_ledger(Arc::clone(&ledger))?;
         let human_registry = HumanQuorumRegistry::new(
             SIDECAR_CHAIN_ID,
@@ -456,6 +462,7 @@ impl GovernanceEngine {
             max_attestation_age_secs: DEFAULT_MAX_ATTESTATION_AGE_SECS,
             lease_ttl_secs: config.lease_ttl_secs.max(1),
             ledger,
+            ledger_verification_status,
             replay_journal,
             proposals: HashMap::new(),
             lease_counter: 0,
@@ -541,13 +548,38 @@ impl GovernanceEngine {
         Arc::clone(&self.ledger)
     }
 
+    pub(crate) fn try_ledger(&self) -> Option<MutexGuard<'_, AuditLedger>> {
+        self.ledger.try_lock().ok()
+    }
+
+    pub fn ledger_verification_status(&self) -> LedgerVerificationStatus {
+        self.ledger_verification_status
+            .read()
+            .expect("bloqueio de leitura do LedgerVerificationStatus não deve estar envenenado")
+            .clone()
+    }
+
+    pub fn ledger_verification_status_handle(&self) -> Arc<RwLock<LedgerVerificationStatus>> {
+        Arc::clone(&self.ledger_verification_status)
+    }
+
+    pub fn set_ledger_verification_status(&self, status: LedgerVerificationStatus) {
+        let mut guard = self
+            .ledger_verification_status
+            .write()
+            .expect("bloqueio de escrita do LedgerVerificationStatus não deve estar envenenado");
+        *guard = status;
+    }
+
     /// Retorna um receptor `watch` somente leitura para o instantâneo de saúde do ledger.
     pub fn ledger_health_receiver(&self) -> tokio::sync::watch::Receiver<LedgerHealthSnapshot> {
         self.ledger().health_snapshot_receiver()
     }
 
-    pub fn replay_journal(&self) -> &GovernanceReplayJournal {
-        &self.replay_journal
+    pub fn replay_journal(&self) -> MutexGuard<'_, GovernanceReplayJournal> {
+        self.replay_journal
+            .lock()
+            .expect("bloqueio do GovernanceReplayJournal não deve estar envenenado")
     }
 
     /// Constrói a política de verificação RSI vinculada às chaves de telemetria confiáveis.
@@ -808,37 +840,43 @@ impl GovernanceEngine {
         package: &ConstitutionalUpdatePackage,
     ) -> Result<GateDecisionLease, GovernanceError> {
         let now = current_unix_timestamp();
-        let decision = match self.constitutional_verifier.verify_package(
-            package,
-            &mut self.replay_journal,
-            now,
-        ) {
-            Ok(update_hash) => {
-                let hash_hex = hex::encode(update_hash);
-                GateDecision {
-                    allowed: true,
-                    action: GateAction::Continue,
-                    reason: "Atualização constitucional verificada (INV-ARKHE-07/09/10/14/15/17)."
-                        .to_string(),
+        let decision = {
+            let mut replay_journal = self
+                .replay_journal
+                .lock()
+                .expect("bloqueio do GovernanceReplayJournal não deve estar envenenado");
+            match self
+                .constitutional_verifier
+                .verify_package(package, &mut *replay_journal, now)
+            {
+                Ok(update_hash) => {
+                    let hash_hex = hex::encode(update_hash);
+                    GateDecision {
+                        allowed: true,
+                        action: GateAction::Continue,
+                        reason:
+                            "Atualização constitucional verificada (INV-ARKHE-07/09/10/14/15/17)."
+                                .to_string(),
+                        interrupt_signal: None,
+                        verdict: None,
+                        evidence_accumulator_hash: Some(hash_hex),
+                        benchmark_suite_digest: None,
+                        evaluator_receipt_hash: None,
+                        error: None,
+                    }
+                }
+                Err(err) => GateDecision {
+                    allowed: false,
+                    action: GateAction::Rollback,
+                    reason: format!("Falha na verificação constitucional: {err}"),
                     interrupt_signal: None,
                     verdict: None,
-                    evidence_accumulator_hash: Some(hash_hex),
+                    evidence_accumulator_hash: None,
                     benchmark_suite_digest: None,
                     evaluator_receipt_hash: None,
-                    error: None,
-                }
+                    error: Some(err),
+                },
             }
-            Err(err) => GateDecision {
-                allowed: false,
-                action: GateAction::Rollback,
-                reason: format!("Falha na verificação constitucional: {err}"),
-                interrupt_signal: None,
-                verdict: None,
-                evidence_accumulator_hash: None,
-                benchmark_suite_digest: None,
-                evaluator_receipt_hash: None,
-                error: Some(err),
-            },
         };
         let evidence_hash = decision
             .evidence_accumulator_hash
@@ -1038,11 +1076,15 @@ impl GovernanceEngine {
             };
 
         if let Some(const_pkg) = &req.constitutional_update {
-            if let Err(err) = self.constitutional_verifier.verify_package(
-                const_pkg,
-                &mut self.replay_journal,
-                now,
-            ) {
+            let verify_res = {
+                let mut replay_journal = self
+                    .replay_journal
+                    .lock()
+                    .expect("bloqueio do GovernanceReplayJournal não deve estar envenenado");
+                self.constitutional_verifier
+                    .verify_package(const_pkg, &mut *replay_journal, now)
+            };
+            if let Err(err) = verify_res {
                 let mut rejected = metrics;
                 rejected.status = "REJECTED_CONSTITUTIONAL_VIOLATION".to_string();
                 return self.finalize_promotion_decision(

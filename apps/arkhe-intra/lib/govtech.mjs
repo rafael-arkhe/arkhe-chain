@@ -78,7 +78,12 @@ export function govSettings(user,input) {
       fail(Number.isSafeInteger(input.limit)&&input.limit>=0&&input.limit<=10000000000&&Number.isSafeInteger(input.humanAbove)&&input.humanAbove>=0&&input.humanAbove<=input.limit,400,'Alçadas inválidas.');
       p.limit=input.limit;p.humanAbove=input.humanAbove;
     } else fail(false,400,'Ação inválida.');
-    cfg.revision++;db().prepare('UPDATE gov_config SET value=? WHERE id=1').run(JSON.stringify(cfg));append(user,input.action==='stop'?'emergency-stop':'policy-updated',null,{revision:cfg.revision,stopped:cfg.stopped,agency:input.agency||null});return cfg;
+    cfg.revision++;db().prepare('UPDATE gov_config SET value=? WHERE id=1').run(JSON.stringify(cfg));append(user,input.action==='stop'?'emergency-stop':'policy-updated',null,{revision:cfg.revision,stopped:cfg.stopped,agency:input.agency||null});
+    for(const c of all().filter(c=>c.status==='authorized'&&(input.action==='stop'||c.agency===input.agency))) {
+      c.status='revalidation_required';c.review=null;c.revision++;save(c);
+      append(user,'authorization-invalidated',c,{status:c.status,proposalDigest:c.digest,policyDigest:c.proof?.policyDigest||null,review:null,receipt:c.receipt,policyRevision:cfg.revision,reason:input.action==='stop'?'emergency-stop':'policy-updated'});
+    }
+    return cfg;
   });
 }
 export function govChallenge(user,id) {
@@ -106,7 +111,7 @@ export function govAction(user,id,input) {
       fail(user.role==='owner',403,'Execução exige governança.');
       if(c.status==='executed') return c;
       fail(c.status==='authorized',409,'Processo sem autorização.');const proof=validate(user,c);
-      fail(c.review&&c.proof.policyRevision===proof.policyRevision&&c.proof.policyDigest===proof.policyDigest,409,'Política alterada; solicite nova revisão.');
+      fail(c.review&&c.proof.policyDigest===proof.policyDigest,409,'Política alterada; solicite nova revisão.');
       // Local effect + journal + evidence share one SQLite transaction. No remote exactly-once claim.
       const release=externalRelease();
       fail(release.released===false,409,'Efeito externo não habilitado.');
@@ -114,7 +119,7 @@ export function govAction(user,id,input) {
       c.receipt={domain:'arkhe-govtech/synthetic-receipt/v1',operationId,caseId:c.id,proposalDigest:c.digest,policyDigest:proof.policyDigest,target:kinds.find(k=>k.id===c.kind).target,total:proof.total,at:new Date().toISOString(),externalEffect:release.released};
       db().prepare('INSERT INTO gov_journal VALUES(?,?,?)').run(operationId,c.id,JSON.stringify(c.receipt));c.status='executed';
     } else if(input.action==='resubmit') {
-      fail((user.id===c.authorId||user.role==='owner')&&c.status==='authorized',403,'Somente o autor ou a governança pode solicitar nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
+      fail(user.id===c.authorId||user.role==='owner',403,'Somente o autor ou a governança pode solicitar nova revisão.');fail(['revalidation_required','authorized'].includes(c.status),409,'Estado inválido para nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
     } else fail(false,400,'Ação inválida.');
     c.revision++;save(c);append(user,input.action,c,{status:c.status,proposalDigest:c.digest,policyDigest:c.proof?.policyDigest||null,review:c.review,receipt:c.receipt,reason:c.rejection||null});return c;
   });

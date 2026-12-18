@@ -1,7 +1,7 @@
 use crate::ledger_store::SqliteWalAuditLedgerStore;
 use arkhe_core::{hash_blake3, hash_domain, Digest32};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::sync::watch;
 
@@ -221,6 +221,36 @@ impl AuditLedgerEntry {
     }
 }
 
+/// Cached verification status of the hash-chained `AuditLedger`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerVerificationStatus {
+    pub chain_valid: bool,
+    pub verified_len: usize,
+    pub head_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl LedgerVerificationStatus {
+    pub fn valid(verified_len: usize, head_hash: String) -> Self {
+        Self {
+            chain_valid: true,
+            verified_len,
+            head_hash,
+            last_error: None,
+        }
+    }
+
+    pub fn invalid(verified_len: usize, head_hash: String, error: String) -> Self {
+        Self {
+            chain_valid: false,
+            verified_len,
+            head_hash,
+            last_error: Some(error),
+        }
+    }
+}
+
 /// Instantâneo verificado em O(1) do estado de saúde do `AuditLedger`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerHealthSnapshot {
@@ -249,6 +279,7 @@ pub struct AuditLedger {
     head_hash: Digest32,
     len: u64,
     latest_checkpoint: Option<CheckpointDigest>,
+    path: Option<PathBuf>,
     health_tx: watch::Sender<LedgerHealthSnapshot>,
 }
 
@@ -283,8 +314,11 @@ impl AuditLedger {
         path: P,
         checkpoint_interval: u64,
     ) -> Result<Self, LedgerError> {
-        let store = SqliteWalAuditLedgerStore::open(path, checkpoint_interval)?;
-        Self::with_store(Box::new(store))
+        let path_buf = path.as_ref().to_path_buf();
+        let store = SqliteWalAuditLedgerStore::open(&path_buf, checkpoint_interval)?;
+        let mut ledger = Self::with_store(Box::new(store))?;
+        ledger.path = Some(path_buf);
+        Ok(ledger)
     }
 
     /// Constrói um `AuditLedger` a partir de uma implementação customizada de [`AuditLedgerStore`].
@@ -303,6 +337,7 @@ impl AuditLedger {
             head_hash: snapshot.head_hash,
             len: snapshot.len,
             latest_checkpoint: snapshot.latest_checkpoint,
+            path: None,
             health_tx,
         })
     }
@@ -349,6 +384,10 @@ impl AuditLedger {
     /// Verifica apenas o último checkpoint persistido e a janela limitada de cauda (O(K)).
     pub fn verify_tail_since_checkpoint(&self) -> Result<LedgerHeadSnapshot, LedgerError> {
         self.store.verify_tail_since_checkpoint()
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Retorna um receptor `watch` para leituras em O(1) do instantâneo verificado do ledger.
@@ -398,16 +437,20 @@ impl AuditLedger {
         Ok(entry)
     }
 
-    /// Recomputa e verifica o `payload_hash`, o vínculo `previous_hash` e o `entry_hash`
-    /// de uma fatia de entradas do ledger de auditoria.
-    pub fn verify_entries(entries: &[AuditLedgerEntry]) -> Result<(), LedgerError> {
+    /// Recalcula e verifica uma fatia de entradas da cadeia de hashes.
+    pub fn verify_entries(
+        entries: &[AuditLedgerEntry],
+    ) -> Result<LedgerVerificationStatus, LedgerError> {
         let mut expected_prev = Digest32::ZERO.to_hex();
         for (idx, entry) in entries.iter().enumerate() {
             let expected_seq = (idx as u64) + 1;
             verify_entry_link(entry, expected_seq, &expected_prev)?;
             expected_prev = entry.entry_hash.clone();
         }
-        Ok(())
+        Ok(LedgerVerificationStatus::valid(
+            entries.len(),
+            expected_prev,
+        ))
     }
 
     /// Recalcula e verifica toda a cadeia histórica de forma paginada.

@@ -1036,8 +1036,8 @@ pub async fn revoke_token_http(
 }
 
 /// Hydrate or reconcile the local [`arkhe_platform::EntitlementCache`] from PostgreSQL
-/// `tenant_billing_accounts` under `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`)
-/// for the given tenant IDs.
+/// `tenant_billing_accounts` in bounded `SECURITY DEFINER` batches
+/// (`arkhe_batch_get_tenant_entitlements`) for the given tenant IDs.
 pub async fn hydrate_entitlement_cache_from_db(
     pool: &sqlx::PgPool,
     cache: &arkhe_platform::EntitlementCache,
@@ -1046,60 +1046,23 @@ pub async fn hydrate_entitlement_cache_from_db(
     if tenant_ids.is_empty() {
         return 0;
     }
-
-    let db_sem = Arc::new(tokio::sync::Semaphore::new(
-        crate::meter_worker::MAX_CONCURRENT_DB_OPS,
-    ));
-    let mut tasks = tokio::task::JoinSet::new();
-
-    for tenant_id in tenant_ids {
-        let pool = pool.clone();
-        let tenant_id = tenant_id.clone();
-        let db_sem = Arc::clone(&db_sem);
-        tasks.spawn(async move {
-            let _db_permit = db_sem
-                .acquire()
-                .await
-                .expect("db semaphore should never be closed");
-            let Ok(mut tx) = pool.begin().await else {
-                return None;
-            };
-            if sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-                .bind(&tenant_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-            {
-                return None;
+    match crate::billing_api::pg_batch_get_tenant_entitlements(pool, tenant_ids).await {
+        Ok(entitlements) => {
+            let updated = entitlements.len();
+            if updated > 0 {
+                cache.hydrate(entitlements);
             }
-            let row = sqlx::query(
-                "SELECT tenant_id, plan_tier, status, updated_at
-                 FROM tenant_billing_accounts
-                 WHERE tenant_id = $1",
-            )
-            .bind(&tenant_id)
-            .fetch_optional(&mut *tx)
-            .await;
-            let _ = tx.commit().await;
-            row.ok()
-                .flatten()
-                .map(|r| arkhe_platform::TenantEntitlement {
-                    tenant_id: r.get("tenant_id"),
-                    plan_tier: r.get("plan_tier"),
-                    status: r.get("status"),
-                    updated_at: r.get("updated_at"),
-                })
-        });
-    }
-
-    let mut updated = 0usize;
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(Some(entitlement)) = res {
-            cache.hydrate([entitlement]);
-            updated += 1;
+            updated
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                tenant_count = tenant_ids.len(),
+                "failed to batch-hydrate entitlement cache from PostgreSQL"
+            );
+            0
         }
     }
-    updated
 }
 
 /// Spawn a background subscriber listening on `billing.entitlement.updates`
