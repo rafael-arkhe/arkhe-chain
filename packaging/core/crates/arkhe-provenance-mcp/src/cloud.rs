@@ -121,6 +121,9 @@ pub struct MetricsRegistry {
     pub meter_sync_retries: AtomicU64,
     pub billing_rejected_inactive: AtomicU64,
     pub quota_alerts_triggered: AtomicU64,
+    pub quota_alerts_delivered: AtomicU64,
+    pub quota_alerts_retried: AtomicU64,
+    pub quota_alerts_dead_letter: AtomicU64,
     pub webhook_accepted: AtomicU64,
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
@@ -182,6 +185,9 @@ impl MetricsRegistry {
         let ms_retries = self.meter_sync_retries.load(Ordering::Relaxed);
         let bill_rej = self.billing_rejected_inactive.load(Ordering::Relaxed);
         let qa_trig = self.quota_alerts_triggered.load(Ordering::Relaxed);
+        let qa_deliv = self.quota_alerts_delivered.load(Ordering::Relaxed);
+        let qa_retry = self.quota_alerts_retried.load(Ordering::Relaxed);
+        let qa_dlq = self.quota_alerts_dead_letter.load(Ordering::Relaxed);
 
         let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
         let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
@@ -247,6 +253,11 @@ impl MetricsRegistry {
              # HELP arkhe_billing_quota_alerts_triggered_total Idempotent tenant quota threshold alerts triggered.\n\
              # TYPE arkhe_billing_quota_alerts_triggered_total counter\n\
              arkhe_billing_quota_alerts_triggered_total {qa_trig}\n\
+             # HELP arkhe_billing_quota_alert_deliveries_total Quota alert outbox delivery outcomes.\n\
+             # TYPE arkhe_billing_quota_alert_deliveries_total counter\n\
+             arkhe_billing_quota_alert_deliveries_total{{outcome=\"delivered\"}} {qa_deliv}\n\
+             arkhe_billing_quota_alert_deliveries_total{{outcome=\"retried\"}} {qa_retry}\n\
+             arkhe_billing_quota_alert_deliveries_total{{outcome=\"dead_letter\"}} {qa_dlq}\n\
              # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
              # TYPE arkhe_stripe_webhooks_total counter\n\
              arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\

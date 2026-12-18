@@ -787,9 +787,45 @@ async fn seed_quota_alert_rules_rls(
     tx.commit().await.expect("commit alert seed tx");
 }
 
+static QUOTA_ALERT_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn disable_quota_alert_rules_rls(pool: &sqlx::PgPool, tenant_ids: &[String]) {
+    for tenant_id in tenant_ids {
+        let mut tx = pool.begin().await.expect("begin alert cleanup tx");
+        sqlx::query(billing_api::SQL_SET_LOCAL_TENANT)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await
+            .expect("set local tenant for alert cleanup");
+        sqlx::query(
+            "UPDATE billing_quota_alerts
+             SET enabled = false, updated_at = clock_timestamp()
+             WHERE tenant_id = $1",
+        )
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .expect("disable billing_quota_alerts");
+        sqlx::query(
+            "UPDATE billing_quota_alert_deliveries
+             SET status = 'delivered',
+                 delivered_at = COALESCE(delivered_at, clock_timestamp()),
+                 claimed_by = '',
+                 claim_expires_at = to_timestamp(0)
+             WHERE tenant_id = $1 AND status = 'pending'",
+        )
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await
+        .expect("clear pending billing_quota_alert_deliveries");
+        tx.commit().await.expect("commit alert cleanup tx");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
+    let _guard = QUOTA_ALERT_DB_LOCK.lock().await;
     let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
@@ -1052,11 +1088,14 @@ async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
     assert_eq!(idem_report.alerts_triggered, 0);
     assert_eq!(idem_report.alerts_skipped_idempotent, (2 * n) as u64);
     assert_eq!(notifier.count(), 2 * n);
+
+    disable_quota_alert_rules_rls(&idem_pool, &tenant_ids).await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
+    let _guard = QUOTA_ALERT_DB_LOCK.lock().await;
     let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
@@ -1220,6 +1259,8 @@ async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
     let eval_report = eval_task.await.unwrap();
     assert_eq!(hydrated_concurrent, n);
     assert_eq!(eval_report.tenants_checked, n as u64);
+
+    disable_quota_alert_rules_rls(&pool, &tenant_ids).await;
 }
 
 struct RevocationTestFixture {
@@ -1711,4 +1752,419 @@ async fn operator_global_revocation_persists_across_restart() {
             "expected TOKEN_REVOKED, got: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn alert_delivery_worker_lease_always_exceeds_http_timeout() {
+    let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://postgres@127.0.0.1:5432/unused")
+        .expect("lazy pool");
+    let worker = arkhe_provenance_mcp::AlertDeliveryWorker::new(
+        lazy_pool,
+        Arc::new(arkhe_provenance_mcp::MultiChannelAlertDispatcher::default()),
+        Arc::new(MetricsRegistry::default()),
+    )
+    .with_http_timeout(Duration::from_secs(30))
+    .with_lease_duration(Duration::from_secs(5));
+    assert!(
+        worker.effective_lease_duration() > worker.http_timeout,
+        "effective lease ({:?}) must strictly exceed http_timeout ({:?})",
+        worker.effective_lease_duration(),
+        worker.http_timeout
+    );
+}
+
+type RecordedWebhooks = Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>;
+
+async fn spawn_mock_webhook_receiver(
+    fail_first_n: u32,
+    failure_status: axum::http::StatusCode,
+) -> (String, Arc<AtomicU32>, RecordedWebhooks) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    #[derive(Clone)]
+    struct MockState {
+        calls: Arc<AtomicU32>,
+        fail_first_n: u32,
+        failure_status: StatusCode,
+        received: RecordedWebhooks,
+    }
+
+    async fn handle_webhook(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> StatusCode {
+        let attempt = state.calls.fetch_add(1, Ordering::SeqCst);
+        let idem = headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        state.received.lock().unwrap().push((idem, body));
+        if attempt < state.fail_first_n {
+            state.failure_status
+        } else {
+            StatusCode::OK
+        }
+    }
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/webhook", post(handle_webhook))
+        .with_state(MockState {
+            calls: Arc::clone(&calls),
+            fail_first_n,
+            failure_status,
+            received: Arc::clone(&received),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock webhook receiver");
+    let addr = listener.local_addr().expect("mock webhook addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/webhook"), calls, received)
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..011 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn quota_alert_outbox_recovers_and_delivers_after_restart_and_transient_503() {
+    let _guard = QUOTA_ALERT_DB_LOCK.lock().await;
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    let (webhook_url, calls, received) =
+        spawn_mock_webhook_receiver(1, axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Utc::now();
+    let tid = format!("tenant-outbox-503-{suffix}");
+
+    // Seed billing account, 80% webhook alert rule, and usage crossing 80% directly in PostgreSQL.
+    let acc = TenantBillingAccount {
+        tenant_id: tid.clone(),
+        stripe_customer_id: format!("cus_outbox_503_{suffix}"),
+        stripe_subscription_id: Some(format!("sub_outbox_503_{suffix}")),
+        plan_tier: "starter".into(),
+        status: "active".into(),
+        updated_at: now,
+    };
+    billing_api::pg_upsert_billing_account(&pool, &acc)
+        .await
+        .expect("upsert billing account");
+
+    let rules = vec![billing_api::QuotaAlertRow {
+        tenant_id: tid.clone(),
+        threshold_percent: 80,
+        enabled: true,
+        channel: "webhook".into(),
+        destination: webhook_url,
+        last_triggered_cycle: None,
+        last_triggered_at: None,
+    }];
+    seed_quota_alert_rules_rls(&pool, &tid, &rules).await;
+
+    let ev_key = format!("outbox-503-ev-{suffix}");
+    billing_api::pg_record_meter_event(
+        &pool,
+        &LedgerMeterEvent {
+            tenant_id: tid.clone(),
+            seat: "seat-1".into(),
+            idempotency_key: ev_key.clone(),
+            receipt_id: format!("{:064x}", 50_001u64),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        },
+    )
+    .await
+    .expect("record meter event");
+    billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        &tid,
+        &[(ev_key, format!("mtr_outbox_503_{suffix}"))],
+    )
+    .await
+    .expect("mark meter event synced");
+
+    // Plan with included_units = 1 -> 1 unit = 100% >= 80% threshold.
+    let mut plans =
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+    for plan in &mut plans {
+        if plan.plan_tier == "starter" {
+            plan.included_units = 1;
+        }
+    }
+
+    // Construct a fresh QuotaAlertEvaluator with EMPTY in-memory BillingLedger and QuotaAlertStore
+    // (simulating a cold pod restart with zero in-memory warmup).
+    let metrics = Arc::new(MetricsRegistry::default());
+    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(pool.clone()),
+        Arc::new(BillingLedger::new()),
+        plans,
+        Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new()),
+        Arc::new(arkhe_provenance_mcp::NoopAlertNotifier),
+        Arc::clone(&metrics),
+    );
+    let eval_report = evaluator.evaluate_at(now).await;
+    assert_eq!(eval_report.tenants_checked, 1);
+    assert_eq!(eval_report.alerts_triggered, 1);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "evaluator must not do inline HTTP I/O"
+    );
+
+    let (cycle_key, _, _) = arkhe_provenance_mcp::meter_worker::current_cycle_window(now);
+    let expected_key = format!("quota:{tid}:{cycle_key}:80");
+
+    // Attempt 1: fresh AlertDeliveryWorker claims pending row, receives HTTP 503, and reschedules.
+    let dispatcher = Arc::new(
+        arkhe_provenance_mcp::MultiChannelAlertDispatcher::new(Duration::from_secs(5), None)
+            .with_allow_private_ips_for_tests(true),
+    );
+    let retry_policy = RetryPolicy {
+        max_attempts: 3,
+        base_delay: Duration::from_millis(50),
+        max_delay: Duration::from_millis(200),
+    };
+    let worker_1 = arkhe_provenance_mcp::AlertDeliveryWorker::new(
+        pool.clone(),
+        Arc::clone(&dispatcher) as Arc<dyn arkhe_provenance_mcp::AlertDispatcher>,
+        Arc::clone(&metrics),
+    )
+    .with_worker_id(format!("pod-a-{suffix}"))
+    .with_retry_policy(retry_policy);
+
+    let pass1 = worker_1.deliver_once().await;
+    assert_eq!(pass1.claimed, 1);
+    assert_eq!(pass1.retried, 1);
+    assert_eq!(pass1.delivered, 0);
+    assert_eq!(metrics.quota_alerts_retried.load(Ordering::Relaxed), 1);
+
+    // Wait for backoff window and run a SECOND fresh AlertDeliveryWorker (simulating another replica).
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let worker_2 = arkhe_provenance_mcp::AlertDeliveryWorker::new(
+        pool.clone(),
+        dispatcher as Arc<dyn arkhe_provenance_mcp::AlertDispatcher>,
+        Arc::clone(&metrics),
+    )
+    .with_worker_id(format!("pod-b-{suffix}"))
+    .with_retry_policy(retry_policy);
+
+    let pass2 = worker_2.deliver_once().await;
+    assert_eq!(pass2.claimed, 1);
+    assert_eq!(pass2.delivered, 1);
+    assert_eq!(pass2.retried, 0);
+    assert_eq!(metrics.quota_alerts_delivered.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Verify PostgreSQL outbox row transitioned to status = 'delivered' with attempt_count = 2.
+    let mut tx = pool.begin().await.expect("begin verify tx");
+    sqlx::query(billing_api::SQL_SET_LOCAL_TENANT)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("set tenant");
+    let row: (String, i32, bool) = sqlx::query_as(
+        "SELECT status, attempt_count, delivered_at IS NOT NULL
+         FROM billing_quota_alert_deliveries
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(&tid)
+    .bind(&expected_key)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read outbox row");
+    tx.commit().await.expect("commit verify tx");
+
+    assert_eq!(row.0, "delivered");
+    assert_eq!(row.1, 2);
+    assert!(row.2, "delivered_at must be populated");
+
+    {
+        let payloads = received.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1].0.as_deref(), Some(expected_key.as_str()));
+        assert_eq!(payloads[1].1["tenant_id"], tid);
+        assert_eq!(payloads[1].1["threshold_percent"], 80);
+    }
+
+    disable_quota_alert_rules_rls(&pool, &[tid]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with cloud-billing migrations 001..011 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn quota_alert_outbox_moves_exhausted_deliveries_to_dead_letter() {
+    let _guard = QUOTA_ALERT_DB_LOCK.lock().await;
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect to PostgreSQL");
+
+    // Mock webhook receiver always returns HTTP 500.
+    let (webhook_url, calls, _received) =
+        spawn_mock_webhook_receiver(u32::MAX, axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Utc::now();
+    let tid = format!("tenant-outbox-dlq-{suffix}");
+
+    let acc = TenantBillingAccount {
+        tenant_id: tid.clone(),
+        stripe_customer_id: format!("cus_outbox_dlq_{suffix}"),
+        stripe_subscription_id: Some(format!("sub_outbox_dlq_{suffix}")),
+        plan_tier: "starter".into(),
+        status: "active".into(),
+        updated_at: now,
+    };
+    billing_api::pg_upsert_billing_account(&pool, &acc)
+        .await
+        .expect("upsert billing account");
+
+    let rules = vec![billing_api::QuotaAlertRow {
+        tenant_id: tid.clone(),
+        threshold_percent: 80,
+        enabled: true,
+        channel: "webhook".into(),
+        destination: webhook_url,
+        last_triggered_cycle: None,
+        last_triggered_at: None,
+    }];
+    seed_quota_alert_rules_rls(&pool, &tid, &rules).await;
+
+    let ev_key = format!("outbox-dlq-ev-{suffix}");
+    billing_api::pg_record_meter_event(
+        &pool,
+        &LedgerMeterEvent {
+            tenant_id: tid.clone(),
+            seat: "seat-1".into(),
+            idempotency_key: ev_key.clone(),
+            receipt_id: format!("{:064x}", 50_002u64),
+            overall: "PASS".into(),
+            units: 1,
+            recorded_at: now,
+            stripe_usage_record_id: None,
+        },
+    )
+    .await
+    .expect("record meter event");
+    billing_api::pg_mark_meter_events_synced_batch(
+        &pool,
+        &tid,
+        &[(ev_key, format!("mtr_outbox_dlq_{suffix}"))],
+    )
+    .await
+    .expect("mark meter event synced");
+
+    let mut plans =
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+    for plan in &mut plans {
+        if plan.plan_tier == "starter" {
+            plan.included_units = 1;
+        }
+    }
+
+    let metrics = Arc::new(MetricsRegistry::default());
+    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(pool.clone()),
+        Arc::new(BillingLedger::new()),
+        plans,
+        Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new()),
+        Arc::new(arkhe_provenance_mcp::NoopAlertNotifier),
+        Arc::clone(&metrics),
+    );
+    let eval_report = evaluator.evaluate_at(now).await;
+    assert_eq!(eval_report.alerts_triggered, 1);
+
+    let (cycle_key, _, _) = arkhe_provenance_mcp::meter_worker::current_cycle_window(now);
+    let expected_key = format!("quota:{tid}:{cycle_key}:80");
+
+    let dispatcher = Arc::new(
+        arkhe_provenance_mcp::MultiChannelAlertDispatcher::new(Duration::from_secs(5), None)
+            .with_allow_private_ips_for_tests(true),
+    );
+    let worker = arkhe_provenance_mcp::AlertDeliveryWorker::new(
+        pool.clone(),
+        dispatcher,
+        Arc::clone(&metrics),
+    )
+    .with_worker_id(format!("pod-dlq-{suffix}"))
+    .with_retry_policy(RetryPolicy {
+        max_attempts: 2,
+        base_delay: Duration::from_millis(30),
+        max_delay: Duration::from_millis(60),
+    });
+
+    // Attempt 1: HTTP 500 -> rescheduled.
+    let pass1 = worker.deliver_once().await;
+    assert_eq!(pass1.claimed, 1);
+    assert_eq!(pass1.retried, 1);
+    assert_eq!(pass1.dead_lettered, 0);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Attempt 2: HTTP 500 -> exhausted retries, moved to dead_letter.
+    let pass2 = worker.deliver_once().await;
+    assert_eq!(pass2.claimed, 1);
+    assert_eq!(pass2.dead_lettered, 1);
+    assert_eq!(metrics.quota_alerts_dead_letter.load(Ordering::Relaxed), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Prometheus exposition must include the dead_letter counter.
+    let prom = metrics.render_prometheus();
+    assert!(
+        prom.contains("arkhe_billing_quota_alert_deliveries_total{outcome=\"dead_letter\"} 1"),
+        "expected dead_letter Prometheus metric, got:\n{prom}"
+    );
+
+    // Attempt 3: dead_letter rows are never re-claimed.
+    let pass3 = worker.deliver_once().await;
+    assert_eq!(pass3.claimed, 0);
+
+    // Verify PostgreSQL row state.
+    let mut tx = pool.begin().await.expect("begin verify dlq tx");
+    sqlx::query(billing_api::SQL_SET_LOCAL_TENANT)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("set tenant");
+    let row: (String, i32, Option<String>) = sqlx::query_as(
+        "SELECT status, attempt_count, last_error
+         FROM billing_quota_alert_deliveries
+         WHERE tenant_id = $1 AND idempotency_key = $2",
+    )
+    .bind(&tid)
+    .bind(&expected_key)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read dlq outbox row");
+    tx.commit().await.expect("commit verify dlq tx");
+
+    assert_eq!(row.0, "dead_letter");
+    assert_eq!(row.1, 2);
+    assert!(
+        row.2.as_deref().unwrap_or("").contains("500"),
+        "expected last_error to record HTTP 500, got {:?}",
+        row.2
+    );
+
+    disable_quota_alert_rules_rls(&pool, &[tid]).await;
 }

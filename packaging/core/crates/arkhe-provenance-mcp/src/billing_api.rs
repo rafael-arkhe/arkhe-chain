@@ -3036,11 +3036,7 @@ fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'
             Ok(())
         }
         "webhook" => {
-            let parsed = reqwest::Url::parse(dest)
-                .map_err(|_| "valid http(s) URL destination is required for webhook alerts")?;
-            if !matches!(parsed.scheme(), "https" | "http") || !parsed.origin().is_tuple() {
-                return Err("webhook destination must use https or http with a valid host");
-            }
+            crate::alert_dispatcher::validate_webhook_url_static(dest)?;
             Ok(())
         }
         _ => Err("unsupported alert channel; expected 'email' or 'webhook'"),

@@ -605,7 +605,7 @@ async fn main() -> anyhow::Result<()> {
                         std::sync::Arc::clone(ledger),
                         plans,
                         std::sync::Arc::clone(&quota_alerts),
-                        std::sync::Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier),
+                        std::sync::Arc::new(arkhe_provenance_mcp::NoopAlertNotifier),
                         std::sync::Arc::clone(&metrics),
                     );
                     tracing::info!(
@@ -619,6 +619,43 @@ async fn main() -> anyhow::Result<()> {
                             shutdown_rx.clone(),
                         ),
                     );
+
+                    if let Some(pg) = &pool {
+                        let delivery_secs: u64 =
+                            std::env::var("ARKHE_QUOTA_ALERT_DELIVERY_INTERVAL_SECS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .filter(|&s| s > 0)
+                                .unwrap_or(5);
+                        let lease_secs: u64 = std::env::var("ARKHE_QUOTA_ALERT_LEASE_SECS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .filter(|&s| s > 0)
+                            .unwrap_or(60);
+                        let dispatcher =
+                            arkhe_provenance_mcp::MultiChannelAlertDispatcher::from_env();
+                        let http_timeout = dispatcher.http_timeout;
+                        let delivery_worker = arkhe_provenance_mcp::AlertDeliveryWorker::new(
+                            pg.clone(),
+                            std::sync::Arc::new(dispatcher),
+                            std::sync::Arc::clone(&metrics),
+                        )
+                        .with_http_timeout(http_timeout)
+                        .with_lease_duration(std::time::Duration::from_secs(lease_secs));
+                        tracing::info!(
+                            delivery_interval_secs = delivery_secs,
+                            lease_secs = delivery_worker.effective_lease_duration().as_secs(),
+                            worker_id = %delivery_worker.worker_id,
+                            "starting background quota alert outbox delivery worker"
+                        );
+                        supervisor.register(
+                            "alert_delivery_worker",
+                            delivery_worker.spawn_background_loop(
+                                std::time::Duration::from_secs(delivery_secs),
+                                shutdown_rx.clone(),
+                            ),
+                        );
+                    }
                 }
             }
             if let (Some(broker_arc), Some(ledger)) = (&broker, &billing_ledger) {

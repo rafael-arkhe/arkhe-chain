@@ -5,6 +5,7 @@
 //! builds without a database because the SQL is a runtime string, not a
 //! compile-time query.
 
+pub mod alert_dispatcher;
 pub mod api_keys;
 pub mod billing_api;
 pub mod cloud;
@@ -12,6 +13,7 @@ pub mod consumer;
 pub mod http_error;
 pub mod meter_worker;
 pub mod supervisor;
+pub use alert_dispatcher::{EmailProviderConfig, MultiChannelAlertDispatcher};
 pub use api_keys::ApiKeyStore;
 pub use billing_api::{HttpStripeClient, StripeApiClient, StripeSummaryCache};
 pub use cloud::{
@@ -21,8 +23,9 @@ pub use cloud::{
 };
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
-    AlertDispatcher, DeliveryOutcome, LoggingAlertNotifier, MeterSyncWorker, NoopAlertNotifier,
-    QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy, SyncPassReport,
+    AlertDeliveryReport, AlertDeliveryWorker, AlertDispatcher, DeliveryOutcome,
+    LoggingAlertNotifier, MeterSyncWorker, NoopAlertNotifier, QuotaAlertEvaluator, QuotaAlertStore,
+    RetryPolicy, SyncPassReport,
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 

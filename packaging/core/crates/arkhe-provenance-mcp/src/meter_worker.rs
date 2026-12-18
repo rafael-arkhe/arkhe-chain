@@ -812,6 +812,11 @@ impl QuotaAlertEvaluator {
     }
 
     /// Evaluate all tenants with configured quota alerts for the cycle containing `now`.
+    ///
+    /// When PostgreSQL is configured, discovers tenants with enabled alert rules directly
+    /// from `billing_quota_alerts` via `arkhe_list_quota_alert_tenants` (surviving pod restarts
+    /// with zero in-memory warmup) and enqueues `pending` outbox rows in
+    /// `billing_quota_alert_deliveries` without performing inline network I/O.
     pub async fn evaluate_at(&self, now: DateTime<Utc>) -> AlertEvalReport {
         let mut report = AlertEvalReport::default();
         let (cycle_key, period_start, period_end) = current_cycle_window(now);
@@ -824,10 +829,32 @@ impl QuotaAlertEvaluator {
         }
 
         if let Some(pool) = &self.pool {
+            let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
+            let pg_tenants_res = {
+                let _db_permit = db_sem
+                    .acquire()
+                    .await
+                    .expect("db semaphore should never be closed");
+                billing_api::pg_list_quota_alert_tenants(pool, 1000).await
+            };
+            match pg_tenants_res {
+                Ok(pg_tenants) => {
+                    for tid in pg_tenants {
+                        if !tenant_ids.contains(&tid) {
+                            tenant_ids.push(tid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to discover quota alert tenants from postgres; continuing with in-memory tenants"
+                    );
+                }
+            }
             if tenant_ids.is_empty() {
                 return report;
             }
-            let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
             let mut tasks = JoinSet::new();
             for tenant_id in tenant_ids {
                 let pool = pool.clone();
@@ -1107,6 +1134,372 @@ impl QuotaAlertEvaluator {
                                 tenants_checked = report.tenants_checked,
                                 alerts_triggered = report.alerts_triggered,
                                 "completed quota alert evaluation pass"
+                            );
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Summary of one outbox alert delivery pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AlertDeliveryReport {
+    pub claimed: u64,
+    pub delivered: u64,
+    pub retried: u64,
+    pub dead_lettered: u64,
+}
+
+/// Lease-coordinated background worker that claims `pending` rows from
+/// `billing_quota_alert_deliveries` via `FOR UPDATE SKIP LOCKED`, dispatches them
+/// through an [`AlertDispatcher`] without holding PostgreSQL connections during network I/O,
+/// reschedules transient failures with exponential backoff, and moves exhausted or
+/// permanently failed rows to `dead_letter`.
+#[derive(Clone)]
+pub struct AlertDeliveryWorker {
+    pub pool: PgPool,
+    pub dispatcher: Arc<dyn AlertDispatcher>,
+    pub metrics: Arc<MetricsRegistry>,
+    pub retry_policy: RetryPolicy,
+    pub batch_size: usize,
+    pub max_concurrency: usize,
+    pub worker_id: String,
+    pub lease_duration: Duration,
+    pub http_timeout: Duration,
+}
+
+impl AlertDeliveryWorker {
+    pub fn new(
+        pool: PgPool,
+        dispatcher: Arc<dyn AlertDispatcher>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        Self {
+            pool,
+            dispatcher,
+            metrics,
+            retry_policy: RetryPolicy {
+                max_attempts: 5,
+                base_delay: Duration::from_secs(5),
+                max_delay: Duration::from_secs(300),
+            },
+            batch_size: 50,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            worker_id: default_worker_id(),
+            lease_duration: DEFAULT_LEASE_DURATION,
+            http_timeout: crate::alert_dispatcher::DEFAULT_ALERT_HTTP_TIMEOUT,
+        }
+    }
+
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
+    }
+
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size.max(1);
+        self
+    }
+
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency.max(1);
+        self
+    }
+
+    pub fn with_worker_id(mut self, worker_id: impl Into<String>) -> Self {
+        self.worker_id = worker_id.into();
+        self
+    }
+
+    pub fn with_lease_duration(mut self, lease_duration: Duration) -> Self {
+        self.lease_duration = lease_duration;
+        self
+    }
+
+    pub fn with_http_timeout(mut self, http_timeout: Duration) -> Self {
+        self.http_timeout = http_timeout;
+        self
+    }
+
+    /// Returns a lease duration strictly exceeding `http_timeout` so healthy workers
+    /// do not lose their outbox row claim mid-request.
+    pub fn effective_lease_duration(&self) -> Duration {
+        let min_safe = self.http_timeout.saturating_add(Duration::from_secs(15));
+        self.lease_duration.max(min_safe)
+    }
+
+    /// Claim and process up to `batch_size` due pending outbox rows.
+    pub async fn deliver_once(&self) -> AlertDeliveryReport {
+        let mut report = AlertDeliveryReport::default();
+        let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
+        let dispatch_sem = Arc::new(Semaphore::new(self.max_concurrency.max(1)));
+        let lease_duration = self.effective_lease_duration();
+
+        let claimed = {
+            let _db_permit = db_sem
+                .acquire()
+                .await
+                .expect("db semaphore should never be closed");
+            match billing_api::pg_claim_pending_quota_alert_deliveries(
+                &self.pool,
+                &self.worker_id,
+                lease_duration,
+                self.batch_size as i32,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %self.worker_id,
+                        error = %err,
+                        "failed to claim pending quota alert outbox rows from postgres"
+                    );
+                    return report;
+                }
+            }
+        };
+
+        report.claimed = claimed.len() as u64;
+        if claimed.is_empty() {
+            return report;
+        }
+
+        let max_attempts = self.retry_policy.max_attempts.max(1);
+        let mut tasks = JoinSet::new();
+        for row in claimed {
+            let pool = self.pool.clone();
+            let dispatcher = Arc::clone(&self.dispatcher);
+            let metrics = Arc::clone(&self.metrics);
+            let db_sem = Arc::clone(&db_sem);
+            let dispatch_sem = Arc::clone(&dispatch_sem);
+            let retry_policy = self.retry_policy;
+            let worker_id = self.worker_id.clone();
+
+            tasks.spawn(async move {
+                let mut item_report = AlertDeliveryReport::default();
+                let notification = QuotaAlertNotification {
+                    idempotency_key: row.idempotency_key.clone(),
+                    tenant_id: row.tenant_id.clone(),
+                    cycle_key: row.cycle_key.clone(),
+                    threshold_percent: row.threshold_percent,
+                    current_units: row.current_units,
+                    included_units: row.included_units,
+                    usage_percent: row.usage_percent,
+                    channel: row.channel.clone(),
+                    destination: row.destination.clone(),
+                    triggered_at: row.triggered_at,
+                };
+
+                // Dispatch without holding any PostgreSQL connection.
+                let outcome = {
+                    let _permit = dispatch_sem
+                        .acquire()
+                        .await
+                        .expect("dispatch semaphore should never be closed");
+                    dispatcher.dispatch(&notification).await
+                };
+
+                match outcome {
+                    DeliveryOutcome::Delivered => {
+                        let _db_permit = db_sem
+                            .acquire()
+                            .await
+                            .expect("db semaphore should never be closed");
+                        match billing_api::pg_mark_quota_alert_delivered(
+                            &pool,
+                            &row.tenant_id,
+                            &row.idempotency_key,
+                            &worker_id,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                metrics
+                                    .quota_alerts_delivered
+                                    .fetch_add(1, Ordering::Relaxed);
+                                item_report.delivered = 1;
+                            }
+                            Ok(false) => {
+                                tracing::warn!(
+                                    tenant_id = %row.tenant_id,
+                                    idempotency_key = %row.idempotency_key,
+                                    worker_id = %worker_id,
+                                    "quota alert delivery lease was lost before mark-delivered"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant_id = %row.tenant_id,
+                                    idempotency_key = %row.idempotency_key,
+                                    error = %err,
+                                    "failed to mark quota alert outbox row delivered"
+                                );
+                            }
+                        }
+                    }
+                    DeliveryOutcome::RetryableFailure { reason } => {
+                        let next_attempt_num = row.attempt_count.saturating_add(1);
+                        let _db_permit = db_sem
+                            .acquire()
+                            .await
+                            .expect("db semaphore should never be closed");
+                        if next_attempt_num >= max_attempts {
+                            match billing_api::pg_mark_quota_alert_dead_letter(
+                                &pool,
+                                &row.tenant_id,
+                                &row.idempotency_key,
+                                &worker_id,
+                                &reason,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    tracing::error!(
+                                        tenant_id = %row.tenant_id,
+                                        idempotency_key = %row.idempotency_key,
+                                        attempts = next_attempt_num,
+                                        error = %reason,
+                                        "quota alert outbox row exhausted retries and moved to dead_letter"
+                                    );
+                                    metrics
+                                        .quota_alerts_dead_letter
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    item_report.dead_lettered = 1;
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        tenant_id = %row.tenant_id,
+                                        idempotency_key = %row.idempotency_key,
+                                        error = %err,
+                                        "failed to mark exhausted quota alert as dead_letter"
+                                    );
+                                }
+                            }
+                        } else {
+                            let delay = retry_policy.delay_for_attempt(row.attempt_count);
+                            let delay_chrono = chrono::Duration::from_std(delay)
+                                .unwrap_or_else(|_| chrono::Duration::seconds(60));
+                            let next_attempt_at = Utc::now() + delay_chrono;
+                            match billing_api::pg_reschedule_quota_alert_delivery(
+                                &pool,
+                                &row.tenant_id,
+                                &row.idempotency_key,
+                                &worker_id,
+                                next_attempt_at,
+                                &reason,
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    tracing::warn!(
+                                        tenant_id = %row.tenant_id,
+                                        idempotency_key = %row.idempotency_key,
+                                        attempt = next_attempt_num,
+                                        delay_ms = delay.as_millis() as u64,
+                                        error = %reason,
+                                        "rescheduled quota alert outbox row after transient failure"
+                                    );
+                                    metrics
+                                        .quota_alerts_retried
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    item_report.retried = 1;
+                                }
+                                Ok(false) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        tenant_id = %row.tenant_id,
+                                        idempotency_key = %row.idempotency_key,
+                                        error = %err,
+                                        "failed to reschedule quota alert outbox row"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    DeliveryOutcome::PermanentFailure { reason } => {
+                        let _db_permit = db_sem
+                            .acquire()
+                            .await
+                            .expect("db semaphore should never be closed");
+                        match billing_api::pg_mark_quota_alert_dead_letter(
+                            &pool,
+                            &row.tenant_id,
+                            &row.idempotency_key,
+                            &worker_id,
+                            &reason,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                tracing::error!(
+                                    tenant_id = %row.tenant_id,
+                                    idempotency_key = %row.idempotency_key,
+                                    error = %reason,
+                                    "quota alert outbox row failed permanently and moved to dead_letter"
+                                );
+                                metrics
+                                    .quota_alerts_dead_letter
+                                    .fetch_add(1, Ordering::Relaxed);
+                                item_report.dead_lettered = 1;
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    tenant_id = %row.tenant_id,
+                                    idempotency_key = %row.idempotency_key,
+                                    error = %err,
+                                    "failed to move permanently failed quota alert to dead_letter"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                item_report
+            });
+        }
+
+        while let Some(res) = tasks.join_next().await {
+            if let Ok(item) = res {
+                report.delivered += item.delivered;
+                report.retried += item.retried;
+                report.dead_lettered += item.dead_lettered;
+            }
+        }
+
+        report
+    }
+
+    /// Spawn the periodic background delivery loop until `shutdown` signals `true`.
+    pub fn spawn_background_loop(
+        self,
+        interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let report = self.deliver_once().await;
+                        if report.claimed > 0 {
+                            tracing::info!(
+                                worker_id = %self.worker_id,
+                                claimed = report.claimed,
+                                delivered = report.delivered,
+                                retried = report.retried,
+                                dead_lettered = report.dead_lettered,
+                                "completed quota alert outbox delivery pass"
                             );
                         }
                     }
