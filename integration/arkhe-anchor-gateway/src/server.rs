@@ -6,23 +6,49 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+
+/// Identidade de certificado cliente X.509 verificada criptograficamente pelo handshake TLS.
+///
+/// Construída exclusivamente pelo aceitador TLS nativo do crate, nunca a partir
+/// de cabeçalhos HTTP enviados pelo cliente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedClientIdentity {
+    subject: String,
+}
+
+impl VerifiedClientIdentity {
+    #[allow(dead_code)]
+    pub(crate) fn from_verified_subject(subject: String) -> Self {
+        Self { subject }
+    }
+
+    /// Retorna o Distinguished Name (DN) do sujeito verificado no certificado cliente.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+}
 
 /// Política de autenticação do gateway (fail-closed).
 #[derive(Debug, Clone)]
 pub struct GatewayAuth {
     /// Tokens Bearer válidos (comparação em tempo constante).
     pub bearer_tokens: Vec<String>,
-    /// Lista opcional de DNs de certificado cliente mTLS aceitos (via proxy TLS reverso).
+    /// Lista opcional de DNs de certificado cliente mTLS aceitos (verificados via TLS nativo).
     pub allowed_mtls_subjects: Vec<String>,
 }
 
 impl GatewayAuth {
-    fn authenticate(&self, headers: &HeaderMap) -> Result<(), GatewayError> {
+    /// Autentica uma requisição via Bearer token ou identidade mTLS verificada pelo transporte TLS.
+    pub fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        client_identity: Option<&VerifiedClientIdentity>,
+    ) -> Result<(), GatewayError> {
         if self.bearer_tokens.is_empty() && self.allowed_mtls_subjects.is_empty() {
             return Err(GatewayError::Unauthorized(
                 "nenhuma credencial configurada no gateway".into(),
@@ -45,21 +71,16 @@ impl GatewayAuth {
         }
 
         if !self.allowed_mtls_subjects.is_empty() {
-            let verified = headers
-                .get("x-ssl-client-verify")
-                .and_then(|v| v.to_str().ok())
-                == Some("SUCCESS");
-            let subject = headers
-                .get("x-ssl-client-dn")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if verified
-                && self
-                    .allowed_mtls_subjects
-                    .iter()
-                    .any(|allowed| allowed == subject)
-            {
-                return Ok(());
+            if let Some(identity) = client_identity {
+                let subject_bytes = identity.subject().as_bytes();
+                let matched = self.allowed_mtls_subjects.iter().any(|allowed| {
+                    let allowed_bytes = allowed.as_bytes();
+                    allowed_bytes.len() == subject_bytes.len()
+                        && bool::from(allowed_bytes.ct_eq(subject_bytes))
+                });
+                if matched {
+                    return Ok(());
+                }
             }
         }
 
@@ -91,10 +112,13 @@ impl IntoResponse for GatewayError {
 
 async fn handle_anchor(
     State(state): State<AppState>,
+    identity: Option<Extension<VerifiedClientIdentity>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
-    state.auth.authenticate(&headers)?;
+    state
+        .auth
+        .authenticate(&headers, identity.as_ref().map(|Extension(id)| id))?;
     let req: AnchorRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let attestation = state.gateway.anchor(req).await?;
@@ -103,10 +127,13 @@ async fn handle_anchor(
 
 async fn handle_timestamp_and_cosign(
     State(state): State<AppState>,
+    identity: Option<Extension<VerifiedClientIdentity>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
-    state.auth.authenticate(&headers)?;
+    state
+        .auth
+        .authenticate(&headers, identity.as_ref().map(|Extension(id)| id))?;
     let req: CheckpointCosignRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;

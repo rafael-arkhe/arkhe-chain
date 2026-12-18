@@ -22,7 +22,9 @@ pub use rpc::{
     BitcoinAnchorInput, BitcoinRpcQuorum, EthereumAnchorInput, EthereumRpcQuorum, RpcQuorumConfig,
     SolanaAnchorInput, SolanaRpcQuorum,
 };
-pub use server::{build_health_registry, router, router_with_health, GatewayAuth};
+pub use server::{
+    build_health_registry, router, router_with_health, GatewayAuth, VerifiedClientIdentity,
+};
 pub use timestamp::{HttpRfc3161TsaProvider, LocalRfc3161TsaProvider, TimestampProvider};
 pub use witness::{
     HttpWitnessSigner, LocalEd25519WitnessSigner, WitnessQuorumCollector, WitnessSignRequest,

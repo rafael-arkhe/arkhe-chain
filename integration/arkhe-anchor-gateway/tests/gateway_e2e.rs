@@ -346,3 +346,48 @@ async fn solana_quorum_enforces_finalized_status_and_http_auth() {
     let cosign: CheckpointCosignResponse = cosign_resp.json().await.unwrap();
     assert_eq!(cosign.witness_signatures.len(), 2);
 }
+
+#[tokio::test]
+async fn mtls_rejects_spoofed_proxy_headers_and_requires_verified_client_cert() {
+    let (gateway, _) = build_gateway(vec![], vec![], vec![]);
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec!["CN=arkhe-test-client".into()],
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // Spoofed reverse-proxy headers on POST /v1/anchor must be rejected with 401 Unauthorized.
+    let anchor_resp = client
+        .post(format!("http://{addr}/v1/anchor"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", "CN=arkhe-test-client")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anchor_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Spoofed reverse-proxy headers on POST /v1/timestamp-and-cosign must also be rejected with 401.
+    let cosign_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", "CN=arkhe-test-client")
+        .json(&CheckpointCosignRequest {
+            checkpoint_digest_hex: "12".repeat(32),
+            timestamp_imprint_hex: "34".repeat(32),
+            witness_domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cosign_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
