@@ -245,4 +245,67 @@ mod tests {
         lease.mark_unhealthy();
         assert!(!registry.readiness().await.ready);
     }
+
+    #[tokio::test]
+    async fn daemon_readiness_handle_fails_closed_on_pending_stall_and_errors() {
+        let handle = DaemonReadinessHandle::new_pending(Duration::from_millis(45), 2);
+        let registry =
+            HealthRegistry::new("periodic-daemon").with_check(handle.health_check("worker_loop"));
+
+        // 1. Pendente na inicialização: falha fechada antes do primeiro ciclo saudável.
+        let pending = registry.readiness().await;
+        assert!(!pending.ready);
+        assert_eq!(
+            pending.components.get("worker_loop"),
+            Some(&ComponentStatus::Unavailable)
+        );
+
+        // 2. Primeiro ciclo saudável torna o daemon pronto.
+        handle.record_success();
+        let ready = registry.readiness().await;
+        assert!(ready.ready);
+        assert_eq!(
+            ready.components.get("worker_loop"),
+            Some(&ComponentStatus::Ready)
+        );
+
+        // 3. Travamento silencioso além de max_age derruba prontidão automaticamente.
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        assert!(!registry.readiness().await.ready);
+
+        // 4. Novo ciclo saudável recupera prontidão.
+        handle.record_success();
+        assert!(registry.readiness().await.ready);
+
+        // 5. Erro isolado abaixo do limiar mantém prontidão enquanto dentro de max_age.
+        handle.record_failure();
+        assert_eq!(handle.consecutive_errors(), 1);
+        assert!(registry.readiness().await.ready);
+
+        // 6. Segundo erro consecutivo atinge o limiar (2) e derruba prontidão.
+        handle.record_failure();
+        assert_eq!(handle.consecutive_errors(), 2);
+        assert!(!registry.readiness().await.ready);
+
+        // 7. Sucesso zera contador de erros e recupera prontidão.
+        handle.record_success();
+        assert_eq!(handle.consecutive_errors(), 0);
+        assert!(registry.readiness().await.ready);
+
+        // 8. Modo socket bound permanece pronto além de max_age e falha fechado em drenagem.
+        let socket_handle = DaemonReadinessHandle::new_pending(Duration::from_millis(30), 2);
+        let socket_registry = HealthRegistry::new("socket-daemon")
+            .with_check(DaemonReadinessCheck::new("socket", Arc::clone(&socket_handle)));
+        assert!(!socket_registry.readiness().await.ready);
+        socket_handle.mark_bound();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(socket_registry.readiness().await.ready);
+
+        socket_handle.mark_draining();
+        assert!(socket_handle.is_draining());
+        assert!(!socket_registry.readiness().await.ready);
+        socket_handle.record_success();
+        socket_handle.mark_bound();
+        assert!(!socket_registry.readiness().await.ready);
+    }
 }
