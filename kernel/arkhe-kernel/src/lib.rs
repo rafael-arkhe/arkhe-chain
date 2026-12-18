@@ -2484,22 +2484,13 @@ impl<R: PolicyResolver> ContainmentGate<R> {
                 (
                     FormalPredicate::Lean4Refinement(spec),
                     ProofCarryingOutput::Lean4Refinement(proof),
-                ) => {
-                    if proof.kernel_mode != "lean4-ffi" || spec.required_kernel_mode != "lean4-ffi"
-                    {
-                        Err("Lean 4 refinement requires lean4-ffi kernel_mode")
-                    } else if !proof.approved || proof.verdict_code != 0 {
-                        Err("Lean 4 refinement verdict rejected")
-                    } else if proof.valid_quorum_signatures < spec.quorum_threshold.max(1) {
-                        Err("Lean 4 refinement quorum threshold not met")
-                    } else if proof.policy_digest != policy.policy_digest
-                        || spec.policy_digest != policy.policy_digest
-                    {
-                        Err("Lean 4 refinement policy digest mismatch")
-                    } else {
-                        Ok(())
-                    }
-                }
+                ) => arkhe_verify_core::lean4_refinement::verify(
+                    proof,
+                    spec,
+                    policy.policy_digest,
+                    intent,
+                    worker,
+                ),
                 _ => Err("formal proof kind does not match required predicate"),
             };
             if let Err(reason) = checked {
