@@ -23,6 +23,19 @@
     },
     {
       "inputs": [],
+      "name": "BN254_SCALAR_FIELD",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "DEFAULT_MAX_PROOF_TTL",
       "outputs": [
         {
@@ -42,6 +55,19 @@
           "internalType": "uint256",
           "name": "",
           "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "IDENTITY_PROOF_DOMAIN",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
         }
       ],
       "stateMutability": "view",
@@ -100,19 +126,6 @@
       "type": "function"
     },
     {
-      "inputs": [],
-      "name": "PHASE0_PROOF_DOMAIN",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
-      "type": "function"
-    },
-    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -129,6 +142,79 @@
         }
       ],
       "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "nullifier",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "actionHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "issuerId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "merkleRoot",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "issuedAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        }
+      ],
+      "name": "computeIdentityActionDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "actionDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "nullifier",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeIdentityPublicInputs",
+      "outputs": [
+        {
+          "internalType": "bytes32[]",
+          "name": "publicInputs",
+          "type": "bytes32[]"
+        }
+      ],
+      "stateMutability": "pure",
       "type": "function"
     },
     {
@@ -177,60 +263,6 @@
         }
       ],
       "stateMutability": "pure",
-      "type": "function"
-    },
-    {
-      "inputs": [
-        {
-          "internalType": "bytes32",
-          "name": "nullifier",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "policyId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "actionHash",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "issuerId",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "credentialLeaf",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "bytes32",
-          "name": "merkleRoot",
-          "type": "bytes32"
-        },
-        {
-          "internalType": "uint64",
-          "name": "issuedAt",
-          "type": "uint64"
-        },
-        {
-          "internalType": "uint64",
-          "name": "expiresAt",
-          "type": "uint64"
-        }
-      ],
-      "name": "computePhase0ProofCommitment",
-      "outputs": [
-        {
-          "internalType": "bytes32",
-          "name": "",
-          "type": "bytes32"
-        }
-      ],
-      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -345,6 +377,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "isProductionVerifier",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -371,6 +416,19 @@
           "internalType": "uint64",
           "name": "",
           "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "proofSchemeRouter",
+      "outputs": [
+        {
+          "internalType": "contract IProofSchemeVerifier",
+          "name": "",
+          "type": "address"
         }
       ],
       "stateMutability": "view",
@@ -611,12 +669,38 @@
     {
       "inputs": [
         {
+          "internalType": "contract IProofSchemeVerifier",
+          "name": "router_",
+          "type": "address"
+        }
+      ],
+      "name": "setProofSchemeRouter",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "uint256",
           "name": "newSize",
           "type": "uint256"
         }
       ],
       "name": "setRootHistorySize",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "contract ITeeAttestationVerifier",
+          "name": "verifier_",
+          "type": "address"
+        }
+      ],
+      "name": "setTeeAttestationVerifier",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -648,6 +732,19 @@
           "internalType": "uint256",
           "name": "",
           "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "teeAttestationVerifier",
+      "outputs": [
+        {
+          "internalType": "contract ITeeAttestationVerifier",
+          "name": "",
+          "type": "address"
         }
       ],
       "stateMutability": "view",
@@ -1077,6 +1174,25 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousRouter",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newRouter",
+          "type": "address"
+        }
+      ],
+      "name": "ProofSchemeRouterUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": false,
           "internalType": "uint256",
           "name": "previousSize",
@@ -1090,6 +1206,25 @@
         }
       ],
       "name": "RootHistorySizeUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousVerifier",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newVerifier",
+          "type": "address"
+        }
+      ],
+      "name": "TeeAttestationVerifierUpdated",
       "type": "event"
     },
     {
@@ -1153,7 +1288,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+  "abi_sha256": "ba56227a9e9b998be8cdd0eac15c7d6ff0227925a7aa63a0eeb66bd083c59733",
   "contract": "LeanIMTPlus",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

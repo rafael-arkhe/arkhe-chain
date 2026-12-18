@@ -2,16 +2,19 @@
 pragma solidity 0.8.28;
 
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
+import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
+import {ProofSchemeRouter} from "./ProofSchemeRouter.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title LeanIMTPlus
 /// @notice Registro incremental LeanIMT+ de emissores/credenciais, revogação verificável
-///         e verificador de identidade OpenAC+ G0 (Fase 0) em modo fail-closed.
+///         e verificador criptográfico de identidade OpenAC+ G0 em modo fail-closed.
 /// @dev Totalmente desacoplado de `WormGraphReceiptAnchor` / acumulador de recibos MMR.
 ///      Controlado exclusivamente por `onlyGovernance`, mantém separação criptográfica de
 ///      domínio entre folhas (`LEAF_DOMAIN`) e nós internos (`NODE_DOMAIN`), janela explícita
-///      de histórico de raízes, revogação irreversível de emissores/folhas e consumo único
-///      de `nullifier` por escopo `(chamador, policyId)`.
+///      de histórico de raízes, revogação irreversível de emissores/folhas, consumo único
+///      de `nullifier` por escopo `(chamador, policyId)` e verificação ZK/PQ via
+///      `ProofSchemeRouter` com co-atestação TEE obrigatória para esquemas BN254.
 contract LeanIMTPlus is IOpenACVerifier {
     error ZeroAddress();
     error Unauthorized();
@@ -46,13 +49,18 @@ contract LeanIMTPlus is IOpenACVerifier {
     );
     event MaxProofTtlUpdated(uint64 previousMaxTtl, uint64 newMaxTtl);
     event RootHistorySizeUpdated(uint256 previousSize, uint256 newSize);
+    event ProofSchemeRouterUpdated(address indexed previousRouter, address indexed newRouter);
+    event TeeAttestationVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event IdentityNullifierConsumed(
         address indexed scope, bytes32 indexed policyId, bytes32 indexed nullifier, bytes32 issuerId, bytes32 merkleRoot
     );
 
     bytes32 public constant LEAF_DOMAIN = keccak256("ARKHE_OPENAC_LEANIMT_LEAF_V1");
     bytes32 public constant NODE_DOMAIN = keccak256("ARKHE_OPENAC_LEANIMT_NODE_V1");
-    bytes32 public constant PHASE0_PROOF_DOMAIN = keccak256("ARKHE_OPENAC_G0_PHASE0_PROOF_V1");
+    bytes32 public constant IDENTITY_PROOF_DOMAIN = keccak256("ARKHE_OPENAC_G0_IDENTITY_PROOF_V1");
+
+    uint256 public constant BN254_SCALAR_FIELD =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
 
     uint256 public constant MAX_TREE_DEPTH = 32;
     uint256 public constant MAX_ROOT_HISTORY_SIZE = 256;
@@ -62,6 +70,8 @@ contract LeanIMTPlus is IOpenACVerifier {
     address public governance;
     uint64 public maxProofTtl;
     uint256 public rootHistorySize;
+    IProofSchemeVerifier public proofSchemeRouter;
+    ITeeAttestationVerifier public teeAttestationVerifier;
 
     uint256 public size;
     uint256 public depth;
@@ -123,6 +133,22 @@ contract LeanIMTPlus is IOpenACVerifier {
         uint256 previous = rootHistorySize;
         rootHistorySize = newSize;
         emit RootHistorySizeUpdated(previous, newSize);
+    }
+
+    /// @notice Configura o roteador multi-esquema (`ProofSchemeRouter`) usado na verificação ZK/PQ de G0.
+    function setProofSchemeRouter(IProofSchemeVerifier router_) external onlyGovernance {
+        if (address(router_) == address(0)) revert ZeroAddress();
+        address previous = address(proofSchemeRouter);
+        proofSchemeRouter = router_;
+        emit ProofSchemeRouterUpdated(previous, address(router_));
+    }
+
+    /// @notice Configura o verificador de co-atestação TEE WAVS/SGX (`ITeeAttestationVerifier`) de G0.
+    function setTeeAttestationVerifier(ITeeAttestationVerifier verifier_) external onlyGovernance {
+        if (address(verifier_) == address(0)) revert ZeroAddress();
+        address previous = address(teeAttestationVerifier);
+        teeAttestationVerifier = verifier_;
+        emit TeeAttestationVerifierUpdated(previous, address(verifier_));
     }
 
     /// @notice Autoriza ou desativa um emissor de credenciais; emissores revogados não podem ser reativados.
@@ -215,33 +241,43 @@ contract LeanIMTPlus is IOpenACVerifier {
         return keccak256(abi.encodePacked(NODE_DOMAIN, left, right));
     }
 
-    /// @notice Calcula o compromisso determinístico de prova da Fase 0 vinculado a cadeia, contrato,
-    ///         nullifier, política, ação, emissor, folha, raiz e janela de TTL.
-    function computePhase0ProofCommitment(
+    /// @notice Calcula o resumo canônico da ação/identidade vinculado à cadeia, contrato,
+    ///         nullifier, política, ação, emissor, raiz Merkle e janela de TTL.
+    function computeIdentityActionDigest(
         bytes32 nullifier,
         bytes32 policyId,
         bytes32 actionHash,
         bytes32 issuerId,
-        bytes32 credentialLeaf,
         bytes32 merkleRoot,
         uint64 issuedAt,
         uint64 expiresAt
     ) public view returns (bytes32) {
         return keccak256(
             abi.encode(
-                PHASE0_PROOF_DOMAIN,
+                IDENTITY_PROOF_DOMAIN,
                 block.chainid,
                 address(this),
                 nullifier,
                 policyId,
                 actionHash,
                 issuerId,
-                credentialLeaf,
                 merkleRoot,
                 issuedAt,
                 expiresAt
             )
         );
+    }
+
+    /// @notice Deriva o vetor canônico de entradas públicas ZK/PQ (`[actionDigest mod r, nullifier mod r]`)
+    ///         compatível com BN254 Groth16, BLS12-381 Groth16 e PQ STARK.
+    function computeIdentityPublicInputs(bytes32 actionDigest, bytes32 nullifier)
+        public
+        pure
+        returns (bytes32[] memory publicInputs)
+    {
+        publicInputs = new bytes32[](2);
+        publicInputs[0] = bytes32(uint256(actionDigest) % BN254_SCALAR_FIELD);
+        publicInputs[1] = bytes32(uint256(nullifier) % BN254_SCALAR_FIELD);
     }
 
     /// @inheritdoc IOpenACVerifier
@@ -263,7 +299,7 @@ contract LeanIMTPlus is IOpenACVerifier {
 
     /// @inheritdoc IOpenACVerifier
     function isProductionVerifier() external pure override returns (bool) {
-        return false;
+        return true;
     }
 
     /// @inheritdoc IOpenACVerifier
@@ -401,26 +437,125 @@ contract LeanIMTPlus is IOpenACVerifier {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 
-        if (proof.proof.length != 32) {
+        address routerAddr = address(proofSchemeRouter);
+        if (routerAddr == address(0) || routerAddr.code.length == 0) {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 
-        bytes32 expectedCommitment = computePhase0ProofCommitment(
+        (bool decoded, bytes32 proofSchemeId, bytes memory proofEnvelope, bytes memory teeAttestation) =
+            _decodeProofEnvelope(proof.proof);
+        if (!decoded || proofSchemeId == bytes32(0) || proofEnvelope.length == 0) {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        bool requiresTee = true;
+        try ProofSchemeRouter(routerAddr).evaluateSchemePolicy(proofSchemeId) returns (
+            bool policyActive, bytes32 policyReason, bool schemeRequiresTee
+        ) {
+            if (!policyActive) {
+                return
+                    (false, policyReason == bytes32(0) ? ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME : policyReason);
+            }
+            requiresTee = schemeRequiresTee;
+        } catch {
+            return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        }
+
+        // Defesa em profundidade imutável: esquemas BN254 sempre exigem co-atestação TEE.
+        if (
+            proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16
+                || proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1
+        ) {
+            requiresTee = true;
+        }
+
+        if (requiresTee) {
+            if (teeAttestation.length == 0) {
+                return (false, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+            }
+            address teeAddr = address(teeAttestationVerifier);
+            if (teeAddr == address(0) || teeAddr.code.length == 0) {
+                return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+            }
+        }
+
+        bytes32 actionDigest = computeIdentityActionDigest(
             proof.nullifier,
             proof.policyId,
             proof.actionHash,
             proof.issuerId,
-            proof.credentialLeaf,
             proof.merkleRoot,
             proof.issuedAt,
             proof.expiresAt
         );
-        bytes32 providedCommitment = abi.decode(proof.proof, (bytes32));
-        if (providedCommitment != expectedCommitment) {
+        bytes32[] memory publicInputs = computeIdentityPublicInputs(actionDigest, proof.nullifier);
+
+        try proofSchemeRouter.verifyProofEnvelope(proofSchemeId, proofEnvelope, publicInputs) returns (
+            bool proofOk, bytes32 proofReason
+        ) {
+            if (!proofOk) {
+                return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF : proofReason);
+            }
+        } catch {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
 
+        if (requiresTee) {
+            bytes32 proofDigest = keccak256(proofEnvelope);
+            try teeAttestationVerifier.verifyTeeAttestation(
+                proofSchemeId, actionDigest, proofDigest, teeAttestation
+            ) returns (
+                bool teeOk, bytes32 teeReason
+            ) {
+                if (!teeOk) {
+                    return (false, teeReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION : teeReason);
+                }
+            } catch {
+                return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+            }
+        }
+
         return (true, ReasonCodes.APPROVED);
+    }
+
+    /// @dev Decodifica em modo fail-closed o envelope tipado `(bytes32 proofSchemeId, bytes proofEnvelope, bytes teeAttestation)`
+    ///      sem reverter diante de payloads malformados (ex.: compromissos legados de 32 bytes da Fase 0).
+    function _decodeProofEnvelope(bytes calldata raw)
+        internal
+        pure
+        returns (bool ok, bytes32 proofSchemeId, bytes memory proofEnvelope, bytes memory teeAttestation)
+    {
+        if (raw.length < 96) {
+            return (false, bytes32(0), "", "");
+        }
+
+        uint256 envOffset;
+        uint256 teeOffset;
+        assembly {
+            envOffset := calldataload(add(raw.offset, 0x20))
+            teeOffset := calldataload(add(raw.offset, 0x40))
+        }
+
+        if (envOffset < 96 || teeOffset < 96) {
+            return (false, bytes32(0), "", "");
+        }
+        if (envOffset > raw.length - 32 || teeOffset > raw.length - 32) {
+            return (false, bytes32(0), "", "");
+        }
+
+        uint256 envLen;
+        uint256 teeLen;
+        assembly {
+            envLen := calldataload(add(raw.offset, envOffset))
+            teeLen := calldataload(add(raw.offset, teeOffset))
+        }
+
+        if (envLen > raw.length - envOffset - 32 || teeLen > raw.length - teeOffset - 32) {
+            return (false, bytes32(0), "", "");
+        }
+
+        (proofSchemeId, proofEnvelope, teeAttestation) = abi.decode(raw, (bytes32, bytes, bytes));
+        return (true, proofSchemeId, proofEnvelope, teeAttestation);
     }
 
     function _nullifierKey(address scope, bytes32 policyId, bytes32 nullifier) internal pure returns (bytes32) {

@@ -1019,7 +1019,42 @@ contract ActionGateTest is Test {
         req.signature = abi.encodePacked(r, s, v);
     }
 
-    function _buildPhase0IdentityProof(
+    uint256 private constant G0_TEE_ATTESTOR_PK = 0x7EE9;
+    bytes32 private constant G0_MR_ENCLAVE = keccak256("agievm-g0-mrenclave-v1");
+    bytes32 private constant G0_MR_SIGNER = keccak256("agievm-g0-mrsigner-v1");
+    bytes32 private constant G0_TCB_UP_TO_DATE = keccak256("UpToDate");
+    bytes private constant G0_SAMPLE_DCAP_QUOTE = hex"0300020000000000aabbccdd";
+
+    function _configureLeanImtZkTee(LeanIMTPlus leanImt)
+        internal
+        returns (ProofSchemeRouter router, WavsSgxTeeVerifier tee)
+    {
+        AlwaysValidProofVerifier proofVerifier = new AlwaysValidProofVerifier();
+        router = new ProofSchemeRouter(address(this));
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, false
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(proofVerifier));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, false
+        );
+
+        tee = new WavsSgxTeeVerifier(address(this), 3600);
+        MockDcapQuoteVerifier mockDcap = new MockDcapQuoteVerifier(true, G0_TCB_UP_TO_DATE);
+        tee.setDcapQuoteVerifier(address(mockDcap), true);
+        tee.setPinnedMeasurement(G0_MR_ENCLAVE, G0_MR_SIGNER, true);
+        tee.setAuthorizedAttestor(vm.addr(G0_TEE_ATTESTOR_PK), true);
+
+        leanImt.setProofSchemeRouter(router);
+        leanImt.setTeeAttestationVerifier(tee);
+    }
+
+    function _buildZkIdentityProof(
         LeanIMTPlus leanImt,
         bytes32 nullifier,
         bytes32 policyId_,
@@ -1032,9 +1067,26 @@ contract ActionGateTest is Test {
         uint64 issuedAt,
         uint64 expiresAt
     ) internal view returns (IOpenACVerifier.IdentityProof memory proof) {
-        bytes32 commitment = leanImt.computePhase0ProofCommitment(
-            nullifier, policyId_, actionHash, issuerId, credentialLeaf, merkleRoot, issuedAt, expiresAt
+        bytes32 actionDigest = leanImt.computeIdentityActionDigest(
+            nullifier, policyId_, actionHash, issuerId, merkleRoot, issuedAt, expiresAt
         );
+        bytes memory proofEnvelope = abi.encode(actionDigest, nullifier);
+        bytes memory teeAttestation = "";
+        address teeAddr = address(leanImt.teeAttestationVerifier());
+        if (teeAddr != address(0)) {
+            teeAttestation = _makeV2CoAttestation(
+                WavsSgxTeeVerifier(teeAddr),
+                G0_TEE_ATTESTOR_PK,
+                G0_MR_ENCLAVE,
+                G0_MR_SIGNER,
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+                actionDigest,
+                keccak256(proofEnvelope),
+                uint64(block.timestamp),
+                G0_TCB_UP_TO_DATE,
+                G0_SAMPLE_DCAP_QUOTE
+            );
+        }
         proof = IOpenACVerifier.IdentityProof({
             nullifier: nullifier,
             policyId: policyId_,
@@ -1046,7 +1098,7 @@ contract ActionGateTest is Test {
             merkleSiblings: siblings,
             issuedAt: issuedAt,
             expiresAt: expiresAt,
-            proof: abi.encode(commitment)
+            proof: abi.encode(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, proofEnvelope, teeAttestation)
         });
     }
 
@@ -1057,6 +1109,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerId = keccak256("issuer.arkhe.gov.v1");
         bytes32 leaf0 = keccak256("cred.agent.0");
         bytes32 leaf1 = keccak256("cred.agent.1");
@@ -1089,7 +1142,7 @@ contract ActionGateTest is Test {
         siblingsL2[0] = bytes32(0);
         siblingsL2[1] = h01;
         bytes32 nullifier1 = keccak256("nullifier-g0-v2-1");
-        IOpenACVerifier.IdentityProof memory proofV2 = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proofV2 = _buildZkIdentityProof(
             leanImt, nullifier1, POLICY_ID, actionHashV2, issuerId, leaf2, root3, 2, siblingsL2, nowTs, nowTs + 600
         );
 
@@ -1105,7 +1158,7 @@ contract ActionGateTest is Test {
         siblingsL1[0] = h0;
         siblingsL1[1] = h2;
         bytes32 nullifier2 = keccak256("nullifier-g0-stage0-2");
-        IOpenACVerifier.IdentityProof memory proofStage0 = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proofStage0 = _buildZkIdentityProof(
             leanImt, nullifier2, POLICY_ID, actionHashStage0, issuerId, leaf1, root3, 1, siblingsL1, nowTs, nowTs + 600
         );
 
@@ -1130,6 +1183,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerId = keccak256("issuer.arkhe.replay.v1");
         bytes32 leaf0 = keccak256("cred.replay.0");
         leanImt.setIssuer(issuerId, true);
@@ -1144,7 +1198,7 @@ contract ActionGateTest is Test {
         // Primeira execução consome o nullifier.
         (ActionGate.ActionRequestV2 memory req1, bytes32 hash1) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
-        IOpenACVerifier.IdentityProof memory proof1 = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proof1 = _buildZkIdentityProof(
             leanImt, sharedNullifier, POLICY_ID, hash1, issuerId, leaf0, root1, 0, emptySiblings, nowTs, nowTs + 600
         );
         ActionGate.GateResult memory res1 = gate.executeRequestV2WithIdentity(req1, proof1);
@@ -1153,7 +1207,7 @@ contract ActionGateTest is Test {
         // Segunda execução com nonce novo (2) mas mesmo nullifier deve falhar em G0 antes de SafetyPlane e chat().
         (ActionGate.ActionRequestV2 memory req2, bytes32 hash2) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
-        IOpenACVerifier.IdentityProof memory proof2 = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory proof2 = _buildZkIdentityProof(
             leanImt, sharedNullifier, POLICY_ID, hash2, issuerId, leaf0, root1, 0, emptySiblings, nowTs, nowTs + 600
         );
 
@@ -1173,6 +1227,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 600, 16);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerId = keccak256("issuer.arkhe.ttl.v1");
         bytes32 leaf0 = keccak256("cred.ttl.0");
         leanImt.setIssuer(issuerId, true);
@@ -1189,7 +1244,7 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // Expirada (expiresAt < block.timestamp).
-        IOpenACVerifier.IdentityProof memory expiredProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory expiredProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-ttl-1"),
             POLICY_ID,
@@ -1207,7 +1262,7 @@ contract ActionGateTest is Test {
         assertEq(resExpired.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Emitida no futuro (issuedAt > block.timestamp).
-        IOpenACVerifier.IdentityProof memory futureProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory futureProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-ttl-2"),
             POLICY_ID,
@@ -1225,7 +1280,7 @@ contract ActionGateTest is Test {
         assertEq(resFuture.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Janela TTL maior que maxProofTtl (601 > 600).
-        IOpenACVerifier.IdentityProof memory oversizeTtlProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory oversizeTtlProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-ttl-3"),
             POLICY_ID,
@@ -1243,7 +1298,7 @@ contract ActionGateTest is Test {
         assertEq(resOversize.reasonCode, ReasonCodes.REJECTED_IDENTITY_EXPIRED);
 
         // Sem validade (expiresAt == 0).
-        IOpenACVerifier.IdentityProof memory zeroExpProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory zeroExpProof = _buildZkIdentityProof(
             leanImt, keccak256("null-ttl-4"), POLICY_ID, actionHash, issuerId, leaf0, root1, 0, emptySiblings, nowTs, 0
         );
         ActionGate.GateResult memory resZeroExp = gate.executeRequestV2WithIdentity(req, zeroExpProof);
@@ -1257,6 +1312,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerA = keccak256("issuer.arkhe.a");
         bytes32 issuerB = keccak256("issuer.arkhe.b");
         bytes32 leafA = keccak256("cred.a.0");
@@ -1284,7 +1340,7 @@ contract ActionGateTest is Test {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // 13a. PolicyId divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
-        IOpenACVerifier.IdentityProof memory wrongPolicy = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory wrongPolicy = _buildZkIdentityProof(
             leanImt,
             keccak256("null-pol-1"),
             keccak256("other-policy"),
@@ -1302,7 +1358,7 @@ contract ActionGateTest is Test {
         assertEq(resPolicy.reasonCode, ReasonCodes.REJECTED_IDENTITY_POLICY_MISMATCH);
 
         // 13b. ActionHash divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
-        IOpenACVerifier.IdentityProof memory wrongAction = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory wrongAction = _buildZkIdentityProof(
             leanImt,
             keccak256("null-act-1"),
             POLICY_ID,
@@ -1321,7 +1377,7 @@ contract ActionGateTest is Test {
 
         // 13c. Emissor desativado -> REJECTED_UNAUTHORIZED_ISSUER.
         leanImt.setIssuer(issuerA, false);
-        IOpenACVerifier.IdentityProof memory unauthIssuer = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory unauthIssuer = _buildZkIdentityProof(
             leanImt,
             keccak256("null-unauth-1"),
             POLICY_ID,
@@ -1345,7 +1401,7 @@ contract ActionGateTest is Test {
         assertEq(leanImt.revocationEpoch(), 1);
         assertTrue(leanImt.revocationRoot() != bytes32(0));
 
-        IOpenACVerifier.IdentityProof memory revokedLeafProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory revokedLeafProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-rev-leaf"),
             POLICY_ID,
@@ -1369,7 +1425,7 @@ contract ActionGateTest is Test {
         vm.expectRevert(LeanIMTPlus.IssuerAlreadyRevoked.selector);
         leanImt.setIssuer(issuerB, true);
 
-        IOpenACVerifier.IdentityProof memory revokedIssuerProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory revokedIssuerProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-rev-issuer"),
             POLICY_ID,
@@ -1391,7 +1447,7 @@ contract ActionGateTest is Test {
         bytes32 leafC = keccak256("cred.c.0");
         leanImt.setIssuer(issuerC, true);
         leanImt.registerCredentialLeaf(issuerC, leafC);
-        IOpenACVerifier.IdentityProof memory badMerkle = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory badMerkle = _buildZkIdentityProof(
             leanImt,
             keccak256("null-bad-merkle"),
             POLICY_ID,
@@ -1475,6 +1531,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 2);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerId = keccak256("issuer.arkhe.window.v1");
         bytes32 leaf0 = keccak256("cred.win.0");
         bytes32 leaf1 = keccak256("cred.win.1");
@@ -1497,7 +1554,7 @@ contract ActionGateTest is Test {
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
 
         // Raiz expirada (root1) falha fechado com REJECTED_UNAUTHORIZED_ISSUER.
-        IOpenACVerifier.IdentityProof memory staleRootProof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory staleRootProof = _buildZkIdentityProof(
             leanImt,
             keccak256("null-stale-root"),
             POLICY_ID,
@@ -1519,7 +1576,7 @@ contract ActionGateTest is Test {
         bytes32[] memory sibL0AtRoot2 = new bytes32[](1);
         sibL0AtRoot2[0] = leanImt.computeLeafHash(issuerId, leaf1);
         bytes32 nullifierWin = keccak256("null-valid-root2");
-        IOpenACVerifier.IdentityProof memory root2Proof = _buildPhase0IdentityProof(
+        IOpenACVerifier.IdentityProof memory root2Proof = _buildZkIdentityProof(
             leanImt, nullifierWin, POLICY_ID, actionHash, issuerId, leaf0, root2, 0, sibL0AtRoot2, nowTs, nowTs + 300
         );
 
@@ -1616,6 +1673,7 @@ contract ActionGateTest is Test {
         uint64 nowTs = uint64(vm.getBlockTimestamp());
 
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        _configureLeanImtZkTee(leanImt);
         bytes32 issuerId = keccak256("issuer.arkhe.forgery.v1");
         bytes32 leaf0 = keccak256("cred.public.0");
         bytes32 leaf1 = keccak256("cred.public.1");
@@ -1676,17 +1734,15 @@ contract ActionGateTest is Test {
     ///         quando recebe mock Fase 0 (`isProductionVerifier() == false`), EOA sem bytecode ou
     ///         contrato cuja consulta `isProductionVerifier()` reverte.
     function test_set_openac_verifier_reverts_for_non_production_or_mock_verifier() public {
-        bytes4 expectedSelector = bytes4(keccak256("NonProductionOpenACVerifier()"));
-
         MockPhase0OpenACVerifier mockPhase0 = new MockPhase0OpenACVerifier(3600);
-        vm.expectRevert(expectedSelector);
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
         gate.setOpenACVerifier(mockPhase0);
 
-        vm.expectRevert(expectedSelector);
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
         gate.setOpenACVerifier(IOpenACVerifier(address(0xBEEF)));
 
         RevertingProductionCheckOpenACVerifier revertingCheck = new RevertingProductionCheckOpenACVerifier();
-        vm.expectRevert(expectedSelector);
+        vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
         gate.setOpenACVerifier(revertingCheck);
     }
 }
