@@ -23,31 +23,8 @@ contract DeployProofSchemeAdapters is Script {
     struct PqStarkConfig {
         address governance;
         bytes32 pinnedImageId;
-        uint32 traceLength;
-        uint32 blowupFactor;
-        uint8 minFriLayers;
-        uint8 minQueries;
-    }
-
-    /// @notice Parâmetros canônicos PQ-STARK EVM (>= 96 bits de solidez conjecturada: 32 * (log2(16) - 1) = 96).
-    uint32 public constant DEFAULT_PQ_TRACE_LENGTH = 16;
-    uint32 public constant DEFAULT_PQ_BLOWUP_FACTOR = 16;
-    uint8 public constant DEFAULT_PQ_MIN_FRI_LAYERS = 4;
-    uint8 public constant DEFAULT_PQ_MIN_QUERIES = 32;
-
-    function defaultPqStarkConfig(address governance, bytes32 pinnedImageId)
-        external
-        pure
-        returns (PqStarkConfig memory)
-    {
-        return PqStarkConfig({
-            governance: governance,
-            pinnedImageId: pinnedImageId,
-            traceLength: DEFAULT_PQ_TRACE_LENGTH,
-            blowupFactor: DEFAULT_PQ_BLOWUP_FACTOR,
-            minFriLayers: DEFAULT_PQ_MIN_FRI_LAYERS,
-            minQueries: DEFAULT_PQ_MIN_QUERIES
-        });
+        uint32 minSecurityBits;
+        address externalVerifier;
     }
 
     function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkConfig calldata pqCfg)
@@ -60,17 +37,14 @@ contract DeployProofSchemeAdapters is Script {
             blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
         );
         pqAdapter = new PqStarkVerifierAdapter(
-            pqCfg.governance,
-            pqCfg.pinnedImageId,
-            pqCfg.traceLength,
-            pqCfg.blowupFactor,
-            pqCfg.minFriLayers,
-            pqCfg.minQueries
+            pqCfg.governance, pqCfg.pinnedImageId, pqCfg.minSecurityBits, pqCfg.externalVerifier
         );
 
         if (address(router) != address(0)) {
             router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
-            router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            if (pqCfg.externalVerifier != address(0)) {
+                router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            }
         }
 
         vm.stopBroadcast();

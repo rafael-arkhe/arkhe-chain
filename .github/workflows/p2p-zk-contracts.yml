@@ -43,6 +43,8 @@ jobs:
             p2p/services/omninode/Cargo.toml
             evidence/arkhe-spice/Cargo.toml
           extra-paths: |
+            prover/Cargo.toml
+            prover/Cargo.lock
             contracts/p2p/**
             p2p/scripts/**
             architecture-registry.toml
@@ -149,13 +151,13 @@ jobs:
       - name: Run embedded prover & cross-crate SETTLEMENT_DOMAIN tests
         run: |
           cargo test --locked -p arkhe-hyperspace-sdk --lib
-          cargo test --locked -p arkhe-zkvm-prover --features groth16 -- --nocapture
+          cargo test --locked --manifest-path prover/Cargo.toml -p arkhe-zkvm-prover --features groth16 -- --nocapture
 
-      - name: Check P2P services compile with embedded prover features
+      - name: Check P2P services compile cleanly without root prover dependencies
         run: |
-          cargo check --locked -p hyperspace-node-service --lib --features zkvm-local-prover,zkvm-bonsai
-          cargo check --locked -p governance-sidecar --lib --features zkvm-local-prover,zkvm-bonsai
-          cargo check --locked -p omninode-service --lib --features zkvm-local-prover,zkvm-bonsai
+          cargo check --locked -p hyperspace-node-service --lib
+          cargo check --locked -p governance-sidecar --lib
+          cargo check --locked -p omninode-service --lib
 
   arkhe-spice-zkml:
     name: arkhe-spice Fail-Closed & RISC Zero STARK Verifier

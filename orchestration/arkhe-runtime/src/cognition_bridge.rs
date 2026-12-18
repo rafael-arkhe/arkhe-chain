@@ -168,6 +168,7 @@ pub(crate) fn ingest_acal_into_gate(
         exceeds_noise_threshold: marker
             .as_ref()
             .map_or(status.noise_amplified, |m| m.exceeds_noise_threshold),
+        actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
         reported_focus_share_bps: self_report.reported_focus_share_bps,
         reported_competition_bps: self_report.reported_competition_bps,
         reported_transition: transition_to_str(self_report.reported_transition).to_string(),
@@ -207,7 +208,7 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
 
 /// Relatório combinado de separação estatística ACAL via teste `t` de Welch
 /// (`n >= 20`, `p < 0.05`) cobrindo ruído efetivo (GWT+HOT) e dissociação AST
-/// (`process_confidence_bps`).
+/// (`process_confidence_bps` e erro de foco).
 #[cfg(feature = "cognition-full")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BridgedAcalSeparationReport {
@@ -216,16 +217,23 @@ pub struct BridgedAcalSeparationReport {
     /// Separação estatística da perda de confiança processual (`10_000 - process_confidence_bps`)
     /// sob lesão de Attention Schema (AST).
     pub ast_dissociation: NoiseThresholdBaselineReport,
+    /// Separação estatística do erro absoluto de foco (`|actual_focus_share_bps - reported_focus_share_bps|`)
+    /// sob lesão de Attention Schema (AST).
+    pub ast_focus_error_separation: NoiseThresholdBaselineReport,
     /// Média de `process_confidence_bps` no regime acoplado.
     pub coupled_process_confidence_mean_bps: f64,
     /// Média de `process_confidence_bps` no regime com AST lesionado.
     pub lesioned_ast_process_confidence_mean_bps: f64,
+    /// Média do erro absoluto de foco (bps) no regime acoplado.
+    pub mean_coupled_focus_error_bps: f64,
+    /// Média do erro absoluto de foco (bps) no regime com AST lesionado.
+    pub mean_ast_lesioned_focus_error_bps: f64,
 }
 
 /// Avalia em modo fail-closed a separação estatística via teste `t` de Welch
 /// (`n >= 20` seeds, `p < 0.05`) sobre relatórios ACAL ingeridos da ponte IPC
 /// tanto em `effective_noise` (metacognição) quanto em dissociação AST
-/// (`process_confidence_bps`), sem mutar qualquer estado em caso de erro.
+/// (`process_confidence_bps` e erro de foco), sem mutar qualquer estado em caso de erro.
 #[cfg(feature = "cognition-full")]
 pub fn verify_bridged_acal_separation(
     coupled_reports: &[AcalBridgeIngestReport],
@@ -276,16 +284,48 @@ pub fn verify_bridged_acal_separation(
         &criteria,
     )?;
 
+    // Erro absoluto de foco (|actual_focus_share_bps - reported_focus_share_bps|): cresce sob lesão AST.
+    let coupled_focus_errors: Vec<f64> = coupled_reports
+        .iter()
+        .map(|r| {
+            f64::from(
+                r.actual_focus_share_bps
+                    .abs_diff(r.reported_focus_share_bps),
+            )
+        })
+        .collect();
+    let lesioned_ast_focus_errors: Vec<f64> = lesioned_ast_reports
+        .iter()
+        .map(|r| {
+            f64::from(
+                r.actual_focus_share_bps
+                    .abs_diff(r.reported_focus_share_bps),
+            )
+        })
+        .collect();
+    let ast_focus_error_separation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_focus_errors,
+        &lesioned_ast_focus_errors,
+        &criteria,
+    )?;
+
     let coupled_process_confidence_mean_bps =
         coupled_conf.iter().sum::<f64>() / (coupled_conf.len() as f64);
     let lesioned_ast_process_confidence_mean_bps =
         lesioned_ast_conf.iter().sum::<f64>() / (lesioned_ast_conf.len() as f64);
+    let mean_coupled_focus_error_bps =
+        coupled_focus_errors.iter().sum::<f64>() / (coupled_focus_errors.len() as f64);
+    let mean_ast_lesioned_focus_error_bps =
+        lesioned_ast_focus_errors.iter().sum::<f64>() / (lesioned_ast_focus_errors.len() as f64);
 
     Ok(BridgedAcalSeparationReport {
         noise_separation,
         ast_dissociation,
+        ast_focus_error_separation,
         coupled_process_confidence_mean_bps,
         lesioned_ast_process_confidence_mean_bps,
+        mean_coupled_focus_error_bps,
+        mean_ast_lesioned_focus_error_bps,
     })
 }
 
@@ -499,6 +539,7 @@ impl<R: PolicyResolver> Runtime<R> {
     /// any bridged ACAL IPC payload, and validates the resulting
     /// `WorkerExecutionRecord` solely through `ContainmentGate`.
     #[cfg(feature = "cognition-full")]
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_cognitive_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
         &self,
         bridge: &PythonCognitionBridge,
@@ -550,7 +591,7 @@ impl<R: PolicyResolver> Runtime<R> {
         policy: &PolicyBinding,
         monitor: &AcalMonitorService,
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
-        let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
+        let (proposal, record) = bridge.propose_or_fallback_checked(intent, telemetry, None)?;
         #[cfg(feature = "cognition-full")]
         let (acal_evaluation, acal_monitoring) =
             monitor.observe_proposal(intent, &proposal, telemetry)?;
@@ -612,6 +653,7 @@ impl<R: PolicyResolver> Runtime<R> {
     /// Requests a bounded cognitive proposal with an optional read-only ACAL lesion
     /// mode, ingests bridged ACAL telemetry into a caller-supplied [`AcalBridgeAdapter`]
     /// in fail-closed mode, and enforces `ContainmentGate` as the sole execution gate.
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_cognitive_proposal_with_bridged_acal(
         &self,
         bridge: &PythonCognitionBridge,
@@ -622,7 +664,7 @@ impl<R: PolicyResolver> Runtime<R> {
         acal_adapter: &mut dyn AcalBridgeAdapter,
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         let (proposal, record) =
-            bridge.propose_or_fallback_with_lesion(intent, telemetry, acal_lesion);
+            bridge.propose_or_fallback_checked(intent, telemetry, acal_lesion)?;
         let acal_evaluation = match proposal.acal_telemetry.as_ref() {
             Some(acal) => Some(acal_adapter.ingest_acal_telemetry(acal)?),
             None => None,
@@ -658,7 +700,7 @@ impl<R: PolicyResolver> Runtime<R> {
         let intent_for_worker = intent.clone();
         let telemetry_for_worker = telemetry.clone();
         let (proposal, record) = tokio::task::spawn_blocking(move || {
-            bridge.propose_or_fallback(&intent_for_worker, &telemetry_for_worker)
+            bridge.propose_or_fallback_checked(&intent_for_worker, &telemetry_for_worker, None)
         })
         .await
         .unwrap_or_else(|join_err| {
@@ -669,8 +711,9 @@ impl<R: PolicyResolver> Runtime<R> {
                 )),
                 ..Default::default()
             };
-            PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
-        });
+            Ok(PythonCognitionBridge::new(fallback_bridge_cfg)
+                .propose_or_fallback(&intent, &telemetry))
+        })?;
         #[cfg(feature = "cognition-full")]
         let (acal_evaluation, acal_monitoring) =
             monitor.observe_proposal(&intent, &proposal, &telemetry)?;

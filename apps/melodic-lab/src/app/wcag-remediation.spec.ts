@@ -271,7 +271,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(innerBar!.classList.contains('py-2')).toBe(true);
   });
 
-  it('uses border-slate-500 on Melodic Lab dark-theme interactive buttons, toggles, and preset cards', async () => {
+  it('applies high-contrast control border contract across Melodic Lab dark-theme interactive controls', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response('def smith_waterman():\n  pass', { status: 200 }),
     );
@@ -280,43 +280,47 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
     }).compileComponents();
 
-    // App: Custom Comparator button and inactive case preset cards
     const appFixture = TestBed.createComponent(App);
     appFixture.detectChanges();
-    await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
-    appFixture.componentInstance.selectTab('cases');
-    appFixture.detectChanges();
-
     const appEl = appFixture.nativeElement as HTMLElement;
+
     const customBtn = appEl.querySelector<HTMLButtonElement>(
       'button[aria-label="Abrir Comparador de Entrada Personalizada"]',
     );
     expect(customBtn).toBeTruthy();
-    expect(customBtn!.className).toContain('border-slate-500');
+    expect(customBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(customBtn!.className).not.toContain('border-slate-800');
     expect(customBtn!.className).not.toContain('border-slate-700');
 
-    const presetButtons = Array.from(
+    // Switch to Biblioteca de Casos tab and check inactive case preset cards
+    appFixture.componentInstance.selectTab('cases');
+    await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
+    appFixture.detectChanges();
+
+    const presetCards = Array.from(
       appEl.querySelectorAll<HTMLButtonElement>('#melodic-tabpanel-cases button[type="button"]'),
-    ).filter((btn) => !btn.textContent?.includes('ATIVO'));
-    expect(presetButtons.length).toBeGreaterThan(0);
-    for (const card of presetButtons) {
-      expect(card.className).toContain('border-slate-500');
+    ).filter((btn) => btn.querySelector('h3, h4'));
+    const inactivePresetCards = presetCards.filter((btn) => !btn.textContent?.includes('ATIVO'));
+    expect(inactivePresetCards.length).toBeGreaterThan(0);
+    for (const card of inactivePresetCards) {
+      expect(card.classList.contains('melodic-control-border')).toBe(true);
       expect(card.className).not.toContain('border-slate-800');
       expect(card.className).not.toContain('border-slate-700');
     }
 
-    // Header: arkhe_pipeline.py button
+    // Header arkhe_pipeline.py button
     const headerFixture = TestBed.createComponent(Header);
     headerFixture.detectChanges();
-    const scriptBtn = Array.from(
-      (headerFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
-    ).find((btn) => btn.textContent?.includes('arkhe_pipeline.py'));
+    const headerEl = headerFixture.nativeElement as HTMLElement;
+    const scriptBtn = Array.from(headerEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('arkhe_pipeline.py'),
+    );
     expect(scriptBtn).toBeTruthy();
-    expect(scriptBtn!.className).toContain('border-slate-500');
+    expect(scriptBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(scriptBtn!.className).not.toContain('border-slate-800');
+    expect(scriptBtn!.className).not.toContain('border-slate-700');
 
-    // MelodicContourD3: view mode toggle group, Curva em Degrau button, Tabela de Dados button
+    // MelodicContourD3 mode toggle group and toggle buttons
     const contourFixture = TestBed.createComponent(MelodicContourD3);
     contourFixture.detectChanges();
     const contourEl = contourFixture.nativeElement as HTMLElement;
@@ -324,59 +328,67 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
       '[role="group"][aria-label="Modo de visualização do contorno"]',
     );
     expect(modeGroup).toBeTruthy();
-    expect(modeGroup!.className).toContain('border-slate-500');
+    expect(modeGroup!.classList.contains('melodic-control-border')).toBe(true);
+    expect(modeGroup!.className).not.toContain('border-slate-800');
     expect(modeGroup!.className).not.toContain('border-slate-700');
 
-    const curveBtn = Array.from(contourEl.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
-      btn.textContent?.includes('Curva em Degrau'),
+    const curveBtn = Array.from(contourEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Curva em Degrau'),
     );
     expect(curveBtn).toBeTruthy();
-    expect(curveBtn!.className).toContain('border-slate-500');
+    expect(curveBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(curveBtn!.className).not.toContain('border-slate-700');
 
-    const tableBtn = contourEl.querySelector<HTMLButtonElement>(
+    const tableToggleBtn = contourEl.querySelector<HTMLButtonElement>(
       'button[aria-controls="melodic-contour-data-table"]',
     );
-    expect(tableBtn).toBeTruthy();
-    expect(tableBtn!.className).toContain('border-slate-500');
-    expect(tableBtn!.className).not.toContain('border-slate-700');
+    expect(tableToggleBtn).toBeTruthy();
+    expect(tableToggleBtn!.classList.contains('melodic-control-border')).toBe(true);
+    expect(tableToggleBtn!.className).not.toContain('border-slate-700');
 
-    // ScriptViewerModal: Copiar Script button
+    // ScriptViewerModal copy button
     const scriptFixture = TestBed.createComponent(ScriptViewerModal);
     scriptFixture.detectChanges();
-    const copyBtn = Array.from(
-      (scriptFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
-    ).find((btn) => btn.textContent?.includes('Copiar Script'));
+    const scriptModalEl = scriptFixture.nativeElement as HTMLElement;
+    const copyBtn = Array.from(scriptModalEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Copiar Script'),
+    );
     expect(copyBtn).toBeTruthy();
-    expect(copyBtn!.className).toContain('border-slate-500');
+    expect(copyBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(copyBtn!.className).not.toContain('border-slate-700');
 
-    // CustomBenchmarkModal: Cancelar button
+    // CustomBenchmarkModal cancel button
     const customModalFixture = TestBed.createComponent(CustomBenchmarkModal);
     customModalFixture.detectChanges();
-    const cancelBtn = Array.from(
-      (customModalFixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button'),
-    ).find((btn) => btn.textContent?.trim() === 'Cancelar');
+    const customModalEl = customModalFixture.nativeElement as HTMLElement;
+    const cancelBtn = Array.from(customModalEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.trim() === 'Cancelar',
+    );
     expect(cancelBtn).toBeTruthy();
-    expect(cancelBtn!.className).toContain('border-slate-500');
+    expect(cancelBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(cancelBtn!.className).not.toContain('border-slate-700');
   });
 
-  it('preserves visible focus indicator on dialog.melodic-dialog fallback focus', () => {
-    const nodeProcess = (
-      globalThis as unknown as {
-        process?: {
-          cwd: () => string;
-          getBuiltinModule?: (id: string) => { readFileSync: (path: string, encoding: string) => string };
-        };
-      }
-    ).process;
-    const fs = nodeProcess?.getBuiltinModule?.('node:fs');
-    expect(fs).toBeTruthy();
-    const stylesCss = fs!.readFileSync(`${nodeProcess!.cwd()}/src/styles.css`, 'utf-8');
-    const dialogBlockMatch = stylesCss.match(/dialog\.melodic-dialog,\s*\.melodic-dialog-panel\s*\{[\s\S]*?\}/);
+  it('preserves visible focus indicator on dialog.melodic-dialog fallback focus', async () => {
+    const fsModule = 'node:fs';
+    const pathModule = 'node:path';
+    const { readFileSync } = (await import(/* @vite-ignore */ fsModule)) as {
+      readFileSync: (filePath: string, encoding: string) => string;
+    };
+    const { resolve } = (await import(/* @vite-ignore */ pathModule)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cwd = (globalThis as unknown as { process: { cwd: () => string } }).process.cwd();
+    const stylesPath = resolve(cwd, 'src/styles.css');
+    const css = readFileSync(stylesPath, 'utf-8');
+
+    const dialogBlockMatch = css.match(/dialog\.melodic-dialog\s*,\s*\.melodic-dialog-panel\s*\{([^}]*)\}/);
     expect(dialogBlockMatch).toBeTruthy();
-    expect(dialogBlockMatch![0]).not.toContain('outline: none');
-    expect(stylesCss).toMatch(/dialog\.melodic-dialog:focus-visible\s*\{[\s\S]*?outline:\s*2px\s+solid\s+#22d3ee/);
+    expect(dialogBlockMatch![1]).not.toMatch(/outline\s*:\s*none/i);
+
+    const focusVisibleMatch = css.match(/dialog\.melodic-dialog:focus-visible\s*\{([^}]*)\}/);
+    expect(focusVisibleMatch).toBeTruthy();
+    expect(focusVisibleMatch![1]).toContain('--arkhe-a11y-focus-color');
+    expect(focusVisibleMatch![1]).toMatch(/outline\s*:/);
   });
 });

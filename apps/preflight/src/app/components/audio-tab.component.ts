@@ -6,7 +6,7 @@ import {
   ArkheStatusRegionComponent,
 } from '@arkhe/preflight-a11y';
 import {ArkheLedger} from '../models/arkhe.types';
-import {AudioComparativeMetricsView, AudioDeckMetadata} from '../models/tab-views.types';
+import {AudioComparativeMetricsView, AudioDeckView} from '../models/tab-views.types';
 const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
   source: 'unmeasured',
   badgeLabel: 'Não Medido',
@@ -34,7 +34,7 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               <span>Laboratório de Formas de Onda e Verificação Criptográfica de Áudio</span>
             </h2>
             <p class="text-xs text-slate-400 mt-1">
-              Renderização acústica via Web Audio API (WAV, MP3, FLAC, M4A). Verificação dos contratos <span class="font-mono text-cyan-300">I1a</span> e <span class="font-mono text-cyan-300">I1b</span> (SHA-256 match exato de 32 bytes).
+              Decodificação acústica PCM (WAV, MP3, FLAC, M4A) e verificação dos contratos <span class="font-mono text-cyan-300">I1a</span> e <span class="font-mono text-cyan-300">I1b</span> (SHA-256 match exato de 32 bytes).
             </p>
           </div>
           @if (currentlyPlaying()) {
@@ -48,60 +48,57 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
 
       <!-- Two Waveform Decks -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <!-- Deck A: Vivaldi -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+        <!-- Deck A -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between" data-testid="audio-deck-A">
           <div>
-            <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div class="flex items-center gap-2">
-                <span class="w-2.5 h-2.5 rounded-full bg-cyan-400"></span>
-                <span class="font-semibold text-sm text-white" data-testid="audio-deck-a-title">Deck A: {{ deckATitle() }}</span>
+            <div class="flex items-center justify-between pb-3 border-b border-slate-800 gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 shrink-0"></span>
+                <span class="font-semibold text-sm text-white truncate" data-testid="audio-deck-A-title">Deck A: {{ resolvedDeckA().title }}</span>
               </div>
-              <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/40 px-2 py-0.5 rounded">Alvo A</span>
+              <span class="text-xs font-mono text-cyan-400 bg-cyan-950/60 border border-cyan-800/40 px-2 py-0.5 rounded shrink-0">
+                {{ resolvedDeckA().isLocalUpload ? 'Alvo A · Local' : 'Alvo A' }}
+              </span>
             </div>
 
             <!-- Metadata & Hashes -->
             <div class="grid grid-cols-2 gap-2 mt-4 text-xs">
-              <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60" data-testid="audio-deck-a-origin">
-                @if (audioAIsLocalUpload()) {
-                  <span class="text-[10px] text-slate-400 block">Origem do Arquivo</span>
-                  <span class="font-medium text-slate-200">{{ deckAOriginLabel() }}</span>
-                } @else {
-                  <span class="text-[10px] text-slate-400 block">Compositor / Artista</span>
-                  <span class="font-medium text-slate-200">{{ currentLedger().target_a.artist }} ({{ currentLedger().target_a.year }})</span>
-                }
+              <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
+                <span class="text-[10px] text-slate-400 block">{{ resolvedDeckA().subtitleLabel }}</span>
+                <span class="font-medium text-slate-200" data-testid="audio-deck-A-subtitle">{{ resolvedDeckA().subtitle }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
                 <span class="text-[10px] text-slate-400 block">Taxa de Amostragem</span>
-                <span class="font-mono text-slate-200" data-testid="audio-deck-a-sample-rate">{{ deckASampleRateLabel() }}</span>
+                <span class="font-mono text-slate-200" data-testid="audio-deck-A-sample-rate">{{ resolvedDeckA().sampleRateLabel }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <span class="text-[10px] text-slate-400 block">SHA-256 Declarado no Ledger</span>
-                <span class="font-mono text-[11px] text-cyan-300 break-all">{{ currentLedger().target_a.sha256 }}</span>
+                <span class="font-mono text-[11px] text-cyan-300 break-all">{{ resolvedDeckA().declaredSha }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <div class="flex items-center justify-between">
                   <span class="text-[10px] text-slate-400">SHA-256 Calculado em Tempo Real</span>
                   <span
                     class="text-[10px] font-mono px-1.5 rounded"
-                    [class.bg-emerald-950]="audioAComputedSha() === currentLedger().target_a.sha256"
-                    [class.text-emerald-300]="audioAComputedSha() === currentLedger().target_a.sha256"
-                    [class.bg-rose-950]="audioAComputedSha() !== currentLedger().target_a.sha256"
-                    [class.text-rose-300]="audioAComputedSha() !== currentLedger().target_a.sha256">
-                    {{ audioAComputedSha() === currentLedger().target_a.sha256 ? '✓ Match I1a' : '✗ Divergência I1a' }}
+                    [class.bg-emerald-950]="resolvedDeckA().computedSha === resolvedDeckA().declaredSha"
+                    [class.text-emerald-300]="resolvedDeckA().computedSha === resolvedDeckA().declaredSha"
+                    [class.bg-rose-950]="resolvedDeckA().computedSha !== resolvedDeckA().declaredSha"
+                    [class.text-rose-300]="resolvedDeckA().computedSha !== resolvedDeckA().declaredSha">
+                    {{ resolvedDeckA().computedSha === resolvedDeckA().declaredSha ? '✓ Match I1a' : '✗ Divergência I1a' }}
                   </span>
                 </div>
-                <span class="font-mono text-[11px] text-slate-300 break-all">{{ audioAComputedSha() }}</span>
+                <span class="font-mono text-[11px] text-slate-300 break-all">{{ resolvedDeckA().computedSha }}</span>
               </div>
             </div>
 
             <!-- Waveform Visualization -->
             <div class="mt-4 bg-slate-950 rounded-xl p-4 border border-slate-800 relative overflow-hidden">
               <div class="flex items-center justify-between text-[10px] text-slate-400 mb-2 font-mono">
-                <span data-testid="audio-deck-a-oscilloscope-label">{{ deckAOscilloscopeLabel() }}</span>
-                <span>{{ audioASizeKb() }} KB</span>
+                <span data-testid="audio-deck-A-waveform-label">{{ resolvedDeckA().waveformLabel }}</span>
+                <span>{{ resolvedDeckA().sizeKb }} KB</span>
               </div>
               <div class="h-16 flex items-end gap-1 px-1">
-                @for (bar of audioAWaveformPoints(); track $index) {
+                @for (bar of resolvedDeckA().waveformPoints; track $index) {
                   <div
                     class="flex-1 bg-cyan-400/80 hover:bg-cyan-300 rounded-t transition-all"
                     [style.height.px]="bar">
@@ -129,10 +126,11 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               </button>
               <button
                 type="button"
+                data-testid="audio-deck-A-download-btn"
                 (click)="downloadAudio.emit('A')"
                 class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
                 <mat-icon class="text-sm" svgIcon="download"></mat-icon>
-                <span>{{ audioAIsLocalUpload() ? 'Baixar Áudio' : 'Baixar WAV' }}</span>
+                <span>Baixar {{ resolvedDeckA().formatLabel }}</span>
               </button>
             </div>
 
@@ -165,60 +163,57 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
           </div>
         </div>
 
-        <!-- Deck B: Richter -->
-        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+        <!-- Deck B -->
+        <div class="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-col justify-between" data-testid="audio-deck-B">
           <div>
-            <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div class="flex items-center gap-2">
-                <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
-                <span class="font-semibold text-sm text-white" data-testid="audio-deck-b-title">Deck B: {{ deckBTitle() }}</span>
+            <div class="flex items-center justify-between pb-3 border-b border-slate-800 gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+                <span class="font-semibold text-sm text-white truncate" data-testid="audio-deck-B-title">Deck B: {{ resolvedDeckB().title }}</span>
               </div>
-              <span class="text-xs font-mono text-amber-400 bg-amber-950/60 border border-amber-800/40 px-2 py-0.5 rounded">Alvo B</span>
+              <span class="text-xs font-mono text-amber-400 bg-amber-950/60 border border-amber-800/40 px-2 py-0.5 rounded shrink-0">
+                {{ resolvedDeckB().isLocalUpload ? 'Alvo B · Local' : 'Alvo B' }}
+              </span>
             </div>
 
             <!-- Metadata & Hashes -->
             <div class="grid grid-cols-2 gap-2 mt-4 text-xs">
-              <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60" data-testid="audio-deck-b-origin">
-                @if (audioBIsLocalUpload()) {
-                  <span class="text-[10px] text-slate-400 block">Origem do Arquivo</span>
-                  <span class="font-medium text-slate-200">{{ deckBOriginLabel() }}</span>
-                } @else {
-                  <span class="text-[10px] text-slate-400 block">Compositor / Artista</span>
-                  <span class="font-medium text-slate-200">{{ currentLedger().target_b.artist }} ({{ currentLedger().target_b.year }})</span>
-                }
+              <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
+                <span class="text-[10px] text-slate-400 block">{{ resolvedDeckB().subtitleLabel }}</span>
+                <span class="font-medium text-slate-200" data-testid="audio-deck-B-subtitle">{{ resolvedDeckB().subtitle }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60">
                 <span class="text-[10px] text-slate-400 block">Taxa de Amostragem</span>
-                <span class="font-mono text-slate-200" data-testid="audio-deck-b-sample-rate">{{ deckBSampleRateLabel() }}</span>
+                <span class="font-mono text-slate-200" data-testid="audio-deck-B-sample-rate">{{ resolvedDeckB().sampleRateLabel }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <span class="text-[10px] text-slate-400 block">SHA-256 Declarado no Ledger</span>
-                <span class="font-mono text-[11px] text-amber-300 break-all">{{ currentLedger().target_b.sha256 }}</span>
+                <span class="font-mono text-[11px] text-amber-300 break-all">{{ resolvedDeckB().declaredSha }}</span>
               </div>
               <div class="bg-slate-950/40 p-2.5 rounded-xl border border-slate-800/60 col-span-2">
                 <div class="flex items-center justify-between">
                   <span class="text-[10px] text-slate-400">SHA-256 Calculado em Tempo Real</span>
                   <span
                     class="text-[10px] font-mono px-1.5 rounded"
-                    [class.bg-emerald-950]="audioBComputedSha() === currentLedger().target_b.sha256"
-                    [class.text-emerald-300]="audioBComputedSha() === currentLedger().target_b.sha256"
-                    [class.bg-rose-950]="audioBComputedSha() !== currentLedger().target_b.sha256"
-                    [class.text-rose-300]="audioBComputedSha() !== currentLedger().target_b.sha256">
-                    {{ audioBComputedSha() === currentLedger().target_b.sha256 ? '✓ Match I1b' : '✗ Divergência I1b' }}
+                    [class.bg-emerald-950]="resolvedDeckB().computedSha === resolvedDeckB().declaredSha"
+                    [class.text-emerald-300]="resolvedDeckB().computedSha === resolvedDeckB().declaredSha"
+                    [class.bg-rose-950]="resolvedDeckB().computedSha !== resolvedDeckB().declaredSha"
+                    [class.text-rose-300]="resolvedDeckB().computedSha !== resolvedDeckB().declaredSha">
+                    {{ resolvedDeckB().computedSha === resolvedDeckB().declaredSha ? '✓ Match I1b' : '✗ Divergência I1b' }}
                   </span>
                 </div>
-                <span class="font-mono text-[11px] text-slate-300 break-all">{{ audioBComputedSha() }}</span>
+                <span class="font-mono text-[11px] text-slate-300 break-all">{{ resolvedDeckB().computedSha }}</span>
               </div>
             </div>
 
             <!-- Waveform Visualization -->
             <div class="mt-4 bg-slate-950 rounded-xl p-4 border border-slate-800 relative overflow-hidden">
               <div class="flex items-center justify-between text-[10px] text-slate-400 mb-2 font-mono">
-                <span data-testid="audio-deck-b-oscilloscope-label">{{ deckBOscilloscopeLabel() }}</span>
-                <span>{{ audioBSizeKb() }} KB</span>
+                <span data-testid="audio-deck-B-waveform-label">{{ resolvedDeckB().waveformLabel }}</span>
+                <span>{{ resolvedDeckB().sizeKb }} KB</span>
               </div>
               <div class="h-16 flex items-end gap-1 px-1">
-                @for (bar of audioBWaveformPoints(); track $index) {
+                @for (bar of resolvedDeckB().waveformPoints; track $index) {
                   <div
                     class="flex-1 bg-amber-400/80 hover:bg-amber-300 rounded-t transition-all"
                     [style.height.px]="bar">
@@ -246,10 +241,11 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
               </button>
               <button
                 type="button"
+                data-testid="audio-deck-B-download-btn"
                 (click)="downloadAudio.emit('B')"
                 class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 cursor-pointer">
                 <mat-icon class="text-sm" svgIcon="download"></mat-icon>
-                <span>{{ audioBIsLocalUpload() ? 'Baixar Áudio' : 'Baixar WAV' }}</span>
+                <span>Baixar {{ resolvedDeckB().formatLabel }}</span>
               </button>
             </div>
 
@@ -324,7 +320,17 @@ const DEFAULT_UNMEASURED_METRICS: AudioComparativeMetricsView = {
           data-testid="audio-metrics-status-region"
           ariaLabel="Estado das métricas comparativas de áudio"
           [announcement]="unmeasuredAnnouncement()">
-          @if (audioMetrics().source === 'unmeasured') {
+          @if (audioMetrics().source === 'analyzing') {
+            <div
+              data-testid="audio-metrics-analyzing-banner"
+              class="mb-3 rounded-xl border border-indigo-500/40 bg-indigo-950/30 px-4 py-3 flex items-start gap-3 text-xs">
+              <mat-icon class="text-indigo-300 text-[18px] shrink-0 mt-0.5 animate-spin" aria-hidden="true" svgIcon="refresh"></mat-icon>
+              <div class="space-y-0.5 min-w-0">
+                <div class="font-semibold text-indigo-200">Analisando áudio PCM localmente…</div>
+                <p class="text-slate-200 leading-relaxed">{{ audioMetrics().methodNote }}</p>
+              </div>
+            </div>
+          } @else if (audioMetrics().source === 'unmeasured') {
             <div
               data-testid="audio-metrics-unmeasured-banner"
               class="mb-3 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex items-start gap-3 text-xs">
@@ -372,48 +378,73 @@ export class AudioTabComponent {
   readonly currentlyPlaying = input<'A' | 'B' | null>(null);
   readonly audioPlayProgress = input.required<number>();
   readonly currentLedger = input.required<ArkheLedger>();
-  readonly audioAName = input<string>('');
-  readonly audioBName = input<string>('');
-  readonly audioAIsLocalUpload = input<boolean>(false);
-  readonly audioBIsLocalUpload = input<boolean>(false);
-  readonly audioAMeta = input<AudioDeckMetadata | null>(null);
-  readonly audioBMeta = input<AudioDeckMetadata | null>(null);
-  readonly audioAComputedSha = input.required<string>();
-  readonly audioBComputedSha = input.required<string>();
-  readonly audioASizeKb = input.required<string>();
-  readonly audioBSizeKb = input.required<string>();
-  readonly audioAWaveformPoints = input.required<readonly number[]>();
-  readonly audioBWaveformPoints = input.required<readonly number[]>();
+  readonly deckA = input<AudioDeckView | null>(null);
+  readonly deckB = input<AudioDeckView | null>(null);
+  readonly audioAComputedSha = input<string>('—');
+  readonly audioBComputedSha = input<string>('—');
+  readonly audioASizeKb = input<string>('0');
+  readonly audioBSizeKb = input<string>('0');
+  readonly audioAWaveformPoints = input<readonly number[]>([]);
+  readonly audioBWaveformPoints = input<readonly number[]>([]);
   readonly audioMetrics = input<AudioComparativeMetricsView>(DEFAULT_UNMEASURED_METRICS);
 
-  readonly deckATitle = computed<string>(() => {
-    const fileName = this.audioAName().trim();
-    if (this.audioAIsLocalUpload() && fileName) return fileName;
-    return this.currentLedger().target_a.title || fileName || 'Alvo A';
+  readonly resolvedDeckA = computed<AudioDeckView>(() => {
+    const provided = this.deckA();
+    if (provided) return provided;
+    const target = this.currentLedger().target_a;
+    return {
+      target: 'A',
+      source: 'demo',
+      isLocalUpload: false,
+      isTampered: false,
+      title: target.title,
+      fileName: 'alvo_a.wav',
+      mimeType: 'audio/wav',
+      formatLabel: 'WAV',
+      subtitleLabel: 'Compositor / Artista',
+      subtitle: `${target.artist} (${target.year})`,
+      sizeKb: this.audioASizeKb(),
+      sampleRateHz: 44100,
+      sampleRateLabel: '44.100 Hz · 16-bit PCM',
+      compactFormatLabel: '44.1 kHz',
+      durationSec: 3.2,
+      durationLabel: '0s - 3.2s',
+      channelCount: 1,
+      waveformLabel: 'Osciloscópio PCM (0s - 3.2s)',
+      waveformPoints: this.audioAWaveformPoints(),
+      computedSha: this.audioAComputedSha(),
+      declaredSha: target.sha256,
+    };
   });
 
-  readonly deckBTitle = computed<string>(() => {
-    const fileName = this.audioBName().trim();
-    if (this.audioBIsLocalUpload() && fileName) return fileName;
-    return this.currentLedger().target_b.title || fileName || 'Alvo B';
+  readonly resolvedDeckB = computed<AudioDeckView>(() => {
+    const provided = this.deckB();
+    if (provided) return provided;
+    const target = this.currentLedger().target_b;
+    return {
+      target: 'B',
+      source: 'demo',
+      isLocalUpload: false,
+      isTampered: false,
+      title: target.title,
+      fileName: 'alvo_b.wav',
+      mimeType: 'audio/wav',
+      formatLabel: 'WAV',
+      subtitleLabel: 'Compositor / Artista',
+      subtitle: `${target.artist} (${target.year})`,
+      sizeKb: this.audioBSizeKb(),
+      sampleRateHz: 44100,
+      sampleRateLabel: '44.100 Hz · 16-bit PCM',
+      compactFormatLabel: '44.1 kHz',
+      durationSec: 3.2,
+      durationLabel: '0s - 3.2s',
+      channelCount: 1,
+      waveformLabel: 'Osciloscópio PCM (0s - 3.2s)',
+      waveformPoints: this.audioBWaveformPoints(),
+      computedSha: this.audioBComputedSha(),
+      declaredSha: target.sha256,
+    };
   });
-
-  readonly deckAOriginLabel = computed<string>(() => this.formatLocalOrigin(this.audioAMeta()));
-  readonly deckBOriginLabel = computed<string>(() => this.formatLocalOrigin(this.audioBMeta()));
-
-  readonly deckASampleRateLabel = computed<string>(() =>
-    this.formatSampleRate(this.audioAMeta(), this.audioAIsLocalUpload()),
-  );
-  readonly deckBSampleRateLabel = computed<string>(() =>
-    this.formatSampleRate(this.audioBMeta(), this.audioBIsLocalUpload()),
-  );
-
-  readonly deckAOscilloscopeLabel = computed<string>(() =>
-    this.formatOscilloscopeLabel(this.audioAMeta(), this.audioAIsLocalUpload()),
-  );
-  readonly deckBOscilloscopeLabel = computed<string>(() =>
-    this.formatOscilloscopeLabel(this.audioBMeta(), this.audioBIsLocalUpload()),
-  );
 
   readonly unmeasuredAnnouncement = computed<string>(() => {
     const metrics = this.audioMetrics();
@@ -431,31 +462,4 @@ export class AudioTabComponent {
   readonly audioFilesDropped = output<{target: 'A' | 'B'; files: File[]}>();
   readonly tamperAudio = output<'A' | 'B'>();
   readonly restoreAudio = output<'A' | 'B'>();
-
-  private formatLocalOrigin(meta: AudioDeckMetadata | null): string {
-    const mime = meta?.mimeType?.trim();
-    return mime ? `Arquivo local (${mime})` : 'Arquivo local';
-  }
-
-  private formatSampleRate(meta: AudioDeckMetadata | null, isLocal: boolean): string {
-    if (meta?.sampleRate && meta.sampleRate > 0) {
-      const rateText = `${meta.sampleRate.toLocaleString('pt-BR')} Hz`;
-      if (!isLocal) {
-        return `${rateText} · 16-bit PCM`;
-      }
-      if (meta.channels && meta.channels > 0) {
-        const chLabel = meta.channels === 1 ? 'Mono' : meta.channels === 2 ? 'Estéreo' : `${meta.channels} canais`;
-        return `${rateText} · ${chLabel}`;
-      }
-      return rateText;
-    }
-    return isLocal ? 'Decodificando…' : '44.100 Hz · 16-bit PCM';
-  }
-
-  private formatOscilloscopeLabel(meta: AudioDeckMetadata | null, isLocal: boolean): string {
-    if (meta?.durationSec != null && Number.isFinite(meta.durationSec) && meta.durationSec > 0) {
-      return `Osciloscópio PCM (0s - ${meta.durationSec.toFixed(1)}s)`;
-    }
-    return isLocal ? 'Osciloscópio PCM (decodificando…)' : 'Osciloscópio PCM (0s - 3.2s)';
-  }
 }

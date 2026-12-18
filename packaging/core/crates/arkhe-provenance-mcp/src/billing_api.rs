@@ -100,6 +100,18 @@ FROM arkhe_claim_unsent_meter_tenants($1, $2, $3)";
 pub const SQL_RELEASE_METER_TENANT_LEASE: &str = "\
 SELECT arkhe_release_meter_tenant_lease($1, $2)";
 
+/// Maximum number of tenant IDs passed to a single PostgreSQL batch helper call.
+pub const BATCH_TENANT_CHUNK_SIZE: usize = 250;
+
+pub const SQL_BATCH_GET_TENANT_ENTITLEMENTS: &str = "\
+SELECT tenant_id, plan_tier, status, updated_at \
+FROM arkhe_batch_get_tenant_entitlements($1)";
+
+pub const SQL_BATCH_EVAL_QUOTA_ALERTS: &str = "\
+SELECT tenant_id, threshold_percent, channel, destination, \
+       last_triggered_cycle, last_triggered_at, plan_tier, current_units \
+FROM arkhe_batch_eval_quota_alerts($1, $2, $3)";
+
 pub const SQL_SELECT_UNSENT_METER_EVENTS: &str = "\
 SELECT tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id \
 FROM billing_meter_events \
@@ -1606,6 +1618,148 @@ pub async fn pg_record_quota_alert_delivery(
     }
     tx.commit().await?;
     Ok(inserted.is_some())
+}
+
+/// Row returned by `arkhe_batch_eval_quota_alerts` for one enabled alert rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchQuotaAlertEvalRow {
+    pub tenant_id: String,
+    pub threshold_percent: u8,
+    pub channel: String,
+    pub destination: String,
+    pub last_triggered_cycle: Option<String>,
+    pub last_triggered_at: Option<DateTime<Utc>>,
+    pub plan_tier: Option<String>,
+    pub current_units: u64,
+}
+
+/// Triggered quota alert delivery entry to persist under a single tenant RLS transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaAlertDeliveryInput<'a> {
+    pub threshold_percent: u8,
+    pub channel: &'a str,
+    pub destination: &'a str,
+    pub idempotency_key: &'a str,
+}
+
+/// Batch-fetch tenant entitlements for `tenant_ids` in chunks of at most
+/// [`BATCH_TENANT_CHUNK_SIZE`] via `arkhe_batch_get_tenant_entitlements`.
+pub async fn pg_batch_get_tenant_entitlements(
+    pool: &PgPool,
+    tenant_ids: &[String],
+) -> Result<Vec<arkhe_platform::TenantEntitlement>, sqlx::Error> {
+    if tenant_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(tenant_ids.len());
+    for chunk in tenant_ids.chunks(BATCH_TENANT_CHUNK_SIZE) {
+        let rows = sqlx::query(SQL_BATCH_GET_TENANT_ENTITLEMENTS)
+            .bind(chunk)
+            .fetch_all(pool)
+            .await?;
+        for r in rows {
+            out.push(arkhe_platform::TenantEntitlement {
+                tenant_id: r.get("tenant_id"),
+                plan_tier: r.get("plan_tier"),
+                status: r.get("status"),
+                updated_at: r.get("updated_at"),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Batch-fetch enabled quota alert rules, plan tiers, and summed cycle usage totals
+/// for `tenant_ids` in chunks of at most [`BATCH_TENANT_CHUNK_SIZE`] via
+/// `arkhe_batch_eval_quota_alerts`.
+pub async fn pg_batch_eval_quota_alerts(
+    pool: &PgPool,
+    tenant_ids: &[String],
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+) -> Result<Vec<BatchQuotaAlertEvalRow>, sqlx::Error> {
+    if tenant_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for chunk in tenant_ids.chunks(BATCH_TENANT_CHUNK_SIZE) {
+        let rows = sqlx::query(SQL_BATCH_EVAL_QUOTA_ALERTS)
+            .bind(chunk)
+            .bind(period_start)
+            .bind(period_end)
+            .fetch_all(pool)
+            .await?;
+        for r in rows {
+            let pct: i16 = r.get("threshold_percent");
+            let current_units: i64 = r.get("current_units");
+            out.push(BatchQuotaAlertEvalRow {
+                tenant_id: r.get("tenant_id"),
+                threshold_percent: u8::try_from(pct).unwrap_or(100),
+                channel: r.get("channel"),
+                destination: r.get("destination"),
+                last_triggered_cycle: r.get("last_triggered_cycle"),
+                last_triggered_at: r.get("last_triggered_at"),
+                plan_tier: r.get("plan_tier"),
+                current_units: u64::try_from(current_units).unwrap_or(0),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Record one or more triggered quota alert deliveries for a single `tenant_id`
+/// in one `SET LOCAL app.tenant_id` (`FORCE ROW LEVEL SECURITY`) transaction.
+///
+/// Returns a `Vec<bool>` aligned with `deliveries`, where `true` indicates the
+/// first delivery for `(tenant_id, cycle_key, threshold_percent)` in this cycle.
+pub async fn pg_record_quota_alert_deliveries_for_tenant(
+    pool: &PgPool,
+    tenant_id: &str,
+    cycle_key: &str,
+    deliveries: &[QuotaAlertDeliveryInput<'_>],
+) -> Result<Vec<bool>, sqlx::Error> {
+    if deliveries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_SET_LOCAL_TENANT)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+    let mut results = Vec::with_capacity(deliveries.len());
+    for delivery in deliveries {
+        let inserted = sqlx::query(
+            "INSERT INTO billing_quota_alert_deliveries (
+                 idempotency_key, tenant_id, cycle_key, threshold_percent, channel, destination
+             ) VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING
+             RETURNING idempotency_key",
+        )
+        .bind(delivery.idempotency_key)
+        .bind(tenant_id)
+        .bind(cycle_key)
+        .bind(i16::from(delivery.threshold_percent))
+        .bind(delivery.channel)
+        .bind(delivery.destination)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let first_time = inserted.is_some();
+        if first_time {
+            sqlx::query(
+                "UPDATE billing_quota_alerts
+                 SET last_triggered_cycle = $1, last_triggered_at = clock_timestamp(), updated_at = clock_timestamp()
+                 WHERE tenant_id = $2 AND threshold_percent = $3",
+            )
+            .bind(cycle_key)
+            .bind(tenant_id)
+            .bind(i16::from(delivery.threshold_percent))
+            .execute(&mut *tx)
+            .await?;
+        }
+        results.push(first_time);
+    }
+    tx.commit().await?;
+    Ok(results)
 }
 
 /// Consolidated single-transaction snapshot of a tenant's quota alert rules, billing account,

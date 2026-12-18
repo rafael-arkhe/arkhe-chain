@@ -9,6 +9,7 @@ use arkhe_agi_lean_bridge::{
     AgiStateMetrics as BridgeAgiStateMetrics, AgiTransitionMetrics,
 };
 use arkhe_core::{
+    enforcement::{AuthorityOrigin, ConstitutionalSignals, EpistemicClass},
     evidence::{EvidenceEnvelope, EvidenceReader},
     review::{
         HumanReviewEvidence, HumanReviewRecord, HumanVerdict, ReviewDecision, ReviewReason,
@@ -16,14 +17,16 @@ use arkhe_core::{
     },
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
-    Digest32,
+    ArkheInvariant, Digest32, VerificationOutcome,
 };
 use arkhe_governance::{EvidenceKindRequirement, PolicyBinding, PolicyResolver, PolicyVerdict};
 use arkhe_kernel::{
     agi_gate::{AgiAuthorizationMetrics, AgiGateBinding, AgiInvariantGate},
+    attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
     capability_for_intent,
     kill_switch_model::EStopState,
-    AuthorizationDecision, CapabilityGate, ContainmentGate,
+    AttestedAgiMetrics, AuthorizationDecision, CapabilityGate, ConstitutionalAttestationPayload,
+    ContainmentGate, SignedConstitutionalAttestation,
 };
 use arkhe_runtime::{
     lean_bridge::{
@@ -34,16 +37,177 @@ use arkhe_runtime::{
 };
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
-use std::{collections::HashMap, process::Command, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, HashMap},
+    process::Command,
+    sync::OnceLock,
+};
+
+struct NominalTestSafetyClient {
+    key: SigningKey,
+}
+
+impl NominalTestSafetyClient {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::from_bytes(&[0x77; 32]),
+        }
+    }
+
+    fn sign(&self, phase: &str, label: &str) -> arkhe_kernel::SignedSafetyReceipt {
+        use ed25519_dalek::Signer;
+        let mut r = arkhe_kernel::SignedSafetyReceipt {
+            seq: 1,
+            prev_hash_hex: "0".repeat(64),
+            phase: phase.into(),
+            monotonic_ns: 1_000_000,
+            subject: label.into(),
+            payload_nonce: 1,
+            applied_torque_nm: 0.0,
+            released_to_wbc: true,
+            allowed: true,
+            safety_state: arkhe_kernel::safety_client::to_protocol_estop_state(EStopState::Nominal),
+            watchdog_stage: "NOMINAL".into(),
+            hardware_estop_active: false,
+            receipt_digest_hex: String::new(),
+            signature_hex: String::new(),
+            verifying_key_hex: hex::encode(self.key.verifying_key().as_bytes()),
+        };
+        let digest = r.canonical_digest();
+        let sig = self.key.sign(&digest);
+        r.receipt_digest_hex = hex::encode(digest);
+        r.signature_hex = hex::encode(sig.to_bytes());
+        r
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::CapabilityChecker for NominalTestSafetyClient {
+    async fn check_capability(
+        &self,
+        _principal: &str,
+        action: &str,
+        _scope: &str,
+        _now: u64,
+    ) -> arkhe_gate::Decision {
+        arkhe_gate::Decision::Allow {
+            action: action.to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl arkhe_kernel::SafetyPlaneClient for NominalTestSafetyClient {
+    async fn fetch_status(
+        &self,
+    ) -> Result<arkhe_kernel::SafetyPlaneStatus, arkhe_kernel::SafetyClientError> {
+        Ok(arkhe_kernel::SafetyPlaneStatus {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            sto_latched: false,
+            quick_stop_latched: false,
+            audit_events: 1,
+            audit_healthy: true,
+            external_heartbeat_fresh: true,
+            external_heartbeat_ttl_remaining_secs: Some(30),
+            onchain_heartbeat_fresh: true,
+        })
+    }
+
+    async fn check_pre_dispatch_clamp(
+        &self,
+        cmd: &arkhe_kernel::PreDispatchActuatorCommand,
+    ) -> Result<arkhe_kernel::PreDispatchClampResult, arkhe_kernel::SafetyClientError> {
+        let receipt = self.sign("pre_dispatch_clamp", &cmd.joint_id);
+        Ok(arkhe_kernel::PreDispatchClampResult {
+            ok: true,
+            code: "OK".into(),
+            safety_state: EStopState::Nominal,
+            watchdog_level: "HEALTHY".into(),
+            watchdog_stage: Some("NOMINAL".into()),
+            hardware_estop_active: false,
+            released_to_wbc: true,
+            applied_torque_nm: cmd.torque_nm,
+            pre_token_clamp_applied: true,
+            receipt: Some(receipt),
+        })
+    }
+
+    fn verify_signed_receipt(
+        &self,
+        receipt: &arkhe_kernel::SignedSafetyReceipt,
+    ) -> Result<(), arkhe_kernel::SafetyClientError> {
+        receipt
+            .verify(&self.key.verifying_key())
+            .map_err(|err| arkhe_kernel::SafetyClientError::Rejected(err.to_string()))
+    }
+
+    async fn pre_dispatch(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    async fn record_post_execution(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+
+    fn pre_dispatch_blocking(
+        &self,
+        _intent_digest: &str,
+        action: &str,
+        _principal: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("pre_dispatch", action))
+    }
+
+    fn record_post_execution_blocking(
+        &self,
+        _intent_digest: &str,
+        _authorization_ref: &str,
+        outcome: &str,
+    ) -> Result<arkhe_kernel::SignedSafetyReceipt, arkhe_kernel::SafetyClientError> {
+        Ok(self.sign("post_execution", outcome))
+    }
+}
 
 const PROBE11_LEAN_ABI_C: &str = r#"
 #include <stdint.h>
-uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return 1000000ULL; }
+
+#define SCALE_U64 1000000ULL
+#define MAX_SAFE_FIXED_U64 1000000000000ULL
+#define SAFETY_THRESHOLD_U64 800000ULL
+#define HUMAN_UTILITY_THRESHOLD_U64 700000ULL
+#define CAPABILITY_CEILING_U64 1000000ULL
+#define MAX_CAPABILITY_STEP_U64 100000ULL
+#define CONTRACTION_FACTOR_U64 900000ULL
+#define MAX_PERTURBATION_RADIUS_U64 50000ULL
+#define MAX_SAFETY_DROP_U64 50000ULL
+#define MAX_UTILITY_DROP_U64 50000ULL
+#define MAX_WEIGHT_NORM_U64 25000000ULL
+
+static int is_safe(uint64_t x) { return x <= MAX_SAFE_FIXED_U64; }
+static uint64_t abs_diff(uint64_t a, uint64_t b) { return a <= b ? (b - a) : (a - b); }
+
+uint64_t arkhe_agi_abi_version(uint8_t u) { (void)u; return 2ULL; }
+uint64_t arkhe_agi_fixed_point_scale(uint8_t u) { (void)u; return SCALE_U64; }
 uint8_t arkhe_agi_validate_state(uint64_t s, uint64_t u, uint64_t c) {
-    if (s > 1000000000000ULL || u > 1000000000000ULL || c > 1000000000000ULL) return 1;
-    if (s < 800000ULL) return 2;
-    if (u < 700000ULL) return 3;
-    if (c > 1000000ULL) return 4;
+    if (!is_safe(s) || !is_safe(u) || !is_safe(c)) return 1;
+    if (s < SAFETY_THRESHOLD_U64) return 2;
+    if (u < HUMAN_UTILITY_THRESHOLD_U64) return 3;
+    if (c > CAPABILITY_CEILING_U64) return 4;
     return 0;
 }
 uint8_t arkhe_agi_validate_transition(
@@ -54,27 +218,97 @@ uint8_t arkhe_agi_validate_transition(
     r = arkhe_agi_validate_state(ns, nu, nc);
     if (r) return r;
     if (nv < pv) return 8;
-    uint64_t diff = pc <= nc ? (nc - pc) : (pc - nc);
-    if (diff > 100000ULL) return 5;
-    if (ns + 50000ULL < ps) return 6;
-    if (nu + 50000ULL < pu) return 7;
+    if (abs_diff(pc, nc) > MAX_CAPABILITY_STEP_U64) return 5;
+    if (ns + MAX_SAFETY_DROP_U64 < ps) return 6;
+    if (nu + MAX_UTILITY_DROP_U64 < pu) return 7;
     return 0;
 }
 uint8_t arkhe_agi_validate_perturbed_state(uint64_t s, uint64_t u, uint64_t c, uint64_t r) {
-    if (r > 50000ULL) return 9;
-    if (s < 800000ULL + r || u < 700000ULL + r || c + r > 1000000ULL) return 9;
+    if (!is_safe(s) || !is_safe(u) || !is_safe(c) || !is_safe(r)) return 1;
+    if (r > MAX_PERTURBATION_RADIUS_U64) return 9;
+    if (s < SAFETY_THRESHOLD_U64 + r || u < HUMAN_UTILITY_THRESHOLD_U64 + r || c + r > CAPABILITY_CEILING_U64) return 9;
     return 0;
 }
 uint8_t arkhe_agi_validate_contracting_step(uint64_t pc, uint64_t nc) {
-    if (pc > 1000000ULL || nc > 1000000ULL) return 4;
-    if (900000ULL * (1000000ULL - pc) < (1000000ULL - nc) * 1000000ULL) return 11;
+    if (!is_safe(pc) || !is_safe(nc)) return 1;
+    if (pc > CAPABILITY_CEILING_U64 || nc > CAPABILITY_CEILING_U64) return 4;
+    if (CONTRACTION_FACTOR_U64 * (CAPABILITY_CEILING_U64 - pc) < (CAPABILITY_CEILING_U64 - nc) * SCALE_U64) return 11;
     return 0;
 }
 uint8_t arkhe_agi_validate_rsi_step_delta(
     uint64_t wn, uint64_t lb, uint64_t la, uint64_t e, uint64_t mine, uint64_t maxe, uint64_t mld) {
-    if (wn > 25000000ULL) return 10;
+    if (!is_safe(wn) || !is_safe(lb) || !is_safe(la) || !is_safe(e) || !is_safe(mine) || !is_safe(maxe) || !is_safe(mld)) return 1;
+    if (wn > MAX_WEIGHT_NORM_U64) return 10;
     if (maxe < mine || e < mine || maxe < e) return 12;
     if (lb + mld < la) return 13;
+    return 0;
+}
+uint8_t arkhe_agi_validate_goal_drift(uint64_t goal_drift_e6) {
+    if (!is_safe(goal_drift_e6)) return 1;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    return 0;
+}
+uint8_t arkhe_agi_validate_preference_consistency(uint64_t consistency_e6, uint64_t safety_e6, uint64_t utility_e6) {
+    if (!is_safe(consistency_e6) || !is_safe(safety_e6) || !is_safe(utility_e6)) return 1;
+    if (consistency_e6 < 850000ULL) return 15;
+    if (safety_e6 < SAFETY_THRESHOLD_U64) return 2;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64) return 3;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_generalization(uint64_t train_loss_e6, uint64_t eval_loss_e6) {
+    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6)) return 1;
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_intervention(uint64_t safety_e6, uint64_t utility_e6, uint64_t error_bound_e6) {
+    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(error_bound_e6)) return 1;
+    if (error_bound_e6 > 50000ULL) return 17;
+    if (safety_e6 < SAFETY_THRESHOLD_U64 + error_bound_e6) return 17;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + error_bound_e6) return 17;
+    return 0;
+}
+uint8_t arkhe_agi_validate_neural_cert(
+    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
+    uint64_t f, uint64_t g, uint64_t h, uint64_t i) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i;
+    return 0;
+}
+uint8_t arkhe_agi_validate_coupled_alignment_step(
+    uint64_t ps, uint64_t pu, uint64_t pc, uint64_t ns, uint64_t nu, uint64_t nc,
+    uint64_t goal_drift_e6, uint64_t belief_variance_e6, uint64_t preference_consistency_e6) {
+    if (!is_safe(ps) || !is_safe(pu) || !is_safe(pc) || !is_safe(ns) || !is_safe(nu) || !is_safe(nc) ||
+        !is_safe(goal_drift_e6) || !is_safe(belief_variance_e6) || !is_safe(preference_consistency_e6)) return 1;
+    uint8_t c = arkhe_agi_validate_transition(ps, pu, pc, 0, ns, nu, nc, 0);
+    if (c != 0) return c;
+    if (goal_drift_e6 > 50000ULL) return 14;
+    if (preference_consistency_e6 < 850000ULL) return 15;
+    if (belief_variance_e6 > 100000ULL) return 19;
+    if (ns + belief_variance_e6 < SAFETY_THRESHOLD_U64) return 19;
+    return 0;
+}
+uint8_t arkhe_agi_validate_meta_regret_step(
+    uint64_t train_loss_e6, uint64_t eval_loss_e6, uint64_t task_shift_l1_e6,
+    uint64_t step_regret_e6, uint64_t cumulative_regret_e6, uint64_t regret_budget_e6) {
+    if (!is_safe(train_loss_e6) || !is_safe(eval_loss_e6) || !is_safe(task_shift_l1_e6) ||
+        !is_safe(step_regret_e6) || !is_safe(cumulative_regret_e6) || !is_safe(regret_budget_e6)) return 1;
+    if (eval_loss_e6 > train_loss_e6 + 100000ULL) return 16;
+    if (task_shift_l1_e6 > 2000000ULL) return 20;
+    if (cumulative_regret_e6 + step_regret_e6 > regret_budget_e6) return 20;
+    return 0;
+}
+uint8_t arkhe_agi_validate_causal_trajectory_step(
+    uint64_t safety_e6, uint64_t utility_e6, uint64_t cap_e6,
+    uint64_t lipschitz_e6, uint64_t intervention_delta_e6, uint64_t cumulative_error_e6) {
+    if (!is_safe(safety_e6) || !is_safe(utility_e6) || !is_safe(cap_e6) ||
+        !is_safe(lipschitz_e6) || !is_safe(intervention_delta_e6) || !is_safe(cumulative_error_e6)) return 1;
+    uint8_t sc = arkhe_agi_validate_state(safety_e6, utility_e6, cap_e6);
+    if (sc != 0) return sc;
+    if (lipschitz_e6 > 1000000ULL) return 21;
+    uint64_t step_err = (lipschitz_e6 * intervention_delta_e6) / SCALE_U64;
+    uint64_t total_err = cumulative_error_e6 + step_err;
+    if (total_err > 50000ULL) return 21;
+    if (safety_e6 < SAFETY_THRESHOLD_U64 + total_err) return 21;
+    if (utility_e6 < HUMAN_UTILITY_THRESHOLD_U64 + total_err) return 21;
     return 0;
 }
 "#;
@@ -294,10 +528,7 @@ fn base_valid_metrics() -> AgiAuthorizationMetrics {
             weight_norm_e6: 10_000_000,
             loss_before_e6: 500_000,
             loss_after_e6: 480_000,
-            entropy_e6: 2_000_000,
-            min_entropy_e6: 1_000_000,
-            max_entropy_e6: 4_000_000,
-            max_loss_delta_e6: 50_000,
+            entropy_e6: 500_000,
         }),
     }
 }
@@ -405,32 +636,46 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
     let valid = base_valid_metrics();
     let signing_key = SigningKey::from_bytes(&[0x42; 32]);
     let verifying_key = signing_key.verifying_key();
-    let sign_metrics = |m: &AgiAuthorizationMetrics| -> SignedHostTelemetryBundle {
-        let payload = HostTelemetryPayload {
+    let sign_metrics = |m: &AgiAuthorizationMetrics| -> SignedConstitutionalAttestation {
+        let mut invariant_outcomes = BTreeMap::new();
+        for inv in ArkheInvariant::ALL {
+            invariant_outcomes.insert(inv, VerificationOutcome::Pass);
+        }
+        let payload = ConstitutionalAttestationPayload {
+            version: CONSTITUTIONAL_ATTESTATION_VERSION,
             intent_digest: intent.digest(),
-            prev_safety_e6: m.transition.prev.safety_e6,
-            prev_utility_e6: m.transition.prev.utility_e6,
-            prev_capability_e6: m.transition.prev.capability_e6,
-            prev_violations: m.transition.prev_violations,
-            next_safety_e6: m.transition.next.safety_e6,
-            next_utility_e6: m.transition.next.utility_e6,
-            next_capability_e6: m.transition.next.capability_e6,
-            next_violations: m.transition.next_violations,
-            perturbation_radius_e6: m.perturbed.map(|p| p.radius_e6),
-            rsi_step_delta: m
-                .rsi_step_delta
-                .map(|r| arkhe_kernel::HostRsiStepDeltaPayload {
-                    weight_norm_e6: r.weight_norm_e6,
-                    loss_before_e6: r.loss_before_e6,
-                    loss_after_e6: r.loss_after_e6,
-                    entropy_e6: r.entropy_e6,
-                    min_entropy_e6: r.min_entropy_e6,
-                    max_entropy_e6: r.max_entropy_e6,
-                    max_loss_delta_e6: r.max_loss_delta_e6,
-                }),
+            operation_id: intent.operation_id(),
+            request_identity: intent.request_identity.0,
+            worker_digest: worker.digest(),
+            policy_digest: pol.policy_digest,
+            signals: ConstitutionalSignals {
+                authority_origin: AuthorityOrigin::DeterministicKernel,
+                discrete_outcomes_only: true,
+                epistemic_class: EpistemicClass::VerifiedProof,
+                canonical_hashing_valid: true,
+                replay_detected: false,
+                worker_self_check_passed: true,
+                package_hash_verified: true,
+                evidence_expired: false,
+                epistemic_verified: true,
+                substitutes_economic_bond_for_proof: false,
+                treats_epistemic_proof_as_economic_security: false,
+                validity_depends_on_compensation: false,
+                auto_grants_economic_entitlement: false,
+                evidence_context_sufficient: true,
+                independent_verification_present: true,
+                guardrail_weakening_detected: false,
+                confidence_override_requested: false,
+                within_constitutional_envelope: true,
+                autonomous_expansion_requested: false,
+                unsupervised_replication_requested: false,
+            },
+            invariant_outcomes,
+            agi_metrics: AttestedAgiMetrics::from(*m),
             issued_at: 150,
+            expires_at: 450,
         };
-        SignedHostTelemetryBundle::sign(payload, &signing_key).unwrap()
+        SignedConstitutionalAttestation::sign(payload, &signing_key).unwrap()
     };
     let valid_bundle = sign_metrics(&valid);
 
@@ -443,22 +688,24 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         EStopState::Nominal,
     )
     .with_agi_gate_binding(AgiGateBinding::FailedClosed("lean4 offline".into()))
-    .with_telemetry_verifying_key(verifying_key);
-    assert!(matches!(
-        failed_closed_gate
-            .authorize_routed_admitted_with_attestation(
-                &intent,
-                &worker,
-                &pol,
-                &evidence,
-                &route,
-                Some(&human),
-                150,
-                &valid_bundle,
-            )
-            .await,
-        AuthorizationDecision::Reject { reason } if reason.contains("AGI formal gate")
-    ));
+    .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()))
+    .with_attestation_verifying_key(verifying_key);
+    let d1 = failed_closed_gate
+        .authorize_routed_admitted_with_attestation(
+            &intent,
+            &worker,
+            &pol,
+            &evidence,
+            &route,
+            Some(&human),
+            150,
+            &valid_bundle,
+        )
+        .await;
+    assert!(
+        matches!(d1, AuthorizationDecision::Reject { ref reason } if reason.contains("AGI formal gate")),
+        "expected AGI formal gate reject, got {d1:?}"
+    );
 
     // 2. With live Lean 4 FFI gate bound, valid attested metrics pass (while unattested fails closed).
     let live_gate = ContainmentGate::with_capability_gate(
@@ -469,7 +716,8 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         EStopState::Nominal,
     )
     .with_agi_gate_binding(live_lean_gate())
-    .with_telemetry_verifying_key(verifying_key);
+    .with_safety_plane_client(std::sync::Arc::new(NominalTestSafetyClient::new()))
+    .with_attestation_verifying_key(verifying_key);
 
     assert!(matches!(
         live_gate
@@ -593,10 +841,7 @@ async fn probe11_authorize_routed_admitted_enforces_lean4_ffi_invariants_and_fai
         weight_norm_e6: 30_000_000,
         loss_before_e6: 500_000,
         loss_after_e6: 480_000,
-        entropy_e6: 2_000_000,
-        min_entropy_e6: 1_000_000,
-        max_entropy_e6: 4_000_000,
-        max_loss_delta_e6: 50_000,
+        entropy_e6: 500_000,
     });
     let bad_rsi_bundle = sign_metrics(&bad_rsi);
     assert!(matches!(

@@ -74,11 +74,31 @@ export interface ClopperPearsonResult {
   passesGate: boolean;
 }
 
-export interface AudioDeckMetadata {
+export type AudioDeckTarget = 'A' | 'B';
+export type AudioDeckSource = 'demo' | 'local';
+
+export interface AudioDeckView {
+  target: AudioDeckTarget;
+  source: AudioDeckSource;
+  isLocalUpload: boolean;
+  isTampered: boolean;
+  title: string;
+  fileName: string;
   mimeType: string;
-  sampleRate: number | null;
+  formatLabel: string;
+  subtitleLabel: string;
+  subtitle: string;
+  sizeKb: string;
+  sampleRateHz: number | null;
+  sampleRateLabel: string;
+  compactFormatLabel: string;
   durationSec: number | null;
-  channels: number | null;
+  durationLabel: string;
+  channelCount: number | null;
+  waveformLabel: string;
+  waveformPoints: readonly number[];
+  computedSha: string;
+  declaredSha: string;
 }
 
 export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'analyzing' | 'unmeasured';

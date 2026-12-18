@@ -105,7 +105,7 @@ export function computeContourPitchBounds(
           <div
             role="group"
             aria-label="Modo de visualização do contorno"
-            class="flex rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-950 p-0.5"
+            class="flex rounded-lg border melodic-control-border bg-slate-950 p-0.5"
           >
             <button
               type="button"
@@ -142,7 +142,7 @@ export function computeContourPitchBounds(
             (click)="toggleCurveType()"
             [attr.aria-pressed]="isStepped()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="gesture"></mat-icon>
             <span>Curva em Degrau</span>
@@ -155,7 +155,7 @@ export function computeContourPitchBounds(
             [attr.aria-expanded]="showDataTable()"
             aria-controls="melodic-contour-data-table"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="table_chart"></mat-icon>
             <span>{{ showDataTable() ? 'Ocultar Tabela' : 'Tabela de Dados' }}</span>
