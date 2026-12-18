@@ -37,8 +37,9 @@ mod cross_process_consumers {
         update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
         AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
         ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits,
-        SafetyPlaneClient, UnixSocketMcuServer,
+        SafetyPlaneClient, UnixSocketMcuServer, WatchdogStage,
     };
+    use arkhe_kernel::mcu_unix_transport::MAX_RPC_LINE_BYTES;
     use arkhe_safety_mcu::DOF_COUNT as MCU_DOF_COUNT;
     use arkhe_safety_transport::PeerUidPolicy;
     use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -244,6 +245,12 @@ mod cross_process_consumers {
                 proposal.nonce,
                 proposal.context_id,
                 i64::MAX,
+            );
+            assert_eq!(
+                executor
+                    .forward_heartbeat(2_000)
+                    .expect("falha ao enviar heartbeat nominal antes da atuação"),
+                WatchdogStage::Nominal
             );
             let decision = executor.execute(&proposal, &token, state_hash, 2_000);
             match decision {
@@ -469,6 +476,258 @@ mod cross_process_consumers {
         let _ = mcu_child.wait();
         let _ = std::fs::remove_file(&sock_path);
         cleanup_all(&db_path);
+    }
+
+    fn spawn_isolated_mcu_child(
+        sock_path: &Path,
+        mcu_sk: &SigningKey,
+        gov_sk: &SigningKey,
+    ) -> std::process::Child {
+        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
+        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
+        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
+        let child = Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
+                "--nocapture",
+            ])
+            .env("ARKHE_TEST_MCU_UDS_SOCKET", sock_path)
+            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
+            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("falha ao iniciar processo MCU isolado");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket Unix 0o600 do processo MCU isolado"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    }
+
+    /// Teste consumidor `CG-4`/`CG-7`: comprova que o relógio monotônico e o ticker periódico
+    /// no servidor UDS da MCU escalonam `ActiveStop` -> `GuidedFalling` -> `DeEnergized`
+    /// mesmo quando o cliente congela `now_ns` e depois fica em silêncio total.
+    #[test]
+    fn cg7_uds_mcu_watchdog_escalates_on_frozen_client_clock_and_silence() {
+        let sock_path = temp_path("cg7-mcu-watchdog", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0x91u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x92u8; 32]);
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+
+        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
+
+        let client = McuSafetyPlaneClient::connect_unix(
+            &sock_path,
+            Duration::from_secs(2),
+            current_uid_policy(),
+            Some(&gov_sk_hex),
+            None,
+            Some(&mcu_vk_hex),
+            None,
+            [0x99u8; 32],
+            5_000,
+        )
+        .expect("falha ao conectar cliente UDS ao processo MCU isolado");
+
+        // Fase 1: congela now_ns = 1_000 e aguarda ultrapassar 10 ms -> ActiveStop.
+        std::thread::sleep(Duration::from_millis(35));
+        let stage_1 = client
+            .tick_watchdog(1_000)
+            .expect("falha ao consultar tick_watchdog com now_ns congelado");
+        assert_eq!(
+            stage_1,
+            WatchdogStage::ActiveStop,
+            "com now_ns congelado após >10 ms, watchdog deve escalonar para ActiveStop"
+        );
+        assert_eq!(
+            client
+                .watchdog_stage()
+                .expect("falha ao consultar watchdog_stage"),
+            WatchdogStage::ActiveStop
+        );
+
+        // Fase 2: mantém now_ns congelado = 1_000 e ultrapassa 500 ms -> GuidedFalling.
+        std::thread::sleep(Duration::from_millis(520));
+        let stage_2 = client
+            .tick_watchdog(1_000)
+            .expect("falha ao consultar tick_watchdog após 500 ms com now_ns congelado");
+        assert_eq!(
+            stage_2,
+            WatchdogStage::GuidedFalling,
+            "com now_ns congelado após >500 ms, watchdog deve escalonar para GuidedFalling"
+        );
+        assert_eq!(
+            client
+                .watchdog_stage()
+                .expect("falha ao consultar watchdog_stage em GuidedFalling"),
+            WatchdogStage::GuidedFalling
+        );
+
+        // Fase 3: silêncio total do host até ultrapassar 2000 ms -> DeEnergized via ticker autônomo.
+        std::thread::sleep(Duration::from_millis(1_650));
+        let stage_3 = client
+            .watchdog_stage()
+            .expect("falha ao consultar watchdog_stage após silêncio total");
+        assert_eq!(
+            stage_3,
+            WatchdogStage::DeEnergized,
+            "em silêncio total após >2000 ms, ticker autônomo do servidor deve travar em DeEnergized"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// Teste consumidor `CG-7`: valida que um frame NDJSON acima de `MAX_RPC_LINE_BYTES` sem `\n`
+    /// é rejeitado antes de desserializar JSON, encerrando a conexão infratora sem derrubar o servidor.
+    #[test]
+    fn cg7_uds_mcu_rejects_oversized_ndjson_frame_without_oom() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let sock_path = temp_path("cg7-mcu-oversized", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xA1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xA2u8; 32]);
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+
+        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
+
+        let mut rogue = UnixStream::connect(&sock_path)
+            .expect("falha ao abrir conexão UDS bruta para teste de frame excedente");
+        rogue
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("falha ao configurar read_timeout");
+        rogue
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("falha ao configurar write_timeout");
+
+        let oversized = vec![b'x'; MAX_RPC_LINE_BYTES + 4096];
+        let write_result = rogue.write_all(&oversized);
+        if write_result.is_ok() {
+            let _ = rogue.flush();
+        }
+
+        let mut response = Vec::new();
+        let read_res = rogue.read_to_end(&mut response);
+        let rejected_and_closed = match &read_res {
+            Ok(0) => true,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&response);
+                text.contains("\"Err\"") || text.contains("BusError")
+            }
+            Err(err) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            ),
+        };
+        assert!(
+            rejected_and_closed,
+            "servidor UDS deve rejeitar frame acima de MAX_RPC_LINE_BYTES sem timeout e encerrar conexão infratora; read_res={read_res:?}, resposta={:?}",
+            String::from_utf8_lossy(&response)
+        );
+        drop(rogue);
+
+        // Servidor deve permanecer saudável e atender um novo cliente legítimo.
+        let healthy_client = McuSafetyPlaneClient::connect_unix(
+            &sock_path,
+            Duration::from_secs(2),
+            current_uid_policy(),
+            Some(&gov_sk_hex),
+            None,
+            Some(&mcu_vk_hex),
+            None,
+            [0xAAu8; 32],
+            5_000,
+        )
+        .expect("falha ao conectar cliente legítimo após rejeição de frame excedente");
+        healthy_client
+            .health_check()
+            .expect("servidor UDS deve permanecer saudável após rejeitar frame excedente");
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    /// Teste consumidor `CG-7`: valida que `McuSafetyPlaneClient::connect_unix` e `health_check`
+    /// executam sem panic dentro de runtimes Tokio `current_thread` e `multi_thread`.
+    #[test]
+    fn cg7_uds_mcu_connect_succeeds_inside_tokio_runtime() {
+        let sock_path = temp_path("cg7-mcu-tokio-rt", "sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mcu_sk = SigningKey::from_bytes(&[0xB1u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0xB2u8; 32]);
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+
+        let mut child = spawn_isolated_mcu_child(&sock_path, &mcu_sk, &gov_sk);
+
+        let rt_current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("falha ao criar runtime Tokio current_thread");
+        rt_current.block_on(async {
+            let client = McuSafetyPlaneClient::connect_unix(
+                &sock_path,
+                Duration::from_secs(2),
+                current_uid_policy(),
+                Some(&gov_sk_hex),
+                None,
+                Some(&mcu_vk_hex),
+                None,
+                [0xBBu8; 32],
+                5_000,
+            )
+            .expect("connect_unix deve funcionar dentro de runtime Tokio current_thread");
+            client
+                .health_check()
+                .expect("health_check deve funcionar dentro de runtime Tokio current_thread");
+        });
+
+        let rt_multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("falha ao criar runtime Tokio multi_thread");
+        rt_multi.block_on(async {
+            let client = McuSafetyPlaneClient::connect_unix(
+                &sock_path,
+                Duration::from_secs(2),
+                current_uid_policy(),
+                Some(&gov_sk_hex),
+                None,
+                Some(&mcu_vk_hex),
+                None,
+                [0xBCu8; 32],
+                5_000,
+            )
+            .expect("connect_unix deve funcionar dentro de runtime Tokio multi_thread");
+            client
+                .health_check()
+                .expect("health_check deve funcionar dentro de runtime Tokio multi_thread");
+        });
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
 
