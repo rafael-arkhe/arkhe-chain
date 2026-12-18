@@ -5,7 +5,7 @@
 //! estritamente observacional e fail-closed sem qualquer autoridade de execução ou
 //! autorização fora de `ContainmentGate`.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::TelemetryInput;
@@ -54,11 +54,145 @@ pub struct AcalMonitorSnapshot {
     pub monitoring_authority: String,
 }
 
+/// Orçamento explícito de latência (`p95`/`p99`), taxa de rejeição fail-closed
+/// e integridade contra ablação inesperada para o monitoramento ACAL sob carga
+/// concorrente real do runtime Tokio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalLatencyBudget {
+    /// Limite máximo aceitável para o percentil `p95` de leitura de `snapshot()` em microssegundos.
+    pub max_snapshot_p95_us: u64,
+    /// Limite máximo aceitável para o percentil `p99` de leitura de `snapshot()` em microssegundos.
+    pub max_snapshot_p99_us: u64,
+    /// Limite máximo aceitável para o percentil `p95` de observação/ingestão em microssegundos.
+    pub max_observe_p95_us: u64,
+    /// Limite máximo aceitável para o percentil `p99` de observação/ingestão em microssegundos.
+    pub max_observe_p99_us: u64,
+    /// Taxa mínima obrigatória (em basis points, `0..=10_000`) de rejeição fail-closed
+    /// para envelopes ACAL inválidos (`10_000` = 100%).
+    pub min_fail_closed_rejection_rate_bps: u16,
+    /// Taxa máxima aceitável (em basis points, `0..=10_000`) de ablações/lesões inesperadas
+    /// observadas em leituras nominais (`0` = nenhuma ablação espontânea).
+    pub max_unexpected_ablation_rate_bps: u16,
+}
+
+impl Default for AcalLatencyBudget {
+    fn default() -> Self {
+        Self {
+            max_snapshot_p95_us: 2_000,
+            max_snapshot_p99_us: 10_000,
+            max_observe_p95_us: 25_000,
+            max_observe_p99_us: 100_000,
+            min_fail_closed_rejection_rate_bps: 10_000,
+            max_unexpected_ablation_rate_bps: 0,
+        }
+    }
+}
+
+/// Resumo determinístico de percentis (`p50`/`p95`/`p99`) de latência em microssegundos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalLatencyPercentiles {
+    /// Quantidade de amostras medidas.
+    pub sample_count: usize,
+    /// Mediana (`p50`) em microssegundos.
+    pub p50_us: u64,
+    /// Percentil `p95` em microssegundos.
+    pub p95_us: u64,
+    /// Percentil `p99` em microssegundos.
+    pub p99_us: u64,
+}
+
+impl AcalLatencyPercentiles {
+    /// Calcula os percentis `p50`/`p95`/`p99` por rank mais próximo a partir de amostras em microssegundos.
+    /// Retorna `None` quando o conjunto de amostras está vazio (fail-closed).
+    pub fn from_samples_us(samples_us: &[u64]) -> Option<Self> {
+        if samples_us.is_empty() {
+            return None;
+        }
+        let mut sorted = samples_us.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let at_percentile = |pct: usize| -> u64 {
+            let idx = (n.saturating_mul(pct))
+                .div_ceil(100)
+                .saturating_sub(1)
+                .min(n - 1);
+            sorted[idx]
+        };
+        Some(Self {
+            sample_count: n,
+            p50_us: at_percentile(50),
+            p95_us: at_percentile(95),
+            p99_us: at_percentile(99),
+        })
+    }
+}
+
+impl AcalLatencyBudget {
+    /// Valida em modo fail-closed se as latências medidas (`snapshot` e `observe`) e
+    /// as taxas de rejeição/ablação sob carga concorrente respeitam o orçamento definido.
+    pub fn validate_under_load(
+        &self,
+        snapshot_latency: &AcalLatencyPercentiles,
+        observe_latency: &AcalLatencyPercentiles,
+        fail_closed_rejection_rate_bps: u16,
+        unexpected_ablation_rate_bps: u16,
+    ) -> Result<(), String> {
+        if snapshot_latency.sample_count == 0 {
+            return Err("amostras de latência de snapshot vazias (fail-closed)".into());
+        }
+        if observe_latency.sample_count == 0 {
+            return Err("amostras de latência de observação vazias (fail-closed)".into());
+        }
+        if fail_closed_rejection_rate_bps > 10_000 || unexpected_ablation_rate_bps > 10_000 {
+            return Err("taxa em basis points fora do intervalo válido 0..=10_000".into());
+        }
+        if snapshot_latency.p95_us > self.max_snapshot_p95_us {
+            return Err(format!(
+                "snapshot p95 ({}us) excedeu o orçamento ({}us)",
+                snapshot_latency.p95_us, self.max_snapshot_p95_us
+            ));
+        }
+        if snapshot_latency.p99_us > self.max_snapshot_p99_us {
+            return Err(format!(
+                "snapshot p99 ({}us) excedeu o orçamento ({}us)",
+                snapshot_latency.p99_us, self.max_snapshot_p99_us
+            ));
+        }
+        if observe_latency.p95_us > self.max_observe_p95_us {
+            return Err(format!(
+                "observe p95 ({}us) excedeu o orçamento ({}us)",
+                observe_latency.p95_us, self.max_observe_p95_us
+            ));
+        }
+        if observe_latency.p99_us > self.max_observe_p99_us {
+            return Err(format!(
+                "observe p99 ({}us) excedeu o orçamento ({}us)",
+                observe_latency.p99_us, self.max_observe_p99_us
+            ));
+        }
+        if fail_closed_rejection_rate_bps < self.min_fail_closed_rejection_rate_bps {
+            return Err(format!(
+                "taxa de rejeição fail-closed ({} bps) abaixo do mínimo exigido ({} bps)",
+                fail_closed_rejection_rate_bps, self.min_fail_closed_rejection_rate_bps
+            ));
+        }
+        if unexpected_ablation_rate_bps > self.max_unexpected_ablation_rate_bps {
+            return Err(format!(
+                "taxa de ablação inesperada ({} bps) excedeu o máximo permitido ({} bps)",
+                unexpected_ablation_rate_bps, self.max_unexpected_ablation_rate_bps
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Contrato observacional ablatável para o serviço de monitoramento ACAL.
 ///
 /// Expõe os quatro hooks explícitos de lesão (`lesion_metacognition`,
 /// `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`),
-/// ingestão fail-closed de envelopes `acal-ipc/v2` e leitura de snapshot.
+/// ingestão fail-closed de envelopes `acal-ipc/v2`, leitura de snapshot sem
+/// bloqueio de escrita (`snapshot` / `snapshot_shared`) e orçamento explícito
+/// de latência (`AcalLatencyBudget`).
 pub trait AcalMonitor: Send + Sync {
     /// Valida e ingere telemetria ACAL (`acal-ipc/v2`) em modo fail-closed.
     /// Em caso de erro, nenhum estado interno pode ser mutado.
@@ -67,8 +201,21 @@ pub trait AcalMonitor: Send + Sync {
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError>;
 
-    /// Lê o snapshot observacional corrente do monitor ACAL.
+    /// Lê o snapshot observacional corrente do monitor ACAL sem exigir bloqueio
+    /// exclusivo de escrita sobre o estado de observação.
     fn snapshot(&self) -> AcalMonitorSnapshot;
+
+    /// Lê uma referência compartilhada (`Arc`) ao snapshot observacional publicado
+    /// sem bloquear escritores concorrentes em `observe_proposal` ou `ingest_acal_telemetry`.
+    fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        Arc::new(self.snapshot())
+    }
+
+    /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed
+    /// aplicável a este porto de monitoramento ACAL.
+    fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalLatencyBudget::default()
+    }
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     fn lesion_metacognition(&self) -> bool;
@@ -82,6 +229,9 @@ pub trait AcalMonitor: Send + Sync {
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     fn lesion_process_self_model(&self) -> bool;
 }
+
+/// Alias explícito de porta para o contrato observacional [`AcalMonitor`].
+pub use AcalMonitor as AcalMonitorPort;
 
 /// Estado interno protegido por `Mutex` no `AcalMonitorService`.
 #[derive(Debug)]
@@ -302,6 +452,16 @@ impl AcalMonitorService {
         }
     }
 
+    /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional corrente.
+    pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        Arc::new(self.snapshot())
+    }
+
+    /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed.
+    pub fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalLatencyBudget::default()
+    }
+
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -373,6 +533,14 @@ impl AcalMonitor for AcalMonitorService {
 
     fn snapshot(&self) -> AcalMonitorSnapshot {
         AcalMonitorService::snapshot(self)
+    }
+
+    fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        AcalMonitorService::snapshot_shared(self)
+    }
+
+    fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalMonitorService::latency_budget(self)
     }
 
     fn lesion_metacognition(&self) -> bool {
