@@ -2,16 +2,16 @@
 //! Binário standalone `arkhe-evidential-daemon`.
 
 use arkhe_evidential_daemon::{
+    build_readiness_registry,
     protocol::EvidentialPeerPolicy,
     serve_unix_socket,
     server::{DEFAULT_DRAIN_TIMEOUT, DEFAULT_PEER_READ_TIMEOUT},
     EvidentialDaemonEngine, FileLedgerEvidenceAnchor, MlDsa65DaemonSigner,
 };
-use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
+use arkhe_health::{axum::spawn_loopback_admin_server, heartbeat::DaemonReadinessHandle};
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -218,14 +218,12 @@ async fn run(cli: Cli) -> Result<(), String> {
         None
     };
 
-    let ready = Arc::new(AtomicBool::new(true));
-    let ready_flag = Arc::clone(&ready);
+    let readiness = DaemonReadinessHandle::new_pending(
+        read_timeout.saturating_mul(3).max(Duration::from_secs(1)),
+        1,
+    );
     let admin_server = if let Some(bind_addr) = admin_listen {
-        let registry = Arc::new(HealthRegistry::new("arkhe-evidential-daemon").with_check(
-            SyncHealthCheck::new("evidential_socket", move || {
-                ready_flag.load(Ordering::SeqCst)
-            }),
-        ));
+        let registry = build_readiness_registry(Arc::clone(&readiness), Arc::clone(&engine));
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await
@@ -245,6 +243,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    readiness.mark_bound();
 
     let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
         let mut hb_shutdown = shutdown_rx.clone();
@@ -275,7 +274,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     arkhe_telemetry::shutdown_signal().await;
     tracing::info!("sinal de encerramento recebido; drenando conexões do daemon evidencial");
-    ready.store(false, Ordering::SeqCst);
+    readiness.mark_draining();
     let _ = shutdown_tx.send(true);
     let _ = server_handle.await;
     if let Some(handle) = heartbeat_handle {

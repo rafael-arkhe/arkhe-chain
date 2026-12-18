@@ -959,3 +959,112 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn safety_gateway_readyz_enforces_bound_handle_and_daemon_probe() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get_readyz(addr: std::net::SocketAddr) -> (u16, serde_json::Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        (status, json)
+    }
+
+    let dir = unique_dir("arkhe-gw-readyz");
+    let daemon_sock = dir.join("daemon.sock");
+    let uid = unsafe { libc::geteuid() };
+
+    let daemon_key = SigningKey::from_bytes(&[0x51u8; 32]);
+    let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
+    let (journal, _writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("readyz-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
+    let engine = Arc::new(
+        SafetyPlaneEngine::new(
+            SafetyPlaneConfig {
+                arkhe_uids: vec![uid],
+                operator_uids: vec![uid.saturating_add(1)],
+                limits: HashMap::new(),
+                initial_joints: vec![],
+                verifying_key: None,
+                watchdog_thresholds: WatchdogThresholds::default(),
+                active_stop_config: ActiveStopConfig::default(),
+                pinned_cpu: None,
+                capabilities: vec![],
+            },
+            clock,
+            daemon_key,
+            journal,
+        )
+        .unwrap(),
+    );
+    let daemon_handle = serve_unix_socket(&daemon_sock, engine).await.unwrap();
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let readiness =
+        arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(Duration::from_secs(5), 1);
+    let registry =
+        arkhe_safety_gateway::build_readiness_registry(Arc::clone(&readiness), daemon_client);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+        "127.0.0.1:0".parse().unwrap(),
+        registry,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    // 1. Antes de mark_bound(), /readyz deve responder HTTP 503 mesmo com daemon saudável.
+    let (status_pending, json_pending) = get_readyz(addr).await;
+    assert_eq!(status_pending, 503);
+    assert_eq!(json_pending["ready"], false);
+    assert_eq!(
+        json_pending["components"]["gateway_sockets"],
+        "unavailable"
+    );
+    assert_eq!(json_pending["components"]["safety_daemon"], "ready");
+
+    // 2. Após mark_bound() com daemon saudável, /readyz responde HTTP 200.
+    readiness.mark_bound();
+    let (status_ready, json_ready) = get_readyz(addr).await;
+    assert_eq!(status_ready, 200);
+    assert_eq!(json_ready["ready"], true);
+    assert_eq!(json_ready["components"]["gateway_sockets"], "ready");
+    assert_eq!(json_ready["components"]["safety_daemon"], "ready");
+
+    // 3. Queda do arkhe-safety-daemon derruba /readyz para HTTP 503 via AsyncHealthCheck.
+    daemon_handle.abort();
+    let _ = std::fs::remove_file(&daemon_sock);
+    let (status_down, json_down) = get_readyz(addr).await;
+    assert_eq!(status_down, 503);
+    assert_eq!(json_down["ready"], false);
+    assert_eq!(json_down["components"]["safety_daemon"], "unavailable");
+
+    // 4. mark_draining() também marca gateway_sockets como unavailable.
+    readiness.mark_draining();
+    let (status_drain, json_drain) = get_readyz(addr).await;
+    assert_eq!(status_drain, 503);
+    assert_eq!(json_drain["components"]["gateway_sockets"], "unavailable");
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

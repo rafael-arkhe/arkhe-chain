@@ -1,10 +1,11 @@
 //! Binário `arkhe-safety-gateway` — gateway federado de E-stop e relayer on-chain.
 
-use arkhe_health::{axum::spawn_loopback_admin_server, HealthRegistry, SyncHealthCheck};
+use arkhe_health::{axum::spawn_loopback_admin_server, heartbeat::DaemonReadinessHandle};
 use arkhe_safety_gateway::{
     admin_socket::{
         serve_admin_socket, AdminEndpoint, DEFAULT_ADMIN_DRAIN_TIMEOUT, DEFAULT_ADMIN_READ_TIMEOUT,
     },
+    build_readiness_registry,
     daemon_client::SafetyDaemonClient,
     jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_DRAIN_TIMEOUT},
     jules_wire::ContentHash,
@@ -13,7 +14,6 @@ use arkhe_safety_transport::load_required_signing_key;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -179,7 +179,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     } else {
         cli.allowed_admin_uids
     };
-    let admin = Arc::new(AdminEndpoint::new(daemon, allowed_uids));
+    let admin = Arc::new(AdminEndpoint::new(daemon.clone(), allowed_uids));
 
     let read_timeout = Duration::from_millis(cli.admin_read_timeout_ms.max(50));
     let drain_timeout = Duration::from_millis(
@@ -188,12 +188,12 @@ async fn run(cli: Cli) -> Result<(), String> {
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let ready = Arc::new(AtomicBool::new(true));
-    let ready_flag = Arc::clone(&ready);
+    let readiness = DaemonReadinessHandle::new_pending(
+        Duration::from_millis(cli.daemon_timeout_ms.saturating_mul(3).max(1_000)),
+        1,
+    );
     let admin_server = if let Some(bind_addr) = cli.admin_listen {
-        let registry = Arc::new(HealthRegistry::new("arkhe-safety-gateway").with_check(
-            SyncHealthCheck::new("gateway_sockets", move || ready_flag.load(Ordering::SeqCst)),
-        ));
+        let registry = build_readiness_registry(Arc::clone(&readiness), daemon.clone());
         let (local_addr, handle) =
             spawn_loopback_admin_server(bind_addr, registry, shutdown_rx.clone())
                 .await
@@ -219,6 +219,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         drain_timeout,
     )
     .await?;
+    readiness.mark_bound();
 
     let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
         let mut hb_shutdown = shutdown_rx.clone();
@@ -250,7 +251,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     arkhe_telemetry::shutdown_signal().await;
     tracing::info!("sinal de encerramento recebido; drenando conexões IPC do gateway");
-    ready.store(false, Ordering::SeqCst);
+    readiness.mark_draining();
     let _ = shutdown_tx.send(true);
 
     let _ = jules_handle.await;

@@ -1264,3 +1264,109 @@ async fn evidential_daemon_o1_wal_len_and_incremental_mmr_parity() {
     );
     assert_eq!(direct_wal.full_scan_count(), scans_after_load);
 }
+
+#[tokio::test]
+async fn evidential_daemon_readyz_enforces_bound_handle_and_wal_probe() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get_readyz(addr: std::net::SocketAddr) -> (u16, serde_json::Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        (status, json)
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let wal_path = tmp.path().join("readyz-wal.sqlite");
+    let anchor_ledger = tmp.path().join("readyz-anchor.ndjson");
+    let uid = current_uid();
+    let pid = std::process::id() as i32;
+
+    let daemon_seed = [0x91u8; 32];
+    let anchor_seed = [0x92u8; 32];
+    let anchor_pk_hex = ml_dsa_65_pk_hex_for_seed(anchor_seed);
+
+    let daemon_signer =
+        Arc::new(MlDsa65DaemonSigner::from_seed_hex(&hex::encode(daemon_seed)).unwrap());
+    let anchor_signer = MlDsa65DaemonSigner::from_seed_hex(&hex::encode(anchor_seed)).unwrap();
+    let anchor = Arc::new(arkhe_evidential_daemon::FileLedgerEvidenceAnchor::new(
+        "readyz-anchor",
+        &anchor_ledger,
+        anchor_signer,
+    ));
+
+    let policy = EvidentialPeerPolicy::new(vec![uid], Some(vec![pid])).unwrap();
+    let engine = Arc::new(
+        EvidentialDaemonEngine::open(&wal_path, policy, daemon_signer, anchor, anchor_pk_hex)
+            .await
+            .unwrap(),
+    );
+
+    let readiness =
+        arkhe_health::heartbeat::DaemonReadinessHandle::new_pending(Duration::from_secs(5), 1);
+    let registry = arkhe_evidential_daemon::build_readiness_registry(
+        Arc::clone(&readiness),
+        Arc::clone(&engine),
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (addr, admin_handle) = arkhe_health::axum::spawn_loopback_admin_server(
+        "127.0.0.1:0".parse().unwrap(),
+        registry,
+        shutdown_rx,
+    )
+    .await
+    .unwrap();
+
+    // 1. Pendente antes de mark_bound() -> HTTP 503 mesmo com WAL saudável.
+    let (status_pending, json_pending) = get_readyz(addr).await;
+    assert_eq!(status_pending, 503);
+    assert_eq!(json_pending["ready"], false);
+    assert_eq!(
+        json_pending["components"]["evidential_socket"],
+        "unavailable"
+    );
+    assert_eq!(json_pending["components"]["evidential_wal"], "ready");
+
+    // 2. Após mark_bound() com WAL saudável -> HTTP 200.
+    readiness.mark_bound();
+    let (status_ready, json_ready) = get_readyz(addr).await;
+    assert_eq!(status_ready, 200);
+    assert_eq!(json_ready["ready"], true);
+    assert_eq!(json_ready["components"]["evidential_socket"], "ready");
+    assert_eq!(json_ready["components"]["evidential_wal"], "ready");
+
+    // 3. Remoção do arquivo WAL derruba /readyz para HTTP 503 via probe_storage_health().
+    std::fs::remove_file(&wal_path).unwrap();
+    let (status_wal_down, json_wal_down) = get_readyz(addr).await;
+    assert_eq!(status_wal_down, 503);
+    assert_eq!(json_wal_down["ready"], false);
+    assert_eq!(
+        json_wal_down["components"]["evidential_wal"],
+        "unavailable"
+    );
+
+    // 4. mark_draining() marca evidential_socket como unavailable.
+    readiness.mark_draining();
+    let (status_drain, json_drain) = get_readyz(addr).await;
+    assert_eq!(status_drain, 503);
+    assert_eq!(
+        json_drain["components"]["evidential_socket"],
+        "unavailable"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), admin_handle).await;
+}

@@ -168,7 +168,36 @@ impl SqliteEvidentialWal {
 
     /// Executa sonda de integridade e acessibilidade do WAL SQLite.
     pub fn probe_health(&self) -> Result<(), EvidentialError> {
-        let _ = &self.conn;
+        if !self.path.exists() {
+            return Err(EvidentialError::Wal(format!(
+                "arquivo WAL ausente em {}",
+                self.path.display()
+            )));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| EvidentialError::Wal("lock do WAL envenenado".into()))?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha ao consultar PRAGMA journal_mode: {e}"))
+            })?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(EvidentialError::Wal(format!(
+                "WAL SQLite fora do modo WAL (obtido '{journal_mode}')"
+            )));
+        }
+        let _ = conn
+            .query_row(
+                "SELECT 1 FROM evidential_wal_entries LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| {
+                EvidentialError::Wal(format!("falha na sonda de leitura do WAL SQLite: {e}"))
+            })?;
         Ok(())
     }
 }

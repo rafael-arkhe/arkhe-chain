@@ -22,3 +22,26 @@ pub use server::{
     DEFAULT_IPC_READ_TIMEOUT,
 };
 pub use wal::SqliteEvidentialWal;
+
+use arkhe_health::{
+    heartbeat::{DaemonReadinessCheck, DaemonReadinessHandle},
+    AsyncHealthCheck, ComponentStatus, HealthRegistry,
+};
+use std::sync::Arc;
+
+/// Constrói o registro de prontidão do `arkhe-evidential-daemon` combinando o
+/// [`DaemonReadinessHandle`] do socket Unix com a sonda assíncrona do WAL SQLite
+/// (`EvidentialDaemonEngine::probe_storage_health`).
+pub fn build_readiness_registry(
+    readiness: Arc<DaemonReadinessHandle>,
+    engine: Arc<EvidentialDaemonEngine>,
+) -> Arc<HealthRegistry> {
+    Arc::new(
+        HealthRegistry::new("arkhe-evidential-daemon")
+            .with_check(DaemonReadinessCheck::new("evidential_socket", readiness))
+            .with_check(AsyncHealthCheck::new("evidential_wal", move || {
+                let engine = Arc::clone(&engine);
+                async move { ComponentStatus::from_ready(engine.probe_storage_health().await.is_ok()) }
+            })),
+    )
+}
