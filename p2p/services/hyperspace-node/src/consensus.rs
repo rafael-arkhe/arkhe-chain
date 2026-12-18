@@ -59,6 +59,52 @@ pub struct ConsensusStateSnapshot {
     pub admitted_proposals: HashMap<Digest32, SelfImprovementProposal>,
 }
 
+/// Entrada de proteção contra replay a ser persistida atomicamente no SQLite WAL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayPersistenceEntry {
+    pub sender: [u8; 32],
+    pub message_id: [u8; 32],
+    pub timestamp_secs: u64,
+}
+
+/// Raiz ancorada (AFiR ou MMR) vinculada ao bloco DAG em uma transação atômica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnchoredRootEntry {
+    Afir {
+        inference_root: Digest32,
+        block_hash: Digest32,
+    },
+    Mmr {
+        bagged_peak_hash: Digest32,
+        block_hash: Digest32,
+    },
+}
+
+/// Lote de persistência atômica por frame P2P (entrada de replay opcional, bloco DAG opcional
+/// e raiz ancorada AFiR/MMR opcional) gravado em uma única transação SQLite `BEGIN IMMEDIATE`.
+#[derive(Clone, Debug, Default)]
+pub struct FramePersistenceBatch {
+    pub replay_entry: Option<ReplayPersistenceEntry>,
+    pub dag_block: Option<DagBlock>,
+    pub anchored_root: Option<AnchoredRootEntry>,
+}
+
+impl FramePersistenceBatch {
+    /// Cria um lote contendo apenas a entrada de proteção contra replay.
+    pub fn replay_only(entry: ReplayPersistenceEntry) -> Self {
+        Self {
+            replay_entry: Some(entry),
+            dag_block: None,
+            anchored_root: None,
+        }
+    }
+
+    /// Indica se o lote não possui mutações para persistir.
+    pub fn is_empty(&self) -> bool {
+        self.replay_entry.is_none() && self.dag_block.is_none() && self.anchored_root.is_none()
+    }
+}
+
 /// Contrato de persistência durável para DAG, guarda de replay, raízes ancoradas e propostas RSI.
 pub trait ConsensusStateStore: Send + Sync {
     fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError>;
@@ -89,6 +135,32 @@ pub trait ConsensusStateStore: Send + Sync {
         &self,
         proposal: &SelfImprovementProposal,
     ) -> Result<(), ConsensusStateError>;
+    /// Persiste atomicamente entrada de replay opcional, bloco DAG opcional e raiz ancorada
+    /// AFiR/MMR opcional em uma única transação durável.
+    fn persist_frame_atomic(
+        &self,
+        batch: FramePersistenceBatch,
+    ) -> Result<(), ConsensusStateError> {
+        if let Some(entry) = batch.replay_entry {
+            self.record_replay_entry(entry.sender, entry.message_id, entry.timestamp_secs)?;
+        }
+        if let Some(block) = &batch.dag_block {
+            self.append_dag_block(block)?;
+        }
+        if let Some(root) = batch.anchored_root {
+            match root {
+                AnchoredRootEntry::Afir {
+                    inference_root,
+                    block_hash,
+                } => self.put_anchored_afir_root(inference_root, block_hash)?,
+                AnchoredRootEntry::Mmr {
+                    bagged_peak_hash,
+                    block_hash,
+                } => self.put_anchored_mmr_root(bagged_peak_hash, block_hash)?,
+            }
+        }
+        Ok(())
+    }
     fn health_check(&self) -> Result<(), ConsensusStateError>;
 }
 
