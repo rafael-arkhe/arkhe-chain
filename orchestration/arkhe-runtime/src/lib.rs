@@ -361,6 +361,50 @@ impl<R: PolicyResolver> Runtime<R> {
             .map_err(WorkCommitError::Storage)
     }
 
+    /// Autoriza e persiste uma intenção não protegida exigindo `AgiAuthorizationMetrics`
+    /// explícitas via `ContainmentGate::authorize_with_metrics`.
+    pub async fn commit_proposed_work_with_metrics<
+        S: arkhe_core::evidence::WorkEvidenceCommitter,
+    >(
+        &self,
+        store: &S,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+        metrics: &arkhe_kernel::agi_gate::AgiAuthorizationMetrics,
+    ) -> Result<Digest32, WorkCommitError> {
+        if record.input_digest != intent.digest() {
+            return Err(WorkCommitError::Rejected(
+                "worker record does not bind this WorkIntent".into(),
+            ));
+        }
+        let authorization_ref =
+            match self
+                .gate
+                .authorize_with_metrics(intent, Some(record), policy, metrics)
+            {
+                AuthorizationDecision::Allow { authorization_ref } => authorization_ref,
+                AuthorizationDecision::Reject { reason } => {
+                    return Err(WorkCommitError::Rejected(reason))
+                }
+            };
+        store
+            .commit_work(
+                intent,
+                record,
+                EvidenceEnvelope {
+                    record_hash: authorization_ref,
+                    kind: "work-authorization".into(),
+                    subject: intent.digest(),
+                    payload_digest: record.digest(),
+                    policy_digest: Some(policy.policy_digest),
+                    causal_parents: record.evidence_refs.clone(),
+                },
+            )
+            .await
+            .map_err(WorkCommitError::Storage)
+    }
+
     /// Authorize and commit a protected intent via `authorize_admitted_with_metrics` or
     /// `authorize_routed_admitted`, persisting the authorization envelope after
     /// verifying admitted analysis and optional human review evidence.

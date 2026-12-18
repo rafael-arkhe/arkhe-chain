@@ -212,18 +212,95 @@ pub struct AcalBoundAfirReceipt {
 
 /// Valida fail-closed um [`AcalEvidenceBinding`] antes de emitir ou aceitar um recibo AFiR.
 pub fn validate_acal_evidence_binding(
-    _binding: &AcalEvidenceBinding,
+    binding: &AcalEvidenceBinding,
 ) -> Result<(), AcalReceiptError> {
-    todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+    if binding.acal_digest == [0u8; 32] {
+        return Err(AcalReceiptError::ZeroAcalDigest);
+    }
+    if binding.mmr_leaf_hash == [0u8; 32] {
+        return Err(AcalReceiptError::ZeroMmrLeafHash);
+    }
+    binding
+        .provenance
+        .validate_tau(binding.tau_label)
+        .map_err(|err| AcalReceiptError::InvalidProvenanceTau(err.to_string()))?;
+
+    if let Some(quote_digest) = binding.tee_quote_digest {
+        if quote_digest == [0u8; 32] {
+            return Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest);
+        }
+    }
+
+    let attestation_ref = binding
+        .provenance
+        .attestation_ref()
+        .map_err(|err| AcalReceiptError::InvalidProvenanceTau(err.to_string()))?;
+
+    if binding.tau_label == AcalTauLabel::Confirmado {
+        let Some(quote_digest) = binding.tee_quote_digest else {
+            return Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest);
+        };
+        let Some(att_ref) = attestation_ref else {
+            return Err(AcalReceiptError::InvalidProvenanceTau(
+                "CONFIRMADO exige proveniência hardware_attested".into(),
+            ));
+        };
+        if att_ref.digest != quote_digest {
+            return Err(AcalReceiptError::AttestationQuoteMismatch);
+        }
+    } else if let (Some(att_ref), Some(quote_digest)) = (attestation_ref, binding.tee_quote_digest)
+    {
+        if att_ref.digest != quote_digest {
+            return Err(AcalReceiptError::AttestationQuoteMismatch);
+        }
+    }
+
+    Ok(())
 }
 
 /// Calcula o `inference_root` canônico (domínio `AFIR:ACAL:ROOT:v1\0`) que vincula
 /// `worker_record_digest` e [`AcalEvidenceBinding`] no payload assinado por ML-DSA-65.
 pub fn compute_acal_inference_root(
-    _worker_record_digest: &[u8; 32],
-    _binding: &AcalEvidenceBinding,
+    worker_record_digest: &[u8; 32],
+    binding: &AcalEvidenceBinding,
 ) -> Digest32 {
-    todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AFIR_ACAL_ROOT_DOMAIN);
+    hasher.update(worker_record_digest);
+    hasher.update(&binding.acal_digest);
+
+    let tau_tag: u8 = match binding.tau_label {
+        AcalTauLabel::Confirmado => 1,
+        AcalTauLabel::Reportado => 2,
+        AcalTauLabel::Derivado => 3,
+        AcalTauLabel::Hipotese => 4,
+        AcalTauLabel::NaoEncontrado => 5,
+    };
+    hasher.update(&[tau_tag]);
+
+    match &binding.provenance {
+        AcalProvenance::InMemorySimulation => {
+            hasher.update(&[1u8]);
+        }
+        AcalProvenance::HardwareAttested { attestation_digest } => {
+            hasher.update(&[2u8]);
+            hasher.update(&(attestation_digest.len() as u32).to_be_bytes());
+            hasher.update(attestation_digest.as_bytes());
+        }
+    }
+
+    hasher.update(&binding.mmr_leaf_hash);
+    match &binding.tee_quote_digest {
+        Some(quote_digest) => {
+            hasher.update(&[1u8]);
+            hasher.update(quote_digest);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    Digest32(*hasher.finalize().as_bytes())
 }
 
 impl AfirSigner {
@@ -232,15 +309,34 @@ impl AfirSigner {
     #[allow(clippy::too_many_arguments)]
     pub fn issue_acal_bound_receipt(
         &self,
-        _session_id: &str,
-        _sequence_number: u64,
-        _timestamp: u64,
-        _nonce: [u8; 16],
-        _model_weights_cid: &str,
-        _worker_record: &WorkerExecutionRecord,
-        _acal_binding: &AcalEvidenceBinding,
+        session_id: &str,
+        sequence_number: u64,
+        timestamp: u64,
+        nonce: [u8; 16],
+        model_weights_cid: &str,
+        worker_record: &WorkerExecutionRecord,
+        acal_binding: &AcalEvidenceBinding,
     ) -> Result<AcalBoundAfirReceipt, AcalReceiptError> {
-        todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+        validate_acal_evidence_binding(acal_binding)?;
+
+        let worker_record_digest = *blake3::hash(&worker_record.canonical_bytes()).as_bytes();
+        let inference_root = compute_acal_inference_root(&worker_record_digest, acal_binding);
+        let receipt = self.issue_receipt(
+            session_id,
+            sequence_number,
+            timestamp,
+            nonce,
+            model_weights_cid,
+            Digest32(worker_record.input_digest.0),
+            Digest32(worker_record.output_digest.0),
+            inference_root,
+        )?;
+
+        Ok(AcalBoundAfirReceipt {
+            receipt,
+            worker_record_digest,
+            acal_binding: acal_binding.clone(),
+        })
     }
 }
 
@@ -248,9 +344,16 @@ impl AfirVerifier {
     /// Verifica offline a assinatura ML-DSA-65 do recibo AFiR, a validade fail-closed do
     /// [`AcalEvidenceBinding`] e a correspondência exata do `inference_root`.
     pub fn verify_acal_bound_receipt(
-        _bound: &AcalBoundAfirReceipt,
-        _trusted_keys: &[MlDsa65PublicKey],
+        bound: &AcalBoundAfirReceipt,
+        trusted_keys: &[MlDsa65PublicKey],
     ) -> Result<(), AcalReceiptError> {
-        todo!("implementado no commit de implementação da vinculação ACAL-AFiR")
+        Self::verify_offline(&bound.receipt, trusted_keys)?;
+        validate_acal_evidence_binding(&bound.acal_binding)?;
+        let expected_root =
+            compute_acal_inference_root(&bound.worker_record_digest, &bound.acal_binding);
+        if bound.receipt.inference_root != expected_root {
+            return Err(AcalReceiptError::BindingMismatch);
+        }
+        Ok(())
     }
 }

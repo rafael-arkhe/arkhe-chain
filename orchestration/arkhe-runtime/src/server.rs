@@ -27,7 +27,7 @@ use crate::{
 };
 use arkhe_cognition_bridge::{PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
-    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader},
+    evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader, WorkEvidenceCommitter},
     review::{HumanReviewEvidence, ReviewDecision},
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     worker::{CognitiveOperation, WorkerExecutionRecord},
@@ -44,7 +44,7 @@ use arkhe_kernel::{
 };
 use arkhe_l10n::Locale;
 use arkhe_verify_core::pipeline_receipt::KIND_COGNITIVE_PROPOSAL;
-use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
+use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy, WormGraph};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Path, State},
     http::{HeaderMap, StatusCode},
@@ -408,6 +408,113 @@ where
 
 /// Tipo de envelope observacional ACAL persistido sem autoridade de execução.
 pub const KIND_ACAL_OBSERVATION: &str = "acal-observation";
+
+/// Constrói o envelope canônico `KIND_ACAL_OBSERVATION` com `record_hash`
+/// derivado exclusivamente por [`WormGraph::compute_record_hash`].
+pub fn build_canonical_acal_observation_envelope(
+    subject: Digest32,
+    acal_digest: Digest32,
+    policy_digest: Digest32,
+    proposal_record_hash: Digest32,
+) -> EvidenceEnvelope {
+    let mut envelope = EvidenceEnvelope {
+        record_hash: Digest32::ZERO,
+        kind: KIND_ACAL_OBSERVATION.into(),
+        subject,
+        payload_digest: acal_digest,
+        policy_digest: Some(policy_digest),
+        causal_parents: vec![proposal_record_hash],
+    };
+    envelope.record_hash = WormGraph::compute_record_hash(&envelope);
+    envelope
+}
+
+/// Resultado da persistência canônica dos envelopes cognitivos/ACAL e do commit
+/// da autorização de trabalho com `acal_record_hash` encadeado em `causal_parents`.
+#[derive(Debug, Clone)]
+pub struct CommittedCognitiveAcalWork {
+    pub proposal_record_hash: Digest32,
+    pub acal_digest: Digest32,
+    pub acal_record_hash: Digest32,
+    pub acal_summary: Value,
+    pub worker_record: WorkerExecutionRecord,
+    pub work_authorization_hash: Digest32,
+}
+
+/// Persiste os envelopes canônicos `KIND_COGNITIVE_PROPOSAL` e `KIND_ACAL_OBSERVATION`
+/// no armazenamento evidencial (`WormGraph` ou `PgWormGraph`) e propaga o `record_hash`
+/// canônico de `KIND_ACAL_OBSERVATION` para `causal_parents` de `work-authorization`
+/// via [`Runtime::commit_proposed_work`].
+pub async fn persist_cognitive_acal_and_commit_work<R, S>(
+    runtime: &Runtime<R>,
+    store: &S,
+    intent: &WorkIntent,
+    policy: &PolicyBinding,
+    eval: &crate::cognition_bridge::CognitiveEvaluation,
+    override_worker_record: Option<WorkerExecutionRecord>,
+    metrics: Option<&arkhe_kernel::agi_gate::AgiAuthorizationMetrics>,
+) -> Result<CommittedCognitiveAcalWork, WorkCommitError>
+where
+    R: arkhe_governance::PolicyResolver,
+    S: EvidenceCommitter + WorkEvidenceCommitter,
+{
+    let (acal_digest, acal_summary) = build_acal_observation_summary(eval);
+    let proposal_envelope = WormGraph::build_canonical_envelope(
+        KIND_COGNITIVE_PROPOSAL,
+        intent.digest(),
+        eval.record.digest(),
+        Some(policy.policy_digest),
+        eval.record.evidence_refs.clone(),
+    );
+    let proposal_record_hash = store
+        .append_verified(proposal_envelope)
+        .await
+        .map_err(WorkCommitError::Storage)?;
+
+    let acal_envelope = build_canonical_acal_observation_envelope(
+        intent.digest(),
+        acal_digest,
+        policy.policy_digest,
+        proposal_record_hash,
+    );
+    let acal_record_hash = store
+        .append_verified(acal_envelope)
+        .await
+        .map_err(WorkCommitError::Storage)?;
+
+    let mut worker_record = override_worker_record.unwrap_or_else(|| eval.record.clone());
+    if !worker_record.evidence_refs.contains(&acal_record_hash) {
+        worker_record.evidence_refs.push(acal_record_hash);
+    }
+
+    let work_authorization_hash = match metrics {
+        Some(explicit_metrics) => {
+            runtime
+                .commit_proposed_work_with_metrics(
+                    store,
+                    intent,
+                    &worker_record,
+                    policy,
+                    explicit_metrics,
+                )
+                .await?
+        }
+        None => {
+            runtime
+                .commit_proposed_work(store, intent, &worker_record, policy)
+                .await?
+        }
+    };
+
+    Ok(CommittedCognitiveAcalWork {
+        proposal_record_hash,
+        acal_digest,
+        acal_record_hash,
+        acal_summary,
+        worker_record,
+        work_authorization_hash,
+    })
+}
 
 /// Constrói o digest determinístico BLAKE3 e o resumo JSON somente leitura de
 /// `eval.acal_evaluation` e `eval.acal_monitoring`, preservando `ContainmentGate`
@@ -1194,7 +1301,7 @@ async fn commit_proposed_work_inner(
     }
 
     // Non-protected intents: optional cognitive proposal followed by standard work commit.
-    let (worker_record, acal_observational) = if let Some(telemetry) = work.telemetry {
+    if let Some(telemetry) = work.telemetry {
         let Some(bridge) = s.cognition_bridge.clone() else {
             return Err(HttpApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1228,7 +1335,6 @@ async fn commit_proposed_work_inner(
                 )
                 .with_field("reason", Value::String(err.to_string()))
             })?;
-        let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
         tracing::info!(
@@ -1246,59 +1352,64 @@ async fn commit_proposed_work_inner(
             acal_report_present = eval.acal_evaluation.is_some(),
             "avaliação observacional ACAL registrada sem alterar ContainmentGate"
         );
-        s.store
-            .append_verified(EvidenceEnvelope {
-                record_hash: eval.proposal.proposal_digest,
-                kind: KIND_COGNITIVE_PROPOSAL.into(),
-                subject: work.intent.digest(),
-                payload_digest: eval.record.digest(),
-                policy_digest: Some(s.policy.policy_digest),
-                causal_parents: eval.record.evidence_refs.clone(),
-            })
-            .await
-            .map_err(|_| {
-                HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
-                )
-            })?;
-        s.store
-            .append_verified(EvidenceEnvelope {
-                record_hash: acal_digest,
-                kind: KIND_ACAL_OBSERVATION.into(),
-                subject: work.intent.digest(),
-                payload_digest: acal_digest,
-                policy_digest: Some(s.policy.policy_digest),
-                causal_parents: vec![eval.proposal.proposal_digest],
-            })
-            .await
-            .map_err(|_| {
-                HttpApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    locale,
-                    "EVIDENCE_COMMIT_FAILED",
-                    "http.error.EVIDENCE_COMMIT_FAILED",
-                )
-            })?;
+        let committed = persist_cognitive_acal_and_commit_work(
+            &s.runtime,
+            &*s.store,
+            &work.intent,
+            &s.policy,
+            &eval,
+            work.worker_record,
+            None,
+        )
+        .await
+        .map_err(|e| match e {
+            WorkCommitError::Rejected(_) => HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "AUTHORIZATION_REJECTED",
+                "http.error.AUTHORIZATION_REJECTED",
+            ),
+            WorkCommitError::Storage(_) => HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "EVIDENCE_COMMIT_FAILED",
+                "http.error.EVIDENCE_COMMIT_FAILED",
+            ),
+        })?;
         let obs_payload = json!({
             "acal_evaluation": eval.acal_evaluation,
             "acal_snapshot": snapshot,
-            "acal_summary": acal_summary,
+            "acal_summary": committed.acal_summary,
+            "acal_record_hash": committed.acal_record_hash.to_hex(),
         });
-        (work.worker_record.unwrap_or(eval.record), Some(obs_payload))
-    } else {
-        let rec = work.worker_record.ok_or_else(|| {
-            HttpApiError::new(
-                StatusCode::BAD_REQUEST,
-                locale,
-                "MISSING_WORKER_OR_TELEMETRY",
-                "http.error.MISSING_WORKER_OR_TELEMETRY",
-            )
-        })?;
-        (rec, None)
-    };
+        let mut response = json!({
+            "record_hash": committed.work_authorization_hash.to_hex(),
+            "intent_digest": work.intent.digest().to_hex(),
+            "worker_digest": committed.worker_record.digest().to_hex(),
+            "acal_record_hash": committed.acal_record_hash.to_hex(),
+        });
+        if let Some(obj) = response.as_object_mut() {
+            if let Some(eval_val) = obs_payload.get("acal_evaluation") {
+                obj.insert("acal_evaluation".into(), eval_val.clone());
+            }
+            if let Some(snap_val) = obs_payload.get("acal_snapshot") {
+                obj.insert("acal_snapshot".into(), snap_val.clone());
+            }
+            if let Some(summary_val) = obs_payload.get("acal_summary") {
+                obj.insert("acal_summary".into(), summary_val.clone());
+            }
+        }
+        return Ok(response);
+    }
+
+    let worker_record = work.worker_record.ok_or_else(|| {
+        HttpApiError::new(
+            StatusCode::BAD_REQUEST,
+            locale,
+            "MISSING_WORKER_OR_TELEMETRY",
+            "http.error.MISSING_WORKER_OR_TELEMETRY",
+        )
+    })?;
 
     let receipt = s
         .runtime
@@ -1318,23 +1429,11 @@ async fn commit_proposed_work_inner(
                 "http.error.EVIDENCE_COMMIT_FAILED",
             ),
         })?;
-    let mut response = json!({
+    Ok(json!({
         "record_hash": receipt.to_hex(),
         "intent_digest": work.intent.digest().to_hex(),
         "worker_digest": worker_record.digest().to_hex()
-    });
-    if let (Some(obj), Some(acal_obs)) = (response.as_object_mut(), acal_observational) {
-        if let Some(eval_val) = acal_obs.get("acal_evaluation") {
-            obj.insert("acal_evaluation".into(), eval_val.clone());
-        }
-        if let Some(snap_val) = acal_obs.get("acal_snapshot") {
-            obj.insert("acal_snapshot".into(), snap_val.clone());
-        }
-        if let Some(summary_val) = acal_obs.get("acal_summary") {
-            obj.insert("acal_summary".into(), summary_val.clone());
-        }
-    }
-    Ok(response)
+    }))
 }
 
 async fn acal_snapshot_handler(

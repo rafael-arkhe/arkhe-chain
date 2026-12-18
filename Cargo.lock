@@ -2689,12 +2689,14 @@ dependencies = [
 name = "arkhe-runtime"
 version = "0.1.0"
 dependencies = [
+ "arkhe-afir",
  "arkhe-agent",
  "arkhe-agi-lean-bridge",
  "arkhe-attestation-daemon",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
+ "arkhe-crypto",
  "arkhe-exec-adapter",
  "arkhe-federation-proto",
  "arkhe-gate",

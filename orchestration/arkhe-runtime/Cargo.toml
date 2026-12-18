@@ -86,6 +86,8 @@ name = "arkhe-ap2-role"
 path = "src/bin/arkhe-ap2-role.rs"
 
 [dev-dependencies]
+arkhe-afir = { path = "../../p2p/crates/l2-provenance/arkhe-afir" }
+arkhe-crypto.workspace = true
 uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
