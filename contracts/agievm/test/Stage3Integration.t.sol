@@ -389,6 +389,85 @@ contract Stage3IntegrationTest {
         assert(ok2.approved);
     }
 
+    /// 2.6c Rejeições não autenticadas (assinatura inválida, esquema não suportado e nonce repetido)
+    ///      não consomem orçamento de rate-limit nem bloqueiam chamada legítima subsequente.
+    function test_unauthenticated_rejections_do_not_consume_rate_limit_budget() public {
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        safetyPlane.setModelWindowBudget(MODEL_ID, 1);
+        uint256 windowId = block.timestamp / safetyPlane.windowDuration();
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 1. Assinatura inválida (assinada por chave diferente do signatário declarado) não consome orçamento.
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory wrongSig = _signEcdsa(WALLET_OWNER_PK, digest1);
+        ActionGate.GateResult memory badSigRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, wrongSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!badSigRes.approved);
+        assert(badSigRes.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 2. Esquema não suportado não consome orçamento.
+        ActionGate.GateResult memory badSchemeRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", pubkey, keccak256("UNSUPPORTED_SIG_SCHEME")
+        );
+        assert(!badSchemeRes.approved);
+        assert(badSchemeRes.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 3. Chamada legítima subsequente com orçamento 1 deve ser aprovada e consumir exatamente 1 unidade.
+        bytes memory validSig1 = _signEcdsa(EOA_PK, digest1);
+        ActionGate.GateResult memory ok1 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, validSig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok1.approved);
+        assert(ok1.reasonCode == ReasonCodes.APPROVED);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 1);
+
+        // 4. Amplia orçamento para 2 e valida que nonce repetido rejeita sem consumir a segunda unidade.
+        safetyPlane.setModelWindowBudget(MODEL_ID, 2);
+        ActionGate.GateResult memory replayRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, validSig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!replayRes.approved);
+        assert(replayRes.reasonCode == ReasonCodes.REJECTED_REPLAY_NONCE);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 1);
+
+        // 5. Segunda chamada legítima (nonce 2) ainda dispõe da segunda unidade de orçamento.
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        ActionGate.GateResult memory ok2 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, _signEcdsa(EOA_PK, digest2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok2.approved);
+        assert(ok2.reasonCode == ReasonCodes.APPROVED);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 2);
+    }
+
+    /// 2.6d Chamada direta a consumeActionBudget reverte com Unauthorized se authorizedGate for zero ou remetente terceiro.
+    function test_direct_consume_budget_reverts_when_authorized_gate_unset_or_foreign() public {
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(eoaSigner)));
+
+        // Caso A: SafetyPlane recém-implantado com authorizedGate == address(0) falha fechado.
+        SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
+        freshPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        freshPlane.setModelAllowed(MODEL_ID, true);
+        freshPlane.setWindowConfig(3600, 1);
+
+        vm.expectRevert(SafetyPlane.ZeroAddress.selector);
+        freshPlane.setAuthorizedGate(address(0));
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
+
+        // Caso B: SafetyPlane com authorizedGate configurado rejeita remetente terceiro e admin.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
+    }
+
     /// 2.7 Ordem M1: política Aegis revogada bloqueia antes do verificador e de chat().
     function test_m1_veto_revoked_policy_blocks_before_verifier_and_chat() public {
         policyRegistry.revokePolicyVersion(POLICY_ID, activePolicyVersion, ReasonCodes.REJECTED_POLICY_REVOKED);
