@@ -143,6 +143,7 @@ export class ScriptViewerModal {
   readonly dialogRef = inject(NativeDialogRef<void>);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
+  readonly statusMessage = signal<string>('');
   readonly loadState = signal<ScriptLoadState>('loading');
   readonly scriptContent = signal<string>('');
   readonly errorMessage = signal<string | null>(null);

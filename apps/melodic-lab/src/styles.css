@@ -56,7 +56,20 @@ dialog.melodic-dialog,
   max-width: min(100vw, 56rem);
   max-height: 90vh;
   overflow: visible;
-  outline: none;
+}
+
+dialog.melodic-dialog:focus-visible {
+  outline: var(--arkhe-a11y-focus-width, 2px) solid var(--arkhe-a11y-focus-color, #22d3ee);
+  outline-offset: var(--arkhe-a11y-focus-offset, 2px);
+  box-shadow: 0 0 0 2px var(--arkhe-a11y-focus-halo, #09090b);
+}
+
+.melodic-control-border {
+  border-color: var(--border-control, #71717a);
+}
+
+.melodic-control-border:hover:not(:disabled) {
+  border-color: var(--border-control-strong, #94949e);
 }
 
 dialog.melodic-dialog::backdrop {

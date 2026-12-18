@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { ArkheLiveAnnouncerService } from '@arkhe/preflight-a11y';
 import { vi } from 'vitest';
 import { ScriptViewerModal } from './script-viewer-modal';
 import { NativeDialogRef } from '../shared/accessible-dialog';
@@ -285,5 +286,93 @@ describe('ScriptViewerModal', () => {
     copyBtn!.click();
     fixture.detectChanges();
     expect(writeText).toHaveBeenCalledWith(SAMPLE_PIPELINE_SCRIPT);
+  });
+
+  it('announces clipboard copy and function jump status via ArkheLiveAnnouncerService without moving focus', async () => {
+    const writeText = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(SAMPLE_PIPELINE_SCRIPT, { status: 200 }),
+    );
+
+    const announceSpy = vi.fn();
+
+    await TestBed.configureTestingModule({
+      imports: [ScriptViewerModal],
+      providers: [
+        { provide: NativeDialogRef, useValue: { close: vi.fn() } },
+        { provide: ArkheLiveAnnouncerService, useValue: { announce: announceSpy, clear: vi.fn() } },
+      ],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ScriptViewerModal);
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.scriptLoaded()).toBe(true);
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const copyBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+      btn.textContent?.includes('Copiar Script'),
+    );
+    expect(copyBtn).toBeTruthy();
+
+    // Copy success announces politely without moving focus
+    copyBtn!.focus();
+    expect(document.activeElement).toBe(copyBtn);
+    await fixture.componentInstance.copyCode();
+    fixture.detectChanges();
+
+    expect(announceSpy).toHaveBeenCalledWith(
+      'Script copiado para a área de transferência.',
+      'polite',
+    );
+    expect(fixture.componentInstance.statusMessage()).toBe(
+      'Script copiado para a área de transferência.',
+    );
+    const statusRegion = el.querySelector<HTMLElement>('[role="status"].sr-only');
+    expect(statusRegion?.textContent?.trim()).toBe('Script copiado para a área de transferência.');
+    expect(document.activeElement).toBe(copyBtn);
+
+    // Function jump announces politely without moving focus
+    const smithBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+      (btn) => btn.textContent?.trim() === 'smith_waterman()',
+    );
+    expect(smithBtn).toBeTruthy();
+    smithBtn!.focus();
+    expect(document.activeElement).toBe(smithBtn);
+
+    smithBtn!.click();
+    fixture.detectChanges();
+
+    expect(announceSpy).toHaveBeenCalledWith(
+      'Navegado para a função smith_waterman na linha 14.',
+      'polite',
+    );
+    expect(fixture.componentInstance.statusMessage()).toBe(
+      'Navegado para a função smith_waterman na linha 14.',
+    );
+    expect(statusRegion?.textContent?.trim()).toBe(
+      'Navegado para a função smith_waterman na linha 14.',
+    );
+    expect(document.activeElement).toBe(smithBtn);
+
+    // Clipboard rejection renders role="alert" without moving focus
+    copyBtn!.focus();
+    await fixture.componentInstance.copyCode();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.copied()).toBe(false);
+    const alert = el.querySelector<HTMLElement>('[role="alert"]');
+    expect(alert?.textContent).toContain('Não foi possível copiar o script');
+    expect(document.activeElement).toBe(copyBtn);
   });
 });
