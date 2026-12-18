@@ -501,6 +501,9 @@ impl OtsProofUpgrader {
 
     /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
     /// Bitcoin block header attestations once confirmed by the calendar server.
+    ///
+    /// Per-batch errors are logged and skipped so a single failing or unreachable
+    /// calendar does not abort upgrades for subsequent batches.
     pub async fn upgrade_pending_ots_proofs(&self) -> Result<usize, String> {
         let Some(ref ots) = self.ots_client else {
             return Ok(0);
@@ -508,29 +511,90 @@ impl OtsProofUpgrader {
         let batches = self.store.list_pending_ots_batches(32).await?;
         let mut upgraded_count = 0usize;
         for batch in batches {
-            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
-                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
-            let Some(upgraded_ops) = ots
-                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
-                .await?
-            else {
-                continue;
+            let commitment = match hex::decode(&batch.ots_pending_commitment_hex) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    tracing::warn!(
+                        worker = "custody_ots_upgrader",
+                        batch_id = %batch.batch_id,
+                        "skipping batch with invalid stored ots_pending_commitment_hex"
+                    );
+                    continue;
+                }
             };
-            let existing_ots = hex::decode(&batch.ots_proof_hex)
-                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
-            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
-            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
+            let upgraded_ops = match ots
+                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
+                .await
+            {
+                Ok(Some(ops)) => ops,
+                Ok(None) => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        worker = "custody_ots_upgrader",
+                        batch_id = %batch.batch_id,
+                        calendar_url = %batch.ots_calendar_url,
+                        error = %err,
+                        "OpenTimestamps upgrade request failed for batch; continuing"
+                    );
+                    continue;
+                }
+            };
+            let existing_ots = match hex::decode(&batch.ots_proof_hex) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    tracing::warn!(
+                        worker = "custody_ots_upgrader",
+                        batch_id = %batch.batch_id,
+                        "skipping batch with invalid stored ots_proof_hex"
+                    );
+                    continue;
+                }
+            };
+            let upgraded_ots = match upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops) {
+                Ok(proof) => proof,
+                Err(err) => {
+                    tracing::warn!(
+                        worker = "custody_ots_upgrader",
+                        batch_id = %batch.batch_id,
+                        error = %err,
+                        "OpenTimestamps proof upgrade failed for batch; continuing"
+                    );
+                    continue;
+                }
+            };
+            let verified = match verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        worker = "custody_ots_upgrader",
+                        batch_id = %batch.batch_id,
+                        error = %err,
+                        "upgraded OpenTimestamps proof verification failed for batch; continuing"
+                    );
+                    continue;
+                }
+            };
             let Some((height, merkle_root)) = verified.first_bitcoin() else {
                 continue;
             };
-            self.store
+            if let Err(err) = self
+                .store
                 .mark_batch_anchored(
                     &batch.batch_id,
                     &hex::encode(&upgraded_ots),
                     height,
                     &hex::encode(merkle_root),
                 )
-                .await?;
+                .await
+            {
+                tracing::warn!(
+                    worker = "custody_ots_upgrader",
+                    batch_id = %batch.batch_id,
+                    error = %err,
+                    "failed to persist anchored OpenTimestamps batch; continuing"
+                );
+                continue;
+            }
             upgraded_count += 1;
         }
         Ok(upgraded_count)
@@ -735,24 +799,25 @@ impl BatchSealerService for BatchSealer {
     }
 }
 
-/// Run the background batch sealer and OTS upgrader loop under [`arkhe_supervisor`].
-pub async fn run_batch_sealer_worker(
-    sealer: Arc<BatchSealer>,
+/// Run the background local batch sealer loop under [`arkhe_supervisor`].
+///
+/// OpenTimestamps upgrade polling is intentionally decoupled into
+/// [`run_ots_upgrader_worker`] so external calendar latency or timeouts never
+/// stall local batch sealing.
+pub async fn run_batch_sealer_worker<S: BatchSealerService + ?Sized>(
+    sealer: Arc<S>,
     config: BatchSealerConfig,
     backoff: arkhe_supervisor::BackoffPolicy,
     shutdown: arkhe_supervisor::ShutdownToken,
 ) {
     let mut backoff_state = backoff.state();
-    let mut last_ots_check = std::time::Instant::now()
-        .checked_sub(config.ots_upgrade_interval)
-        .unwrap_or_else(std::time::Instant::now);
 
     while !shutdown.is_cancelled() {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(1);
-        match sealer.seal_pending_batch(now_unix).await {
+        match sealer.seal_pending_batches(now_unix).await {
             Ok(Some(summary)) => {
                 backoff_state.reset();
                 tracing::info!(
@@ -782,27 +847,6 @@ pub async fn run_batch_sealer_worker(
             }
         }
 
-        if last_ots_check.elapsed() >= config.ots_upgrade_interval {
-            last_ots_check = std::time::Instant::now();
-            match sealer.upgrade_pending_ots_once().await {
-                Ok(upgraded) if upgraded > 0 => {
-                    tracing::info!(
-                        worker = "custody_batch_sealer",
-                        upgraded_batches = upgraded,
-                        "upgraded OpenTimestamps proofs with Bitcoin block attestations"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        worker = "custody_batch_sealer",
-                        error = %err,
-                        "OpenTimestamps upgrade poll failed"
-                    );
-                }
-            }
-        }
-
         if backoff
             .sleep_or_shutdown(config.batch_interval, &shutdown)
             .await
@@ -814,6 +858,61 @@ pub async fn run_batch_sealer_worker(
     tracing::info!(
         worker = "custody_batch_sealer",
         "custody batch sealer drained cleanly"
+    );
+}
+
+/// Run the background OpenTimestamps proof upgrader loop as an independent
+/// supervised task with its own interval and cancellation token.
+pub async fn run_ots_upgrader_worker<U: OtsProofUpgraderService + ?Sized>(
+    upgrader: Arc<U>,
+    interval: Duration,
+    backoff: arkhe_supervisor::BackoffPolicy,
+    shutdown: arkhe_supervisor::ShutdownToken,
+) {
+    let mut backoff_state = backoff.state();
+
+    while !shutdown.is_cancelled() {
+        let upgrade_res = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            res = upgrader.upgrade_pending_ots_proofs() => res,
+        };
+
+        match upgrade_res {
+            Ok(upgraded) => {
+                backoff_state.reset();
+                if upgraded > 0 {
+                    tracing::info!(
+                        worker = "custody_ots_upgrader",
+                        upgraded_batches = upgraded,
+                        "upgraded OpenTimestamps proofs with Bitcoin block attestations"
+                    );
+                }
+            }
+            Err(err) => {
+                let delay = backoff_state.next_delay();
+                tracing::warn!(
+                    worker = "custody_ots_upgrader",
+                    attempt = backoff_state.attempts(),
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %err,
+                    "OpenTimestamps upgrade poll failed; retrying with backoff"
+                );
+                if backoff.sleep_or_shutdown(delay, &shutdown).await {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        if backoff.sleep_or_shutdown(interval, &shutdown).await {
+            break;
+        }
+    }
+
+    tracing::info!(
+        worker = "custody_ots_upgrader",
+        "OpenTimestamps proof upgrader drained cleanly"
     );
 }
 

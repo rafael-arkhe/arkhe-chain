@@ -3224,6 +3224,62 @@ impl ProofJournal for PgProofJournal {
     }
 }
 
+async fn mark_events_sealed_batch_in_tx(
+    conn: &mut sqlx::PgConnection,
+    batch_id: &str,
+    status: crate::custody::ReceiptStatus,
+    updates: &[crate::custody::SealedReceiptUpdate],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut receipt_ids = Vec::with_capacity(updates.len());
+    let mut envelopes = Vec::with_capacity(updates.len());
+    let mut leaf_indices = Vec::with_capacity(updates.len());
+    let mut leaf_counts = Vec::with_capacity(updates.len());
+    let mut inclusion_steps = Vec::with_capacity(updates.len());
+    for update in updates {
+        receipt_ids.push(update.receipt_id.as_str());
+        envelopes.push(serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?);
+        leaf_indices.push(update.leaf_index as i64);
+        leaf_counts.push(update.leaf_count as i64);
+        inclusion_steps
+            .push(serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?);
+    }
+
+    sqlx::query(
+        "UPDATE ask_custody_receipts AS r \
+         SET status = $1, \
+             batch_id = $3, \
+             envelope = u.envelope, \
+             leaf_index = u.leaf_index, \
+             leaf_count = u.leaf_count, \
+             mmr_inclusion_steps = u.mmr_inclusion_steps, \
+             sealed_at = now() \
+         FROM UNNEST( \
+             $2::text[], \
+             $4::jsonb[], \
+             $5::bigint[], \
+             $6::bigint[], \
+             $7::jsonb[] \
+         ) AS u(receipt_id, envelope, leaf_index, leaf_count, mmr_inclusion_steps) \
+         WHERE r.receipt_id = u.receipt_id \
+           AND r.receipt_id = ANY($2) \
+           AND r.status = 'pending'",
+    )
+    .bind(status.as_str())
+    .bind(&receipt_ids)
+    .bind(batch_id)
+    .bind(&envelopes)
+    .bind(&leaf_indices)
+    .bind(&leaf_counts)
+    .bind(&inclusion_steps)
+    .execute(conn)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[async_trait]
 impl crate::custody::CustodyReceiptStore for PgProofJournal {
     async fn get_receipt(
@@ -3412,28 +3468,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
         .await
         .map_err(|e| e.to_string())?;
 
-        for update in updates {
-            let env_json = serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?;
-            let steps_json =
-                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?;
-            sqlx::query(
-                "UPDATE ask_custody_receipts \
-                 SET status = $2, envelope = $3, batch_id = $4, \
-                     leaf_index = $5, leaf_count = $6, mmr_inclusion_steps = $7, \
-                     sealed_at = now() \
-                 WHERE receipt_id = $1 AND status = 'pending'",
-            )
-            .bind(&update.receipt_id)
-            .bind(batch.status.as_str())
-            .bind(env_json)
-            .bind(&batch.batch_id)
-            .bind(update.leaf_index as i64)
-            .bind(update.leaf_count as i64)
-            .bind(steps_json)
-            .execute(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-        }
+        mark_events_sealed_batch_in_tx(tx.conn(), &batch.batch_id, batch.status, updates).await?;
 
         tx.commit().await?;
         Ok(())
@@ -3449,28 +3484,7 @@ impl crate::custody::CustodyReceiptStore for PgProofJournal {
             return Ok(());
         }
         let mut tx = self.pool.begin_custody_worker().await?;
-        for update in updates {
-            let env_json = serde_json::to_value(&update.envelope).map_err(|e| e.to_string())?;
-            let steps_json =
-                serde_json::to_value(&update.mmr_inclusion_steps).map_err(|e| e.to_string())?;
-            sqlx::query(
-                "UPDATE ask_custody_receipts \
-                 SET status = $2, envelope = $3, batch_id = $4, \
-                     leaf_index = $5, leaf_count = $6, mmr_inclusion_steps = $7, \
-                     sealed_at = now() \
-                 WHERE receipt_id = $1 AND status = 'pending'",
-            )
-            .bind(&update.receipt_id)
-            .bind(status.as_str())
-            .bind(env_json)
-            .bind(batch_id)
-            .bind(update.leaf_index as i64)
-            .bind(update.leaf_count as i64)
-            .bind(steps_json)
-            .execute(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
-        }
+        mark_events_sealed_batch_in_tx(tx.conn(), batch_id, status, updates).await?;
         tx.commit().await?;
         Ok(())
     }
