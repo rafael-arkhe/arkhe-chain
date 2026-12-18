@@ -120,6 +120,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         GatewayAuth {
             bearer_tokens,
             allowed_mtls_subjects,
+            trusted_proxy_ips: Vec::new(),
+            proxy_hmac_secret: None,
         },
         health_registry,
     );

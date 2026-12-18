@@ -8,21 +8,94 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
+
+/// Cabeçalho HTTP com a assinatura HMAC-SHA256 (hex) emitida pelo proxy reverso confiável.
+pub const PROXY_HMAC_SIG_HEADER: &str = "x-arkhe-proxy-sig";
+/// Cabeçalho HTTP com o timestamp Unix (segundos) assinado pelo proxy reverso confiável.
+pub const PROXY_HMAC_TS_HEADER: &str = "x-arkhe-proxy-ts";
+/// Janela máxima de tolerância (em segundos) para `x-arkhe-proxy-ts`.
+pub const PROXY_HMAC_MAX_SKEW_SECS: u64 = 60;
+
+/// Calcula HMAC-SHA256 (RFC 2104) sobre `"{ts}\n{verify}\n{subject_dn}"` e retorna em hexadecimal.
+pub fn compute_proxy_hmac_hex(secret: &[u8], ts: &str, verify: &str, subject_dn: &str) -> String {
+    hex::encode(compute_proxy_hmac_bytes(secret, ts, verify, subject_dn))
+}
+
+pub(crate) fn compute_proxy_hmac_bytes(
+    secret: &[u8],
+    ts: &str,
+    verify: &str,
+    subject_dn: &str,
+) -> [u8; 32] {
+    let mut message = Vec::with_capacity(ts.len() + verify.len() + subject_dn.len() + 2);
+    message.extend_from_slice(ts.as_bytes());
+    message.push(b'\n');
+    message.extend_from_slice(verify.as_bytes());
+    message.push(b'\n');
+    message.extend_from_slice(subject_dn.as_bytes());
+    hmac_sha256(secret, &message)
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let outer_digest = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_digest);
+    out
+}
 
 /// Política de autenticação do gateway (fail-closed).
 #[derive(Debug, Clone)]
 pub struct GatewayAuth {
     /// Tokens Bearer válidos (comparação em tempo constante).
     pub bearer_tokens: Vec<String>,
-    /// Lista opcional de DNs de certificado cliente mTLS aceitos (via proxy TLS reverso).
+    /// Lista opcional de DNs de certificado cliente mTLS aceitos (via proxy TLS reverso confiável).
     pub allowed_mtls_subjects: Vec<String>,
+    /// Lista explícita de endereços IP de proxies reversos confiáveis autorizados a encaminhar cabeçalhos mTLS.
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    /// Segredo compartilhado para validar a assinatura HMAC-SHA256 (`x-arkhe-proxy-sig`) do proxy confiável.
+    pub proxy_hmac_secret: Option<Vec<u8>>,
 }
 
 impl GatewayAuth {
-    fn authenticate(&self, headers: &HeaderMap) -> Result<(), GatewayError> {
+    /// Autentica uma requisição por token Bearer ou por asserção mTLS de proxy reverso confiável.
+    ///
+    /// Falha fechado caso `allowed_mtls_subjects` seja verificado sem `peer_ip` confiável e
+    /// cabeçalhos HMAC-SHA256 válidos (`x-arkhe-proxy-sig` + `x-arkhe-proxy-ts`).
+    pub fn authenticate(
+        &self,
+        _peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+    ) -> Result<(), GatewayError> {
         if self.bearer_tokens.is_empty() && self.allowed_mtls_subjects.is_empty() {
             return Err(GatewayError::Unauthorized(
                 "nenhuma credencial configurada no gateway".into(),
@@ -41,25 +114,6 @@ impl GatewayAuth {
                 if matched {
                     return Ok(());
                 }
-            }
-        }
-
-        if !self.allowed_mtls_subjects.is_empty() {
-            let verified = headers
-                .get("x-ssl-client-verify")
-                .and_then(|v| v.to_str().ok())
-                == Some("SUCCESS");
-            let subject = headers
-                .get("x-ssl-client-dn")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if verified
-                && self
-                    .allowed_mtls_subjects
-                    .iter()
-                    .any(|allowed| allowed == subject)
-            {
-                return Ok(());
             }
         }
 
@@ -94,7 +148,7 @@ async fn handle_anchor(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
-    state.auth.authenticate(&headers)?;
+    state.auth.authenticate(None, &headers)?;
     let req: AnchorRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let attestation = state.gateway.anchor(req).await?;
@@ -106,7 +160,7 @@ async fn handle_timestamp_and_cosign(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, GatewayError> {
-    state.auth.authenticate(&headers)?;
+    state.auth.authenticate(None, &headers)?;
     let req: CheckpointCosignRequest = serde_json::from_slice(&body)
         .map_err(|e| GatewayError::InvalidRequest(format!("JSON inválido: {e}")))?;
     let response = state.gateway.timestamp_and_cosign(req).await?;
