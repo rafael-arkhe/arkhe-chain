@@ -1,9 +1,10 @@
 use arkhe_core::{hash_blake3, hash_domain, Digest32};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tokio::sync::watch;
 
 const AUDIT_LEDGER_DOMAIN: &str = "ARKHE:GOVERNANCE:AUDIT_LEDGER:v1";
 
@@ -71,11 +72,33 @@ impl AuditLedgerEntry {
     }
 }
 
+/// Instantâneo verificado em O(1) do estado de saúde do `AuditLedger`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerHealthSnapshot {
+    pub len: usize,
+    pub head_hash: String,
+    pub chain_valid: bool,
+    pub last_verified_sequence: u64,
+}
+
+impl Default for LedgerHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            head_hash: Digest32::ZERO.to_hex(),
+            chain_valid: true,
+            last_verified_sequence: 0,
+        }
+    }
+}
+
 /// Append-only hash-chained audit ledger with optional durable NDJSON file backing.
 pub struct AuditLedger {
     entries: Vec<AuditLedgerEntry>,
     head_hash: Digest32,
     path: Option<PathBuf>,
+    writer: Option<BufWriter<File>>,
+    health_tx: watch::Sender<LedgerHealthSnapshot>,
 }
 
 impl Default for AuditLedger {
@@ -86,10 +109,13 @@ impl Default for AuditLedger {
 
 impl AuditLedger {
     pub fn in_memory() -> Self {
+        let (health_tx, _) = watch::channel(LedgerHealthSnapshot::default());
         Self {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: None,
+            writer: None,
+            health_tx,
         }
     }
 
@@ -97,10 +123,13 @@ impl AuditLedger {
     /// verifies the hash chain of any existing entries on startup.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, LedgerError> {
         let path_buf = path.as_ref().to_path_buf();
+        let (health_tx, _) = watch::channel(LedgerHealthSnapshot::default());
         let mut ledger = Self {
             entries: Vec::new(),
             head_hash: Digest32::ZERO,
             path: Some(path_buf.clone()),
+            writer: None,
+            health_tx,
         };
 
         if path_buf.exists() {
@@ -125,7 +154,29 @@ impl AuditLedger {
             }
         }
 
+        if let Some(parent) = path_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let append_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path_buf)?;
+        ledger.writer = Some(BufWriter::new(append_file));
+        ledger.publish_health_snapshot();
+
         Ok(ledger)
+    }
+
+    fn publish_health_snapshot(&self) {
+        let last_verified_sequence = self.entries.last().map(|e| e.sequence).unwrap_or(0);
+        self.health_tx.send_replace(LedgerHealthSnapshot {
+            len: self.entries.len(),
+            head_hash: self.head_hash.to_hex(),
+            chain_valid: true,
+            last_verified_sequence,
+        });
     }
 
     pub fn head_hash(&self) -> Digest32 {
@@ -142,6 +193,16 @@ impl AuditLedger {
 
     pub fn entries(&self) -> &[AuditLedgerEntry] {
         &self.entries
+    }
+
+    /// Retorna um receptor `watch` para leituras em O(1) do instantâneo verificado do ledger.
+    pub fn health_snapshot_receiver(&self) -> watch::Receiver<LedgerHealthSnapshot> {
+        self.health_tx.subscribe()
+    }
+
+    /// Retorna uma cópia do instantâneo de saúde mais recente publicado pelo ledger.
+    pub fn health_snapshot(&self) -> LedgerHealthSnapshot {
+        self.health_tx.borrow().clone()
     }
 
     /// Appends a new event to the hash-chained ledger and flushes to disk if persistent.
@@ -171,27 +232,37 @@ impl AuditLedger {
         let entry_digest = entry.compute_entry_hash()?;
         entry.entry_hash = entry_digest.to_hex();
 
-        if let Some(path) = &self.path {
+        if let Some(writer) = &mut self.writer {
+            let serialized = serde_json::to_string(&entry)?;
+            writeln!(writer, "{serialized}")?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        } else if let Some(path) = &self.path {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            let mut writer = BufWriter::new(file);
             let serialized = serde_json::to_string(&entry)?;
-            writeln!(file, "{serialized}")?;
-            file.sync_data()?;
+            writeln!(writer, "{serialized}")?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+            self.writer = Some(writer);
         }
 
         self.head_hash = entry_digest;
         self.entries.push(entry.clone());
+        self.publish_health_snapshot();
         Ok(entry)
     }
 
-    /// Recomputes and verifies every entry's payload hash, previous_hash link, and entry_hash.
-    pub fn verify_chain(&self) -> Result<(), LedgerError> {
+    /// Recomputa e verifica o `payload_hash`, o vínculo `previous_hash` e o `entry_hash`
+    /// de uma fatia de entradas do ledger de auditoria.
+    pub fn verify_entries(entries: &[AuditLedgerEntry]) -> Result<(), LedgerError> {
         let mut expected_prev = Digest32::ZERO.to_hex();
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for (idx, entry) in entries.iter().enumerate() {
             let expected_seq = (idx as u64) + 1;
             if entry.sequence != expected_seq {
                 return Err(LedgerError::ChainIntegrityViolation {
@@ -225,6 +296,11 @@ impl AuditLedger {
             expected_prev = entry.entry_hash.clone();
         }
         Ok(())
+    }
+
+    /// Recomputes and verifies every entry's payload hash, previous_hash link, and entry_hash.
+    pub fn verify_chain(&self) -> Result<(), LedgerError> {
+        Self::verify_entries(&self.entries)
     }
 }
 
