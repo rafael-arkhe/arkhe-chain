@@ -2,7 +2,6 @@
 # Derived from vLLM; modified by DeepSeek.
 
 import os
-import pickle
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -24,10 +23,37 @@ from zmq import (  # type: ignore
 )
 
 from deepinfer import envs
+from deepinfer.distributed.mq_codec import (
+    AUTH_SCHEME,
+    MessageAuthError,
+    MessageCodec,
+    TypedMessageCodec,
+    frame_message,
+    generate_auth_key,
+    parse_auth_key,
+    unframe_message,
+)
 from deepinfer.logger import init_logger
 from deepinfer.utils import get_ip, get_open_port, is_valid_ipv6_address
 
 logger = init_logger(__name__)
+
+
+def _resolve_bind_host(connect_ip: str) -> str:
+    configured = (envs.DEEPINFER_MQ_BIND_HOST or "").strip()
+    bind_host = configured or connect_ip.strip()
+    if not bind_host or bind_host == "*":
+        raise ValueError(f"Explicit bind host is required for MessageQueue (wildcard {bind_host!r} is disallowed)")
+    return bind_host
+
+
+def _format_tcp_endpoint(host: str, port: int) -> str:
+    clean_host = host.strip()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        clean_host = clean_host[1:-1]
+    if is_valid_ipv6_address(clean_host):
+        return f"tcp://[{clean_host}]:{port}"
+    return f"tcp://{clean_host}:{port}"
 
 
 class ShmRingBuffer:
@@ -157,6 +183,22 @@ class Handle:
     buffer_handle: tuple[int, int, int, str] | None = None
     local_subscribe_port: int | None = None
     remote_subscribe_port: int | None = None
+    auth_key: bytes = field(default=b"", repr=False)
+    auth_scheme: str = AUTH_SCHEME
+
+    def __repr__(self) -> str:
+        redacted_buffer = (
+            (self.buffer_handle[0], self.buffer_handle[1], self.buffer_handle[2], "<redacted>") if self.buffer_handle is not None else None
+        )
+        return (
+            f"Handle(connect_ip={self.connect_ip!r}, "
+            f"local_reader_ranks={self.local_reader_ranks!r}, "
+            f"buffer_handle={redacted_buffer!r}, "
+            f"local_subscribe_port={self.local_subscribe_port!r}, "
+            f"remote_subscribe_port={self.remote_subscribe_port!r}, "
+            f"auth_scheme={self.auth_scheme!r}, "
+            f"auth_key=<redacted>)"
+        )
 
 
 class MessageQueue:
@@ -168,6 +210,8 @@ class MessageQueue:
         max_chunk_bytes: int = 1024 * 1024 * 10,
         max_chunks: int = 10,
         connect_ip: str | None = None,
+        auth_key: bytes | None = None,
+        codec: MessageCodec | None = None,
     ) -> None:
         if local_reader_ranks is None:
             local_reader_ranks = list(range(n_local_reader))
@@ -178,6 +222,14 @@ class MessageQueue:
 
         if connect_ip is None:
             connect_ip = get_ip() if n_remote_reader > 0 else "127.0.0.1"
+
+        if auth_key is not None:
+            self._auth_key = parse_auth_key(auth_key)
+        elif envs.DEEPINFER_MQ_AUTH_KEY is not None:
+            self._auth_key = parse_auth_key(envs.DEEPINFER_MQ_AUTH_KEY)
+        else:
+            self._auth_key = generate_auth_key()
+        self._codec: MessageCodec = codec if codec is not None else TypedMessageCodec()
 
         context = Context.instance()
 
@@ -210,13 +262,15 @@ class MessageQueue:
 
         if n_remote_reader > 0:
             # for remote readers, we will:
-            # create a publish-subscribe socket to communicate large data
+            # create a publish-subscribe socket bound to an explicit interface
             self.remote_socket = context.socket(XPUB)
             self.remote_socket.setsockopt(XPUB_VERBOSE, True)
             remote_subscribe_port = get_open_port()
-            if is_valid_ipv6_address(connect_ip):
+            bind_host = _resolve_bind_host(connect_ip)
+            if is_valid_ipv6_address(bind_host.strip("[]")):
                 self.remote_socket.setsockopt(IPV6, 1)
-            socket_addr = f"tcp://*:{remote_subscribe_port}"
+            socket_addr = _format_tcp_endpoint(bind_host, remote_subscribe_port)
+            logger.debug("Binding remote socket to %s", socket_addr)
             self.remote_socket.bind(socket_addr)
 
         else:
@@ -234,6 +288,8 @@ class MessageQueue:
             buffer_handle=self.buffer.handle() if self.buffer is not None else None,
             local_subscribe_port=local_subscribe_port,
             remote_subscribe_port=remote_subscribe_port,
+            auth_key=self._auth_key,
+            auth_scheme=AUTH_SCHEME,
         )
 
         logger.info("DeepInfer message queue communication handle: %s", self.handle)
@@ -242,9 +298,15 @@ class MessageQueue:
         return self.handle
 
     @staticmethod
-    def create_from_handle(handle: Handle, rank: int) -> "MessageQueue":
+    def create_from_handle(handle: Handle, rank: int, codec: MessageCodec | None = None) -> "MessageQueue":
+        if handle.auth_scheme != AUTH_SCHEME:
+            raise MessageAuthError(f"Unsupported MessageQueue auth scheme: {handle.auth_scheme!r}")
+        auth_key = parse_auth_key(handle.auth_key)
+
         self = MessageQueue.__new__(MessageQueue)
         self.handle = handle
+        self._auth_key = auth_key
+        self._codec = codec if codec is not None else TypedMessageCodec()
         self._is_writer = False
 
         context = Context.instance()
@@ -275,9 +337,10 @@ class MessageQueue:
 
             self.remote_socket = context.socket(SUB)
             self.remote_socket.setsockopt_string(SUBSCRIBE, "")
-            if is_valid_ipv6_address(handle.connect_ip):
+            if is_valid_ipv6_address(handle.connect_ip.strip("[]")):
                 self.remote_socket.setsockopt(IPV6, 1)
-            socket_addr = f"tcp://{handle.connect_ip}:{handle.remote_subscribe_port}"
+            assert handle.remote_subscribe_port is not None
+            socket_addr = _format_tcp_endpoint(handle.connect_ip, handle.remote_subscribe_port)
             logger.debug("Connecting to %s", socket_addr)
             self.remote_socket.connect(socket_addr)
 
@@ -387,36 +450,37 @@ class MessageQueue:
                 break
 
     def enqueue(self, obj: Any, timeout: float | None = None) -> None:
-        """Write to message queue with optional timeout (in seconds)"""
+        """Write an authenticated, typed-codec frame to the message queue."""
         assert self._is_writer, "Only writers can enqueue"
-        serialized_obj = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        payload = self._codec.encode(obj)
+        framed_obj = frame_message(payload, self._auth_key)
         if self.n_local_reader > 0:
-            # first byte of the chunk is the overflow flag; the payload is stored
-            # inline if it fits, otherwise it is sent through the local socket
-            overflow = len(serialized_obj) >= self.buffer.max_chunk_bytes
+            # first byte of the chunk is the overflow flag; the authenticated frame is
+            # stored inline if it fits, otherwise it is sent through the local socket
+            overflow = len(framed_obj) >= self.buffer.max_chunk_bytes
             with self.acquire_write(timeout) as buf:
                 buf[0] = overflow
                 if not overflow:
-                    buf[1 : len(serialized_obj) + 1] = serialized_obj
+                    buf[1 : len(framed_obj) + 1] = framed_obj
             if overflow:
-                self.local_socket.send(serialized_obj)
+                self.local_socket.send(framed_obj)
         if self.n_remote_reader > 0:
-            self.remote_socket.send(serialized_obj)
+            self.remote_socket.send(framed_obj)
 
     def dequeue(self, timeout: float | None = None) -> Any:
-        """Read from message queue with optional timeout (in seconds)"""
+        """Verify HMAC-SHA256 authentication and decode the next message from the queue."""
         if self._is_local_reader:
             with self.acquire_read(timeout) as buf:
                 overflow = buf[0] == 1
                 if not overflow:
-                    # no need to know the size of serialized object
-                    # pickle format contains the size information internally
-                    # see https://docs.python.org/3/library/pickle.html
-                    obj = pickle.loads(buf[1:])
+                    payload = unframe_message(buf[1:], self._auth_key, allow_trailing=True)
+                    obj = self._codec.decode(payload)
             if overflow:
-                obj = pickle.loads(self.local_socket.recv())
+                payload = unframe_message(self.local_socket.recv(), self._auth_key, allow_trailing=False)
+                obj = self._codec.decode(payload)
         elif self._is_remote_reader:
-            obj = pickle.loads(self.remote_socket.recv())
+            payload = unframe_message(self.remote_socket.recv(), self._auth_key, allow_trailing=False)
+            obj = self._codec.decode(payload)
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
