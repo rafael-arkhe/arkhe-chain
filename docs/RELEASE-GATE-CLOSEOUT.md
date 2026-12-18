@@ -47,6 +47,21 @@ Este documento consolida os critérios verificáveis para fechar os portões ext
 
 ---
 
+## Contrato de Atestação Epistêmica ACAL para Releases com Módulos Cognitivos (`M1` e `M4`)
+
+Sempre que um pacote de evidência `M1` ([`schemas/release-evidence/m1-third-party-audit.v1.schema.json`](../schemas/release-evidence/m1-third-party-audit.v1.schema.json)) ou `M4` ([`schemas/release-evidence/m4-commercial-payment.v1.schema.json`](../schemas/release-evidence/m4-commercial-payment.v1.schema.json)) declarar `packages_cognitive_modules: true` — ou utilizar o rótulo epistêmico `CONFIRMADO` — o bloco `acal_epistemic_attestation` é **obrigatório** e validado em modo *fail-closed* por [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py):
+
+- **`tau_floor`**: piso numérico finito de disciplina epistêmica `tau` no intervalo `(0, 1]` (nunca `0`, negativo, booleano ou `NaN`).
+- **`ablation_verdict`**: deve ser exatamente `"PASS"`, refletindo execução reproduzível do protocolo de ablação ACAL.
+- **`ablation_seed`**: inteiro não negativo (`>= 0`) que identifica a semente determinística da execução de ablação.
+- **`ablation_report_sha256`**: resumo `SHA-256` hexadecimal minúsculo de 64 caracteres (não nulo) do relatório de ablação reproduzível.
+- **`epistemic_label`**: rótulo da disciplina `tau` (`"CONFIRMADO"`, `"REPORTADO"`, `"DERIVADO"`, `"HIPÓTESE"` ou `"NÃO ENCONTRADO"`):
+  - Rótulos `"HIPÓTESE"` e `"NÃO ENCONTRADO"` são **bloqueados em modo *fail-closed*** e nunca fecham `M1` ou `M4`.
+  - O rótulo `"CONFIRMADO"` (no nível raiz ou em `acal_epistemic_attestation`) **exige prova criptográfica** via `attestation_digest` (`SHA-256` hexadecimal minúsculo de 64 caracteres, não nulo) além do bloco `acal_epistemic_attestation` completo; qualquer uso de `"CONFIRMADO"` sem atestação válida é rejeitado em modo *fail-closed*.
+  - Se `epistemic_label` for declarado tanto na raiz quanto em `acal_epistemic_attestation`, ambos devem coincidir exatamente.
+
+---
+
 ## Salesforce CRM Bridge — Validação em Sandbox e Governança
 
 **Referências canônicas:**
