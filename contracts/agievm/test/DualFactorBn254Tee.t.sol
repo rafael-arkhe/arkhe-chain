@@ -1176,7 +1176,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs2[0] = bytes32(pubInputs2[0]);
             proofInputs2[1] = bytes32(pubInputs2[1]);
             bytes32 reportData2 = structTeeVerifier.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash2, keccak256(proofEnvelope2)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash2, keccak256(abi.encode(proofEnvelope2, proofInputs2))
             );
             bytes32 attestDigest2 = structTeeVerifier.computeCoAttestationDigestV2(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData2, t0, TCB_UP_TO_DATE
@@ -1256,7 +1256,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs4[0] = bytes32(pubInputs4[0]);
             proofInputs4[1] = bytes32(pubInputs4[1]);
             bytes32 reportData4 = structTeeVerifier.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash4, keccak256(proofEnvelope4)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash4, keccak256(abi.encode(proofEnvelope4, proofInputs4))
             );
             bytes32 attestDigest4 = structTeeVerifier.computeCoAttestationDigestV2(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData4, t6, TCB_UP_TO_DATE
@@ -1441,7 +1441,7 @@ contract DualFactorBn254TeeTest is Test {
             fx.tee,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.v2MsgHash,
-            keccak256(fx.v2Req.proofEnvelope),
+            keccak256(abi.encode(fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs)),
             fx.nowTs,
             tcbStatusHash,
             rawQuote
@@ -1502,7 +1502,7 @@ contract DualFactorBn254TeeTest is Test {
             fx.tee,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             fx.v2MsgHash,
-            keccak256(fx.v2Req.proofEnvelope),
+            keccak256(abi.encode(fx.v2Req.proofEnvelope, fx.v2Req.proofPublicInputs)),
             fx.nowTs,
             TCB_UP_TO_DATE,
             sampleQuote
@@ -1596,7 +1596,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = freshTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
             );
             bytes32 attestDigest = freshTee.computeAttestationDigest(PINNED_MR_ENCLAVE, reportData, issuedAt);
             (uint8 tv, bytes32 tr, bytes32 ts) = vm.sign(WAVS_PK_1, attestDigest);
@@ -1670,7 +1670,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = freshTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
             );
             bytes32 coDigest = freshTee.computeCoAttestationDigest(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
@@ -1811,7 +1811,7 @@ contract DualFactorBn254TeeTest is Test {
             proofInputs[1] = bytes32(pubInputs[1]);
 
             bytes32 reportData = automataTee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(proofEnvelope)
+                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgHash, keccak256(abi.encode(proofEnvelope, proofInputs))
             );
             bytes32 coDigest = automataTee.computeCoAttestationDigest(
                 PINNED_MR_ENCLAVE, PINNED_MR_SIGNER, reportData, issuedAt, TCB_UP_TO_DATE
