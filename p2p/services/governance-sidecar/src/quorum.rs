@@ -4,7 +4,8 @@ use crate::gate::{
 };
 use crate::lease::{GateDecisionLease, HumanQuorumCertificate, LeaseError, SidecarVerifier};
 use crate::ledger::{
-    AuditEventType, AuditLedger, LedgerError, LedgerSnapshot, LedgerVerificationStatus,
+    AuditEventType, AuditLedger, LedgerError, LedgerHealthSnapshot, LedgerSnapshot,
+    LedgerVerificationStatus,
 };
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{
@@ -543,12 +544,21 @@ impl GovernanceEngine {
             .clone()
     }
 
+    pub fn ledger_verification_status_handle(&self) -> Arc<RwLock<LedgerVerificationStatus>> {
+        Arc::clone(&self.ledger_verification_status)
+    }
+
     pub fn set_ledger_verification_status(&self, status: LedgerVerificationStatus) {
         let mut guard = self
             .ledger_verification_status
             .write()
             .expect("bloqueio de escrita do LedgerVerificationStatus não deve estar envenenado");
         *guard = status;
+    }
+
+    /// Retorna um receptor `watch` somente leitura para o instantâneo de saúde do ledger.
+    pub fn ledger_health_receiver(&self) -> tokio::sync::watch::Receiver<LedgerHealthSnapshot> {
+        self.ledger().health_snapshot_receiver()
     }
 
     pub fn replay_journal(&self) -> MutexGuard<'_, GovernanceReplayJournal> {

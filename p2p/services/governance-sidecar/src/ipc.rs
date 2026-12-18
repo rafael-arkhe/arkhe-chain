@@ -1,7 +1,9 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
-use crate::ledger::{AuditLedger, AuditLedgerEntry, LedgerVerificationStatus};
+use crate::ledger::{
+    AuditLedger, AuditLedgerEntry, LedgerHealthSnapshot, LedgerVerificationStatus,
+};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
@@ -25,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 /// Maximum single IPC NDJSON frame size (4 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -128,7 +130,10 @@ pub enum IpcRequest {
         #[serde(default = "default_weight_gate_id")]
         gate_id: String,
     },
-    GetAuditLedger,
+    GetAuditLedger {
+        #[serde(default)]
+        verify_full: bool,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -191,9 +196,67 @@ pub enum IpcResponse {
     },
 }
 
+/// Metadados imutáveis do motor e receptor `watch` para responder `IpcRequest::Health` em O(1)
+/// sem adquirir o bloqueio de `GovernanceEngine`.
+#[derive(Clone)]
+struct HealthProbeContext {
+    sidecar_pubkey_hex: String,
+    validator_count: usize,
+    human_operator_count: usize,
+    human_quorum_threshold: usize,
+    ledger_health_rx: watch::Receiver<LedgerHealthSnapshot>,
+    ledger_verification_status: Arc<std::sync::RwLock<LedgerVerificationStatus>>,
+}
+
+impl HealthProbeContext {
+    fn from_engine(engine: &GovernanceEngine) -> Self {
+        Self {
+            sidecar_pubkey_hex: engine.sidecar_pubkey_hex(),
+            validator_count: engine.validator_count(),
+            human_operator_count: engine.human_operator_count(),
+            human_quorum_threshold: engine.human_quorum_threshold(),
+            ledger_health_rx: engine.ledger_health_receiver(),
+            ledger_verification_status: engine.ledger_verification_status_handle(),
+        }
+    }
+
+    fn build_health_response(&self) -> IpcResponse {
+        let snapshot = self.ledger_health_rx.borrow().clone();
+        let verified_valid = self
+            .ledger_verification_status
+            .read()
+            .expect("bloqueio de leitura do LedgerVerificationStatus não deve estar envenenado")
+            .chain_valid;
+        let chain_valid = snapshot.chain_valid && verified_valid;
+        let mut components = BTreeMap::new();
+        components.insert(
+            "audit_ledger".to_string(),
+            arkhe_health::ComponentStatus::from_ready(chain_valid),
+        );
+        IpcResponse::Health {
+            sidecar_pubkey_hex: self.sidecar_pubkey_hex.clone(),
+            validator_count: self.validator_count,
+            human_operator_count: self.human_operator_count,
+            human_quorum_threshold: self.human_quorum_threshold,
+            ledger_len: snapshot.len,
+            ledger_head_hash: snapshot.head_hash,
+            ready: chain_valid,
+            components,
+        }
+    }
+}
+
 /// Processes a single `IpcRequest` against the shared `GovernanceEngine`.
 pub async fn dispatch_request(
     engine: &Arc<RwLock<GovernanceEngine>>,
+    request: IpcRequest,
+) -> IpcResponse {
+    dispatch_request_with_health(engine, None, request).await
+}
+
+async fn dispatch_request_with_health(
+    engine: &Arc<RwLock<GovernanceEngine>>,
+    health_ctx: Option<&HealthProbeContext>,
     request: IpcRequest,
 ) -> IpcResponse {
     let start = Instant::now();
@@ -211,30 +274,15 @@ pub async fn dispatch_request(
         IpcRequest::InitWeightGate { .. } => "init_weight_gate",
         IpcRequest::EvaluateWeightProposal { .. } => "evaluate_weight_proposal",
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
-        IpcRequest::GetAuditLedger => "get_audit_ledger",
+        IpcRequest::GetAuditLedger { .. } => "get_audit_ledger",
     };
     let response = match request {
         IpcRequest::Health => {
-            let guard = engine.read().await;
-            let status = guard.ledger_verification_status();
-            let (ledger_len, ledger_head_hash) = {
-                let ledger_guard = guard.ledger();
-                (ledger_guard.len(), ledger_guard.head_hash().to_hex())
-            };
-            let mut components = BTreeMap::new();
-            components.insert(
-                "audit_ledger".to_string(),
-                arkhe_health::ComponentStatus::from_ready(status.chain_valid),
-            );
-            IpcResponse::Health {
-                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                validator_count: guard.validator_count(),
-                human_operator_count: guard.human_operator_count(),
-                human_quorum_threshold: guard.human_quorum_threshold(),
-                ledger_len,
-                ledger_head_hash,
-                ready: status.chain_valid,
-                components,
+            if let Some(ctx) = health_ctx {
+                ctx.build_health_response()
+            } else {
+                let guard = engine.read().await;
+                HealthProbeContext::from_engine(&guard).build_health_response()
             }
         }
         IpcRequest::GetPolicyManifest => {
@@ -254,14 +302,42 @@ pub async fn dispatch_request(
                 },
             }
         }
-        IpcRequest::GetAuditLedger => {
-            let guard = engine.read().await;
-            let status = guard.ledger_verification_status();
-            let ledger = guard.ledger();
-            IpcResponse::AuditLedger {
-                chain_valid: status.chain_valid,
-                head_hash: ledger.head_hash().to_hex(),
-                entries: ledger.entries().to_vec(),
+        IpcRequest::GetAuditLedger { verify_full } => {
+            let (head_hash, entries, cached_chain_valid) = {
+                let guard = engine.read().await;
+                let status = guard.ledger_verification_status();
+                let ledger = guard.ledger();
+                let snapshot = ledger.health_snapshot();
+                (
+                    snapshot.head_hash,
+                    ledger.entries().to_vec(),
+                    snapshot.chain_valid && status.chain_valid,
+                )
+            };
+            if verify_full {
+                match tokio::task::spawn_blocking(move || {
+                    let valid = AuditLedger::verify_entries(&entries).is_ok();
+                    (entries, valid)
+                })
+                .await
+                {
+                    Ok((entries, chain_valid)) => IpcResponse::AuditLedger {
+                        chain_valid,
+                        head_hash,
+                        entries,
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: format!(
+                            "Falha ao executar verificação completa do ledger em segundo plano: {err}"
+                        ),
+                    },
+                }
+            } else {
+                IpcResponse::AuditLedger {
+                    chain_valid: cached_chain_valid,
+                    head_hash,
+                    entries,
+                }
             }
         }
         mutating_request => {
@@ -456,8 +532,8 @@ fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) 
         IpcRequest::Health
         | IpcRequest::GetPolicyManifest
         | IpcRequest::GetWeightGateState { .. }
-        | IpcRequest::GetAuditLedger => {
-            unreachable!("rotas somente leitura tratadas sob RwLock::read")
+        | IpcRequest::GetAuditLedger { .. } => {
+            unreachable!("rotas somente leitura tratadas sob RwLock::read ou HealthProbeContext")
         }
     }
 }
@@ -468,6 +544,7 @@ pub struct SidecarServer {
     listener: UnixListener,
     engine: Arc<RwLock<GovernanceEngine>>,
     verify_interval: Duration,
+    health_ctx: HealthProbeContext,
 }
 
 impl SidecarServer {
@@ -483,11 +560,13 @@ impl SidecarServer {
             let _ = std::fs::remove_file(&socket_path);
         }
         let listener = UnixListener::bind(&socket_path)?;
+        let health_ctx = HealthProbeContext::from_engine(&engine);
         Ok(Self {
             socket_path,
             listener,
             engine: Arc::new(RwLock::new(engine)),
             verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
+            health_ctx,
         })
     }
 
@@ -524,6 +603,7 @@ impl SidecarServer {
             listener,
             engine,
             verify_interval,
+            health_ctx,
         } = self;
         tokio::pin!(shutdown);
 
@@ -540,8 +620,9 @@ impl SidecarServer {
                     match accepted {
                         Ok((stream, _)) => {
                             let engine = Arc::clone(&engine);
+                            let health_ctx = health_ctx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_connection(stream, engine).await;
+                                let _ = handle_connection(stream, engine, health_ctx).await;
                             });
                         }
                         Err(err) => break Err(err),
@@ -638,6 +719,7 @@ fn spawn_ledger_verifier(
 async fn handle_connection(
     stream: UnixStream,
     engine: Arc<RwLock<GovernanceEngine>>,
+    health_ctx: HealthProbeContext,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -690,7 +772,7 @@ async fn handle_connection(
                         ),
                     }
                 } else {
-                    dispatch_request(&engine, req).await
+                    dispatch_request_with_health(&engine, Some(&health_ctx), req).await
                 }
             }
             Err(err) => IpcResponse::Error {

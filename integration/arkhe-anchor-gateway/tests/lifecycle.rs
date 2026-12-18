@@ -72,6 +72,8 @@ async fn anchor_gateway_readyz_reflects_rpc_and_witness_quorum_and_drains_cleanl
         GatewayAuth {
             bearer_tokens: vec!["test-token".into()],
             allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
         },
     );
 
