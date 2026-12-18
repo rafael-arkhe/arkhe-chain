@@ -24,6 +24,7 @@ from arkhe_runtime.lifelong import LifelongProjector, measure_trunk_transfer
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import cognitive_anchor
 from arkhe_runtime.social import TheoryOfMind
+from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -41,7 +42,11 @@ CRITICAL = {
 
 class CycleTests(unittest.TestCase):
     def _make_cycle(self) -> AgenticCognitiveCycle:
-        return AgenticCognitiveCycle(body=SimulatedBody())
+        return AgenticCognitiveCycle(
+            body=SimulatedBody(),
+            action_gate_client=LocalActionGateClient(),
+            strict_onchain_finality=False,
+        )
 
     def test_cycle_latent_is_a_two_channel_bottleneck(self):
         cycle = self._make_cycle()

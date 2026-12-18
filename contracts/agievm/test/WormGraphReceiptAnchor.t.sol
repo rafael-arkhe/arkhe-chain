@@ -7,7 +7,7 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 interface Vm {
@@ -83,6 +83,7 @@ contract WormGraphReceiptAnchorTest {
         mockModel = new MockChatModel("mock-chatevm-stage1", DEFAULT_REPLY, keccak256("salt-stage1"));
         registry.setModel(MODEL_ID, address(mockModel));
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         anchor = new WormGraphReceiptAnchor(address(0));
         anchor.setActionGate(address(gate));
         gate.setReceiptAnchor(anchor);
