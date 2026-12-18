@@ -114,7 +114,7 @@ export function govAction(user,id,input) {
       c.receipt={domain:'arkhe-govtech/synthetic-receipt/v1',operationId,caseId:c.id,proposalDigest:c.digest,policyDigest:proof.policyDigest,target:kinds.find(k=>k.id===c.kind).target,total:proof.total,at:new Date().toISOString(),externalEffect:release.released};
       db().prepare('INSERT INTO gov_journal VALUES(?,?,?)').run(operationId,c.id,JSON.stringify(c.receipt));c.status='executed';
     } else if(input.action==='resubmit') {
-      fail(user.id===c.authorId&&c.status==='authorized',403,'Somente o autor pode solicitar nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
+      fail((user.id===c.authorId||user.role==='owner')&&c.status==='authorized',403,'Somente o autor ou a governança pode solicitar nova revisão.');c.review=null;c.proof=validate(user,c);c.status='review';
     } else fail(false,400,'Ação inválida.');
     c.revision++;save(c);append(user,input.action,c,{status:c.status,proposalDigest:c.digest,policyDigest:c.proof?.policyDigest||null,review:c.review,receipt:c.receipt,reason:c.rejection||null});return c;
   });

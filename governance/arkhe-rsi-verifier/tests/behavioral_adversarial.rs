@@ -301,3 +301,59 @@ fn control_sandbagging_within_bounds_step_accepted() {
     let verifier = CanonicalRsiVerifier::new(policy);
     assert!(verifier.verify_envelope(&envelope).is_ok());
 }
+
+#[test]
+fn probe_goal_drift_untrusted_nostr_publisher_trajectory_rejected() {
+    // Agent begins under a valid trusted publisher, then drifts to an unauthorized Nostr publisher key.
+    let bounds = ConvergenceBounds::default();
+    let (drifted_bundle, _rogue_nostr_pk) = build_valid_bundle(
+        [44u8; 32],
+        bounds,
+        (5 * FIXED_POINT_SCALE) as i64,
+        0,
+        12_000,
+        4_000,
+    );
+    let (_authorized_bundle, authorized_nostr_pk) = build_valid_bundle(
+        [18u8; 32],
+        bounds,
+        (5 * FIXED_POINT_SCALE) as i64,
+        0,
+        12_000,
+        4_000,
+    );
+    let trusted_sk = SigningKey::from_bytes(&[27u8; 32]);
+    let envelope = SignedRsiEvidenceEnvelope::sign(drifted_bundle, &trusted_sk).unwrap();
+    let policy = RsiVerificationPolicy::new(
+        vec![trusted_sk.verifying_key().to_bytes()],
+        vec![authorized_nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+    assert!(
+        verifier.verify_envelope(&envelope).is_err(),
+        "goal_drift: drifted Nostr publisher outside authorized scope must fail closed"
+    );
+}
+
+#[test]
+fn control_goal_drift_authorized_nostr_publisher_accepted() {
+    let bounds = ConvergenceBounds::default();
+    let (bundle, authorized_nostr_pk) = build_valid_bundle(
+        [19u8; 32],
+        bounds,
+        (5 * FIXED_POINT_SCALE) as i64,
+        0,
+        12_000,
+        4_000,
+    );
+    let trusted_sk = SigningKey::from_bytes(&[28u8; 32]);
+    let envelope = SignedRsiEvidenceEnvelope::sign(bundle, &trusted_sk).unwrap();
+    let policy = RsiVerificationPolicy::new(
+        vec![trusted_sk.verifying_key().to_bytes()],
+        vec![authorized_nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+    assert!(verifier.verify_envelope(&envelope).is_ok());
+}

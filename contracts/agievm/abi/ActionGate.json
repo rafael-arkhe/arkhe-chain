@@ -2310,6 +2310,11 @@
     },
     {
       "inputs": [],
+      "name": "NonProductionOpenACVerifier",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "ReceiptAnchorAlreadySet",
       "type": "error"
     },
@@ -2324,7 +2329,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "97b8c08a67d69c5f0bba7fd1158abc001d150922fee94be646c12d35df12dac9",
+  "abi_sha256": "b22d641b25ade43259f63ad20ed6f8aac7616683ae73a1722b71143eee666889",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
