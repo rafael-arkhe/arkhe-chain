@@ -117,7 +117,10 @@ export function EnterpriseOnboarding() {
             <button
               type="button"
               className="ent-button"
-              onClick={() => setPreviewOnlyAccepted(true)}
+              onClick={() => {
+                setPreviewOnlyAccepted(true);
+                requestAnimationFrame(() => heading.current?.focus());
+              }}
             >
               Continuar em modo de pré-visualização
               <ArrowRight size={16} />

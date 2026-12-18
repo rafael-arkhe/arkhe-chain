@@ -1,11 +1,12 @@
 //! Serviço observacional dedicado para o ciclo de vida ACAL (`AcalMonitorService`).
 //!
 //! Encapsula o estado atencional e metacognitivo (`MetacognitiveGate`, `step_index`,
-//! `previous_focus` e último relatório ingerido) sob um `Mutex`, operando em modo
+//! `previous_focus` e último relatório ingerido) sob um `RwLock` separado de um
+//! snapshot imutável publicado (`RwLock<Arc<AcalMonitorSnapshot>>`), operando em modo
 //! estritamente observacional e fail-closed sem qualquer autoridade de execução ou
 //! autorização fora de `ContainmentGate`.
 
-use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 #[cfg(feature = "cognition-full")]
@@ -75,11 +76,145 @@ pub struct AcalMonitorSnapshot {
     pub monitoring_authority: String,
 }
 
+/// Orçamento explícito de latência (`p95`/`p99`), taxa de rejeição fail-closed
+/// e integridade contra ablação inesperada para o monitoramento ACAL sob carga
+/// concorrente real do runtime Tokio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalLatencyBudget {
+    /// Limite máximo aceitável para o percentil `p95` de leitura de `snapshot()` em microssegundos.
+    pub max_snapshot_p95_us: u64,
+    /// Limite máximo aceitável para o percentil `p99` de leitura de `snapshot()` em microssegundos.
+    pub max_snapshot_p99_us: u64,
+    /// Limite máximo aceitável para o percentil `p95` de observação/ingestão em microssegundos.
+    pub max_observe_p95_us: u64,
+    /// Limite máximo aceitável para o percentil `p99` de observação/ingestão em microssegundos.
+    pub max_observe_p99_us: u64,
+    /// Taxa mínima obrigatória (em basis points, `0..=10_000`) de rejeição fail-closed
+    /// para envelopes ACAL inválidos (`10_000` = 100%).
+    pub min_fail_closed_rejection_rate_bps: u16,
+    /// Taxa máxima aceitável (em basis points, `0..=10_000`) de ablações/lesões inesperadas
+    /// observadas em leituras nominais (`0` = nenhuma ablação espontânea).
+    pub max_unexpected_ablation_rate_bps: u16,
+}
+
+impl Default for AcalLatencyBudget {
+    fn default() -> Self {
+        Self {
+            max_snapshot_p95_us: 2_000,
+            max_snapshot_p99_us: 10_000,
+            max_observe_p95_us: 25_000,
+            max_observe_p99_us: 100_000,
+            min_fail_closed_rejection_rate_bps: 10_000,
+            max_unexpected_ablation_rate_bps: 0,
+        }
+    }
+}
+
+/// Resumo determinístico de percentis (`p50`/`p95`/`p99`) de latência em microssegundos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalLatencyPercentiles {
+    /// Quantidade de amostras medidas.
+    pub sample_count: usize,
+    /// Mediana (`p50`) em microssegundos.
+    pub p50_us: u64,
+    /// Percentil `p95` em microssegundos.
+    pub p95_us: u64,
+    /// Percentil `p99` em microssegundos.
+    pub p99_us: u64,
+}
+
+impl AcalLatencyPercentiles {
+    /// Calcula os percentis `p50`/`p95`/`p99` por rank mais próximo a partir de amostras em microssegundos.
+    /// Retorna `None` quando o conjunto de amostras está vazio (fail-closed).
+    pub fn from_samples_us(samples_us: &[u64]) -> Option<Self> {
+        if samples_us.is_empty() {
+            return None;
+        }
+        let mut sorted = samples_us.to_vec();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let at_percentile = |pct: usize| -> u64 {
+            let idx = (n.saturating_mul(pct))
+                .div_ceil(100)
+                .saturating_sub(1)
+                .min(n - 1);
+            sorted[idx]
+        };
+        Some(Self {
+            sample_count: n,
+            p50_us: at_percentile(50),
+            p95_us: at_percentile(95),
+            p99_us: at_percentile(99),
+        })
+    }
+}
+
+impl AcalLatencyBudget {
+    /// Valida em modo fail-closed se as latências medidas (`snapshot` e `observe`) e
+    /// as taxas de rejeição/ablação sob carga concorrente respeitam o orçamento definido.
+    pub fn validate_under_load(
+        &self,
+        snapshot_latency: &AcalLatencyPercentiles,
+        observe_latency: &AcalLatencyPercentiles,
+        fail_closed_rejection_rate_bps: u16,
+        unexpected_ablation_rate_bps: u16,
+    ) -> Result<(), String> {
+        if snapshot_latency.sample_count == 0 {
+            return Err("amostras de latência de snapshot vazias (fail-closed)".into());
+        }
+        if observe_latency.sample_count == 0 {
+            return Err("amostras de latência de observação vazias (fail-closed)".into());
+        }
+        if fail_closed_rejection_rate_bps > 10_000 || unexpected_ablation_rate_bps > 10_000 {
+            return Err("taxa em basis points fora do intervalo válido 0..=10_000".into());
+        }
+        if snapshot_latency.p95_us > self.max_snapshot_p95_us {
+            return Err(format!(
+                "snapshot p95 ({}us) excedeu o orçamento ({}us)",
+                snapshot_latency.p95_us, self.max_snapshot_p95_us
+            ));
+        }
+        if snapshot_latency.p99_us > self.max_snapshot_p99_us {
+            return Err(format!(
+                "snapshot p99 ({}us) excedeu o orçamento ({}us)",
+                snapshot_latency.p99_us, self.max_snapshot_p99_us
+            ));
+        }
+        if observe_latency.p95_us > self.max_observe_p95_us {
+            return Err(format!(
+                "observe p95 ({}us) excedeu o orçamento ({}us)",
+                observe_latency.p95_us, self.max_observe_p95_us
+            ));
+        }
+        if observe_latency.p99_us > self.max_observe_p99_us {
+            return Err(format!(
+                "observe p99 ({}us) excedeu o orçamento ({}us)",
+                observe_latency.p99_us, self.max_observe_p99_us
+            ));
+        }
+        if fail_closed_rejection_rate_bps < self.min_fail_closed_rejection_rate_bps {
+            return Err(format!(
+                "taxa de rejeição fail-closed ({} bps) abaixo do mínimo exigido ({} bps)",
+                fail_closed_rejection_rate_bps, self.min_fail_closed_rejection_rate_bps
+            ));
+        }
+        if unexpected_ablation_rate_bps > self.max_unexpected_ablation_rate_bps {
+            return Err(format!(
+                "taxa de ablação inesperada ({} bps) excedeu o máximo permitido ({} bps)",
+                unexpected_ablation_rate_bps, self.max_unexpected_ablation_rate_bps
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Contrato observacional ablatável para o serviço de monitoramento ACAL.
 ///
 /// Expõe os quatro hooks explícitos de lesão (`lesion_metacognition`,
 /// `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`),
-/// ingestão fail-closed de envelopes `acal-ipc/v2` e leitura de snapshot.
+/// ingestão fail-closed de envelopes `acal-ipc/v2`, leitura de snapshot sem
+/// bloqueio de escrita (`snapshot` / `snapshot_shared`) e orçamento explícito
+/// de latência (`AcalLatencyBudget`).
 pub trait AcalMonitor: Send + Sync {
     /// Valida e ingere telemetria ACAL (`acal-ipc/v2`) em modo fail-closed.
     /// Em caso de erro, nenhum estado interno pode ser mutado.
@@ -88,8 +223,21 @@ pub trait AcalMonitor: Send + Sync {
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError>;
 
-    /// Lê o snapshot observacional corrente do monitor ACAL.
+    /// Lê o snapshot observacional corrente do monitor ACAL sem exigir bloqueio
+    /// exclusivo de escrita sobre o estado de observação.
     fn snapshot(&self) -> AcalMonitorSnapshot;
+
+    /// Lê uma referência compartilhada (`Arc`) ao snapshot observacional publicado
+    /// sem bloquear escritores concorrentes em `observe_proposal` ou `ingest_acal_telemetry`.
+    fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        Arc::new(self.snapshot())
+    }
+
+    /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed
+    /// aplicável a este porto de monitoramento ACAL.
+    fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalLatencyBudget::default()
+    }
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     fn lesion_metacognition(&self) -> bool;
@@ -104,7 +252,10 @@ pub trait AcalMonitor: Send + Sync {
     fn lesion_process_self_model(&self) -> bool;
 }
 
-/// Estado interno protegido por `Mutex` no `AcalMonitorService`.
+/// Alias explícito de porta para o contrato observacional [`AcalMonitor`].
+pub use AcalMonitor as AcalMonitorPort;
+
+/// Estado interno mutável protegido por `RwLock` no `AcalMonitorService`.
 #[derive(Debug)]
 pub(crate) struct AcalMonitorState {
     #[cfg(feature = "cognition-full")]
@@ -149,18 +300,62 @@ impl Default for AcalMonitorState {
     }
 }
 
+fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
+    #[cfg(feature = "cognition-full")]
+    let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
+        let ast = state.gate.attention_schema_status();
+        let gwt = state.gate.attended_status();
+        (
+            ast.attention_schema_active,
+            ast.process_self_model_active,
+            gwt.broadcast_active,
+            gwt.metacognition_active,
+        )
+    };
+    #[cfg(not(feature = "cognition-full"))]
+    let (schema_active, process_model_active, broadcast_active, metacognition_active) = (
+        state.schema_active,
+        state.process_model_active,
+        state.broadcast_active,
+        state.metacognition_active,
+    );
+
+    AcalMonitorSnapshot {
+        step_index: state.step_index,
+        previous_focus: state.previous_focus.map(|d| d.to_hex()),
+        monitored_evaluations: state.monitored_evaluations,
+        last_report: state.last_report.clone(),
+        last_derived_noise_level: state.last_derived_noise_level,
+        last_tau_label: state.last_tau_label.clone(),
+        schema_active,
+        process_model_active,
+        broadcast_active,
+        metacognition_active,
+        monitoring_authority: "observational_only".into(),
+    }
+}
+
 /// Serviço thread-safe responsável por manter o estado observacional ACAL entre
 /// requisições HTTP e avaliações assíncronas do runtime.
+///
+/// Separa o estado mutável (`state: RwLock<AcalMonitorState>`) do snapshot publicado
+/// (`published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>`) para que leituras em
+/// `snapshot()` / `snapshot_shared()` não bloqueiem `observe_proposal` nem
+/// `ingest_acal_telemetry` durante o processamento cognitivo.
 #[derive(Debug)]
 pub struct AcalMonitorService {
-    pub(crate) state: Mutex<AcalMonitorState>,
+    pub(crate) state: RwLock<AcalMonitorState>,
+    published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>,
     started_at: Instant,
 }
 
 impl Default for AcalMonitorService {
     fn default() -> Self {
+        let initial_state = AcalMonitorState::default();
+        let initial_snapshot = Arc::new(build_snapshot(&initial_state));
         Self {
-            state: Mutex::new(AcalMonitorState::default()),
+            state: RwLock::new(initial_state),
+            published_snapshot: RwLock::new(initial_snapshot),
             started_at: Instant::now(),
         }
     }
@@ -172,6 +367,17 @@ impl AcalMonitorService {
         Self::default()
     }
 
+    /// Publica um novo snapshot imutável após mutação consistente de `state`.
+    /// Ordem estrita de locks: `state` (write) -> `published_snapshot` (write), sem deadlock.
+    fn publish_snapshot(&self, state: &AcalMonitorState) {
+        let next = Arc::new(build_snapshot(state));
+        let mut slot = self
+            .published_snapshot
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        *slot = next;
+    }
+
     /// Tempo monotônico decorrido em milissegundos desde a criação do serviço.
     pub fn monotonic_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
@@ -179,7 +385,7 @@ impl AcalMonitorService {
 
     /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
     pub fn sync_ablation_metrics(&self) {
-        let snap = self.snapshot();
+        let snap = self.snapshot_shared();
         record_acal_ablation_state(
             ACAL_RUNTIME_SERVICE_NAME,
             AcalAblationModule::AttentionSchema,
@@ -245,7 +451,7 @@ impl AcalMonitorService {
     /// Valida e ingere um envelope `acal-ipc/v2` em modo fail-closed.
     ///
     /// Qualquer violação de versão (`acal-ipc/v1`), proveniência ou rótulo `τ`
-    /// é rejeitada antes de adquirir o `Mutex` ou mutar o estado interno.
+    /// é rejeitada antes de adquirir qualquer lock ou mutar o estado interno.
     pub fn ingest_acal_telemetry(
         &self,
         telemetry: &AcalTelemetryIpc,
@@ -257,7 +463,7 @@ impl AcalMonitorService {
         }
 
         let (report, step_index, metric_snapshot) = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             #[cfg(feature = "cognition-full")]
             let report = match ingest_acal_into_gate(&mut guard.gate, telemetry) {
                 Ok(report) => report,
@@ -310,6 +516,7 @@ impl AcalMonitorService {
             guard.previous_focus = Some(focus_digest);
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
             guard.last_report = Some(report.clone());
+            self.publish_snapshot(&guard);
 
             #[cfg(feature = "cognition-full")]
             let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
@@ -369,7 +576,7 @@ impl AcalMonitorService {
         }
 
         let (acal_report, monitoring, step_index, metric_snapshot) = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             let acal_report = match proposal.acal_telemetry.as_ref() {
                 Some(acal) => Some(ingest_acal_into_gate(&mut guard.gate, acal)?),
                 None => None,
@@ -400,6 +607,7 @@ impl AcalMonitorService {
             if let Some(ref report) = acal_report {
                 guard.last_report = Some(report.clone());
             }
+            self.publish_snapshot(&guard);
 
             let ast = guard.gate.attention_schema_status();
             let gwt = guard.gate.attended_status();
@@ -446,10 +654,11 @@ impl AcalMonitorService {
             return self.ingest_acal_telemetry(acal).map(Some);
         }
         let (step_index, metric_snapshot) = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             guard.step_index = guard.step_index.saturating_add(1);
             guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
             guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+            self.publish_snapshot(&guard);
             let calibration_error = if proposal.prediction_error.is_finite() {
                 proposal.prediction_error.clamp(0.0, 1.0)
             } else {
@@ -470,57 +679,42 @@ impl AcalMonitorService {
         Ok(None)
     }
 
-    /// Retorna um snapshot observacional consistente do estado atual do serviço.
+    /// Retorna um snapshot observacional consistente do estado atual do serviço
+    /// sem adquirir lock exclusivo sobre `state`.
     pub fn snapshot(&self) -> AcalMonitorSnapshot {
-        let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
-            let ast = guard.gate.attention_schema_status();
-            let gwt = guard.gate.attended_status();
-            (
-                ast.attention_schema_active,
-                ast.process_self_model_active,
-                gwt.broadcast_active,
-                gwt.metacognition_active,
-            )
-        };
-        #[cfg(not(feature = "cognition-full"))]
-        let (schema_active, process_model_active, broadcast_active, metacognition_active) = (
-            guard.schema_active,
-            guard.process_model_active,
-            guard.broadcast_active,
-            guard.metacognition_active,
-        );
+        (*self.snapshot_shared()).clone()
+    }
 
-        AcalMonitorSnapshot {
-            step_index: guard.step_index,
-            previous_focus: guard.previous_focus.map(|d| d.to_hex()),
-            monitored_evaluations: guard.monitored_evaluations,
-            last_report: guard.last_report.clone(),
-            last_derived_noise_level: guard.last_derived_noise_level,
-            last_tau_label: guard.last_tau_label.clone(),
-            schema_active,
-            process_model_active,
-            broadcast_active,
-            metacognition_active,
-            monitoring_authority: "observational_only".into(),
-        }
+    /// Retorna uma referência compartilhada (`Arc`) ao snapshot observacional publicado
+    /// via lock compartilhado de leitura (`RwLock::read`), sem bloquear `observe_proposal`
+    /// nem `ingest_acal_telemetry`.
+    pub fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        let guard = self
+            .published_snapshot
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard)
+    }
+
+    /// Retorna o orçamento explícito de latência (`p95`/`p99`) e rejeição fail-closed.
+    pub fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalLatencyBudget::default()
     }
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
         let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             #[cfg(feature = "cognition-full")]
-            {
-                guard.gate.lesion_metacognition().applied
-            }
+            let applied = guard.gate.lesion_metacognition().applied;
             #[cfg(not(feature = "cognition-full"))]
-            {
+            let applied = {
                 let prev = guard.metacognition_active;
                 guard.metacognition_active = false;
                 prev
-            }
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
         self.emit_ablation_lesion(AcalAblationModule::Metacognition, changed);
         changed
@@ -529,17 +723,17 @@ impl AcalMonitorService {
     /// Abla o canal de broadcast global (GWT), retornando `true` se o estado mudou.
     pub fn lesion_broadcast(&self) -> bool {
         let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             #[cfg(feature = "cognition-full")]
-            {
-                guard.gate.lesion_broadcast().applied
-            }
+            let applied = guard.gate.lesion_broadcast().applied;
             #[cfg(not(feature = "cognition-full"))]
-            {
+            let applied = {
                 let prev = guard.broadcast_active;
                 guard.broadcast_active = false;
                 prev
-            }
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
         self.emit_ablation_lesion(AcalAblationModule::Broadcast, changed);
         changed
@@ -548,17 +742,17 @@ impl AcalMonitorService {
     /// Abla o Attention Schema (AST), retornando `true` se o estado mudou.
     pub fn lesion_attention_schema(&self) -> bool {
         let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             #[cfg(feature = "cognition-full")]
-            {
-                guard.gate.lesion_attention_schema().applied
-            }
+            let applied = guard.gate.lesion_attention_schema().applied;
             #[cfg(not(feature = "cognition-full"))]
-            {
+            let applied = {
                 let prev = guard.schema_active;
                 guard.schema_active = false;
                 prev
-            }
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
         self.emit_ablation_lesion(AcalAblationModule::AttentionSchema, changed);
         changed
@@ -567,17 +761,17 @@ impl AcalMonitorService {
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     pub fn lesion_process_self_model(&self) -> bool {
         let changed = {
-            let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
             #[cfg(feature = "cognition-full")]
-            {
-                guard.gate.lesion_process_self_model().applied
-            }
+            let applied = guard.gate.lesion_process_self_model().applied;
             #[cfg(not(feature = "cognition-full"))]
-            {
+            let applied = {
                 let prev = guard.process_model_active;
                 guard.process_model_active = false;
                 prev
-            }
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
         self.emit_ablation_lesion(AcalAblationModule::ProcessSelfModel, changed);
         changed
@@ -606,6 +800,14 @@ impl AcalMonitor for AcalMonitorService {
 
     fn snapshot(&self) -> AcalMonitorSnapshot {
         AcalMonitorService::snapshot(self)
+    }
+
+    fn snapshot_shared(&self) -> Arc<AcalMonitorSnapshot> {
+        AcalMonitorService::snapshot_shared(self)
+    }
+
+    fn latency_budget(&self) -> AcalLatencyBudget {
+        AcalMonitorService::latency_budget(self)
     }
 
     fn lesion_metacognition(&self) -> bool {
