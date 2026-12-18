@@ -175,6 +175,7 @@ impl PersistedCorrelatedAuditLine {
             signer_public_key: hex::decode(&self.signer_public_key_hex)
                 .map_err(|e| e.to_string())?,
             signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+            acal_attestation: None,
         })
     }
 }

@@ -2819,6 +2819,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         canonical_digest: Vec::new(),
         signer_public_key: Vec::new(),
         signature: Vec::new(),
+        acal_attestation: None,
     };
     sign_coherence_report(&mut report, &gateway_key);
 

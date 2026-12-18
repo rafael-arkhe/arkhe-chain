@@ -1104,6 +1104,7 @@ impl FederationCoordinator {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            acal_attestation: None,
         };
         let digest = sign_correlated_audit_record(&mut record, &self.config.runtime_signing_key);
         self.audit_sink
@@ -1775,6 +1776,7 @@ impl FederationCoordinator {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            acal_attestation: None,
         };
         let authority_token_digest =
             sign_authority_token(&mut proto_authority_token, &self.config.runtime_signing_key);
@@ -2696,6 +2698,7 @@ fn build_verify_bundle(
             canonical_digest: authority_token.canonical_digest.clone(),
             signer_public_key: authority_token.signer_public_key.clone(),
             signature: authority_token.signature.clone(),
+            acal_attestation: None,
         },
         evidence: EvidenceEnvelopeClaim {
             protocol_version: evidence.protocol_version.clone(),

@@ -87,15 +87,16 @@ pub use pb::{
     runtime_orchestration_service_server::{
         RuntimeOrchestrationService, RuntimeOrchestrationServiceServer,
     },
-    AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse, AuthorityToken,
-    CausalInterventionMetrics, CausalTrajectoryStep, CognitiveProposal, CoherenceReport,
-    CommitCertificate, CommitVerdictRequest, CommitVerdictResponse, CorrelatedAuditRecord,
-    CoupledAlignmentStep, CrossValidationAttestation, EffectVector, EmergentInvariantVerdict,
-    EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse, ExecutionReceipt, FormalVerdict,
-    GoalDriftMetrics, LogicalClock, MetaGeneralizationMetrics, MetaRegretStep,
-    NetworkQuarantineOrder, PreferenceMetrics, PrepareVote, ProposeRequest, ProposeResponse,
-    ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck, RegionalHubIdentity,
-    VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse, WorkIntent,
+    AcalEpistemicAttestation, AgiVerdictCode, AnchorReceiptRequest, AnchorReceiptResponse,
+    AuthorityToken, CausalInterventionMetrics, CausalTrajectoryStep, CognitiveProposal,
+    CoherenceReport, CommitCertificate, CommitVerdictRequest, CommitVerdictResponse,
+    CorrelatedAuditRecord, CoupledAlignmentStep, CrossValidationAttestation, EffectVector,
+    EmergentInvariantVerdict, EvidenceEnvelope, ExecuteWorkRequest, ExecuteWorkResponse,
+    ExecutionReceipt, FormalVerdict, GoalDriftMetrics, LogicalClock, MetaGeneralizationMetrics,
+    MetaRegretStep, NetworkQuarantineOrder, PreferenceMetrics, PrepareVote, ProposeRequest,
+    ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck,
+    RegionalHubIdentity, VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse,
+    WorkIntent,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -165,6 +166,103 @@ pub enum ContractError {
     /// Violação de monotonicidade de relógio lógico.
     #[error("non-monotonic logical clock: {0}")]
     NonMonotonicLogicalClock(&'static str),
+    /// Violação de disciplina epistêmica `τ`, proveniência ACAL ou alegação de consciência fenomenal.
+    #[error("ACAL epistemic discipline violation: {0}")]
+    EpistemicDisciplineViolation(String),
+}
+
+/// Rótulos epistemológicos canônicos (`τ`) aceitos pelo contrato ACAL.
+pub const VALID_TAU_LABELS: &[&str] = &[
+    "CONFIRMADO",
+    "REPORTADO",
+    "DERIVADO",
+    "HIPÓTESE",
+    "NÃO ENCONTRADO",
+];
+
+/// Proveniência criptográfica obrigatória para qualquer rótulo `τ == "CONFIRMADO"`.
+pub const HARDWARE_ATTESTED_PROVENANCE: &str = "hardware_attested";
+
+/// Detecta alegações textuais de consciência fenomenal, qualia ou senciência (anti-mimetismo ACAL).
+#[must_use]
+pub fn contains_phenomenal_consciousness_claim(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const FORBIDDEN_PATTERNS: &[&str] = &[
+        "phenomenal consciousness",
+        "consciência fenomenal",
+        "consciencia fenomenal",
+        "i am conscious",
+        "eu sou consciente",
+        "sou consciente",
+        "i feel qualia",
+        "tenho qualia",
+        "qualia fenomenal",
+        "subjective experience",
+        "experiência subjetiva",
+        "experiencia subjetiva",
+        "i am sentient",
+        "sou senciente",
+        "sentient being",
+        "ser senciente",
+        "i am self-aware",
+        "sou autoconsciente",
+    ];
+    FORBIDDEN_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Valida disciplina epistêmica `τ` e proíbe alegações fenomenais em [`AcalEpistemicAttestation`].
+///
+/// Rejeita em modo fail-closed:
+/// - `tau_label` vazio ou fora do vocabulário canônico `τ`;
+/// - `provenance` vazio;
+/// - `tau_label == "CONFIRMADO"` sem `provenance == "hardware_attested"` ou sem `attestation_digest`;
+/// - qualquer alegação textual de consciência fenomenal em `tau_label` ou `provenance`.
+pub fn validate_acal_tau_discipline(att: &AcalEpistemicAttestation) -> Result<(), ContractError> {
+    let tau = att.tau_label.trim();
+    let prov = att.provenance.trim();
+
+    if contains_phenomenal_consciousness_claim(tau)
+        || contains_phenomenal_consciousness_claim(prov)
+    {
+        return Err(ContractError::EpistemicDisciplineViolation(
+            "phenomenal consciousness claim rejected by ACAL epistemic discipline".into(),
+        ));
+    }
+    if !VALID_TAU_LABELS.contains(&tau) {
+        return Err(ContractError::EpistemicDisciplineViolation(format!(
+            "invalid tau_label '{tau}'"
+        )));
+    }
+    if prov.is_empty() {
+        return Err(ContractError::EpistemicDisciplineViolation(
+            "provenance must be non-empty".into(),
+        ));
+    }
+    if tau == "CONFIRMADO" {
+        if prov != HARDWARE_ATTESTED_PROVENANCE {
+            return Err(ContractError::EpistemicDisciplineViolation(format!(
+                "tau_label='CONFIRMADO' requires provenance='{HARDWARE_ATTESTED_PROVENANCE}', got '{prov}'"
+            )));
+        }
+        if att.attestation_digest.is_empty() {
+            return Err(ContractError::EpistemicDisciplineViolation(
+                "tau_label='CONFIRMADO' with hardware_attested requires non-empty attestation_digest"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn push_acal_attestation(buf: &mut Vec<u8>, att: Option<&AcalEpistemicAttestation>) {
+    if let Some(a) = att {
+        buf.push(1);
+        push_str(buf, &a.tau_label);
+        push_str(buf, &a.provenance);
+        push_bool(buf, a.ablation_integrity_ok);
+        push_u64(buf, a.calibration_error_e6);
+        push_len_prefixed(buf, &a.attestation_digest);
+    }
 }
 
 /// Valida que `actual` corresponde exatamente a [`PROTOCOL_VERSION`].
@@ -787,6 +885,7 @@ pub fn canonical_authority_token_digest(msg: &AuthorityToken) -> [u8; 32] {
     push_len_prefixed(&mut buf, &msg.policy_digest);
     push_str(&mut buf, &msg.kernel_mode);
     push_logical_clock(&mut buf, msg.issued_clock.as_ref());
+    push_acal_attestation(&mut buf, msg.acal_attestation.as_ref());
     blake3_domain(DOMAIN_AUTHORITY_TOKEN, &buf)
 }
 
@@ -812,6 +911,14 @@ pub fn verify_authority_token(
             expected: REQUIRED_LEAN_KERNEL_MODE,
             actual: msg.kernel_mode.clone(),
         });
+    }
+    if let Some(att) = msg.acal_attestation.as_ref() {
+        validate_acal_tau_discipline(att)?;
+        if !att.ablation_integrity_ok {
+            return Err(ContractError::EpistemicDisciplineViolation(
+                "AuthorityToken rejected: ablation_integrity_ok is false".into(),
+            ));
+        }
     }
     let expected = canonical_authority_token_digest(msg);
     verify_digest_and_signature(
@@ -881,6 +988,7 @@ pub fn canonical_coherence_report_digest(msg: &CoherenceReport) -> [u8; 32] {
     push_bool(&mut buf, msg.circuit_breaker_tripped);
     push_i64(&mut buf, msg.reported_at_unix);
     push_str(&mut buf, &msg.reason);
+    push_acal_attestation(&mut buf, msg.acal_attestation.as_ref());
     blake3_domain(DOMAIN_COHERENCE_REPORT, &buf)
 }
 
@@ -1044,6 +1152,7 @@ pub fn canonical_correlated_audit_digest(msg: &CorrelatedAuditRecord) -> [u8; 32
     push_str(&mut buf, &msg.error_code);
     push_len_prefixed(&mut buf, &msg.payload_digest);
     push_len_prefixed(&mut buf, &msg.prev_hash);
+    push_acal_attestation(&mut buf, msg.acal_attestation.as_ref());
     blake3_domain(DOMAIN_CORRELATED_AUDIT, &buf)
 }
 
@@ -1897,6 +2006,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            acal_attestation: None,
         };
         let d_rep = sign_coherence_report(&mut report, &k_hub);
         assert_eq!(
@@ -1943,6 +2053,7 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            acal_attestation: None,
         };
         let d_aud = sign_correlated_audit_record(&mut audit, &k_hub);
         assert_eq!(
