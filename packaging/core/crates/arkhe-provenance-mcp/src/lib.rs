@@ -811,7 +811,7 @@ pub fn runtime_client_from_env() -> Option<arkhe_runtime_client::ArkheRuntimeCli
 /// Contrato assíncrono de despacho MCP suportando `get_acal_snapshot` via `ArkheRuntimeClient`.
 pub async fn handle_mcp_message_async(
     message: &Value,
-    _runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
+    runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
 ) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let id = message.get("id").cloned()?;
@@ -820,23 +820,79 @@ pub async fn handle_mcp_message_async(
     {
         return Some(mcp_result(
             id,
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": json!({
-                        "configured": false,
-                        "reachable": false,
-                        "tau_status": "INCONCLUSIVO",
-                        "epistemic_state": "INDETERMINADO",
-                        "error_code": "ACAL_SNAPSHOT_NOT_WIRED",
-                        "error": "get_acal_snapshot handler interface pending implementation"
-                    }).to_string()
-                }],
-                "isError": true
-            }),
+            mcp_get_acal_snapshot_call(runtime_client).await,
         ));
     }
     handle_mcp_message(message)
+}
+
+fn acal_fail_closed_tool_error(configured: bool, error_code: &str, error: String) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": json!({
+                "configured": configured,
+                "reachable": false,
+                "tau_status": "INCONCLUSIVO",
+                "epistemic_state": "INDETERMINADO",
+                "error_code": error_code,
+                "error": error
+            }).to_string()
+        }],
+        "isError": true
+    })
+}
+
+async fn mcp_get_acal_snapshot_call(
+    runtime_client: Option<&arkhe_runtime_client::ArkheRuntimeClient>,
+) -> Value {
+    let Some(client) = runtime_client else {
+        return acal_fail_closed_tool_error(
+            false,
+            "ARKHE_RUNTIME_UNCONFIGURED",
+            "ARKHE_RUNTIME_URL não configurado; snapshot ACAL indisponível (fail-closed).".into(),
+        );
+    };
+    match client.get_acal_snapshot().await {
+        Ok(snapshot) => {
+            let tau_status = snapshot
+                .last_tau_label
+                .clone()
+                .or_else(|| {
+                    snapshot
+                        .last_report
+                        .as_ref()
+                        .map(|r| r.tau_status.as_str().to_string())
+                })
+                .unwrap_or_else(|| "NÃO ENCONTRADO".to_string());
+            let payload = json!({
+                "configured": true,
+                "reachable": true,
+                "tau_status": tau_status,
+                "monitoring_authority": snapshot.monitoring_authority,
+                "snapshot": snapshot
+            });
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": payload.to_string()
+                }],
+                "isError": false
+            })
+        }
+        Err(arkhe_runtime_client::RuntimeClientError::InvalidResponse(reason)) => {
+            acal_fail_closed_tool_error(
+                true,
+                "ACAL_SNAPSHOT_INVALID_PAYLOAD",
+                format!("payload ACAL inválido do arkhe-runtime: {reason}"),
+            )
+        }
+        Err(err) => acal_fail_closed_tool_error(
+            true,
+            "ACAL_SNAPSHOT_UNAVAILABLE",
+            format!("falha ao consultar GET /v1/acal/snapshot no arkhe-runtime: {err}"),
+        ),
+    }
 }
 
 fn mcp_result(id: Value, result: Value) -> Value {
@@ -848,6 +904,13 @@ fn mcp_tool_call(message: &Value) -> Value {
         .pointer("/params/name")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if name == "get_acal_snapshot" {
+        return acal_fail_closed_tool_error(
+            false,
+            "ARKHE_RUNTIME_UNCONFIGURED",
+            "get_acal_snapshot requer execução assíncrona com ARKHE_RUNTIME_URL configurado (fail-closed).".into(),
+        );
+    }
     if name != "verify_receipt" {
         return json!({
             "content": [{ "type": "text", "text": "unknown tool" }],
@@ -882,6 +945,25 @@ pub fn serve_stdio() -> anyhow::Result<()> {
             break;
         };
         if let Some(response) = handle_mcp_message(&message) {
+            write_frame(&mut stdout, &response)?;
+        }
+    }
+    Ok(())
+}
+
+/// Executa o servidor MCP via stdio de forma assíncrona, delegando `get_acal_snapshot`
+/// para o `ArkheRuntimeClient` canônico quando configurado.
+pub async fn serve_stdio_async(
+    runtime_client: Option<arkhe_runtime_client::ArkheRuntimeClient>,
+) -> anyhow::Result<()> {
+    use std::io::BufReader;
+    let mut reader = BufReader::new(std::io::stdin().lock());
+    let mut stdout = std::io::stdout().lock();
+    loop {
+        let Some(message) = read_frame(&mut reader)? else {
+            break;
+        };
+        if let Some(response) = handle_mcp_message_async(&message, runtime_client.as_ref()).await {
             write_frame(&mut stdout, &response)?;
         }
     }

@@ -1941,12 +1941,14 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     let mut cal_provider = InMemoryCalibrationProvider::new();
     cal_provider.insert("scm-prod-cohort", cal_report, vec![report_env]);
 
+    let acal_monitor = Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new());
     let orchestrator = Arc::new(
         DeterministicCognitiveOrchestrator::new(
             nominal_gate(PolicyVerdict::Allow),
             Arc::clone(&store),
         )
-        .with_calibration_provider(Arc::new(cal_provider)),
+        .with_calibration_provider(Arc::new(cal_provider))
+        .with_acal_monitor(acal_monitor),
     );
     let token = "tok-cognition-conformance-secret";
     let app = cognition_router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
@@ -2037,6 +2039,8 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert_eq!(sim_uncal_body.predicted_value_bps, 5_000);
     assert_eq!(sim_uncal_body.confidence_bps, None);
     assert_eq!(sim_uncal_body.uncertainty_bps, None);
+    assert_eq!(sim_uncal_body.tau_label, "HIPÓTESE");
+    assert!(sim_uncal_body.acal_snapshot.is_some());
     assert_eq!(
         sim_uncal_body.calibration_status,
         HistoryStatus::InsufficientHistory

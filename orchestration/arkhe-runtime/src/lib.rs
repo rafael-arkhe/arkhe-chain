@@ -435,6 +435,7 @@ impl<R: PolicyResolver> Runtime<R> {
         store: &S,
         dispatch: Option<(&J, &X)>,
         bridge: Option<PythonCognitionBridge>,
+        acal_monitor: &crate::acal_monitor::AcalMonitorService,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
         intent: &WorkIntent,
         admitted_analysis: Option<&WorkerExecutionRecord>,
@@ -456,14 +457,13 @@ impl<R: PolicyResolver> Runtime<R> {
             let Some(bridge) = bridge else {
                 return Err(GovernedPipelineError::CognitionBridgeUnavailable);
             };
-            let monitor = crate::acal_monitor::AcalMonitorService::new();
             let evaluation = self
                 .evaluate_cognitive_proposal_async_with_monitor(
                     bridge,
                     intent.clone(),
                     telemetry,
                     policy.clone(),
-                    &monitor,
+                    acal_monitor,
                 )
                 .await?;
 
