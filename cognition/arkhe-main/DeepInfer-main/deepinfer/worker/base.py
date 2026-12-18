@@ -38,6 +38,29 @@ logger = init_logger(__name__)
 
 _PR_SET_PDEATHSIG = 1
 
+ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = frozenset(
+    {
+        "clone_and_zero_states_and_blocks_on_default_stream",
+        "execute_model_step",
+        "flush_inflight_reqs",
+        "init_cache_engine",
+        "load_model",
+        "profile_num_available_blocks",
+        "stop",
+        "warm_up_model",
+    }
+)
+
+
+def validate_worker_method(
+    method: str,
+    allowed_methods: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS,
+) -> str:
+    """Validate that a slave worker RPC method name is explicitly allowlisted."""
+    if not isinstance(method, str) or not method or method.startswith("_") or method not in allowed_methods:
+        raise ValueError(f"Disallowed worker RPC method: {method!r}")
+    return method
+
 
 def set_pdeathsig(sig: int = signal.SIGKILL) -> None:
     """Ask the kernel to send `sig` to this process when its parent dies (libc prctl)."""

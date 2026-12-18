@@ -24,6 +24,7 @@ from zmq import (  # type: ignore
 )
 
 from deepinfer import envs
+from deepinfer.distributed.mq_codec import AUTH_SCHEME
 from deepinfer.logger import init_logger
 from deepinfer.utils import get_ip, get_open_port, is_valid_ipv6_address
 
@@ -157,6 +158,22 @@ class Handle:
     buffer_handle: tuple[int, int, int, str] | None = None
     local_subscribe_port: int | None = None
     remote_subscribe_port: int | None = None
+    auth_key: bytes = field(default=b"", repr=False)
+    auth_scheme: str = AUTH_SCHEME
+
+    def __repr__(self) -> str:
+        redacted_buffer = (
+            (self.buffer_handle[0], self.buffer_handle[1], self.buffer_handle[2], "<redacted>") if self.buffer_handle is not None else None
+        )
+        return (
+            f"Handle(connect_ip={self.connect_ip!r}, "
+            f"local_reader_ranks={self.local_reader_ranks!r}, "
+            f"buffer_handle={redacted_buffer!r}, "
+            f"local_subscribe_port={self.local_subscribe_port!r}, "
+            f"remote_subscribe_port={self.remote_subscribe_port!r}, "
+            f"auth_scheme={self.auth_scheme!r}, "
+            f"auth_key=<redacted>)"
+        )
 
 
 class MessageQueue:
