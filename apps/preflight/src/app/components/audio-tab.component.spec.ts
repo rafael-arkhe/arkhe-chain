@@ -12,24 +12,22 @@ describe('AudioTabComponent', () => {
 
   const ledgerMetrics: AudioComparativeMetricsView = {
     source: 'ledger',
+    badgeLabel: 'Métricas do Ledger',
     sourceLabel: 'Fonte: Ledger',
+    methodNote: 'Valores declarados no ledger verificado.',
     reason: null,
     clapCosine: '0.8872',
     pitchContourDtw: '0.942',
     harmonicChromaCorrelation: '0.891',
     rhythmOnsetIou: '0.835',
     melodicStatus: 'calibrated_match',
-  };
-
-  const unmeasuredMetrics: AudioComparativeMetricsView = {
-    source: 'unmeasured',
-    sourceLabel: 'Não medido',
-    reason: 'Áudio local carregado em Deck A. SHA-256 divergente do ledger em Deck A (I1a).',
-    clapCosine: 'Não medido',
-    pitchContourDtw: 'Não medido',
-    harmonicChromaCorrelation: 'Não medido',
-    rhythmOnsetIou: 'Não medido',
-    melodicStatus: null,
+    cards: [
+      {id: 'clap_cosine', valueTestId: 'metric-clap-cosine', label: 'Similaridade Cosseno CLAP', value: '0.8872', detail: 'Embedding neural', tone: 'cyan'},
+      {id: 'pitch_contour_dtw', valueTestId: 'metric-pitch-contour', label: 'Contorno Melódico (Pitch DTW)', value: '0.942', detail: 'Correlação F0', tone: 'amber'},
+      {id: 'harmonic_chroma_correlation', valueTestId: 'metric-harmonic-chroma', label: 'Correlação Harmônica (Chroma)', value: '0.891', detail: '12 classes', tone: 'purple'},
+      {id: 'rhythm_onset_iou', valueTestId: 'metric-rhythm-onset', label: 'Sobreposição Rítmica (Onset IoU)', value: '0.835', detail: 'Ataques rítmicos', tone: 'emerald'},
+    ],
+    errorDetail: null,
   };
 
   beforeEach(async () => {
@@ -66,7 +64,7 @@ describe('AudioTabComponent', () => {
     expect(el.textContent).toContain('Match I1a');
     expect(el.textContent).toContain('Match I1b');
     expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe(
-      'Fonte: Ledger',
+      'Métricas do Ledger',
     );
     expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
     expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('0.8872');
@@ -114,7 +112,7 @@ describe('AudioTabComponent', () => {
     expect(restoreSpy).toHaveBeenNthCalledWith(2, 'B');
   });
 
-  it('replaces ledger scores with an explicit unmeasured banner when audioMetrics source is unmeasured', () => {
+  it('binds comparative metrics dynamically without hardcoded literals across ledger, browser_dsp, and unmeasured sources', () => {
     const fixture = TestBed.createComponent(AudioTabComponent);
     fixture.componentRef.setInput('currentlyPlaying', null);
     fixture.componentRef.setInput('audioPlayProgress', 0);
@@ -137,28 +135,63 @@ describe('AudioTabComponent', () => {
     expect(el.querySelector('[data-testid="audio-metrics-unmeasured-banner"]')).toBeNull();
     expect(announceSpy).not.toHaveBeenCalled();
 
+    const panel = el.querySelector('[data-testid="audio-comparative-metrics-panel"]')!;
+    // Fail if any of the 4 legacy hardcoded literals return
+    expect(panel.textContent).not.toContain('0.042');
+    expect(panel.textContent).not.toContain('0.912');
+    expect(panel.textContent).not.toContain('0.884');
+    expect(panel.textContent).not.toContain('1.275');
+
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Métricas do Ledger');
+    expect(panel.textContent).toContain('0.8872');
+    expect(panel.textContent).toContain('0.942');
+    expect(panel.textContent).toContain('0.891');
+    expect(panel.textContent).toContain('0.835');
+
+    // Switch to browser_dsp
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'browser_dsp',
+      badgeLabel: 'DSP Local (Navegador)',
+      methodNote: 'Aproximação PCM local calculada no Web Worker (16 kHz mono) — não equivale a embeddings neurais CLAP de servidor.',
+      cards: [
+        {id: 'rms_energy_distance', label: 'Distância de Energia RMS', value: '0.0150', detail: 'PCM local', tone: 'neutral'},
+        {id: 'zero_crossing_delta', label: 'Delta de Cruzamento por Zero', value: '0.0080', detail: 'ZCR local', tone: 'cyan'},
+        {id: 'spectral_centroid_cosine', label: 'Cosseno do Centroide Espectral', value: '0.9812', detail: 'Janela Hann', tone: 'amber'},
+        {id: 'chroma_correlation', label: 'Correlação Croma (12 bins)', value: '0.9245', detail: 'Chroma PCM local', tone: 'purple'},
+      ],
+      errorDetail: null,
+    });
+    fixture.detectChanges();
+
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('DSP Local (Navegador)');
+    expect(el.querySelector('[data-testid="audio-metrics-method-note"]')?.textContent).toContain('Aproximação PCM local');
+    expect(panel.textContent).toContain('0.0150');
+    expect(panel.textContent).toContain('0.9812');
+
+    // Switch to unmeasured error state
     fixture.componentRef.setInput('audioAComputedSha', 'deadbeef');
-    fixture.componentRef.setInput('audioMetrics', unmeasuredMetrics);
+    fixture.componentRef.setInput('audioMetrics', {
+      source: 'unmeasured',
+      badgeLabel: 'Não Medido',
+      methodNote: 'A análise DSP local PCM não pôde ser concluída.',
+      reason: 'Áudio local carregado em Deck A',
+      cards: [],
+      errorDetail: 'Falha ao decodificar áudio via Web Audio API: formato corrompido.',
+    });
     fixture.detectChanges();
 
     const banner = statusRegion?.querySelector('[data-testid="audio-metrics-unmeasured-banner"]');
+    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não Medido');
     expect(banner).toBeTruthy();
     expect(banner?.textContent).toContain('Métricas comparativas não medidas');
-    expect(banner?.textContent).toContain('Áudio local carregado em Deck A');
+    expect(el.querySelector('[data-testid="audio-metrics-unmeasured-error"]')?.textContent).toContain('formato corrompido');
     expect(announceSpy).toHaveBeenCalledWith(
       expect.stringContaining('Métricas comparativas não medidas para o áudio atual'),
       'polite',
     );
     expect(announceSpy).toHaveBeenCalledWith(
-      expect.stringContaining('Áudio local carregado em Deck A'),
+      expect.stringContaining('formato corrompido'),
       'polite',
     );
-    expect(el.querySelector('[data-testid="audio-metrics-source-badge"]')?.textContent?.trim()).toBe('Não medido');
-    expect(el.querySelector('[data-testid="metric-clap-cosine"]')?.textContent?.trim()).toBe('Não medido');
-    expect(el.querySelector('[data-testid="metric-pitch-contour"]')?.textContent?.trim()).toBe('Não medido');
-    expect(el.textContent).not.toContain('0.8872');
-    expect(el.textContent).not.toContain('0.942');
-    expect(el.textContent).not.toContain('0.042');
-    expect(el.textContent).not.toContain('0.912');
   });
 });

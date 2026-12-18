@@ -18,8 +18,9 @@ use arkhe_ethercat_bus::{
     LOWER_RING_WKC, MAX_JITTER_BUDGET_NS, UPPER_DOF_COUNT, UPPER_RING_WKC, WKC_PER_SLAVE,
 };
 use arkhe_ethercat_bus::{
-    validate_domain_station_aliases, ActuatorMap, EtherCrabHardwareConfig, EtherCrabRedundantRing,
-    EtherCrabTransportError, JointId, RedundantRingTransport, RingDomain, DEFAULT_PDU_TIMEOUT_US,
+    validate_domain_station_aliases, ActuatorMap, EtherCrabDualRing, EtherCrabDualRingConfig,
+    EtherCrabRedundantRing, EtherCrabTransportError, JointId, RedundantRingTransport, RingDomain,
+    DEFAULT_PDU_TIMEOUT_US,
 };
 #[cfg(feature = "sim-test-only")]
 use ed25519_dalek::SigningKey;
@@ -508,16 +509,18 @@ fn async_sdo_channel_reads_and_writes_coe_objects() {
 fn ethercrab_transport_implements_redundant_ring_and_fails_closed_on_missing_nic() {
     fn assert_transport<T: RedundantRingTransport + Send>() {}
     assert_transport::<EtherCrabRedundantRing>();
+    assert_transport::<EtherCrabDualRing>();
 
-    let cfg = EtherCrabHardwareConfig::default_1khz_dual_group(
+    let cfg = EtherCrabDualRingConfig::default_1khz(
         "arkhe_nonexistent_up0",
         "arkhe_nonexistent_us1",
         "arkhe_nonexistent_lp2",
         "arkhe_nonexistent_ls3",
     );
-    assert_eq!(cfg.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
-    assert_eq!(cfg.pdu_timeout_us, 400);
-    let err = EtherCrabRedundantRing::connect(cfg)
+    assert_eq!(cfg.upper.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
+    assert_eq!(cfg.lower.pdu_timeout_us, DEFAULT_PDU_TIMEOUT_US);
+    assert_eq!(cfg.upper.pdu_timeout_us, 400);
+    let err = EtherCrabDualRing::connect(cfg)
         .err()
         .expect("interface inexistente deve falhar de forma explícita");
     assert!(matches!(err, EtherCrabTransportError::InterfaceBind { .. }));

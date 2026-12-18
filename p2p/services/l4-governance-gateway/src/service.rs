@@ -1,3 +1,7 @@
+use crate::journal_actor::{
+    JournalActorError, RecordGatewayEventRequest, ReplayJournalActor, ReplayJournalHandle,
+    DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT, DEFAULT_JOURNAL_CHANNEL_CAPACITY,
+};
 use crate::keystore::GatewayKeyProvider;
 use crate::replay_store::{PersistentReplayStore, ReplayError};
 use arkhe_ann_spec::{
@@ -14,9 +18,10 @@ use k256::schnorr::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 pub const GATEWAY_CHAIN_ID: &str = "l4-governance-gateway";
 
@@ -32,6 +37,12 @@ pub enum GatewayError {
     InvalidRequest(String),
     #[error("erro interno de sincronização do gateway")]
     LockPoisoned,
+    #[error("diário de repetição sobrecarregado: {0}")]
+    JournalOverloaded(String),
+    #[error("ator do diário de repetição indisponível: {0}")]
+    JournalUnavailable(String),
+    #[error("falha interna em tarefa bloqueante do gateway: {0}")]
+    TaskJoin(String),
 }
 
 pub const WEIGHT_MANIFEST_DOMAIN: &str = "ARKHE:L4_GATEWAY:WEIGHT_ARTIFACT_MANIFEST:v1";
@@ -312,15 +323,162 @@ pub struct IngestRsiResponse {
     pub nostr_event_id: String,
 }
 
-/// Core L4 RSI verification gateway service.
+struct VerifiedIngestStage {
+    proposal: SelfImprovementProposal,
+    final_accumulator_hash: Digest32,
+    delta_bundle_digest: Digest32,
+    bundle_header_digest: Digest32,
+    nostr_event_id: Digest32,
+    derived_scope: ProposalScope,
+    manifest_digest: Digest32,
+    issued_at: u64,
+    event_id_hex: String,
+    final_acc_hex: String,
+    journal_request: RecordGatewayEventRequest,
+}
+
+fn default_cpu_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_mul(2))
+        .unwrap_or(8)
+        .clamp(4, 64)
+}
+
+fn map_journal_error(err: JournalActorError) -> GatewayError {
+    match err {
+        JournalActorError::Replay(replay_err) => GatewayError::Replay(replay_err),
+        JournalActorError::QueueFull => GatewayError::JournalOverloaded(err.to_string()),
+        JournalActorError::ActorUnavailable => GatewayError::JournalUnavailable(err.to_string()),
+    }
+}
+
+fn verify_and_build_proposal(
+    policy: &RsiVerificationPolicy,
+    req: IngestRsiRequest,
+) -> Result<VerifiedIngestStage, GatewayError> {
+    if req.proposer_id.trim().is_empty() || req.new_weights_cid.trim().is_empty() {
+        return Err(GatewayError::InvalidRequest(
+            "proposer_id e new_weights_cid são obrigatórios".to_string(),
+        ));
+    }
+
+    // 1. Verificação completa v2 NIP-01 BIP-340 + WindingAccumulator + ConvergenceBounds + metadados
+    let acc = verify_rsi_evidence_bundle_with_policy(
+        &req.bundle,
+        policy.policy_ceiling,
+        policy.max_grad_norm_fp,
+        &policy.trusted_pubkeys,
+    )?;
+
+    let final_accumulator_hash = acc.accumulator_hash();
+    let nostr_event_id = Digest32::from_hex(&req.bundle.nostr_event.id).map_err(|err| {
+        RsiEvidenceError::InvalidDigest {
+            field: "nostr_event.id",
+            reason: err.to_string(),
+        }
+    })?;
+    let parsed_content = req.bundle.nostr_event.parsed_content()?;
+    let delta_bundle_digest_hex =
+        parsed_content
+            .delta_bundle_digest
+            .as_deref()
+            .ok_or_else(|| RsiEvidenceError::InvalidDigest {
+                field: "nostr_event.content.delta_bundle_digest",
+                reason: "delta_bundle_digest ausente no conteúdo do evento Nostr".to_string(),
+            })?;
+    let delta_bundle_digest = Digest32::from_hex(delta_bundle_digest_hex).map_err(|err| {
+        RsiEvidenceError::InvalidDigest {
+            field: "nostr_event.content.delta_bundle_digest",
+            reason: err.to_string(),
+        }
+    })?;
+    let bundle_header_digest = compute_bundle_header_digest(&req.bundle)?;
+    let publisher_pubkey = req.bundle.nostr_event.pubkey.clone();
+    let created_at = req.bundle.nostr_event.created_at;
+
+    // 2. Inspeciona o manifesto de pesos e deriva deterministicamente o ProposalScope (fail-closed).
+    //    `req.scope` fornecido pelo chamador é estritamente ignorado; manifestos ausentes falham
+    //    em modo fechado para `ProposalScope::ProtectedWeights`.
+    let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
+        let manifest_digest = manifest.verify_authenticated(
+            &req.new_weights_cid,
+            &delta_bundle_digest,
+            &req.bundle.nostr_event.id,
+            &publisher_pubkey,
+            req.bundle.steps.len() as u64,
+        )?;
+        (manifest.derive_scope(), manifest_digest)
+    } else {
+        let synthetic = WeightArtifactManifest {
+            weights_cid: req.new_weights_cid.clone(),
+            target_layers: vec!["protected_weights".to_string()],
+            modifies_protected_weights: true,
+            modifies_constitution: false,
+            parameter_delta_count: req.bundle.steps.len() as u64,
+            artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
+            nostr_event_id: Some(req.bundle.nostr_event.id.clone()),
+            publisher_signature: None,
+        };
+        (
+            ProposalScope::ProtectedWeights,
+            synthetic.canonical_digest()?,
+        )
+    };
+
+    // 3. Constrói a proposta canônica vinculada ao final_accumulator_hash e ao escopo derivado.
+    let proposal = SelfImprovementProposal::new_with_scope(
+        req.proposer_id,
+        req.description,
+        req.new_weights_cid,
+        final_accumulator_hash,
+        created_at,
+        derived_scope,
+    );
+    let issued_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(created_at);
+
+    let event_id_hex = nostr_event_id.to_hex();
+    let final_acc_hex = final_accumulator_hash.to_hex();
+    let proposal_id_hex = proposal.proposal_id.to_hex();
+
+    let journal_request = RecordGatewayEventRequest {
+        event_id: event_id_hex.clone(),
+        final_accumulator_hash: final_acc_hex.clone(),
+        publisher_pubkey,
+        created_at,
+        chain_id: GATEWAY_CHAIN_ID.to_string(),
+        proposal_id: proposal_id_hex,
+        envelope_hash: None,
+        recorded_at: issued_at,
+    };
+
+    Ok(VerifiedIngestStage {
+        proposal,
+        final_accumulator_hash,
+        delta_bundle_digest,
+        bundle_header_digest,
+        nostr_event_id,
+        derived_scope,
+        manifest_digest,
+        issued_at,
+        event_id_hex,
+        final_acc_hex,
+        journal_request,
+    })
+}
+
+/// Serviço principal de verificação RSI do L4 Governance Gateway.
 ///
-/// Authenticates NIP-01 BIP-340 `kind:39000` bundles, enforces publisher allowlists,
-/// validates top-level metadata and `ConvergenceBounds`, blocks replays across restarts,
-/// and issues hybrid-signed [`RsiAdmissionCertificate`]s.
+/// Autentica pacotes NIP-01 BIP-340 `kind:39000`, impõe listas de publicadores confiáveis,
+/// valida metadados e `ConvergenceBounds`, bloqueia repetições via [`ReplayJournalActor`]
+/// em SQLite WAL e emite certificados híbridos [`RsiAdmissionCertificate`].
 pub struct L4GatewayService<K: GatewayKeyProvider> {
-    keystore: K,
-    policy: RsiVerificationPolicy,
-    replay_store: Mutex<PersistentReplayStore>,
+    keystore: Arc<K>,
+    policy: Arc<RsiVerificationPolicy>,
+    journal: ReplayJournalHandle,
+    cpu_semaphore: Arc<Semaphore>,
     verified_events: AtomicUsize,
 }
 
@@ -332,12 +490,33 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
     ) -> Result<Self, GatewayError> {
         let replay_store = PersistentReplayStore::open(replay_store_path)?;
         let verified_events = AtomicUsize::new(replay_store.verified_event_count());
+        let journal = ReplayJournalActor::spawn(
+            replay_store,
+            DEFAULT_JOURNAL_CHANNEL_CAPACITY,
+            DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT,
+        )?;
         Ok(Self {
-            keystore,
-            policy,
-            replay_store: Mutex::new(replay_store),
+            keystore: Arc::new(keystore),
+            policy: Arc::new(policy),
+            journal,
+            cpu_semaphore: Arc::new(Semaphore::new(default_cpu_concurrency())),
             verified_events,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_journal_handle_for_test(
+        keystore: K,
+        policy: RsiVerificationPolicy,
+        journal: ReplayJournalHandle,
+    ) -> Self {
+        Self {
+            keystore: Arc::new(keystore),
+            policy: Arc::new(policy),
+            journal,
+            cpu_semaphore: Arc::new(Semaphore::new(default_cpu_concurrency())),
+            verified_events: AtomicUsize::new(0),
+        }
     }
 
     pub fn gateway_id(&self) -> &str {
@@ -352,170 +531,153 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
         self.verified_events.load(Ordering::Acquire)
     }
 
-    /// Verifica a integridade SQLite WAL do `PersistentReplayStore` sem bloquear
-    /// sondas `/readyz` quando o mutex está ocupado por uma ingestão ativa, além
-    /// do estado do keystore.
+    /// Verifica de forma síncrona a prontidão do keystore e do ator do diário SQLite WAL.
     pub fn check_readiness(&self) -> Result<(), &'static str> {
-        match self.replay_store.try_lock() {
-            Ok(store) => {
-                store
-                    .health_check()
-                    .map_err(|_| "replay_store_unavailable")?;
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err("replay_store_unavailable");
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                // Lock está ativamente em uso por uma ingestão em andamento; não bloquear /readyz.
-            }
-        }
         if !self.keystore.is_ready() {
             return Err("keystore_unavailable");
         }
+        if !self.journal.is_alive() {
+            return Err("replay_store_unavailable");
+        }
+        self.journal
+            .health_check_blocking()
+            .map_err(|_| "replay_store_unavailable")?;
+        Ok(())
+    }
+
+    /// Verifica de forma assíncrona a prontidão do keystore e do ator do diário SQLite WAL
+    /// sem utilizar `std::sync::Mutex::try_lock()`.
+    pub async fn check_readiness_async(&self) -> Result<(), &'static str> {
+        if !self.keystore.is_ready() {
+            return Err("keystore_unavailable");
+        }
+        if !self.journal.is_alive() {
+            return Err("replay_store_unavailable");
+        }
+        if self.journal.is_busy_and_healthy() {
+            return Ok(());
+        }
+        self.journal
+            .health_check()
+            .await
+            .map_err(|_| "replay_store_unavailable")?;
         Ok(())
     }
 
     #[cfg(test)]
-    pub(crate) fn poison_replay_store_lock_for_test(&self) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = self.replay_store.lock().unwrap();
-            panic!("intentional lock poison for readiness test");
-        }));
+    pub(crate) fn shutdown_journal_actor_for_test(&self) {
+        self.journal.shutdown_for_test();
     }
 
-    /// Verifies a signed v2 RSI evidence bundle, persists replay watermarks, and issues a
-    /// hybrid-signed `SelfImprovementProposal` admission certificate.
+    /// Wrapper síncrono que verifica um pacote RSI v2, persiste as marcas de repetição no
+    /// ator do diário e emite um certificado híbrido de admissão.
     pub fn ingest_and_certify(
         &self,
         req: IngestRsiRequest,
     ) -> Result<IngestRsiResponse, GatewayError> {
-        if req.proposer_id.trim().is_empty() || req.new_weights_cid.trim().is_empty() {
-            return Err(GatewayError::InvalidRequest(
-                "proposer_id e new_weights_cid são obrigatórios".to_string(),
-            ));
-        }
+        let verified = verify_and_build_proposal(&self.policy, req)?;
+        let verified_count = self
+            .journal
+            .record_gateway_event_blocking(verified.journal_request)
+            .map_err(map_journal_error)?;
+        self.verified_events
+            .store(verified_count, Ordering::Release);
 
-        // 1. Full v2 NIP-01 BIP-340 + WindingAccumulator + ConvergenceBounds + metadata verification
-        let acc = verify_rsi_evidence_bundle_with_policy(
-            &req.bundle,
-            self.policy.policy_ceiling,
-            self.policy.max_grad_norm_fp,
-            &self.policy.trusted_pubkeys,
-        )?;
-
-        let final_accumulator_hash = acc.accumulator_hash();
-        let nostr_event_id = Digest32::from_hex(&req.bundle.nostr_event.id).map_err(|err| {
-            RsiEvidenceError::InvalidDigest {
-                field: "nostr_event.id",
-                reason: err.to_string(),
-            }
-        })?;
-        let parsed_content = req.bundle.nostr_event.parsed_content()?;
-        let delta_bundle_digest_hex =
-            parsed_content
-                .delta_bundle_digest
-                .as_deref()
-                .ok_or_else(|| RsiEvidenceError::InvalidDigest {
-                    field: "nostr_event.content.delta_bundle_digest",
-                    reason: "delta_bundle_digest ausente no conteúdo do evento Nostr".to_string(),
-                })?;
-        let delta_bundle_digest = Digest32::from_hex(delta_bundle_digest_hex).map_err(|err| {
-            RsiEvidenceError::InvalidDigest {
-                field: "nostr_event.content.delta_bundle_digest",
-                reason: err.to_string(),
-            }
-        })?;
-        let bundle_header_digest = compute_bundle_header_digest(&req.bundle)?;
-        let publisher_pubkey = req.bundle.nostr_event.pubkey.clone();
-        let created_at = req.bundle.nostr_event.created_at;
-
-        // 2. Inspect weight artifact manifest and deterministically derive ProposalScope.
-        //    Caller-supplied `req.scope` is strictly ignored; absent manifests fail closed
-        //    to `ProposalScope::ProtectedWeights`.
-        let (derived_scope, manifest_digest) = if let Some(manifest) = &req.artifact_manifest {
-            let manifest_digest = manifest.verify_authenticated(
-                &req.new_weights_cid,
-                &delta_bundle_digest,
-                &req.bundle.nostr_event.id,
-                &publisher_pubkey,
-                req.bundle.steps.len() as u64,
-            )?;
-            (manifest.derive_scope(), manifest_digest)
-        } else {
-            let synthetic = WeightArtifactManifest {
-                weights_cid: req.new_weights_cid.clone(),
-                target_layers: vec!["protected_weights".to_string()],
-                modifies_protected_weights: true,
-                modifies_constitution: false,
-                parameter_delta_count: req.bundle.steps.len() as u64,
-                artifact_payload_digest: Some(delta_bundle_digest.to_hex()),
-                nostr_event_id: Some(req.bundle.nostr_event.id.clone()),
-                publisher_signature: None,
-            };
-            (
-                ProposalScope::ProtectedWeights,
-                synthetic.canonical_digest()?,
-            )
-        };
-
-        // 3. Construct canonical scope-bound SelfImprovementProposal bound to final_accumulator_hash
-        let proposal = SelfImprovementProposal::new_with_scope(
-            req.proposer_id,
-            req.description,
-            req.new_weights_cid,
-            final_accumulator_hash,
-            created_at,
-            derived_scope,
-        );
-        let issued_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(created_at);
-
-        // 3. Transactional SQLite WAL replay protection (event_id, final_accumulator_hash,
-        //    UNIQUE(chain_id, proposal_id), monotonic created_at)
-        let event_id_hex = nostr_event_id.to_hex();
-        let final_acc_hex = final_accumulator_hash.to_hex();
-        let proposal_id_hex = proposal.proposal_id.to_hex();
-        {
-            let mut store = self
-                .replay_store
-                .lock()
-                .map_err(|_| GatewayError::LockPoisoned)?;
-            store.check_and_record_gateway_event(
-                &event_id_hex,
-                &final_acc_hex,
-                &publisher_pubkey,
-                created_at,
-                GATEWAY_CHAIN_ID,
-                &proposal_id_hex,
-                None,
-                issued_at,
-            )?;
-            self.verified_events
-                .store(store.verified_event_count(), Ordering::Release);
-        }
-
-        // 4. Issue domain-separated DistributedHybridSignature admission certificate
         let certificate = self.keystore.issue_certificate(
-            proposal.proposal_id,
-            final_accumulator_hash,
-            delta_bundle_digest,
-            nostr_event_id,
-            derived_scope,
-            manifest_digest,
-            issued_at,
+            verified.proposal.proposal_id,
+            verified.final_accumulator_hash,
+            verified.delta_bundle_digest,
+            verified.nostr_event_id,
+            verified.derived_scope,
+            verified.manifest_digest,
+            verified.issued_at,
         )?;
 
         Ok(IngestRsiResponse {
-            proposal,
+            proposal: verified.proposal,
             certificate,
-            certified_scope: derived_scope,
-            manifest_digest: manifest_digest.to_hex(),
-            final_accumulator_hash: final_acc_hex,
-            delta_bundle_digest: delta_bundle_digest.to_hex(),
-            bundle_header_digest: bundle_header_digest.to_hex(),
-            nostr_event_id: event_id_hex,
+            certified_scope: verified.derived_scope,
+            manifest_digest: verified.manifest_digest.to_hex(),
+            final_accumulator_hash: verified.final_acc_hex,
+            delta_bundle_digest: verified.delta_bundle_digest.to_hex(),
+            bundle_header_digest: verified.bundle_header_digest.to_hex(),
+            nostr_event_id: verified.event_id_hex,
+        })
+    }
+
+    /// Executa a ingestão e certificação RSI em três estágios assíncronos sem bloquear
+    /// as threads de trabalho do runtime Tokio:
+    /// 1. Verificação e construção de proposta em `spawn_blocking` sob semáforo de CPU.
+    /// 2. Persistência atômica de repetição via [`ReplayJournalActor`] sem reter threads bloqueantes.
+    /// 3. Assinatura híbrida ML-DSA-65 + Ed25519 em `spawn_blocking` sob semáforo de CPU.
+    pub async fn ingest_and_certify_async(
+        &self,
+        req: IngestRsiRequest,
+    ) -> Result<IngestRsiResponse, GatewayError>
+    where
+        K: 'static,
+    {
+        // Estágio 1: validação, verificação de evidência e derivação de escopo em spawn_blocking.
+        let verified = {
+            let _permit = self
+                .cpu_semaphore
+                .acquire()
+                .await
+                .map_err(|_| GatewayError::TaskJoin("semáforo de CPU encerrado".to_string()))?;
+            let policy = Arc::clone(&self.policy);
+            tokio::task::spawn_blocking(move || verify_and_build_proposal(&policy, req))
+                .await
+                .map_err(|e| GatewayError::TaskJoin(e.to_string()))??
+        };
+
+        // Estágio 2: commit transacional no ator escritor único sem reter thread do pool bloqueante.
+        let verified_count = self
+            .journal
+            .record_gateway_event(verified.journal_request)
+            .await
+            .map_err(map_journal_error)?;
+        self.verified_events
+            .store(verified_count, Ordering::Release);
+
+        // Estágio 3: assinatura ML-DSA-65 + Ed25519 em paralelo via spawn_blocking.
+        let certificate = {
+            let _permit = self
+                .cpu_semaphore
+                .acquire()
+                .await
+                .map_err(|_| GatewayError::TaskJoin("semáforo de CPU encerrado".to_string()))?;
+            let keystore = Arc::clone(&self.keystore);
+            let proposal_id = verified.proposal.proposal_id;
+            let final_accumulator_hash = verified.final_accumulator_hash;
+            let delta_bundle_digest = verified.delta_bundle_digest;
+            let nostr_event_id = verified.nostr_event_id;
+            let derived_scope = verified.derived_scope;
+            let manifest_digest = verified.manifest_digest;
+            let issued_at = verified.issued_at;
+            tokio::task::spawn_blocking(move || {
+                keystore.issue_certificate(
+                    proposal_id,
+                    final_accumulator_hash,
+                    delta_bundle_digest,
+                    nostr_event_id,
+                    derived_scope,
+                    manifest_digest,
+                    issued_at,
+                )
+            })
+            .await
+            .map_err(|e| GatewayError::TaskJoin(e.to_string()))??
+        };
+
+        Ok(IngestRsiResponse {
+            proposal: verified.proposal,
+            certificate,
+            certified_scope: verified.derived_scope,
+            manifest_digest: verified.manifest_digest.to_hex(),
+            final_accumulator_hash: verified.final_acc_hex,
+            delta_bundle_digest: verified.delta_bundle_digest.to_hex(),
+            bundle_header_digest: verified.bundle_header_digest.to_hex(),
+            nostr_event_id: verified.event_id_hex,
         })
     }
 }
@@ -525,10 +687,10 @@ mod tests {
     use super::*;
     use crate::keystore::IsolatedGatewayKeystore;
 
-    #[test]
-    fn health_and_readiness_do_not_block_while_replay_store_mutex_is_held() {
+    #[tokio::test]
+    async fn readiness_detects_closed_journal_actor_channel() {
         let store_path = std::env::temp_dir().join(format!(
-            "l4_gateway_lockfree_probe_{}_{}.sqlite",
+            "l4_gateway_actor_readiness_{}_{}.sqlite",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -537,18 +699,22 @@ mod tests {
         ));
 
         let service = L4GatewayService::new(
-            IsolatedGatewayKeystore::generate("gw-lockfree-test"),
+            IsolatedGatewayKeystore::generate("gw-actor-readiness-test"),
             RsiVerificationPolicy::with_training_defaults(Vec::new()),
             &store_path,
         )
         .unwrap();
 
-        // Hold the replay_store mutex on the current thread; if verified_event_count or
-        // check_readiness attempted to lock the mutex, this would deadlock immediately.
-        let _guard = service.replay_store.lock().unwrap();
         assert_eq!(service.verified_event_count(), 0);
+        assert_eq!(service.check_readiness_async().await, Ok(()));
         assert_eq!(service.check_readiness(), Ok(()));
-        drop(_guard);
+
+        service.shutdown_journal_actor_for_test();
+        assert_eq!(
+            service.check_readiness_async().await,
+            Err("replay_store_unavailable")
+        );
+        assert_eq!(service.check_readiness(), Err("replay_store_unavailable"));
 
         let _ = std::fs::remove_file(&store_path);
         let _ = std::fs::remove_file(store_path.with_extension("sqlite-wal"));

@@ -46,7 +46,7 @@ interface KeyFunctionChip {
               </span>
             </div>
             <p class="text-xs text-slate-400">
-              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ sessionCaseTitle() }}
+              Pipeline Forense de Autoria e Similaridade Melódica &bull; Caso Ativo: {{ pipeline.activeSession().label }}
             </p>
           </div>
         </div>
@@ -166,20 +166,6 @@ export class ScriptViewerModal {
     { name: 'fingerprint_acoustid', colorClass: 'text-emerald-300' },
     { name: 'clap_embed', colorClass: 'text-sky-300' },
   ];
-
-  activePreset() {
-    return (
-      this.pipeline.presets().find((p) => p.id === this.pipeline.activePresetId()) ||
-      this.pipeline.presets()[0]
-    );
-  }
-
-  sessionCaseTitle(): string {
-    if (this.pipeline.isCustomSession()) {
-      return `${this.pipeline.activeTargetA().title} × ${this.pipeline.activeTargetB().title}`;
-    }
-    return this.activePreset().name;
-  }
 
   readonly pythonCode = signal('');
   readonly loadError = signal<string | null>(null);

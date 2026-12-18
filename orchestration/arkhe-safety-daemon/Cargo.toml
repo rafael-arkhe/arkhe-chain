@@ -7,11 +7,11 @@ description = "Dedicated out-of-process Rust safety plane daemon with CPU core i
 
 [features]
 default = []
-sim-test-only = ["arkhe-ethercat-bus/sim-test-only"]
+sim-test-only = ["arkhe-ethercat-types/sim-test-only"]
 
 [dependencies]
 arkhe-barrier = { path = "../../barrier/arkhe-barrier" }
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", default-features = false }
+arkhe-ethercat-types = { path = "../../integration/arkhe-ethercat-types", default-features = false }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-health = { workspace = true, features = ["ipc", "heartbeat"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }

@@ -58,8 +58,8 @@
       "rls_exempt_tables": [],
       "append_only_roles": [],
       "migrations": {
-        "001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
-        "002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a"
+        "20261201000001_ritual.sql": "e92b5f967a184422ddb10300afdff621ec0f36254d0a36a2c9351b5dd8eafbca",
+        "20261201000002_stripe_test.sql": "b8e6da3b7a9cc61ceecd207590a7217fdef7c1d821b37e57b80ab45febf3252a"
       }
     },
     "cloud-billing": {

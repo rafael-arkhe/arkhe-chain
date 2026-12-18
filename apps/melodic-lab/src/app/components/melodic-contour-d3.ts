@@ -210,15 +210,35 @@ export interface ContourTableRow {
       }
 
       <!-- Visual Motif Explanation Footer -->
-      @if (!pipeline.isCustomSession()) {
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
-          @if (pipeline.activePresetId() === 'benjor-stewart') {
-            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-              <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
-              <p class="text-slate-400 text-[11px] leading-relaxed">
-                Jorge Ben inicia em <strong class="text-slate-200">C#5 (73)</strong> descendo por A4 &rarr; F#4 &rarr; D4 (queda em tríade pentatônica menor até a tônica). Rod Stewart espelha o movimento partindo de <strong class="text-slate-200">C5 (72)</strong> descendo por A4 &rarr; F4 &rarr; D4.
-              </p>
-            </div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
+        @if (pipeline.activeSession().kind === 'custom') {
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetA().artist }} · {{ targetA().notes.length }} notas analisadas em {{ targetA().bpm }} BPM na sessão personalizada atual.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetB().artist }} · {{ targetB().notes.length }} notas analisadas em {{ targetB().bpm }} BPM para comparação de contorno relativo.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-emerald-400 font-bold block">3. Alinhamento Personalizado</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              Alinhamento Smith-Waterman de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% com {{ pipeline.similarityResult().alignedLength }} intervalos alinhados (limiar conformal τ = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
+            </p>
+          </div>
+        } @else if (pipeline.activePresetId() === 'benjor-stewart') {
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              Jorge Ben inicia em <strong class="text-slate-200">C#5 (73)</strong> descendo por A4 &rarr; F#4 &rarr; D4 (queda em tríade pentatônica menor até a tônica). Rod Stewart espelha o movimento partindo de <strong class="text-slate-200">C5 (72)</strong> descendo por A4 &rarr; F4 &rarr; D4.
+            </p>
+          </div>
 
             <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
               <span class="text-rose-400 font-bold block">2. Riff Sincopado de Retorno (Compasso 2)</span>
@@ -275,9 +295,8 @@ export interface ContourTableRow {
                 Discriminação de verdadeiro negativo com pontuação de alinhamento de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirmando controle rigoroso sobre falsos positivos (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
               </p>
             </div>
-          }
-        </div>
-      }
+        }
+      </div>
     </div>
   `,
 })

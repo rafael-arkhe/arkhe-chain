@@ -28,6 +28,7 @@ from arkhe_runtime.embodiment import (
     _InMemory33DofFallback,
 )
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -408,7 +409,10 @@ class EtherCatEmbodimentTests(unittest.TestCase):
 
     def test_orchestrator_defaults_to_ethercat_33dof_body(self):
         fixture = self._start_sim_daemon(export_auth=False)
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(
+            action_gate_client=LocalActionGateClient(),
+            strict_onchain_finality=False,
+        )
         self.assertIsInstance(cycle.body, EtherCatHumanoidBody)
         self.assertEqual(cycle.body.backend, "rust-ethercat-bridge")
 

@@ -1,7 +1,7 @@
 //! Adaptador fino POSIX/Linux isolado para `arkhe-perception`.
 //!
 //! Encapsula chamadas `unsafe` de sistema operacional (`shm_open`, `ftruncate`, `mmap`,
-//! `munmap`, `shm_unlink`, `poll` e `clock_nanosleep`) fora do núcleo `arkhe-perception`,
+//! `munmap`, `shm_unlink`, `poll`, `prctl` e `clock_nanosleep`) fora do núcleo `arkhe-perception`,
 //! preservando `#![forbid(unsafe_code)]` no crate principal.
 
 #[cfg(unix)]
@@ -241,6 +241,25 @@ mod unix_impl {
         Ok(())
     }
 
+    /// Configura o `timer_slack` da thread atual para o mínimo suportado no Linux
+    /// (`prctl(PR_SET_TIMERSLACK, 1)`), reduzindo o coalescimento de timers em kernels não-RT.
+    ///
+    /// Retorna `true` se o kernel aceitou a configuração, ou `false` em caso de falha ou
+    /// em plataformas sem suporte.
+    pub fn configure_low_timer_slack() -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `PR_SET_TIMERSLACK` aceita um valor em nanossegundos (`c_ulong`);
+            // `1` é o menor valor aceito pelo kernel (`0` restauraria o padrão da thread).
+            let rc = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0) };
+            rc == 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Dorme por `duration_ns` usando `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)` no Linux.
     pub fn sleep_monotonic_nanos(duration_ns: u64) {
         if duration_ns == 0 {
@@ -280,7 +299,9 @@ mod unix_impl {
 }
 
 #[cfg(unix)]
-pub use unix_impl::{read_exact_with_timeout, sleep_monotonic_nanos, PosixShmRegion};
+pub use unix_impl::{
+    configure_low_timer_slack, read_exact_with_timeout, sleep_monotonic_nanos, PosixShmRegion,
+};
 
 #[cfg(not(unix))]
 mod fallback_impl {
@@ -363,6 +384,10 @@ mod fallback_impl {
         stdout.read_exact(buf)
     }
 
+    pub fn configure_low_timer_slack() -> bool {
+        false
+    }
+
     pub fn sleep_monotonic_nanos(duration_ns: u64) {
         #[cfg(not(target_arch = "wasm32"))]
         if duration_ns > 0 {
@@ -375,7 +400,7 @@ mod fallback_impl {
 #[cfg(all(not(unix), not(target_arch = "wasm32")))]
 pub use fallback_impl::read_exact_with_timeout;
 #[cfg(not(unix))]
-pub use fallback_impl::{sleep_monotonic_nanos, PosixShmRegion};
+pub use fallback_impl::{configure_low_timer_slack, sleep_monotonic_nanos, PosixShmRegion};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -399,6 +424,19 @@ mod tests {
         assert!(
             !path.exists(),
             "Drop de PosixShmRegion deve remover determinísticamente o descritor em /dev/shm"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configure_low_timer_slack_reduz_para_um_nanossegundo_no_linux() {
+        let ok = configure_low_timer_slack();
+        assert!(ok, "prctl(PR_SET_TIMERSLACK, 1) deve suceder no Linux");
+        // SAFETY: `PR_GET_TIMERSLACK` não recebe ponteiros e retorna o valor atual em ns.
+        let current = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0) };
+        assert_eq!(
+            current, 1,
+            "timer_slack da thread deve ser reduzido para 1 ns (obtido: {current})"
         );
     }
 }

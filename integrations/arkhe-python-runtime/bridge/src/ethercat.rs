@@ -6,7 +6,7 @@
 //! socket Unix restrito (`IpcMediation::RestrictedUnixSocket`) gerenciado pelo
 //! daemon Rust, com verificação externa de `BarrierQualification` e `ChannelPolicyBinding`.
 
-use arkhe_ethercat_bus::{
+use arkhe_ethercat_types::{
     AuthorizationRequest, AuthorizedStepRequest, BusTelemetrySnapshot, IpcRequest, IpcResponse,
     PreemptionSummary, SafeStopMode, DEFAULT_SOCKET_PATH, MAX_IPC_FRAME_BYTES,
 };
@@ -139,8 +139,8 @@ impl EtherCatBridgeSession {
     #[cfg(feature = "sim-test-only")]
     pub fn inject_cable_break(&mut self, segment: usize) -> Result<(), String> {
         match self.exchange(&IpcRequest::InjectCableBreak {
-            segment,
             domain: None,
+            segment,
         })? {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
@@ -154,8 +154,8 @@ impl EtherCatBridgeSession {
     #[cfg(feature = "sim-test-only")]
     pub fn repair_cable(&mut self, segment: usize) -> Result<(), String> {
         match self.exchange(&IpcRequest::RepairCable {
-            segment,
             domain: None,
+            segment,
         })? {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { code, message } => Err(format!("{code}: {message}")),
@@ -408,7 +408,7 @@ pub unsafe extern "C" fn arkhe_ethercat_build_dev_auth_json(
     let mut key_bytes = [0u8; 32];
     key_bytes.copy_from_slice(key_slice);
 
-    let (auth, pubkey) = arkhe_ethercat_bus::ipc::dev_build_signed_authorization(
+    let (auth, pubkey) = arkhe_ethercat_types::ipc::dev_build_signed_authorization(
         path_str,
         expected_peer_uid,
         key_bytes,
@@ -428,7 +428,7 @@ mod tests {
     use arkhe_barrier::{
         BarrierQualification, Channel, ChannelPolicyBinding, QUALIFICATION_VECTORS,
     };
-    use arkhe_ethercat_bus::{
+    use arkhe_ethercat_types::{
         ActuatorGroup, GroupRingCycleReport, RingCycleReport, RingHealth, TransportMode, DOF_COUNT,
         EXPECTED_RING_WKC, LOWER_DOF_COUNT, UPPER_DOF_COUNT,
     };
@@ -450,6 +450,18 @@ mod tests {
     }
 
     fn fail_closed_snapshot(energized: bool, barrier_permitted: bool) -> BusTelemetrySnapshot {
+        let ring = RingCycleReport {
+            cycle_seq: 1,
+            primary_wkc: EXPECTED_RING_WKC,
+            secondary_wkc: EXPECTED_RING_WKC,
+            reconciled_wkc: EXPECTED_RING_WKC,
+            expected_wkc: EXPECTED_RING_WKC,
+            health: RingHealth::Healthy,
+            bidirectional_active: false,
+            dc_offset_ns: 0,
+            upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
+            lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
+        };
         BusTelemetrySnapshot {
             cycle_seq: 1,
             transport_mode: TransportMode::InMemorySimulation,
@@ -460,18 +472,9 @@ mod tests {
             transport_kind: "in-memory-simulation".to_string(),
             hardware_connected: false,
             watchdog_stage: "NOMINAL".to_string(),
-            ring: RingCycleReport {
-                cycle_seq: 1,
-                primary_wkc: EXPECTED_RING_WKC,
-                secondary_wkc: EXPECTED_RING_WKC,
-                reconciled_wkc: EXPECTED_RING_WKC,
-                expected_wkc: EXPECTED_RING_WKC,
-                health: RingHealth::Healthy,
-                bidirectional_active: false,
-                dc_offset_ns: 0,
-                upper: GroupRingCycleReport::initial(ActuatorGroup::UpperBody),
-                lower: GroupRingCycleReport::initial(ActuatorGroup::LowerBody),
-            },
+            ring,
+            upper_ring: ring,
+            lower_ring: ring,
             last_cycle_duration_ns: 100_000,
             max_jitter_ns: 10_000,
             joints: Vec::new(),
