@@ -168,3 +168,79 @@ fn canonical_quorum_certificate_verifies_on_arkhe_chain_and_rejects_tampering() 
     cert.round = 2;
     assert!(n0.verify_quorum_certificate(&cert, 0).is_err());
 }
+
+#[test]
+fn p2p_guard_bounds_rate_limiter_and_evicts_replay_without_hol_blocking() {
+    use arkhe_p2p_guard::{AfirReplayGuard, AfirReplayPolicy, ReplayError, TokenBucketRateLimiter};
+    use std::time::Instant;
+
+    // 1. TokenBucketRateLimiter com shards LRU mantém o número total de buckets limitado.
+    let policy = P2pGuardPolicy {
+        rate_limit_capacity: 1,
+        rate_limit_refill_per_sec: 0.0,
+        rate_limit_max_buckets: 32,
+        ..P2pGuardPolicy::default()
+    };
+    let limiter = TokenBucketRateLimiter::<u64>::from_policy(&policy);
+    assert_eq!(limiter.max_buckets(), 32);
+    assert_eq!(limiter.shard_count(), 16);
+
+    let now = Instant::now();
+    for peer_idx in 0..512u64 {
+        assert!(limiter.check_and_consume_at(&peer_idx, now));
+    }
+    assert!(
+        limiter.len() <= policy.rate_limit_max_buckets,
+        "limitador excedeu rate_limit_max_buckets: len={} > max={}",
+        limiter.len(),
+        policy.rate_limit_max_buckets
+    );
+
+    // Evicção LRU estrita: em capacidade 1, chave antiga é removida quando uma nova entra.
+    let tiny_policy = P2pGuardPolicy {
+        rate_limit_capacity: 1,
+        rate_limit_refill_per_sec: 0.0,
+        rate_limit_max_buckets: 1,
+        ..P2pGuardPolicy::default()
+    };
+    let tiny = TokenBucketRateLimiter::<u64>::from_policy(&tiny_policy);
+    assert!(tiny.check_and_consume_at(&10, now));
+    assert!(!tiny.check_and_consume_at(&10, now));
+    assert!(tiny.check_and_consume_at(&20, now));
+    assert_eq!(tiny.len(), 1);
+    assert!(tiny.check_and_consume_at(&10, now));
+
+    // 2. AfirReplayGuard evicta entradas expiradas por timestamp mesmo atrás de skew futuro.
+    let mut replay = AfirReplayGuard::new(AfirReplayPolicy {
+        max_entries: 2,
+        max_age_secs: 60,
+        max_future_skew_secs: 30,
+    });
+    let sender = [0x42u8; 32];
+    let msg_future = AfirReplayGuard::message_id(b"arkhe-chain:p2p", b"future-skew-msg");
+    let msg_old = AfirReplayGuard::message_id(b"arkhe-chain:p2p", b"older-msg");
+    let msg_fresh = AfirReplayGuard::message_id(b"arkhe-chain:p2p", b"fresh-msg");
+
+    // Inserir primeiro a mensagem com timestamp futuro (+25s) e depois uma mais antiga (-50s).
+    assert_eq!(
+        replay.validate_and_record(sender, msg_future, 1_025, 1_000),
+        Ok(())
+    );
+    assert_eq!(
+        replay.validate_and_record(sender, msg_old, 950, 1_000),
+        Ok(())
+    );
+    assert_eq!(replay.len(), 2);
+
+    // Em t = 1_020, msg_old (950) já expirou (idade 70 > 60), enquanto msg_future (1_025) não.
+    // Sem bloqueio head-of-line, msg_old é removida e msg_fresh é aceita.
+    assert_eq!(
+        replay.validate_and_record(sender, msg_fresh, 1_020, 1_020),
+        Ok(())
+    );
+    assert_eq!(replay.len(), 2);
+    assert_eq!(
+        replay.validate_and_record(sender, msg_future, 1_025, 1_020),
+        Err(ReplayError::ReplayDetected)
+    );
+}

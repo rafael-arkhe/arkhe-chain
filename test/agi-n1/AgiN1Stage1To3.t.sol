@@ -9,6 +9,7 @@ import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 import {HumanDecisionInput, HumanDecisionType, N1EpisodeRecord} from "@agi-n1/AgiN1Types.sol";
 import {N1EpisodeAnchor} from "@agi-n1/N1EpisodeAnchor.sol";
 
@@ -98,6 +99,7 @@ contract AgiN1Stage1To3Test is Test {
 
         stage3Gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(stage3Gate));
+        stage3Gate.setSeamS7(new SeamS7Stub());
         stage3Gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner), true);
     }
 
@@ -451,8 +453,18 @@ contract AgiN1Stage1To3Test is Test {
         assertEq(modelRegistry.versionHistoryAt(MODEL_NAME, 1), V1_1);
         assertEq(modelRegistry.versionHistoryAt(MODEL_NAME, 2), V2);
 
-        // Aliases mutáveis são rejeitados em pinModelVersion().
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, "stable"));
-        modelRegistry.pinModelVersion(MODEL_NAME, "stable");
+        // Aliases mutáveis (incluindo maiúsculas e variantes novas) são rejeitados em pinModelVersion, registerAndPromote e promote.
+        string[6] memory rejectedAliases = ["stable", "STABLE", "production", "canary", "staging", "main"];
+        for (uint256 i = 0; i < rejectedAliases.length; i++) {
+            string memory aliasVersion = rejectedAliases[i];
+            vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, aliasVersion));
+            modelRegistry.pinModelVersion(MODEL_NAME, aliasVersion);
+
+            vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, aliasVersion));
+            modelRegistry.registerAndPromote(MODEL_NAME, aliasVersion, MODEL_V2_ADDR);
+
+            vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, aliasVersion));
+            modelRegistry.promote(MODEL_NAME, aliasVersion);
+        }
     }
 }

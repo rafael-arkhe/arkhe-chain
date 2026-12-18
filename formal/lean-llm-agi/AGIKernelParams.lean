@@ -1,6 +1,6 @@
 /-
   AGIKernelParams.lean — Parâmetros de ponto fixo do kernel AGI (gerado automaticamente)
-  Bundle: arkhe-formal-bundle v2.0.0 (50a5c78aea53ba4adf2ec16ff8e923d038ddd28a88175b12132c3cb4336ee5cf)
+  Bundle: arkhe-formal-bundle v2.0.0 (558bbec45aa978720f2a64fe4f1076c0563a933f7f281cc8d5be262febdeb2eb)
   Lockfile canônico: formal/bundle.lock.json
   Gerador: python3 scripts/sync_agi_params.py --generate
   NÃO EDITE MANUALMENTE — altere formal/bundle.lock.json e execute o gerador.
