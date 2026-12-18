@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 /// ao `inference_root` assinado pelo recibo AFiR ML-DSA-65.
 pub const AFIR_INVARIANT_ROOT_DOMAIN: &[u8] = b"AFIR:INVARIANT:ROOT:v1\0";
 
+/// Domínio canônico BLAKE3 para o resumo estrutural de [`AcalEvidenceBinding`].
+pub const AFIR_ACAL_BINDING_DOMAIN: &[u8] = b"AFIR:ACAL:BINDING:v1\0";
+
+/// Domínio canônico BLAKE3 v2 que vincula `worker_record_digest`, `FormalInvariantProofRef`
+/// e [`AcalEvidenceBinding`] ao `inference_root` assinado pelo recibo AFiR ML-DSA-65.
+pub const AFIR_INVARIANT_ACAL_ROOT_DOMAIN: &[u8] = b"AFIR:INVARIANT:ACAL:ROOT:v2\0";
+
 /// Erros fail-closed na emissão ou verificação de recibos AFiR vinculados a provas formais.
 #[derive(thiserror::Error, Debug)]
 pub enum InvariantReceiptError {
@@ -45,15 +52,110 @@ pub enum InvariantReceiptError {
         "FAIL_CLOSED: inference_root do recibo AFiR não corresponde ao binding da prova formal"
     )]
     BindingMismatch,
+    #[error("FAIL_CLOSED: vínculo de evidência ACAL inválido: {0}")]
+    InvalidAcalBinding(String),
+}
+
+/// Vínculo criptográfico de uma execução ACAL (ablação/calibração, rótulo `τ`,
+/// proveniência e folha canônica MMR) a um recibo AFiR ML-DSA-65.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalEvidenceBinding {
+    /// Digest canônico BLAKE3 (32 bytes) da observação/ablação ACAL.
+    pub acal_observation_digest: [u8; 32],
+    /// Digest canônico (32 bytes) da folha `KIND_ACAL_OBSERVATION` no WormGraph MMR.
+    pub mmr_leaf_digest: [u8; 32],
+    /// Rótulo epistemológico `τ` (`CONFIRMADO`, `DERIVADO`, `HIPÓTESE`, `REPORTADO`, `NÃO ENCONTRADO`).
+    pub tau_status: String,
+    /// Proveniência declarada (`in_memory_simulation` ou `hardware_attested`).
+    pub provenance: String,
+    /// Digest de atestação TEE/hardware (32 bytes não-zero; obrigatório para `hardware_attested` e `CONFIRMADO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware_attestation_digest: Option<[u8; 32]>,
+}
+
+impl AcalEvidenceBinding {
+    /// Valida fail-closed os digests e a disciplina epistemológica `τ` deste vínculo ACAL.
+    pub fn validate(&self) -> Result<(), InvariantReceiptError> {
+        if self.acal_observation_digest == [0u8; 32] {
+            return Err(InvariantReceiptError::InvalidAcalBinding(
+                "acal_observation_digest não pode ser zero".into(),
+            ));
+        }
+        if self.mmr_leaf_digest == [0u8; 32] {
+            return Err(InvariantReceiptError::InvalidAcalBinding(
+                "mmr_leaf_digest não pode ser zero".into(),
+            ));
+        }
+        let valid_tau = matches!(
+            self.tau_status.as_str(),
+            "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE" | "NÃO ENCONTRADO"
+        );
+        if !valid_tau {
+            return Err(InvariantReceiptError::InvalidAcalBinding(format!(
+                "tau_status ACAL desconhecido: '{}'",
+                self.tau_status
+            )));
+        }
+        match self.provenance.as_str() {
+            "in_memory_simulation" => {
+                if !matches!(self.tau_status.as_str(), "DERIVADO" | "HIPÓTESE") {
+                    return Err(InvariantReceiptError::InvalidAcalBinding(format!(
+                        "proveniência in_memory_simulation não permite tau_status '{}'",
+                        self.tau_status
+                    )));
+                }
+            }
+            "hardware_attested" => match self.hardware_attestation_digest {
+                Some(digest) if digest != [0u8; 32] => {}
+                _ => {
+                    return Err(InvariantReceiptError::InvalidAcalBinding(
+                        "proveniência hardware_attested exige hardware_attestation_digest não-zero"
+                            .into(),
+                    ));
+                }
+            },
+            other => {
+                return Err(InvariantReceiptError::InvalidAcalBinding(format!(
+                    "proveniência ACAL desconhecida: '{other}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Calcula o digest canônico BLAKE3 separado por domínio deste vínculo ACAL.
+    pub fn digest(&self) -> Digest32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(AFIR_ACAL_BINDING_DOMAIN);
+        hasher.update(&self.acal_observation_digest);
+        hasher.update(&self.mmr_leaf_digest);
+        hasher.update(&(self.tau_status.len() as u32).to_be_bytes());
+        hasher.update(self.tau_status.as_bytes());
+        hasher.update(&(self.provenance.len() as u32).to_be_bytes());
+        hasher.update(self.provenance.as_bytes());
+        match self.hardware_attestation_digest {
+            Some(hw) => {
+                hasher.update(&[1]);
+                hasher.update(&hw);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        Digest32(*hasher.finalize().as_bytes())
+    }
 }
 
 /// Recibo AFiR v2 assinado via ML-DSA-65 e vinculado criptograficamente a uma
-/// [`FormalInvariantProofRef`] e ao digest canônico do [`WorkerExecutionRecord`].
+/// [`FormalInvariantProofRef`], ao digest canônico do [`WorkerExecutionRecord`]
+/// e, opcionalmente, a um [`AcalEvidenceBinding`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvariantBoundAfirReceipt {
     pub receipt: AfirReceipt,
     pub worker_record_digest: [u8; 32],
     pub formal_invariant_proof: FormalInvariantProofRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_binding: Option<AcalEvidenceBinding>,
 }
 
 /// Valida fail-closed uma [`FormalInvariantProofRef`] contra os pinos compilados no host.
@@ -138,6 +240,7 @@ impl AfirSigner {
             receipt,
             worker_record_digest,
             formal_invariant_proof: proof.clone(),
+            acal_binding: None,
         })
     }
 }
