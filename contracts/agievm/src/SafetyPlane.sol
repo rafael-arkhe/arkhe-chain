@@ -115,8 +115,8 @@ contract SafetyPlane is ISafetyPlane {
     bool public triumvirateConfigured;
     uint256 public recoveryNonce;
     uint64 public wardenEpoch;
-    mapping(bytes32 => RecoveryApprovalState) private _recoveryApprovals;
-    mapping(bytes32 => mapping(uint64 => mapping(address => bool))) private _wardenApprovedRound;
+    mapping(uint64 => mapping(bytes32 => RecoveryApprovalState)) private _recoveryApprovals;
+    mapping(uint64 => mapping(bytes32 => mapping(uint64 => mapping(address => bool)))) private _wardenApprovedRound;
 
     address public authorizedGate;
     ISignatureVerifier public signatureVerifier;
@@ -258,7 +258,7 @@ contract SafetyPlane is ISafetyPlane {
         returns (bytes32)
     {
         return keccak256(
-            abi.encode("WARDEN_RECOVERY_ACTION", block.chainid, address(this), actionType, targetId, nonce)
+            abi.encode("WARDEN_RECOVERY_ACTION", block.chainid, address(this), wardenEpoch, actionType, targetId, nonce)
         );
     }
 
@@ -343,7 +343,8 @@ contract SafetyPlane is ISafetyPlane {
     /// @notice Registra aprovação de um membro do `Warden Triumvirate` para uma ação de recuperação 2-de-3.
     function approveRecoveryAction(bytes32 actionHash) external override onlyWarden {
         if (actionHash == bytes32(0)) revert InvalidRecoveryAction();
-        RecoveryApprovalState storage state = _recoveryApprovals[actionHash];
+        uint64 epoch = wardenEpoch;
+        RecoveryApprovalState storage state = _recoveryApprovals[epoch][actionHash];
 
         // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
         // forge-lint: disable-next-line(unsafe-typecast)
@@ -355,11 +356,11 @@ contract SafetyPlane is ISafetyPlane {
         }
 
         uint64 currentRound = state.round;
-        if (_wardenApprovedRound[actionHash][currentRound][msg.sender]) {
+        if (_wardenApprovedRound[epoch][actionHash][currentRound][msg.sender]) {
             revert AlreadyApproved(actionHash, msg.sender);
         }
 
-        _wardenApprovedRound[actionHash][currentRound][msg.sender] = true;
+        _wardenApprovedRound[epoch][actionHash][currentRound][msg.sender] = true;
         state.approvalCount += 1;
         if (state.expiresAt == 0) {
             state.expiresAt = nowTs + RECOVERY_APPROVAL_TTL;
@@ -407,18 +408,25 @@ contract SafetyPlane is ISafetyPlane {
         bytes32 actionHash = _consumeRecoveryQuorum(RECOVERY_ROTATE_WARDEN, keccak256(abi.encode(index, newWarden)));
         address previous = _wardens[index];
         _wardens[index] = newWarden;
+        wardenEpoch += 1;
         emit WardenRotated(index, previous, newWarden, actionHash);
     }
 
-    /// @dev Consome quórum 2-de-3 dentro do TTL para o `recoveryNonce` atual e incrementa o nonce.
+    /// @dev Consome quórum 2-de-3 dentro do TTL para a `wardenEpoch` e `recoveryNonce` atuais e incrementa o nonce.
     function _consumeRecoveryQuorum(bytes32 actionType, bytes32 targetId) internal returns (bytes32 actionHash) {
+        uint64 epoch = wardenEpoch;
         actionHash = computeRecoveryActionHash(actionType, targetId, recoveryNonce);
-        RecoveryApprovalState storage state = _recoveryApprovals[actionHash];
+        RecoveryApprovalState storage state = _recoveryApprovals[epoch][actionHash];
 
         uint8 validCount = 0;
         // forge-lint: disable-next-line(block-timestamp)
         if (state.expiresAt != 0 && block.timestamp <= uint256(state.expiresAt)) {
-            validCount = state.approvalCount;
+            uint64 currentRound = state.round;
+            for (uint256 i = 0; i < 3; i++) {
+                if (_wardenApprovedRound[epoch][actionHash][currentRound][_wardens[i]]) {
+                    validCount += 1;
+                }
+            }
         }
         if (validCount < WARDEN_QUORUM) {
             revert QuorumNotReached(actionHash, validCount, WARDEN_QUORUM);
