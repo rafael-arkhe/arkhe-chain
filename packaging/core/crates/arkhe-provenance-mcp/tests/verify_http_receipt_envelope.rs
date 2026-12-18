@@ -422,7 +422,53 @@ async fn verify_http_enforces_tenant_suite_policy_via_canonical_envelope() {
     .await;
     let client = reqwest::Client::new();
 
-    // 1. Tenant estrito tenta downgrade para SuiteId::Ed25519 (mesmo com assinatura válida pela chave do roster) -> FAIL.
+    // 1. Tenant estrito sem receipt_envelope (somente Ed25519 legado) -> FAIL closed (pt-BR e en-US).
+    let strict_without_env = base_request(&strict_fixture);
+    let resp_pt = client
+        .post(format!("{base_url}/v1/verify"))
+        .header("Accept-Language", "pt-BR")
+        .json(&strict_without_env)
+        .send()
+        .await
+        .expect("POST /v1/verify strict without envelope pt-BR");
+    assert_eq!(resp_pt.status(), reqwest::StatusCode::OK);
+    let strict_missing_pt = resp_pt.json::<Value>().await.expect("parse verdict pt-BR");
+    assert_eq!(strict_missing_pt["overall"], "FAIL");
+    assert_eq!(strict_missing_pt["components"]["receipt_envelope"], "FAIL");
+    assert!(
+        strict_missing_pt["notes"]
+            .as_array()
+            .expect("notes array")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains("exige envelope PQC ML-DSA-65")),
+        "esperada nota pt-BR de SuitePolicy para tenant estrito sem envelope, obtido: {strict_missing_pt}"
+    );
+    assert_eq!(wormgraph.mmr_len().await, 0);
+
+    let resp_en = client
+        .post(format!("{base_url}/v1/verify"))
+        .header("Accept-Language", "en-US")
+        .json(&strict_without_env)
+        .send()
+        .await
+        .expect("POST /v1/verify strict without envelope en-US");
+    assert_eq!(resp_en.status(), reqwest::StatusCode::OK);
+    let strict_missing_en = resp_en.json::<Value>().await.expect("parse verdict en-US");
+    assert_eq!(strict_missing_en["overall"], "FAIL");
+    assert_eq!(strict_missing_en["components"]["receipt_envelope"], "FAIL");
+    assert!(
+        strict_missing_en["notes"]
+            .as_array()
+            .expect("notes array")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains("requires a verified ML-DSA-65 PQC envelope")),
+        "expected en-US SuitePolicy note for strict tenant without envelope, got: {strict_missing_en}"
+    );
+    assert_eq!(wormgraph.mmr_len().await, 0);
+
+    // 2. Tenant estrito tenta downgrade para SuiteId::Ed25519 (mesmo com assinatura válida pela chave do roster) -> FAIL.
     let strict_digest = canonical_receipt_payload_digest(&strict_fixture.receipt);
     let strict_ed_env = sign_ed25519_envelope(&strict_fixture.ed_seed, strict_digest, None);
     let mut strict_req = base_request(&strict_fixture);
@@ -444,7 +490,7 @@ async fn verify_http_enforces_tenant_suite_policy_via_canonical_envelope() {
     );
     assert_eq!(wormgraph.mmr_len().await, 0);
 
-    // 2. Tenant legado autorizado em `ed25519_legacy_tenants` verifica SuiteId::Ed25519 e grava no WormGraph -> PASS.
+    // 3. Tenant legado autorizado em `ed25519_legacy_tenants` verifica SuiteId::Ed25519 e grava no WormGraph -> PASS.
     let legacy_digest = canonical_receipt_payload_digest(&legacy_fixture.receipt);
     let legacy_ed_env = sign_ed25519_envelope(&legacy_fixture.ed_seed, legacy_digest, None);
     let mut legacy_req = base_request(&legacy_fixture);
@@ -457,6 +503,14 @@ async fn verify_http_enforces_tenant_suite_policy_via_canonical_envelope() {
     );
     assert_eq!(legacy_verdict["components"]["receipt_envelope"], "PASS");
     assert_eq!(legacy_verdict["persistence"], "WORMGRAPH_RECORDED");
+
+    // 4. Tenant legado autorizado sem receipt_envelope (somente Ed25519 legado) -> PASS.
+    let legacy_without_env = base_request(&legacy_fixture);
+    let legacy_no_env_verdict = post_verify(&client, &base_url, &legacy_without_env).await;
+    assert_eq!(
+        legacy_no_env_verdict["overall"], "PASS",
+        "verdict: {legacy_no_env_verdict}"
+    );
 
     let expected_legacy_node = WormGraph::build_canonical_envelope(
         format!(

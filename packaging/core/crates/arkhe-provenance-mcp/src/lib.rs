@@ -370,7 +370,8 @@ pub async fn judge_and_record_with_rosters_localized(
     locale: arkhe_l10n::Locale,
     wormgraph: &WormGraph,
 ) -> (Verdict, bool) {
-    let mut verdict = judge_base_with_rosters_localized(request, rosters, locale);
+    let (mut verdict, tenant_suite_policy) =
+        judge_base_with_rosters_localized(request, rosters, locale);
 
     if request.receipt_envelope.is_some() || request.receipt_envelope_mmr_proof.is_some() {
         match resolve_and_validate_receipt_envelope_bindings(request, rosters) {
@@ -408,6 +409,19 @@ pub async fn judge_and_record_with_rosters_localized(
                 verdict.notes.push(reason);
                 return (verdict, false);
             }
+        }
+    } else if let Some((tenant, policy)) = tenant_suite_policy {
+        if !policy.allows(SuiteId::Ed25519) {
+            verdict
+                .components
+                .insert("receipt_envelope".into(), "FAIL".into());
+            verdict.overall = "FAIL".into();
+            verdict.notes.push(arkhe_l10n::t_fmt_for(
+                locale,
+                "verify.note.PQC_REQUIRED_FOR_TENANT",
+                &[("tenant", tenant)],
+            ));
+            return (verdict, false);
         }
     }
 
@@ -840,11 +854,11 @@ pub fn judge_with_rosters(request: &VerifyRequest, rosters: Option<&TenantRoster
     judge_with_rosters_localized(request, rosters, arkhe_l10n::Locale::PtBr)
 }
 
-fn judge_base_with_rosters_localized(
-    request: &VerifyRequest,
+fn judge_base_with_rosters_localized<'a>(
+    request: &'a VerifyRequest,
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
-) -> Verdict {
+) -> (Verdict, Option<(&'a str, SuitePolicy)>) {
     let mut verdict = verify(VerifyInput {
         receipt: &request.receipt,
         trust: &request.trust,
@@ -879,14 +893,18 @@ fn judge_base_with_rosters_localized(
                 "verify.note.TENANT_MISMATCH",
                 &[("receipt_tenant", rec_t), ("request_tenant", req_t)],
             ));
-            return verdict;
+            return (verdict, None);
         }
     }
+
+    let mut tenant_suite_policy: Option<(&'a str, SuitePolicy)> = None;
 
     if let Some(tenant_rosters) = rosters {
         let resolved_tenant = request.tenant.as_deref().or(receipt_tenant);
         match resolved_tenant {
-            Some(t) if tenant_rosters.contains_trust(t, &request.trust) => {}
+            Some(t) if tenant_rosters.contains_trust(t, &request.trust) => {
+                tenant_suite_policy = Some((t, tenant_rosters.suite_policy_for(t)));
+            }
             Some(t) => {
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
@@ -895,6 +913,7 @@ fn judge_base_with_rosters_localized(
                     "verify.note.TRUST_NOT_REGISTERED",
                     &[("tenant", t)],
                 ));
+                tenant_suite_policy = Some((t, tenant_rosters.suite_policy_for(t)));
             }
             None => {
                 verdict.components.insert("signer".into(), "FAIL".into());
@@ -906,7 +925,7 @@ fn judge_base_with_rosters_localized(
         }
     }
 
-    verdict
+    (verdict, tenant_suite_policy)
 }
 
 /// Evaluate a verification request with localized multi-tenant notes.
@@ -915,7 +934,8 @@ pub fn judge_with_rosters_localized(
     rosters: Option<&TenantRosters>,
     locale: arkhe_l10n::Locale,
 ) -> Verdict {
-    let mut verdict = judge_base_with_rosters_localized(request, rosters, locale);
+    let (mut verdict, tenant_suite_policy) =
+        judge_base_with_rosters_localized(request, rosters, locale);
 
     if request.receipt_envelope.is_some() || request.receipt_envelope_mmr_proof.is_some() {
         match verify_bound_receipt_envelope(request, rosters) {
@@ -931,6 +951,18 @@ pub fn judge_with_rosters_localized(
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(reason);
             }
+        }
+    } else if let Some((tenant, policy)) = tenant_suite_policy {
+        if !policy.allows(SuiteId::Ed25519) {
+            verdict
+                .components
+                .insert("receipt_envelope".into(), "FAIL".into());
+            verdict.overall = "FAIL".into();
+            verdict.notes.push(arkhe_l10n::t_fmt_for(
+                locale,
+                "verify.note.PQC_REQUIRED_FOR_TENANT",
+                &[("tenant", tenant)],
+            ));
         }
     }
 
@@ -2381,7 +2413,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
-            ed25519_legacy_tenants: BTreeSet::new(),
+            ed25519_legacy_tenants: BTreeSet::from(["tenant-a".to_string()]),
         };
 
         let subj = sha256_hex(b"doc-a");
