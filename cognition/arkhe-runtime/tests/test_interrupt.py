@@ -1430,3 +1430,127 @@ def test_reconcile_prepared_rollback_rejects_active_cross_owner_and_fences_expir
             (rb_same,),
         ).fetchone()[0]
     assert same_phase == "COMPENSATED"
+
+
+def test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed():
+    import time
+
+    from arkhe_runtime.metacognition.graduated_response import (
+        AuthorityKeyRegistry,
+        DitlApprovalEnvelope,
+        DitlReplayRegistry,
+        ProvisionalPermissionState,
+        ProvisionalPermissionToken,
+        generate_authority_keypair,
+    )
+
+    priv_hex, pub_hex = generate_authority_keypair()
+    untrusted_priv_hex, _untrusted_pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    replay_registry = DitlReplayRegistry()
+    now = time.time()
+
+    token = ProvisionalPermissionToken(
+        token_id="ephold-frozen-1",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        uncertainty_reason="inconclusive",
+        metadata={"ma": "inconclusive"},
+        epoch_id=3,
+    )
+
+    # Token attributes and metadata mapping are strictly immutable
+    with pytest.raises(FrozenInstanceError):
+        token.state = ProvisionalPermissionState.APPROVED  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        token.ditl_approval_hash = "a" * 64  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        token.metadata["tampered"] = True  # type: ignore[index]
+
+    # Forged APPROVED token with raw 64-hex hash but no signed Ed25519 envelope fails closed
+    forged_no_envelope = ProvisionalPermissionToken(
+        token_id="ephold-forged-1",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.APPROVED,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        ditl_approval_hash="a" * 64,
+        epoch_id=3,
+    )
+    assert forged_no_envelope.is_actuation_allowed(registry, now_unix_secs=now) is False
+    assert forged_no_envelope.is_actuation_allowed(now_unix_secs=now) is False
+
+    # Forged APPROVED token with invalid Ed25519 signature fails closed
+    forged_env = DitlApprovalEnvelope(
+        token_id="ephold-forged-sig",
+        operation_id="metacognitive_profile_gate",
+        epoch_id=3,
+        nonce="nonce-forged",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        approver_pubkey_hex=pub_hex,
+        signature_hex="bb" * 64,
+    )
+    forged_sig_token = ProvisionalPermissionToken(
+        token_id="ephold-forged-sig",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.APPROVED,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        ditl_approval_hash=forged_env.approval_hash(),
+        epoch_id=3,
+        ditl_envelope=forged_env,
+    )
+    assert forged_sig_token.is_actuation_allowed(registry, now_unix_secs=now) is False
+
+    # Forged APPROVED token signed by an untrusted key fails closed
+    untrusted_env = DitlApprovalEnvelope.sign(
+        token_id="ephold-untrusted",
+        operation_id="metacognitive_profile_gate",
+        epoch_id=3,
+        nonce="nonce-untrusted",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=untrusted_priv_hex,
+    )
+    untrusted_token = ProvisionalPermissionToken(
+        token_id="ephold-untrusted",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.APPROVED,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        ditl_approval_hash=untrusted_env.approval_hash(),
+        epoch_id=3,
+        ditl_envelope=untrusted_env,
+    )
+    assert untrusted_token.is_actuation_allowed(registry, now_unix_secs=now) is False
+
+    # Legitimate approve_ditl returns a new frozen APPROVED token without mutating the original
+    valid_env = DitlApprovalEnvelope.sign(
+        token_id=token.token_id,
+        operation_id=token.operation_id,
+        epoch_id=3,
+        nonce="nonce-valid-1",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    approved = token.approve_ditl(
+        valid_env,
+        key_registry=registry,
+        expected_epoch_id=3,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    assert token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
+    assert approved.state is ProvisionalPermissionState.APPROVED
+    assert approved.is_actuation_allowed(now_unix_secs=now) is False
+    assert approved.is_actuation_allowed(registry, now_unix_secs=now) is True
+    assert approved.is_actuation_allowed({pub_hex}, now_unix_secs=now) is True
+    assert approved.is_actuation_allowed(registry, now_unix_secs=now, expected_epoch_id=4) is False
+
+    # Revoking the approver key immediately invalidates actuation
+    registry.revoke_key(pub_hex)
+    assert approved.is_actuation_allowed(registry, now_unix_secs=now) is False
