@@ -322,5 +322,28 @@ mod tests {
         // 3. authenticate_headers direto mantém mesma política fail-closed
         let static_headers = headers_with_auth("Bearer static-dev-secret");
         assert!(authenticate_headers(&static_headers, &config, Locale::PtBr).is_err());
+
+        // 4. Token estático é aceito quando allow_static_dev_token == true e possui escopos padrão
+        let dev_config = HttpAuthConfig::static_dev("static-dev-secret", "dev-actor");
+        let dev_auth = authenticate_headers(&static_headers, &dev_config, Locale::PtBr)
+            .expect("static token must authenticate when dev mode is enabled");
+        assert_eq!(dev_auth.actor, "dev-actor");
+        assert!(dev_auth.require_scope("work:submit", Locale::PtBr).is_ok());
+        assert!(dev_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .is_ok());
+
+        // 5. require_scope rejeita escopo ausente com 403 INSUFFICIENT_SCOPE
+        let v1_headers = headers_with_auth(&format!("Bearer {token}"));
+        let delegated_auth = authenticate_headers(&v1_headers, &config, Locale::PtBr)
+            .expect("valid v1 delegated token must authenticate");
+        assert!(delegated_auth
+            .require_scope("work:submit", Locale::PtBr)
+            .is_ok());
+        let scope_err = delegated_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .expect_err("work:submit token must be rejected for evidence:read");
+        assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
     }
 }
