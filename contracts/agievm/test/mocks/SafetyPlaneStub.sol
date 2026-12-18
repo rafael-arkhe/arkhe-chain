@@ -274,6 +274,16 @@ contract SafetyPlaneStub is ISafetyPlane {
     }
 
     /// @inheritdoc ISafetyPlane
+    function consumeActionBudget(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlane
     function getEffectiveMaxGas(bytes32) external pure override returns (uint256) {
         return 0;
     }

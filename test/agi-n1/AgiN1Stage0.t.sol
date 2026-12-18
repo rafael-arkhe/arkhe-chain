@@ -103,6 +103,10 @@ contract RevertingSafetyPlaneStage0 is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
+    function consumeActionBudget(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
     function getEffectiveMaxGas(bytes32) external pure override returns (uint256) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
