@@ -38,6 +38,17 @@ impl AcalProvenance {
         }
     }
 
+    /// Converte a proveniência para os campos canônicos `(provenance_tag, has_attestation_digest)`
+    /// da fronteira Lean 4 / WASM (`AcalEpistemic.validateAcalTauC`).
+    pub fn to_abi_tags(&self) -> (u8, u8) {
+        match self {
+            Self::InMemorySimulation => (0, 0),
+            Self::HardwareAttested { attestation_digest } => {
+                (1, u8::from(!attestation_digest.trim().is_empty()))
+            }
+        }
+    }
+
     /// Valida a compatibilidade epistemológica (`τ`) com a proveniência declarada
     /// em modo estritamente fail-closed.
     pub fn validate_tau(&self, tau_status: AcalTauLabel) -> Result<(), AcalSchemaError> {
@@ -90,6 +101,17 @@ impl AcalTauLabel {
             Self::NaoEncontrado => "NÃO ENCONTRADO",
         }
     }
+
+    /// Converte o rótulo `τ` para o tag canônico da fronteira Lean 4 / WASM (`0..=4`).
+    pub const fn to_abi_tag(self) -> u8 {
+        match self {
+            Self::Confirmado => 0,
+            Self::Reportado => 1,
+            Self::Derivado => 2,
+            Self::Hipotese => 3,
+            Self::NaoEncontrado => 4,
+        }
+    }
 }
 
 /// Modo de lesão controlada solicitável via ponte IPC somente leitura.
@@ -112,6 +134,17 @@ impl AcalLesionMode {
             Self::Broadcast => "broadcast",
             Self::AttentionSchema => "attention_schema",
             Self::ProcessSelfModel => "process_self_model",
+        }
+    }
+
+    /// Converte o modo de lesão ACAL para o bit canônico da máscara Lean 4 / WASM (`0x00..=0x08`).
+    pub const fn to_lesion_mask(self) -> u8 {
+        match self {
+            Self::None => 0x00,
+            Self::Metacognition => 0x01,
+            Self::Broadcast => 0x02,
+            Self::AttentionSchema => 0x04,
+            Self::ProcessSelfModel => 0x08,
         }
     }
 }
@@ -476,5 +509,76 @@ mod tests {
         let hw_decoded: AcalTelemetryIpc =
             serde_json::from_str(&hw_json).expect("desserialização JSON hw");
         assert_eq!(hw_decoded, hw);
+    }
+
+    #[test]
+    fn validate_tau_matches_wasm_core_validator_exhaustively() {
+        use arkhe_verify_core::agi_invariants::{
+            validate_acal_tau, CODE_ERR_ACAL_LESION_ACTIVE, CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH,
+            CODE_OK,
+        };
+
+        let all_taus = [
+            AcalTauLabel::Confirmado,
+            AcalTauLabel::Reportado,
+            AcalTauLabel::Derivado,
+            AcalTauLabel::Hipotese,
+            AcalTauLabel::NaoEncontrado,
+        ];
+        let all_provs = [
+            AcalProvenance::InMemorySimulation,
+            AcalProvenance::HardwareAttested {
+                attestation_digest: String::new(),
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest: "   ".into(),
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest: "sha256:abcdef0123456789".into(),
+            },
+        ];
+        let all_lesions = [
+            AcalLesionMode::None,
+            AcalLesionMode::Metacognition,
+            AcalLesionMode::Broadcast,
+            AcalLesionMode::AttentionSchema,
+            AcalLesionMode::ProcessSelfModel,
+        ];
+
+        for prov in &all_provs {
+            let (prov_tag, has_digest) = prov.to_abi_tags();
+            for &tau in &all_taus {
+                let rust_ok = prov.validate_tau(tau).is_ok();
+                let clean_code = validate_acal_tau(
+                    tau.to_abi_tag(),
+                    prov_tag,
+                    has_digest,
+                    AcalLesionMode::None.to_lesion_mask(),
+                );
+                assert_eq!(
+                    rust_ok,
+                    clean_code == CODE_OK,
+                    "divergência entre AcalProvenance::validate_tau e arkhe-verify-core para ({prov:?}, {tau:?})"
+                );
+                if !rust_ok {
+                    assert_eq!(clean_code, CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH);
+                }
+
+                for &lesion in &all_lesions {
+                    if lesion != AcalLesionMode::None {
+                        let lesioned_code = validate_acal_tau(
+                            tau.to_abi_tag(),
+                            prov_tag,
+                            has_digest,
+                            lesion.to_lesion_mask(),
+                        );
+                        assert_eq!(
+                            lesioned_code, CODE_ERR_ACAL_LESION_ACTIVE,
+                            "lesão ativa {lesion:?} deve bloquear fail-closed para ({prov:?}, {tau:?})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
