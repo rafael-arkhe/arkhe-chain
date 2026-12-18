@@ -1875,6 +1875,7 @@ dependencies = [
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-safety-core",
+ "arkhe-safety-lease-core",
  "arkhe-safety-mcu",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
@@ -2771,12 +2772,12 @@ dependencies = [
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-kernel",
+ "arkhe-lease-distributor",
  "arkhe-observability",
  "arkhe-safety-daemon",
  "arkhe-safety-transport",
  "arkhe-telemetry",
  "async-trait",
- "base64 0.22.1",
  "blake3",
  "chrono",
  "ciborium",
@@ -2785,7 +2786,6 @@ dependencies = [
  "hex",
  "libc",
  "rcgen",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2793,6 +2793,19 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "arkhe-safety-lease-core"
+version = "0.2.0"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=7632fc86f5f66847baed3630a44571fc824dfe01#7632fc86f5f66847baed3630a44571fc824dfe01"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -16,6 +16,7 @@ arkhe-agi-lean-bridge.workspace = true
 arkhe-ethercat-types = { path = "../../integration/arkhe-ethercat-types", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
+arkhe-safety-lease-core.workspace = true
 arkhe-safety-protocol.workspace = true
 arkhe-safety-transport.workspace = true
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
