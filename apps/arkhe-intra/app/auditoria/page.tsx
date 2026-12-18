@@ -22,8 +22,9 @@ import type {
   AuditEvent,
   AuditExportFormat,
   AuditExportJob,
-  AuditPageResponse,
+  AuditQueryResponse,
   Dashboard,
+  User,
 } from '@/lib/types';
 import {
   ArkheDrawer,
@@ -147,8 +148,17 @@ export default function Audit() {
   const [exportBusy, setExportBusy] = useState(false);
   const [exportError, setExportError] = useState('');
   const [exportNotice, setExportNotice] = useState('');
+  const [signingTargetJobId, setSigningTargetJobId] = useState<string | null>(null);
+  const [jobSignPemFile, setJobSignPemFile] = useState<File | null>(null);
+  const [signingJobId, setSigningJobId] = useState<string | null>(null);
   const pendingSignRef = useRef<Map<string, string>>(new Map());
   const signingIdsRef = useRef<Set<string>>(new Set());
+
+  const user = useQuery({
+    queryKey: ['me'],
+    queryFn: () => api<User>('me'),
+  });
+  const isOwner = user.data?.role === 'owner';
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -173,18 +183,20 @@ export default function Audit() {
 
   const auditQuery = useQuery({
     queryKey: ['audit', queryParams],
-    queryFn: () => api<AuditPageResponse>(`audit?${queryParams}`),
+    queryFn: () => api<AuditQueryResponse>(`audit?${queryParams}`),
+    enabled: isOwner,
   });
 
   const dashboard = useQuery({
     queryKey: ['dashboard', 'status'],
     queryFn: () => api<Dashboard>('dashboard?mode=status'),
+    enabled: isOwner,
   });
 
   const exportsQuery = useQuery({
     queryKey: ['audit-exports'],
     queryFn: () => api<{ jobs: AuditExportJob[] }>('audit/exports'),
-    enabled: drawerOpen,
+    enabled: isOwner && drawerOpen,
     refetchInterval: query => {
       const jobs = query.state.data?.jobs ?? [];
       return jobs.some(job => job.status === 'queued' || job.status === 'running') ? 1500 : false;
@@ -228,7 +240,7 @@ export default function Audit() {
   }, [exportsQuery.data, queryClient, announce]);
 
   const data = auditQuery.data;
-  const items: AuditEvent[] = data?.items ?? [];
+  const items: AuditEvent[] = data?.events ?? [];
   const verdict = dashboard.data ? (dashboard.data.auditIntegrity ? 'PASS' : 'FAIL') : 'INCONCLUSIVE';
   const hasFilters = Boolean(debouncedSearch || actorFilter || actionFilter || fromDate || toDate);
 
@@ -319,8 +331,55 @@ export default function Audit() {
     }
   }
 
+  async function handleSignJob(job: AuditExportJob) {
+    setExportError('');
+    setExportNotice('');
+    if (!job.signStatement) {
+      setExportError('Declaração de assinatura indisponível para este pacote.');
+      return;
+    }
+    const pemFile = jobSignPemFile ?? governancePemFile;
+    if (!pemFile) {
+      setExportError('Selecione o arquivo .pem da sua chave Ed25519 para assinar o pacote.');
+      return;
+    }
+    setSigningJobId(job.id);
+    try {
+      const pemText = await pemFile.text();
+      const signature = await signLocally(pemText, job.signStatement);
+      await api<AuditExportJob>(`audit/exports/${job.id}/sign`, { signature });
+      setSigningTargetJobId(null);
+      setJobSignPemFile(null);
+      setExportNotice('Manifesto do pacote assinado localmente com Ed25519.');
+      announce('Pacote de auditoria assinado com Ed25519.');
+      await queryClient.invalidateQueries({ queryKey: ['audit-exports'] });
+    } catch (error) {
+      setExportError(
+        error instanceof Error
+          ? `Não foi possível assinar o pacote com Ed25519: ${error.message}`
+          : 'Não foi possível assinar o pacote com Ed25519.',
+      );
+    } finally {
+      setSigningJobId(null);
+    }
+  }
+
   const jobs = exportsQuery.data?.jobs ?? [];
   const activeJobCount = jobs.filter(job => job.status === 'queued' || job.status === 'running').length;
+
+  if (user.isPending) return <LoadingCards />;
+  if (!isOwner) {
+    return (
+      <>
+        <PageTitle eyebrow="TRANSPARÊNCIA / EVIDÊNCIAS" title="Trilha de auditoria" />
+        <Notice error>
+          A trilha de auditoria global é restrita à governança. Consulte seus documentos em{' '}
+          <Link href="/documentos">Documentos</Link> ou verifique provas em{' '}
+          <Link href="/verificar">Verificação offline</Link>.
+        </Notice>
+      </>
+    );
+  }
 
   return (
     <>
@@ -348,7 +407,7 @@ export default function Audit() {
         </div>
         <div>
           <small>DOCUMENTOS NA TRILHA</small>
-          <strong>{data?.summary.documentCount ?? '—'}</strong>
+          <strong>{data?.summary.distinctDocuments ?? '—'}</strong>
         </div>
         <div>
           <small>ÚLTIMO REGISTRO</small>
@@ -772,6 +831,26 @@ export default function Audit() {
                           Baixar
                         </a>
                       ) : null}
+                      {job.status === 'ready' &&
+                      !job.signed &&
+                      job.downloadable &&
+                      job.format === 'bundle-json' &&
+                      job.signStatement &&
+                      signingTargetJobId !== job.id ? (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          onClick={() => {
+                            setExportError('');
+                            setExportNotice('');
+                            setSigningTargetJobId(job.id);
+                            setJobSignPemFile(null);
+                          }}
+                        >
+                          <ShieldCheck size={14} aria-hidden="true" />
+                          Assinar pacote
+                        </button>
+                      ) : null}
                       {job.format === 'bundle-json' && job.downloadable ? (
                         <a className="auditoria-job-verify-link" href="/offline/index.html">
                           Verificar offline
@@ -788,6 +867,45 @@ export default function Audit() {
                         </button>
                       ) : null}
                     </div>
+
+                    {signingTargetJobId === job.id &&
+                    job.status === 'ready' &&
+                    !job.signed &&
+                    job.downloadable &&
+                    job.signStatement ? (
+                      <div className="auditoria-sign-box">
+                        <label className="auditoria-pem-field">
+                          <span>Chave privada Ed25519 (.pem) — assinada localmente no navegador</span>
+                          <input
+                            type="file"
+                            accept=".pem"
+                            onChange={event => setJobSignPemFile(event.target.files?.[0] ?? null)}
+                          />
+                        </label>
+                        <div className="auditoria-job-actions">
+                          <button
+                            type="button"
+                            className="button"
+                            disabled={signingJobId === job.id}
+                            onClick={() => void handleSignJob(job)}
+                          >
+                            <ShieldCheck size={14} aria-hidden="true" />
+                            {signingJobId === job.id ? 'Assinando…' : 'Confirmar assinatura'}
+                          </button>
+                          <button
+                            type="button"
+                            className="button secondary"
+                            disabled={signingJobId === job.id}
+                            onClick={() => {
+                              setSigningTargetJobId(null);
+                              setJobSignPemFile(null);
+                            }}
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 );
               })

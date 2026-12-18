@@ -121,30 +121,34 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
   // Append synthetic events with spreadsheet formula prefixes to test CSV escaping
   appendEvent('=HYPERLINK("http://evil.invalid")', 'edited', docId, { note: '+SUM(A1:A2)', tag: '@cmd', neg: '-1+1' });
 
-  await t.test('GET /api/audit supports indexed filtering, pagination, and backwards-compatible array mode', async () => {
-    const legacy = await request('audit', { user: 'owner' });
-    assert.equal(legacy.status, 200);
-    assert.equal(Array.isArray(legacy.data), true);
-    assert.ok(legacy.data.length >= 4);
+  await t.test('GET /api/audit supports indexed filtering, pagination, and summary contract (events/distinctDocuments)', async () => {
+    const defaultQuery = await request('audit', { user: 'owner' });
+    assert.equal(defaultQuery.status, 200);
+    assert.equal(Array.isArray(defaultQuery.data.events), true);
+    assert.ok(defaultQuery.data.events.length >= 4);
+    assert.ok(defaultQuery.data.summary.totalEvents >= 4);
+    assert.ok(defaultQuery.data.summary.distinctDocuments >= 1);
+    assert.equal(typeof defaultQuery.data.summary.latestAt, 'string');
+    assert.equal(typeof defaultQuery.data.auditIntegrity, 'boolean');
 
     const paged = await request('audit?page=1&pageSize=2&order=desc', { user: 'owner' });
     assert.equal(paged.status, 200);
-    assert.equal(paged.data.items.length, 2);
+    assert.equal(paged.data.events.length, 2);
     assert.equal(paged.data.page, 1);
     assert.equal(paged.data.pageSize, 2);
     assert.ok(paged.data.total >= 4);
-    assert.ok(paged.data.items[0].seq > paged.data.items[1].seq);
+    assert.ok(paged.data.events[0].seq > paged.data.events[1].seq);
 
     const byAction = await request('audit?action=request_changes&page=1&pageSize=10', { user: 'owner' });
     assert.equal(byAction.status, 200);
     assert.equal(byAction.data.total, 1);
-    assert.equal(byAction.data.items[0].event.action, 'request_changes');
-    assert.equal(byAction.data.items[0].event.actor, reviewer.id);
+    assert.equal(byAction.data.events[0].event.action, 'request_changes');
+    assert.equal(byAction.data.events[0].event.actor, reviewer.id);
 
     const byActor = await request(`audit?actor=${encodeURIComponent(author.id)}&order=asc`, { user: 'owner' });
     assert.equal(byActor.status, 200);
-    assert.ok(byActor.data.items.length >= 2);
-    assert.equal(byActor.data.items.every(row => row.event.actor === author.id), true);
+    assert.ok(byActor.data.events.length >= 2);
+    assert.equal(byActor.data.events.every(row => row.event.actor === author.id), true);
 
     const byQuery = await request(`audit?q=${encodeURIComponent(docId.slice(0, 8))}`, { user: 'owner' });
     assert.equal(byQuery.status, 200);
@@ -194,7 +198,7 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     const exportedEvents = await request('audit?action=audit-exported', { user: 'owner' });
     assert.equal(exportedEvents.status, 200);
     assert.equal(
-      exportedEvents.data.items.some(row => row.event.documentId === `audit-export:${queued.data.id}`),
+      exportedEvents.data.events.some(row => row.event.documentId === `audit-export:${queued.data.id}`),
       true,
     );
     assert.equal(auditIntegrity(), true);
@@ -366,12 +370,31 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(dl.status, 410);
   });
 
-  await t.test('auditoria/page.tsx satisfies UI contracts and includes Ajustes solicitados', () => {
+  await t.test('auditoria/page.tsx and shell.tsx satisfy events/distinctDocuments, RBAC ownerOnly, and signing recovery contracts', () => {
     const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
+    const shellSrc = readFileSync(resolve(cwd, 'components/shell.tsx'), 'utf8');
+    const typesSrc = readFileSync(resolve(cwd, 'lib/types.ts'), 'utf8');
+
     assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
     assert.ok(pageSrc.includes('<ArkheDrawer'));
     assert.ok(pageSrc.includes('Exportar pacote de auditoria'));
+    assert.ok(pageSrc.includes('data?.events'));
+    assert.ok(pageSrc.includes('data?.summary.distinctDocuments'));
+    assert.equal(pageSrc.includes('data?.items'), false);
+    assert.equal(pageSrc.includes('documentCount'), false);
+    assert.ok(pageSrc.includes("user.data?.role === 'owner'"));
+    assert.ok(pageSrc.includes('enabled: isOwner'));
+    assert.ok(pageSrc.includes('Assinar pacote'));
     assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(pageSrc), false);
+
+    assert.ok(typesSrc.includes('export type AuditQueryResponse'));
+    assert.ok(typesSrc.includes('distinctDocuments: number'));
+
+    assert.match(
+      shellSrc,
+      /\['\/auditoria',\s*'Trilha de auditoria',\s*Fingerprint,\s*true\]/,
+      'components/shell.tsx must restrict /auditoria with ownerOnly = true',
+    );
     assert.equal(auditIntegrity(), true);
   });
 });
