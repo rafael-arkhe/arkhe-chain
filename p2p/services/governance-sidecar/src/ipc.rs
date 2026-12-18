@@ -1,7 +1,7 @@
 use crate::constitutional::ConstitutionalUpdatePackage;
 use crate::gate::{MetacognitiveProfile, VerificationOutcome};
 use crate::lease::GateDecisionLease;
-use crate::ledger::AuditLedgerEntry;
+use crate::ledger::{AuditLedger, AuditLedgerEntry, LedgerVerificationStatus};
 use crate::policy::AuthorityPolicyManifest;
 use crate::promotion::{PromotionMetrics, PromotionRequest};
 use crate::quorum::{
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::RwLock;
@@ -35,6 +35,9 @@ pub const MAX_WEIGHT_PAYLOAD_BYTES: usize = 1024 * 1024;
 
 /// Versão atual do protocolo IPC do governance-sidecar.
 pub const IPC_PROTOCOL_VERSION: u16 = 2;
+
+/// Periodicidade padrão da verificação em segundo plano da cadeia do ledger de auditoria.
+pub const DEFAULT_LEDGER_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
 
 fn default_ipc_protocol_version() -> u16 {
     IPC_PROTOCOL_VERSION
@@ -210,35 +213,89 @@ pub async fn dispatch_request(
         IpcRequest::GetWeightGateState { .. } => "get_weight_gate_state",
         IpcRequest::GetAuditLedger => "get_audit_ledger",
     };
-    let mut guard = engine.write().await;
     let response = match request {
         IpcRequest::Health => {
-            let ledger_guard = guard.ledger();
-            if let Err(err) = ledger_guard.verify_chain() {
-                IpcResponse::Error {
-                    message: format!("cadeia do ledger de auditoria íntegra falhou: {err}"),
-                }
-            } else {
-                let ledger_len = ledger_guard.len();
-                let ledger_head_hash = ledger_guard.head_hash().to_hex();
-                drop(ledger_guard);
-                let mut components = BTreeMap::new();
-                components.insert(
-                    "audit_ledger".to_string(),
-                    arkhe_health::ComponentStatus::Ready,
-                );
-                IpcResponse::Health {
-                    sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-                    validator_count: guard.validator_count(),
-                    human_operator_count: guard.human_operator_count(),
-                    human_quorum_threshold: guard.human_quorum_threshold(),
-                    ledger_len,
-                    ledger_head_hash,
-                    ready: true,
-                    components,
-                }
+            let guard = engine.read().await;
+            let status = guard.ledger_verification_status();
+            let (ledger_len, ledger_head_hash) = {
+                let ledger_guard = guard.ledger();
+                (ledger_guard.len(), ledger_guard.head_hash().to_hex())
+            };
+            let mut components = BTreeMap::new();
+            components.insert(
+                "audit_ledger".to_string(),
+                arkhe_health::ComponentStatus::from_ready(status.chain_valid),
+            );
+            IpcResponse::Health {
+                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                validator_count: guard.validator_count(),
+                human_operator_count: guard.human_operator_count(),
+                human_quorum_threshold: guard.human_quorum_threshold(),
+                ledger_len,
+                ledger_head_hash,
+                ready: status.chain_valid,
+                components,
             }
         }
+        IpcRequest::GetPolicyManifest => {
+            let guard = engine.read().await;
+            IpcResponse::PolicyManifest {
+                sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
+                policy_digest: guard.policy_manifest().digest_hex(),
+                manifest: guard.policy_manifest().clone(),
+            }
+        }
+        IpcRequest::GetWeightGateState { gate_id } => {
+            let guard = engine.read().await;
+            match guard.weight_gate_state(&gate_id) {
+                Ok(state) => IpcResponse::WeightGateState { state },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::GetAuditLedger => {
+            let guard = engine.read().await;
+            let status = guard.ledger_verification_status();
+            let ledger = guard.ledger();
+            IpcResponse::AuditLedger {
+                chain_valid: status.chain_valid,
+                head_hash: ledger.head_hash().to_hex(),
+                entries: ledger.entries().to_vec(),
+            }
+        }
+        mutating_request => {
+            let mut guard = Arc::clone(engine).write_owned().await;
+            match tokio::task::spawn_blocking(move || {
+                dispatch_mutating_request(&mut guard, mutating_request)
+            })
+            .await
+            {
+                Ok(resp) => resp,
+                Err(err) => IpcResponse::Error {
+                    message: format!("falha na tarefa bloqueante do governance-sidecar: {err}"),
+                },
+            }
+        }
+    };
+    let status = arkhe_telemetry::rpc_status(!matches!(response, IpcResponse::Error { .. }));
+    arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
+    arkhe_telemetry::meter("governance-sidecar")
+        .u64_counter("governance.sidecar.requests")
+        .with_description("Total governance-sidecar Unix IPC requests handled")
+        .build()
+        .add(
+            1,
+            &[
+                KeyValue::new("rpc.method", rpc_method),
+                KeyValue::new("rpc.status", status),
+            ],
+        );
+    response
+}
+
+fn dispatch_mutating_request(guard: &mut GovernanceEngine, request: IpcRequest) -> IpcResponse {
+    match request {
         IpcRequest::EvaluateGate {
             runtime_id,
             checkpoint_digest,
@@ -369,11 +426,6 @@ pub async fn dispatch_request(
                 message: err.to_string(),
             },
         },
-        IpcRequest::GetPolicyManifest => IpcResponse::PolicyManifest {
-            sidecar_pubkey_hex: guard.sidecar_pubkey_hex(),
-            policy_digest: guard.policy_manifest().digest_hex(),
-            manifest: guard.policy_manifest().clone(),
-        },
         IpcRequest::InitWeightGate {
             runtime_id: _,
             gate_id,
@@ -401,36 +453,13 @@ pub async fn dispatch_request(
                 message: err.to_string(),
             },
         },
-        IpcRequest::GetWeightGateState { gate_id } => match guard.weight_gate_state(&gate_id) {
-            Ok(state) => IpcResponse::WeightGateState { state },
-            Err(err) => IpcResponse::Error {
-                message: err.to_string(),
-            },
-        },
-        IpcRequest::GetAuditLedger => {
-            let ledger = guard.ledger();
-            let chain_valid = ledger.verify_chain().is_ok();
-            IpcResponse::AuditLedger {
-                chain_valid,
-                head_hash: ledger.head_hash().to_hex(),
-                entries: ledger.entries().to_vec(),
-            }
+        IpcRequest::Health
+        | IpcRequest::GetPolicyManifest
+        | IpcRequest::GetWeightGateState { .. }
+        | IpcRequest::GetAuditLedger => {
+            unreachable!("rotas somente leitura tratadas sob RwLock::read")
         }
-    };
-    let status = arkhe_telemetry::rpc_status(!matches!(response, IpcResponse::Error { .. }));
-    arkhe_telemetry::record_rpc_duration(rpc_method, status, start.elapsed());
-    arkhe_telemetry::meter("governance-sidecar")
-        .u64_counter("governance.sidecar.requests")
-        .with_description("Total governance-sidecar Unix IPC requests handled")
-        .build()
-        .add(
-            1,
-            &[
-                KeyValue::new("rpc.method", rpc_method),
-                KeyValue::new("rpc.status", status),
-            ],
-        );
-    response
+    }
 }
 
 /// Unix domain socket IPC server for the governance sidecar.
@@ -438,6 +467,7 @@ pub struct SidecarServer {
     socket_path: PathBuf,
     listener: UnixListener,
     engine: Arc<RwLock<GovernanceEngine>>,
+    verify_interval: Duration,
 }
 
 impl SidecarServer {
@@ -457,7 +487,14 @@ impl SidecarServer {
             socket_path,
             listener,
             engine: Arc::new(RwLock::new(engine)),
+            verify_interval: DEFAULT_LEDGER_VERIFY_INTERVAL,
         })
+    }
+
+    /// Configures the cadence of the background blocking `AuditLedger` verification task.
+    pub fn with_verify_interval(mut self, interval: Duration) -> Self {
+        self.verify_interval = interval.max(Duration::from_millis(1));
+        self
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -486,8 +523,13 @@ impl SidecarServer {
             socket_path,
             listener,
             engine,
+            verify_interval,
         } = self;
         tokio::pin!(shutdown);
+
+        let (verifier_shutdown_tx, verifier_shutdown_rx) = tokio::sync::watch::channel(false);
+        let verifier_handle =
+            spawn_ledger_verifier(Arc::clone(&engine), verify_interval, verifier_shutdown_rx);
 
         let result = loop {
             tokio::select! {
@@ -508,12 +550,89 @@ impl SidecarServer {
             }
         };
 
+        let _ = verifier_shutdown_tx.send(true);
+        let _ = verifier_handle.await;
+
         drop(listener);
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
         result
     }
+}
+
+fn spawn_ledger_verifier(
+    engine: Arc<RwLock<GovernanceEngine>>,
+    verify_interval: Duration,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(verify_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let snapshot = {
+                        let guard = engine.read().await;
+                        guard.ledger_snapshot()
+                    };
+                    let verify_task = tokio::task::spawn_blocking(move || {
+                        AuditLedger::verify_snapshot(&snapshot)
+                    });
+                    tokio::pin!(verify_task);
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            let _ = (&mut verify_task).await;
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        verify_res = &mut verify_task => {
+                            match verify_res {
+                                Ok(status) => {
+                                    if !status.chain_valid {
+                                        tracing::error!(
+                                            service = "governance-sidecar",
+                                            verified_len = status.verified_len,
+                                            error = status.last_error.as_deref().unwrap_or("unknown"),
+                                            "Verificação periódica do ledger de auditoria detectou violação de integridade"
+                                        );
+                                    }
+                                    let guard = engine.read().await;
+                                    guard.set_ledger_verification_status(status);
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        service = "governance-sidecar",
+                                        error = %err,
+                                        "Tarefa bloqueante de verificação do ledger falhou"
+                                    );
+                                    let guard = engine.read().await;
+                                    let current = guard.ledger_verification_status();
+                                    guard.set_ledger_verification_status(
+                                        LedgerVerificationStatus::invalid(
+                                            current.verified_len,
+                                            current.head_hash,
+                                            format!("falha na tarefa bloqueante de verificação: {err}"),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn handle_connection(
