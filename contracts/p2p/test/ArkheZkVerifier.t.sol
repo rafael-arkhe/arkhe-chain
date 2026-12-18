@@ -20,8 +20,7 @@ contract ArkheZkVerifierTest {
     // Vetor áureo 1: prova BN254 Groth16 real gerada pelo SP1 (succinctlabs/sp1-contracts),
     // com o prefixo seletor de 4 bytes (`0x11b6a09d`) removido para o formato de 256 bytes
     // esperado por `ArkheZkVerifier.sol:L163`.
-    bytes32 internal constant GOLDEN_SP1_VKEY_1 =
-        0x00562c19b1948ce8f360ee32da6b8e18b504b7d197d522085d3e74c072e0ff7d;
+    bytes32 internal constant GOLDEN_SP1_VKEY_1 = 0x00562c19b1948ce8f360ee32da6b8e18b504b7d197d522085d3e74c072e0ff7d;
     bytes internal constant GOLDEN_SP1_PUBLIC_VALUES_1 =
         hex"00000000000000000000000000000000000000000000000000000000000000140000000000000000000000000000000000000000000000000000000000001a6d0000000000000000000000000000000000000000000000000000000000002ac2";
     bytes internal constant GOLDEN_SP1_PROOF_256_1 =
@@ -29,8 +28,7 @@ contract ArkheZkVerifierTest {
 
     // Vetor áureo 2: prova BN254 Groth16 real gerada pelo SP1 (succinctlabs/sp1-project-template),
     // com prefixo seletor `0x11b6a09d` removido para 256 bytes.
-    bytes32 internal constant GOLDEN_SP1_VKEY_2 =
-        0x00b51cef3572d1a49ae7f4a332221cab31cdb72b131dbf28fb6ab26e15458fe2;
+    bytes32 internal constant GOLDEN_SP1_VKEY_2 = 0x00b51cef3572d1a49ae7f4a332221cab31cdb72b131dbf28fb6ab26e15458fe2;
     bytes internal constant GOLDEN_SP1_PUBLIC_VALUES_2 =
         hex"00000000000000000000000000000000000000000000000000000000000000140000000000000000000000000000000000000000000000000000000000001a6d0000000000000000000000000000000000000000000000000000000000002ac2";
     bytes internal constant GOLDEN_SP1_PROOF_256_2 =
@@ -46,8 +44,7 @@ contract ArkheZkVerifierTest {
     address internal attacker = address(0xBAD);
 
     // Pinned RISC Zero 3.1.0 image_id of p2p/crates/common/arkhe-zkvm-guest/elf/arkhe-zkvm-guest.elf
-    bytes32 internal constant GOLDEN_P2P_IMAGE_ID =
-        0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
+    bytes32 internal constant GOLDEN_P2P_IMAGE_ID = 0x3f52c1aa0f23ce1026da5a1b4a0d1e22b964c19ad3f6b8bc760f25c3332369c6;
 
     // Exact ReceiptClaim::ok(GOLDEN_P2P_IMAGE_ID, "arkhe-p2p-golden-risc0-journal-v1").digest()
     // computed by risc0-zkvm 3.1.0 in arkhe-zkvm-prover integration tests.
@@ -63,11 +60,7 @@ contract ArkheZkVerifierTest {
         require(GOLDEN_SP1_PROOF_256_1.length == 256, "golden proof 1 must be 256 bytes");
 
         uint256 gasBefore = gasleft();
-        bool ok = verifier.verifyProof(
-            GOLDEN_SP1_VKEY_1,
-            GOLDEN_SP1_PUBLIC_VALUES_1,
-            GOLDEN_SP1_PROOF_256_1
-        );
+        bool ok = verifier.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, GOLDEN_SP1_PROOF_256_1);
         uint256 gasUsed = gasBefore - gasleft();
 
         require(ok, "golden SP1 Groth16 proof 1 must verify against ArkheZkVerifier");
@@ -78,11 +71,7 @@ contract ArkheZkVerifierTest {
         require(GOLDEN_SP1_PROOF_256_2.length == 256, "golden proof 2 must be 256 bytes");
 
         uint256 gasBefore = gasleft();
-        bool ok = verifier.verifyProof(
-            GOLDEN_SP1_VKEY_2,
-            GOLDEN_SP1_PUBLIC_VALUES_2,
-            GOLDEN_SP1_PROOF_256_2
-        );
+        bool ok = verifier.verifyProof(GOLDEN_SP1_VKEY_2, GOLDEN_SP1_PUBLIC_VALUES_2, GOLDEN_SP1_PROOF_256_2);
         uint256 gasUsed = gasBefore - gasleft();
 
         require(ok, "golden SP1 Groth16 proof 2 must verify against ArkheZkVerifier");
@@ -110,11 +99,7 @@ contract ArkheZkVerifierTest {
 
         // programVKey divergente deve falhar
         require(
-            !verifier.verifyProof(
-                GOLDEN_SP1_VKEY_2,
-                GOLDEN_SP1_PUBLIC_VALUES_1,
-                GOLDEN_SP1_PROOF_256_1
-            ),
+            !verifier.verifyProof(GOLDEN_SP1_VKEY_2, GOLDEN_SP1_PUBLIC_VALUES_1, GOLDEN_SP1_PROOF_256_1),
             "wrong vkey must fail"
         );
 
@@ -128,27 +113,19 @@ contract ArkheZkVerifierTest {
 
         // Prova v4 submetida contra VK v5.0.0 deve falhar
         require(
-            !verifierV5.verifyProof(
-                GOLDEN_SP1_VKEY_1,
-                GOLDEN_SP1_PUBLIC_VALUES_1,
-                GOLDEN_SP1_PROOF_256_1
-            ),
+            !verifierV5.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, GOLDEN_SP1_PROOF_256_1),
             "v4 proof must not verify against SP1 v5.0.0 verifying key"
         );
 
         // Prova truncada
         bytes memory shortProof = new bytes(128);
         require(
-            !verifier.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, shortProof),
-            "short proof must fail"
+            !verifier.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, shortProof), "short proof must fail"
         );
 
         // Prova zerada
         bytes memory zeroProof = new bytes(256);
-        require(
-            !verifier.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, zeroProof),
-            "zero proof must fail"
-        );
+        require(!verifier.verifyProof(GOLDEN_SP1_VKEY_1, GOLDEN_SP1_PUBLIC_VALUES_1, zeroProof), "zero proof must fail");
     }
 
     function testVersionedVKeyRotationRestrictedToGovernance() public {
@@ -173,11 +150,7 @@ contract ArkheZkVerifierTest {
         require(verifierV5.versionedVKeys(programId, 2) == v2, "v2 stored");
     }
 
-    function _slice(bytes memory data, uint256 start, uint256 len)
-        internal
-        pure
-        returns (bytes memory out)
-    {
+    function _slice(bytes memory data, uint256 start, uint256 len) internal pure returns (bytes memory out) {
         out = new bytes(len);
         for (uint256 i = 0; i < len; i++) {
             out[i] = data[start + i];

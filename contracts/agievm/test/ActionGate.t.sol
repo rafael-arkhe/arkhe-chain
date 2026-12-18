@@ -1743,4 +1743,91 @@ contract ActionGateTest is Test {
         assertEq(res.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve propagar ReasonCodes.SAFETY_HOLD");
         assertEq(gate.lastNonce(signerKey), 0, "HOLD nao deve consumir nonce antes da verificacao");
     }
+
+    function test_tool_call_with_identity_and_zero_capability_flags_fails_closed() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        bytes32 issuerId = keccak256("issuer.arkhe.toolcall.v1");
+        bytes32 leaf0 = keccak256("cred.toolcall.0");
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
+        bytes32[] memory emptySiblings = new bytes32[](0);
+
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.consumeActionBudget.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 1. executeRequestV2WithIdentity com TOOL_CALL e capabilityFlags == 0 falha fechado sem consumir orçamento nem nonce.
+        (ActionGate.ActionRequestV2 memory zeroFlagsReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        zeroFlagsReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        zeroFlagsReq.capabilityFlags = 0;
+        bytes32 zeroFlagsHash = gate.computeRequestV2MessageHash(zeroFlagsReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, zeroFlagsHash);
+            zeroFlagsReq.signature = abi.encodePacked(r, s, v);
+        }
+        bytes32 nullifierZero = keccak256("null-toolcall-zero-flags");
+        IOpenACVerifier.IdentityProof memory proofZero = _buildPhase0IdentityProof(
+            leanImt,
+            nullifierZero,
+            POLICY_ID,
+            zeroFlagsHash,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
+        );
+
+        ActionGate.GateResult memory resZero = gate.executeRequestV2WithIdentity(zeroFlagsReq, proofZero);
+        assertFalse(resZero.approved);
+        assertEq(resZero.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resZero.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierZero));
+
+        // 2. TOOL_CALL com CAP_PROOF_ENVELOPE sem CAP_SKILL_PIN nem CAP_TYPED_ACTION também falha fechado.
+        (ActionGate.ActionRequestV2 memory proofOnlyReq,) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        proofOnlyReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        proofOnlyReq.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
+        proofOnlyReq.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
+        proofOnlyReq.proofEnvelope = abi.encode(bytes32(uint256(1)));
+        bytes32 proofOnlyHash = gate.computeRequestV2MessageHash(proofOnlyReq);
+        {
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, proofOnlyHash);
+            proofOnlyReq.signature = abi.encodePacked(r, s, v);
+        }
+        bytes32 nullifierProofOnly = keccak256("null-toolcall-proof-only");
+        IOpenACVerifier.IdentityProof memory proofOnlyIdentity = _buildPhase0IdentityProof(
+            leanImt,
+            nullifierProofOnly,
+            POLICY_ID,
+            proofOnlyHash,
+            issuerId,
+            leaf0,
+            root1,
+            0,
+            emptySiblings,
+            nowTs,
+            nowTs + 600
+        );
+
+        ActionGate.GateResult memory resProofOnly = gate.executeRequestV2WithIdentity(proofOnlyReq, proofOnlyIdentity);
+        assertFalse(resProofOnly.approved);
+        assertEq(resProofOnly.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(resProofOnly.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+        assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierProofOnly));
+    }
 }
