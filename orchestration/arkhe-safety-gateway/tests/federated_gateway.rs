@@ -32,9 +32,11 @@ use arkhe_safety_gateway::{
         MAX_IPC_FRAME_BYTES,
     },
     relayer::{
-        derive_evm_proof_hash, DistributorError, EvmSafetyPlaneState, HeartbeatRelayer,
-        RelayerConfig, RelayerTickOutcome, SafetyPlaneEvmClient, XClockHeartbeatState,
-        XClockObserver,
+        derive_evm_proof_hash, encode_approve_recovery_action_calldata,
+        encode_disarm_circuit_breaker_calldata, encode_place_proposal_hold_calldata,
+        encode_release_proposal_hold_calldata, solidity_selector, DistributorError,
+        EvmSafetyPlaneState, HeartbeatRelayer, RelayerConfig, RelayerTickOutcome,
+        SafetyPlaneEvmClient, XClockHeartbeatState, XClockObserver,
     },
 };
 use async_trait::async_trait;
@@ -176,6 +178,23 @@ impl XClockObserver for MockXClockSupervisor {
 struct MockSafetyPlaneOnChain {
     status: Mutex<EvmSafetyPlaneState>,
     recorded: Mutex<Vec<(u64, u64, [u8; 32])>>,
+    holds: Mutex<Vec<([u8; 32], [u8; 32])>>,
+    approvals: Mutex<Vec<[u8; 32]>>,
+    releases: Mutex<Vec<[u8; 32]>>,
+    disarms: AtomicUsize,
+}
+
+impl MockSafetyPlaneOnChain {
+    fn new(status: EvmSafetyPlaneState) -> Self {
+        Self {
+            status: Mutex::new(status),
+            recorded: Mutex::new(Vec::new()),
+            holds: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Vec::new()),
+            releases: Mutex::new(Vec::new()),
+            disarms: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -198,6 +217,40 @@ impl SafetyPlaneEvmClient for MockSafetyPlaneOnChain {
         st.last_heartbeat_block_height = juno_height;
         st.is_heartbeat_fresh = true;
         Ok(format!("0xtx-{juno_height}"))
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.holds
+            .lock()
+            .unwrap()
+            .push((proposal_hash, reason_code));
+        Ok(format!("0xhold-{}", hex::encode(&proposal_hash[..4])))
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.approvals.lock().unwrap().push(action_hash);
+        Ok(format!("0xapprove-{}", hex::encode(&action_hash[..4])))
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.releases.lock().unwrap().push(proposal_hash);
+        Ok(format!("0xrelease-{}", hex::encode(&proposal_hash[..4])))
+    }
+
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+        let count = self.disarms.fetch_add(1, Ordering::SeqCst) + 1;
+        self.status.lock().unwrap().circuit_breaker_tripped = false;
+        Ok(format!("0xdisarm-{count}"))
     }
 }
 
@@ -449,17 +502,14 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
             last_unjail_time: 0,
         })),
     });
-    let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(EvmSafetyPlaneState {
-            circuit_breaker_tripped: false,
-            safety_veto_active: false,
-            heartbeat_enforced: true,
-            heartbeat_ttl_seconds: 30,
-            last_heartbeat_block_height: 99,
-            is_heartbeat_fresh: true,
-        }),
-        recorded: Mutex::new(Vec::new()),
-    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: false,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
 
     let relayer = HeartbeatRelayer::new(
         supervisor.clone(),
@@ -715,17 +765,14 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
             last_unjail_time: 0,
         })),
     });
-    let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(EvmSafetyPlaneState {
-            circuit_breaker_tripped: false,
-            safety_veto_active: false,
-            heartbeat_enforced: true,
-            heartbeat_ttl_seconds: 30,
-            last_heartbeat_block_height: 99,
-            is_heartbeat_fresh: true,
-        }),
-        recorded: Mutex::new(Vec::new()),
-    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: false,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
     let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
     let relayer = HeartbeatRelayer::new(
         supervisor,
@@ -957,5 +1004,111 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     );
 
     let _ = mock_daemon_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_gateway_dispatches_l7_hold_and_recovery_via_safety_plane_client() {
+    let dir = unique_dir("l7-dispatch");
+    let daemon_sock = dir.join("daemon.sock");
+
+    let proposal_hash = [0xA1u8; 32];
+    let reason_code = [0xB2u8; 32];
+    let action_hash = [0xC3u8; 32];
+
+    // 1. Verifica os seletores Solidity e a codificação ABI determinística das 4 operações L7.
+    let hold_cd = encode_place_proposal_hold_calldata(proposal_hash, reason_code);
+    assert_eq!(hold_cd.len(), 68);
+    assert_eq!(
+        &hold_cd[..4],
+        &solidity_selector("placeProposalHold(bytes32,bytes32)")
+    );
+    assert_eq!(&hold_cd[4..36], &proposal_hash);
+    assert_eq!(&hold_cd[36..68], &reason_code);
+
+    let approve_cd = encode_approve_recovery_action_calldata(action_hash);
+    assert_eq!(approve_cd.len(), 36);
+    assert_eq!(
+        &approve_cd[..4],
+        &solidity_selector("approveRecoveryAction(bytes32)")
+    );
+    assert_eq!(&approve_cd[4..36], &action_hash);
+
+    let release_cd = encode_release_proposal_hold_calldata(proposal_hash);
+    assert_eq!(release_cd.len(), 36);
+    assert_eq!(
+        &release_cd[..4],
+        &solidity_selector("releaseProposalHold(bytes32)")
+    );
+    assert_eq!(&release_cd[4..36], &proposal_hash);
+
+    let disarm_cd = encode_disarm_circuit_breaker_calldata();
+    assert_eq!(disarm_cd.len(), 4);
+    assert_eq!(
+        &disarm_cd[..4],
+        &solidity_selector("disarmCircuitBreaker()")
+    );
+
+    // 2. Verifica despacho operacional via HeartbeatRelayer -> SafetyPlaneEvmClient.
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(XClockHeartbeatState {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: true,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let relayer = HeartbeatRelayer::new(
+        supervisor,
+        onchain.clone(),
+        daemon_client,
+        RelayerConfig::default(),
+    );
+
+    let hold_tx = relayer
+        .place_proposal_hold(proposal_hash, reason_code)
+        .await
+        .expect("place_proposal_hold deve despachar via SafetyPlaneEvmClient");
+    assert!(hold_tx.starts_with("0xhold-"));
+
+    let approve_tx = relayer
+        .approve_recovery_action(action_hash)
+        .await
+        .expect("approve_recovery_action deve despachar via SafetyPlaneEvmClient");
+    assert!(approve_tx.starts_with("0xapprove-"));
+
+    let release_tx = relayer
+        .release_proposal_hold(proposal_hash)
+        .await
+        .expect("release_proposal_hold deve despachar via SafetyPlaneEvmClient");
+    assert!(release_tx.starts_with("0xrelease-"));
+
+    let disarm_tx = relayer
+        .disarm_circuit_breaker()
+        .await
+        .expect("disarm_circuit_breaker deve despachar via SafetyPlaneEvmClient");
+    assert_eq!(disarm_tx, "0xdisarm-1");
+
+    assert_eq!(
+        *onchain.holds.lock().unwrap(),
+        vec![(proposal_hash, reason_code)]
+    );
+    assert_eq!(*onchain.approvals.lock().unwrap(), vec![action_hash]);
+    assert_eq!(*onchain.releases.lock().unwrap(), vec![proposal_hash]);
+    assert_eq!(onchain.disarms.load(Ordering::SeqCst), 1);
+    assert!(!onchain.status.lock().unwrap().circuit_breaker_tripped);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

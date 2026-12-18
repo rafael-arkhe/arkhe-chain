@@ -42,6 +42,10 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function canPerformContainment(address, ContainmentDomain) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
     function getProposalHoldState(bytes32) external pure override returns (ProposalHoldState) {
         revert("safety-plane-unavailable");
     }
@@ -204,7 +208,6 @@ contract AgiN1GateFacadeTest is Test {
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
 
         facade = new AgiN1GateFacade(
             verifier,
@@ -221,6 +224,15 @@ contract AgiN1GateFacadeTest is Test {
         seamS7 = new SeamS7Stub();
         facade.setSeamS7(seamS7);
         safetyPlane.setAuthorizedGate(address(facade));
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
+    }
+
+    function _approveQuorum(bytes32 actionType, bytes32 targetId) internal {
+        bytes32 actionHash = safetyPlane.computeRecoveryActionHash(actionType, targetId, safetyPlane.recoveryNonce());
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(actionHash);
     }
 
     function _defaultProposal() internal view returns (AgiN1GateFacade.Proposal memory p) {
@@ -516,6 +528,8 @@ contract AgiN1GateFacadeTest is Test {
         bytes memory sig = _signProposal(facade, PROPOSER_PK, p, ctx);
 
         safetyPlane.setHeartbeatRelayer(relayer);
+        _approveQuorum(safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(120))));
+        vm.prank(guardian);
         safetyPlane.setHeartbeatConfig(true, 120);
 
         // Ausente -> REJECTED_INDETERMINATE
@@ -534,6 +548,8 @@ contract AgiN1GateFacadeTest is Test {
         assertEq(dFresh.reasonCode, ReasonCodes.APPROVED);
 
         // Zero-TTL -> REJECTED_INDETERMINATE
+        _approveQuorum(safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(0))));
+        vm.prank(guardian);
         safetyPlane.setHeartbeatConfig(true, 0);
         p.nonce = 3;
         sig = _signProposal(facade, PROPOSER_PK, p, ctx);
@@ -542,6 +558,8 @@ contract AgiN1GateFacadeTest is Test {
         assertEq(dZero.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
 
         // Expirado -> REJECTED_INDETERMINATE
+        _approveQuorum(safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(120))));
+        vm.prank(guardian);
         safetyPlane.setHeartbeatConfig(true, 120);
         uint64 warpedTs = 1_700_000_000 + 121;
         vm.warp(warpedTs);
@@ -714,6 +732,8 @@ contract AgiN1GateFacadeTest is Test {
             uint64(block.timestamp + 1 days),
             keccak256("agi-n1-policy-doc-versioned")
         );
+        _approveQuorum(safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(POLICY_ID, v1PolicyVer)));
+        vm.prank(guardian);
         safetyPlane.setActivePolicy(POLICY_ID, v1PolicyVer);
 
         // A. Versão pinada com modelId correspondente aprova.
@@ -770,7 +790,6 @@ contract AgiN1GateFacadeTest is Test {
         goldenSafetyPlane.setModelAllowed(modelId, true);
         goldenSafetyPlane.setWindowConfig(3600, 100);
         goldenSafetyPlane.setSignatureVerifier(verifier);
-        goldenSafetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         vm.stopPrank();
 
         address facadeDeployer = address(0xD001);
@@ -791,8 +810,10 @@ contract AgiN1GateFacadeTest is Test {
         goldenFacade.setSeamS7(seamS7);
         vm.stopPrank();
 
-        vm.prank(safetyDeployer);
+        vm.startPrank(safetyDeployer);
         goldenSafetyPlane.setAuthorizedGate(address(goldenFacade));
+        goldenSafetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
+        vm.stopPrank();
 
         address indetDeployer = address(0xD002);
         vm.setNonce(indetDeployer, 0);
@@ -899,6 +920,8 @@ contract AgiN1GateFacadeTest is Test {
         );
         strictFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         strictFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        _approveQuorum(safetyPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(strictFacade))));
+        vm.prank(guardian);
         safetyPlane.setAuthorizedGate(address(strictFacade));
 
         AgiN1GateFacade.Proposal memory p1 = _defaultProposal();

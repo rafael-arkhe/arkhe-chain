@@ -753,6 +753,71 @@ mod tests {
             self.state.lock().unwrap().last_heartbeat_block_height = juno_height;
             Ok("0xdeadbeef".into())
         }
+
+        async fn place_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _reason_code: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xhold".into())
+        }
+
+        async fn approve_recovery_action(
+            &self,
+            _action_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xapprove".into())
+        }
+
+        async fn release_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xrelease".into())
+        }
+
+        async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+            Ok("0xdisarm".into())
+        }
+    }
+
+    #[test]
+    fn encodes_l7_hold_and_recovery_abi_calldata_deterministically() {
+        let proposal_hash = [0x11u8; 32];
+        let reason_code = [0x22u8; 32];
+        let action_hash = [0x33u8; 32];
+
+        let hold_cd = encode_place_proposal_hold_calldata(proposal_hash, reason_code);
+        assert_eq!(hold_cd.len(), 4 + 64);
+        assert_eq!(
+            &hold_cd[0..4],
+            &solidity_selector("placeProposalHold(bytes32,bytes32)")
+        );
+        assert_eq!(&hold_cd[4..36], &proposal_hash);
+        assert_eq!(&hold_cd[36..68], &reason_code);
+
+        let approve_cd = encode_approve_recovery_action_calldata(action_hash);
+        assert_eq!(approve_cd.len(), 4 + 32);
+        assert_eq!(
+            &approve_cd[0..4],
+            &solidity_selector("approveRecoveryAction(bytes32)")
+        );
+        assert_eq!(&approve_cd[4..36], &action_hash);
+
+        let release_cd = encode_release_proposal_hold_calldata(proposal_hash);
+        assert_eq!(release_cd.len(), 4 + 32);
+        assert_eq!(
+            &release_cd[0..4],
+            &solidity_selector("releaseProposalHold(bytes32)")
+        );
+        assert_eq!(&release_cd[4..36], &proposal_hash);
+
+        let disarm_cd = encode_disarm_circuit_breaker_calldata();
+        assert_eq!(disarm_cd.len(), 4);
+        assert_eq!(
+            &disarm_cd[0..4],
+            &solidity_selector("disarmCircuitBreaker()")
+        );
     }
 
     #[test]

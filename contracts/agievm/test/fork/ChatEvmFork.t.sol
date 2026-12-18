@@ -170,12 +170,12 @@ contract ChatEvmForkTest is Test {
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
 
         AgiN1GateFacade facade =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, policyId, "2026.12.13-m4", 4_000, 7_500, 1);
         facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
         safetyPlane.setAuthorizedGate(address(facade));
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
 
         bytes32[] memory refs = new bytes32[](1);
         refs[0] = keccak256("m4-fork-evidence-001");

@@ -8,6 +8,7 @@ import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
@@ -320,6 +321,7 @@ contract Stage3IntegrationTest {
     function test_m1_veto_proposal_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, address(this));
         safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
         _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.SAFETY_HOLD);
     }

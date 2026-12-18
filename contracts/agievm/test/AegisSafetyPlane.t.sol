@@ -80,7 +80,6 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
-        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         safetyPlane.setWindowConfig(60, 3);
         safetyPlane.setModelWindowBudget(MODEL_ID, 2);
         safetyPlane.setRequireRegisteredClaim(true);
@@ -97,6 +96,18 @@ contract AegisSafetyPlaneTest is Test {
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+    }
+
+    function _approveQuorum(SafetyPlane plane, bytes32 actionType, bytes32 targetId)
+        internal
+        returns (bytes32 actionHash)
+    {
+        actionHash = plane.computeRecoveryActionHash(actionType, targetId, plane.recoveryNonce());
+        vm.prank(warden1);
+        plane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        plane.approveRecoveryAction(actionHash);
     }
 
     function _sign(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig) {
@@ -186,6 +197,10 @@ contract AegisSafetyPlaneTest is Test {
     }
 
     function test_heartbeat_ttl_enforced_solely_by_safety_plane_fail_closed() public {
+        _approveQuorum(
+            safetyPlane, safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(30)))
+        );
+        vm.prank(warden2);
         safetyPlane.setHeartbeatConfig(true, 30);
         safetyPlane.setHeartbeatRelayer(GUARDIAN_ALPHA);
         vm.prank(GUARDIAN_ALPHA);
@@ -361,5 +376,241 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_HASH));
         safetyPlane.releaseProposalHold(PROPOSAL_HASH);
+    }
+
+    function test_guardian_domain_matrix_rejects_cross_domain_containment() public {
+        address attendant = address(0xA77E);
+        bytes32 consentScope = keccak256("consent:scope:lgpd:v1");
+        bytes32 holdProposalBeta = keccak256("proposal-hold-beta");
+        bytes32 holdProposalWarden = keccak256("proposal-hold-warden");
+
+        safetyPlane.setAuthorizedAttendant(attendant, true);
+        safetyPlane.registerConsentScope(consentScope, false, uint64(block.timestamp + 1 days), keccak256("purpose"));
+
+        // Consulta explícita de domínio canPerformContainment.
+        assertTrue(
+            safetyPlane.canPerformContainment(GUARDIAN_ALPHA, IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL)
+        );
+        assertFalse(
+            safetyPlane.canPerformContainment(
+                GUARDIAN_ALPHA, IGuardianHierarchy.ContainmentDomain.PROPOSAL_AND_ATTENDANT
+            )
+        );
+        assertFalse(
+            safetyPlane.canPerformContainment(GUARDIAN_ALPHA, IGuardianHierarchy.ContainmentDomain.CONSENT_COMPLIANCE)
+        );
+
+        assertFalse(
+            safetyPlane.canPerformContainment(GUARDIAN_BETA, IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL)
+        );
+        assertTrue(
+            safetyPlane.canPerformContainment(
+                GUARDIAN_BETA, IGuardianHierarchy.ContainmentDomain.PROPOSAL_AND_ATTENDANT
+            )
+        );
+        assertFalse(
+            safetyPlane.canPerformContainment(GUARDIAN_BETA, IGuardianHierarchy.ContainmentDomain.CONSENT_COMPLIANCE)
+        );
+
+        assertFalse(
+            safetyPlane.canPerformContainment(GUARDIAN_GAMMA, IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL)
+        );
+        assertFalse(
+            safetyPlane.canPerformContainment(
+                GUARDIAN_GAMMA, IGuardianHierarchy.ContainmentDomain.PROPOSAL_AND_ATTENDANT
+            )
+        );
+        assertTrue(
+            safetyPlane.canPerformContainment(GUARDIAN_GAMMA, IGuardianHierarchy.ContainmentDomain.CONSENT_COMPLIANCE)
+        );
+
+        assertTrue(safetyPlane.canPerformContainment(warden1, IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL));
+        assertTrue(
+            safetyPlane.canPerformContainment(warden1, IGuardianHierarchy.ContainmentDomain.PROPOSAL_AND_ATTENDANT)
+        );
+        assertTrue(safetyPlane.canPerformContainment(warden1, IGuardianHierarchy.ContainmentDomain.CONSENT_COMPLIANCE));
+        assertFalse(
+            safetyPlane.canPerformContainment(address(0), IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL)
+        );
+        assertFalse(safetyPlane.canPerformContainment(signer, IGuardianHierarchy.ContainmentDomain.EXECUTION_AND_MODEL));
+
+        // ALPHA: permitido em EXECUTION_AND_MODEL; rejeitado em PROPOSAL_AND_ATTENDANT e CONSENT_COMPLIANCE.
+        vm.prank(GUARDIAN_ALPHA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.placeProposalHold(holdProposalBeta, ReasonCodes.SAFETY_HOLD);
+
+        vm.prank(GUARDIAN_ALPHA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.revokeAuthorizedAttendant(attendant);
+
+        vm.prank(GUARDIAN_ALPHA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.revokeConsentScope(consentScope);
+
+        vm.prank(GUARDIAN_ALPHA);
+        safetyPlane.tripCircuitBreaker();
+        assertTrue(safetyPlane.circuitBreakerTripped());
+
+        vm.prank(GUARDIAN_ALPHA);
+        safetyPlane.pauseModel(MODEL_ID);
+        assertTrue(safetyPlane.pausedModel(MODEL_ID));
+
+        // BETA: permitido em PROPOSAL_AND_ATTENDANT; rejeitado em EXECUTION_AND_MODEL e CONSENT_COMPLIANCE.
+        vm.prank(GUARDIAN_BETA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.tripCircuitBreaker();
+
+        vm.prank(GUARDIAN_BETA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.pauseModel(MODEL_ID);
+
+        vm.prank(GUARDIAN_BETA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.revokeConsentScope(consentScope);
+
+        vm.prank(GUARDIAN_BETA);
+        safetyPlane.placeProposalHold(holdProposalBeta, ReasonCodes.SAFETY_HOLD);
+        assertEq(
+            uint256(safetyPlane.getProposalHoldState(holdProposalBeta)),
+            uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+        );
+
+        vm.prank(GUARDIAN_BETA);
+        safetyPlane.revokeAuthorizedAttendant(attendant);
+        assertFalse(safetyPlane.isAuthorizedAttendant(attendant));
+
+        // GAMMA: permitido em CONSENT_COMPLIANCE; rejeitado em EXECUTION_AND_MODEL e PROPOSAL_AND_ATTENDANT.
+        vm.prank(GUARDIAN_GAMMA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.tripCircuitBreaker();
+
+        vm.prank(GUARDIAN_GAMMA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.pauseModel(MODEL_ID);
+
+        vm.prank(GUARDIAN_GAMMA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.placeProposalHold(holdProposalWarden, ReasonCodes.SAFETY_HOLD);
+
+        vm.prank(GUARDIAN_GAMMA);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.revokeAuthorizedAttendant(attendant);
+
+        vm.prank(GUARDIAN_GAMMA);
+        safetyPlane.revokeConsentScope(consentScope);
+        assertFalse(safetyPlane.isConsentScopeActive(consentScope));
+
+        // WARDEN: mantém autoridade em todos os três domínios de contenção.
+        safetyPlane.setAuthorizedAttendant(attendant, true);
+        safetyPlane.registerConsentScope(consentScope, false, uint64(block.timestamp + 1 days), keccak256("purpose"));
+
+        vm.startPrank(warden1);
+        safetyPlane.tripCircuitBreaker();
+        safetyPlane.pauseModel(MODEL_ID);
+        safetyPlane.placeProposalHold(holdProposalWarden, ReasonCodes.SAFETY_HOLD);
+        safetyPlane.revokeAuthorizedAttendant(attendant);
+        safetyPlane.revokeConsentScope(consentScope);
+        vm.stopPrank();
+
+        assertEq(
+            uint256(safetyPlane.getProposalHoldState(holdProposalWarden)),
+            uint256(IGuardianHierarchy.ProposalHoldState.HELD)
+        );
+        assertFalse(safetyPlane.isAuthorizedAttendant(attendant));
+        assertFalse(safetyPlane.isConsentScopeActive(consentScope));
+    }
+
+    function test_admin_mutations_require_triumvirate_quorum_after_bootstrap() public {
+        address newAlpha = address(0x60A2D999);
+        address newGate = address(0x6A7E9999);
+        ECDSAVerifier newVerifier = new ECDSAVerifier();
+        uint256 policyV2 = policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope-aegis-v2"),
+            uint64(block.timestamp + 86400),
+            keccak256("aegis-policy-document-v2")
+        );
+
+        // 1. Bootstrap pré-triunvirato continua permitido ao admin em uma instância nova.
+        SafetyPlane bootstrapPlane = new SafetyPlane(policyRegistry);
+        assertFalse(bootstrapPlane.triumvirateConfigured());
+        bootstrapPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha);
+        bootstrapPlane.setAuthorizedGate(newGate);
+        bootstrapPlane.setSignatureVerifier(newVerifier);
+        bootstrapPlane.setActivePolicy(POLICY_ID, policyV2);
+        bootstrapPlane.setHeartbeatConfig(true, 45);
+        assertEq(bootstrapPlane.guardianAlpha(), newAlpha);
+        assertEq(bootstrapPlane.authorizedGate(), newGate);
+        assertEq(address(bootstrapPlane.signatureVerifier()), address(newVerifier));
+        assertEq(bootstrapPlane.activePolicyVersion(), policyV2);
+        assertTrue(bootstrapPlane.heartbeatEnforced());
+        assertEq(bootstrapPlane.heartbeatTtlSeconds(), 45);
+
+        // 2. Pós-bootstrap (triumvirateConfigured == true), admin unilateral reverte com Unauthorized() nas 5 mutações.
+        assertTrue(safetyPlane.triumvirateConfigured());
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setAuthorizedGate(newGate);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setSignatureVerifier(newVerifier);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setActivePolicy(POLICY_ID, policyV2);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setHeartbeatConfig(true, 90);
+
+        // 3. Um único Warden sem quórum 2-de-3 reverte com QuorumNotReached.
+        uint256 startNonce = safetyPlane.recoveryNonce();
+        bytes32 guardianTarget = keccak256(abi.encode(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha));
+        bytes32 expectedHash =
+            safetyPlane.computeRecoveryActionHash(safetyPlane.RECOVERY_SET_GUARDIAN_AI(), guardianTarget, startNonce);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, expectedHash, uint8(0), uint8(2)));
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha);
+
+        // 4. Com quórum 2-de-3 do Warden Triumvirate, todas as 5 mutações são executadas e consomem recoveryNonce.
+        _approveQuorum(safetyPlane, safetyPlane.RECOVERY_SET_GUARDIAN_AI(), guardianTarget);
+        vm.prank(warden2);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newAlpha);
+        assertEq(safetyPlane.guardianAlpha(), newAlpha);
+        assertEq(safetyPlane.recoveryNonce(), startNonce + 1);
+
+        _approveQuorum(safetyPlane, safetyPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(newGate)));
+        vm.prank(warden1);
+        safetyPlane.setAuthorizedGate(newGate);
+        assertEq(safetyPlane.authorizedGate(), newGate);
+        assertEq(safetyPlane.recoveryNonce(), startNonce + 2);
+
+        _approveQuorum(
+            safetyPlane, safetyPlane.RECOVERY_SET_SIGNATURE_VERIFIER(), keccak256(abi.encode(address(newVerifier)))
+        );
+        vm.prank(warden3);
+        safetyPlane.setSignatureVerifier(newVerifier);
+        assertEq(address(safetyPlane.signatureVerifier()), address(newVerifier));
+        assertEq(safetyPlane.recoveryNonce(), startNonce + 3);
+
+        _approveQuorum(
+            safetyPlane, safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(POLICY_ID, policyV2))
+        );
+        vm.prank(warden2);
+        safetyPlane.setActivePolicy(POLICY_ID, policyV2);
+        assertEq(safetyPlane.activePolicyVersion(), policyV2);
+        assertEq(safetyPlane.recoveryNonce(), startNonce + 4);
+
+        _approveQuorum(
+            safetyPlane, safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(90)))
+        );
+        vm.prank(warden1);
+        safetyPlane.setHeartbeatConfig(true, 90);
+        assertTrue(safetyPlane.heartbeatEnforced());
+        assertEq(safetyPlane.heartbeatTtlSeconds(), 90);
+        assertEq(safetyPlane.recoveryNonce(), startNonce + 5);
     }
 }

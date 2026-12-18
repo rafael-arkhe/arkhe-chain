@@ -84,6 +84,7 @@ contract SafetyPlaneDeployContractTest is Test {
         prodPlane.setSignatureVerifier(verifier);
         prodPlane.setActivePolicy(POLICY_ID, policyVersion);
         prodPlane.setModelAllowed(MODEL_ID, true);
+        prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, address(0x60A2D1A2));
         prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
 
@@ -281,6 +282,14 @@ contract SafetyPlaneDeployContractTest is Test {
         uint256 windowId;
         if (!isStub) {
             SafetyPlane prod = SafetyPlane(address(plane));
+            bytes32 gateActionHash = prod.computeRecoveryActionHash(
+                prod.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(gate))), prod.recoveryNonce()
+            );
+            vm.prank(guardian);
+            prod.approveRecoveryAction(gateActionHash);
+            vm.prank(warden2);
+            prod.approveRecoveryAction(gateActionHash);
+            vm.prank(guardian);
             prod.setAuthorizedGate(address(gate));
             prod.setWindowConfig(3600, 10);
             windowId = block.timestamp / prod.windowDuration();
@@ -352,10 +361,18 @@ contract SafetyPlaneDeployContractTest is Test {
     function test_triumvirate_quorum_releases_hold_and_restores_execution() public {
         ActionGate gate = new ActionGate(prodPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
+        bytes32 gateActionHash = prodPlane.computeRecoveryActionHash(
+            prodPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(address(gate))), prodPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        prodPlane.approveRecoveryAction(gateActionHash);
+        vm.prank(warden2);
+        prodPlane.approveRecoveryAction(gateActionHash);
+        vm.prank(guardian);
         prodPlane.setAuthorizedGate(address(gate));
 
-        // Guardian AI GAMMA suspende proposta em HOLD imediatamente (fail-closed).
-        vm.prank(GUARDIAN_GAMMA);
+        // Guardian AI BETA (domínio PROPOSAL_AND_ATTENDANT) suspende proposta em HOLD imediatamente (fail-closed).
+        vm.prank(address(0x60A2D1A2));
         prodPlane.placeProposalHold(PROPOSAL_GATE_APPROVED, ReasonCodes.SAFETY_HOLD);
         assertEq(
             uint256(prodPlane.getProposalHoldState(PROPOSAL_GATE_APPROVED)),

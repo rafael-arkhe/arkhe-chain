@@ -68,7 +68,6 @@ contract ActionGateTrustDecayTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.setActivePolicy(POLICY_ID, 1);
-        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
 
@@ -80,6 +79,7 @@ contract ActionGateTrustDecayTest is Test {
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce)
@@ -228,6 +228,16 @@ contract ActionGateTrustDecayTest is Test {
             uint64(block.timestamp + 30 days),
             keccak256("policy-doc-2")
         );
+        bytes32 policyActionHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_ACTIVE_POLICY(),
+            keccak256(abi.encode(POLICY_ID, uint256(2))),
+            safetyPlane.recoveryNonce()
+        );
+        vm.prank(guardian);
+        safetyPlane.approveRecoveryAction(policyActionHash);
+        vm.prank(address(0x2002));
+        safetyPlane.approveRecoveryAction(policyActionHash);
+        vm.prank(guardian);
         safetyPlane.setActivePolicy(POLICY_ID, 2);
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
