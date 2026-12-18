@@ -28,8 +28,8 @@ COMPILED_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
 DEFAULT_TARGETS: tuple[str, ...] = (
-    "src/main.rs",
-    "src/error.rs",
+    "kernel/arkhe-chain/src/main.rs",
+    "kernel/arkhe-chain/src/error.rs",
 )
 
 
@@ -57,6 +57,11 @@ def scan_file(path: Path) -> list[str]:
 
 
 def collect_files(targets: list[Path]) -> list[Path]:
+    missing = [target for target in targets if not target.exists()]
+    if missing:
+        missing_list = ", ".join(str(path) for path in missing)
+        raise FileNotFoundError(f"alvos inexistentes: {missing_list}")
+
     files: list[Path] = []
     for target in targets:
         if target.is_file():
@@ -76,8 +81,21 @@ def main(argv: list[str] | None = None) -> int:
         else [repo_root / rel for rel in DEFAULT_TARGETS]
     )
 
+    try:
+        files = collect_files(targets)
+    except FileNotFoundError as exc:
+        print(f"ERRO: falha fechada na verificação pt-BR ({exc}).", file=sys.stderr)
+        return 1
+
+    if not files:
+        print(
+            "ERRO: nenhum arquivo elegível (.rs, .ts, .py) encontrado nos alvos informados.",
+            file=sys.stderr,
+        )
+        return 1
+
     violations: list[str] = []
-    for file_path in collect_files(targets):
+    for file_path in files:
         violations.extend(scan_file(file_path))
 
     if violations:
