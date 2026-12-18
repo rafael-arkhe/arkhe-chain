@@ -26,7 +26,8 @@ pub fn verify(
     if proof.policy_digest != policy || spec.policy_digest != policy {
         return Err("Lean 4 refinement policy digest mismatch");
     }
-    if proof.kernel_mode != REQUIRED_KERNEL_MODE || spec.required_kernel_mode != REQUIRED_KERNEL_MODE
+    if proof.kernel_mode != REQUIRED_KERNEL_MODE
+        || spec.required_kernel_mode != REQUIRED_KERNEL_MODE
     {
         return Err("Lean 4 refinement requires lean4-ffi kernel_mode");
     }
@@ -209,10 +210,9 @@ mod tests {
         assert!(verify(&proof, &empty_verifiers, policy, &intent, &worker).is_err());
 
         let mut duplicate_key_policy = spec.clone();
-        duplicate_key_policy.trusted_verifiers.insert(
-            "verifier-3".into(),
-            keys[0].verifying_key().to_bytes(),
-        );
+        duplicate_key_policy
+            .trusted_verifiers
+            .insert("verifier-3".into(), keys[0].verifying_key().to_bytes());
         assert!(verify(&proof, &duplicate_key_policy, policy, &intent, &worker).is_err());
 
         // Chave fraca (ponto de identidade de pequena ordem no Ed25519).
@@ -220,8 +220,8 @@ mod tests {
         weak_key_policy.trusted_verifiers.insert(
             "verifier-3".into(),
             [
-                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0,
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
             ],
         );
         assert!(verify(&proof, &weak_key_policy, policy, &intent, &worker).is_err());
