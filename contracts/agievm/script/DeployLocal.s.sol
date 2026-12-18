@@ -8,11 +8,13 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
+import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
 import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 /// @title DeployLocal
-/// @notice Script Foundry determinístico para deploy local do AGIEVM com `SafetyPlane` real no Anvil.
+/// @notice Script Foundry determinístico para deploy local do AGIEVM com `SafetyPlane`, `SeamS6AxiomaticCore` e `SeamS7AuthorityVerifier` reais no Anvil.
 contract DeployLocal is Script {
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -26,6 +28,8 @@ contract DeployLocal is Script {
     bytes32 public constant DEFAULT_POLICY_METADATA_HASH = keccak256("aegis-policy-local-default-v1");
     uint64 public constant DEFAULT_POLICY_TTL = 365 days;
     bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-mock-v0");
+    bytes32 public constant CANONICAL_CONSTITUTIONAL_ROOT =
+        0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
 
     function run()
         external
@@ -39,6 +43,7 @@ contract DeployLocal is Script {
             WormGraphCheckpointAnchor checkpointAnchor
         )
     {
+        address deployer = vm.addr(ANVIL_DEFAULT_PK);
         vm.startBroadcast(ANVIL_DEFAULT_PK);
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
@@ -57,7 +62,7 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.configureWardenTriumvirate(vm.addr(ANVIL_DEFAULT_PK), ANVIL_WARDEN_2, ANVIL_WARDEN_3);
+        safetyPlane.configureWardenTriumvirate(deployer, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
@@ -68,9 +73,18 @@ contract DeployLocal is Script {
         registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
         gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         safetyPlane.setAuthorizedGate(address(gate));
+
+        SeamS6AxiomaticCore seamS6 = new SeamS6AxiomaticCore(CANONICAL_CONSTITUTIONAL_ROOT, deployer);
+        gate.setSeamS6(seamS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(seamS6.constitutionalRoot());
+
+        SeamS7AuthorityVerifier seamS7 = new SeamS7AuthorityVerifier(deployer);
+        gate.setSeamS7(seamS7);
+
         receiptAnchor = new WormGraphReceiptAnchor(address(gate));
         gate.setReceiptAnchor(receiptAnchor);
-        checkpointAnchor = new WormGraphCheckpointAnchor(vm.addr(ANVIL_DEFAULT_PK));
+        checkpointAnchor = new WormGraphCheckpointAnchor(deployer);
 
         vm.stopBroadcast();
     }
