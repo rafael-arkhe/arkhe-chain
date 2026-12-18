@@ -108,7 +108,7 @@ async fn question_through_http_hybrid_reranking_citations_and_inclusion() {
     tampered.inclusion_proof.leaf_count = 0;
     assert!(!tampered.verify("a", &root));
     let mut tampered = proof.clone();
-    tampered.inclusion_proof.steps[0].hash[0] ^= 1;
+    tampered.inclusion_proof.proof.hashes[0][0] ^= 1;
     assert!(!tampered.verify("a", &root));
 }
 
