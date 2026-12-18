@@ -48,6 +48,7 @@ fn candidate(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id,
+        formal_invariant_proof: None,
     }
 }
 impl<K: Kernel, B: CommunityBackend, V: Revalidator, R: PolicyResolver> Executor<K, B, V, R> {

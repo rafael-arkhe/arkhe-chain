@@ -1,7 +1,7 @@
 """Governança RSI local via `arkhe_ann_py` e ponte IPC cognitiva do `arkhe-chain`.
 
 Substitui a dependência arquivada `agi-core` por:
-- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle`.
+- Verificação criptográfica de pacotes RSI via `arkhe_ann_py.verify_rsi_evidence_bundle_with_policy`.
 - Consulta read-only isolada ao contrato IPC JSON stdin/stdout de
   `arkhe_runtime.bridge_worker` (sem sockets de rede nem credenciais de host).
 - Delegação de checkpoints e rollback ao coordenador Rust/SQLite WAL via tokens
@@ -387,6 +387,8 @@ class CognitionBridgeConfig:
     wall_timeout_secs: float = 5.0
     cpu_limit_secs: int = 2
     policy: VerificationPolicy = field(default_factory=VerificationPolicy.strict)
+    trusted_nostr_pubkeys: tuple[str, ...] = ()
+    policy_ceiling: Any = None
     allow_deterministic_fallback: bool | None = None
     max_prediction_error: float | None = None
     blocked_anchors: tuple[str, ...] | None = None
@@ -431,7 +433,14 @@ class CognitionBridgeConfig:
                 blocked_anchors=effective_blocked_anchors,
             )
 
+        if isinstance(self.trusted_nostr_pubkeys, (str, bytes, bytearray)):
+            raise ValueError(
+                "trusted_nostr_pubkeys deve ser uma sequência de chaves hexadecimais, não string isolada."
+            )
+        normalized_trusted_pubkeys = tuple(str(k) for k in self.trusted_nostr_pubkeys)
+
         object.__setattr__(self, "policy", effective_policy)
+        object.__setattr__(self, "trusted_nostr_pubkeys", normalized_trusted_pubkeys)
         object.__setattr__(self, "allow_deterministic_fallback", effective_allow_fallback)
         object.__setattr__(self, "max_prediction_error", effective_max_error)
         object.__setattr__(self, "blocked_anchors", effective_blocked_anchors)
@@ -457,6 +466,13 @@ class CognitionBridgeConfig:
         else:
             max_prediction_error = base_policy.max_prediction_error
 
+        raw_trusted_pubkeys = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS")
+        trusted_nostr_pubkeys = (
+            _parse_trusted_pubkeys_csv(raw_trusted_pubkeys)
+            if raw_trusted_pubkeys is not None
+            else ()
+        )
+
         return cls(
             runtime_id=runtime_id,
             runtime_url=os.environ.get("ARKHE_RUNTIME_URL") or None,
@@ -467,6 +483,7 @@ class CognitionBridgeConfig:
             wall_timeout_secs=float(os.environ.get("ARKHE_BRIDGE_TIMEOUT_SECS", "5.0")),
             cpu_limit_secs=max(1, int(os.environ.get("ARKHE_BRIDGE_CPU_LIMIT_SECS", "2"))),
             policy=base_policy,
+            trusted_nostr_pubkeys=trusted_nostr_pubkeys,
             allow_deterministic_fallback=allow_fallback,
             max_prediction_error=max_prediction_error,
         )
@@ -532,27 +549,153 @@ def _is_non_production_evidence_bundle(bundle: Mapping[str, Any] | str) -> bool:
     return False
 
 
-def _serialize_bounds_for_ipc(bounds: Any) -> dict[str, int] | None:
-    """Serializa limites de convergência para o contrato JSON IPC do bridge_worker."""
-    if bounds is None:
-        return None
-    if isinstance(bounds, Mapping):
-        return {str(k): int(v) for k, v in bounds.items()}
-    required = ("max_weight_norm_fp", "max_loss_delta_fp", "min_entropy_fp", "max_entropy_fp")
-    if all(hasattr(bounds, attr) for attr in required):
-        return {attr: int(getattr(bounds, attr)) for attr in required}
-    raise GovernanceLeaseError(
-        "Objeto bounds inválido para delegação de verificação RSI via bridge_worker IPC."
+_LOWERCASE_HEX_CHARS = frozenset("0123456789abcdef")
+_POLICY_CEILING_FIELDS = (
+    "max_weight_norm_fp",
+    "max_loss_delta_fp",
+    "min_entropy_fp",
+    "max_entropy_fp",
+)
+
+
+def _is_valid_nostr_pubkey_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _LOWERCASE_HEX_CHARS for ch in value)
     )
+
+
+def _parse_trusted_pubkeys_csv(raw: str) -> tuple[str, ...]:
+    """Analisa `ARKHE_TRUSTED_NOSTR_PUBKEYS` em formato CSV preservando entradas vazias internas."""
+    if not raw.strip():
+        return ()
+    return tuple(part.strip() for part in raw.split(","))
+
+
+def _validate_trusted_pubkeys(pubkeys: Sequence[str] | None) -> tuple[str, ...]:
+    """Valida em modo fail-closed a lista de chaves públicas Nostr confiáveis (hex 64 minúsculo)."""
+    if pubkeys is None or isinstance(pubkeys, (str, bytes, bytearray)):
+        raise GovernanceLeaseError(
+            "trusted_pubkeys obrigatório ausente ou inválido; forneça uma sequência não vazia de "
+            "chaves hexadecimais de 64 caracteres minúsculos ou configure ARKHE_TRUSTED_NOSTR_PUBKEYS."
+        )
+    if not isinstance(pubkeys, Sequence):
+        raise GovernanceLeaseError(
+            "trusted_pubkeys deve ser uma sequência de chaves hexadecimais de 64 caracteres minúsculos."
+        )
+
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in pubkeys:
+        if not isinstance(item, str):
+            raise GovernanceLeaseError(
+                f"Chave em trusted_pubkeys inválida ({type(item).__name__}); esperado hex de 64 caracteres minúsculos."
+            )
+        cleaned = item.strip()
+        if not _is_valid_nostr_pubkey_hex(cleaned):
+            raise GovernanceLeaseError(
+                f"Chave em trusted_pubkeys malformada ({item!r}); esperado hexadecimal de 64 caracteres minúsculos."
+            )
+        if cleaned not in seen:
+            seen.add(cleaned)
+            validated.append(cleaned)
+
+    if not validated:
+        raise GovernanceLeaseError(
+            "Lista trusted_pubkeys vazia rejeitada em modo fail-closed; configure "
+            "ARKHE_TRUSTED_NOSTR_PUBKEYS ou passe trusted_pubkeys explicitamente."
+        )
+    return tuple(validated)
+
+
+def _resolve_trusted_pubkeys(
+    trusted_pubkeys: Sequence[str] | None,
+    bridge_config: CognitionBridgeConfig | None,
+) -> tuple[str, ...]:
+    """Resolve `trusted_pubkeys` a partir do argumento, `bridge_config` ou `ARKHE_TRUSTED_NOSTR_PUBKEYS`."""
+    if trusted_pubkeys is not None:
+        return _validate_trusted_pubkeys(trusted_pubkeys)
+    if bridge_config is not None and bridge_config.trusted_nostr_pubkeys:
+        return _validate_trusted_pubkeys(bridge_config.trusted_nostr_pubkeys)
+    raw_env = os.environ.get("ARKHE_TRUSTED_NOSTR_PUBKEYS")
+    if raw_env is None or not raw_env.strip():
+        raise GovernanceLeaseError(
+            "Lista trusted_pubkeys ausente ou vazia; forneça trusted_pubkeys, "
+            "CognitionBridgeConfig.trusted_nostr_pubkeys ou ARKHE_TRUSTED_NOSTR_PUBKEYS."
+        )
+    return _validate_trusted_pubkeys(_parse_trusted_pubkeys_csv(raw_env))
+
+
+def _serialize_policy_ceiling_for_ipc(policy_ceiling: Any) -> dict[str, int] | None:
+    """Serializa `policy_ceiling` para o contrato JSON IPC do `bridge_worker`."""
+    if policy_ceiling is None:
+        return None
+    if isinstance(policy_ceiling, Mapping):
+        result: dict[str, int] = {}
+        for field_name in _POLICY_CEILING_FIELDS:
+            if field_name not in policy_ceiling:
+                raise GovernanceLeaseError(
+                    f"policy_ceiling inválido: campo obrigatório ausente '{field_name}'."
+                )
+            value = policy_ceiling[field_name]
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise GovernanceLeaseError(
+                    f"policy_ceiling inválido: campo '{field_name}' deve ser inteiro."
+                )
+            result[field_name] = int(value)
+        return result
+    if all(hasattr(policy_ceiling, attr) for attr in _POLICY_CEILING_FIELDS):
+        result = {}
+        for field_name in _POLICY_CEILING_FIELDS:
+            value = getattr(policy_ceiling, field_name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise GovernanceLeaseError(
+                    f"policy_ceiling inválido: atributo '{field_name}' deve ser inteiro."
+                )
+            result[field_name] = int(value)
+        return result
+    raise GovernanceLeaseError(
+        "Objeto policy_ceiling inválido para delegação de verificação RSI via bridge_worker IPC."
+    )
+
+
+def _normalize_policy_ceiling_for_local(policy_ceiling: Any, ann_module: Any) -> Any:
+    """Normaliza `policy_ceiling` (Mapping ou `ConvergenceBounds`) para `arkhe_ann_py` local."""
+    if policy_ceiling is None:
+        return None
+    bounds_cls = getattr(ann_module, "ConvergenceBounds", None)
+    if bounds_cls is not None and isinstance(policy_ceiling, bounds_cls):
+        return policy_ceiling
+    serialized = _serialize_policy_ceiling_for_ipc(policy_ceiling)
+    if serialized is None:
+        return None
+    if bounds_cls is None:
+        raise GovernanceLeaseError(
+            "Módulo arkhe_ann_py não expõe ConvergenceBounds para aplicar policy_ceiling."
+        )
+    try:
+        return bounds_cls(
+            max_weight_norm_fp=serialized["max_weight_norm_fp"],
+            max_loss_delta_fp=serialized["max_loss_delta_fp"],
+            min_entropy_fp=serialized["min_entropy_fp"],
+            max_entropy_fp=serialized["max_entropy_fp"],
+        )
+    except Exception as exc:
+        raise GovernanceLeaseError(
+            f"policy_ceiling rejeitado por arkhe_ann_py.ConvergenceBounds: {exc}"
+        ) from exc
 
 
 def _verify_rsi_evidence_via_ipc(
     bundle: Mapping[str, Any] | str,
     *,
-    bounds: Any,
+    trusted_pubkeys: Sequence[str],
+    policy_ceiling: Any = None,
     config: CognitionBridgeConfig,
 ) -> dict[str, Any]:
     """Delega a verificação criptográfica RSI ao `arkhe_runtime.bridge_worker` em subprocesso isolado."""
+    validated_pubkeys = _validate_trusted_pubkeys(trusted_pubkeys)
     if not config.runtime_dir or not Path(config.runtime_dir).is_dir():
         raise GovernanceLeaseError(
             "Extensão PyO3 `arkhe_ann_py` indisponível e diretório `arkhe-runtime` não configurado; "
@@ -571,10 +714,11 @@ def _verify_rsi_evidence_via_ipc(
     payload: dict[str, Any] = {
         "op": "verify_rsi_evidence",
         "bundle": bundle_payload,
+        "trusted_pubkeys": list(validated_pubkeys),
     }
-    serialized_bounds = _serialize_bounds_for_ipc(bounds)
-    if serialized_bounds is not None:
-        payload["bounds"] = serialized_bounds
+    serialized_ceiling = _serialize_policy_ceiling_for_ipc(policy_ceiling)
+    if serialized_ceiling is not None:
+        payload["policy_ceiling"] = serialized_ceiling
 
     # Ambiente estritamente limpo (sem credenciais de host, chaves ou URLs de banco)
     isolated_env = {
@@ -634,25 +778,42 @@ def _verify_rsi_evidence_via_ipc(
 def verify_rsi_evidence(
     bundle: Mapping[str, Any] | str,
     *,
+    trusted_pubkeys: Sequence[str] | None = None,
+    policy_ceiling: Any = None,
     bounds: Any = None,
     bridge_config: CognitionBridgeConfig | None = None,
 ) -> dict[str, Any]:
     """Verifica um pacote RSI via `arkhe_ann_py` local ou delegação IPC ao `bridge_worker`.
 
-    Falha de forma fechada caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam
-    disponíveis ou caso o verificador canônico em `arkhe-chain` rejeite o pacote.
+    Exige `trusted_pubkeys` explícitas (via argumento, `bridge_config.trusted_nostr_pubkeys`
+    ou `ARKHE_TRUSTED_NOSTR_PUBKEYS`) e falha de forma fechada caso a lista esteja ausente,
+    vazia ou malformada, ou caso nem `arkhe_ann_py` nem `ARKHE_RUNTIME_DIR` estejam
+    disponíveis ou o verificador canônico em `arkhe-chain` rejeite o pacote.
     """
+    if bounds is not None:
+        raise GovernanceLeaseError(
+            "Parâmetro legado 'bounds' não é aceito sem teto de política; "
+            "utilize 'policy_ceiling' explícito."
+        )
+    resolved_pubkeys = _resolve_trusted_pubkeys(trusted_pubkeys, bridge_config)
+    effective_policy_ceiling = (
+        policy_ceiling
+        if policy_ceiling is not None
+        else (bridge_config.policy_ceiling if bridge_config is not None else None)
+    )
     if HAS_ARKHE_ANN_PY and arkhe_ann_py is not None:
         bundle_json = (
             bundle
             if isinstance(bundle, str)
             else json.dumps(bundle, sort_keys=True, separators=(",", ":"))
         )
+        py_ceiling = _normalize_policy_ceiling_for_local(effective_policy_ceiling, arkhe_ann_py)
         try:
-            if bounds is not None:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle_with_bounds(bundle_json, bounds)
-            else:
-                state = arkhe_ann_py.verify_rsi_evidence_bundle(bundle_json)
+            state = arkhe_ann_py.verify_rsi_evidence_bundle_with_policy(
+                bundle_json,
+                list(resolved_pubkeys),
+                policy_ceiling=py_ceiling,
+            )
         except Exception as exc:
             raise GovernanceLeaseError(f"Verificação RSI falhou em arkhe_ann_py: {exc}") from exc
 
@@ -664,7 +825,12 @@ def verify_rsi_evidence(
 
     cfg = bridge_config if bridge_config is not None else CognitionBridgeConfig.from_env()
     if cfg.runtime_dir and Path(cfg.runtime_dir).is_dir():
-        return _verify_rsi_evidence_via_ipc(bundle, bounds=bounds, config=cfg)
+        return _verify_rsi_evidence_via_ipc(
+            bundle,
+            trusted_pubkeys=resolved_pubkeys,
+            policy_ceiling=effective_policy_ceiling,
+            config=cfg,
+        )
 
     raise GovernanceLeaseError(
         "Extensão PyO3 `arkhe_ann_py` indisponível e `ARKHE_RUNTIME_DIR` não configurado; "
@@ -908,6 +1074,8 @@ class CognitionBridgeClient:
         profile: MetacognitiveProfile,
         constraint_outcomes: Mapping[str, VerificationOutcome],
         evidence_bundle: Mapping[str, Any],
+        trusted_pubkeys: Sequence[str] | None = None,
+        policy_ceiling: Any = None,
         rollback_coordinator: CheckpointCoordinator | None = None,
         checkpoint_id: str | None = None,
         telemetry: Mapping[str, float] | None = None,
@@ -950,10 +1118,21 @@ class CognitionBridgeClient:
             )
 
         try:
-            if "bridge_config" in inspect.signature(verify_rsi_evidence).parameters:
-                verified = verify_rsi_evidence(evidence_bundle, bridge_config=self.config)
-            else:
-                verified = verify_rsi_evidence(evidence_bundle)
+            sig_params = inspect.signature(verify_rsi_evidence).parameters
+            verify_kwargs: dict[str, Any] = {}
+            if "trusted_pubkeys" in sig_params:
+                verify_kwargs["trusted_pubkeys"] = (
+                    trusted_pubkeys
+                    if trusted_pubkeys is not None
+                    else (self.config.trusted_nostr_pubkeys or None)
+                )
+            if "policy_ceiling" in sig_params:
+                verify_kwargs["policy_ceiling"] = (
+                    policy_ceiling if policy_ceiling is not None else self.config.policy_ceiling
+                )
+            if "bridge_config" in sig_params:
+                verify_kwargs["bridge_config"] = self.config
+            verified = verify_rsi_evidence(evidence_bundle, **verify_kwargs)
         except GovernanceError as exc:
             _fail(str(exc))
             raise  # pragma: no cover

@@ -1,0 +1,416 @@
+//! Protocolo de handshake binário P2P v2 (`P2pHandshakeV2`) e controle de conexões por IP.
+//!
+//! Impõe quadro binário de tamanho fixo (128 bytes <= 256 bytes) autenticado por Ed25519
+//! sob timeout de 2 segundos antes de qualquer alocação de frame JSON de até 4 MiB.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Prefixo mágico de 4 bytes que identifica o protocolo P2P v2.
+pub const HANDSHAKE_V2_MAGIC: [u8; 4] = *b"AKH2";
+
+/// Versão canônica do handshake binário P2P v2.
+pub const HANDSHAKE_V2_VERSION: u8 = 2;
+
+/// Tamanho exato do quadro binário de handshake P2P v2 na rede (128 bytes).
+/// Layout big-endian:
+/// - `magic` (4B) + `version` (1B) + `flags` (1B) + `reserved` (2B)
+/// - `sender_pubkey` (32B)
+/// - `timestamp_secs` (8B)
+/// - `nonce` (16B)
+/// - `signature` (64B)
+pub const HANDSHAKE_V2_FRAME_LEN: usize = 128;
+
+/// Limite máximo absoluto de bytes pré-autenticação (256 bytes).
+pub const MAX_HANDSHAKE_BYTES: usize = 256;
+
+/// Tempo limite padrão para conclusão do handshake binário v2 (2 segundos).
+pub const HANDSHAKE_V2_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Limite padrão de conexões TCP concorrentes por endereço IP.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 8;
+
+/// Limite global padrão de conexões TCP concorrentes aceitas pelo listener.
+pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 128;
+
+const HANDSHAKE_V2_DOMAIN: &[u8] = b"ARKHE-P2P-HANDSHAKE-V2:";
+const HEADER_AND_BODY_LEN: usize = 64; // 4 + 1 + 1 + 2 + 32 + 8 + 16
+
+const _: () = assert!(HANDSHAKE_V2_FRAME_LEN <= MAX_HANDSHAKE_BYTES);
+const _: () = assert!(HEADER_AND_BODY_LEN + 64 == HANDSHAKE_V2_FRAME_LEN);
+
+/// Erros tipados do handshake binário P2P v2 e do controle de conexões por IP.
+#[derive(Debug, Error)]
+pub enum HandshakeError {
+    #[error("erro de I/O durante o handshake binário P2P v2: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("tempo limite excedido no handshake binário P2P v2 após {0:?}")]
+    Timeout(Duration),
+    #[error("cabeçalho mágico inválido no handshake P2P v2 (protocolo legado rejeitado)")]
+    InvalidMagic,
+    #[error("versão de handshake P2P não suportada: {0}")]
+    UnsupportedVersion(u8),
+    #[error("flags ou bytes reservados inválidos no handshake P2P v2")]
+    InvalidFlags,
+    #[error("nonce nulo rejeitado no handshake P2P v2")]
+    ZeroNonce,
+    #[error("chave pública Ed25519 inválida no handshake P2P v2")]
+    InvalidPublicKey,
+    #[error("assinatura Ed25519 inválida no handshake P2P v2")]
+    InvalidSignature,
+    #[error("timestamp do handshake P2P v2 fora da janela temporal permitida")]
+    TimestampOutOfWindow,
+    #[error("remetente não autorizado na ACL fail-closed durante o handshake P2P v2")]
+    Unauthorized,
+    #[error("limite de taxa excedido durante o handshake P2P v2")]
+    RateLimited,
+    #[error("limite de conexões concorrentes por IP atingido para {0}")]
+    IpLimitExceeded(IpAddr),
+}
+
+/// Quadro binário de tamanho fixo (128 bytes) exigido na abertura de toda conexão P2P v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P2pHandshakeV2 {
+    pub version: u8,
+    pub sender_pubkey: [u8; 32],
+    pub timestamp_secs: u64,
+    pub nonce: [u8; 16],
+    pub signature: [u8; 64],
+}
+
+impl P2pHandshakeV2 {
+    fn encode_unsigned_body(
+        version: u8,
+        sender_pubkey: &[u8; 32],
+        timestamp_secs: u64,
+        nonce: &[u8; 16],
+    ) -> [u8; HEADER_AND_BODY_LEN] {
+        let mut body = [0u8; HEADER_AND_BODY_LEN];
+        body[0..4].copy_from_slice(&HANDSHAKE_V2_MAGIC);
+        body[4] = version;
+        body[5] = 0; // flags
+        body[6..8].copy_from_slice(&[0u8; 2]); // reserved
+        body[8..40].copy_from_slice(sender_pubkey);
+        body[40..48].copy_from_slice(&timestamp_secs.to_be_bytes());
+        body[48..64].copy_from_slice(nonce);
+        body
+    }
+
+    fn signing_payload(body: &[u8; HEADER_AND_BODY_LEN]) -> [u8; 23 + HEADER_AND_BODY_LEN] {
+        let mut msg = [0u8; 23 + HEADER_AND_BODY_LEN];
+        msg[0..23].copy_from_slice(HANDSHAKE_V2_DOMAIN);
+        msg[23..].copy_from_slice(body);
+        msg
+    }
+
+    /// Constrói e assina um quadro [`P2pHandshakeV2`] com Ed25519 usando `nonce` explícito.
+    pub fn new_signed(signing_key: &SigningKey, timestamp_secs: u64, nonce: [u8; 16]) -> Self {
+        let sender_pubkey = signing_key.verifying_key().to_bytes();
+        let body = Self::encode_unsigned_body(
+            HANDSHAKE_V2_VERSION,
+            &sender_pubkey,
+            timestamp_secs,
+            &nonce,
+        );
+        let msg = Self::signing_payload(&body);
+        let sig = signing_key.sign(&msg);
+        Self {
+            version: HANDSHAKE_V2_VERSION,
+            sender_pubkey,
+            timestamp_secs,
+            nonce,
+            signature: sig.to_bytes(),
+        }
+    }
+
+    /// Constrói e assina um quadro [`P2pHandshakeV2`] gerando um nonce criptográfico não nulo.
+    pub fn new_signed_random(signing_key: &SigningKey, timestamp_secs: u64) -> Self {
+        let mut nonce = [0u8; 16];
+        loop {
+            OsRng.fill_bytes(&mut nonce);
+            if nonce != [0u8; 16] {
+                break;
+            }
+        }
+        Self::new_signed(signing_key, timestamp_secs, nonce)
+    }
+
+    /// Serializa o quadro em um arranjo fixo de 128 bytes na pilha (sem alocação de heap).
+    pub fn to_bytes(&self) -> [u8; HANDSHAKE_V2_FRAME_LEN] {
+        let mut buf = [0u8; HANDSHAKE_V2_FRAME_LEN];
+        let body = Self::encode_unsigned_body(
+            self.version,
+            &self.sender_pubkey,
+            self.timestamp_secs,
+            &self.nonce,
+        );
+        buf[0..HEADER_AND_BODY_LEN].copy_from_slice(&body);
+        buf[HEADER_AND_BODY_LEN..HANDSHAKE_V2_FRAME_LEN].copy_from_slice(&self.signature);
+        buf
+    }
+
+    /// Desserializa e valida a estrutura binária fixa de 128 bytes sem usar JSON nem heap.
+    pub fn from_bytes(buf: &[u8; HANDSHAKE_V2_FRAME_LEN]) -> Result<Self, HandshakeError> {
+        if buf[0..4] != HANDSHAKE_V2_MAGIC {
+            return Err(HandshakeError::InvalidMagic);
+        }
+        let version = buf[4];
+        if version != HANDSHAKE_V2_VERSION {
+            return Err(HandshakeError::UnsupportedVersion(version));
+        }
+        if buf[5] != 0 || buf[6] != 0 || buf[7] != 0 {
+            return Err(HandshakeError::InvalidFlags);
+        }
+        let mut sender_pubkey = [0u8; 32];
+        sender_pubkey.copy_from_slice(&buf[8..40]);
+        let mut ts_bytes = [0u8; 8];
+        ts_bytes.copy_from_slice(&buf[40..48]);
+        let timestamp_secs = u64::from_be_bytes(ts_bytes);
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&buf[48..64]);
+        if nonce == [0u8; 16] {
+            return Err(HandshakeError::ZeroNonce);
+        }
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(&buf[64..128]);
+        Ok(Self {
+            version,
+            sender_pubkey,
+            timestamp_secs,
+            nonce,
+            signature,
+        })
+    }
+
+    /// Verifica se `timestamp_secs` está dentro da janela temporal aceita.
+    pub fn verify_timestamp(
+        &self,
+        now_secs: u64,
+        max_age_secs: u64,
+        max_future_skew_secs: u64,
+    ) -> Result<(), HandshakeError> {
+        if now_secs.saturating_sub(self.timestamp_secs) > max_age_secs {
+            return Err(HandshakeError::TimestampOutOfWindow);
+        }
+        if self.timestamp_secs > now_secs.saturating_add(max_future_skew_secs) {
+            return Err(HandshakeError::TimestampOutOfWindow);
+        }
+        Ok(())
+    }
+
+    /// Verifica a assinatura Ed25519 vinculando versão, chave pública, timestamp e nonce.
+    pub fn verify_signature(&self) -> Result<(), HandshakeError> {
+        if self.nonce == [0u8; 16] {
+            return Err(HandshakeError::ZeroNonce);
+        }
+        let verifying_key = VerifyingKey::from_bytes(&self.sender_pubkey)
+            .map_err(|_| HandshakeError::InvalidPublicKey)?;
+        let signature = Signature::from_bytes(&self.signature);
+        let body = Self::encode_unsigned_body(
+            self.version,
+            &self.sender_pubkey,
+            self.timestamp_secs,
+            &self.nonce,
+        );
+        let msg = Self::signing_payload(&body);
+        verifying_key
+            .verify(&msg, &signature)
+            .map_err(|_| HandshakeError::InvalidSignature)
+    }
+}
+
+/// Contrato de validação fail-closed para admissão de conexões P2P v2 na borda.
+pub trait P2pHandshakeValidator: Send + Sync {
+    /// Valida ACL, rate limit e autenticidade do quadro [`P2pHandshakeV2`] antes de alocar frames de 4 MiB.
+    fn validate_handshake(
+        &self,
+        handshake: &P2pHandshakeV2,
+        now_secs: u64,
+    ) -> Result<[u8; 32], HandshakeError>;
+}
+
+/// Escreve um quadro binário [`P2pHandshakeV2`] (128 bytes) no stream assíncrono sem alocação de heap.
+pub async fn write_handshake_v2<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    handshake: &P2pHandshakeV2,
+) -> Result<(), HandshakeError> {
+    let encoded = handshake.to_bytes();
+    writer.write_all(&encoded).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+/// Lê um quadro binário [`P2pHandshakeV2`] de 128 bytes na pilha.
+///
+/// Valida imediatamente os primeiros 4 bytes (`HANDSHAKE_V2_MAGIC`) antes de ler o restante,
+/// rejeitando frames legados ou payloads inválidos sem alocar buffers de 4 MiB nem invocar JSON.
+pub async fn read_handshake_v2<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<P2pHandshakeV2, HandshakeError> {
+    let mut buf = [0u8; HANDSHAKE_V2_FRAME_LEN];
+    reader.read_exact(&mut buf[0..4]).await?;
+    if buf[0..4] != HANDSHAKE_V2_MAGIC {
+        return Err(HandshakeError::InvalidMagic);
+    }
+    reader
+        .read_exact(&mut buf[4..HANDSHAKE_V2_FRAME_LEN])
+        .await?;
+    P2pHandshakeV2::from_bytes(&buf)
+}
+
+#[derive(Default)]
+struct IpLimiterState {
+    per_ip: HashMap<IpAddr, usize>,
+    total: usize,
+}
+
+/// Controlador de conexões TCP concorrentes por endereço IP e teto global.
+#[derive(Clone)]
+pub struct IpConnectionLimiter {
+    max_per_ip: usize,
+    max_total: usize,
+    state: Arc<Mutex<IpLimiterState>>,
+}
+
+impl Default for IpConnectionLimiter {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_CONNECTIONS_PER_IP,
+            DEFAULT_MAX_TOTAL_CONNECTIONS,
+        )
+    }
+}
+
+impl IpConnectionLimiter {
+    /// Cria um limitador de conexões por IP com tetos mínimos de 1 conexão.
+    pub fn new(max_per_ip: usize, max_total: usize) -> Self {
+        Self {
+            max_per_ip: max_per_ip.max(1),
+            max_total: max_total.max(1),
+            state: Arc::new(Mutex::new(IpLimiterState::default())),
+        }
+    }
+
+    /// Tenta reservar um slot de conexão para `ip`, falhando fechado caso o limite seja atingido.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<IpConnectionGuard> {
+        let mut state = self.state.lock().ok()?;
+        let current_ip = state.per_ip.get(&ip).copied().unwrap_or(0);
+        if current_ip >= self.max_per_ip || state.total >= self.max_total {
+            return None;
+        }
+        state.per_ip.insert(ip, current_ip + 1);
+        state.total += 1;
+        Some(IpConnectionGuard {
+            ip,
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    /// Retorna o número de conexões concorrentes ativas para `ip`.
+    pub fn active_for_ip(&self, ip: IpAddr) -> usize {
+        self.state
+            .lock()
+            .map(|s| s.per_ip.get(&ip).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Retorna o total de conexões concorrentes ativas no listener.
+    pub fn active_total(&self) -> usize {
+        self.state.lock().map(|s| s.total).unwrap_or(0)
+    }
+}
+
+/// Guarda RAII que libera automaticamente o slot de conexão por IP ao encerrar o socket.
+pub struct IpConnectionGuard {
+    ip: IpAddr,
+    state: Arc<Mutex<IpLimiterState>>,
+}
+
+impl Drop for IpConnectionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.total = state.total.saturating_sub(1);
+            if let Some(count) = state.per_ip.get_mut(&self.ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.per_ip.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_handshake_v2_roundtrip_and_tamper_detection() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let now = 1_770_000_000;
+        let hs = P2pHandshakeV2::new_signed(&sk, now, [0x42; 16]);
+        let bytes = hs.to_bytes();
+        assert_eq!(bytes.len(), HANDSHAKE_V2_FRAME_LEN);
+        assert!(bytes.len() <= MAX_HANDSHAKE_BYTES);
+
+        let decoded = P2pHandshakeV2::from_bytes(&bytes).expect("quadro válido");
+        assert_eq!(decoded, hs);
+        decoded.verify_signature().expect("assinatura válida");
+        decoded
+            .verify_timestamp(now + 5, 300, 30)
+            .expect("janela válida");
+
+        let mut tampered = bytes;
+        tampered[47] ^= 0x01; // altera timestamp_secs
+        let decoded_tampered = P2pHandshakeV2::from_bytes(&tampered).expect("formato válido");
+        assert!(matches!(
+            decoded_tampered.verify_signature(),
+            Err(HandshakeError::InvalidSignature)
+        ));
+
+        let mut bad_magic = bytes;
+        bad_magic[0] = 0x00;
+        assert!(matches!(
+            P2pHandshakeV2::from_bytes(&bad_magic),
+            Err(HandshakeError::InvalidMagic)
+        ));
+    }
+
+    #[test]
+    fn test_ip_connection_limiter_enforces_per_ip_and_releases_on_drop() {
+        let limiter = IpConnectionLimiter::new(2, 4);
+        let ip_a = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+
+        let g1 = limiter.try_acquire(ip_a).expect("slot 1");
+        let g2 = limiter.try_acquire(ip_a).expect("slot 2");
+        assert!(
+            limiter.try_acquire(ip_a).is_none(),
+            "3ª conexão do mesmo IP deve ser bloqueada"
+        );
+        assert_eq!(limiter.active_for_ip(ip_a), 2);
+        assert_eq!(limiter.active_total(), 2);
+
+        let g_b = limiter.try_acquire(ip_b).expect("outro IP permitido");
+        assert_eq!(limiter.active_total(), 3);
+
+        drop(g1);
+        assert_eq!(limiter.active_for_ip(ip_a), 1);
+        let g3 = limiter.try_acquire(ip_a).expect("slot liberado");
+        assert_eq!(limiter.active_for_ip(ip_a), 2);
+
+        drop(g2);
+        drop(g3);
+        drop(g_b);
+        assert_eq!(limiter.active_for_ip(ip_a), 0);
+        assert_eq!(limiter.active_total(), 0);
+    }
+}

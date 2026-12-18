@@ -67,6 +67,7 @@ pub fn fixture() -> (Bundle, Trust) {
         confidence_bps: None,
         uncertainty_note: Some("Synthetic source; no authentication".into()),
         execution_id: "synthetic-execution-1".into(),
+        formal_invariant_proof: None,
     };
     let record = Record {
         intent,

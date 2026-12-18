@@ -432,6 +432,78 @@
   flex-direction: column;
   gap: 18px;
 }
+.confirm-dialog-backdrop {
+  z-index: 110;
+}
+.confirm-dialog-content {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 111;
+  width: min(500px, calc(100vw - 32px));
+  max-height: 90dvh;
+  overflow-y: auto;
+  background: var(--arkhe-surface-lowest, #ffffff);
+  color: var(--arkhe-on-surface, #131b2e);
+  border: 1px solid var(--arkhe-border, #e4e7ee);
+  border-radius: 14px;
+  box-shadow: 0 20px 48px rgba(17, 34, 71, 0.24);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.confirm-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.confirm-dialog-details {
+  margin: 0;
+  font-size: 13px;
+}
+.confirm-dialog-detail-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--arkhe-border, #e4e7ee);
+}
+.confirm-dialog-detail-row:last-child {
+  border-bottom: 0;
+}
+.confirm-dialog-detail-row dt {
+  color: var(--arkhe-on-surface-variant, #434655);
+}
+.confirm-dialog-detail-row dd {
+  margin: 0;
+  font-weight: 600;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.confirm-dialog-warning {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--arkhe-fail-bg, #ffdad6);
+  color: var(--arkhe-fail, #ba1a1a);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.confirm-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.confirm-dialog-confirm {
+  min-height: 38px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 600;
+}
 .equipe-batch-dialog {
   width: min(620px, 100vw);
 }

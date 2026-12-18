@@ -1135,6 +1135,9 @@ dependencies = [
 name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
+ "arkhe-cognition-sdk",
+ "arkhe-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "blake3",
@@ -1149,6 +1152,7 @@ dependencies = [
 name = "arkhe-agent"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-learning",
  "arkhe-metacognition",
@@ -1156,6 +1160,18 @@ dependencies = [
  "arkhe-rag",
  "arkhe-world-model",
  "llguidance",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "arkhe-agi-invariant-plane"
+version = "0.1.0"
+dependencies = [
+ "arkhe-agi-lean-bridge",
+ "arkhe-cognition-sdk",
+ "arkhe-verify-core",
+ "blake3",
  "serde",
  "serde_json",
 ]
@@ -1183,15 +1199,22 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower 0.5.3",
  "tracing",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]
@@ -1722,6 +1745,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-gate",
  "arkhe-safety-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1883,6 +1908,7 @@ dependencies = [
  "arkhe-safety-mcu",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
+ "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
@@ -1951,6 +1977,7 @@ version = "0.1.0"
 name = "arkhe-learning"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-world-model",
@@ -2030,6 +2057,7 @@ dependencies = [
 name = "arkhe-metacognition"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "hex",
@@ -2284,9 +2312,11 @@ dependencies = [
 name = "arkhe-p2p-guard"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "blake3",
  "libp2p-connection-limits",
  "libp2p-identity",
+ "lru",
  "serde",
  "thiserror 2.0.21",
  "tokio",
@@ -2337,6 +2367,7 @@ dependencies = [
 name = "arkhe-perception"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-perception-posix",
  "llguidance",
@@ -2600,6 +2631,7 @@ dependencies = [
 name = "arkhe-rag"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
  "arkhe-governance",
  "arkhe-verify-core",
@@ -2849,6 +2881,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2911,13 +2944,10 @@ dependencies = [
  "arkhe-core",
  "arkhe-spdx-eval",
  "arkhe-verify-core",
- "ed25519-dalek",
- "hex",
  "postcard",
  "risc0-binfmt",
  "risc0-zkos-v1compat",
  "risc0-zkvm",
- "serde_json",
  "subtle",
 ]
 
@@ -3197,8 +3227,6 @@ dependencies = [
  "postcard",
  "proptest",
  "rand 0.8.8",
- "risc0-binfmt",
- "risc0-zkos-v1compat",
  "risc0-zkvm",
  "rsa",
  "serde",
@@ -3261,6 +3289,7 @@ dependencies = [
 name = "arkhe-world-model"
 version = "0.1.0"
 dependencies = [
+ "arkhe-agi-invariant-plane",
  "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-metacognition",
@@ -3288,45 +3317,6 @@ dependencies = [
  "sha3 0.10.8",
  "sqlx",
  "tokio",
-]
-
-[[package]]
-name = "arkhe-zkvm-guest"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ciborium",
- "ed25519-dalek",
- "fips204",
- "getrandom 0.2.17",
- "risc0-zkvm",
- "serde",
- "sp1-zkvm",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "arkhe-zkvm-prover"
-version = "0.1.0"
-dependencies = [
- "arkhe-afir",
- "arkhe-crypto",
- "arkhe-hyperspace-sdk",
- "arkhe-zkvm-guest",
- "ciborium",
- "ed25519-dalek",
- "fips204",
- "hex",
- "reqwest 0.12.28",
- "risc0-binfmt",
- "risc0-zkos-v1compat",
- "risc0-zkvm",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7046,9 +7036,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erased-serde"
-version = "0.4.11"
+version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66"
+checksum = "8c54bb9649de9c5a40d6b8cca14d0f3d5e785b4351af73ba52de5e3b98809075"
 dependencies = [
  "serde",
  "serde_core",
@@ -7798,13 +7788,13 @@ dependencies = [
  "arkhe-p2p-core",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "blake3",
  "ed25519-dalek",
  "hex",
  "opentelemetry",
  "rand 0.8.8",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -8407,7 +8397,6 @@ dependencies = [
  "arkhe-p2p-guard",
  "arkhe-sp1-prover",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek",
  "hex",
@@ -10806,6 +10795,7 @@ dependencies = [
 name = "omninode-service"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "arkhe-afir",
  "arkhe-ann-spec",
  "arkhe-consensus-core",
@@ -10821,7 +10811,6 @@ dependencies = [
  "arkhe-spice",
  "arkhe-tee",
  "arkhe-telemetry",
- "arkhe-zkvm-prover",
  "async-trait",
  "ed25519-dalek",
  "futures",
@@ -13127,9 +13116,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-keccak-sys"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32f0b69c8a3a54643e848da1e9838056531ee6b3b2db006e37b909964bc78ca3"
+checksum = "d9f6621d6259b36e68ea0118e03b64774e05ae1a592f3296c5ab7ad13f717d1d"
 dependencies = [
  "cc",
  "derive_more 2.1.1",
@@ -13167,9 +13156,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-control-zkrs"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc7f8b264ea4dea2909c2dea39fd1952b835d4688a45ac7b0eed07c642df1667"
+checksum = "87c9d69a85915acc468be35fcc7230228f225f1e233e81588524194091b157bf"
 dependencies = [
  "liblzma",
  "phf 0.13.1",
@@ -13178,9 +13167,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-sys"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77af839ca6a70e21558e13c4944570b9752bd788fccd09618683fc231f449d80"
+checksum = "18e645329e7ebe97214b64201de06142edefaa3219e175aefa57d149a5c7d025"
 dependencies = [
  "glob",
  "risc0-build-kernel",
@@ -13190,9 +13179,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-recursion-zkrs"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "667665b4fafafeb5b589aaf2cc825ec688bdb2b6cddad5ce9d28001d5366fb5d"
+checksum = "25e6efbd89d0238b792fe129f003a3b0ba4e9853579fc6ea5c8161b50868795a"
 dependencies = [
  "liblzma",
  "phf 0.13.1",
@@ -13235,9 +13224,9 @@ dependencies = [
 
 [[package]]
 name = "risc0-circuit-rv32im-sys"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5f63778e20992647b631ee33839c0f6ece244d6480df45c6eb1f20e85017fc"
+checksum = "27dfc34b92ac1f128184e948c9dde9a7eba2faa59fcc6d34d1555914632b4361"
 dependencies = [
  "cc",
  "derive_more 2.1.1",
@@ -15343,23 +15332,6 @@ dependencies = [
  "sha2 0.10.9",
  "substrate-bn-succinct",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sp1-zkvm"
-version = "5.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6247de4d980d1f3311fa877cc5d2d3b7e111258878c8196a8bb9728aec98c8c"
-dependencies = [
- "cfg-if",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "lazy_static",
- "libm",
- "rand 0.8.8",
- "sha2 0.10.9",
- "sp1-lib",
- "sp1-primitives",
 ]
 
 [[package]]

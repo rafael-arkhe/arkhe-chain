@@ -23,6 +23,8 @@ subprocess.check_call(
         cargo,
         "test",
         "-p",
+        "arkhe-agi-invariant-plane",
+        "-p",
         "arkhe-learning",
         "-p",
         "arkhe-metacognition",

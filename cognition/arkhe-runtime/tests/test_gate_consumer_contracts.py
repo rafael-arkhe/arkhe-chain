@@ -133,5 +133,101 @@ class LocalEmbeddedGuardTests(unittest.TestCase):
         self.assertIn("RuntimeError", proc.stderr)
 
 
+class L8ContainmentInterfaceContractTests(unittest.TestCase):
+    """Contrato de interface L8: AuthorityKeyRegistry, domínio Ed25519 e envelope DITL."""
+
+    def test_authority_key_registry_and_signing_domain_contract(self) -> None:
+        from arkhe_runtime.metacognition import (
+            AUTHORITY_TOKEN_SIGNATURE_DOMAIN,
+            DITL_APPROVAL_SIGNATURE_DOMAIN,
+            AuthorityKeyRegistry,
+            AuthorityToken,
+            AuthorityTokenError,
+            DitlApprovalEnvelope,
+            DitlReplayRegistry,
+            GraduatedStage,
+            generate_authority_keypair,
+        )
+
+        priv_hex, pub_hex = generate_authority_keypair()
+        registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+        self.assertTrue(registry.is_trusted(pub_hex))
+        self.assertFalse(registry.is_revoked(pub_hex))
+
+        token = AuthorityToken.sign(
+            token_id="contract-tok-1",
+            subject_did="did:arkhe:agent:contract",
+            capability_scope="actuate:runtime",
+            epoch_id=7,
+            issued_at_unix_secs=1_765_000_000.0,
+            ttl_secs=60.0,
+            stage_ceiling=GraduatedStage.THROTTLED,
+            private_key_hex=priv_hex,
+        )
+        self.assertEqual(token.issuer_pubkey_hex, pub_hex)
+        self.assertEqual(len(token.signature_hex), 128)
+        self.assertTrue(token.signing_bytes().startswith(AUTHORITY_TOKEN_SIGNATURE_DOMAIN))
+
+        envelope = DitlApprovalEnvelope.sign(
+            token_id="ephold-contract-1",
+            operation_id="metacognitive_profile_gate",
+            epoch_id=7,
+            nonce="nonce-contract-1",
+            issued_at_unix_secs=1_765_000_000.0,
+            ttl_secs=30.0,
+            private_key_hex=priv_hex,
+        )
+        self.assertTrue(envelope.signing_bytes().startswith(DITL_APPROVAL_SIGNATURE_DOMAIN))
+        self.assertEqual(DitlApprovalEnvelope.parse(envelope.to_json()), envelope)
+
+        replay = DitlReplayRegistry()
+        replay.consume(envelope.replay_key())
+        self.assertTrue(replay.is_consumed(envelope.replay_key()))
+        with self.assertRaises(ValueError):
+            replay.consume(envelope.replay_key())
+
+        registry.revoke_key(pub_hex)
+        self.assertTrue(registry.is_revoked(pub_hex))
+        self.assertFalse(registry.is_trusted(pub_hex))
+        with self.assertRaises(AuthorityTokenError):
+            registry.pin_key(pub_hex)
+
+    def test_metacognitive_gate_exposes_l8_ed25519_parameters_with_fail_closed_defaults(
+        self,
+    ) -> None:
+        from arkhe_runtime.metacognition import (
+            AuthorityKeyRegistry,
+            DitlReplayRegistry,
+            InterruptAuthority,
+            MetacognitiveGate,
+            RollbackManager,
+            generate_authority_keypair,
+        )
+        from arkhe_runtime.teleology.constraint_engine import ConstraintEngine, VerificationOutcome
+        from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
+
+        class _PassConstraint:
+            name = "contract_pass"
+
+            def check(self, trajectory, objective):
+                return VerificationOutcome.PASS
+
+        _, pub_hex = generate_authority_keypair()
+        registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+        replay = DitlReplayRegistry()
+        gate = MetacognitiveGate(
+            interrupt_authority=InterruptAuthority(),
+            rollback_manager=RollbackManager(),
+            trajectory_evaluator=TrajectoryEvaluator(ConstraintEngine([_PassConstraint()])),
+            authority_key_registry=registry,
+            active_epoch_id=3,
+            ditl_replay_registry=replay,
+        )
+        self.assertTrue(gate.require_authority_token)
+        self.assertIs(gate.authority_key_registry, registry)
+        self.assertEqual(gate.active_epoch_id, 3)
+        self.assertIs(gate.ditl_replay_registry, replay)
+
+
 if __name__ == "__main__":
     unittest.main()

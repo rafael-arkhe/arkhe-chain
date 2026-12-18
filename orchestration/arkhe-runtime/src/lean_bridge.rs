@@ -749,6 +749,7 @@ mod tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "exec-1".into(),
+            formal_invariant_proof: None,
         };
         let proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
@@ -760,7 +761,9 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
         let telemetry = TelemetryInput {
             cpu_usage: 25.0,
@@ -869,6 +872,7 @@ mod tests {
             confidence_bps: Some(9_500),
             uncertainty_note: None,
             execution_id: "exec-missing-prior".into(),
+            formal_invariant_proof: None,
         };
         let proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
@@ -880,7 +884,9 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
 
         let err = derive_authorization_metrics(&record, &proposal, None, None)
@@ -907,6 +913,7 @@ mod tests {
             confidence_bps: Some(9_600),
             uncertainty_note: None,
             execution_id: "exec-contractive".into(),
+            formal_invariant_proof: None,
         };
         let mut proposal = CognitiveProposal {
             anchor: "NOMINAL".into(),
@@ -918,7 +925,9 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([4; 32]),
+            acal_telemetry: None,
         };
 
         // Passo contrativo nominal: prev_cap = 700_000, gap = 300_000 -> nominal_step = 30_000.

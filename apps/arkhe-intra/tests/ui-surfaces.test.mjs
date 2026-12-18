@@ -289,3 +289,72 @@ test('Faturamento: QueryPanelState, reconciliação refresh=true, gráfico mensa
   );
 });
 
+test('RevisionComparator & DocumentDetail: .panel styling, pt-BR labels, accessible controls, and no orphan .card classes', () => {
+  const comparatorSrc = readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8');
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  const auditoriaCss = readFileSync(join(root, 'app/auditoria.css'), 'utf8');
+
+  // Mounted in DocumentDetail
+  assert.ok(docDetailSrc.includes('RevisionComparator'), 'DocumentDetail must import and mount RevisionComparator');
+
+  // .panel styling and zero orphan .card classes
+  assert.ok(comparatorSrc.includes('className="panel revision-comparator"'), 'RevisionComparator must use .panel styling');
+  assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(comparatorSrc), false, 'RevisionComparator must not use orphan .card classes');
+  assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(docDetailSrc), false, 'DocumentDetail must not use orphan .card classes');
+
+  // pt-BR labels and BLAKE3 verification indicators
+  for (const label of [
+    'Comparador de revisões',
+    'Revisão base',
+    'Revisão alvo',
+    'Unificado',
+    'Lado a lado',
+    'Somente alterações',
+    'BLAKE3 verificado',
+    'Divergência BLAKE3',
+    'Snapshot indisponível (legado)',
+  ]) {
+    assert.ok(comparatorSrc.includes(label), `RevisionComparator missing pt-BR label: ${label}`);
+  }
+
+  // Accessible tablist, keyboard navigation, and explicit +/- markers alongside color styling
+  assert.ok(comparatorSrc.includes('role="tablist"'), 'RevisionComparator must expose a role="tablist" for layout switching');
+  assert.ok(comparatorSrc.includes('role="tab"'), 'RevisionComparator must expose role="tab" buttons');
+  assert.ok(comparatorSrc.includes('aria-selected='), 'RevisionComparator tabs must bind aria-selected');
+  for (const key of ['ArrowRight', 'ArrowLeft', 'Home', 'End']) {
+    assert.ok(comparatorSrc.includes(`'${key}'`), `RevisionComparator layout tabs must handle ${key}`);
+  }
+  assert.ok(comparatorSrc.includes("line.type === 'added' ? '+' : line.type === 'removed' ? '-'"), 'RevisionComparator must render explicit + and - markers alongside color styling');
+
+  // Visible 3px focus ring on comparator controls
+  assert.ok(
+    auditoriaCss.includes('outline: 3px solid #7c3aed;'),
+    'auditoria.css must render a visible 3px #7c3aed focus ring for RevisionComparator controls',
+  );
+});
+
+test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy notice, focus rings, and no orphan .card', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.equal(
+    /className="[^"]*(?:^|\s)card(?:\s|")/.test(docDetailSrc),
+    false,
+    'document-detail.tsx must not contain orphan .card classes; use .panel',
+  );
+  assert.ok(docDetailSrc.includes("from '@/lib/revision-diff.mjs'"), 'document-detail.tsx must import computeRevisionDiff');
+  assert.ok(docDetailSrc.includes('Alterações da revisão'), 'document-detail.tsx must render pt-BR diff toggle label');
+  assert.ok(docDetailSrc.includes('Documento completo'), 'document-detail.tsx must render pt-BR full document toggle label');
+  assert.ok(docDetailSrc.includes('aria-pressed={activeViewMode === \'diff\'}'), 'diff toggle must expose aria-pressed');
+  assert.ok(docDetailSrc.includes("u?.role === 'reviewer' || u?.role === 'owner'"), 'diff default must target reviewer and owner roles');
+  assert.ok(docDetailSrc.includes("d.state === 'review' || d.state === 'reviewed'"), 'diff default must target review and reviewed states');
+  assert.ok(docDetailSrc.includes("line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '"), 'diff lines must mark additions and deletions with + and - prefixes');
+  assert.ok(docDetailSrc.includes('Linha adicionada:') && docDetailSrc.includes('Linha removida:'), 'diff lines must expose screen-reader status labels');
+  assert.ok(docDetailSrc.includes('Texto anterior indisponível para o ciclo arquivado'), 'legacy cycles without snapshot must render a pt-BR notice');
+  assert.ok(docDetailSrc.includes('className="panel revision-diff-panel"'), 'diff container must reuse .panel styles');
+
+  const auditoriaCss = readFileSync(join(root, 'app/auditoria.css'), 'utf8');
+  assert.match(
+    auditoriaCss,
+    /\.revision-diff-toggle:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring/,
+    'auditoria.css must preserve 3px focus-visible outline on revision diff toggle buttons',
+  );
+});

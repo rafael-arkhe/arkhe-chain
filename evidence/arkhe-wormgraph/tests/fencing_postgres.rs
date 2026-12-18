@@ -44,6 +44,7 @@ async fn storage_fences_old_login_and_export_recovers_contents() {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: tenant.clone(),
+        formal_invariant_proof: None,
     };
     aws.commit_verified_worker(&worker).await.unwrap();
     let mmr = rebuild(&[worker.digest()]).unwrap();
@@ -296,6 +297,7 @@ fn make_test_worker(input_digest: Digest32, id: u32, tag: &str) -> WorkerExecuti
         confidence_bps: Some(9_900),
         uncertainty_note: None,
         execution_id: format!("{tag}-{id}"),
+        formal_invariant_proof: None,
     }
 }
 

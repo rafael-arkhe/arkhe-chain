@@ -1,14 +1,31 @@
 //! Fixed-point AGI safety parameters (auto-generated from locked `arkhe-formal-bundle`).
 //!
 //! Bundle version: `v2.0.0`
-//! Bundle SHA-256: `c3908a84d4f4ae1a27f9a001cecda133c0c9232e40348b077e7d72121ef821bf`
+//! Bundle SHA-256: `558bbec45aa978720f2a64fe4f1076c0563a933f7f281cc8d5be262febdeb2eb`
 //! Lockfile: `formal/bundle.lock.json`
 //! Generator: `python3 scripts/sync_agi_params.py --generate`
 //! DO NOT EDIT MANUALLY — update `formal/bundle.lock.json` and re-run the generator.
 
 /// Pinned SHA-256 digest of the canonical `arkhe-formal-bundle` used to generate this module.
 pub const FORMAL_BUNDLE_SHA256: &str =
-    "c3908a84d4f4ae1a27f9a001cecda133c0c9232e40348b077e7d72121ef821bf";
+    "558bbec45aa978720f2a64fe4f1076c0563a933f7f281cc8d5be262febdeb2eb";
+
+/// Schema version for canonical `agi_params.json` digest encoding.
+pub const AGI_PARAMS_SCHEMA_VERSION: u32 = 1;
+
+/// Domain separation prefix for canonical BLAKE3 `params_digest` computation.
+pub const AGI_PARAMS_DIGEST_DOMAIN: &[u8] = b"ARKHE:AGI:PARAMS:v1\0";
+
+/// Canonical BLAKE3 digest over all 26 sorted fixed-point keys in `formal/agi_params.json`.
+pub const AGI_PARAMS_DIGEST: [u8; 32] = [
+    0x8f, 0x5c, 0x10, 0xd0, 0x4d, 0xfa, 0x1e, 0x5e,
+    0xfb, 0x08, 0x15, 0x64, 0xe1, 0xfb, 0x99, 0xa2,
+    0x56, 0xae, 0x07, 0xd3, 0xe0, 0x14, 0xf2, 0x7c,
+    0xe1, 0x63, 0x2e, 0x5d, 0xc6, 0x73, 0xf0, 0xe9,
+];
+
+/// Lowercase hexadecimal representation of `AGI_PARAMS_DIGEST`.
+pub const AGI_PARAMS_DIGEST_HEX: &str = "8f5c10d04dfa1e5efb081564e1fb99a256ae07d3e014f27ce1632e5dc673f0e9";
 
 /// Canonical fixed-point scale (1_000_000 = millionths).
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;

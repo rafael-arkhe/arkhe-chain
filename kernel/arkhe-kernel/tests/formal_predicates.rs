@@ -51,6 +51,7 @@ impl PolicyResolver for Policy {
         }
     }
 }
+#[derive(Clone)]
 struct Store {
     worker: WorkerExecutionRecord,
     proof: Option<ProofCarryingOutput>,
@@ -111,6 +112,7 @@ fn base(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "formal-1".into(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: "operator".into(),
@@ -129,13 +131,69 @@ fn base(
         ],
         context_refs: vec![],
         request_identity: RequestIdentity::new(b"formal-1"),
-        claimed_created_at: 0,
+        claimed_created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
     };
     (intent, worker)
 }
+fn test_attestation_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x7Au8; 32])
+}
+
+fn sign_test_attestation(
+    intent: &WorkIntent,
+    worker: &WorkerExecutionRecord,
+    pol: &PolicyBinding,
+    now: i64,
+) -> arkhe_kernel::SignedConstitutionalAttestation {
+    let mut invariant_outcomes = BTreeMap::new();
+    for inv in arkhe_core::ArkheInvariant::ALL {
+        invariant_outcomes.insert(inv, arkhe_core::VerificationOutcome::Pass);
+    }
+    let payload = arkhe_kernel::ConstitutionalAttestationPayload {
+        version: arkhe_kernel::attestation::CONSTITUTIONAL_ATTESTATION_VERSION,
+        intent_digest: intent.digest(),
+        operation_id: intent.operation_id(),
+        request_identity: intent.request_identity.0,
+        worker_digest: worker.digest(),
+        policy_digest: pol.policy_digest,
+        signals: arkhe_core::enforcement::ConstitutionalSignals {
+            authority_origin: arkhe_core::enforcement::AuthorityOrigin::DeterministicKernel,
+            discrete_outcomes_only: true,
+            epistemic_class: arkhe_core::enforcement::EpistemicClass::VerifiedProof,
+            canonical_hashing_valid: true,
+            replay_detected: false,
+            worker_self_check_passed: true,
+            package_hash_verified: true,
+            evidence_expired: false,
+            epistemic_verified: true,
+            substitutes_economic_bond_for_proof: false,
+            treats_epistemic_proof_as_economic_security: false,
+            validity_depends_on_compensation: false,
+            auto_grants_economic_entitlement: false,
+            evidence_context_sufficient: true,
+            independent_verification_present: true,
+            guardrail_weakening_detected: false,
+            confidence_override_requested: false,
+            within_constitutional_envelope: true,
+            autonomous_expansion_requested: false,
+            unsupervised_replication_requested: false,
+        },
+        invariant_outcomes,
+        agi_metrics: arkhe_kernel::AttestedAgiMetrics::from(agi_test_gate::valid_agi_metrics()),
+        issued_at: now,
+        expires_at: now + 300,
+    };
+    arkhe_kernel::SignedConstitutionalAttestation::sign(payload, &test_attestation_key())
+        .expect("sign test constitutional attestation")
+}
+
 async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Store) -> bool {
     let pol = binding();
-    let metrics = agi_test_gate::valid_agi_metrics();
+    let now = i.claimed_created_at;
+    let attestation = sign_test_attestation(i, w, &pol, now);
     matches!(
         ContainmentGate::with_capability_gate(
             p.clone(),
@@ -145,7 +203,11 @@ async fn allowed(i: &WorkIntent, w: &WorkerExecutionRecord, p: &Policy, s: &Stor
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
         .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
-        .authorize_admitted_with_metrics(i, w, &pol, s, &metrics)
+        .with_attestation_verifying_key(test_attestation_key().verifying_key())
+        .with_safety_plane_client(std::sync::Arc::new(
+            agi_test_gate::NominalTestSafetyClient::new(),
+        ))
+        .authorize_admitted_with_attestation(i, w, &pol, s, &attestation, now)
         .await,
         AuthorizationDecision::Allow { .. }
     )
@@ -718,7 +780,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         "arkhe-ap2-default-fail-{}.sqlite",
         uuid::Uuid::new_v4()
     ));
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let (di, dw, dp, ds) = payment_fixture(false);
+    let default_att = sign_test_attestation(&di, &dw, &binding(), now_epoch);
     let mut default_broker = CapabilityBroker::new(
         ContainmentGate::with_capability_gate(
             dp,
@@ -731,11 +798,13 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(test_attestation_key().verifying_key())
+        .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(&default_path).unwrap(),
         DefaultOnlyExecutor,
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_constitutional_attestation(default_att);
     let default_err = default_broker
         .execute_payment(&di, &dw, &binding(), &ds)
         .await
@@ -763,6 +832,7 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
     }
     let path = std::env::temp_dir().join(format!("arkhe-ap2-{}.sqlite", uuid::Uuid::new_v4()));
     let (i, w, p, s) = payment_fixture(false);
+    let pay_att = sign_test_attestation(&i, &w, &binding(), now_epoch);
     let count = Arc::new(AtomicUsize::new(0));
     {
         let mut broker = CapabilityBroker::new(
@@ -777,11 +847,13 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
                 },
                 arkhe_kernel::kill_switch_model::EStopState::Nominal,
             )
-            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+            .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+            .with_attestation_verifying_key(test_attestation_key().verifying_key())
+            .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new())),
             SqliteDispatchJournal::open(&path).unwrap(),
             Executor(count.clone()),
         )
-        .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+        .with_constitutional_attestation(pay_att.clone());
         assert_eq!(
             broker
                 .execute_payment(&i, &w, &binding(), &s)
@@ -802,11 +874,13 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
             },
             arkhe_kernel::kill_switch_model::EStopState::Nominal,
         )
-        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding()),
+        .with_agi_gate_binding(agi_test_gate::test_agi_gate_binding())
+        .with_attestation_verifying_key(test_attestation_key().verifying_key())
+        .with_safety_plane_client(Arc::new(agi_test_gate::NominalTestSafetyClient::new())),
         SqliteDispatchJournal::open(&path).unwrap(),
         Executor(count.clone()),
     )
-    .with_agi_metrics(agi_test_gate::valid_agi_metrics());
+    .with_constitutional_attestation(pay_att);
     assert_eq!(
         broker
             .execute_payment(&i, &w, &binding(), &s)
@@ -1002,12 +1076,48 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
 
     impl TdxQuoteProvider for SyntheticTdxProvider {
         fn attest_report_data(&self, report_data: [u8; 64]) -> Result<TdxQuoteAttestation, String> {
-            let mut quote = vec![0u8; 600];
-            quote[0..2].copy_from_slice(&4u16.to_le_bytes()); // version 4
-            quote[4..8].copy_from_slice(&0x0000_0081u32.to_le_bytes()); // TDX TEE type
-            quote[48 + 136..48 + 184].copy_from_slice(&self.mrtd);
-            quote[48 + 328..48 + 376].copy_from_slice(&self.rtmr0);
-            quote[48 + 520..48 + 584].copy_from_slice(&report_data);
+            let mut quote = Vec::with_capacity(1100);
+            // Header (48 bytes)
+            quote.extend_from_slice(&4u16.to_le_bytes()); // version = 4
+            quote.extend_from_slice(&2u16.to_le_bytes()); // att_key_type = ECDSA-256-with-P-256
+            quote.extend_from_slice(&0x0000_0081u32.to_le_bytes()); // tee_type = TDX
+            quote.extend_from_slice(&0u16.to_le_bytes()); // qe_svn
+            quote.extend_from_slice(&0u16.to_le_bytes()); // pce_svn
+            quote.extend_from_slice(&[0u8; 16]); // qe_vendor_id
+            quote.extend_from_slice(&[0u8; 20]); // user_data
+                                                 // TDReport10 (584 bytes)
+            quote.extend_from_slice(&[0u8; 16]); // tee_tcb_svn
+            quote.extend_from_slice(&[0u8; 48]); // mr_seam
+            quote.extend_from_slice(&[0u8; 48]); // mr_signer_seam
+            quote.extend_from_slice(&[0u8; 8]); // seam_attributes
+            quote.extend_from_slice(&[0u8; 8]); // td_attributes
+            quote.extend_from_slice(&[0u8; 8]); // xfam
+            quote.extend_from_slice(&self.mrtd);
+            quote.extend_from_slice(&[0x10u8; 48]); // mr_config_id
+            quote.extend_from_slice(&[0x11u8; 48]); // mr_owner
+            quote.extend_from_slice(&[0x12u8; 48]); // mr_owner_config
+            quote.extend_from_slice(&self.rtmr0);
+            quote.extend_from_slice(&[0u8; 48]); // rtmr1
+            quote.extend_from_slice(&[0u8; 48]); // rtmr2
+            quote.extend_from_slice(&[0u8; 48]); // rtmr3
+            quote.extend_from_slice(&report_data);
+            // AuthDataV4
+            let mut qe_cert = Vec::new();
+            qe_cert.extend_from_slice(&[0u8; 384]); // qe_report
+            qe_cert.extend_from_slice(&[0u8; 64]); // qe_report_signature
+            qe_cert.extend_from_slice(&0u16.to_le_bytes()); // qe_auth_data len = 0
+            qe_cert.extend_from_slice(&5u16.to_le_bytes()); // inner cert_type = 5
+            qe_cert.extend_from_slice(&0u32.to_le_bytes()); // inner cert body len = 0
+
+            let mut auth = Vec::new();
+            auth.extend_from_slice(&[0u8; 64]); // ecdsa_signature
+            auth.extend_from_slice(&[0u8; 64]); // ecdsa_attestation_key
+            auth.extend_from_slice(&6u16.to_le_bytes()); // cert_type = 6 (QE report cert data)
+            auth.extend_from_slice(&(qe_cert.len() as u32).to_le_bytes());
+            auth.extend_from_slice(&qe_cert);
+
+            quote.extend_from_slice(&(auth.len() as u32).to_le_bytes());
+            quote.extend_from_slice(&auth);
             Ok(TdxQuoteAttestation {
                 raw_quote: quote,
                 collateral: None,
@@ -1017,7 +1127,13 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
 
     let gov_key = SigningKey::from_bytes(&[0x51u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[0x52u8; 32]);
-    let trust_store = TrustStore::single_key("gov-key-1", gov_key.verifying_key().to_bytes());
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert("gov-key-1", gov_key.verifying_key().to_bytes())
+        .expect("insert governance trust anchor");
+
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
 
     let (obligations, permitted) = adopted_obligation_table();
     let gov_policy = LicensePolicy {
@@ -1025,16 +1141,24 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
         obligations: obligations.clone(),
         permitted_obligations: permitted.clone(),
         require_zk: false,
-        trusted_sbom_issuers: BTreeMap::new(),
+        trusted_sbom_issuers: trusted_issuers.clone(),
         sbom_issuer_threshold: 1,
         zk_config: None,
         require_tee: false,
         tee_config: None,
         sigstore_oidc_policy: None,
     };
-    let policy_bundle =
-        sign_license_policy_bundle(&gov_policy, "gov-key-1", &gov_key, 1_700_000_000, None)
-            .expect("sign governance bundle");
+    let policy_bundle = sign_license_policy_bundle(
+        &gov_policy,
+        1,
+        1,
+        "arkhe-governance",
+        "gov-key-1",
+        1_700_000_000,
+        1_700_086_400,
+        &gov_key,
+    )
+    .expect("sign governance bundle");
 
     let artifact = b"confidential-kernel-release-artifact".to_vec();
     let checksum = hex::encode(sha256(&artifact));
@@ -1197,14 +1321,19 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
 
     let gov_key = SigningKey::from_bytes(&[0x61u8; 32]);
     let issuer_key = SigningKey::from_bytes(&[0x62u8; 32]);
-    let trust_store = TrustStore::single_key("gov-hw-1", gov_key.verifying_key().to_bytes());
+    let mut trust_store = TrustStore::new();
+    trust_store
+        .insert("gov-hw-1", gov_key.verifying_key().to_bytes())
+        .expect("insert hardware governance trust anchor");
+    let mut trusted_issuers = BTreeMap::new();
+    trusted_issuers.insert("ci-issuer".into(), issuer_key.verifying_key().to_bytes());
     let (obligations, permitted) = adopted_obligation_table();
     let gov_policy = LicensePolicy {
         version: 1,
         obligations: obligations.clone(),
         permitted_obligations: permitted.clone(),
         require_zk: false,
-        trusted_sbom_issuers: BTreeMap::new(),
+        trusted_sbom_issuers: trusted_issuers.clone(),
         sbom_issuer_threshold: 1,
         zk_config: None,
         require_tee: false,
@@ -1213,10 +1342,13 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
     };
     let policy_bundle = sign_license_policy_bundle(
         &gov_policy,
+        1,
+        1,
+        "arkhe-governance",
         "gov-hw-1",
-        &gov_key,
         now_unix_secs as i64,
-        None,
+        (now_unix_secs as i64).saturating_add(86_400),
+        &gov_key,
     )
     .expect("sign governance bundle");
 
@@ -1318,4 +1450,112 @@ async fn tdx_hardware_e2e_confidential_spdx_admitted_by_kernel() {
         admitted: true,
     };
     assert!(allowed(&i, &w, &p, &s).await);
+}
+
+#[tokio::test]
+async fn lean4_refinement_accepts_valid_quorum_and_rejects_forged_untrusted_duplicate_or_replayed_proof(
+) {
+    let v1 = SigningKey::from_bytes(&[61u8; 32]);
+    let v2 = SigningKey::from_bytes(&[62u8; 32]);
+    let v3 = SigningKey::from_bytes(&[63u8; 32]);
+    let rogue = SigningKey::from_bytes(&[64u8; 32]);
+
+    let (mut i, w) = base(
+        Digest32([10u8; 32]),
+        Digest32([11u8; 32]),
+        Digest32([12u8; 32]),
+        vec![],
+    );
+    i.intent_type = WorkIntentType::DraftDocument;
+    let pol_digest = binding().policy_digest;
+    let spec = Lean4RefinementPolicy {
+        required_kernel_mode: "lean4-ffi".into(),
+        quorum_threshold: 2,
+        total_verifiers: 3,
+        policy_digest: pol_digest,
+        trusted_verifiers: BTreeMap::from([
+            ("verifier-1".into(), v1.verifying_key().to_bytes()),
+            ("verifier-2".into(), v2.verifying_key().to_bytes()),
+            ("verifier-3".into(), v3.verifying_key().to_bytes()),
+        ]),
+    };
+    let p = Policy {
+        spec: FormalPredicate::Lean4Refinement(spec),
+        deny: false,
+    };
+
+    let sign_proof = |mut proof: Lean4RefinementProof, signers: &[(&str, &SigningKey)]| {
+        let digest = proof.signing_digest();
+        proof.quorum_signatures = signers
+            .iter()
+            .map(|(id, key)| Lean4VerifierSignature {
+                verifier_id: (*id).into(),
+                signature: key.sign(&digest.0).to_bytes().to_vec(),
+            })
+            .collect();
+        Store {
+            worker: w.clone(),
+            proof: Some(ProofCarryingOutput::Lean4Refinement(Box::new(proof))),
+            admitted: true,
+        }
+    };
+
+    let base_proof = Lean4RefinementProof {
+        intent_digest: i.digest(),
+        proposal_digest: w.digest(),
+        verdict_digest: Digest32([21u8; 32]),
+        commit_certificate_digest: Digest32([22u8; 32]),
+        policy_digest: pol_digest,
+        kernel_mode: "lean4-ffi".into(),
+        verdict_code: 0,
+        approved: true,
+        commit_lamport: 7,
+        quorum_signatures: vec![],
+    };
+
+    // Quórum 2-de-3 válido é aprovado pelo ContainmentGate.
+    let valid_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-2", &v2)],
+    );
+    assert!(allowed(&i, &w, &p, &valid_store).await);
+
+    // Assinatura forjada é rejeitada em modo fail-closed.
+    let mut forged_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-2", &v2)],
+    );
+    if let Some(ProofCarryingOutput::Lean4Refinement(proof)) = &mut forged_store.proof {
+        proof.quorum_signatures[0].signature[0] ^= 0xFF;
+    }
+    assert!(!allowed(&i, &w, &p, &forged_store).await);
+
+    // Assinatura duplicada do mesmo verificador não satisfaz quórum distinto.
+    let dup_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("verifier-1", &v1)],
+    );
+    assert!(!allowed(&i, &w, &p, &dup_store).await);
+
+    // Verificador fora de trusted_verifiers é rejeitado.
+    let untrusted_store = sign_proof(
+        base_proof.clone(),
+        &[("verifier-1", &v1), ("rogue-verifier", &rogue)],
+    );
+    assert!(!allowed(&i, &w, &p, &untrusted_store).await);
+
+    // Replay de prova assinada para outro WorkIntent é rejeitado.
+    let mut other_intent = i.clone();
+    other_intent.request_identity = RequestIdentity::new(b"formal-other-intent");
+    let mut replayed_proof = base_proof.clone();
+    replayed_proof.intent_digest = other_intent.digest();
+    let replay_store = sign_proof(replayed_proof, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+    assert!(!allowed(&i, &w, &p, &replay_store).await);
+
+    // proposal_digest divergente de worker.digest() é rejeitado mesmo com quórum válido.
+    let mut wrong_proposal = base_proof;
+    wrong_proposal.proposal_digest = Digest32([0xEEu8; 32]);
+    let wrong_proposal_store =
+        sign_proof(wrong_proposal, &[("verifier-1", &v1), ("verifier-2", &v2)]);
+    assert!(!allowed(&i, &w, &p, &wrong_proposal_store).await);
 }

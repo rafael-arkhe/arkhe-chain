@@ -121,6 +121,7 @@ pub fn prepare_for_caller(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "native-lab-fixture".into(),
+        formal_invariant_proof: None,
     };
     let hash = worker.digest();
     let intent = WorkIntent {

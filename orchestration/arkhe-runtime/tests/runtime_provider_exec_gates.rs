@@ -182,6 +182,7 @@ async fn containment_gate_with_capability_gate_enforces_capabilities() {
         evidence_refs: vec![],
         confidence_bps: Some(9_500),
         uncertainty_note: None,
+        formal_invariant_proof: None,
     };
     let metrics = arkhe_kernel::AgiAuthorizationMetrics {
         transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {

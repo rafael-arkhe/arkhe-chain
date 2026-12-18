@@ -13,3 +13,15 @@
   place-items: center;
   padding: 4px;
 }
+
+.gov-badge.revalidation_required {
+  color: var(--arkhe-warning);
+  background: var(--arkhe-warning-soft);
+  border-color: var(--arkhe-warning-border);
+}
+
+@media (min-width: 1024px) {
+  .gov-kanban {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}

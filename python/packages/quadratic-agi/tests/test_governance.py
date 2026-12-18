@@ -56,7 +56,7 @@ def _stub_rsi_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gov_mod,
         "verify_rsi_evidence",
-        lambda bundle, bounds=None: {
+        lambda bundle, *, trusted_pubkeys=None, policy_ceiling=None, bridge_config=None: {
             "accumulator_hash": "a" * 64,
             "winding_index": 1,
             "invariant_roots_count": 1,
@@ -566,6 +566,14 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
 
+    trusted_key = "b" * 64
+    ceiling = {
+        "max_weight_norm_fp": 1000,
+        "max_loss_delta_fp": 50,
+        "min_entropy_fp": 0,
+        "max_entropy_fp": 2000,
+    }
+
     pkg_dir = tmp_path / "ipc_ok" / "arkhe_runtime"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -575,7 +583,11 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
                 "import json, os, sys",
                 "req = json.loads(sys.stdin.read())",
                 "assert req['op'] == 'verify_rsi_evidence'",
+                f"assert req['trusted_pubkeys'] == [{trusted_key!r}]",
+                f"assert req['policy_ceiling'] == {ceiling!r}",
+                "assert 'bounds' not in req",
                 "assert 'SECRET_HOST_TOKEN' not in os.environ",
+                "assert 'ARKHE_TRUSTED_NOSTR_PUBKEYS' not in os.environ",
                 "resp = {",
                 "    'verified': True,",
                 "    'accumulator_hash': 'f' * 64,",
@@ -589,15 +601,122 @@ def test_verify_rsi_evidence_delegates_to_ipc_when_local_wheel_absent(
     )
 
     monkeypatch.setenv("SECRET_HOST_TOKEN", "must-not-leak")
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", trusted_key)
     monkeypatch.setenv("ARKHE_RUNTIME_DIR", str(tmp_path / "ipc_ok"))
     monkeypatch.setenv("ARKHE_PYTHON_BIN", sys.executable)
 
-    verified = gov_mod.verify_rsi_evidence({"steps": []})
+    verified = gov_mod.verify_rsi_evidence({"steps": []}, policy_ceiling=ceiling)
     assert verified == {
         "accumulator_hash": "f" * 64,
         "winding_index": 3,
         "invariant_roots_count": 2,
     }
+
+
+def test_verify_rsi_evidence_local_uses_canonical_policy_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    trusted_key = "c" * 64
+
+    class _FakeState:
+        accumulator_hash_hex = "d" * 64
+        winding_index = 4
+        invariant_roots = ["e" * 64]
+
+    class _FakeBounds:
+        def __init__(
+            self,
+            max_weight_norm_fp: int,
+            max_loss_delta_fp: int,
+            min_entropy_fp: int,
+            max_entropy_fp: int,
+        ) -> None:
+            self.max_weight_norm_fp = max_weight_norm_fp
+            self.max_loss_delta_fp = max_loss_delta_fp
+            self.min_entropy_fp = min_entropy_fp
+            self.max_entropy_fp = max_entropy_fp
+
+    calls: list[tuple[str, list[str], Any]] = []
+    fake_mod = types.ModuleType("arkhe_ann_py")
+    fake_mod.ConvergenceBounds = _FakeBounds
+
+    def _verify_with_policy(
+        bundle_json: str,
+        trusted_pubkeys: list[str],
+        *,
+        policy_ceiling: Any = None,
+    ) -> _FakeState:
+        calls.append((bundle_json, list(trusted_pubkeys), policy_ceiling))
+        return _FakeState()
+
+    fake_mod.verify_rsi_evidence_bundle_with_policy = _verify_with_policy
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", True)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", fake_mod)
+    monkeypatch.delenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", raising=False)
+
+    # Normaliza policy_ceiling via Mapping e resolve trusted_pubkeys via CognitionBridgeConfig
+    cfg = CognitionBridgeConfig(
+        runtime_id="local-policy",
+        trusted_nostr_pubkeys=(trusted_key,),
+        policy_ceiling={
+            "max_weight_norm_fp": 500,
+            "max_loss_delta_fp": 10,
+            "min_entropy_fp": 0,
+            "max_entropy_fp": 900,
+        },
+    )
+    res_map = gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)
+    assert res_map["accumulator_hash"] == "d" * 64
+    assert calls[0][1] == [trusted_key]
+    assert isinstance(calls[0][2], _FakeBounds)
+    assert calls[0][2].max_weight_norm_fp == 500
+
+    # Normaliza policy_ceiling via instância ConvergenceBounds
+    explicit_ceiling = _FakeBounds(1200, 25, 0, 3000)
+    res_obj = gov_mod.verify_rsi_evidence(
+        {"steps": []},
+        trusted_pubkeys=[trusted_key],
+        policy_ceiling=explicit_ceiling,
+    )
+    assert res_obj["winding_index"] == 4
+    assert calls[1][1] == [trusted_key]
+    assert calls[1][2] is explicit_ceiling
+
+
+def test_verify_rsi_evidence_fails_closed_without_valid_trusted_pubkeys_or_with_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
+    monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
+    monkeypatch.delenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", raising=False)
+
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", "   ")
+    with pytest.raises(GovernanceLeaseError, match="trusted_pubkeys"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", "A" * 64)
+    with pytest.raises(GovernanceLeaseError, match="malformada"):
+        gov_mod.verify_rsi_evidence({"steps": []})
+
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", "a" * 64)
+    with pytest.raises(GovernanceLeaseError, match="policy_ceiling"):
+        gov_mod.verify_rsi_evidence(
+            {"steps": []},
+            bounds={
+                "max_weight_norm_fp": 1000,
+                "max_loss_delta_fp": 50,
+                "min_entropy_fp": 0,
+                "max_entropy_fp": 2000,
+            },
+        )
+
+    env_cfg = CognitionBridgeConfig.from_env(runtime_id="trusted-env")
+    assert env_cfg.trusted_nostr_pubkeys == ("a" * 64,)
 
 
 def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
@@ -606,6 +725,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
     monkeypatch.setattr(gov_mod, "HAS_ARKHE_ANN_PY", False)
     monkeypatch.setattr(gov_mod, "arkhe_ann_py", None)
     monkeypatch.delenv("ARKHE_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("ARKHE_TRUSTED_NOSTR_PUBKEYS", "a" * 64)
 
     with pytest.raises(
         GovernanceLeaseError,
@@ -622,6 +742,7 @@ def test_verify_rsi_evidence_fails_closed_on_missing_runtime_or_ipc_error(
         runtime_id="ipc-fail",
         python_bin=sys.executable,
         runtime_dir=err_dir,
+        trusted_nostr_pubkeys=("a" * 64,),
     )
     with pytest.raises(GovernanceLeaseError, match="Verificação RSI via bridge_worker IPC falhou"):
         gov_mod.verify_rsi_evidence({"steps": []}, bridge_config=cfg)

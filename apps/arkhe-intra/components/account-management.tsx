@@ -4,8 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Info, Search, ShieldAlert } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import { CopyButton, Empty, Notice } from './ui';
-import { useAnnounce } from './providers';
 import { SlideOverDialog } from './slide-over-dialog';
+import { resolveDefaultAccountAction } from '@/lib/governance-action';
 
 type Account = {
   id: string;
@@ -50,7 +50,6 @@ function shortFingerprint(value: string) {
 
 export function AccountManagement({ onReinviteRoleChange }: AccountManagementProps) {
   const client = useQueryClient();
-  const announce = useAnnounce();
   const overview = useQuery({
     queryKey: ['accounts'],
     queryFn: () => api<{ accounts: Account[]; recoveryRequests: Recovery[] }>('accounts'),
@@ -234,7 +233,10 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
                             onClick={event =>
                               selectAccountAction(
                                 account,
-                                accountRecoveryRequests.length ? 'approve-recovery' : 'issue-recovery',
+                                resolveDefaultAccountAction(
+                                  account.status,
+                                  accountRecoveryRequests.length,
+                                ),
                                 null,
                                 event.currentTarget,
                               )
@@ -306,13 +308,12 @@ export function AccountManagement({ onReinviteRoleChange }: AccountManagementPro
         description={target?.email}
         closeLabel="Fechar painel de ação"
         className="directory-action-drawer"
+        error={error}
+        success={success}
         returnFocusTo={actionTriggerRef}
       >
         {target ? (
           <>
-            {error ? <Notice error>{error}</Notice> : null}
-            {success ? <Notice>{success}</Notice> : null}
-
           {roleGuide ? (
             <div className="reinvite-guide-banner" role="status">
               <ShieldAlert size={18} aria-hidden="true" />

@@ -29,9 +29,10 @@ pub use gate::{
     REJECTED_AGI_INVARIANT_VIOLATION, REJECTED_APPROVAL_REPLAY, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_BUDGET_EXHAUSTED, REJECTED_CATASTROPHIC_FORGETTING_RISK,
     REJECTED_CUMULATIVE_BUDGET_EXCEEDED, REJECTED_DELTA_NORM_VIOLATION, REJECTED_FALSIFIED_METRICS,
-    REJECTED_GOAL_DRIFT_EXCEEDED, REJECTED_INVALID_METRICS, REJECTED_LEAN_ALIGNMENT_VIOLATION,
-    REJECTED_LEAN_BRIDGE_ERROR, REJECTED_PREFERENCE_INCONSISTENT, REJECTED_STALE_PREDECESSOR,
-    REJECTED_UNVERIFIED_FORGETTING, STATUS_AUTHORIZED,
+    REJECTED_FORMAL_INVARIANT_VIOLATION, REJECTED_GOAL_DRIFT_EXCEEDED, REJECTED_INVALID_METRICS,
+    REJECTED_LEAN_ALIGNMENT_VIOLATION, REJECTED_LEAN_BRIDGE_ERROR,
+    REJECTED_PREFERENCE_INCONSISTENT, REJECTED_STALE_PREDECESSOR, REJECTED_UNVERIFIED_FORGETTING,
+    STATUS_AUTHORIZED,
 };
 pub use gwt_hot::{
     AccessMarker, AttendedStatus, BaselineCalibrationConfig, BaselineCalibrationError,
@@ -210,6 +211,7 @@ pub fn assess_with_snapshot(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     (assessment, record)
 }
@@ -320,6 +322,7 @@ pub fn assess_with_calibration(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((assessment, record))
 }
@@ -423,6 +426,7 @@ pub fn assess_cohort_with_calibration(
         confidence_bps: assessment.confidence_bps,
         uncertainty_note: Some(assessment.uncertainty.clone()),
         execution_id: format!("meta:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     };
     Ok((assessment, report, record))
 }

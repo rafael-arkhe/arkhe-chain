@@ -148,6 +148,7 @@ pub fn calibration_worker_record(
         confidence_bps: None,
         uncertainty_note: Some("descriptive cohort history only; no confidence for a new prediction, signature verification or execution authority".into()),
         execution_id: format!("calibration:{}", output_digest.to_hex()),
+        formal_invariant_proof: None,
     }
 }
 

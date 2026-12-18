@@ -43,6 +43,7 @@ async fn main() {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: format!("case-{i}"),
+            formal_invariant_proof: None,
         };
         let mut trust = TrustedWorkerKey {
             key_id: "test-worker".into(),

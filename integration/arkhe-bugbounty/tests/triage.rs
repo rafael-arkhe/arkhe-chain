@@ -70,6 +70,7 @@ fn worker() -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "analysis-1".into(),
+        formal_invariant_proof: None,
     }
 }
 fn policy() -> PolicyBinding {

@@ -123,6 +123,7 @@ fn admitted_fixture(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "exec-1".into(),
+        formal_invariant_proof: None,
     };
     let worker_hash = worker.digest();
     let review_decision = ReviewDecision {
@@ -175,6 +176,7 @@ fn admitted_fixture(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "human-exec-1".into(),
+        formal_invariant_proof: None,
     };
     let human_hash = human_attestation.digest();
 
