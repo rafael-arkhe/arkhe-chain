@@ -473,4 +473,94 @@ describe('Melodic Lab Accessibility', () => {
       expect(lowContrastNodes.length).toBe(0);
     });
   });
+
+  describe('Heading hierarchy', () => {
+    it('maintains sequential h1 to h2 to h3 heading hierarchy across CaseHero, tab panels, and modals', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('def smith_waterman():\n  pass', { status: 200 }),
+      );
+      await TestBed.configureTestingModule({
+        imports: [App, ScriptViewerModal, CustomBenchmarkModal],
+        providers: [{ provide: NativeDialogRef, useValue: { close: vi.fn() } }],
+      }).compileComponents();
+
+      const appFixture = TestBed.createComponent(App);
+      appFixture.detectChanges();
+      const appEl = appFixture.nativeElement as HTMLElement;
+
+      // CaseHero: h1 followed by h2 target cards (no h3)
+      const caseHero = appEl.querySelector('app-case-hero');
+      expect(caseHero?.querySelectorAll('h1').length).toBe(1);
+      expect(caseHero?.querySelectorAll('h2').length).toBe(2);
+      expect(caseHero?.querySelectorAll('h3').length).toBe(0);
+
+      // Calibration tab panel: empirical benchmark section uses h2
+      appFixture.componentInstance.selectTab('calibration');
+      appFixture.detectChanges();
+      const calibrationH2 = Array.from(
+        appEl.querySelectorAll<HTMLHeadingElement>('#melodic-tabpanel-calibration h2'),
+      ).find((h) => h.textContent?.includes('Pares Empíricos de Benchmark de Calibração'));
+      expect(calibrationH2).toBeTruthy();
+
+      // Cases tab panel: section title uses h2 and preset cards use h3 (no h4)
+      await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
+      appFixture.componentInstance.selectTab('cases');
+      appFixture.detectChanges();
+      const casesPanel = appEl.querySelector('#melodic-tabpanel-cases');
+      const casesH2 = Array.from(casesPanel?.querySelectorAll<HTMLHeadingElement>('h2') ?? []).find((h) =>
+        h.textContent?.includes('Precedentes Históricos de Musicologia e Direitos Autorais'),
+      );
+      expect(casesH2).toBeTruthy();
+      expect(casesPanel?.querySelectorAll('h3').length).toBeGreaterThan(0);
+      expect(casesPanel?.querySelectorAll('h4').length).toBe(0);
+
+      // YouTube tab panel in custom session: notice heading uses h2
+      const targetA = appFixture.componentInstance.pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Tema A',
+        artist: 'Autor A',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+        ],
+        bpm: 120,
+        inputMode: 'manual',
+        source: 'provided_notes',
+      });
+      const targetB = appFixture.componentInstance.pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Tema B',
+        artist: 'Autor B',
+        notes: [
+          { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
+          { pitch: 62, pitchName: 'D4', onset: 0.5, duration: 0.5 },
+        ],
+        bpm: 120,
+        inputMode: 'manual',
+        source: 'provided_notes',
+      });
+      appFixture.componentInstance.pipeline.applyCustomTargets(targetA, targetB);
+      appFixture.componentInstance.selectTab('youtube');
+      appFixture.detectChanges();
+      const youtubeNotice = appEl.querySelector('[data-testid="youtube-custom-session-notice"]');
+      expect(youtubeNotice?.querySelector('h2')?.textContent).toContain('Provas oficiais do YouTube Music');
+      expect(youtubeNotice?.querySelector('h3')).toBeNull();
+
+      // ScriptViewerModal title uses h2
+      const scriptFixture = TestBed.createComponent(ScriptViewerModal);
+      scriptFixture.detectChanges();
+      const scriptTitle = (scriptFixture.nativeElement as HTMLElement).querySelector(
+        `#${SCRIPT_VIEWER_DIALOG_TITLE_ID}`,
+      );
+      expect(scriptTitle?.tagName).toBe('H2');
+
+      // CustomBenchmarkModal title uses h2
+      const customFixture = TestBed.createComponent(CustomBenchmarkModal);
+      customFixture.detectChanges();
+      const customTitle = (customFixture.nativeElement as HTMLElement).querySelector(
+        `#${CUSTOM_BENCHMARK_DIALOG_TITLE_ID}`,
+      );
+      expect(customTitle?.tagName).toBe('H2');
+    });
+  });
 });
