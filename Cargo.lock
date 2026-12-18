@@ -2823,6 +2823,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "metrics",
  "rcgen",
  "serde",
  "serde_json",
@@ -2853,7 +2854,9 @@ dependencies = [
  "arkhe-safety-core",
  "arkhe-safety-mcu-stm32h7-hal",
  "ed25519-dalek",
+ "hmac 0.12.1",
  "sha2 0.10.9",
+ "x25519-dalek",
 ]
 
 [[package]]

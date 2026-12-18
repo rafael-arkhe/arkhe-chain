@@ -448,6 +448,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
         #[cfg(feature = "cognition-full")]
@@ -1059,6 +1060,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         cognitive_surface: Some(Arc::new(surface)),
         calibration: None,
         cognition_orchestrator: None,
@@ -1406,6 +1408,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         cognitive_surface: None,
         calibration: None,
         cognition_orchestrator: None,
@@ -1524,6 +1527,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         cognitive_surface: None,
         calibration: Some(calibration_service.clone()),
         cognition_orchestrator: None,

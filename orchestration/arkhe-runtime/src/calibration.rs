@@ -1441,6 +1441,7 @@ async fn require_calibration_auth(
             allow_static_dev_token: ep.allow_static_dev_token,
             static_token: &ep.token,
             static_actor: "calibration-static-dev",
+            jti_replay_cache: None,
         },
         locale,
     )?;
