@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import {IZkVerifier} from "./IZkVerifier.sol";
+import {IProofSchemeVerifier} from "../agievm/src/IProofSchemeVerifier.sol";
 
 /**
  * @title Governance
- * @notice Cryptographic BFT governance ratification (OpenCLAW-P2P) verified on-chain via SNARK.
- * @dev Eliminates Sybil 1-address-1-vote and caller-supplied quorumThreshold bypasses:
- *      - Proposals are ratified exclusively via `ratifyWithProof`, which checks a SNARK proof
- *        attesting to an OpenCLAW Ed25519 QuorumCertificate over the committed `validatorSetHash`
- *        and `epoch` with strictly > 2/3 validator weight.
- *      - `validatorSetHash`, `epoch`, and `totalValidatorWeight` are updated only via ratified
- *        epoch-transition proposals.
- *      - Action proposals (such as verifier `vkey` upgrades) are executed only after a mandatory
- *        timelock delay following ratification.
+ * @notice Governança BFT criptográfica (OpenCLAW-P2P) e fallback constitucional pós-quântico
+ *         I-WG-06 verificados on-chain via roteamento `IProofSchemeVerifier`.
+ * @dev Elimina acoplamento imutável a Groth16 BN254:
+ *      - Propostas BFT são ratificadas via `ratifyWithProof` usando o `activeBftProofSchemeId`
+ *        governado sob timelock (com suporte a migração para esquemas PQ-STARK e revogação
+ *        fail-closed de esquemas legados).
+ *      - Rotações emergenciais constitucionais (`EmergencySlhDsaRotation`) são ratificadas
+ *        exclusivamente via `ratifyEmergencySlhDsaRotation` com verificador PQ-STARK para
+ *        quórum `SLH-DSA-SHA2-128s`, proibindo esquemas BN254 e preservando o timelock.
  */
 contract Governance {
     enum Status {
@@ -80,7 +80,18 @@ contract Governance {
     uint256 public constant QUORUM_DENOMINATOR = 3;
     uint256 public constant MIN_TIMELOCK_DELAY = 1 hours;
 
-    IZkVerifier public immutable verifier;
+    bytes32 public constant APPROVED_REASON_CODE = keccak256("APPROVED");
+    bytes32 public constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
+    bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 =
+        keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
+    bytes32 public constant PROOF_SCHEME_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");
+    bytes32 public constant PROOF_SCHEME_PQ_STARK_SLH_DSA_128S =
+        keccak256("PROOF_SCHEME_PQ_STARK_SLH_DSA_128S");
+
+    mapping(bytes32 => IProofSchemeVerifier) public proofSchemeVerifiers;
+    mapping(bytes32 => bool) public revokedProofSchemes;
+    bytes32 public activeBftProofSchemeId;
+    bytes32 public activeSlhDsaProofSchemeId;
     bytes32 public bftProgramVKey;
 
     bytes32 public slhDsaQuorumRoot;
@@ -128,6 +139,10 @@ contract Governance {
     error EmergencyRotationEpochAlreadyConsumed();
     error EmergencyValidatorSetMismatch();
     error EmergencyRotationPendingTimelock();
+    error InvalidProofScheme();
+    error ProofSchemeNotRegistered();
+    error ProofSchemeRevoked();
+    error Bn254SchemeForbiddenForEmergencyRotation();
 
     event ProposalCreated(
         bytes32 indexed proposalId,
@@ -158,8 +173,13 @@ contract Governance {
     event SlhDsaEmergencyFallbackConfigured(
         bytes32 slhDsaQuorumRoot,
         bytes32 slhDsaEmergencyProgramVKey,
+        bytes32 proofSchemeId,
+        address starkVerifier,
         bool starkVerificationEnabled
     );
+    event ProofSchemeVerifierRegistered(bytes32 indexed proofSchemeId, address indexed verifier);
+    event ProofSchemeRevokedEvent(bytes32 indexed proofSchemeId);
+    event ActiveBftProofSchemeUpdated(bytes32 indexed previousSchemeId, bytes32 indexed newSchemeId);
     event EmergencySlhDsaRotationRatified(
         bytes32 indexed proposalId,
         uint64 indexed rotationEpoch,
@@ -182,26 +202,40 @@ contract Governance {
     }
 
     constructor(
-        IZkVerifier _verifier,
+        IProofSchemeVerifier _initialBftVerifier,
+        bytes32 _initialBftProofSchemeId,
         bytes32 _bftProgramVKey,
         bytes32 _initialValidatorSetHash,
         uint64 _initialEpoch,
         uint256 _initialTotalWeight,
         uint256 _timelockDelay
     ) {
-        if (address(_verifier) == address(0)) revert ZeroAddress();
+        if (address(_initialBftVerifier) == address(0)) revert ZeroAddress();
+        if (_initialBftProofSchemeId == bytes32(0)) revert InvalidProofScheme();
         if (_bftProgramVKey == bytes32(0)) revert InvalidVKey();
         if (_initialValidatorSetHash == bytes32(0) || _initialTotalWeight == 0) {
             revert InvalidValidatorSet();
         }
         if (_timelockDelay < MIN_TIMELOCK_DELAY) revert InvalidTimelockDelay();
 
-        verifier = _verifier;
+        proofSchemeVerifiers[_initialBftProofSchemeId] = _initialBftVerifier;
+        activeBftProofSchemeId = _initialBftProofSchemeId;
         bftProgramVKey = _bftProgramVKey;
         validatorSetHash = _initialValidatorSetHash;
         epoch = _initialEpoch;
         totalValidatorWeight = _initialTotalWeight;
         timelockDelay = _timelockDelay;
+
+        emit ProofSchemeVerifierRegistered(_initialBftProofSchemeId, address(_initialBftVerifier));
+        emit ActiveBftProofSchemeUpdated(bytes32(0), _initialBftProofSchemeId);
+    }
+
+    /**
+     * @notice Indica se o identificador de esquema pertence à família legada BN254.
+     */
+    function isBn254Scheme(bytes32 proofSchemeId) public pure returns (bool) {
+        return proofSchemeId == PROOF_SCHEME_BN254_GROTH16
+            || proofSchemeId == PROOF_SCHEME_BN254_GROTH16_TEE_V1;
     }
 
     /**
@@ -373,7 +407,33 @@ contract Governance {
             revert InsufficientBftQuorum();
         }
 
-        if (!verifier.verifyProof(slhDsaEmergencyProgramVKey, publicValues, proofBytes)) {
+        bytes32 schemeId = activeSlhDsaProofSchemeId;
+        if (schemeId == bytes32(0)) revert InvalidProofScheme();
+        if (isBn254Scheme(schemeId)) revert Bn254SchemeForbiddenForEmergencyRotation();
+        if (revokedProofSchemes[schemeId]) revert ProofSchemeRevoked();
+        IProofSchemeVerifier schemeVerifier = proofSchemeVerifiers[schemeId];
+        if (address(schemeVerifier) == address(0)) revert ProofSchemeNotRegistered();
+
+        bytes32[] memory publicInputs = new bytes32[](7);
+        publicInputs[0] = slhDsaEmergencyProgramVKey;
+        publicInputs[1] = pv.slhDsaQuorumRoot;
+        publicInputs[2] = pv.envelopeHash;
+        publicInputs[3] = keccak256(
+            abi.encode(
+                pv.chainId,
+                pv.governanceContract,
+                pv.currentEpoch,
+                pv.rotationEpoch,
+                pv.proposalId
+            )
+        );
+        publicInputs[4] = keccak256(abi.encode(pv.nextValidatorSetHash, pv.nextTotalWeight));
+        publicInputs[5] = bytes32(pv.signedWeight);
+        publicInputs[6] = bytes32(pv.totalSlhDsaWeight);
+
+        (bool valid, bytes32 reasonCode) =
+            schemeVerifier.verifyProofEnvelope(schemeId, proofBytes, publicInputs);
+        if (!valid || reasonCode != APPROVED_REASON_CODE) {
             revert InvalidProof();
         }
 
@@ -460,7 +520,20 @@ contract Governance {
             revert InsufficientBftQuorum();
         }
 
-        if (!verifier.verifyProof(bftProgramVKey, publicValues, proofBytes)) {
+        bytes32 schemeId = activeBftProofSchemeId;
+        if (schemeId == bytes32(0)) revert InvalidProofScheme();
+        if (revokedProofSchemes[schemeId]) revert ProofSchemeRevoked();
+        IProofSchemeVerifier schemeVerifier = proofSchemeVerifiers[schemeId];
+        if (address(schemeVerifier) == address(0)) revert ProofSchemeNotRegistered();
+
+        bytes32[] memory publicInputs = new bytes32[](2);
+        publicInputs[0] = bftProgramVKey;
+        publicInputs[1] = sha256(publicValues);
+        bytes memory proofEnvelope = abi.encode(publicValues, proofBytes);
+
+        (bool valid, bytes32 reasonCode) =
+            schemeVerifier.verifyProofEnvelope(schemeId, proofEnvelope, publicInputs);
+        if (!valid || reasonCode != APPROVED_REASON_CODE) {
             revert InvalidProof();
         }
 
@@ -558,24 +631,88 @@ contract Governance {
     }
 
     /**
-     * @notice Configures the SLH-DSA emergency quorum root, STARK verification key, and activation flag
-     *         via timelocked self-governance. Remains disabled by default until PQ-STARK soundness audit completes.
+     * @notice Registra ou atualiza o verificador `IProofSchemeVerifier` para um `proofSchemeId`
+     *         via autogovernança com timelock (`onlySelf`).
+     */
+    function registerProofSchemeVerifier(bytes32 proofSchemeId, IProofSchemeVerifier newVerifier)
+        external
+        onlySelf
+    {
+        if (proofSchemeId == bytes32(0)) revert InvalidProofScheme();
+        if (revokedProofSchemes[proofSchemeId]) revert ProofSchemeRevoked();
+        if (address(newVerifier) == address(0) || address(newVerifier).code.length == 0) {
+            revert ZeroAddress();
+        }
+        proofSchemeVerifiers[proofSchemeId] = newVerifier;
+        emit ProofSchemeVerifierRegistered(proofSchemeId, address(newVerifier));
+    }
+
+    /**
+     * @notice Revoga definitivamente um `proofSchemeId` em modo fail-closed (`onlySelf`).
+     */
+    function revokeProofScheme(bytes32 proofSchemeId) external onlySelf {
+        if (proofSchemeId == bytes32(0)) revert InvalidProofScheme();
+        revokedProofSchemes[proofSchemeId] = true;
+        delete proofSchemeVerifiers[proofSchemeId];
+        emit ProofSchemeRevokedEvent(proofSchemeId);
+    }
+
+    /**
+     * @notice Promove um `proofSchemeId` registrado e não revogado como esquema ativo da
+     *         ratificação BFT padrão (`onlySelf`).
+     */
+    function setActiveBftProofScheme(bytes32 newProofSchemeId) external onlySelf {
+        if (newProofSchemeId == bytes32(0)) revert InvalidProofScheme();
+        if (revokedProofSchemes[newProofSchemeId]) revert ProofSchemeRevoked();
+        if (address(proofSchemeVerifiers[newProofSchemeId]) == address(0)) {
+            revert ProofSchemeNotRegistered();
+        }
+        bytes32 previous = activeBftProofSchemeId;
+        activeBftProofSchemeId = newProofSchemeId;
+        emit ActiveBftProofSchemeUpdated(previous, newProofSchemeId);
+    }
+
+    /**
+     * @notice Configura a raiz de quórum SLH-DSA-SHA2-128s, a chave de verificação do programa
+     *         STARK, o `proofSchemeId` pós-quântico (rejeitando BN254) e o verificador associado
+     *         via autogovernança com timelock (`onlySelf`).
      */
     function configureSlhDsaEmergencyFallback(
         bytes32 newQuorumRoot,
         bytes32 newProgramVKey,
+        bytes32 newProofSchemeId,
+        IProofSchemeVerifier starkVerifier,
         bool enableStarkVerification
     ) external onlySelf {
+        if (isBn254Scheme(newProofSchemeId)) {
+            revert Bn254SchemeForbiddenForEmergencyRotation();
+        }
+        if (newProofSchemeId != bytes32(0) && revokedProofSchemes[newProofSchemeId]) {
+            revert ProofSchemeRevoked();
+        }
+        if (address(starkVerifier) != address(0)) {
+            if (newProofSchemeId == bytes32(0)) revert InvalidProofScheme();
+            if (address(starkVerifier).code.length == 0) revert ZeroAddress();
+            proofSchemeVerifiers[newProofSchemeId] = starkVerifier;
+            emit ProofSchemeVerifierRegistered(newProofSchemeId, address(starkVerifier));
+        }
         if (enableStarkVerification) {
             if (newQuorumRoot == bytes32(0)) revert InvalidSlhDsaQuorumRoot();
             if (newProgramVKey == bytes32(0)) revert InvalidVKey();
+            if (newProofSchemeId == bytes32(0)) revert InvalidProofScheme();
+            if (address(proofSchemeVerifiers[newProofSchemeId]) == address(0)) {
+                revert ProofSchemeNotRegistered();
+            }
         }
         slhDsaQuorumRoot = newQuorumRoot;
         slhDsaEmergencyProgramVKey = newProgramVKey;
+        activeSlhDsaProofSchemeId = newProofSchemeId;
         slhDsaStarkVerificationEnabled = enableStarkVerification;
         emit SlhDsaEmergencyFallbackConfigured(
             newQuorumRoot,
             newProgramVKey,
+            newProofSchemeId,
+            address(proofSchemeVerifiers[newProofSchemeId]),
             enableStarkVerification
         );
     }
