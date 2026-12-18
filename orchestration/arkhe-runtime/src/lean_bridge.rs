@@ -761,6 +761,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
         let telemetry = TelemetryInput {
             cpu_usage: 25.0,
@@ -881,6 +882,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([3; 32]),
+            acal_telemetry: None,
         };
 
         let err = derive_authorization_metrics(&record, &proposal, None, None)
@@ -919,6 +921,7 @@ mod tests {
             fallback_reason: None,
             env_keys_seen: vec![],
             proposal_digest: Digest32([4; 32]),
+            acal_telemetry: None,
         };
 
         // Passo contrativo nominal: prev_cap = 700_000, gap = 300_000 -> nominal_step = 30_000.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -68,6 +70,64 @@ class RepoHygieneGuardTests(unittest.TestCase):
                 {
                     "work/exempt.log": "allowed-content\n",
                     ".github/repo-hygiene-allowlist.txt": "forbidden-artifact:work/exempt.log\n",
+                },
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+    def test_rejects_orphaned_root_rust_files(self) -> None:
+        virtual_manifest = '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-chain"]\n'
+        orphaned_samples = [
+            "src/lib.rs",
+            "src/nested/helper.rs",
+            "tests/foo.rs",
+            "tests/common/mod.rs",
+        ]
+        for rel in orphaned_samples:
+            with self.subTest(rel=rel), tempfile.TemporaryDirectory() as td:
+                repo = Path(td)
+                _init_temp_git_repo(
+                    repo,
+                    {
+                        "Cargo.toml": virtual_manifest,
+                        rel: "pub fn orphaned() {}\n",
+                    },
+                )
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = crh.main(["--root", str(repo)])
+                self.assertEqual(rc, 1)
+                self.assertIn("kernel/arkhe-chain/", stdout.getvalue())
+
+    def test_allows_non_rust_root_tests_in_virtual_workspace(self) -> None:
+        virtual_manifest = '[workspace]\nresolver = "2"\nmembers = ["kernel/arkhe-chain"]\n'
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {
+                    "Cargo.toml": virtual_manifest,
+                    "tests/test_delegated_audit.py": "assert True\n",
+                    "tests/golden_vectors.json": '{"ok": true}\n',
+                    "tests/negative_cases.md": "# Negative cases\n",
+                    "kernel/arkhe-chain/src/main.rs": "fn main() {}\n",
+                    "kernel/arkhe-chain/tests/smoke.rs": "#[test] fn ok() {}\n",
+                },
+            )
+            self.assertEqual(crh.main(["--root", str(repo)]), 0)
+
+    def test_allows_root_rust_files_when_cargo_toml_has_package(self) -> None:
+        package_manifest = (
+            '[workspace]\nresolver = "2"\nmembers = []\n\n'
+            '[package]\nname = "root-crate"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_temp_git_repo(
+                repo,
+                {
+                    "Cargo.toml": package_manifest,
+                    "src/lib.rs": "pub fn active() {}\n",
+                    "tests/integration.rs": "#[test] fn ok() {}\n",
                 },
             )
             self.assertEqual(crh.main(["--root", str(repo)]), 0)

@@ -82,11 +82,7 @@ contract PaymentChannel {
         uint256 creationNonce
     );
     event ChannelSettled(bytes32 indexed channelId, uint256 cumulativeAmount, uint64 nonce);
-    event ChannelCloseInitiated(
-        bytes32 indexed channelId,
-        address indexed initiator,
-        uint256 challengeDeadline
-    );
+    event ChannelCloseInitiated(bytes32 indexed channelId, address indexed initiator, uint256 challengeDeadline);
     event ChannelClosed(bytes32 indexed channelId, uint256 recipientPayout, uint256 senderRefund);
     event WithdrawalClaimed(address indexed account, uint256 amount);
     event SettlementProgramVKeyUpdated(bytes32 previousVKey, bytes32 newVKey);
@@ -97,12 +93,7 @@ contract PaymentChannel {
         _;
     }
 
-    constructor(
-        IZkVerifier _verifier,
-        bytes32 _settlementProgramVKey,
-        address _governance,
-        uint256 _challengePeriod
-    ) {
+    constructor(IZkVerifier _verifier, bytes32 _settlementProgramVKey, address _governance, uint256 _challengePeriod) {
         if (address(_verifier) == address(0) || _governance == address(0)) revert ZeroAddress();
         if (_settlementProgramVKey == bytes32(0)) revert InvalidVKey();
         if (_challengePeriod < MIN_CHALLENGE_PERIOD) revert InvalidChallengePeriod();
@@ -118,26 +109,14 @@ contract PaymentChannel {
      * @param recipient Worker address eligible to receive settled payouts.
      * @param senderPubkeyHash BLAKE3 digest of the sender's ML-DSA-65 public key (1952 bytes).
      */
-    function openChannel(address recipient, bytes32 senderPubkeyHash)
-        external
-        payable
-        returns (bytes32)
-    {
+    function openChannel(address recipient, bytes32 senderPubkeyHash) external payable returns (bytes32) {
         if (msg.value == 0) revert InvalidDeposit();
         if (recipient == address(0) || recipient == msg.sender) revert InvalidRecipient();
         if (senderPubkeyHash == bytes32(0)) revert InvalidSenderPubkeyHash();
 
         uint256 creationNonce = ++channelCreationNonce;
-        bytes32 channelId = keccak256(
-            abi.encode(
-                block.chainid,
-                address(this),
-                msg.sender,
-                recipient,
-                senderPubkeyHash,
-                creationNonce
-            )
-        );
+        bytes32 channelId =
+            keccak256(abi.encode(block.chainid, address(this), msg.sender, recipient, senderPubkeyHash, creationNonce));
 
         channels[channelId] = Channel({
             sender: msg.sender,
@@ -151,14 +130,7 @@ contract PaymentChannel {
             closed: false
         });
 
-        emit ChannelOpened(
-            channelId,
-            msg.sender,
-            recipient,
-            senderPubkeyHash,
-            msg.value,
-            creationNonce
-        );
+        emit ChannelOpened(channelId, msg.sender, recipient, senderPubkeyHash, msg.value, creationNonce);
         return channelId;
     }
 
@@ -166,11 +138,7 @@ contract PaymentChannel {
      * @notice Settles a batch of ML-DSA-65 streaming vouchers via a single SNARK proof.
      * @dev Callable during normal operation or within an active close challenge window.
      */
-    function settleWithProof(
-        bytes32 channelId,
-        bytes calldata publicValues,
-        bytes calldata proofBytes
-    ) external {
+    function settleWithProof(bytes32 channelId, bytes calldata publicValues, bytes calldata proofBytes) external {
         Channel storage chan = channels[channelId];
         if (chan.sender == address(0)) revert ChannelNotFound();
         if (chan.closed) revert ChannelAlreadyClosed();

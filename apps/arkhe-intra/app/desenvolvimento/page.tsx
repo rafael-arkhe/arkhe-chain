@@ -590,7 +590,7 @@ function DevelopmentWorkbench() {
                         .map(b => b.toString(16).padStart(2, '0'))
                         .join('')}
                       <br />
-                      Validade: {new Date(nativeChallenge.expires_at * 1000).toLocaleString()}
+                      Validade: {new Date(nativeChallenge.expires_at * 1000).toLocaleString('pt-BR')}
                     </p>
                     <label htmlFor="native-preview-key">
                       Chave do revisor (assinatura no navegador)

@@ -32,6 +32,7 @@ contract ActionGate {
     error ReceiptAnchorAlreadySet();
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
+    error NonProductionOpenACVerifier();
 
     enum ActionType {
         CHAT,
@@ -306,8 +307,15 @@ contract ActionGate {
     }
 
     /// @notice Configura o verificador OpenAC+ G0 (`IOpenACVerifier`); restrito à governança.
+    /// @dev Bloqueia em modo fail-closed qualquer contrato simulador Fase 0 ou sem `isProductionVerifier() == true`.
     function setOpenACVerifier(IOpenACVerifier verifier_) external onlyGovernance {
         if (address(verifier_) == address(0)) revert ZeroAddress();
+        if (address(verifier_).code.length == 0) revert NonProductionOpenACVerifier();
+        try verifier_.isProductionVerifier() returns (bool isProd) {
+            if (!isProd) revert NonProductionOpenACVerifier();
+        } catch {
+            revert NonProductionOpenACVerifier();
+        }
         address previous = address(openACVerifier);
         openACVerifier = verifier_;
         emit OpenACVerifierUpdated(previous, address(verifier_));
@@ -616,18 +624,23 @@ contract ActionGate {
             return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash, req.modelId);
         }
 
-        // 5. Validação de capacidades V2 (skill pin / ação tipada)
+        // 5. Validação de capacidades V2 (skill pin / ação tipada; TOOL_CALL exige verificação fail-closed obrigatória)
         if (isV2) {
             if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
                 return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash, req.modelId);
             }
-            if ((req.capabilityFlags & CAP_SKILL_PIN) != 0) {
+            bool hasSkillPin = (req.capabilityFlags & CAP_SKILL_PIN) != 0;
+            bool hasTypedAction = (req.capabilityFlags & CAP_TYPED_ACTION) != 0;
+            if (req.actionType == ActionType.TOOL_CALL && !hasSkillPin && !hasTypedAction) {
+                return _shortCircuitGFail(ReasonCodes.REJECTED_UNPINNED_SKILL, req.proposalHash, req.modelId);
+            }
+            if (hasSkillPin) {
                 (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
                 if (!skillAllowed) {
                     return _shortCircuitGFail(skillReason, req.proposalHash, req.modelId);
                 }
             }
-            if ((req.capabilityFlags & CAP_TYPED_ACTION) != 0) {
+            if (hasTypedAction) {
                 (bool typedSkillValid, bytes32 typedSkillReason) =
                     _verifySkillPin(req.actionType, req.dappName, req.skillHash);
                 if (!typedSkillValid) {
