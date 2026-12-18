@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "package": "llm_agi",
+  "target": "AGIKernel",
+  "facets": [
+    "leanArts",
+    "static",
+    "shared"
+  ],
+  "lean_toolchain": "leanprover/lean4:v4.32.0",
+  "abi_version": 2,
+  "fixed_point_scale": 1000000,
+  "max_safe_fixed": 1000000000000,
+  "no_mathlib_kernel": true,
+  "no_sorry": true,
+  "sources": {
+    "AGIKernel.lean": {
+      "sha256": "5984bc71cb89ef8d77f0dfc425d543615c2abae0d2df65d07967abfbccc3a8b1"
+    },
+    "AGIKernelParams.lean": {
+      "sha256": "7358af7f787116dc5ebdc5677059e41b7ce3f793655a58b3cc8b4f341e39d040"
+    },
+    "agi_validators.h": {
+      "sha256": "dbba3849ec48fc43ceaa3223467ba0e8fb65d5df295d93290a10d91eeb3c8e0a"
+    },
+    "lakefile.toml": {
+      "sha256": "dde97a8a66151744c783ed3e9b141acac482bdb9aaae8447ea62bbe49891c4ab"
+    },
+    "lean-toolchain": {
+      "sha256": "2773c517aa90b66ea8a2c52bddddf84393157797f8341be0df45294fff7fd32e"
+    }
+  },
+  "exported_symbols": [
+    "arkhe_agi_abi_version",
+    "arkhe_agi_fixed_point_scale",
+    "arkhe_agi_validate_state",
+    "arkhe_agi_validate_transition",
+    "arkhe_agi_validate_perturbed_state",
+    "arkhe_agi_validate_contracting_step",
+    "arkhe_agi_validate_rsi_step_delta",
+    "arkhe_agi_validate_goal_drift",
+    "arkhe_agi_validate_preference_consistency",
+    "arkhe_agi_validate_meta_generalization",
+    "arkhe_agi_validate_causal_intervention",
+    "arkhe_agi_validate_neural_cert",
+    "arkhe_agi_validate_coupled_alignment_step",
+    "arkhe_agi_validate_meta_regret_step",
+    "arkhe_agi_validate_causal_trajectory_step"
+  ],
+  "targets": {
+    "linux-x86_64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.so",
+      "params_artifact": "libllm__agi_AGIKernelParams.so",
+      "lean_shared_artifact": "libleanshared.so",
+      "container_libdir": "/usr/local/lib/arkhe"
+    },
+    "linux-aarch64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.so",
+      "params_artifact": "libllm__agi_AGIKernelParams.so",
+      "lean_shared_artifact": "libleanshared.so",
+      "container_libdir": "/usr/local/lib/arkhe"
+    },
+    "darwin-arm64": {
+      "kernel_artifact": "libllm__agi_AGIKernel.dylib",
+      "params_artifact": "libllm__agi_AGIKernelParams.dylib",
+      "lean_shared_artifact": "libleanshared.dylib",
+      "container_libdir": "/usr/local/lib/arkhe"
+    }
+  }
+}

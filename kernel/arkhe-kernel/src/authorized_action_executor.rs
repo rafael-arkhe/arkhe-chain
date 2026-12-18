@@ -956,7 +956,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 position_rad,
             } => {
                 let proposal = ActionProposal {
-                    actuator_id: "control_channel".into(),
+                    actuator_id: "torso_yaw".into(),
                     joint_index: 0,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
@@ -1010,6 +1010,10 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 ),
             ));
         }
+
+        #[cfg(feature = "ethercat-dispatch")]
+        validate_ethercat_joint_identity(proposal.joint_index, &proposal.actuator_id)
+            .map_err(|err| (BlockedCode::BlockedSafetyViolation, err))?;
 
         let intent_digest = proposal.proposal_hash.0;
         let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
@@ -2433,17 +2437,25 @@ impl EtherCatMailboxDispatcher {
     }
 
     fn resolve_joint(command: &SafeActuatorCommand) -> Result<JointId, String> {
-        if let Some(&joint) = JointId::ALL.get(command.joint_index as usize) {
-            if joint.name() == command.actuator_id {
-                return Ok(joint);
-            }
-        }
-        JointId::ALL
-            .iter()
-            .copied()
-            .find(|joint| joint.name() == command.actuator_id)
-            .ok_or_else(|| format!("junta EtherCAT desconhecida: {}", command.actuator_id))
+        validate_ethercat_joint_identity(command.joint_index, &command.actuator_id)
     }
+}
+
+#[cfg(feature = "ethercat-dispatch")]
+fn validate_ethercat_joint_identity(joint_index: u8, actuator_id: &str) -> Result<JointId, String> {
+    let joint = JointId::from_index(joint_index as usize).ok_or_else(|| {
+        format!(
+            "índice de junta EtherCAT fora dos limites de {DOF_COUNT} DOF: {joint_index} (máximo {})",
+            DOF_COUNT - 1
+        )
+    })?;
+    if joint.name() != actuator_id {
+        return Err(format!(
+            "divergência entre joint_index={joint_index} (esperado '{}') e actuator_id='{actuator_id}'",
+            joint.name()
+        ));
+    }
+    Ok(joint)
 }
 
 #[cfg(feature = "ethercat-dispatch")]
@@ -3610,7 +3622,7 @@ mod contract_tests {
         let client: &dyn SafetyPlaneClient = &DeEnergizedStubSafetyClient;
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
-            joint_index: 0,
+            joint_index: 23,
             proposal_hash: Digest32([1u8; 32]),
             nonce: Digest32([2u8; 32]),
             context_id: Digest32([3u8; 32]),
@@ -3664,7 +3676,7 @@ mod contract_tests {
         let client = McuSafetyPlaneClient::new_loopback_energized_for_test(limits);
         let proposal = ActionProposal {
             actuator_id: "left_hip_pitch".into(),
-            joint_index: 0,
+            joint_index: 23,
             proposal_hash: Digest32([0x10; 32]),
             nonce: Digest32([0x20; 32]),
             context_id: Digest32([0x30; 32]),

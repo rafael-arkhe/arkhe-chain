@@ -203,3 +203,12 @@ test('haltRun and POST /api/development/runs/:id/halt enforce owner role, reject
   assert.ok(haltedEvents.some(entry => entry.event.documentId === `development:${testingId}`));
   assert.equal(auditIntegrity(), true);
 });
+
+test('desenvolvimento/page.tsx formats native challenge expiration explicitly in pt-BR', () => {
+  const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
+  assert.match(
+    pageSource,
+    /new Date\(nativeChallenge\.expires_at \* 1000\)\.toLocaleString\(['"]pt-BR['"]\)/,
+  );
+  assert.doesNotMatch(pageSource, /\.toLocale(?:Time|Date)?String\(\s*\)/);
+});
