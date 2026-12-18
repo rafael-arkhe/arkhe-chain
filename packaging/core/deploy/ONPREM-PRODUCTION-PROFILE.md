@@ -77,6 +77,24 @@ As regras de alerta estão definidas em [`prometheus-alerts.yaml`](./prometheus-
   4. Comparação da contagem de linhas de `provenance_observations` entre o banco de origem e o restaurado.
   5. Remoção do banco temporário e emissão de relatório JSON de ensaio (`duration_seconds`, `source_rows`, `restored_rows`, `ok`).
 
+### 5.1 Inicialização de Esquema (`/docker-entrypoint-initdb.d`) e Atualização de Volumes Persistentes
+
+O serviço `postgres` em [`compose.yaml`](./compose.yaml) monta [`./initdb`](./initdb/) como somente leitura em `/docker-entrypoint-initdb.d:ro` para provisionar `provenance_observations`, `revoked_tokens` e `arkhe_list_active_revoked_tokens()` fora do código de inicialização da aplicação (`arkhe-provenance-mcp` não executa DDL de revogação em `connect_if_configured()`).
+
+- **Limitação de volume persistente**: o container `postgres:16` executa scripts em `/docker-entrypoint-initdb.d` **somente** quando o volume `pg` (`/var/lib/postgresql/data`) está vazio na primeira inicialização. Ao atualizar uma implantação existente com volume `pg` já populado, aplique a migração manualmente antes de reiniciar `verify`:
+  ```bash
+  cd packaging/core/deploy
+  docker compose exec -T postgres psql -U arkhe -d arkhe -v ON_ERROR_STOP=1 \
+    < ./initdb/20261217000001_onprem_init.sql
+  docker compose up -d --no-deps verify
+  ```
+- **Privilégios de role não superusuária**: a função `arkhe_list_active_revoked_tokens()` revoga `EXECUTE` de `PUBLIC` (alinhada a `20261217000010_revoked_tokens_hydration_and_global.sql`). O template padrão de `compose.yaml` opera com o usuário `arkhe` (superusuário); caso o operador configure uma role de runtime customizada sem privilégio de superusuário, conceda explicitamente:
+  ```sql
+  GRANT SELECT, INSERT ON provenance_observations, revoked_tokens TO <role_runtime>;
+  GRANT USAGE, SELECT ON SEQUENCE provenance_observations_id_seq TO <role_runtime>;
+  GRANT EXECUTE ON FUNCTION arkhe_list_active_revoked_tokens() TO <role_runtime>;
+  ```
+
 ---
 
 ## 6. Livro de Aprovação Operacional Pré-Onboarding
