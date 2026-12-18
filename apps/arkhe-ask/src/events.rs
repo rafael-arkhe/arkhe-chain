@@ -428,6 +428,71 @@ impl VerifiedEvent {
     }
 }
 
+/// Compact MMR anchor head resolved in `O(1)` from the latest indexed
+/// checkpoint in `ask_proof_anchors`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorHead {
+    pub leaf_count: u64,
+    pub root: Digest32,
+    pub peaks: Vec<Digest32>,
+    pub last_event_id: Option<String>,
+}
+
+impl AnchorHead {
+    /// Empty anchor head representing a chain with zero anchored leaves.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Validate fail-closed MMR peak-count and lineage invariants for this head.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.leaf_count == 0 {
+            if !self.peaks.is_empty() || self.root != Digest32::ZERO || self.last_event_id.is_some()
+            {
+                return Err(
+                    "invalid empty anchor head: expected zero root, no peaks, and no last_event_id"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.peaks.len() != self.leaf_count.count_ones() as usize {
+            return Err(format!(
+                "anchor head peak count mismatch: leaf_count={} expects {} peaks, got {}",
+                self.leaf_count,
+                self.leaf_count.count_ones(),
+                self.peaks.len()
+            ));
+        }
+        if self
+            .last_event_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("invalid non-empty anchor head: missing last_event_id".into());
+        }
+        Ok(())
+    }
+
+    /// Construct a validated [`AnchorHead`] from a persisted event ID and signed checkpoint.
+    pub fn from_checkpoint(
+        event_id: String,
+        checkpoint: &SignedCheckpoint,
+    ) -> Result<Self, String> {
+        if checkpoint.leaf_count == 0 {
+            return Err("anchor checkpoint leaf_count must be >= 1".into());
+        }
+        let head = Self {
+            leaf_count: checkpoint.leaf_count,
+            root: Digest32(checkpoint.root),
+            peaks: checkpoint.peaks.iter().copied().map(Digest32).collect(),
+            last_event_id: Some(event_id),
+        };
+        head.validate()?;
+        Ok(head)
+    }
+}
+
 /// Cryptographic custody proof persisted alongside each `ask_proof_anchors` row:
 /// binds `policy_digest`, the anchored `EvidenceEnvelope.record_hash`, and a
 /// KMS-signed `SignedCheckpoint` carrying an external RFC 3161 CMS `TimeStampToken`.
