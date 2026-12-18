@@ -38,7 +38,10 @@ use arkhe_federation_proto::{
     REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, host_telemetry::SignedHostTelemetryBundle,
+    AuthorizationDecision, ContainmentGate,
+};
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AuthorityTokenClaim, CognitiveProposalClaim,
     CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim, FederatedIntentClaim,
@@ -729,6 +732,8 @@ impl FederationCoordinator {
         executor: &E,
         policy: &PolicyBinding,
         intent: ProtoWorkIntent,
+        telemetry_attestation: &SignedHostTelemetryBundle,
+        telemetry_verifying_key: &VerifyingKey,
     ) -> Result<FederatedExecutionOutcome, FederationError> {
         let started = Instant::now();
         let now_unix = current_unix_secs();
