@@ -91,6 +91,11 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_UNAUTHORIZED_ISSUER = keccak256("REJECTED_UNAUTHORIZED_ISSUER");
     bytes32 internal constant REJECTED_IDENTITY_POLICY_MISMATCH = keccak256("REJECTED_IDENTITY_POLICY_MISMATCH");
 
+    // Códigos canônicos do Seam S7 e estado terminal de curto-circuito G_FAIL.
+    bytes32 internal constant G_FAIL = keccak256("G_FAIL");
+    bytes32 internal constant REJECTED_SEAM_S7_MISSING = keccak256("REJECTED_SEAM_S7_MISSING");
+    bytes32 internal constant REJECTED_SEAM_S7_FAILED = keccak256("REJECTED_SEAM_S7_FAILED");
+
     bytes32 internal constant PROOF_SCHEME_BN254_GROTH16 = keccak256("PROOF_SCHEME_BN254_GROTH16");
     bytes32 internal constant PROOF_SCHEME_BLS12_381_GROTH16 = keccak256("PROOF_SCHEME_BLS12_381_GROTH16");
     bytes32 internal constant PROOF_SCHEME_PQ_STARK_HASH = keccak256("PROOF_SCHEME_PQ_STARK_HASH");

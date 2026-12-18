@@ -1,27 +1,50 @@
 #!/usr/bin/env python3
-"""Verify telemetry dependency boundaries and observability wiring contracts.
+"""Verify arkhe-telemetry Cargo dependencies and observability backend contracts.
 
 Checks:
-1. Every active runtime service binary crate in arkhe-chain depends on
-   `arkhe-telemetry`, and non-HTTP daemons do not pull in `axum`.
-2. `ops/prometheus/otel-collector.yaml` exports OTLP traces to `otlp/tempo`
-   (`tempo:4317`, insecure local transport) and never routes traces to `debug`.
-3. `ops/prometheus/alertmanager.yml` defines explicit routing for `critical`
-   and `warning` SLO alerts to webhook receivers (never a silent null sink).
-4. Every Compose stack mounting `otel-collector.yaml` or targeting
-   `alertmanager:9093` defines both `tempo` and `alertmanager` services with
-   the required config mounts, `tempo-data` volume, and `podman-compose 1.5`
-   compatibility (no Compose v2 `include:` directives).
+1. Active runtime service crates depend on `arkhe-telemetry` with proper features.
+2. `ops/prometheus/otel-collector.yaml` routes traces to `otlp/backend` using
+   `${env:ARKHE_OTLP_TRACES_ENDPOINT}` with explicit TLS env vars and never `debug`.
+3. `ops/prometheus/alertmanager.yml` defines explicit routing for `critical` and
+   `warning` SLO alerts to webhook receivers (never a silent null sink).
+4. All three Prometheus configs use `file_sd_configs` pointing to
+   `/etc/prometheus/targets/alertmanager-targets.json` with no hardcoded
+   `alertmanager:9093` static targets.
+5. `ops/grafana/provisioning/datasources/datasource.yml` parameterizes Tempo via
+   `${ARKHE_TEMPO_URL:-http://tempo:3200}`.
+6. Root `docker-compose.yml` isolates optional `tempo` and `alertmanager` behind
+   `local-observability`, while jobplan and solana-swap-firewall do not duplicate
+   those services, and no Compose stack uses Compose v2 `include:` directives.
+7. Prometheus `file_sd_configs` JSON target files conform to the expected schema.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import pathlib
 import re
 import sys
 import tomllib
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+ALERTMANAGER_FILE_SD_CONTAINER_PATH = "/etc/prometheus/targets/alertmanager-targets.json"
+ALERTMANAGER_FILE_SD_HOST_PATH = ROOT / "ops/local/alertmanager-targets.json"
+
+PROMETHEUS_CONFIGS: tuple[str, ...] = (
+    "ops/prometheus/prometheus.yml",
+    "ops/jobplan/telemetry/prometheus.yml",
+    "ops/solana-swap-firewall/prometheus.yml",
+)
+
+SECONDARY_COMPOSE_FILES: tuple[str, ...] = (
+    "ops/jobplan/docker-compose.yml",
+    "ops/solana-swap-firewall/docker-compose.yml",
+)
+
+TARGET_HOST_PORT_RE = re.compile(r"^[A-Za-z0-9._-]+:(\d{1,5})$")
 
 # Active runtime service crates in arkhe-chain: (relative_dir, is_http_service)
 RUNTIME_SERVICES: list[tuple[str, bool]] = [
@@ -36,12 +59,6 @@ RUNTIME_SERVICES: list[tuple[str, bool]] = [
     ("p2p/services/hyperspace-node", False),
     ("packaging/core/crates/arkhe-provenance-mcp", True),
 ]
-
-REQUIRED_COMPOSE_FILES: tuple[str, ...] = (
-    "docker-compose.yml",
-    "ops/jobplan/docker-compose.yml",
-    "ops/solana-swap-firewall/docker-compose.yml",
-)
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -87,63 +104,107 @@ def _parse_top_level_blocks(text: str) -> dict[str, list[str]]:
     return blocks
 
 
-def _parse_named_subblocks(lines: list[str]) -> dict[str, list[str]]:
-    """Parse first-level indented mapping keys within a YAML block."""
-    if not lines:
-        return {}
-    non_empty = [line for line in lines if line.strip()]
-    if not non_empty:
-        return {}
-    base_indent = min(_indent_of(line) for line in non_empty)
-    subblocks: dict[str, list[str]] = {}
-    current_key: str | None = None
-    for line in non_empty:
-        indent = _indent_of(line)
-        if indent == base_indent:
-            match = re.match(r"^\s*([A-Za-z0-9_./-]+)\s*:(.*)$", line)
-            if match:
-                current_key = match.group(1)
-                subblocks.setdefault(current_key, [])
-                inline_val = match.group(2).strip()
-                if inline_val:
-                    subblocks[current_key].append(" " * (base_indent + 2) + inline_val)
-            else:
-                current_key = None
-        elif current_key is not None and indent > base_indent:
-            subblocks[current_key].append(line)
-    return subblocks
-
-
-def _parse_yaml_list_field(lines: list[str], field: str) -> list[str]:
-    """Extract string items from an inline or block YAML list field."""
+def _extract_yaml_block(text: str, key: str, indent: int = 0) -> str:
+    """Return the indented block following `<spaces><key>:` in a YAML document."""
+    lines = text.splitlines()
+    prefix = " " * indent
+    header = f"{prefix}{key}:"
+    start_idx: int | None = None
     for idx, line in enumerate(lines):
-        match = re.match(rf"^(\s*){re.escape(field)}\s*:\s*(.*)$", line)
-        if not match:
+        stripped = line.rstrip()
+        if stripped == header or stripped.startswith(header + " "):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return ""
+
+    block_lines: list[str] = []
+    for line in lines[start_idx:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            block_lines.append(line)
             continue
-        field_indent = len(match.group(1))
-        rest = match.group(2).strip()
-        if rest.startswith("[") and rest.endswith("]"):
-            inner = rest[1:-1].strip()
-            if not inner:
-                return []
-            return [item.strip().strip("'\"") for item in inner.split(",") if item.strip()]
-        items: list[str] = []
-        for follow in lines[idx + 1 :]:
-            follow_indent = _indent_of(follow)
-            if follow_indent <= field_indent and not follow.lstrip().startswith("-"):
-                break
-            item_match = re.match(r"^\s*-\s*(.+?)\s*$", follow)
-            if item_match:
-                items.append(item_match.group(1).strip().strip("'\""))
-            elif follow_indent <= field_indent:
-                break
-        return items
+        leading_spaces = len(line) - len(line.lstrip(" "))
+        if leading_spaces <= indent:
+            break
+        block_lines.append(line)
+    return "\n".join(block_lines)
+
+
+def _parse_inline_yaml_list(value: str) -> list[str]:
+    """Parse a simple inline YAML list like `[otlp/backend]` or `[a, b]`."""
+    raw = value.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return []
+        return [item.strip().strip("\"'") for item in inner.split(",") if item.strip()]
     return []
 
 
-def check_cargo_telemetry_deps(root: pathlib.Path) -> list[str]:
+def validate_alertmanager_file_sd_payload(payload: Any) -> list[str]:
+    """Validate a Prometheus `file_sd_configs` JSON payload for Alertmanager targets."""
     errors: list[str] = []
+    if not isinstance(payload, list) or not payload:
+        return ["file_sd_configs payload must be a non-empty JSON array"]
 
+    for idx, entry in enumerate(payload):
+        if not isinstance(entry, dict):
+            errors.append(f"file_sd_configs[{idx}] must be a JSON object")
+            continue
+
+        targets = entry.get("targets")
+        if not isinstance(targets, list) or not targets:
+            errors.append(f"file_sd_configs[{idx}].targets must be a non-empty list")
+        else:
+            for t_idx, target in enumerate(targets):
+                if not isinstance(target, str) or not target.strip():
+                    errors.append(
+                        f"file_sd_configs[{idx}].targets[{t_idx}] must be a non-empty string"
+                    )
+                    continue
+                if "://" in target:
+                    errors.append(
+                        f"file_sd_configs[{idx}].targets[{t_idx}] must be host:port without URL scheme: {target!r}"
+                    )
+                    continue
+                match = TARGET_HOST_PORT_RE.fullmatch(target)
+                if not match:
+                    errors.append(
+                        f"file_sd_configs[{idx}].targets[{t_idx}] is not a valid host:port target: {target!r}"
+                    )
+                    continue
+                port = int(match.group(1))
+                if not (1 <= port <= 65535):
+                    errors.append(
+                        f"file_sd_configs[{idx}].targets[{t_idx}] port out of range: {port}"
+                    )
+
+        labels = entry.get("labels")
+        if labels is not None:
+            if not isinstance(labels, dict):
+                errors.append(f"file_sd_configs[{idx}].labels must be a JSON object")
+            else:
+                for k, v in labels.items():
+                    if not isinstance(k, str) or not isinstance(v, str):
+                        errors.append(f"file_sd_configs[{idx}].labels must map strings to strings")
+                        break
+
+    return errors
+
+
+def validate_alertmanager_file_sd_file(path: pathlib.Path) -> list[str]:
+    """Load and validate a Prometheus `file_sd_configs` JSON file on disk."""
+    if not path.is_file():
+        return [f"missing file_sd_configs target file: {path}"]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"invalid JSON in {path}: {exc}"]
+    return [f"{path}: {err}" for err in validate_alertmanager_file_sd_payload(payload)]
+
+
+def check_runtime_service_deps(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
     for rel_dir, is_http in RUNTIME_SERVICES:
         manifest_path = root / rel_dir / "Cargo.toml"
         if not manifest_path.is_file():
@@ -177,52 +238,82 @@ def check_cargo_telemetry_deps(root: pathlib.Path) -> list[str]:
             errors.append(
                 f"{rel_dir}: must use `arkhe-telemetry` instead of direct `tracing-subscriber` dependency"
             )
-
     return errors
 
 
-def check_otel_collector_config(root: pathlib.Path) -> list[str]:
+def check_otel_collector_contract(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     otel_path = root / "ops/prometheus/otel-collector.yaml"
     if not otel_path.is_file():
-        return ["missing OpenTelemetry collector config: ops/prometheus/otel-collector.yaml"]
+        return ["missing ops/prometheus/otel-collector.yaml"]
 
-    blocks = _parse_top_level_blocks(otel_path.read_text(encoding="utf-8"))
-    exporters = _parse_named_subblocks(blocks.get("exporters", []))
-    if "otlp/tempo" not in exporters:
+    text = otel_path.read_text(encoding="utf-8")
+    exporters_block = _extract_yaml_block(text, "exporters", indent=0)
+    if not exporters_block:
+        return ["ops/prometheus/otel-collector.yaml: missing top-level `exporters:` section"]
+
+    if re.search(r"^\s{2}debug\s*:", exporters_block, flags=re.MULTILINE):
         errors.append(
-            "ops/prometheus/otel-collector.yaml: exporters must define `otlp/tempo` targeting tempo:4317"
+            "ops/prometheus/otel-collector.yaml: `debug` exporter must be removed from `exporters`"
+        )
+
+    otlp_backend_block = _extract_yaml_block(exporters_block, "otlp/backend", indent=2)
+    if not otlp_backend_block:
+        errors.append(
+            "ops/prometheus/otel-collector.yaml: missing `otlp/backend` exporter under `exporters`"
         )
     else:
-        tempo_exporter_text = "\n".join(exporters["otlp/tempo"])
-        if not re.search(r"endpoint\s*:\s*['\"]?tempo:4317['\"]?", tempo_exporter_text):
+        if "${env:ARKHE_OTLP_TRACES_ENDPOINT}" not in otlp_backend_block:
             errors.append(
-                "ops/prometheus/otel-collector.yaml: `exporters.otlp/tempo.endpoint` must target `tempo:4317`"
+                "ops/prometheus/otel-collector.yaml: `otlp/backend` must read `${env:ARKHE_OTLP_TRACES_ENDPOINT}`"
             )
-        if not re.search(r"insecure\s*:\s*true\b", tempo_exporter_text):
+        if (
+            "tls:" not in otlp_backend_block
+            or "ARKHE_OTLP_TRACES_TLS_INSECURE" not in otlp_backend_block
+        ):
             errors.append(
-                "ops/prometheus/otel-collector.yaml: `exporters.otlp/tempo.tls.insecure` must be `true` for local Compose"
+                "ops/prometheus/otel-collector.yaml: `otlp/backend` must configure explicit `tls` via `ARKHE_OTLP_TRACES_TLS_INSECURE`"
             )
 
-    service_blocks = _parse_named_subblocks(blocks.get("service", []))
-    pipelines = _parse_named_subblocks(service_blocks.get("pipelines", []))
-    if "traces" not in pipelines:
-        errors.append("ops/prometheus/otel-collector.yaml: missing `service.pipelines.traces`")
+    service_block = _extract_yaml_block(text, "service", indent=0)
+    pipelines_block = _extract_yaml_block(service_block, "pipelines", indent=2)
+    traces_block = _extract_yaml_block(pipelines_block, "traces", indent=4)
+    if not traces_block:
+        errors.append(
+            "ops/prometheus/otel-collector.yaml: missing `service.pipelines.traces` section"
+        )
     else:
-        trace_exporters = _parse_yaml_list_field(pipelines["traces"], "exporters")
-        if "debug" in trace_exporters:
+        exporters_match = re.search(
+            r"^\s{6}exporters\s*:\s*(.*)$", traces_block, flags=re.MULTILINE
+        )
+        if not exporters_match:
             errors.append(
-                "ops/prometheus/otel-collector.yaml: `service.pipelines.traces.exporters` must not include `debug`"
+                "ops/prometheus/otel-collector.yaml: missing `exporters` in `service.pipelines.traces`"
             )
-        if "otlp/tempo" not in trace_exporters:
-            errors.append(
-                "ops/prometheus/otel-collector.yaml: `service.pipelines.traces.exporters` must include `otlp/tempo`"
-            )
+        else:
+            inline = exporters_match.group(1).strip()
+            if inline:
+                trace_exporters = _parse_inline_yaml_list(inline)
+            else:
+                list_block = _extract_yaml_block(traces_block, "exporters", indent=6)
+                trace_exporters = [
+                    line.strip().lstrip("-").strip().strip("\"'")
+                    for line in list_block.splitlines()
+                    if line.strip().startswith("-")
+                ]
+            if "debug" in trace_exporters:
+                errors.append(
+                    "ops/prometheus/otel-collector.yaml: `service.pipelines.traces` must not export to `debug`"
+                )
+            if "otlp/backend" not in trace_exporters:
+                errors.append(
+                    "ops/prometheus/otel-collector.yaml: `service.pipelines.traces` must export to `otlp/backend`"
+                )
 
     return errors
 
 
-def check_alertmanager_config(root: pathlib.Path) -> list[str]:
+def check_alertmanager_config(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     am_path = root / "ops/prometheus/alertmanager.yml"
     if not am_path.is_file():
@@ -253,7 +344,6 @@ def check_alertmanager_config(root: pathlib.Path) -> list[str]:
         errors.append("ops/prometheus/alertmanager.yml: missing top-level `receivers` block")
         return errors
 
-    # Parse receiver entries `- name: <receiver_name>`
     receivers_map: dict[str, list[str]] = {}
     current_name: str | None = None
     for line in receivers_lines:
@@ -284,109 +374,134 @@ def check_alertmanager_config(root: pathlib.Path) -> list[str]:
     return errors
 
 
-def _compose_targets_observability(compose_path: pathlib.Path, text: str) -> bool:
-    if "otel-collector.yaml" in text:
-        return True
-    # Check any prometheus.yml mounted by this compose file for alertmanager:9093
-    for match in re.finditer(r"([^\s'\"]+prometheus\.ya?ml)\s*:", text):
-        candidate = (compose_path.parent / match.group(1)).resolve()
-        if candidate.is_file() and "alertmanager:9093" in candidate.read_text(encoding="utf-8"):
-            return True
-    return False
-
-
-def _discover_observability_compose_files(root: pathlib.Path) -> list[pathlib.Path]:
-    discovered: dict[str, pathlib.Path] = {}
-    for rel in REQUIRED_COMPOSE_FILES:
-        discovered[rel] = root / rel
-
-    skip_parts = {".git", "node_modules", "target", ".venv", "__pycache__"}
-    for pattern in ("*compose*.yml", "*compose*.yaml"):
-        for path in root.rglob(pattern):
-            if any(part in skip_parts for part in path.parts):
-                continue
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root).as_posix()
-            if rel in discovered:
-                continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            if _compose_targets_observability(path, text):
-                discovered[rel] = path
-
-    return [discovered[key] for key in sorted(discovered)]
-
-
-def check_compose_observability_wiring(root: pathlib.Path) -> list[str]:
+def check_prometheus_file_sd_contract(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
-    for compose_path in _discover_observability_compose_files(root):
-        rel = compose_path.relative_to(root).as_posix()
-        if not compose_path.is_file():
-            errors.append(f"missing required Compose file: {rel}")
+    for rel_path in PROMETHEUS_CONFIGS:
+        path = root / rel_path
+        if not path.is_file():
+            errors.append(f"missing Prometheus config: {rel_path}")
             continue
-
-        text = compose_path.read_text(encoding="utf-8")
-        blocks = _parse_top_level_blocks(text)
-
-        if "include" in blocks:
+        text = path.read_text(encoding="utf-8")
+        alerting_block = _extract_yaml_block(text, "alerting", indent=0)
+        if not alerting_block:
+            errors.append(f"{rel_path}: missing `alerting:` section")
+            continue
+        if "alertmanager:9093" in alerting_block:
             errors.append(
-                f"{rel}: must not use Compose v2 `include:` directives (podman-compose 1.5 compatibility)"
+                f"{rel_path}: must not hardcode `alertmanager:9093` static target under `alerting`"
             )
-
-        services = _parse_named_subblocks(blocks.get("services", []))
-        top_volumes = _parse_named_subblocks(blocks.get("volumes", []))
-
-        # Check tempo service
-        if "tempo" not in services:
-            errors.append(f"{rel}: missing `tempo` service")
-        else:
-            tempo_text = "\n".join(services["tempo"])
-            if "tempo.yml:" not in tempo_text:
-                errors.append(f"{rel}: `tempo` service must mount `ops/tempo/tempo.yml`")
-            if "tempo-data:/var/tempo" not in tempo_text:
-                errors.append(f"{rel}: `tempo` service must mount `tempo-data:/var/tempo`")
-            if "tempo-data" not in top_volumes:
-                errors.append(f"{rel}: top-level `volumes` must declare `tempo-data`")
-            if rel == "docker-compose.yml" and "127.0.0.1:3200:3200" not in tempo_text:
-                errors.append(f"{rel}: `tempo` service must bind `127.0.0.1:3200:3200`")
-
-        # Check alertmanager service
-        if "alertmanager" not in services:
-            errors.append(f"{rel}: missing `alertmanager` service")
-        else:
-            am_text = "\n".join(services["alertmanager"])
-            if "alertmanager.yml:" not in am_text:
-                errors.append(
-                    f"{rel}: `alertmanager` service must mount `ops/prometheus/alertmanager.yml`"
-                )
-            if rel == "docker-compose.yml" and "127.0.0.1:9093:9093" not in am_text:
-                errors.append(f"{rel}: `alertmanager` service must bind `127.0.0.1:9093:9093`")
-
-        # If otel-collector or prometheus attaches to a named custom network, ensure tempo and alertmanager do too
-        expected_networks: set[str] = set()
-        for ref_svc in ("otel-collector", "prometheus"):
-            if ref_svc in services:
-                for net in _parse_yaml_list_field(services[ref_svc], "networks"):
-                    expected_networks.add(net)
-        if expected_networks:
-            for svc_name in ("tempo", "alertmanager"):
-                if svc_name in services:
-                    svc_nets = set(_parse_yaml_list_field(services[svc_name], "networks"))
-                    missing_nets = expected_networks - svc_nets
-                    if missing_nets:
-                        errors.append(
-                            f"{rel}: `{svc_name}` service must join network(s): {', '.join(sorted(missing_nets))}"
-                        )
-
+        if "file_sd_configs:" not in alerting_block:
+            errors.append(f"{rel_path}: `alerting.alertmanagers` must use `file_sd_configs`")
+        if ALERTMANAGER_FILE_SD_CONTAINER_PATH not in alerting_block:
+            errors.append(
+                f"{rel_path}: `file_sd_configs` must reference `{ALERTMANAGER_FILE_SD_CONTAINER_PATH}`"
+            )
     return errors
 
 
-def main() -> int:
+def check_grafana_datasource_contract(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
-    errors.extend(check_cargo_telemetry_deps(ROOT))
-    errors.extend(check_otel_collector_config(ROOT))
-    errors.extend(check_alertmanager_config(ROOT))
-    errors.extend(check_compose_observability_wiring(ROOT))
+    ds_path = root / "ops/grafana/provisioning/datasources/datasource.yml"
+    if not ds_path.is_file():
+        return ["missing ops/grafana/provisioning/datasources/datasource.yml"]
+    text = ds_path.read_text(encoding="utf-8")
+    expected = "url: ${ARKHE_TEMPO_URL:-http://tempo:3200}"
+    if expected not in text:
+        errors.append(
+            f"ops/grafana/provisioning/datasources/datasource.yml: Tempo datasource must declare `{expected}`"
+        )
+    if re.search(r"^\s*url:\s*http://tempo:3200\s*$", text, flags=re.MULTILINE):
+        errors.append(
+            "ops/grafana/provisioning/datasources/datasource.yml: hardcoded `url: http://tempo:3200` is forbidden"
+        )
+    return errors
+
+
+def check_compose_observability_contract(root: pathlib.Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    root_compose = root / "docker-compose.yml"
+    if not root_compose.is_file():
+        errors.append("missing docker-compose.yml")
+    else:
+        text = root_compose.read_text(encoding="utf-8")
+        if "include" in _parse_top_level_blocks(text):
+            errors.append(
+                "docker-compose.yml: must not use Compose v2 `include:` directives (podman-compose 1.5 compatibility)"
+            )
+        services_block = _extract_yaml_block(text, "services", indent=0)
+        for svc in ("tempo", "alertmanager"):
+            svc_block = _extract_yaml_block(services_block, svc, indent=2)
+            if not svc_block:
+                errors.append(f"docker-compose.yml: missing optional `{svc}` service")
+            elif "local-observability" not in svc_block:
+                errors.append(
+                    f"docker-compose.yml: `{svc}` must belong to the `local-observability` profile"
+                )
+        if "./ops/local:/etc/prometheus/targets:ro" not in text:
+            errors.append(
+                "docker-compose.yml: prometheus must mount `./ops/local:/etc/prometheus/targets:ro`"
+            )
+        if "ARKHE_OTLP_TRACES_ENDPOINT" not in text:
+            errors.append(
+                "docker-compose.yml: otel-collector must receive `ARKHE_OTLP_TRACES_ENDPOINT`"
+            )
+        if "ARKHE_TEMPO_URL" not in text:
+            errors.append("docker-compose.yml: grafana must receive `ARKHE_TEMPO_URL`")
+
+    for rel_path in SECONDARY_COMPOSE_FILES:
+        path = root / rel_path
+        if not path.is_file():
+            errors.append(f"missing compose file: {rel_path}")
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "include" in _parse_top_level_blocks(text):
+            errors.append(
+                f"{rel_path}: must not use Compose v2 `include:` directives (podman-compose 1.5 compatibility)"
+            )
+        services_block = _extract_yaml_block(text, "services", indent=0)
+        for svc in ("tempo", "alertmanager"):
+            if _extract_yaml_block(services_block, svc, indent=2):
+                errors.append(
+                    f"{rel_path}: must not duplicate `{svc}` service (keep local-observability only in root docker-compose.yml)"
+                )
+        if "../local:/etc/prometheus/targets:ro" not in text:
+            errors.append(
+                f"{rel_path}: prometheus must mount `../local:/etc/prometheus/targets:ro`"
+            )
+        if "ARKHE_OTLP_TRACES_ENDPOINT" not in text:
+            errors.append(f"{rel_path}: otel-collector must receive `ARKHE_OTLP_TRACES_ENDPOINT`")
+    return errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--verify-file-sd",
+        type=pathlib.Path,
+        default=None,
+        help="Validate a generated Prometheus file_sd_configs JSON target file.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.verify_file_sd is not None:
+        sd_errors = validate_alertmanager_file_sd_file(args.verify_file_sd)
+        if sd_errors:
+            for err in sd_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        print(f"OK: verified Prometheus file_sd_configs target schema in {args.verify_file_sd}.")
+        return 0
+
+    errors: list[str] = []
+    errors.extend(check_runtime_service_deps())
+    errors.extend(check_otel_collector_contract())
+    errors.extend(check_alertmanager_config())
+    errors.extend(check_prometheus_file_sd_contract())
+    errors.extend(check_grafana_datasource_contract())
+    errors.extend(check_compose_observability_contract())
+
+    if ALERTMANAGER_FILE_SD_HOST_PATH.is_file():
+        errors.extend(validate_alertmanager_file_sd_file(ALERTMANAGER_FILE_SD_HOST_PATH))
 
     if errors:
         for err in errors:
@@ -395,7 +510,7 @@ def main() -> int:
 
     print(
         f"OK: verified arkhe-telemetry dependency contract across {len(RUNTIME_SERVICES)} runtime services, "
-        "OTel Tempo export, Alertmanager SLO routing, and Compose observability wiring."
+        "Alertmanager SLO routing, and external observability backend wiring."
     )
     return 0
 

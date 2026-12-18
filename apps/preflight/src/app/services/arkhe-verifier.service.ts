@@ -47,10 +47,12 @@ import {
   runPreflightVerificationCore
 } from './preflight-verifier-core';
 import {
+  AudioMetricsDspResult,
   PreflightWorkerRequest,
   PreflightWorkerResponse,
   WorkerVerificationPayload
 } from './preflight-worker.protocol';
+import {computeAudioDspMetrics} from './preflight-worker.handler';
 
 export {
   ACCEPTED_TRUST_BASIS,
@@ -121,7 +123,13 @@ interface PendingVerification {
   reject: (reason: Error) => void;
 }
 
-type PendingRequest = PendingRegister | PendingVerification;
+interface PendingAudioMetrics {
+  kind: 'audio_metrics';
+  resolve: (value: AudioMetricsDspResult) => void;
+  reject: (reason: Error) => void;
+}
+
+type PendingRequest = PendingRegister | PendingVerification | PendingAudioMetrics;
 
 @Injectable({
   providedIn: 'root'
@@ -283,6 +291,37 @@ export class ArkheVerifierService {
         audioId
       });
     }
+  }
+
+  async computeAudioMetrics(
+    pcmA: Float32Array,
+    pcmB: Float32Array,
+    sampleRate: number
+  ): Promise<AudioMetricsDspResult> {
+    const worker = this.ensureWorker();
+    if (!worker) {
+      return computeAudioDspMetrics(pcmA, pcmB, sampleRate);
+    }
+
+    const requestId = ++this.nextRequestId;
+    const copyA = new Float32Array(pcmA.length);
+    copyA.set(pcmA);
+    const copyB = new Float32Array(pcmB.length);
+    copyB.set(pcmB);
+
+    return new Promise<AudioMetricsDspResult>((resolve, reject) => {
+      this.pendingRequests.set(requestId, {kind: 'audio_metrics', resolve, reject});
+      worker.postMessage(
+        {
+          type: 'COMPUTE_AUDIO_METRICS',
+          requestId,
+          sampleRate,
+          pcmA: copyA,
+          pcmB: copyB
+        },
+        [copyA.buffer, copyB.buffer]
+      );
+    });
   }
 
   dispose(): void {
@@ -462,6 +501,15 @@ export class ArkheVerifierService {
       }
 
       case 'AUDIO_RELEASED': {
+        return;
+      }
+
+      case 'AUDIO_METRICS_RESULT': {
+        const pending = this.pendingRequests.get(message.requestId);
+        this.pendingRequests.delete(message.requestId);
+        if (pending && pending.kind === 'audio_metrics') {
+          pending.resolve(message.metrics);
+        }
         return;
       }
 

@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {IGuardianHierarchy} from "../../src/IGuardianHierarchy.sol";
 import {ISafetyPlane, ISafetyPlaneV2} from "../../src/ISafetyPlane.sol";
+import {ISeamS7} from "../../src/ISeamS7.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 
 /// @title SafetyPlaneStub
@@ -318,5 +319,41 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     ) external view override returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason) {
         (allowed, reasonCode) = isActionAllowed(proposalHash, modelId);
         vetoReason = allowed ? bytes32(0) : reasonCode;
+    }
+}
+
+/// @title SeamS7Stub
+/// @notice Stub exclusivo de testes do Seam S7 (`ISeamS7`) para validação determinística da conjunção `S3 && S7 -> E_EXEC`.
+contract SeamS7Stub is ISeamS7 {
+    bool public approved = true;
+    bool public shouldRevert = false;
+    bytes32 public rejectReason = ReasonCodes.REJECTED_SEAM_S7_FAILED;
+
+    function setApproved(bool approved_) external {
+        approved = approved_;
+    }
+
+    function setShouldRevert(bool shouldRevert_) external {
+        shouldRevert = shouldRevert_;
+    }
+
+    function setRejectReason(bytes32 reason_) external {
+        rejectReason = reason_;
+    }
+
+    function verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        external
+        view
+        override
+        returns (bool, bytes32, bytes32)
+    {
+        if (shouldRevert) {
+            revert("SEAM_S7_UNAVAILABLE");
+        }
+        if (!approved) {
+            return (false, rejectReason, bytes32(0));
+        }
+        bytes32 digest = keccak256(abi.encode("SEAM_S7", proposalHash, modelId, messageHash, signerKey));
+        return (true, ReasonCodes.APPROVED, digest);
     }
 }

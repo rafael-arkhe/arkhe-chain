@@ -7,6 +7,7 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Verificador Ed25519 determinístico mínimo usado apenas nos testes de costura do `DeployStage3`.
 contract StubEd25519VerifierForSeam is IEd25519Verifier {
@@ -120,6 +121,10 @@ contract DeployStage3SeamTest is Test {
 
         // Executa uma acao V2 com CAP_HTN_STEP ponta a ponta no stack implantado por DeployStage3.
         address signer = vm.addr(ANVIL_DEFAULT_PK);
+        SeamS7Stub seamS7 = new SeamS7Stub();
+        vm.prank(signer);
+        d.gate.setSeamS7(seamS7);
+
         ActionGate.ActionRequestV2 memory req;
         req.proposalHash = keccak256("deploy-stage3-seam-proposal");
         req.modelId = deployStage3.DEFAULT_MODEL_ID();

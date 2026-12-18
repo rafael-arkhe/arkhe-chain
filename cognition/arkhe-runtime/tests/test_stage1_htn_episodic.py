@@ -942,6 +942,46 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             gate_addr = deployed["ActionGate"]
             anchor_addr = deployed["WormGraphReceiptAnchor"]
 
+            # Vincula SeamS7Stub (conjunção S3 && S7 obrigatória no ActionGate).
+            cast_bin = _find_binary("cast")
+            if not cast_bin:
+                self.skipTest("cast não disponível no ambiente")
+            s7_create = subprocess.run(
+                [
+                    forge_bin,
+                    "create",
+                    "test/mocks/SafetyPlaneStub.sol:SeamS7Stub",
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    ANVIL_DEFAULT_PK,
+                    "--broadcast",
+                    "--json",
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            s7_addr = json.loads(s7_create.stdout)["deployedTo"]
+            subprocess.run(
+                [
+                    cast_bin,
+                    "send",
+                    gate_addr,
+                    "setSeamS7(address)",
+                    s7_addr,
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    ANVIL_DEFAULT_PK,
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
             # 1. Escopo divergente da política ativa deve falhar fechado com REJECTED_POLICY_SCOPE_MISMATCH.
             bad_client = ActionGateClient(
                 rpc_url=rpc_url,

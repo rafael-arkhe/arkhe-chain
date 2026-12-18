@@ -5,13 +5,14 @@ on:
     paths:
       - "ops/prometheus/**"
       - "ops/otel/**"
+      - "ops/grafana/**"
       - "ops/tempo/**"
       - "ops/jobplan/telemetry/**"
       - "ops/jobplan/docker-compose.yml"
-      - "ops/solana-swap-firewall/docker-compose.yml"
-      - "ops/solana-swap-firewall/prometheus.yml"
+      - "ops/solana-swap-firewall/**"
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
+      - "scripts/full_stack.py"
       - ".github/workflows/telemetry-validation.yml"
   push:
     branches:
@@ -19,13 +20,14 @@ on:
     paths:
       - "ops/prometheus/**"
       - "ops/otel/**"
+      - "ops/grafana/**"
       - "ops/tempo/**"
       - "ops/jobplan/telemetry/**"
       - "ops/jobplan/docker-compose.yml"
-      - "ops/solana-swap-firewall/docker-compose.yml"
-      - "ops/solana-swap-firewall/prometheus.yml"
+      - "ops/solana-swap-firewall/**"
       - "docker-compose.yml"
       - "scripts/check_telemetry_deps.py"
+      - "scripts/full_stack.py"
       - ".github/workflows/telemetry-validation.yml"
   workflow_dispatch:
 
@@ -95,6 +97,7 @@ jobs:
           set -euo pipefail
           promtool check config ops/prometheus/prometheus.yml
           promtool check config ops/jobplan/telemetry/prometheus.yml
+          promtool check config --syntax-only ops/solana-swap-firewall/prometheus.yml
           promtool check rules ops/prometheus/slo-rules.yml
           promtool test rules ops/prometheus/slo-rules.test.yml
 
@@ -106,10 +109,21 @@ jobs:
 
       - name: Validate OpenTelemetry Collector configuration
         shell: bash
+        env:
+          ARKHE_OTLP_TRACES_ENDPOINT: "tempo.internal:4317"
+          ARKHE_OTLP_TRACES_TLS_INSECURE: "false"
         run: |
           set -euo pipefail
           otelcol-contrib validate --config=ops/prometheus/otel-collector.yaml
 
-      - name: Verify telemetry dependency boundaries and Compose wiring
+      - name: Verify telemetry dependency boundaries and external backend contracts
         shell: bash
-        run: python3 scripts/check_telemetry_deps.py
+        run: |
+          set -euo pipefail
+          python3 scripts/check_telemetry_deps.py
+          python3 scripts/full_stack.py \
+            --write-alertmanager-targets \
+            --alertmanager-target alertmanager.internal:9093 \
+            --output /tmp/alertmanager-targets.json
+          python3 scripts/check_telemetry_deps.py --verify-file-sd /tmp/alertmanager-targets.json
+          rm -f /tmp/alertmanager-targets.json

@@ -74,15 +74,29 @@ export interface ClopperPearsonResult {
   passesGate: boolean;
 }
 
-export type AudioMetricsSource = 'ledger' | 'unmeasured';
+export type AudioComparativeMetricsSource = 'ledger' | 'browser_dsp' | 'unmeasured';
+export type AudioMetricsSource = AudioComparativeMetricsSource;
+
+export interface AudioComparativeMetricCard {
+  id: string;
+  label: string;
+  value: string;
+  detail: string;
+  tone: 'neutral' | 'cyan' | 'amber' | 'purple' | 'emerald' | 'rose';
+  valueTestId?: string;
+}
 
 export interface AudioComparativeMetricsView {
-  source: AudioMetricsSource;
-  sourceLabel: string;
-  reason: string | null;
-  clapCosine: string;
-  pitchContourDtw: string;
-  harmonicChromaCorrelation: string;
-  rhythmOnsetIou: string;
-  melodicStatus: string | null;
+  source: AudioComparativeMetricsSource;
+  badgeLabel: string;
+  methodNote: string;
+  cards: readonly AudioComparativeMetricCard[];
+  errorDetail?: string | null;
+  sourceLabel?: string;
+  reason?: string | null;
+  clapCosine?: string;
+  pitchContourDtw?: string;
+  harmonicChromaCorrelation?: string;
+  rhythmOnsetIou?: string;
+  melodicStatus?: string | null;
 }

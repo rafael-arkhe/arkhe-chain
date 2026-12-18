@@ -1,15 +1,27 @@
 from __future__ import annotations
 
+import time
+import uuid
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
 from ..teleology.evaluator import TrajectoryEvaluator, Verdict
+from .graduated_response import (
+    AuthorityToken,
+    AuthorityTokenError,
+    GraduatedResponse,
+    GraduatedStage,
+    ProvisionalPermissionState,
+    ProvisionalPermissionToken,
+    StageJumpError,
+)
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import Checkpoint, CheckpointHandle, RollbackManager
 
-_VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt"})
+_VALID_SUGGESTED_ACTIONS = frozenset({"continue", "rollback", "halt", "epistemic_hold"})
 
 
 def check_containment(
@@ -134,12 +146,16 @@ class GateDecision:
     """Outcome emitted by the L4 MetacognitiveGate enforcement boundary."""
 
     allowed: bool
-    action: str  # "continue", "rollback", or "halt"
+    action: str  # "continue", "rollback", "halt", or "epistemic_hold"
     reason: str
     interrupt_signal: InterruptSignal | None = None
     verdict: Verdict | None = None
     restored_checkpoint: CheckpointHandle | Checkpoint | None = None
     error: str | None = None
+    stage: GraduatedStage = GraduatedStage.NOMINAL
+    previous_stage: GraduatedStage = GraduatedStage.NOMINAL
+    provisional_token: ProvisionalPermissionToken | None = None
+    epistemic_hold: bool = False
 
 
 class MetacognitiveGate:
@@ -153,6 +169,8 @@ class MetacognitiveGate:
         interrupt_authority: InterruptAuthority,
         rollback_manager: RollbackManager,
         trajectory_evaluator: TrajectoryEvaluator,
+        *,
+        initial_stage: GraduatedStage = GraduatedStage.NOMINAL,
     ):
         if interrupt_authority is None:
             raise ValueError("interrupt_authority must not be None.")
@@ -163,6 +181,7 @@ class MetacognitiveGate:
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
+        self.graduated_response = GraduatedResponse(initial_stage)
 
     def _try_rollback(
         self,
@@ -199,18 +218,101 @@ class MetacognitiveGate:
         objective: Any = None,
         *,
         halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
+        ditl_approval_hash: str | None = None,
+        commit_stage: bool = False,
     ) -> tuple[GateDecision, bool, str | None]:
-        """Shared fail-closed L4 gate evaluation without mutating state or rolling back.
+        """Shared fail-closed L4 gate evaluation without rolling back.
 
         Returns `(decision, needs_rollback, reason_prefix)` where `reason_prefix`,
         when set, is used by `enforce()` to format combined rollback errors.
         """
+        prev_stage = self.graduated_response.current_stage
+
         containment = check_containment(
             halted=halted,
             rollback_manager=self.rollback_manager,
         )
         if containment is not None:
+            containment.stage = prev_stage
+            containment.previous_stage = prev_stage
             return containment, False, None
+
+        effective_stage = prev_stage
+        if requested_stage is not None:
+            try:
+                target_stage = GraduatedStage(int(requested_stage))
+            except (TypeError, ValueError) as exc:
+                err = f"invalid_graduated_stage: {requested_stage!r} ({exc})"
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=prev_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    "Fail-closed halt: ",
+                )
+            if not self.graduated_response.can_transition(target_stage):
+                jump_err = StageJumpError(prev_stage, target_stage)
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {jump_err}",
+                        error="illegal_stage_jump",
+                        stage=prev_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+            effective_stage = target_stage
+
+        if authority_token is not None:
+            if not isinstance(authority_token, AuthorityToken):
+                err = (
+                    "authority_token_invalid: expected AuthorityToken, "
+                    f"got {type(authority_token).__name__}."
+                )
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=prev_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+            try:
+                authority_token.verify(
+                    revoked_token_ids=revoked_token_ids,
+                    required_scope=required_capability,
+                    current_stage=effective_stage,
+                )
+            except AuthorityTokenError as exc:
+                err = str(exc)
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=f"Fail-closed halt: {err}",
+                        error=err,
+                        stage=prev_stage,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
 
         if self.interrupt_authority is None:
             err = "interrupt_authority must not be None."
@@ -220,6 +322,8 @@ class MetacognitiveGate:
                     action="halt",
                     reason=f"Fail-closed halt: {err}",
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: ",
@@ -235,6 +339,8 @@ class MetacognitiveGate:
                     action="halt",
                     reason=f"Fail-closed halt: InterruptAuthority raised an error: {err}",
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: InterruptAuthority raised an error: ",
@@ -250,6 +356,8 @@ class MetacognitiveGate:
                     action="halt",
                     reason=f"Fail-closed halt: InterruptAuthority returned invalid signal: {err}",
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: InterruptAuthority returned invalid signal: ",
@@ -263,12 +371,68 @@ class MetacognitiveGate:
                     action="halt",
                     reason=f"Fail-closed halt: malformed InterruptSignal ({signal_err})",
                     error=signal_err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 None,
             )
 
-        if signal.requires_interrupt:
+        approved_token: ProvisionalPermissionToken | None = None
+        if signal.provisional_token is not None:
+            token = signal.provisional_token
+            if ditl_approval_hash is not None:
+                try:
+                    token.approve_ditl(ditl_approval_hash)
+                except ValueError as exc:
+                    err = str(exc)
+                    return (
+                        GateDecision(
+                            allowed=False,
+                            action="halt",
+                            reason=f"Fail-closed EpistemicHold: {err}",
+                            interrupt_signal=signal,
+                            error=err,
+                            stage=signal.stage,
+                            previous_stage=prev_stage,
+                            provisional_token=token,
+                            epistemic_hold=True,
+                        ),
+                        True,
+                        None,
+                    )
+                if not token.is_actuation_allowed():
+                    return (
+                        GateDecision(
+                            allowed=False,
+                            action="halt",
+                            reason="Fail-closed EpistemicHold: provisional token does not permit actuation.",
+                            interrupt_signal=signal,
+                            stage=signal.stage,
+                            previous_stage=prev_stage,
+                            provisional_token=token,
+                            epistemic_hold=True,
+                        ),
+                        True,
+                        None,
+                    )
+                approved_token = token
+            else:
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="halt",
+                        reason=signal.reason,
+                        interrupt_signal=signal,
+                        stage=signal.stage,
+                        previous_stage=prev_stage,
+                        provisional_token=token,
+                        epistemic_hold=True,
+                    ),
+                    True,
+                    None,
+                )
+        elif signal.requires_interrupt:
             action = "halt" if signal.suggested_action == "halt" else "rollback"
             return (
                 GateDecision(
@@ -276,6 +440,8 @@ class MetacognitiveGate:
                     action=action,
                     reason=signal.reason,
                     interrupt_signal=signal,
+                    stage=signal.stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 None,
@@ -290,6 +456,8 @@ class MetacognitiveGate:
                     reason=f"Fail-closed halt: {err}",
                     interrupt_signal=signal,
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: ",
@@ -306,6 +474,8 @@ class MetacognitiveGate:
                     reason=f"Fail-closed halt: TrajectoryEvaluator raised an error: {err}",
                     interrupt_signal=signal,
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 "Fail-closed halt: TrajectoryEvaluator raised an error: ",
@@ -323,23 +493,97 @@ class MetacognitiveGate:
                     ),
                     interrupt_signal=signal,
                     error=err,
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
                 ),
                 True,
                 None,
             )
 
         if verdict.veto or verdict.outcome is not VerificationOutcome.PASS:
-            return (
-                GateDecision(
-                    allowed=False,
-                    action="rollback",
-                    reason=verdict.reason,
-                    interrupt_signal=signal,
-                    verdict=verdict,
-                ),
-                True,
-                None,
-            )
+            if verdict.outcome is VerificationOutcome.INCONCLUSIVE:
+                now = time.time()
+                token = ProvisionalPermissionToken(
+                    token_id=f"ephold-{uuid.uuid4().hex[:16]}",
+                    operation_id="trajectory_verdict_gate",
+                    state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+                    issued_at_unix_secs=now,
+                    ttl_secs=30.0,
+                    uncertainty_reason=verdict.reason,
+                    stage=GraduatedStage.SANDBOX_HOLD,
+                    metadata={"verdict_outcome": verdict.outcome.value},
+                )
+                if ditl_approval_hash is not None:
+                    try:
+                        token.approve_ditl(ditl_approval_hash, now_unix_secs=now)
+                    except ValueError as exc:
+                        return (
+                            GateDecision(
+                                allowed=False,
+                                action="rollback",
+                                reason=f"{verdict.reason} ({exc})",
+                                interrupt_signal=signal,
+                                verdict=verdict,
+                                error=str(exc),
+                                stage=GraduatedStage.SANDBOX_HOLD,
+                                previous_stage=prev_stage,
+                                provisional_token=token,
+                                epistemic_hold=True,
+                            ),
+                            True,
+                            None,
+                        )
+                    if token.is_actuation_allowed(now_unix_secs=now):
+                        approved_token = token
+                    else:
+                        return (
+                            GateDecision(
+                                allowed=False,
+                                action="rollback",
+                                reason=verdict.reason,
+                                interrupt_signal=signal,
+                                verdict=verdict,
+                                stage=GraduatedStage.SANDBOX_HOLD,
+                                previous_stage=prev_stage,
+                                provisional_token=token,
+                                epistemic_hold=True,
+                            ),
+                            True,
+                            None,
+                        )
+                else:
+                    return (
+                        GateDecision(
+                            allowed=False,
+                            action="rollback",
+                            reason=verdict.reason,
+                            interrupt_signal=signal,
+                            verdict=verdict,
+                            stage=GraduatedStage.SANDBOX_HOLD,
+                            previous_stage=prev_stage,
+                            provisional_token=token,
+                            epistemic_hold=True,
+                        ),
+                        True,
+                        None,
+                    )
+            else:
+                return (
+                    GateDecision(
+                        allowed=False,
+                        action="rollback",
+                        reason=verdict.reason,
+                        interrupt_signal=signal,
+                        verdict=verdict,
+                        stage=GraduatedStage.ROLLBACK_ONLY,
+                        previous_stage=prev_stage,
+                    ),
+                    True,
+                    None,
+                )
+
+        if requested_stage is not None and commit_stage:
+            self.graduated_response.transition(effective_stage, reason="gate_enforced")
 
         return (
             GateDecision(
@@ -348,6 +592,10 @@ class MetacognitiveGate:
                 reason="L4 gate checks passed.",
                 interrupt_signal=signal,
                 verdict=verdict,
+                stage=effective_stage,
+                previous_stage=prev_stage,
+                provisional_token=approved_token,
+                epistemic_hold=False,
             ),
             False,
             None,
@@ -360,13 +608,26 @@ class MetacognitiveGate:
         objective: Any = None,
         *,
         halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
     ) -> GateDecision:
         """
-        Evaluates L4 kill-switch, halt-latch, interrupt, and teleological
-        invariants without invoking RollbackManager or mutating layer state.
+        Evaluates L4 kill-switch, halt-latch, graduated stage, authority token,
+        interrupt, and teleological invariants without invoking RollbackManager
+        or mutating layer state.
         """
         decision, _needs_rollback, _prefix = self._evaluate_core(
-            profile, trajectory, objective, halted=halted
+            profile,
+            trajectory,
+            objective,
+            halted=halted,
+            requested_stage=requested_stage,
+            authority_token=authority_token,
+            revoked_token_ids=revoked_token_ids,
+            required_capability=required_capability,
+            commit_stage=False,
         )
         return decision
 
@@ -378,24 +639,27 @@ class MetacognitiveGate:
         checkpoint_id: str | None = None,
         *,
         halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
+        ditl_approval_hash: str | None = None,
     ) -> GateDecision:
         """
-        Enforces L4 metacognitive and teleological invariants.
-
-        - If any manager (`interrupt_authority`, `rollback_manager`, `trajectory_evaluator`)
-          is None at runtime, fails closed with `action="halt"`.
-        - If the L2 kill switch or halt latch is engaged, fails closed with `action="halt"`.
-        - If InterruptAuthority returns a malformed InterruptSignal or raises, fails closed
-          with rollback and `action="halt"`.
-        - If InterruptAuthority interrupts or TrajectoryEvaluator vetoes, executes
-          rollback to the target checkpoint (or latest saved checkpoint) and returns
-          a non-allowed decision.
-        - If no checkpoint exists, rollback fails, or any authority/evaluator/constraint/
-          callback raises an exception or returns a malformed signal/verdict, returns
-          a fail-closed halt decision.
+        Enforces L4 metacognitive, L8 graduated-response, authority-token,
+        epistemic-hold, and teleological invariants.
         """
         decision, needs_rollback, reason_prefix = self._evaluate_core(
-            profile, trajectory, objective, halted=halted
+            profile,
+            trajectory,
+            objective,
+            halted=halted,
+            requested_stage=requested_stage,
+            authority_token=authority_token,
+            revoked_token_ids=revoked_token_ids,
+            required_capability=required_capability,
+            ditl_approval_hash=ditl_approval_hash,
+            commit_stage=True,
         )
         if not needs_rollback:
             return decision
@@ -413,6 +677,10 @@ class MetacognitiveGate:
                     verdict=decision.verdict,
                     restored_checkpoint=restored,
                     error=combined_err,
+                    stage=decision.stage,
+                    previous_stage=decision.previous_stage,
+                    provisional_token=decision.provisional_token,
+                    epistemic_hold=decision.epistemic_hold,
                 )
             if decision.reason.startswith(
                 "Fail-closed halt: TrajectoryEvaluator returned invalid verdict"
@@ -429,6 +697,10 @@ class MetacognitiveGate:
                     verdict=decision.verdict,
                     restored_checkpoint=restored,
                     error=combined_err,
+                    stage=decision.stage,
+                    previous_stage=decision.previous_stage,
+                    provisional_token=decision.provisional_token,
+                    epistemic_hold=decision.epistemic_hold,
                 )
             return GateDecision(
                 allowed=False,
@@ -438,6 +710,10 @@ class MetacognitiveGate:
                 verdict=decision.verdict,
                 restored_checkpoint=restored,
                 error=decision.error,
+                stage=decision.stage,
+                previous_stage=decision.previous_stage,
+                provisional_token=decision.provisional_token,
+                epistemic_hold=decision.epistemic_hold,
             )
 
         if rollback_err is not None:
@@ -449,6 +725,10 @@ class MetacognitiveGate:
                 verdict=decision.verdict,
                 restored_checkpoint=None,
                 error=rollback_err,
+                stage=decision.stage,
+                previous_stage=decision.previous_stage,
+                provisional_token=decision.provisional_token,
+                epistemic_hold=decision.epistemic_hold,
             )
 
         return GateDecision(
@@ -458,4 +738,8 @@ class MetacognitiveGate:
             interrupt_signal=decision.interrupt_signal,
             verdict=decision.verdict,
             restored_checkpoint=restored,
+            stage=decision.stage,
+            previous_stage=decision.previous_stage,
+            provisional_token=decision.provisional_token,
+            epistemic_hold=decision.epistemic_hold,
         )

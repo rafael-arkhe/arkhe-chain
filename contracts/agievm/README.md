@@ -106,14 +106,15 @@ O script `script/DeployLocal.s.sol` implanta os 8 contratos abaixo com o `Safety
 
 ## Hashes de ABI (`SHA-256`)
 
-Os hashes abaixo correspondem aos 15 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
+Os hashes abaixo correspondem aos 16 contratos exportados em `contracts/agievm/abi/manifest.json` (`abi_sha256` calculado sobre `json.dumps(abi, separators=(",", ":"), sort_keys=True)` em UTF-8 e `file_sha256` sobre o arquivo JSON versionado). Esta tabela é mantida e validada automaticamente por `python3 contracts/agievm/scripts/export_abis.py`:
 
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `e8faba16b7cebd7b759c6d97c3dbc87ec91b4b92af2db263cbe5a6269d33f7cb` | `9ac59bd4a34bf2212d2e1592662e53ab4e747b17b34e86932773d878048634cf` |
+| `ActionGate` | `ActionGate.json` | `6f66781aba768a66f2bd27ce34d70f4a8e358585209d3eff7cf30560f2859440` | `22fad92949d4223119c12d0b6313da042b0711f7e4f2329ef22bd563f2cace5f` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
-| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `8d3224417ba1d12d4a9008b897f1f376d2ba324b631d43e9ca473a1f5f36b573` | `33ee82a1689598cb0c44e535f5653890e91eb6158189f68782f710c0bda3a0cf` |
+| `AgiN1GateFacade` | `AgiN1GateFacade.json` | `175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c` | `73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc` |
+| `AutomataDcapQuoteAdapter` | `AutomataDcapQuoteAdapter.json` | `054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba` | `36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c` |
 | `Bls12381VerifierAdapter` | `Bls12381VerifierAdapter.json` | `7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e` | `2fc35828b716760980f33c64f4ccc8de01602a07c101d30e184f15416c0596b8` |
 | `Bn254Groth16Adapter` | `Bn254Groth16Adapter.json` | `e937322e9c66dfd8a9dd1d86b80c933ca4d8a507aee1cbdf29ad8aa05a841c55` | `1640ac86350a334a8ddd3a4c3054c4343e857a2d3b09376e2bc8ca3e30915b35` |
 | `IChatModel` | `IChatModel.json` | `e636aa577d69f609349a613dbac637f0a80c5e7f5adb7c4d29007d5d2f31868b` | `8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b` |
@@ -121,7 +122,7 @@ Os hashes abaixo correspondem aos 15 contratos exportados em `contracts/agievm/a
 | `LeanIMTPlus` | `LeanIMTPlus.json` | `51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a` | `bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca` |
 | `MetacognitiveGate` | `MetacognitiveGate.json` | `8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89` | `60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea` |
 | `ModelRegistry` | `ModelRegistry.json` | `30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270` | `def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e` |
-| `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea` | `7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552` |
+| `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9` | `a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
 | `SafetyPlane` | `SafetyPlane.json` | `4a153558d299ea888a34d9f431c38bf318019d77846fb7b78b4c33e44d1d5208` | `d64b5fd9c47de6ba49855fee9684d3fee986817d162d1f3174f8710cc73ed7c4` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |

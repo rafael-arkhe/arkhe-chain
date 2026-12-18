@@ -159,7 +159,12 @@ mod tests {
 
     #[tokio::test]
     async fn readyz_reflects_startup_steady_state_and_shutdown() {
-        let server = OmniNodeServer::new(ChunkStorage::new(), 0);
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            libp2p_identity::Keypair::generate_ed25519(),
+            Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+        );
         let monitor =
             OmniNodeHealthMonitor::with_heartbeat_max_age(&server, Duration::from_millis(200));
         let (health_addr, health_handle) =
@@ -182,20 +187,20 @@ mod tests {
         assert_eq!(body["components"]["chunk_storage"], "ready");
         assert_eq!(body["components"]["inference_router"], "ready");
 
-        // 2. Bind listener and run accept loop -> /readyz becomes 200 with all components ready.
-        let listener = server.bind_loopback().await.expect("bind loopback");
+        // 2. Bind libp2p listener and run event loop -> /readyz becomes 200 with all components ready.
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (bound_tx, bound_rx) = oneshot::channel();
         let server_task = tokio::spawn({
             let server = server.clone();
             let monitor = monitor.clone();
             async move {
                 server
-                    .serve_until_with_health(listener, shutdown_rx, &monitor)
+                    .serve_until_with_health_and_addr(shutdown_rx, &monitor, Some(bound_tx))
                     .await
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = bound_rx.await.expect("libp2p listener bound");
 
         let (status, body) = get_probe(health_addr, "/readyz").await;
         assert_eq!(status, 200);
@@ -205,7 +210,7 @@ mod tests {
         assert_eq!(body["components"]["chunk_storage"], "ready");
         assert_eq!(body["components"]["inference_router"], "ready");
 
-        // 3. Stopping the accept loop marks /readyz 503 immediately while /healthz stays 200.
+        // 3. Stopping the event loop marks /readyz 503 immediately while /healthz stays 200.
         let _ = shutdown_tx.send(());
         server_task.await.expect("server join").expect("clean exit");
 
@@ -224,7 +229,12 @@ mod tests {
 
     #[tokio::test]
     async fn readyz_returns_503_when_accept_loop_heartbeat_stalls() {
-        let server = OmniNodeServer::new(ChunkStorage::new(), 0);
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            libp2p_identity::Keypair::generate_ed25519(),
+            Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+        );
         let monitor =
             OmniNodeHealthMonitor::with_heartbeat_max_age(&server, Duration::from_millis(60));
         let (health_addr, health_handle) =
@@ -257,7 +267,12 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_server_rejects_non_loopback_address() {
-        let server = OmniNodeServer::new(ChunkStorage::new(), 0);
+        let server = OmniNodeServer::new(
+            ChunkStorage::new(),
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            libp2p_identity::Keypair::generate_ed25519(),
+            Arc::new(arkhe_p2p_guard::DenyAllAdmissionPolicy),
+        );
         let monitor = OmniNodeHealthMonitor::new(&server);
         let err = spawn_loopback_health_server("0.0.0.0:0".parse().unwrap(), monitor.registry())
             .await

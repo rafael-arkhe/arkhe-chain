@@ -31,11 +31,17 @@ SCHEME_ECDSA_SECP256K1_HEX = keccak256_hex(b"ECDSA_SECP256K1")
 REASON_APPROVED_HEX = keccak256_hex(b"APPROVED")
 DEFAULT_ACTION_SCOPE_HEX = keccak256_hex(b"scope:agievm:local-default")
 CAP_HTN_STEP = 1 << 4
+REASON_G_FAIL_HEX = keccak256_hex(b"G_FAIL")
+REASON_REJECTED_SEAM_S7_MISSING_HEX = keccak256_hex(b"REJECTED_SEAM_S7_MISSING")
+REASON_REJECTED_SEAM_S7_FAILED_HEX = keccak256_hex(b"REJECTED_SEAM_S7_FAILED")
 REASON_RECEIPT_UNMINED_HEX = keccak256_hex(b"RECEIPT_UNMINED")
 REASON_TX_REVERTED_HEX = keccak256_hex(b"TX_REVERTED")
 REASON_ANCHOR_LOG_MISSING_HEX = keccak256_hex(b"ANCHOR_LOG_MISSING")
 REASON_RECEIPT_BINDING_MISMATCH_HEX = keccak256_hex(b"RECEIPT_BINDING_MISMATCH")
 REASON_ANCHOR_ADDRESS_UNBOUND_HEX = keccak256_hex(b"ANCHOR_ADDRESS_UNBOUND")
+
+TERMINAL_STATE_E_EXEC = "E_EXEC"
+TERMINAL_STATE_G_FAIL = "G_FAIL"
 
 _ACTION_REQUEST_V2_TYPE = (
     "(bytes32,bytes32,uint256,bytes,bytes,bytes,bytes32,uint256,bytes32,bytes32,uint8,"
@@ -122,11 +128,24 @@ class ActionGateReceipt:
     plan_id: str = ZERO_BYTES32_HEX
     step_index: int = 0
     parent_receipt_hash: str = ZERO_BYTES32_HEX
+    seam_s7_approved: bool = False
+    seam_s7_digest: str = ZERO_BYTES32_HEX
+    terminal_state: str = ""
+
+    def resolved_terminal_state(self) -> str:
+        if self.terminal_state:
+            return self.terminal_state
+        if self.approved and self.seam_s7_approved:
+            return TERMINAL_STATE_E_EXEC
+        return TERMINAL_STATE_G_FAIL
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "approved": self.approved,
             "reason_code": self.reason_code,
+            "terminal_state": self.resolved_terminal_state(),
+            "seam_s7_approved": bool(self.seam_s7_approved),
+            "seam_s7_digest": self.seam_s7_digest,
             "receipt_hash": self.receipt_hash,
             "parent_hash": self.parent_hash,
             "model_id": self.model_id,
@@ -145,6 +164,41 @@ class ActionGateReceipt:
             "step_index": self.step_index,
             "parent_receipt_hash": self.parent_receipt_hash,
         }
+
+
+def build_g_fail_payload(
+    cause_code: str,
+    *,
+    reason: str = "",
+    s3_approved: bool = False,
+    seam_s7_approved: bool = False,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Contrato canônico de resposta fail-closed para curto-circuito `G_FAIL`."""
+    meta = dict(metadata) if metadata is not None else {}
+    meta.update(
+        {
+            "terminal_state": TERMINAL_STATE_G_FAIL,
+            "cause_code": cause_code,
+            "s3_approved": bool(s3_approved),
+            "seam_s7_approved": bool(seam_s7_approved),
+        }
+    )
+    if reason:
+        meta["reason"] = reason
+    return {
+        "approved": False,
+        "terminal_state": TERMINAL_STATE_G_FAIL,
+        "reason_code": REASON_G_FAIL_HEX,
+        "cause_code": cause_code,
+        "s3_approved": bool(s3_approved),
+        "seam_s7_approved": bool(seam_s7_approved),
+        "receipt_hash": None,
+        "chat_seed": None,
+        "reply_hash": None,
+        "reply": "",
+        "metadata": meta,
+    }
 
 
 def _pad32_bytes(data: bytes) -> bytes:
@@ -914,6 +968,13 @@ class ActionGateClient:
             plan_id=resolved_plan_id,
             step_index=resolved_step_index,
             parent_receipt_hash=resolved_parent_receipt,
+            seam_s7_approved=True,
+            seam_s7_digest=keccak256_hex(
+                b"SEAM_S7:"
+                + _encode_bytes32(anchored_receipt_hash)
+                + _encode_bytes32(self.model_id)
+            ),
+            terminal_state=TERMINAL_STATE_E_EXEC,
         )
 
 
@@ -947,11 +1008,13 @@ class LocalActionGateSimulator:
         reply: bytes = b"local-agievm-reply",
         seed_salt: bytes = b"local-agievm-salt",
         veto_actions: set[str] | None = None,
+        seam_s7_enabled: bool = True,
     ) -> None:
         self.model_id = model_id or keccak256_hex(b"chatevm-mock-v0")
         self.reply = reply
         self.seed_salt = seed_salt
         self.veto_actions = set(veto_actions or set())
+        self.seam_s7_enabled = bool(seam_s7_enabled)
         self.logs: list[dict[str, Any]] = []
         self._leaves: list[str] = []
         self._latest_receipt_hash = ZERO_BYTES32_HEX
@@ -975,10 +1038,37 @@ class LocalActionGateSimulator:
                 nonce=nonce,
                 prompt=prompt,
                 action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
+            )
+
+        if not getattr(self, "seam_s7_enabled", True):
+            return ActionGateReceipt(
+                approved=False,
+                reason_code=REASON_REJECTED_SEAM_S7_FAILED_HEX,
+                receipt_hash=ZERO_BYTES32_HEX,
+                parent_hash=ZERO_BYTES32_HEX,
+                model_id=self.model_id,
+                chat_seed=ZERO_BYTES32_HEX,
+                reply_hash=ZERO_BYTES32_HEX,
+                reply=b"",
+                sequence=0,
+                mmr_root=ZERO_BYTES32_HEX,
+                proposal_hash=proposal_hash,
+                nonce=nonce,
+                prompt=prompt,
+                action=action,
+                seam_s7_approved=False,
+                seam_s7_digest=ZERO_BYTES32_HEX,
+                terminal_state=TERMINAL_STATE_G_FAIL,
             )
 
         chat_seed = keccak256_hex(self.seed_salt + prompt)
         reply_hash = keccak256_hex(self.reply)
+        seam_s7_digest = keccak256_hex(
+            b"SEAM_S7:" + _encode_bytes32(proposal_hash) + _encode_bytes32(self.model_id)
+        )
         receipt_hash = keccak256_hex(
             _encode_bytes32(proposal_hash)
             + _encode_bytes32(self.model_id)
@@ -1027,6 +1117,9 @@ class LocalActionGateSimulator:
             prompt=prompt,
             action=action,
             tx_hash=tx_hash,
+            seam_s7_approved=True,
+            seam_s7_digest=seam_s7_digest,
+            terminal_state=TERMINAL_STATE_E_EXEC,
         )
 
     def rpc_transport(self, method: str, params: list[Any]) -> Any:

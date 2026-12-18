@@ -20,10 +20,10 @@ repos:
         language: system
         pass_filenames: false
       - id: cargo-metadata
-        name: Validador de metadados do workspace Cargo (cargo metadata --no-deps)
-        entry: cargo metadata --no-deps --format-version 1
+        name: Validador de metadados do workspace Cargo (cargo metadata --format-version 1 --locked)
+        entry: cargo metadata --format-version 1 --locked
         language: system
-        files: '(^|/)Cargo\.toml$'
+        files: '(^|/)Cargo\.(toml|lock)$'
         pass_filenames: false
       - id: check-cargo-workspace-ci-coverage
         name: Verificador de cobertura dos workspaces Cargo no CI
@@ -278,8 +278,8 @@ repos:
         files: '^integrations/afir-anchor-evm/.*\.sol$'
         pass_filenames: false
       - id: foundry-fmt-p2p
-        name: Foundry format check (p2p/contracts)
-        entry: bash -c 'cd p2p/contracts && forge fmt --check'
+        name: Foundry format check (contracts/p2p)
+        entry: bash -c 'cd contracts/p2p && forge fmt --check'
         language: system
-        files: '^p2p/contracts/.*\.sol$'
+        files: '^contracts/p2p/.*\.sol$'
         pass_filenames: false

@@ -2,11 +2,14 @@
 pragma solidity 0.8.28;
 
 /// @title IAutomataDcapAttestation
-/// @notice Interface mínima compatível com o contrato auditado Automata DCAP Attestation (Intel SGX/TDX V3/V4).
+/// @notice Interface externa mínima para o verificador auditado `AutomataDcapAttestationFee`
+///         (Intel SGX DCAP v3 e TDX DCAP v4 on-chain).
+/// @dev Quando `success` é verdadeiro, `output` contém o payload canônico serializado pela Automata:
+///      `uint16 quoteVersion (BE) || bytes4 tee || uint8 tcbStatus || bytes6 fmspc || bytes quoteBody [|| advisoryIDs]`.
 interface IAutomataDcapAttestation {
-    /// @notice Verifica on-chain uma citação Intel SGX/TDX DCAP bruta contra colateral PCS/TCB fixado.
-    /// @param rawQuote Bytes brutos da citação Intel DCAP.
-    /// @return success Verdadeiro somente quando a verificação criptográfica PCK/QE e de TCB é aprovada.
-    /// @return output Corpo verificado serializado pelo contrato Automata DCAP (ou mensagem de erro quando `success == false`).
+    /// @notice Verifica uma citação Intel DCAP bruta on-chain usando o PCCS Router configurado na Automata.
+    /// @param rawQuote Bytes brutos da citação Intel SGX v3 ou TDX v4.
+    /// @return success Verdadeiro somente se a citação, cadeia X.509, CRLs, QE Identity e TCB forem válidos.
+    /// @return output Payload verificado serializado pela Automata (ou motivo de erro quando `success == false`).
     function verifyAndAttestOnChain(bytes calldata rawQuote) external view returns (bool success, bytes memory output);
 }

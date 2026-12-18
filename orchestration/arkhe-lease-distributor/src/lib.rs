@@ -712,7 +712,7 @@ mod tests {
         let verifier = SafetyEpochLeaseVerifier::with_single_key("dist-v1", key.verifying_key())
             .with_bus(bus.clone());
 
-        // 1. Nominal tick -> relays recordHeartbeat on-chain & writes valid lease
+        // 1. Nominal tick -> relays recordHeartbeat on-chain & writes valid v2 lease
         let out = distributor.publish_once_at(1_700_000_100).await.unwrap();
         match out {
             PublishOutcome::PublishedNominal {
@@ -720,14 +720,39 @@ mod tests {
                 relayed_on_chain,
             } => {
                 assert!(relayed_on_chain);
+                assert_eq!(lease.version, 2);
+                assert!(lease
+                    .canonical_signing_bytes()
+                    .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
                 assert_eq!(lease.juno_block_height, 100);
                 verifier
                     .verify_lease_at(&lease, 1_700_000_101, Instant::now())
                     .expect("published lease must verify");
+
+                // Legacy v1 leases must be rejected fail-closed
+                let mut legacy_v1 = lease.clone();
+                legacy_v1.version = 1;
+                assert_eq!(
+                    verifier.verify_lease_at(&legacy_v1, 1_700_000_101, Instant::now()),
+                    Err(SafetyLeaseError::UnsupportedVersion(1))
+                );
             }
             other => panic!("expected PublishedNominal, got {other:?}"),
         }
         assert_eq!(evm.recorded.lock().unwrap().len(), 1);
+
+        // Verify cross-repo v2 golden vector fixture compatibility
+        let golden: serde_json::Value =
+            serde_json::from_str(arkhe_kernel::safety_lease::GOLDEN_VECTORS_V2_JSON)
+                .expect("parse golden v2 vectors");
+        let golden_nominal: SafetyEpochLease =
+            serde_json::from_value(golden["nominal_none"]["lease"].clone()).unwrap();
+        assert_eq!(
+            hex::encode(golden_nominal.canonical_signing_bytes()),
+            golden["nominal_none"]["canonical_signing_bytes_hex"]
+                .as_str()
+                .unwrap()
+        );
 
         // 2. Consensus stall -> distributor stops renewing so local TTL expires fail-closed
         let stall = distributor.publish_once_at(1_700_000_125).await.unwrap();
@@ -758,6 +783,59 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lease_distributor_admin_server_serves_probes_and_metrics_on_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-lease-distributor").with_check(
+                arkhe_health::SyncHealthCheck::new("lease_publisher", || true),
+            ),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) = arkhe_health::axum::spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        arkhe_observability::record_rpc_request(
+            "arkhe-lease-distributor",
+            "publish_once",
+            "ok",
+            std::time::Duration::from_millis(4),
+        );
+
+        for (path, expected_substr) in [
+            ("/healthz", "\"alive\":true"),
+            ("/readyz", "\"ready\":true"),
+            ("/metrics", "rpc_requests_total"),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            assert!(
+                raw.starts_with("HTTP/1.1 200"),
+                "rota {path} deve responder HTTP 200, obtido: {raw}"
+            );
+            assert!(
+                raw.contains(expected_substr),
+                "rota {path} deve conter {expected_substr}, obtido: {raw}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("admin server do lease-distributor deve encerrar graciosamente")
+            .unwrap();
     }
 
     #[tokio::test]

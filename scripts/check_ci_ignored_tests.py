@@ -53,6 +53,16 @@ ALLOWLIST: dict[tuple[str, str, str], str] = {
     ): "Subprocess fault-injection helper invoked by abrupt_process_exit_preserves_uncertainty",
     (
         "arkhe-kernel",
+        "authorized_action_executor",
+        "cg7_cross_process_uds_mcu_child_helper",
+    ): "Subprocess helper invoked by cg7_cross_process_uds_mcu_and_multi_joint_limits",
+    (
+        "arkhe-kernel",
+        "authorized_action_executor",
+        "cross_process_kill_switch_child_helper",
+    ): "Subprocess helper invoked by cross_process_kill_switch_engages_gate_zero",
+    (
+        "arkhe-kernel",
         "formal_predicates",
         "tdx_hardware_e2e_confidential_spdx_admitted_by_kernel",
     ): "Requires Intel TDX hardware DCAP quote and PCCS collateral unavailable in GitHub-hosted CI",

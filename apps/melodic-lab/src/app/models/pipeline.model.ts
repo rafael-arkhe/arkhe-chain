@@ -303,3 +303,29 @@ export interface CasePreset {
   historicalQuote?: string;
   historicalQuoteAuthor?: string;
 }
+
+export type ActiveSessionView =
+  | {
+      kind: 'preset';
+      preset: CasePreset;
+      label: string;
+      targetA: TargetMetadata;
+      targetB: TargetMetadata;
+    }
+  | {
+      kind: 'custom';
+      label: string;
+      targetA: TargetMetadata;
+      targetB: TargetMetadata;
+    };
+
+export function buildYoutubeSearchQuery(
+  target: Pick<TargetMetadata, 'artist' | 'title' | 'year'>,
+  includeYear = true,
+): string {
+  const parts = [target.artist.trim(), target.title.trim()];
+  if (includeYear && target.year !== null) {
+    parts.push(String(target.year));
+  }
+  return parts.filter((part) => part.length > 0).join(' ');
+}

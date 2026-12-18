@@ -366,13 +366,19 @@ class InMemoryWormGraphClient:
 
 
 class LocalActionGateClient:
-    """Adaptador local compatível com o contrato Seam S2 do ActionGate.sol.
+    """Adaptador local compatível com o contrato Seam S2/S7 do ActionGate.sol.
 
     Nunca emite `receipt_hash` nem invoca o modelo quando a ação é rejeitada (`REJECTED_*`).
     """
 
-    def __init__(self, *, vetoed_actions: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        vetoed_actions: set[str] | None = None,
+        seam_s7_enabled: bool = True,
+    ) -> None:
         self.vetoed_actions: set[str] = set(vetoed_actions or set())
+        self.seam_s7_enabled: bool = bool(seam_s7_enabled)
         self.history: list[dict[str, Any]] = []
 
     def execute_action(
@@ -393,6 +399,36 @@ class LocalActionGateClient:
                 chat_seed=None,
                 reply_hash=None,
                 reply="",
+                metadata={
+                    "terminal_state": "G_FAIL",
+                    "seam_s7_approved": False,
+                    "seam_s7_digest": ZERO_BYTES32_HEX,
+                },
+            )
+            self.history.append(
+                {
+                    "goal": goal,
+                    "anchor_state": anchor_state,
+                    "action": action,
+                    "step_index": step_index,
+                    "result": result,
+                }
+            )
+            return result
+
+        if not self.seam_s7_enabled:
+            result = ActionGateExecutionResult(
+                approved=False,
+                reason_code="REJECTED_SEAM_S7_FAILED",
+                receipt_hash=None,
+                chat_seed=None,
+                reply_hash=None,
+                reply="",
+                metadata={
+                    "terminal_state": "G_FAIL",
+                    "seam_s7_approved": False,
+                    "seam_s7_digest": ZERO_BYTES32_HEX,
+                },
             )
             self.history.append(
                 {
@@ -419,6 +455,7 @@ class LocalActionGateClient:
         seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
         reply = f"approved:{action}:{step_index}"
         reply_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        seam_s7_digest = keccak256_hex(b"SEAM_S7:" + payload)
         receipt_hash = hashlib.sha256(
             b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")
         ).hexdigest()
@@ -429,6 +466,11 @@ class LocalActionGateClient:
             chat_seed=seed,
             reply_hash=reply_hash,
             reply=reply,
+            metadata={
+                "terminal_state": "E_EXEC",
+                "seam_s7_approved": True,
+                "seam_s7_digest": seam_s7_digest,
+            },
         )
         self.history.append(
             {
@@ -565,108 +607,3 @@ class WormGraphEpisodicMemoryAdapter:
         ]
         receipts.sort(key=lambda item: (item.sequence, item.block_number or 0))
         return receipts[-int(limit) :]
-
-
-@dataclass(frozen=True)
-class ActionGateExecutionResult:
-    """Resultado de encaminhamento de ação folha para o ActionGate."""
-
-    approved: bool
-    reason_code: str
-    receipt_hash: str | None = None
-    chat_seed: str | None = None
-    reply_hash: str | None = None
-    reply: str = ""
-    metadata: dict[str, Any] = field(default_factory=dict)
-
-
-class ActionGateClient(Protocol):
-    """Protocolo de encaminhamento de ações primitivas aprovadas para o ActionGate."""
-
-    def execute_action(
-        self,
-        *,
-        goal: str,
-        anchor_state: str,
-        action: str,
-        telemetry: dict[str, Any],
-        step_index: int,
-        causal_parents: tuple[str, ...] = (),
-    ) -> ActionGateExecutionResult: ...
-
-
-class LocalActionGateClient:
-    """Adaptador local compatível com o contrato Seam S2 do ActionGate.sol.
-
-    Nunca emite `receipt_hash` nem invoca o modelo quando a ação é rejeitada (`REJECTED_*`).
-    """
-
-    def __init__(self, *, vetoed_actions: set[str] | None = None) -> None:
-        self.vetoed_actions: set[str] = set(vetoed_actions or set())
-        self.history: list[dict[str, Any]] = []
-
-    def execute_action(
-        self,
-        *,
-        goal: str,
-        anchor_state: str,
-        action: str,
-        telemetry: dict[str, Any],
-        step_index: int,
-        causal_parents: tuple[str, ...] = (),
-    ) -> ActionGateExecutionResult:
-        if action in self.vetoed_actions:
-            result = ActionGateExecutionResult(
-                approved=False,
-                reason_code="REJECTED_SAFETY_PLANE",
-                receipt_hash=None,
-                chat_seed=None,
-                reply_hash=None,
-                reply="",
-            )
-            self.history.append(
-                {
-                    "goal": goal,
-                    "anchor_state": anchor_state,
-                    "action": action,
-                    "step_index": step_index,
-                    "result": result,
-                }
-            )
-            return result
-
-        payload = json.dumps(
-            {
-                "goal": goal,
-                "anchor_state": anchor_state,
-                "action": action,
-                "step_index": step_index,
-                "causal_parents": list(causal_parents),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        seed = hashlib.sha256(b"chat-seed:" + payload).hexdigest()
-        reply = f"approved:{action}:{step_index}"
-        reply_hash = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-        receipt_hash = hashlib.sha256(
-            b"action-gate-receipt:" + payload + reply_hash.encode("utf-8")
-        ).hexdigest()
-        result = ActionGateExecutionResult(
-            approved=True,
-            reason_code="APPROVED",
-            receipt_hash=receipt_hash,
-            chat_seed=seed,
-            reply_hash=reply_hash,
-            reply=reply,
-        )
-        self.history.append(
-            {
-                "goal": goal,
-                "anchor_state": anchor_state,
-                "action": action,
-                "step_index": step_index,
-                "result": result,
-            }
-        )
-        return result

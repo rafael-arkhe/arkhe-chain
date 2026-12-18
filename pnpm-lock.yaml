@@ -803,7 +803,7 @@ packages:
         optional: true
 
   '@arkhe/ui@file:vendor/arkhe-ui-0.1.0.tgz':
-    resolution: {integrity: sha512-ma9LT6qNbz11Onjp6zP9JFD8gw937NWqs05hAro3YAiq+pf+6WZ+XuLGqy8H1/RlJRm1TOImeuO3n9sLussfYQ==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
+    resolution: {integrity: sha512-M6dvlofoGGhG13uwZNtzxfB2KRe0sztqdvA8uOgEsoOIoBoeInZJ6g2DdDeSI7lcl0yJ3lcb3Z6q5sIKzYGqaw==, tarball: file:vendor/arkhe-ui-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.22.2'}
     peerDependencies:

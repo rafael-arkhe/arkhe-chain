@@ -179,3 +179,175 @@ mat-icon.mat-icon svg {
 .preflight-action-cyan:hover:not(:disabled) {
   background-color: #22d3ee;
 }
+
+/* Print-only verification report container */
+#arkhe-print-report-root {
+  display: none;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0;
+    padding: 0;
+  }
+
+  app-root,
+  .no-print {
+    display: none !important;
+  }
+
+  #arkhe-print-report-root {
+    display: block !important;
+    background: #ffffff;
+    color: #0f172a;
+    padding: 16px 20px;
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .arkhe-print-report .print-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    border-bottom: 2px solid #0f172a;
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+  }
+
+  .arkhe-print-report h1 {
+    font-size: 18px;
+    font-weight: 700;
+    margin: 0;
+  }
+
+  .arkhe-print-report h2 {
+    font-size: 13px;
+    font-weight: 700;
+    margin: 0 0 8px 0;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 4px;
+  }
+
+  .arkhe-print-report .print-subtitle,
+  .arkhe-print-report .print-note {
+    font-size: 10px;
+    color: #334155;
+    margin: 4px 0 8px 0;
+  }
+
+  .arkhe-print-report .print-error {
+    font-size: 10px;
+    color: #991b1b;
+    background: #fef2f2;
+    border: 1px solid #fca5a5;
+    padding: 6px 8px;
+    border-radius: 4px;
+    margin: 6px 0;
+  }
+
+  .arkhe-print-report .print-verdict {
+    font-family: var(--font-mono, monospace);
+    font-weight: 700;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    border: 1px solid #0f172a;
+    white-space: nowrap;
+  }
+
+  .arkhe-print-report .print-verdict-pass {
+    background: #ecfdf5;
+    color: #065f46;
+    border-color: #059669;
+  }
+
+  .arkhe-print-report .print-verdict-fail {
+    background: #fef2f2;
+    color: #991b1b;
+    border-color: #dc2626;
+  }
+
+  .arkhe-print-report .print-section {
+    margin-bottom: 14px;
+    break-inside: avoid;
+  }
+
+  .arkhe-print-report .print-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 16px;
+    margin: 0;
+  }
+
+  .arkhe-print-report .print-meta-grid dt {
+    font-size: 9px;
+    text-transform: uppercase;
+    color: #475569;
+    font-weight: 600;
+  }
+
+  .arkhe-print-report .print-meta-grid dd {
+    margin: 2px 0 0 0;
+    word-break: break-all;
+  }
+
+  .arkhe-print-report .print-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .arkhe-print-report .print-metric-card {
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 8px;
+    break-inside: avoid;
+  }
+
+  .arkhe-print-report .print-metric-label {
+    font-size: 9px;
+    color: #475569;
+  }
+
+  .arkhe-print-report .print-metric-value {
+    font-family: var(--font-mono, monospace);
+    font-size: 14px;
+    font-weight: 700;
+    margin: 2px 0;
+  }
+
+  .arkhe-print-report .print-metric-detail {
+    font-size: 9px;
+    color: #475569;
+  }
+
+  .arkhe-print-report .print-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10px;
+  }
+
+  .arkhe-print-report .print-table th,
+  .arkhe-print-report .print-table td {
+    border: 1px solid #cbd5e1;
+    padding: 5px 6px;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .arkhe-print-report .print-table thead {
+    background: #f1f5f9;
+  }
+
+  .arkhe-print-report .print-mono {
+    font-family: var(--font-mono, monospace);
+  }
+
+  .arkhe-print-report .print-detail {
+    word-break: break-word;
+  }
+}

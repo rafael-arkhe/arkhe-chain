@@ -4,8 +4,10 @@ global:
 
 alerting:
   alertmanagers:
-    - static_configs:
-        - targets: ["alertmanager:9093"]
+    - file_sd_configs:
+        - files:
+            - /etc/prometheus/targets/alertmanager-targets.json
+          refresh_interval: 30s
 
 rule_files:
   - ../../prometheus/slo-rules.yml
