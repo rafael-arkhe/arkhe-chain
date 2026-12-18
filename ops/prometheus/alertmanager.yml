@@ -1,4 +1,4 @@
-# Shared Alertmanager configuration for local Compose stacks.
+# Shared Alertmanager configuration for the optional `local-observability` profile.
 # Routes critical and warning SLO burn-rate alerts from ops/prometheus/slo-rules.yml
 # to configurable webhook receivers instead of a silent null sink.
 
