@@ -237,6 +237,37 @@ impl GatePolicy {
                 return Err(GateError::InvalidThreshold { field });
             }
         }
+        // Regras canônicas MG-6 alinhadas com MetacognitiveGate.sol e arkhe-gate-fp-core:
+        // 1. max_delta_norm > 0.0
+        // 2. max_cumulative_delta_norm >= max_delta_norm
+        // 3. 0.0 < max_budget_ratio <= 1.0
+        // 4. max_forgetting_tolerance <= 1.0
+        // 5. delta_tolerance <= max_delta_norm
+        if max_delta_norm <= 0.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_delta_norm",
+            });
+        }
+        if max_cumulative_delta_norm < max_delta_norm {
+            return Err(GateError::InvalidThreshold {
+                field: "max_cumulative_delta_norm",
+            });
+        }
+        if max_budget_ratio <= 0.0 || max_budget_ratio > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_budget_ratio",
+            });
+        }
+        if max_forgetting_tolerance > 1.0 {
+            return Err(GateError::InvalidThreshold {
+                field: "max_forgetting_tolerance",
+            });
+        }
+        if delta_tolerance > max_delta_norm {
+            return Err(GateError::InvalidThreshold {
+                field: "delta_tolerance",
+            });
+        }
         if allowed_scopes.is_empty() {
             return Err(GateError::EmptyAllowedScopes);
         }

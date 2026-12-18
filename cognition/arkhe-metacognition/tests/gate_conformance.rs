@@ -227,7 +227,7 @@ fn mg6_policy_construction_rejects_empty_or_forbidden_scopes_and_invalid_thresho
         );
     }
 
-    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 0.0] {
         assert!(matches!(
             GatePolicy::new(
                 bad,
@@ -242,13 +242,110 @@ fn mg6_policy_construction_rejects_empty_or_forbidden_scopes_and_invalid_thresho
             })
         ));
     }
+
+    // Regras canônicas MG-6:
+    // 1. max_cumulative_delta_norm >= max_delta_norm
+    assert_eq!(
+        GatePolicy::new(
+            2.0,
+            0.8,
+            0.15,
+            1.5,
+            1e-6,
+            vec!["lifelong_projector.encoder".into()]
+        ),
+        Err(GateError::InvalidThreshold {
+            field: "max_cumulative_delta_norm"
+        })
+    );
+    // 2. 0.0 < max_budget_ratio <= 1.0
+    for bad_budget in [0.0, 1.01, f64::NAN] {
+        assert_eq!(
+            GatePolicy::new(
+                5.0,
+                bad_budget,
+                0.15,
+                10.0,
+                1e-6,
+                vec!["lifelong_projector.encoder".into()]
+            ),
+            Err(GateError::InvalidThreshold {
+                field: "max_budget_ratio"
+            })
+        );
+    }
+    // 3. max_forgetting_tolerance <= 1.0
+    assert_eq!(
+        GatePolicy::new(
+            5.0,
+            0.8,
+            1.01,
+            10.0,
+            1e-6,
+            vec!["lifelong_projector.encoder".into()]
+        ),
+        Err(GateError::InvalidThreshold {
+            field: "max_forgetting_tolerance"
+        })
+    );
+    // 4. delta_tolerance <= max_delta_norm
+    assert_eq!(
+        GatePolicy::new(
+            1.0,
+            0.8,
+            0.15,
+            10.0,
+            1.01,
+            vec!["lifelong_projector.encoder".into()]
+        ),
+        Err(GateError::InvalidThreshold {
+            field: "delta_tolerance"
+        })
+    );
+
+    // Fronteiras válidas MG-6 devem ser aceitas.
+    assert!(GatePolicy::new(
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        vec!["lifelong_projector.encoder".into()]
+    )
+    .is_ok());
+    assert!(GatePolicy::new(
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        vec!["lifelong_projector.encoder".into()]
+    )
+    .is_ok());
+
+    // Desserialização via RawGatePolicy bloqueia bypass de MG-6 e escopos inválidos.
+    for invalid_json in [
+        r#"{"max_delta_norm":0.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":2.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":0.0,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":1.2,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":1.5,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":1.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["lifelong_projector.encoder"],"delta_tolerance":2.0}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":[],"delta_tolerance":1e-6}"#,
+        r#"{"max_delta_norm":5.0,"max_budget_ratio":0.8,"max_forgetting_tolerance":0.15,"max_cumulative_delta_norm":10.0,"allowed_scopes":["gate.policy"],"delta_tolerance":1e-6}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GatePolicy>(invalid_json).is_err(),
+            "esperava rejeição na desserialização de GatePolicy para {invalid_json}"
+        );
+    }
 }
 
 #[test]
 fn mg1_through_mg7_end_to_end_stateful_enforcement() {
     let w0 = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
-        2.0,
+        1.5,
         1.0,
         0.1,
         1.5,
@@ -423,7 +520,7 @@ fn hardened_rust_core_invariants_shape_budget_forgetting_zero_delta_and_restore(
     // 2. Recomputed budget_ratio rejects falsified budget_ratio = 0.0
     let w0 = vec![0.0, 0.0, 0.0, 0.0];
     let policy = GatePolicy::new(
-        5.0,
+        1.0,
         0.5,
         0.15,
         1.0,

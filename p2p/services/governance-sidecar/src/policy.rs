@@ -1,34 +1,10 @@
 use arkhe_agi_lean_bridge::AuthorityStepDeltaBounds;
 use arkhe_ann_spec::{ConvergenceBounds, DEFAULT_MAX_GRAD_NORM_FP};
 use arkhe_core::hash_blake3;
+use arkhe_metacognition::GatePolicy;
+pub use arkhe_metacognition::{is_forbidden_scope, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_SCOPE_TOKENS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-pub const DEFAULT_ALLOWED_SCOPES: &[&str] = &[
-    "lifelong_projector.encoder",
-    "meta_controller.parameters",
-    "meta_controller.replay_capacity",
-];
-
-pub const FORBIDDEN_SCOPE_TOKENS: &[&str] = &[
-    "gate",
-    "policy",
-    "authority",
-    "ethics",
-    "ledger",
-    "metacognitive",
-    "self_model.limits",
-];
-
-pub fn is_forbidden_scope(scope: &str) -> bool {
-    let lowered = scope.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
-        return true;
-    }
-    FORBIDDEN_SCOPE_TOKENS
-        .iter()
-        .any(|token| lowered.contains(token))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyStepDeltaBounds {
@@ -185,27 +161,15 @@ impl AuthorityPolicyManifest {
         if self.step_delta_bounds.min_entropy_e6 > self.step_delta_bounds.max_entropy_e6 {
             return Err("step_delta_bounds inválido: min_entropy_e6 > max_entropy_e6".to_string());
         }
-        if !self.max_delta_norm.is_finite()
-            || self.max_delta_norm <= 0.0
-            || !self.max_budget_ratio.is_finite()
-            || self.max_budget_ratio <= 0.0
-            || !self.max_forgetting_tolerance.is_finite()
-            || self.max_forgetting_tolerance < 0.0
-            || !self.max_cumulative_delta_norm.is_finite()
-            || self.max_cumulative_delta_norm <= 0.0
-            || !self.delta_tolerance.is_finite()
-            || self.delta_tolerance < 0.0
-        {
-            return Err("Limiares numéricos inválidos no manifesto de política".to_string());
-        }
-        if self.allowed_scopes.is_empty() {
-            return Err("allowed_scopes não pode ser vazio".to_string());
-        }
-        for scope in &self.allowed_scopes {
-            if is_forbidden_scope(scope) {
-                return Err(format!("Escopo proibido no manifesto: '{scope}'"));
-            }
-        }
+        GatePolicy::new(
+            self.max_delta_norm,
+            self.max_budget_ratio,
+            self.max_forgetting_tolerance,
+            self.max_cumulative_delta_norm,
+            self.delta_tolerance,
+            self.allowed_scopes.clone(),
+        )
+        .map_err(|err| err.to_string())?;
         Ok(())
     }
 
