@@ -552,6 +552,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
 
 
 def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto():
+    from arkhe_runtime.embodiment import SimulatedBody
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
     from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
@@ -564,6 +565,7 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
 
     # 1. Normal step passes L4 gate + S3 && S7 ActionGate and advances step_index
     cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
     )
@@ -591,7 +593,10 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
     assert cycle.step_index == 1
 
     # 3. AGI invariant checker rejection also rolls back live state and halts actuation
-    cycle_agi = AgenticCognitiveCycle(agi_invariant_checker=lambda _res: False)
+    cycle_agi = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        agi_invariant_checker=lambda _res: False,
+    )
     agi_res = cycle_agi.step(telemetry)
     assert agi_res["halted"] is True
     assert agi_res["actuation_allowed"] is False
@@ -786,6 +791,7 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
 
 def test_check_containment_and_decide_block_on_prepared_rollback_lease():
     import numpy as np
+    from arkhe_runtime.embodiment import SimulatedBody
     from arkhe_runtime.metacognition.gate import check_containment
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
@@ -795,7 +801,7 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
         "active_connections": 150.0,
         "memory_usage": 45.0,
     }
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     # Run one valid step so _previous_latent is populated and curiosity.learn() would run
     ok_res = cycle.step(telemetry)
     assert ok_res["halted"] is False

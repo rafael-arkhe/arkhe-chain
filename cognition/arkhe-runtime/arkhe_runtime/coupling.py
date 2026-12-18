@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import l2_normalize
 
@@ -85,7 +86,7 @@ def measure_connection_actions(steps_per_anchor: int = 120, seed: int = 0) -> di
     counterfactuals on the baseline state.
     """
     rng = np.random.RandomState(seed)
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     past: list[np.ndarray] = []
     counts = {
         anchor: {

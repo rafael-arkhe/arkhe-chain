@@ -15,6 +15,7 @@ from arkhe_runtime.broker_service import (
     bind_service,
     probe,
 )
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 
@@ -26,7 +27,7 @@ class BrokerServiceTests(unittest.TestCase):
         log = logging.getLogger("arkhe.broker")
         log.setLevel(logging.INFO)
         log.addHandler(handler)
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         before = cycle.projector.W1.copy()
         service = bind_service(0, cycle=cycle)
         thread = threading.Thread(target=service.serve_forever, daemon=True)
@@ -88,7 +89,7 @@ class BrokerServiceTests(unittest.TestCase):
             log.removeHandler(handler)
 
     def test_advisory_goal_override_requires_valid_bearer_token(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         service = bind_service(0, cycle=cycle, goal_token="local-secret-token")
         thread = threading.Thread(target=service.serve_forever, daemon=True)
         thread.start()

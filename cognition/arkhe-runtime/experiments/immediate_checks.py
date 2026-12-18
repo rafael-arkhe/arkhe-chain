@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 from arkhe_runtime.coupling import _ANCHORS, _WARMUP, _telemetry
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.permutation_protocol import assign_donors
 from arkhe_runtime.transition import MOTOR_ACTIONS
@@ -55,7 +56,7 @@ def restore(projector, weights: dict) -> None:
 
 def critical_states(seed: int) -> tuple[AgenticCognitiveCycle, dict, list[tuple[dict, np.ndarray]]]:
     rng = np.random.RandomState(seed)
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     initial = snapshot(cycle.projector)
     past = 0
     rows: list[tuple[dict, np.ndarray]] = []
@@ -159,7 +160,7 @@ def save_head(cycle: AgenticCognitiveCycle) -> None:
 
 
 def load_head() -> AgenticCognitiveCycle:
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     data = np.load(CHECKPOINT)
     restore(cycle.projector, {name: data[name] for name in ENCODER})
     return cycle
@@ -181,7 +182,7 @@ def transition() -> None:
     print("=== TRANSITION ONE-STEP ===")
     print("target: next observed raw; horizon: 1; error: mean square over 4 channels")
     print("train seeds: 0-19; eval seeds: 20-29; features: current raw and chosen action")
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     train_x, train_a, train_y, train_actions = walk(TRAIN_SEEDS, cycle, train=True)
     save_head(cycle)
     eval_cycle = load_head()
@@ -209,7 +210,7 @@ def action_factor() -> None:
     """
     print("=== ACTION FACTOR, DIAGNOSTIC ===")
     print("target: next observed raw; train 0-19; eval 20-29; latent dim: 2")
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     train_x, train_a, train_y, train_actions = walk(TRAIN_SEEDS, cycle, train=True)
     save_head(cycle)
     held = load_head()
@@ -284,7 +285,7 @@ def target_factor() -> None:
     print("=== TRAINING TARGET, SAME FIT ===")
     print("rows: transition pairs; features: frozen 2D code; solver: least squares")
     print("score: next observed raw on seeds 20-29")
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     train_x, train_obs, train_body, train_actions = walk_targets(TRAIN_SEEDS, cycle, train=True)
     save_head(cycle)
     held = load_head()

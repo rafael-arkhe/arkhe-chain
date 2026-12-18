@@ -20,6 +20,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 LOG = logging.getLogger("arkhe.broker")
@@ -259,7 +260,7 @@ def bind_service(
 ) -> BrokerService:
     service = BrokerService(
         port,
-        cycle or AgenticCognitiveCycle(),
+        cycle or AgenticCognitiveCycle(body=SimulatedBody()),
         telemetry or DEFAULT_TELEMETRY,
         goal_token=goal_token,
     )

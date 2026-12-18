@@ -5,12 +5,13 @@ from __future__ import annotations
 import unittest
 
 from arkhe_runtime.coupling import measure_connection_actions
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
 
 class ConnectionCouplingTests(unittest.TestCase):
     def test_decide_matches_the_action_step_commits(self):
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         telemetry = {
             "cpu_usage": 35.0,
             "network_latency": 25.0,

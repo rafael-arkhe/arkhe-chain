@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.lifelong import measure_trunk_transfer
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
@@ -48,7 +49,7 @@ def _show(title: str, report: dict) -> None:
 
 
 def main() -> None:
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     print("=== CICLO COGNITIVO ===\n")
     _show("nominal", cycle.step(NOMINAL))
     _show(

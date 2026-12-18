@@ -6,7 +6,7 @@ import math
 import unittest
 from collections import deque
 
-from arkhe_runtime.embodiment import decode_obstacle_map, sensory_energy
+from arkhe_runtime.embodiment import SimulatedBody, decode_obstacle_map, sensory_energy
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.perception import (
     AsyncVisionTier,
@@ -74,7 +74,7 @@ class DualTierPerceptionRuntimeTests(unittest.TestCase):
         self.assertAlmostEqual(decoded.nearest_distance_m, 1.2, places=5)
         self.assertGreater(sensory_energy({"vision_snapshot": snapshot["vision"]}), 0.0)
 
-        cycle = AgenticCognitiveCycle()
+        cycle = AgenticCognitiveCycle(body=SimulatedBody())
         report = cycle.step(NOMINAL, perception_snapshot=snapshot)
         self.assertEqual(report["obstacle_count"], 2)
         self.assertGreater(report["sensory_energy"], 0.0)

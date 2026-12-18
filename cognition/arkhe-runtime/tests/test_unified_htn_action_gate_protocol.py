@@ -55,11 +55,44 @@ def _tx_hash(seed: int) -> str:
 
 def test_default_instantiation_succeeds_without_errors() -> None:
     planner = HierarchicalPlanner()
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(allow_simulation_fallback=True)
     report = cycle.step(NOMINAL)
     assert planner is not None
     assert report["halted"] is False
     assert report["plan"]["selected_action"] is not None
+
+
+def test_default_agentic_cycle_fails_closed_without_ethercat_bridge() -> None:
+    from pathlib import Path
+    from unittest import mock
+
+    import pytest
+    from arkhe_runtime import embodiment as emb_mod
+    from arkhe_runtime.embodiment import EtherCatTransportError
+
+    # 1. Sem biblioteca nativa libarkhe_python_bridge, o construtor padrão falha fechado
+    with mock.patch.object(emb_mod, "_discover_bridge_library", return_value=None):
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            AgenticCognitiveCycle()
+
+    # 2. Com biblioteca nativa presente mas daemon EtherCAT ausente, também falha fechado por padrão
+    with (
+        mock.patch.object(
+            emb_mod,
+            "_discover_bridge_library",
+            return_value=Path("/tmp/libarkhe_python_bridge_missing_daemon.so"),
+        ),
+        mock.patch.object(
+            emb_mod,
+            "_RustEtherCatBridge",
+            side_effect=EtherCatTransportError(
+                "daemon arkhe-ethercat-daemon inacessível no socket "
+                "'/run/arkhe-broker/ethercat-bridge.sock'"
+            ),
+        ),
+    ):
+        with pytest.raises(EtherCatTransportError):
+            AgenticCognitiveCycle()
 
 
 def test_default_body_fails_closed_when_simulation_fallback_disabled_and_socket_missing() -> None:

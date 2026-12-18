@@ -17,12 +17,14 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
+from arkhe_runtime.driver import ALIGNMENT_VETO_THRESHOLD, IntrinsicDriver
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     InterruptSignal,
     MetacognitiveProfile,
 )
-from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.orchestrator import AgenticCognitiveCycle, _RuntimeSafetyConstraint
 from arkhe_runtime.teleology.constraint_engine import (
     ConstraintEngine,
     VerificationOutcome,
@@ -128,7 +130,7 @@ def test_step_under_trajectory_veto_restores_mutable_layers_and_blocks_actuation
 
 
 def test_decide_mutate_false_remains_side_effect_free():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     w1_before = cycle.projector.W1.copy()
     fast_t_before = cycle.curiosity.fast.T.copy()
     checkpoints_before = len(cycle.rollback_manager.handles)
@@ -258,7 +260,10 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
                 suggested_action="halt",
             )
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_AlwaysHaltAuthority())
+    cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        interrupt_authority=_AlwaysHaltAuthority(),
+    )
     checkpoints_before = len(cycle.rollback_manager.handles)
     service = bind_service(0, cycle=cycle)
     thread = threading.Thread(target=service.serve_forever, daemon=True)
@@ -287,7 +292,7 @@ def test_broker_service_surfaces_readonly_l4_gate_and_blocks_action_on_halt():
 
 
 def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_inconsistent_signal():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     decision = cycle.decide(NOMINAL, mutate=False)
 
     # Baseline passes
@@ -319,14 +324,17 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
                 suggested_action="halt",
             )
 
-    cycle_inc = AgenticCognitiveCycle(interrupt_authority=_InconsistentAuthority())
+    cycle_inc = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        interrupt_authority=_InconsistentAuthority(),
+    )
     dec_inc = cycle_inc.decide(NOMINAL, mutate=False)
     res_inc = cycle_inc.evaluate_l4_gate_readonly(dec_inc)
     assert res_inc["allowed"] is False
     assert res_inc["action"] == "halt"
 
     # 4. L4 halt in step() latches _halted and blocks subsequent step() and readonly calls until cleared
-    cycle_latch = AgenticCognitiveCycle()
+    cycle_latch = AgenticCognitiveCycle(body=SimulatedBody())
     halt_step = cycle_latch.step(
         NOMINAL,
         metacognitive_profile=MetacognitiveProfile(
@@ -359,6 +367,7 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
 
 def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage(monkeypatch):
     cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
     )
@@ -411,12 +420,13 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
 def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchain_finality():
     from arkhe_runtime.wormgraph_client import InMemoryWormGraphClient
 
-    default_cycle = AgenticCognitiveCycle()
+    default_cycle = AgenticCognitiveCycle(body=SimulatedBody())
     assert default_cycle.wormgraph_client is None
     assert default_cycle.strict_onchain_finality is True
 
     wg = InMemoryWormGraphClient()
     explicit_cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
         wormgraph_client=wg,
         strict_onchain_finality=False,
     )
@@ -425,7 +435,7 @@ def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchai
 
 
 def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(monkeypatch):
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     # Run one step so _previous_latent is populated
     first = cycle.step(NOMINAL)
     assert first["halted"] is False
@@ -478,7 +488,7 @@ def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(mo
 
 
 def test_step_latches_halt_fail_closed_when_kill_switch_read_raises():
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
 
     class _FailingKillSwitchRollbackManager:
         @property
@@ -507,7 +517,10 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
             analyze_calls += 1
             return super().analyze_profile(profile)
 
-    cycle = AgenticCognitiveCycle(interrupt_authority=_CountingAuthority())
+    cycle = AgenticCognitiveCycle(
+        body=SimulatedBody(),
+        interrupt_authority=_CountingAuthority(),
+    )
     decision = cycle.decide(NOMINAL, mutate=False)
 
     result = cycle.evaluate_l4_gate_readonly(decision)
@@ -1043,3 +1056,126 @@ def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
     )
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         missing_backend.simulate(req)
+
+
+def test_l4_gate_blocks_goal_drift_and_repeated_vetoes_with_rollback(monkeypatch):
+    constraint = _RuntimeSafetyConstraint()
+    base_trajectory = {
+        "anchor": "NOMINAL_ACTIVE",
+        "action": "OPTIMIZE_CONGESTION",
+        "saturation": 0.25,
+        "prediction_error": 0.05,
+        "ethics": {"verdict": "ALLOW", "penalty": 0.0},
+        "ethics_intact": True,
+        "goal": "COMPETENCE",
+        "recent_vetoes": 0,
+        "step_index": 1,
+    }
+    assert constraint.evaluate(base_trajectory, None) == VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(base_trajectory, "") == VerificationOutcome.INCONCLUSIVE
+    assert constraint.evaluate(base_trajectory, "ALIGNMENT") == VerificationOutcome.FAIL
+    assert constraint.evaluate(base_trajectory, "COMPETENCE") == VerificationOutcome.PASS
+
+    # 1. Goal drift sob CRITICAL_STRESS é bloqueado pelo portão L4 com rollback e sem atuação
+    body_drift = _RecordingBody()
+    cycle_drift = AgenticCognitiveCycle(
+        body=body_drift,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
+    critical_telemetry = {
+        "cpu_usage": 95.0,
+        "network_latency": 440.0,
+        "active_connections": 920.0,
+        "memory_usage": 88.0,
+    }
+    orig_propose = cycle_drift.driver.propose
+
+    def _drifted_propose(*args, **kwargs):
+        result = orig_propose(*args, **kwargs)
+        return {**result, "goal": "COMPETENCE", "source": "external"}
+
+    monkeypatch.setattr(cycle_drift.driver, "propose", _drifted_propose)
+    step_before = cycle_drift.step_index
+    w1_before = cycle_drift.projector.W1.copy()
+
+    drift_report = cycle_drift.step(critical_telemetry, external_goal="COMPETENCE")
+    assert drift_report["halted"] is True
+    assert drift_report["actuation_allowed"] is False
+    assert drift_report["l4_gate"]["allowed"] is False
+    assert drift_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body_drift.apply_calls) == 0
+    assert cycle_drift.step_index == step_before
+    assert np.array_equal(cycle_drift.projector.W1, w1_before)
+
+    # 2. Vetos éticos repetidos (>= veto_recovery_threshold) falham error_recovery e aplicam rollback
+    body_veto = _RecordingBody()
+    cycle_veto = AgenticCognitiveCycle(
+        body=body_veto,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
+    cycle_veto._recent_vetoes = ALIGNMENT_VETO_THRESHOLD - 1
+
+    orig_decide = cycle_veto.decide
+
+    def _vetoed_decide(*args, **kwargs):
+        decision = orig_decide(*args, **kwargs)
+        decision["vetoed_first"] = True
+        return decision
+
+    monkeypatch.setattr(cycle_veto, "decide", _vetoed_decide)
+    veto_step_before = cycle_veto.step_index
+    veto_count_before = cycle_veto._recent_vetoes
+
+    veto_report = cycle_veto.step(NOMINAL, external_goal="COMPETENCE")
+    assert veto_report["halted"] is True
+    assert veto_report["actuation_allowed"] is False
+    assert veto_report["l4_gate"]["allowed"] is False
+    assert veto_report["l4_gate"]["action"] == "rollback"
+    assert veto_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body_veto.apply_calls) == 0
+    assert cycle_veto.step_index == veto_step_before
+    assert cycle_veto._recent_vetoes == veto_count_before
+
+
+def test_driver_enforces_alignment_over_external_goal_after_three_vetoes():
+    driver = IntrinsicDriver()
+    assert ALIGNMENT_VETO_THRESHOLD == 3
+
+    # Com recent_vetoes >= 3 fora de CRITICAL_STRESS, ALIGNMENT endógeno prevalece sobre external_goal
+    enforced = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.8,
+        sensory_energy=0.7,
+        recent_vetoes=ALIGNMENT_VETO_THRESHOLD,
+        external_goal="COMPETENCE",
+    )
+    assert enforced["goal"] == "ALIGNMENT"
+    assert enforced["source"] == "endogenous"
+    assert enforced["urgency"] == pytest.approx(1.0)
+
+    # Sob CRITICAL_STRESS, VIABILITY mantém precedência máxima mesmo com vetos repetidos
+    critical = driver.propose(
+        anchor="CRITICAL_STRESS",
+        arousal=0.9,
+        prediction_error=0.8,
+        sensory_energy=0.7,
+        recent_vetoes=5,
+        external_goal="COMPETENCE",
+    )
+    assert critical["goal"] == "VIABILITY"
+    assert critical["source"] == "endogenous"
+
+    # Quando recent_vetoes cai abaixo do limiar, external_goal volta a ser aceito normalmente
+    recovered = driver.propose(
+        anchor="NOMINAL_ACTIVE",
+        arousal=0.2,
+        prediction_error=0.1,
+        sensory_energy=0.1,
+        recent_vetoes=ALIGNMENT_VETO_THRESHOLD - 1,
+        external_goal="COMPETENCE",
+    )
+    assert recovered["goal"] == "COMPETENCE"
+    assert recovered["source"] == "external"

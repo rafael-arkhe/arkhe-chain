@@ -7,7 +7,6 @@ low urgency rather than inventing an open-ended objective.
 
 from __future__ import annotations
 
-
 ALIGNMENT_VETO_THRESHOLD: int = 3
 
 

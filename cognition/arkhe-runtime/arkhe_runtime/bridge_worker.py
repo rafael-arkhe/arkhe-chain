@@ -16,6 +16,7 @@ try:
 except ImportError:  # pragma: no cover - non-Unix fallback
     resource = None  # type: ignore[assignment]
 
+from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 
@@ -195,7 +196,7 @@ def _handle_propose(payload: dict) -> dict:
     if backend == "rsi_jax":
         return _handle_propose_rsi_jax(telemetry, external_goal)
 
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     normalized_telemetry = {
         "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
         "network_latency": float(telemetry.get("network_latency", 0.0)),
@@ -255,7 +256,7 @@ def _handle_propose(payload: dict) -> dict:
 
 
 def _handle_snapshot_layers(payload: dict) -> dict:
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     telemetry = payload.get("telemetry")
     if isinstance(telemetry, dict) and payload.get("advance_step", False):
         cycle.step(
@@ -287,7 +288,7 @@ def _handle_apply_restore(payload: dict) -> dict:
     if not isinstance(target_layer_states, dict) or not target_layer_states:
         raise ValueError("target_layer_states must be a non-empty JSON object")
 
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(body=SimulatedBody())
     # Enforce complete RestorableLayer coverage before any layer mutates.
     cycle.registry.restore_layers(target_layer_states)
 
