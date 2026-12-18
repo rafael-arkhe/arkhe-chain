@@ -507,18 +507,48 @@ contract AgiN1Stage0Test is Test {
     }
 
     function test_alias_version_rejected_by_registry_and_gate() public {
-        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, "latest"));
-        modelRegistry.registerModelVersion(MODEL_NAME, "latest", MODEL_IMPL);
+        string[16] memory aliases = [
+            "latest",
+            "current",
+            "stable",
+            "prod",
+            "production",
+            "default",
+            "canary",
+            "staging",
+            "head",
+            "main",
+            "LATEST",
+            "Prod",
+            "Production",
+            "CANARY",
+            "Staging",
+            "MAIN"
+        ];
 
-        AgiN1GateFacade.Proposal memory p = _validProposal(keccak256("prop-alias-latest"));
-        p.modelVersion = "latest";
+        assertTrue(modelRegistry.isAlias(""));
+        assertFalse(modelRegistry.isAlias("1.0.0-canary.1"));
+        assertFalse(modelRegistry.isAlias("2.0.0-staging"));
+        assertFalse(modelRegistry.isAlias("main-1.0.0"));
+
         AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
-        bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
 
-        AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
+        for (uint256 i = 0; i < aliases.length; i++) {
+            string memory aliasVersion = aliases[i];
+            assertTrue(modelRegistry.isAlias(aliasVersion));
 
-        assertFalse(decision.approved);
-        assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
-        assertEq(bytes(decision.receipt.modelVersion).length, 0);
+            vm.expectRevert(abi.encodeWithSelector(ModelRegistry.InvalidModelVersion.selector, aliasVersion));
+            modelRegistry.registerModelVersion(MODEL_NAME, aliasVersion, MODEL_IMPL);
+
+            AgiN1GateFacade.Proposal memory p = _validProposal(keccak256(abi.encode("prop-alias", aliasVersion)));
+            p.modelVersion = aliasVersion;
+            bytes memory sig = _signProposal(gate, SIGNER_PK, p, ctx);
+
+            AgiN1GateFacade.FacadeDecision memory decision = gate.evaluateProposalWithCompliance(p, ctx, sig);
+
+            assertFalse(decision.approved);
+            assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+            assertEq(bytes(decision.receipt.modelVersion).length, 0);
+        }
     }
 }

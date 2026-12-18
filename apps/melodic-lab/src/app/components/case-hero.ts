@@ -128,7 +128,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <span class="text-xs font-mono text-slate-400">{{ targetA().year }} · OBRA ORIGINAL</span>
                 }
               </div>
-              <h3 class="text-base font-bold text-white mt-1">{{ targetA().title }}</h3>
+              <h2 class="text-base font-bold text-white mt-1">{{ targetA().title }}</h2>
               <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">
@@ -186,7 +186,7 @@ import { PipelineService } from '../services/pipeline.service';
                   <span class="text-xs font-mono text-slate-400">{{ targetB().year }} · SUPOSTA INFRAÇÃO</span>
                 }
               </div>
-              <h3 class="text-base font-bold text-white mt-1">{{ targetB().title }}</h3>
+              <h2 class="text-base font-bold text-white mt-1">{{ targetB().title }}</h2>
               <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }}</p>
             </div>
             <div class="text-right text-[11px] text-slate-400 font-mono">

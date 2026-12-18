@@ -379,7 +379,7 @@ where
 {
     let e = &state.endpoint;
     let locale = resolve_locale(&headers);
-    let auth = crate::http_auth::authenticate_bearer_request(
+    let auth = crate::http_auth::authenticate_bearer_request_with_scope(
         &headers,
         &crate::http_auth::RuntimeAuthPolicy {
             static_token: &e.token,
@@ -388,6 +388,7 @@ where
             delegation_key: state.delegation_key.as_deref(),
         },
         locale,
+        "work:submit",
     )?;
 
     let target = digest(&report.target).ok_or_else(|| {

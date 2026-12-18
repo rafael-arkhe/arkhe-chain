@@ -316,7 +316,7 @@
         const now = Date.now();
         if (lastTsAnnounceAt === 0 || now - lastTsAnnounceAt >= TS_ANNOUNCE_INTERVAL_MS) {
           lastTsAnnounceAt = now;
-          $("ts").textContent = I18N.updatedPrefix + new Date(now).toLocaleTimeString();
+          $("ts").textContent = I18N.updatedPrefix + new Date(now).toLocaleTimeString("pt-BR");
         }
       } catch (e) {
         setHealthState(I18N.offline, "pill warn");

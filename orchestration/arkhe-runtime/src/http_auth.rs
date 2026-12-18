@@ -15,6 +15,16 @@ use subtle::ConstantTimeEq;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
+    pub scopes: Vec<String>,
+    pub issuer: String,
+    pub jti: String,
+}
+
+impl AuthenticatedActor {
+    /// Verifica se o ator possui exatamente o escopo exigido.
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        self.scopes.iter().any(|scope| scope == required_scope)
+    }
 }
 
 /// Política unificada de autenticação HTTP do `arkhe-runtime`.
@@ -88,18 +98,49 @@ pub fn authenticate_bearer_request(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
+            scopes,
+            issuer: claims.iss,
+            jti: claims.jti,
         });
     }
 
     if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
         return Ok(AuthenticatedActor {
             actor: policy.default_actor.to_owned(),
+            scopes: vec!["work:submit".into(), "evidence:read".into()],
+            issuer: "static-dev-token".into(),
+            jti: "static-dev".into(),
         });
     }
 
     Err(unauthorized())
+}
+
+/// Autentica uma requisição HTTP `Authorization: Bearer <token>` seguindo [`RuntimeAuthPolicy`]
+/// e exige que o ator possua `required_scope`, retornando `403 INSUFFICIENT_SCOPE` caso contrário.
+pub fn authenticate_bearer_request_with_scope(
+    headers: &HeaderMap,
+    policy: &RuntimeAuthPolicy<'_>,
+    locale: Locale,
+    required_scope: &str,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    let auth = authenticate_bearer_request(headers, policy, locale)?;
+    if !auth.has_scope(required_scope) {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+        .with_field(
+            "required_scope",
+            serde_json::Value::String(required_scope.to_string()),
+        ));
+    }
+    Ok(auth)
 }
 
 /// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
@@ -228,5 +269,27 @@ mod tests {
         let dev_auth = authenticate_bearer_request(&static_headers, &dev_policy, Locale::PtBr)
             .expect("static token must authenticate when dev mode is enabled");
         assert_eq!(dev_auth.actor, "dev-actor");
+        assert!(dev_auth.has_scope("work:submit"));
+        assert!(dev_auth.has_scope("evidence:read"));
+
+        // Scope enforcement rejects missing scope with 403 INSUFFICIENT_SCOPE
+        let scope_err = super::authenticate_bearer_request_with_scope(
+            &v1_headers,
+            &strict_policy,
+            Locale::PtBr,
+            "evidence:read",
+        )
+        .expect_err("work:submit token must be rejected for evidence:read");
+        assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
+
+        let scoped_auth = super::authenticate_bearer_request_with_scope(
+            &v1_headers,
+            &strict_policy,
+            Locale::PtBr,
+            "work:submit",
+        )
+        .expect("work:submit token must be accepted for work:submit");
+        assert_eq!(scoped_auth.actor, "tenant-unit-01");
     }
 }
