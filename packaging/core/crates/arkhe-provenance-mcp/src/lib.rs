@@ -21,8 +21,8 @@ pub use cloud::{
 };
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
-    LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy,
-    SyncPassReport,
+    AlertDispatcher, DeliveryOutcome, LoggingAlertNotifier, MeterSyncWorker, NoopAlertNotifier,
+    QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy, SyncPassReport,
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 

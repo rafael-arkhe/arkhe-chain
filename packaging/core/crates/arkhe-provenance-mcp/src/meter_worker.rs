@@ -14,6 +14,8 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -620,9 +622,37 @@ pub struct QuotaAlertNotification {
     pub triggered_at: DateTime<Utc>,
 }
 
-/// Sink for quota threshold notifications (logging/webhook/email in production, mock in tests).
+/// Sink for quota threshold notifications (in-memory hook for single-node/tests).
 pub trait AlertNotifier: Send + Sync {
     fn notify(&self, notification: &QuotaAlertNotification);
+}
+
+/// No-op notifier used when `QuotaAlertEvaluator` enqueues durable outbox rows
+/// for asynchronous delivery by [`AlertDeliveryWorker`].
+#[derive(Debug, Default)]
+pub struct NoopAlertNotifier;
+
+impl AlertNotifier for NoopAlertNotifier {
+    fn notify(&self, _notification: &QuotaAlertNotification) {}
+}
+
+/// Outcome of a single asynchronous quota alert delivery attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    /// Downstream receiver acknowledged the notification (e.g. HTTP 2xx).
+    Delivered,
+    /// Transient failure (e.g. HTTP 429/5xx, timeout, network error) that should be retried.
+    RetryableFailure { reason: String },
+    /// Non-retryable failure (e.g. HTTP 4xx, SSRF block, invalid destination) moved directly to `dead_letter`.
+    PermanentFailure { reason: String },
+}
+
+/// Asynchronous multi-channel dispatcher invoked by `AlertDeliveryWorker` for claimed outbox rows.
+pub trait AlertDispatcher: Send + Sync {
+    fn dispatch<'a>(
+        &'a self,
+        notification: &'a QuotaAlertNotification,
+    ) -> Pin<Box<dyn Future<Output = DeliveryOutcome> + Send + 'a>>;
 }
 
 /// Default notifier emitting structured audit log entries for quota alerts.
