@@ -76,7 +76,7 @@ contract VerifierContractTest is Test {
     }
 
     function test_pq_stark_adapter_contract_invariants() public {
-        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
+        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 96, address(0));
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
         inputs[1] = bytes32(uint256(44));
@@ -85,11 +85,11 @@ contract VerifierContractTest is Test {
         _assertRejectsEmptyInputs(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, hex"01");
         _assertRejectsMalformedEnvelope(adapter, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, inputs);
 
-        // Qualquer payload PQ-STARK malformado/forjado falha fechado com REJECTED_INVALID_PROOF.
+        // Sem verificador externo configurado, qualquer payload falha fechado com REJECTED_UNSUPPORTED_PROOF_SCHEME.
         (bool ok, bytes32 reason) = adapter.verifyProofEnvelope(
             ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, abi.encode(PQ_IMAGE_ID, bytes32(uint256(1))), inputs
         );
         assertFalse(ok);
-        assertEq(reason, ReasonCodes.REJECTED_INVALID_PROOF);
+        assertEq(reason, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 }

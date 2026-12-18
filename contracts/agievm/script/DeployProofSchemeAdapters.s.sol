@@ -8,8 +8,10 @@ import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 
 /// @title DeployProofSchemeAdapters
-/// @notice Script Foundry para implantar e registrar `Bls12381VerifierAdapter` e `PqStarkVerifierAdapter`
-///         com chaves de verificação imutáveis fixadas (fail-closed contra chaves zeradas ou inválidas).
+/// @notice Script Foundry para implantar e registrar `Bls12381VerifierAdapter` com chave de
+///         verificação imutável fixada e, somente quando houver verificador externo Winterfell
+///         auditado configurado (`externalVerifier != address(0)`), implantar e registrar
+///         `PqStarkVerifierAdapter` em modo fail-closed.
 contract DeployProofSchemeAdapters is Script {
     struct Bls12381VkConfig {
         bytes32 pinnedImageId;
@@ -23,17 +25,12 @@ contract DeployProofSchemeAdapters is Script {
     struct PqStarkConfig {
         address governance;
         bytes32 pinnedImageId;
-        uint32 traceLength;
-        uint32 blowupFactor;
-        uint8 minFriLayers;
-        uint8 minQueries;
+        uint32 minSecurityBits;
+        address externalVerifier;
     }
 
-    /// @notice Parâmetros canônicos PQ-STARK EVM (>= 96 bits de solidez conjecturada: 32 * (log2(16) - 1) = 96).
-    uint32 public constant DEFAULT_PQ_TRACE_LENGTH = 16;
-    uint32 public constant DEFAULT_PQ_BLOWUP_FACTOR = 16;
-    uint8 public constant DEFAULT_PQ_MIN_FRI_LAYERS = 4;
-    uint8 public constant DEFAULT_PQ_MIN_QUERIES = 32;
+    /// @notice Piso mínimo canônico de segurança conjecturada para o verificador externo Winterfell.
+    uint32 public constant DEFAULT_PQ_MIN_SECURITY_BITS = 96;
 
     function defaultPqStarkConfig(address governance, bytes32 pinnedImageId)
         external
@@ -43,10 +40,8 @@ contract DeployProofSchemeAdapters is Script {
         return PqStarkConfig({
             governance: governance,
             pinnedImageId: pinnedImageId,
-            traceLength: DEFAULT_PQ_TRACE_LENGTH,
-            blowupFactor: DEFAULT_PQ_BLOWUP_FACTOR,
-            minFriLayers: DEFAULT_PQ_MIN_FRI_LAYERS,
-            minQueries: DEFAULT_PQ_MIN_QUERIES
+            minSecurityBits: DEFAULT_PQ_MIN_SECURITY_BITS,
+            externalVerifier: address(0)
         });
     }
 
@@ -59,18 +54,18 @@ contract DeployProofSchemeAdapters is Script {
         blsAdapter = new Bls12381VerifierAdapter(
             blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
         );
-        pqAdapter = new PqStarkVerifierAdapter(
-            pqCfg.governance,
-            pqCfg.pinnedImageId,
-            pqCfg.traceLength,
-            pqCfg.blowupFactor,
-            pqCfg.minFriLayers,
-            pqCfg.minQueries
-        );
+
+        if (pqCfg.externalVerifier != address(0)) {
+            pqAdapter = new PqStarkVerifierAdapter(
+                pqCfg.governance, pqCfg.pinnedImageId, pqCfg.minSecurityBits, pqCfg.externalVerifier
+            );
+        }
 
         if (address(router) != address(0)) {
             router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
-            router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            if (address(pqAdapter) != address(0)) {
+                router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+            }
         }
 
         vm.stopBroadcast();
