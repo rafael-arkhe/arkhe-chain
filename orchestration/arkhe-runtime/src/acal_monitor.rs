@@ -10,7 +10,7 @@ use std::sync::Mutex;
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::TelemetryInput;
 use arkhe_cognition_bridge::{
-    AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc, CognitiveProposal,
+    AcalBridgeIngestReport, AcalSchemaError, AcalTauLabel, AcalTelemetryIpc, CognitiveProposal,
 };
 #[cfg(feature = "cognition-full")]
 use arkhe_core::work::WorkIntent;
@@ -54,11 +54,79 @@ pub struct AcalMonitorSnapshot {
     pub monitoring_authority: String,
 }
 
+impl AcalMonitorSnapshot {
+    /// Avalia em modo fail-closed se o snapshot ACAL satisfaz integridade de todos
+    /// os módulos ablatáveis e disciplina epistêmica `τ`.
+    pub fn validate_epistemic_health(&self) -> Result<(), String> {
+        let mut lesioned = Vec::new();
+        if !self.schema_active {
+            lesioned.push("attention_schema");
+        }
+        if !self.process_model_active {
+            lesioned.push("process_self_model");
+        }
+        if !self.broadcast_active {
+            lesioned.push("broadcast");
+        }
+        if !self.metacognition_active {
+            lesioned.push("metacognition");
+        }
+        if !lesioned.is_empty() {
+            return Err(format!(
+                "FAIL_CLOSED: módulos ACAL lesionados sem autorização explícita de experimento: {}",
+                lesioned.join(", ")
+            ));
+        }
+
+        if let Some(ref label) = self.last_tau_label {
+            let trimmed = label.trim();
+            let valid_label = matches!(
+                trimmed,
+                "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE"
+            );
+            if !valid_label {
+                return Err(format!(
+                    "FAIL_CLOSED: last_tau_label viola disciplina epistêmica τ: '{label}'"
+                ));
+            }
+            if trimmed == "CONFIRMADO" {
+                if let Some(ref report) = self.last_report {
+                    report
+                        .provenance
+                        .validate_tau(AcalTauLabel::Confirmado)
+                        .map_err(|err| {
+                            format!(
+                                "FAIL_CLOSED: last_tau_label CONFIRMADO incompatível com proveniência ACAL: {err}"
+                            )
+                        })?;
+                }
+            }
+        }
+
+        if let Some(ref report) = self.last_report {
+            if report.tau_status == AcalTauLabel::NaoEncontrado {
+                return Err(
+                    "FAIL_CLOSED: último relatório ACAL possui tau_status NÃO ENCONTRADO".into(),
+                );
+            }
+            report
+                .provenance
+                .validate_tau(report.tau_status)
+                .map_err(|err| {
+                    format!("FAIL_CLOSED: relatório ACAL viola disciplina epistêmica τ: {err}")
+                })?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Contrato observacional ablatável para o serviço de monitoramento ACAL.
 ///
 /// Expõe os quatro hooks explícitos de lesão (`lesion_metacognition`,
 /// `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`),
-/// ingestão fail-closed de envelopes `acal-ipc/v2` e leitura de snapshot.
+/// ingestão fail-closed de envelopes `acal-ipc/v2`, leitura de snapshot e
+/// verificação de saúde epistêmica (`is_epistemically_healthy`).
 pub trait AcalMonitor: Send + Sync {
     /// Valida e ingere telemetria ACAL (`acal-ipc/v2`) em modo fail-closed.
     /// Em caso de erro, nenhum estado interno pode ser mutado.
@@ -69,6 +137,12 @@ pub trait AcalMonitor: Send + Sync {
 
     /// Lê o snapshot observacional corrente do monitor ACAL.
     fn snapshot(&self) -> AcalMonitorSnapshot;
+
+    /// Verifica em modo fail-closed se nenhum módulo ablatável foi lesionado sem
+    /// autorização explícita de experimento e se a disciplina epistêmica `τ` é válida.
+    fn is_epistemically_healthy(&self) -> Result<(), String> {
+        self.snapshot().validate_epistemic_health()
+    }
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     fn lesion_metacognition(&self) -> bool;
@@ -302,6 +376,12 @@ impl AcalMonitorService {
         }
     }
 
+    /// Verifica em modo fail-closed a integridade dos módulos ablatáveis e a
+    /// disciplina epistêmica `τ` do snapshot corrente.
+    pub fn is_epistemically_healthy(&self) -> Result<(), String> {
+        self.snapshot().validate_epistemic_health()
+    }
+
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -373,6 +453,10 @@ impl AcalMonitor for AcalMonitorService {
 
     fn snapshot(&self) -> AcalMonitorSnapshot {
         AcalMonitorService::snapshot(self)
+    }
+
+    fn is_epistemically_healthy(&self) -> Result<(), String> {
+        AcalMonitorService::is_epistemically_healthy(self)
     }
 
     fn lesion_metacognition(&self) -> bool {
