@@ -1,5 +1,7 @@
 //! Conformance integration tests covering invariants CG-1 through CG-7.
 
+mod common;
+
 use arkhe_kernel::kill_switch_model::{
     allows_stabilizing_torque, decide_estop_transition, EStopEvent, EStopState,
     EStopTransitionOutcome, REJECTED_AUTHORITY_VIOLATION,
@@ -238,7 +240,7 @@ async fn cg3_ipc_disable_safety_from_arkhe_returns_authority_violation() {
 fn cg4_monotonic_watchdog_10ms_500ms_2s_escalation() {
     let clock = Arc::new(MockMonotonicClock::new(10_000_000_000));
     let (key, journal, _writer, dir) = spawn_test_audit_journal("cg4", 0x32);
-    let engine = SafetyPlaneEngine::new(
+    let engine = common::build_test_engine(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
             operator_uids: vec![0],
@@ -401,7 +403,17 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
     .await
     .expect("initial heartbeat");
     assert!(hb.ok);
-    assert_eq!(hb.safety_state, EStopState::Nominal);
+    if cfg!(feature = "sim-test-only") {
+        assert_eq!(hb.safety_state, EStopState::Nominal);
+    } else {
+        // Sem `sim-test-only`, o binário de produção usa `FailClosedFsoePlcBridge`:
+        // antes do primeiro tick de 10 ms o estado é `Nominal`; após o tick, falha fechado em `ActiveStop`.
+        assert!(
+            matches!(hb.safety_state, EStopState::Nominal | EStopState::ActiveStop),
+            "unexpected initial state without sim-test-only: {:?}",
+            hb.safety_state
+        );
+    }
     assert!(hb.clamps_active);
 
     // Send SIGKILL to the simulated Arkhe process.
