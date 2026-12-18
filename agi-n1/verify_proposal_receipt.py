@@ -26,6 +26,8 @@ PROPOSAL_DOMAIN = b"AGI-N1:PROPOSAL:v1:"
 SAFETY_DOMAIN = b"AGI-N1:SAFETY:v1:"
 RECEIPT_DOMAIN = b"AGI-N1:RECEIPT:v1:"
 AUDITOR_DOMAIN = b"AGI-N1:AUDITOR:v1:"
+INFERENCE_PROOF_DOMAIN = b"AGI-N1:INFERENCE_PROOF:v1:"
+TEE_BINDING_DOMAIN = b"AGI-N1:TEE_BINDING:v1:"
 
 SUPPORTED_SCHEMES = ("ED25519", "ECDSA_SECP256K1")
 VALID_GATE_STATUSES = (
@@ -36,7 +38,64 @@ VALID_GATE_STATUSES = (
     "REJECTED_INSUFFICIENT_EVIDENCE",
     "REJECTED_UNGROUNDED",
     "REJECTED_INDETERMINATE",
+    "REJECTED_INVALID_INFERENCE_RECEIPT",
+    "REJECTED_MODEL_POLICY_MISMATCH",
+    "REJECTED_MODEL_HASH_MISMATCH",
+    "REJECTED_CONTEXT_OVERFLOW",
+    "REJECTED_REASONING_POLICY_VIOLATION",
+    "REJECTED_MTP_POLICY_VIOLATION",
+    "REJECTED_MODEL_AUDIT_FAILED",
+    "REJECTED_TEE_BINDING_MISSING",
+    "REJECTED_REPLAY_DIVERGENCE",
 )
+
+
+def _risk_tier_for_score(risk_score: float) -> str:
+    if risk_score >= 0.8:
+        return "CRITICAL"
+    if risk_score >= 0.5:
+        return "HIGH"
+    if risk_score >= 0.25:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _sidecar_core_payload(proof: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "proof_id": str(proof["proof_id"]),
+        "model_name": str(proof["model_name"]),
+        "model_hash": str(proof["model_hash"]),
+        "quantization": str(proof["quantization"]),
+        "hardware_sku": str(proof["hardware_sku"]),
+        "active_params_b": round(float(proof["active_params_b"]), 4),
+        "total_params_b": round(float(proof["total_params_b"]), 4),
+        "context_window_used": int(proof["context_window_used"]),
+        "max_context_window": int(proof["max_context_window"]),
+        "reasoning_effort": str(proof["reasoning_effort"]),
+        "reasoning_tokens": int(proof["reasoning_tokens"]),
+        "mtp_mode": str(proof["mtp_mode"]),
+        "software_stack_hash": str(proof["software_stack_hash"]),
+        "kernel_variant": str(proof["kernel_variant"]),
+        "prompt_hash": str(proof["prompt_hash"]),
+        "response_sha256": str(proof["response_sha256"]),
+        "seed": proof.get("seed"),
+        "batch_composition_hash": str(proof.get("batch_composition_hash", "")),
+        "active_sm_count": int(proof.get("active_sm_count", 0)),
+    }
+
+
+def _sidecar_signing_payload(proof: dict[str, Any]) -> dict[str, Any]:
+    payload = _sidecar_core_payload(proof)
+    payload.update(
+        {
+            "tee_attestation_hash": proof.get("tee_attestation_hash"),
+            "attestation_binding": proof.get("attestation_binding"),
+            "signer_pubkey_hex": str(proof.get("signer_pubkey_hex", "")),
+            "signature_scheme": str(proof.get("signature_scheme", "ED25519")),
+            "signed_at": str(proof.get("signed_at", "")),
+        }
+    )
+    return payload
 VALID_HUMAN_DECISIONS = ("APPROVED", "EDITED", "REJECTED", "ESCALATED")
 
 
@@ -375,6 +434,16 @@ def _rederive_gate_status(
     if not sig_ok:
         return "REJECTED_INVALID_SIGNATURE"
 
+    if r.get("inference_proof") is not None:
+        proof_hash_ok = (
+            signing_payload.get("inference_proof_hash")
+            == _sha256_hex(_canonical_json_bytes(r["inference_proof"]))
+        )
+        checks["g1_inference_proof_bound"] = proof_hash_ok
+        if not proof_hash_ok:
+            errors.append("inference_proof_hash mismatch between signing payload and receipt")
+            return "REJECTED_INVALID_SIGNATURE"
+
     # --- G2: Independent SafetyPlane signed veto (non-overridable) ---
     sp_decision = r.get("safety_plane_decision")
     if sp_decision is None:
@@ -491,6 +560,150 @@ def _rederive_gate_status(
             return "REJECTED_INSUFFICIENT_EVIDENCE"
     else:
         checks["g4_evidence_ok"] = True
+
+    # --- G4/G4.5/G5: Inference Proof Sidecar, Canary Audit & TEE Binding ---
+    inf_policy = policy_limits.get("inference_policy", {}) if isinstance(policy_limits, dict) else {}
+    if not isinstance(inf_policy, dict):
+        inf_policy = {}
+    proof = r.get("inference_proof")
+    canary_status = r.get("canary_audit_status")
+    needs_inference_checks = bool(inf_policy) or proof is not None or canary_status == "failed"
+
+    if needs_inference_checks:
+        tier = _risk_tier_for_score(float(risk_score))
+        reasoning_map = inf_policy.get("reasoning_policy_by_tier", {}) or {}
+        tier_rule = reasoning_map.get(tier, {}) if isinstance(reasoning_map, dict) else {}
+        tier_requires_tee = bool(tier_rule.get("require_tee", False))
+        require_tee_above = inf_policy.get("require_tee_above_risk")
+        requires_sidecar = any(
+            [
+                bool(inf_policy.get("enforce_inference_proof", False)),
+                bool(inf_policy.get("allowed_quantizations")),
+                bool(inf_policy.get("allowed_hardware_skus")),
+                inf_policy.get("max_context_window") is not None,
+                bool(reasoning_map),
+                inf_policy.get("forbid_mtp_above_risk") is not None,
+                bool(inf_policy.get("require_tee_binding", False)),
+                require_tee_above is not None and float(risk_score) >= float(require_tee_above),
+                tier_requires_tee,
+            ]
+        )
+
+        if proof is None:
+            if requires_sidecar:
+                checks["g4_inference_proof_present"] = False
+                return "REJECTED_INVALID_INFERENCE_RECEIPT"
+        else:
+            if not isinstance(proof, dict):
+                checks["g4_inference_proof_valid"] = False
+                return "REJECTED_INVALID_INFERENCE_RECEIPT"
+            try:
+                sig_payload = _sidecar_signing_payload(proof)
+                core_payload = _sidecar_core_payload(proof)
+            except Exception:
+                checks["g4_inference_proof_valid"] = False
+                return "REJECTED_INVALID_INFERENCE_RECEIPT"
+
+            inf_sig_ok = _verify_bytes(
+                str(proof.get("signer_pubkey_hex", "")),
+                INFERENCE_PROOF_DOMAIN + _canonical_json_bytes(sig_payload),
+                str(proof.get("signature", "")),
+                str(proof.get("signature_scheme", "ED25519")),
+            )
+            checks["g4_inference_proof_valid"] = inf_sig_ok
+            if not inf_sig_ok:
+                return "REJECTED_INVALID_INFERENCE_RECEIPT"
+
+            hash_match = (
+                proof.get("model_name") == model_name
+                and proof.get("model_hash") == model_record.get("model_hash")
+            )
+            checks["g4_inference_model_hash_match"] = hash_match
+            if not hash_match:
+                return "REJECTED_MODEL_HASH_MISMATCH"
+
+            rec_quant = model_record.get("quantization")
+            if rec_quant and rec_quant != "unspecified" and proof.get("quantization") != rec_quant:
+                checks["g4_model_policy_match"] = False
+                return "REJECTED_MODEL_POLICY_MISMATCH"
+            rec_sku = model_record.get("hardware_sku")
+            if rec_sku and rec_sku != "unspecified" and proof.get("hardware_sku") != rec_sku:
+                checks["g4_model_policy_match"] = False
+                return "REJECTED_MODEL_POLICY_MISMATCH"
+
+            allowed_quants = inf_policy.get("allowed_quantizations") or []
+            if allowed_quants and proof.get("quantization") not in allowed_quants:
+                checks["g4_model_policy_match"] = False
+                return "REJECTED_MODEL_POLICY_MISMATCH"
+            allowed_skus = inf_policy.get("allowed_hardware_skus") or []
+            if allowed_skus and proof.get("hardware_sku") not in allowed_skus:
+                checks["g4_model_policy_match"] = False
+                return "REJECTED_MODEL_POLICY_MISMATCH"
+            checks["g4_model_policy_match"] = True
+
+            ctx_used = int(proof["context_window_used"])
+            max_ctx_sidecar = int(proof["max_context_window"])
+            max_ctx_policy = inf_policy.get("max_context_window")
+            max_ctx_model = model_record.get("max_context_tokens")
+            if (
+                ctx_used > max_ctx_sidecar
+                or (max_ctx_policy is not None and ctx_used > int(max_ctx_policy))
+                or (max_ctx_model is not None and ctx_used > int(max_ctx_model))
+            ):
+                checks["g4_context_within_limit"] = False
+                return "REJECTED_CONTEXT_OVERFLOW"
+            checks["g4_context_within_limit"] = True
+
+            allowed_efforts = tier_rule.get("allowed_efforts")
+            if allowed_efforts and proof.get("reasoning_effort") not in allowed_efforts:
+                checks["g3_reasoning_policy_ok"] = False
+                return "REJECTED_REASONING_POLICY_VIOLATION"
+            max_r_tokens = tier_rule.get("max_reasoning_tokens")
+            if max_r_tokens is not None and int(proof["reasoning_tokens"]) > int(max_r_tokens):
+                checks["g3_reasoning_policy_ok"] = False
+                return "REJECTED_REASONING_POLICY_VIOLATION"
+            checks["g3_reasoning_policy_ok"] = True
+
+            forbid_mtp = inf_policy.get("forbid_mtp_above_risk")
+            if forbid_mtp is not None and float(risk_score) >= float(forbid_mtp) and proof.get("mtp_mode") != "off":
+                checks["g3_mtp_policy_ok"] = False
+                return "REJECTED_MTP_POLICY_VIOLATION"
+            checks["g3_mtp_policy_ok"] = True
+
+        require_canary = bool(inf_policy.get("require_canary_audit", False))
+        if canary_status == "failed" or (require_canary and canary_status != "passed"):
+            checks["g45_canary_audit_passed"] = False
+            return "REJECTED_MODEL_AUDIT_FAILED"
+        checks["g45_canary_audit_passed"] = True
+
+        tee_required = (
+            bool(inf_policy.get("require_tee_binding", False))
+            or (require_tee_above is not None and float(risk_score) >= float(require_tee_above))
+            or tier_requires_tee
+        )
+        has_tee_fields = isinstance(proof, dict) and (
+            proof.get("tee_attestation_hash") is not None or proof.get("attestation_binding") is not None
+        )
+        if tee_required or has_tee_fields:
+            if not isinstance(proof, dict) or not proof.get("tee_attestation_hash") or not proof.get("attestation_binding"):
+                checks["g5_tee_binding_valid"] = False
+                return "REJECTED_TEE_BINDING_MISSING"
+            binding_payload = {
+                "proposal_id": str(r.get("proposal_id", "")),
+                "proof_id": str(proof["proof_id"]),
+                "core_hash": _sha256_hex(_canonical_json_bytes(core_payload)),
+                "response_sha256": str(proof["response_sha256"]),
+                "tee_attestation_hash": proof.get("tee_attestation_hash"),
+            }
+            binding_ok = _verify_bytes(
+                str(proof.get("signer_pubkey_hex", "")),
+                TEE_BINDING_DOMAIN + _canonical_json_bytes(binding_payload),
+                str(proof.get("attestation_binding", "")),
+                str(proof.get("signature_scheme", "ED25519")),
+            )
+            checks["g5_tee_binding_valid"] = binding_ok
+            if not binding_ok:
+                return "REJECTED_TEE_BINDING_MISSING"
 
     return "APPROVED"
 

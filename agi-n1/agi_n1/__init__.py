@@ -2,7 +2,30 @@
 
 from .action_gate import ActionGate
 from .copilot import CopilotModel, MockBackend, MockSOPRetriever
-from .crypto import AUDITOR_DOMAIN, KeyPair, generate_keypair
+from .crypto import (
+    AUDITOR_DOMAIN,
+    INFERENCE_PROOF_DOMAIN,
+    MANIFEST_DOMAIN,
+    TEE_BINDING_DOMAIN,
+    KeyPair,
+    generate_keypair,
+)
+from .human_boundary import (
+    ConsentScope,
+    HumanBoundary,
+    HumanBoundaryError,
+    HumanOperatorBoundary,
+    ImputationPoint,
+    ImputationRecord,
+    OperatorManifest,
+)
+from .inference_proof import (
+    InferenceProofSidecar,
+    ReplayVerdict,
+    bind_tee_attestation,
+    sign_inference_proof,
+    verify_replay_divergence,
+)
 from .metrics import CalibrationReport, CalibrationScenario, default_n1_scenarios, run_calibration_benchmark
 from .model_registry import ModelRecord, ModelRegistry, PromotionEvent
 from .orchestrator import AdaptiveOrchestrator, OrchestrationMode, OrchestrationOutcome, RegulatoryClock
@@ -29,14 +52,33 @@ from .schemas import (
     hash_operator_id,
 )
 from .server import N1AppState, create_http_server, parse_loopback_address
+from .tau import (
+    AuditEntry,
+    AuditLog,
+    Claim,
+    ClaimRegistry,
+    EvidenceRef,
+    InvalidTransitionError,
+    MissingSearchSourceError,
+    TauError,
+    TauLabel,
+    UngroundedConfirmationError,
+    UnlabeledClaimError,
+    audit_claim,
+)
 from .wormgraph_memory import EpisodicMatch, EpisodicTurn, EpisodicWormGraph
 
 __all__ = [
     "AUDITOR_DOMAIN",
     "ActionGate",
     "AdaptiveOrchestrator",
+    "AuditEntry",
+    "AuditLog",
     "CalibrationReport",
     "CalibrationScenario",
+    "Claim",
+    "ClaimRegistry",
+    "ConsentScope",
     "ContextFact",
     "ContextState",
     "CopilotModel",
@@ -45,16 +87,28 @@ __all__ = [
     "EpisodicTurn",
     "EpisodicWormGraph",
     "EvidenceItem",
+    "EvidenceRef",
     "GateDecision",
     "GateStatus",
+    "HumanBoundary",
+    "HumanBoundaryError",
     "HumanDecision",
+    "HumanOperatorBoundary",
     "HybridSOPRetriever",
+    "INFERENCE_PROOF_DOMAIN",
+    "ImputationPoint",
+    "ImputationRecord",
+    "InferenceProofSidecar",
+    "InvalidTransitionError",
     "KeyPair",
+    "MANIFEST_DOMAIN",
+    "MissingSearchSourceError",
     "MockBackend",
     "MockSOPRetriever",
     "ModelRecord",
     "ModelRegistry",
     "N1AppState",
+    "OperatorManifest",
     "OrchestrationMode",
     "OrchestrationOutcome",
     "PlanStep",
@@ -65,12 +119,20 @@ __all__ = [
     "Receipt",
     "ReceiptLog",
     "RegulatoryClock",
+    "ReplayVerdict",
     "RiskSignal",
     "SOPDocument",
     "SafetyDecision",
     "SafetyPlane",
     "SafetyPlaneStub",
+    "TEE_BINDING_DOMAIN",
+    "TauError",
+    "TauLabel",
     "ToolCall",
+    "UngroundedConfirmationError",
+    "UnlabeledClaimError",
+    "audit_claim",
+    "bind_tee_attestation",
     "calibrate_presentation",
     "create_http_server",
     "default_n1_scenarios",
@@ -80,4 +142,6 @@ __all__ = [
     "hash_operator_id",
     "parse_loopback_address",
     "run_calibration_benchmark",
+    "sign_inference_proof",
+    "verify_replay_divergence",
 ]

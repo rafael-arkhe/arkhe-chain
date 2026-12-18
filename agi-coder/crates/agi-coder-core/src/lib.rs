@@ -2,6 +2,8 @@
 pub mod cbor;
 pub mod evidence;
 pub mod hash;
+pub mod human;
+pub mod tau;
 pub mod types;
 pub mod wer;
 pub mod work_intent;
