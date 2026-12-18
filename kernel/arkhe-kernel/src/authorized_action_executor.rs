@@ -639,9 +639,18 @@ impl McuTransport for LoopbackMcuTransport {
         intent_digest: [u8; 32],
         request_mac: &[u8; 32],
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
         now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         self.check_link()?;
         let mut guard = self
             .state
@@ -649,9 +658,12 @@ impl McuTransport for LoopbackMcuTransport {
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
         self.sync_clock_locked(&mut guard, now_ns);
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-        let mut outcome = guard
+        let (mut outcome, admit_receipt) = guard
             .mcu
-            .execute_33dof_fast_cycle(
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                brake_state,
+                torque_samples,
+                sample_now_us,
                 session_id,
                 sequence,
                 intent_digest,
@@ -664,15 +676,25 @@ impl McuTransport for LoopbackMcuTransport {
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
             outcome.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok(Some((outcome, clamped_out)))
+        Ok(Some((outcome, clamped_out, admit_receipt)))
     }
 
     fn execute_actuation_cycle(
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    > {
         self.check_link()?;
         let mut guard = self
             .state
@@ -680,15 +702,22 @@ impl McuTransport for LoopbackMcuTransport {
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
         self.sync_clock_locked(&mut guard, now_ns);
         let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-        let mut outcome = guard
+        let (mut outcome, admit_receipt) = guard
             .mcu
-            .execute_33dof_cycle(Some(frame), requested, &mut clamped_out)
+            .verify_dual_channel_and_execute_33dof_cycle(
+                brake_state,
+                torque_samples,
+                sample_now_us,
+                Some(frame),
+                requested,
+                &mut clamped_out,
+            )
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
             outcome.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok((outcome, clamped_out))
+        Ok((outcome, clamped_out, admit_receipt))
     }
 }
 
@@ -708,6 +737,8 @@ pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     sequence: AtomicU64,
     dispatch_lock: Mutex<()>,
     session: RwLock<Option<ClientAuthSession>>,
+    dual_channel_telemetry: RwLock<Option<DualChannelTelemetrySnapshot>>,
+    last_admit_receipt: RwLock<Option<DualChannelAdmitReceipt>>,
     token_ttl_ms: u64,
 }
 
@@ -745,6 +776,11 @@ impl McuSafetyPlaneClient<LoopbackMcuTransport> {
             "boot fail-closed da MCU deve iniciar em DeEnergized antes do reset físico de bancada"
         );
         client.transport().physical_key_reset_estop();
+        let sample_now_us = 1_000;
+        let samples = std::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 0.0, 0, 0.0, 0, sample_now_us)
+        });
+        client.update_dual_channel_telemetry(BrakeState::Released, samples, sample_now_us);
         client
     }
 }
@@ -765,8 +801,43 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             sequence: AtomicU64::new(0),
             dispatch_lock: Mutex::new(()),
             session: RwLock::new(None),
+            dual_channel_telemetry: RwLock::new(None),
+            last_admit_receipt: RwLock::new(None),
             token_ttl_ms: token_ttl_ms.max(100),
         }
+    }
+
+    /// Atualiza o snapshot físico de canal duplo ADR-001 e o estado do freio SBC fornecidos pelo integrador.
+    pub fn set_dual_channel_telemetry(&self, snapshot: DualChannelTelemetrySnapshot) {
+        if let Ok(mut guard) = self.dual_channel_telemetry.write() {
+            *guard = Some(snapshot);
+        }
+    }
+
+    /// Conveniência para atualizar diretamente `(brake_state, torque_samples, sample_now_us)`.
+    pub fn update_dual_channel_telemetry(
+        &self,
+        brake_state: BrakeState,
+        torque_samples: [DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
+    ) {
+        self.set_dual_channel_telemetry(DualChannelTelemetrySnapshot {
+            brake_state,
+            torque_samples,
+            sample_now_us,
+        });
+    }
+
+    /// Remove o snapshot físico de canal duplo, forçando comportamento fail-closed até nova leitura.
+    pub fn clear_dual_channel_telemetry(&self) {
+        if let Ok(mut guard) = self.dual_channel_telemetry.write() {
+            *guard = None;
+        }
+    }
+
+    /// Retorna o último recibo criptográfico [`DualChannelAdmitReceipt`] emitido pela MCU via ADR-001.
+    pub fn last_dual_channel_admit_receipt(&self) -> Option<DualChannelAdmitReceipt> {
+        self.last_admit_receipt.read().ok().and_then(|g| *g)
     }
 
     fn ensure_authenticated_session(
@@ -986,13 +1057,23 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
             SafetyCommand::Actuate {
+                joint_index,
                 torque_nm,
                 velocity_radps,
                 position_rad,
             } => {
+                if (joint_index as usize) >= MCU_DOF_COUNT {
+                    return Err((
+                        BlockedCode::BlockedSafetyViolation,
+                        format!(
+                            "índice de junta fora dos limites de 33 DOF: {joint_index} (máximo {})",
+                            MCU_DOF_COUNT - 1
+                        ),
+                    ));
+                }
                 let proposal = ActionProposal {
-                    actuator_id: "control_channel".into(),
-                    joint_index: 0,
+                    actuator_id: format!("control_channel_joint_{joint_index}"),
+                    joint_index,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
                     context_id: Digest32([0x33u8; 32]),
@@ -1046,6 +1127,22 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             ));
         }
 
+        let telemetry = self
+            .dual_channel_telemetry
+            .read()
+            .map_err(|_| {
+                (
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "lock de telemetria física ADR-001 envenenado".into(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    BlockedCode::BlockedSafetyViolation,
+                    "amostras físicas de canal duplo ADR-001 ausentes no cliente MCU".into(),
+                )
+            })?;
+
         let intent_digest = proposal.proposal_hash.0;
         let mut requested = [JointActuationCommand::default(); MCU_DOF_COUNT];
         requested[joint_idx] = JointActuationCommand {
@@ -1055,7 +1152,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             position_rad: proposal.requested_position_rad,
         };
 
-        let (outcome, clamped_joints, used_session) = {
+        let (outcome, clamped_joints, admit_receipt, used_session) = {
             let _dispatch_guard = self.dispatch_lock.lock().map_err(|_| {
                 (
                     BlockedCode::BlockedDependencyUnavailable,
@@ -1063,8 +1160,11 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 )
             })?;
             let mut session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
-            let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
-                None;
+            let mut fast_result: Option<(
+                CycleOutcome,
+                [ClampedJointCommand; MCU_DOF_COUNT],
+                DualChannelAdmitReceipt,
+            )> = None;
 
             if let Some(active) = session_opt {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1080,6 +1180,9 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     intent_digest,
                     &req_mac,
                     &requested,
+                    telemetry.brake_state,
+                    &telemetry.torque_samples,
+                    telemetry.sample_now_us,
                     now_ns,
                 ) {
                     Ok(Some(res)) => fast_result = Some(res),
@@ -1107,6 +1210,9 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                                     intent_digest,
                                     &retry_mac,
                                     &requested,
+                                    telemetry.brake_state,
+                                    &telemetry.torque_samples,
+                                    telemetry.sample_now_us,
                                     now_ns,
                                 )
                                 .map_err(Self::map_transport_err)?;
@@ -1119,8 +1225,8 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
 
-            if let Some((outcome, clamped_joints)) = fast_result {
-                (outcome, clamped_joints, session_opt)
+            if let Some((outcome, clamped_joints, admit_receipt)) = fast_result {
+                (outcome, clamped_joints, admit_receipt, session_opt)
             } else {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let uptime_ms = self
@@ -1134,11 +1240,18 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     intent_digest,
                     proceed_token: Some(token),
                 };
-                let (outcome, clamped_joints) = self
+                let (outcome, clamped_joints, admit_receipt) = self
                     .transport
-                    .execute_actuation_cycle(&frame, &requested, now_ns)
+                    .execute_actuation_cycle(
+                        &frame,
+                        &requested,
+                        telemetry.brake_state,
+                        &telemetry.torque_samples,
+                        telemetry.sample_now_us,
+                        now_ns,
+                    )
                     .map_err(Self::map_transport_err)?;
-                (outcome, clamped_joints, None)
+                (outcome, clamped_joints, admit_receipt, None)
             }
         };
 
@@ -1165,6 +1278,10 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             ));
         }
 
+        if let Ok(mut guard) = self.last_admit_receipt.write() {
+            *guard = Some(admit_receipt);
+        }
+
         let clamped_joint = clamped_joints[joint_idx];
         let clamped = clamped_joint.torque_nm != proposal.requested_torque_nm
             || clamped_joint.velocity_radps != proposal.requested_velocity_radps
@@ -1184,6 +1301,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
             applied_position_rad: clamped_joint.position_rad,
             clamped,
             watchdog_stage: outcome.stage,
+            dual_channel_admit_receipt: Some(admit_receipt),
             payload: proposal.payload.clone(),
         })
     }
@@ -2007,6 +2125,7 @@ impl EmbeddedSafetyPlane {
         let elapsed_ms = elapsed_since_heartbeat_ms(now_ns, guard.last_heartbeat_ns);
         let decision = guard.plane.evaluate_command(
             SafetyCommand::Actuate {
+                joint_index: proposal.joint_index,
                 torque_nm: proposal.requested_torque_nm,
                 velocity_radps: proposal.requested_velocity_radps,
                 position_rad: proposal.requested_position_rad,
@@ -2045,6 +2164,7 @@ impl EmbeddedSafetyPlane {
                     applied_position_rad: position_rad,
                     clamped,
                     watchdog_stage: stage,
+                    dual_channel_admit_receipt: None,
                     payload: proposal.payload.clone(),
                 })
             }
@@ -3471,6 +3591,7 @@ impl<
                     clamped: safe_command.clamped,
                     watchdog_stage: safe_command.watchdog_stage,
                     safety_evaluated_before_token: true,
+                    dual_channel_admit_receipt: safe_command.dual_channel_admit_receipt,
                     actuator_response,
                 })
             }

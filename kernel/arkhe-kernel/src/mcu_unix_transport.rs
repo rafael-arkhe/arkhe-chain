@@ -942,6 +942,16 @@ fn wire_joints_from_array(
         .collect()
 }
 
+fn wire_torque_samples_from_array(
+    samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+) -> Vec<WireDualChannelTorqueSample> {
+    samples
+        .iter()
+        .copied()
+        .map(WireDualChannelTorqueSample::from)
+        .collect()
+}
+
 fn clamped_array_from_wire(
     clamped: Vec<WireClampedJoint>,
 ) -> Result<[ClampedJointCommand; MCU_DOF_COUNT], McuTransportError> {
@@ -1118,22 +1128,40 @@ impl McuTransport for UnixSocketMcuTransport {
         intent_digest: [u8; 32],
         request_mac: &[u8; 32],
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
         now_ns: i64,
-    ) -> Result<Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])>, McuTransportError>
-    {
+    ) -> Result<
+        Option<(
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        )>,
+        McuTransportError,
+    > {
         match self.rpc(&McuRpcRequest::ExecuteFastActuationCycle {
             session_id,
             seq,
             intent_digest,
             request_mac: *request_mac,
             requested: wire_joints_from_array(requested),
+            brake_state: WireBrakeState::from(brake_state),
+            torque_samples: wire_torque_samples_from_array(torque_samples),
+            sample_now_us,
             now_ns,
         })? {
-            McuRpcResponse::ActuationCycle { outcome, clamped } => {
+            McuRpcResponse::ActuationCycle {
+                outcome,
+                clamped,
+                admit_receipt,
+            } => {
                 let outcome =
                     CycleOutcome::try_from(outcome).map_err(McuTransportError::BusError)?;
                 let clamped = clamped_array_from_wire(clamped)?;
-                Ok(Some((outcome, clamped)))
+                let admit_receipt = DualChannelAdmitReceipt::try_from(admit_receipt)
+                    .map_err(McuTransportError::BusError)?;
+                Ok(Some((outcome, clamped, admit_receipt)))
             }
             McuRpcResponse::Err(err) => Err(err.into()),
             other => Err(McuTransportError::BusError(format!(
@@ -1146,18 +1174,37 @@ impl McuTransport for UnixSocketMcuTransport {
         &self,
         frame: &CanFdIntentFrame,
         requested: &[JointActuationCommand; MCU_DOF_COUNT],
+        brake_state: BrakeState,
+        torque_samples: &[DualChannelTorqueSample; MCU_DOF_COUNT],
+        sample_now_us: u64,
         now_ns: i64,
-    ) -> Result<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT]), McuTransportError> {
+    ) -> Result<
+        (
+            CycleOutcome,
+            [ClampedJointCommand; MCU_DOF_COUNT],
+            DualChannelAdmitReceipt,
+        ),
+        McuTransportError,
+    > {
         match self.rpc(&McuRpcRequest::ExecuteActuationCycle {
             frame: WireCanFdIntentFrame::from(frame),
             requested: wire_joints_from_array(requested),
+            brake_state: WireBrakeState::from(brake_state),
+            torque_samples: wire_torque_samples_from_array(torque_samples),
+            sample_now_us,
             now_ns,
         })? {
-            McuRpcResponse::ActuationCycle { outcome, clamped } => {
+            McuRpcResponse::ActuationCycle {
+                outcome,
+                clamped,
+                admit_receipt,
+            } => {
                 let outcome =
                     CycleOutcome::try_from(outcome).map_err(McuTransportError::BusError)?;
                 let clamped = clamped_array_from_wire(clamped)?;
-                Ok((outcome, clamped))
+                let admit_receipt = DualChannelAdmitReceipt::try_from(admit_receipt)
+                    .map_err(McuTransportError::BusError)?;
+                Ok((outcome, clamped, admit_receipt))
             }
             McuRpcResponse::Err(err) => Err(err.into()),
             other => Err(McuTransportError::BusError(format!(
@@ -1364,9 +1411,11 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
         McuRpcRequest::ExecuteActuationCycle {
             frame,
             requested,
+            brake_state,
+            torque_samples,
+            sample_now_us,
             now_ns,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let parsed = match CanFdIntentFrame::try_from(frame) {
                 Ok(p) => p,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
@@ -1375,13 +1424,26 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
             };
+            let samples_arr = match parse_wire_torque_samples(torque_samples) {
+                Ok(s) => s,
+                Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
+            };
+            sync_server_clock(mcu, last_now_ns, now_ns);
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-            match mcu.execute_33dof_cycle(Some(&parsed), &req_arr, &mut clamped_out) {
-                Ok(outcome) => {
+            match mcu.verify_dual_channel_and_execute_33dof_cycle(
+                BrakeState::from(brake_state),
+                &samples_arr,
+                sample_now_us,
+                Some(&parsed),
+                &req_arr,
+                &mut clamped_out,
+            ) {
+                Ok((outcome, admit_receipt)) => {
                     while mcu.drain_next_audit_frame().is_some() {}
                     McuRpcResponse::ActuationCycle {
                         outcome: WireCycleOutcome::from(outcome),
                         clamped: encode_wire_clamped(&clamped_out),
+                        admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
                     }
                 }
                 Err(err) => {
@@ -1396,15 +1458,25 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
             intent_digest,
             request_mac,
             requested,
+            brake_state,
+            torque_samples,
+            sample_now_us,
             now_ns,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let req_arr = match parse_wire_joints(requested) {
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
             };
+            let samples_arr = match parse_wire_torque_samples(torque_samples) {
+                Ok(s) => s,
+                Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
+            };
+            sync_server_clock(mcu, last_now_ns, now_ns);
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
-            match mcu.execute_33dof_fast_cycle(
+            match mcu.verify_dual_channel_and_execute_33dof_fast_cycle(
+                BrakeState::from(brake_state),
+                &samples_arr,
+                sample_now_us,
                 session_id,
                 seq,
                 intent_digest,
@@ -1412,14 +1484,41 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 &req_arr,
                 &mut clamped_out,
             ) {
-                Ok(outcome) => McuRpcResponse::ActuationCycle {
-                    outcome: WireCycleOutcome::from(outcome),
-                    clamped: encode_wire_clamped(&clamped_out),
-                },
-                Err(err) => McuRpcResponse::Err(err.into()),
+                Ok((outcome, admit_receipt)) => {
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    McuRpcResponse::ActuationCycle {
+                        outcome: WireCycleOutcome::from(outcome),
+                        clamped: encode_wire_clamped(&clamped_out),
+                        admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
+                    }
+                }
+                Err(err) => {
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    McuRpcResponse::Err(err.into())
+                }
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn parse_wire_torque_samples(
+    samples: Vec<WireDualChannelTorqueSample>,
+) -> Result<[DualChannelTorqueSample; MCU_DOF_COUNT], String> {
+    if samples.len() != MCU_DOF_COUNT {
+        return Err(format!(
+            "quantidade inválida de amostras ADR-001 no wire: esperado {MCU_DOF_COUNT}, obtido {}",
+            samples.len()
+        ));
+    }
+    let mut iter = samples.into_iter();
+    let arr = std::array::from_fn(|_| {
+        DualChannelTorqueSample::from(
+            iter.next()
+                .expect("tamanho das amostras ADR-001 já validado"),
+        )
+    });
+    Ok(arr)
 }
 
 #[cfg(unix)]

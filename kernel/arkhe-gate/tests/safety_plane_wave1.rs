@@ -36,6 +36,7 @@ fn cg3_safety_plane_rejects_disable_and_limit_modification_with_authority_violat
     // Clamps remain enforced after rejected authority escalation attempts.
     let clamped = plane.evaluate_command(
         SafetyCommand::Actuate {
+            joint_index: 0,
             torque_nm: 250.0,
             velocity_radps: 20.0,
             position_rad: 5.0,

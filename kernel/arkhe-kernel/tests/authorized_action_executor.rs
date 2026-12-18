@@ -35,11 +35,16 @@ mod cross_process_consumers {
     use arkhe_kernel::authorized_action_executor::{
         journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token,
         update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
-        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-        ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits,
-        SafetyPlaneClient, UnixSocketMcuServer,
+        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, BrakeState,
+        DualChannelTorqueSample, Ed25519AuthorizationStore, ExecutionDecision,
+        McuSafetyPlaneClient, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+        SafetyPlaneClient, UnixSocketMcuServer, DEFAULT_MAX_TORQUE_DIVERGENCE_NM,
+        MAX_SAMPLE_AGE_US,
     };
-    use arkhe_safety_mcu::DOF_COUNT as MCU_DOF_COUNT;
+    use arkhe_safety_mcu::{
+        HardwareEStopState, SafetyLayer, SafetyLayerDecision, DOF_COUNT as MCU_DOF_COUNT,
+        REJECTED_BRAKE_OR_ESTOP_BLOCKED, REJECTED_TOCTOU_STALE_SAMPLE, REJECTED_TORQUE_CROSS_CHECK,
+    };
     use arkhe_safety_transport::PeerUidPolicy;
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::os::unix::fs::PermissionsExt;
@@ -76,6 +81,12 @@ mod cross_process_consumers {
         limits[1] = SafetyLimits::new(35.0, 3.0, -1.0, 1.0);
         limits[32] = SafetyLimits::new(8.0, 1.5, -0.25, 0.25);
         limits
+    }
+
+    fn nominal_adr001_samples(sample_now_us: u64) -> [DualChannelTorqueSample; MCU_DOF_COUNT] {
+        std::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 2.5, 250, 2.6, 260, sample_now_us - 100)
+        })
     }
 
     fn current_uid_policy() -> PeerUidPolicy {
@@ -194,6 +205,9 @@ mod cross_process_consumers {
             5_000,
         )
         .expect("falha ao conectar cliente UDS ao processo MCU isolado");
+        let sample_now_us = 20_000;
+        let samples = nominal_adr001_samples(sample_now_us);
+        client.update_dual_channel_telemetry(BrakeState::Released, samples, sample_now_us);
 
         let expected_limits = test_joint_limits();
         let observed_limits = client
@@ -254,6 +268,11 @@ mod cross_process_consumers {
                         receipt.applied_torque_nm
                     );
                     assert!(receipt.clamped);
+                    let admit = receipt
+                        .dual_channel_admit_receipt
+                        .expect("recibo ADR-001 deve acompanhar toda atuação via UDS");
+                    assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+                    assert_eq!(admit.verified_joints, MCU_DOF_COUNT);
                 }
                 other => panic!("junta {joint_index} deveria ser aprovada com clamp: {other:?}"),
             }
@@ -293,6 +312,277 @@ mod cross_process_consumers {
         let _ = child.wait();
         let _ = std::fs::remove_file(&sock_path);
         cleanup_all(&db_path);
+    }
+
+    fn spawn_isolated_uds_mcu(
+        prefix: &str,
+        mcu_sk: &SigningKey,
+        gov_sk: &SigningKey,
+    ) -> (PathBuf, std::process::Child) {
+        let sock_path = temp_path(prefix, "sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
+        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
+
+        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
+        let child = Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
+                "--nocapture",
+            ])
+            .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+            .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
+            .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("falha ao iniciar processo MCU isolado");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock_path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timeout aguardando socket Unix 0o600 do processo MCU isolado"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        (sock_path, child)
+    }
+
+    /// Teste consumidor `CG-7` + `ADR-001`: valida que o transporte UDS exige verificação de canal
+    /// duplo e retorna `DualChannelAdmitReceipt` com `receipt_hash` determinístico, propaga
+    /// `joint_index` (`0..33`) em `evaluate_control_command`, rejeita requisições UDS incompletas
+    /// antes da MCU e falha fechado com desenergização do contator em TOCTOU, divergência de canal
+    /// duplo e freio engajado.
+    #[test]
+    fn cg7_cross_process_uds_mcu_enforces_adr001_dual_channel_and_joint_index() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let mcu_sk = SigningKey::from_bytes(&[0x39u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x49u8; 32]);
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+
+        // 1. Cenário nominal: receipt_hash determinístico, joint_index = 32 em evaluate_control_command,
+        //    rejeição de joint_index = 33 e rejeição de requisições UDS incompletas / < 33 amostras.
+        let (sock_nominal, mut child_nominal) =
+            spawn_isolated_uds_mcu("cg7-adr001-nom", &mcu_sk, &gov_sk);
+        let client = McuSafetyPlaneClient::connect_unix(
+            &sock_nominal,
+            Duration::from_secs(2),
+            current_uid_policy(),
+            Some(&gov_sk_hex),
+            None,
+            Some(&mcu_vk_hex),
+            None,
+            [0x79u8; 32],
+            5_000,
+        )
+        .expect("falha ao conectar cliente UDS nominal");
+
+        let sample_now_us = 50_000;
+        let samples = nominal_adr001_samples(sample_now_us);
+        client.update_dual_channel_telemetry(BrakeState::Released, samples, sample_now_us);
+
+        let expected_receipt = SafetyLayer::with_default_thresholds(test_joint_limits())
+            .verify_dual_channel(
+                BrakeState::Released,
+                HardwareEStopState::Released,
+                &samples,
+                sample_now_us,
+            )
+            .expect("recibo ADR-001 esperado");
+
+        // Propaga joint_index = 32 (limite 8.0 N·m) em evaluate_control_command sem joint_index: 0 fixo.
+        let decision_j32 = client
+            .evaluate_control_command(
+                SafetyCommand::Actuate {
+                    joint_index: 32,
+                    torque_nm: 45.0,
+                    velocity_radps: 1.0,
+                    position_rad: 0.1,
+                },
+                2_000,
+            )
+            .expect("atuação nominal da junta 32 via evaluate_control_command deve ser aprovada");
+        match decision_j32 {
+            SafetyDecision::Clamped { torque_nm, .. } => {
+                assert!(
+                    (torque_nm - 8.0).abs() < 1e-6,
+                    "junta 32 deve clampear em 8.0 N·m (e não 20.0 N·m da junta 0), obtido {torque_nm}"
+                );
+            }
+            other => panic!("esperado SafetyDecision::Clamped para junta 32, obtido {other:?}"),
+        }
+
+        let observed_receipt = client
+            .last_dual_channel_admit_receipt()
+            .expect("recibo DualChannelAdmitReceipt deve ser retornado via UDS");
+        assert_eq!(observed_receipt.decision, SafetyLayerDecision::Admit);
+        assert_eq!(observed_receipt.verified_joints, MCU_DOF_COUNT);
+        assert_eq!(
+            observed_receipt.receipt_hash, expected_receipt.receipt_hash,
+            "receipt_hash retornado via UDS deve corresponder ao hash determinístico da MCU"
+        );
+
+        // Rejeita joint_index >= 33 em evaluate_control_command.
+        let (code_oob, _) = client
+            .evaluate_control_command(
+                SafetyCommand::Actuate {
+                    joint_index: 33,
+                    torque_nm: 5.0,
+                    velocity_radps: 0.5,
+                    position_rad: 0.0,
+                },
+                3_000,
+            )
+            .expect_err("joint_index = 33 deve ser rejeitado fail-closed");
+        assert_eq!(code_oob, BlockedCode::BlockedSafetyViolation);
+
+        // Rejeita requisição UDS com desserialização incompleta (sem brake_state/torque_samples/sample_now_us)
+        // e requisição com menos de 33 amostras antes de acionar a MCU.
+        {
+            let mut raw_stream =
+                UnixStream::connect(&sock_nominal).expect("falha ao conectar socket UDS bruto");
+            raw_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(raw_stream.try_clone().unwrap());
+
+            // 1) Payload legado sem campos ADR-001 -> erro de desserialização.
+            let legacy_payload = r#"{"ExecuteActuationCycle":{"frame":{"kind":2,"sequence":99,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"proceed_token":null},"requested":[],"now_ns":4000}}"#;
+            writeln!(raw_stream, "{legacy_payload}").unwrap();
+            raw_stream.flush().unwrap();
+            let mut resp_line = String::new();
+            reader.read_line(&mut resp_line).unwrap();
+            assert!(
+                resp_line.contains("\"Err\"") && resp_line.contains("BusError"),
+                "requisição UDS sem campos ADR-001 deve ser rejeitada antes da MCU: {resp_line}"
+            );
+
+            // 2) Payload com apenas 1 amostra (< 33) -> rejeitado antes de acionar a MCU.
+            let short_samples_payload = format!(
+                r#"{{"ExecuteFastActuationCycle":{{"session_id":1,"seq":999,"intent_digest":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"request_mac":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"requested":{},"brake_state":"Released","torque_samples":[{{"joint_index":0,"topology":"Qdd","primary":{{"kind":"MotorCurrent","torque_nm":1.0,"raw_adc_counts":100,"valid":true}},"secondary":{{"kind":"JointStrainGauge","torque_nm":1.0,"raw_adc_counts":100,"valid":true}},"sampled_at_us":49900}}],"sample_now_us":50000,"now_ns":4000}}}}"#,
+                serde_json::to_string(
+                    &(0..MCU_DOF_COUNT)
+                        .map(|i| serde_json::json!({
+                            "joint_index": i,
+                            "torque_nm": 0.0,
+                            "velocity_radps": 0.0,
+                            "position_rad": 0.0
+                        }))
+                        .collect::<Vec<_>>()
+                )
+                .unwrap()
+            );
+            resp_line.clear();
+            writeln!(raw_stream, "{short_samples_payload}").unwrap();
+            raw_stream.flush().unwrap();
+            reader.read_line(&mut resp_line).unwrap();
+            assert!(
+                resp_line.contains("\"Err\"") && resp_line.contains("amostras ADR-001"),
+                "requisição UDS com menos de 33 amostras deve ser rejeitada antes da MCU: {resp_line}"
+            );
+        }
+
+        let _ = child_nominal.kill();
+        let _ = child_nominal.wait();
+        let _ = std::fs::remove_file(&sock_nominal);
+
+        // 2. Cenários fail-closed isolados: TOCTOU, divergência de canal duplo e freio engajado.
+        //    Cada violação deve retornar BlockedSafetyViolation com código ADR-001 específico e
+        //    desenergizar o contator da MCU (bloqueando qualquer atuação nominal subsequente).
+        type SampleMutator = fn(&mut [DualChannelTorqueSample; MCU_DOF_COUNT], u64);
+        let fault_cases: [(&str, BrakeState, SampleMutator, &str); 3] = [
+            (
+                "cg7-adr001-toctou",
+                BrakeState::Released,
+                |samples, now_us| {
+                    samples[5].sampled_at_us = now_us - MAX_SAMPLE_AGE_US - 10;
+                },
+                REJECTED_TOCTOU_STALE_SAMPLE,
+            ),
+            (
+                "cg7-adr001-div",
+                BrakeState::Released,
+                |samples, _now_us| {
+                    samples[11].secondary.torque_nm =
+                        samples[11].primary.torque_nm + DEFAULT_MAX_TORQUE_DIVERGENCE_NM + 1.0;
+                },
+                REJECTED_TORQUE_CROSS_CHECK,
+            ),
+            (
+                "cg7-adr001-brake",
+                BrakeState::Engaged,
+                |_samples, _now_us| {},
+                REJECTED_BRAKE_OR_ESTOP_BLOCKED,
+            ),
+        ];
+
+        for (prefix, brake_state, mutate_samples, expected_code) in fault_cases {
+            let (sock_fault, mut child_fault) = spawn_isolated_uds_mcu(prefix, &mcu_sk, &gov_sk);
+            let fault_client = McuSafetyPlaneClient::connect_unix(
+                &sock_fault,
+                Duration::from_secs(2),
+                current_uid_policy(),
+                Some(&gov_sk_hex),
+                None,
+                Some(&mcu_vk_hex),
+                None,
+                [0x7Au8; 32],
+                5_000,
+            )
+            .expect("falha ao conectar cliente UDS de falha ADR-001");
+
+            let mut bad_samples = nominal_adr001_samples(sample_now_us);
+            mutate_samples(&mut bad_samples, sample_now_us);
+            fault_client.update_dual_channel_telemetry(brake_state, bad_samples, sample_now_us);
+
+            let (blocked_code, reason) = fault_client
+                .evaluate_control_command(
+                    SafetyCommand::Actuate {
+                        joint_index: 32,
+                        torque_nm: 4.0,
+                        velocity_radps: 0.5,
+                        position_rad: 0.05,
+                    },
+                    2_000,
+                )
+                .expect_err("falha física ADR-001 deve ser rejeitada fail-closed via UDS");
+            assert_eq!(blocked_code, BlockedCode::BlockedSafetyViolation);
+            assert_eq!(
+                reason, expected_code,
+                "cenário {prefix}: esperado código {expected_code}, obtido {reason}"
+            );
+
+            // Mesmo restaurando amostras nominais, o contator da MCU foi desenergizado fail-closed
+            // e a atuação subsequente deve permanecer bloqueada.
+            let clean_samples = nominal_adr001_samples(sample_now_us);
+            fault_client.update_dual_channel_telemetry(
+                BrakeState::Released,
+                clean_samples,
+                sample_now_us,
+            );
+            let (post_code, _) = fault_client
+                .evaluate_control_command(
+                    SafetyCommand::Actuate {
+                        joint_index: 32,
+                        torque_nm: 4.0,
+                        velocity_radps: 0.5,
+                        position_rad: 0.05,
+                    },
+                    3_000,
+                )
+                .expect_err("contator desenergizado após violação ADR-001 deve bloquear atuação subsequente");
+            assert_eq!(post_code, BlockedCode::BlockedSafetyViolation);
+
+            let _ = child_fault.kill();
+            let _ = child_fault.wait();
+            let _ = std::fs::remove_file(&sock_fault);
+        }
     }
 
     /// Helper de processo filho supervisor que dispara o kill switch cross-process.
@@ -372,6 +662,12 @@ mod cross_process_consumers {
             5_000,
         )
         .expect("falha ao conectar cliente UDS");
+        let sample_now_us = 20_000;
+        client.update_dual_channel_telemetry(
+            BrakeState::Released,
+            nominal_adr001_samples(sample_now_us),
+            sample_now_us,
+        );
 
         let executor = AuthorizedActionExecutor::open_halted(
             &db_path,
