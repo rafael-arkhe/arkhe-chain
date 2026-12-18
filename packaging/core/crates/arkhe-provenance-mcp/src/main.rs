@@ -534,6 +534,14 @@ async fn main() -> anyhow::Result<()> {
             );
             let quota_alerts =
                 std::sync::Arc::new(arkhe_provenance_mcp::meter_worker::QuotaAlertStore::new());
+            let alert_email_relay_url = std::env::var("ARKHE_ALERT_EMAIL_RELAY_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let alert_webhook_signing_secret = std::env::var("ARKHE_ALERT_WEBHOOK_SIGNING_SECRET")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             let metrics = std::sync::Arc::new(arkhe_provenance_mcp::MetricsRegistry::default());
             let meter_worker = match (&stripe_billing, &stripe_client, &billing_ledger) {
                 (Some(cfg), Some(client), Some(ledger)) => {
@@ -600,12 +608,33 @@ async fn main() -> anyhow::Result<()> {
                             String::new(),
                         ),
                     };
+                    let local_dev_log_alerts = std::env::var("ARKHE_ALERT_NOTIFIER_MODE")
+                        .ok()
+                        .is_some_and(|v| {
+                            matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "log" | "local" | "local_dev"
+                            )
+                        });
+                    let alert_notifier: std::sync::Arc<dyn arkhe_provenance_mcp::AlertNotifier> =
+                        if local_dev_log_alerts {
+                            tracing::warn!(
+                                "ARKHE_ALERT_NOTIFIER_MODE=log active; using LoggingAlertNotifier (local development only)"
+                            );
+                            std::sync::Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier)
+                        } else {
+                            std::sync::Arc::new(
+                                arkhe_provenance_mcp::HttpWebhookAlertNotifier::new()
+                                    .with_signing_secret(alert_webhook_signing_secret.clone())
+                                    .with_email_relay_url(alert_email_relay_url.clone()),
+                            )
+                        };
                     let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
                         pool.clone(),
                         std::sync::Arc::clone(ledger),
                         plans,
                         std::sync::Arc::clone(&quota_alerts),
-                        std::sync::Arc::new(arkhe_provenance_mcp::LoggingAlertNotifier),
+                        alert_notifier,
                         std::sync::Arc::clone(&metrics),
                     );
                     tracing::info!(
@@ -715,6 +744,7 @@ async fn main() -> anyhow::Result<()> {
                         stripe_meter_id,
                         summary_cache,
                         quota_alerts,
+                        alert_email_relay_url,
                         billing_ledger,
                         enforce_billing_status,
                         api_keys,

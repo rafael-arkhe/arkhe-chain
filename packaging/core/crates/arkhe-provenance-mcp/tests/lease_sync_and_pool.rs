@@ -728,6 +728,10 @@ async fn pg_api_key_verify_benchmark_warm_cache_vs_cold_lookup() {
     );
 }
 
+/// Serialize tests that seed and evaluate `billing_quota_alerts` in the shared test database
+/// so PostgreSQL tenant discovery (`arkhe_list_quota_alert_tenants`) observes deterministic counts.
+static QUOTA_ALERT_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct RecordingAlertNotifier {
     notifications: Mutex<Vec<arkhe_provenance_mcp::meter_worker::QuotaAlertNotification>>,
 }
@@ -801,6 +805,7 @@ async fn seed_quota_alert_rules_rls(
 #[tokio::test]
 #[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
+    let _quota_db_guard = QUOTA_ALERT_DB_LOCK.lock().await;
     let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
@@ -1038,9 +1043,9 @@ async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
         (2 * n) as u64
     );
     assert!(
-        trigger_xacts <= (2 * n as i64) + 6,
-        "expected at most ~{} transactions (1 read + 1 batched write per tenant), got {trigger_xacts} (5*N would be {})",
-        2 * n,
+        trigger_xacts <= (2 * n as i64) + 7,
+        "expected at most ~{} transactions (1 discovery + 1 read + 1 batched write per tenant), got {trigger_xacts} (5*N would be {})",
+        2 * n + 1,
         5 * n
     );
 
@@ -1063,11 +1068,41 @@ async fn quota_alert_evaluator_uses_single_read_tx_per_tenant() {
     assert_eq!(idem_report.alerts_triggered, 0);
     assert_eq!(idem_report.alerts_skipped_idempotent, (2 * n) as u64);
     assert_eq!(notifier.count(), 2 * n);
+
+    for (i, tid) in tenant_ids.iter().enumerate() {
+        seed_quota_alert_rules_rls(
+            &idem_pool,
+            tid,
+            &[
+                billing_api::QuotaAlertRow {
+                    tenant_id: tid.clone(),
+                    threshold_percent: 80,
+                    enabled: false,
+                    channel: "email".into(),
+                    destination: format!("ops-{i}@example.com"),
+                    last_triggered_cycle: None,
+                    last_triggered_at: None,
+                },
+                billing_api::QuotaAlertRow {
+                    tenant_id: tid.clone(),
+                    threshold_percent: 90,
+                    enabled: false,
+                    channel: "webhook".into(),
+                    destination: format!("https://hooks.example.com/{i}"),
+                    last_triggered_cycle: None,
+                    last_triggered_at: None,
+                },
+            ],
+        )
+        .await;
+    }
+    idem_pool.close().await;
 }
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL with migrations 001..008 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
 async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
+    let _quota_db_guard = QUOTA_ALERT_DB_LOCK.lock().await;
     let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
@@ -1231,6 +1266,24 @@ async fn billing_loops_bound_db_concurrency_without_pool_starvation() {
     let eval_report = eval_task.await.unwrap();
     assert_eq!(hydrated_concurrent, n);
     assert_eq!(eval_report.tenants_checked, n as u64);
+
+    for (i, tid) in tenant_ids.iter().enumerate() {
+        seed_quota_alert_rules_rls(
+            &pool,
+            tid,
+            &[billing_api::QuotaAlertRow {
+                tenant_id: tid.clone(),
+                threshold_percent: 80,
+                enabled: false,
+                channel: "email".into(),
+                destination: format!("conc-{i}@example.com"),
+                last_triggered_cycle: None,
+                last_triggered_at: None,
+            }],
+        )
+        .await;
+    }
+    pool.close().await;
 }
 
 struct RevocationTestFixture {
@@ -1722,4 +1775,205 @@ async fn operator_global_revocation_persists_across_restart() {
             "expected TOKEN_REVOKED, got: {body}"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL with migrations 001..011 (set ARKHE_TEST_BILLING_DATABASE_URL)"]
+async fn quota_alert_evaluator_discovers_and_delivers_after_restart_from_postgres() {
+    let _quota_db_guard = QUOTA_ALERT_DB_LOCK.lock().await;
+    let url = std::env::var("ARKHE_TEST_BILLING_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("ARKHE_TEST_BILLING_DATABASE_URL or DATABASE_URL must be set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(url.trim())
+        .await
+        .expect("connect test pool");
+
+    let suffix = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let now = Utc::now();
+    let tid = format!("tenant-restart-alert-{suffix}");
+
+    // Start local HTTP webhook receiver capturing delivered alert JSON and signature headers.
+    type CapturedWebhook = (serde_json::Value, Option<String>, Option<String>);
+    #[derive(Clone, Default)]
+    struct WebhookCapture {
+        deliveries: Arc<Mutex<Vec<CapturedWebhook>>>,
+    }
+    let capture = WebhookCapture::default();
+    let hook_app = axum::Router::new()
+        .route(
+            "/quota-hook",
+            axum::routing::post(
+                |axum::extract::State(cap): axum::extract::State<WebhookCapture>,
+                 headers: axum::http::HeaderMap,
+                 body: axum::body::Bytes| async move {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).expect("valid JSON webhook payload");
+                    let sig = headers
+                        .get("x-arkhe-signature")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let key = headers
+                        .get("x-arkhe-idempotency-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    cap.deliveries.lock().unwrap().push((parsed, sig, key));
+                    axum::http::StatusCode::OK
+                },
+            ),
+        )
+        .with_state(capture.clone());
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local webhook receiver");
+    let hook_addr = hook_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app).await;
+    });
+    let hook_url = format!("http://{hook_addr}/quota-hook");
+
+    // Seed account, persisted 80% webhook alert rule, and 9/10 (90%) metered usage in PostgreSQL.
+    billing_api::pg_upsert_billing_account(
+        &pool,
+        &TenantBillingAccount {
+            tenant_id: tid.clone(),
+            stripe_customer_id: format!("cus_restart_{suffix}"),
+            stripe_subscription_id: Some(format!("sub_restart_{suffix}")),
+            plan_tier: "starter".into(),
+            status: "active".into(),
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("upsert billing account");
+
+    seed_quota_alert_rules_rls(
+        &pool,
+        &tid,
+        &[billing_api::QuotaAlertRow {
+            tenant_id: tid.clone(),
+            threshold_percent: 80,
+            enabled: true,
+            channel: "webhook".into(),
+            destination: hook_url.clone(),
+            last_triggered_cycle: None,
+            last_triggered_at: None,
+        }],
+    )
+    .await;
+
+    {
+        let mut tx = pool.begin().await.expect("begin meter seed tx");
+        sqlx::query(billing_api::SQL_SET_LOCAL_TENANT)
+            .bind(&tid)
+            .execute(&mut *tx)
+            .await
+            .expect("set local tenant for meter seed");
+        for idx in 0..2u64 {
+            let ev_key = format!("restart-alert-ev-{suffix}-{idx}");
+            sqlx::query(
+                "INSERT INTO billing_meter_events (
+                     tenant_id, seat, idempotency_key, receipt_id, overall, units, recorded_at, stripe_usage_record_id
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(&tid)
+            .bind("seat-restart")
+            .bind(&ev_key)
+            .bind(format!("{:064x}", 99_991u64 + idx))
+            .bind("PASS")
+            .bind(1i64)
+            .bind(now)
+            .bind(format!("mtr_restart_{suffix}_{idx}"))
+            .execute(&mut *tx)
+            .await
+            .expect("seed synced meter event");
+        }
+        tx.commit().await.expect("commit meter seed tx");
+    }
+
+    let mut plans =
+        arkhe_platform::commercial_plans("USD", String::new(), String::new(), String::new());
+    for plan in &mut plans {
+        if plan.plan_tier == "starter" {
+            plan.included_units = 2;
+        }
+    }
+
+    // Simulate a fresh pod restart: completely empty in-memory BillingLedger and QuotaAlertStore.
+    let empty_ledger = Arc::new(BillingLedger::new());
+    let empty_alerts = Arc::new(arkhe_provenance_mcp::QuotaAlertStore::new());
+    let metrics = Arc::new(MetricsRegistry::default());
+    let notifier = Arc::new(
+        arkhe_provenance_mcp::HttpWebhookAlertNotifier::new()
+            .with_signing_secret(Some("whsec_restart_test".to_string()))
+            .with_retry_policy(RetryPolicy {
+                max_attempts: 2,
+                base_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(20),
+            })
+            .with_allow_private_ips_for_tests(true),
+    );
+    let evaluator = arkhe_provenance_mcp::QuotaAlertEvaluator::new(
+        Some(pool.clone()),
+        empty_ledger,
+        plans,
+        empty_alerts,
+        notifier,
+        Arc::clone(&metrics),
+    );
+
+    let report = evaluator.evaluate_at(now).await;
+    assert!(
+        report.tenants_checked >= 1,
+        "restarted evaluator must discover tenant from PostgreSQL"
+    );
+    assert!(
+        report.alerts_triggered >= 1,
+        "restarted evaluator must trigger crossed 80% webhook alert"
+    );
+
+    let deliveries = capture.deliveries.lock().unwrap().clone();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "expected exactly 1 HTTP webhook delivery for {tid}"
+    );
+    let (payload, sig, key) = &deliveries[0];
+    assert_eq!(payload["tenant_id"], tid);
+    assert_eq!(payload["threshold_percent"], 80);
+    assert_eq!(payload["usage_percent"], 100);
+    assert_eq!(payload["channel"], "webhook");
+    assert!(
+        sig.as_deref()
+            .is_some_and(|s| s.starts_with("t=") && s.contains(",v1=")),
+        "expected signed webhook header, got: {sig:?}"
+    );
+    assert!(
+        key.as_deref().is_some_and(|k| k.contains(&tid)),
+        "expected idempotency key header, got: {key:?}"
+    );
+
+    // Second pass must be idempotent and deliver 0 additional webhooks.
+    let second = evaluator.evaluate_at(now).await;
+    assert_eq!(second.alerts_triggered, 0);
+    assert_eq!(capture.deliveries.lock().unwrap().len(), 1);
+
+    // Disable seeded alert rule (using UPDATE, as arkhe_cloud_billing_app has no DELETE grant)
+    // so subsequent DB tests in the same database do not discover this test's tenant.
+    seed_quota_alert_rules_rls(
+        &pool,
+        &tid,
+        &[billing_api::QuotaAlertRow {
+            tenant_id: tid.clone(),
+            threshold_percent: 80,
+            enabled: false,
+            channel: "webhook".into(),
+            destination: hook_url,
+            last_triggered_cycle: None,
+            last_triggered_at: None,
+        }],
+    )
+    .await;
+    pool.close().await;
 }

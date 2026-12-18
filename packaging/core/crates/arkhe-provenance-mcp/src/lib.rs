@@ -21,8 +21,8 @@ pub use cloud::{
 };
 pub use consumer::MeterEventConsumer;
 pub use meter_worker::{
-    AlertDeliveryError, AlertNotifier, LoggingAlertNotifier, MeterSyncWorker, QuotaAlertEvaluator,
-    QuotaAlertStore, RetryPolicy, SyncPassReport,
+    AlertDeliveryError, AlertNotifier, HttpWebhookAlertNotifier, LoggingAlertNotifier,
+    MeterSyncWorker, QuotaAlertEvaluator, QuotaAlertStore, RetryPolicy, SyncPassReport,
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
@@ -4629,6 +4629,7 @@ mod tests {
                 }),
                 stripe_checkout: Some(checkout_cfg),
                 stripe_client: Some(Arc::new(MockStripeClient)),
+                alert_email_relay_url: Some("https://relay.arkhe.example/alerts".into()),
                 metrics: Arc::new(MetricsRegistry::default()),
                 ..CloudState::default()
             },
@@ -5083,6 +5084,7 @@ mod tests {
                 }),
                 stripe_checkout: Some(checkout_cfg),
                 stripe_client: Some(Arc::new(MockStripeClient)),
+                alert_email_relay_url: Some("https://relay.arkhe.example/alerts".into()),
                 billing_ledger: Some(ledger),
                 metrics: Arc::new(MetricsRegistry::default()),
                 ..CloudState::default()

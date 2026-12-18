@@ -2831,14 +2831,7 @@ fn validate_alert_destination(channel: &str, destination: &str) -> Result<(), &'
             }
             Ok(())
         }
-        "webhook" => {
-            let parsed = reqwest::Url::parse(dest)
-                .map_err(|_| "valid http(s) URL destination is required for webhook alerts")?;
-            if !matches!(parsed.scheme(), "https" | "http") || !parsed.origin().is_tuple() {
-                return Err("webhook destination must use https or http with a valid host");
-            }
-            Ok(())
-        }
+        "webhook" => crate::meter_worker::validate_webhook_url_static(dest).map(|_| ()),
         _ => Err("unsupported alert channel; expected 'email' or 'webhook'"),
     }
 }
@@ -2957,6 +2950,15 @@ pub async fn billing_put_alerts_http(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": "channel must be 'email' or 'webhook'"})),
+            )
+                .into_response();
+        }
+        if channel == "email" && state.cloud.alert_email_relay_url.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "email alert channel is unavailable because no email relay is configured"
+                })),
             )
                 .into_response();
         }

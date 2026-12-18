@@ -82,6 +82,9 @@ pub struct CloudState {
     pub stripe_meter_id: Option<String>,
     pub summary_cache: Arc<crate::billing_api::StripeSummaryCache>,
     pub quota_alerts: Arc<crate::meter_worker::QuotaAlertStore>,
+    /// Optional HTTP relay URL for forwarding `email` quota alerts (`ARKHE_ALERT_EMAIL_RELAY_URL`).
+    /// When `None`, `PUT /v1/billing/alerts` fails closed for `channel = "email"`.
+    pub alert_email_relay_url: Option<String>,
     pub billing_ledger: Option<Arc<arkhe_platform::BillingLedger>>,
     /// When `true`, `/v1/verify` enforces `tenant_billing_accounts.status` (`active` or `trialing`)
     /// even when Stripe keys are not mounted locally (e.g., via `ARKHE_ENFORCE_BILLING_STATUS`).
@@ -121,6 +124,7 @@ pub struct MetricsRegistry {
     pub meter_sync_retries: AtomicU64,
     pub billing_rejected_inactive: AtomicU64,
     pub quota_alerts_triggered: AtomicU64,
+    pub quota_alerts_failed: AtomicU64,
     pub webhook_accepted: AtomicU64,
     pub webhook_rejected: AtomicU64,
     pub pg_obs_recorded: AtomicU64,
@@ -182,6 +186,7 @@ impl MetricsRegistry {
         let ms_retries = self.meter_sync_retries.load(Ordering::Relaxed);
         let bill_rej = self.billing_rejected_inactive.load(Ordering::Relaxed);
         let qa_trig = self.quota_alerts_triggered.load(Ordering::Relaxed);
+        let qa_fail = self.quota_alerts_failed.load(Ordering::Relaxed);
 
         let wh_ok = self.webhook_accepted.load(Ordering::Relaxed);
         let wh_rej = self.webhook_rejected.load(Ordering::Relaxed);
@@ -247,6 +252,9 @@ impl MetricsRegistry {
              # HELP arkhe_billing_quota_alerts_triggered_total Idempotent tenant quota threshold alerts triggered.\n\
              # TYPE arkhe_billing_quota_alerts_triggered_total counter\n\
              arkhe_billing_quota_alerts_triggered_total {qa_trig}\n\
+             # HELP arkhe_billing_quota_alerts_failed_total Tenant quota alert notifications that failed terminal delivery.\n\
+             # TYPE arkhe_billing_quota_alerts_failed_total counter\n\
+             arkhe_billing_quota_alerts_failed_total {qa_fail}\n\
              # HELP arkhe_stripe_webhooks_total Stripe billing webhook deliveries.\n\
              # TYPE arkhe_stripe_webhooks_total counter\n\
              arkhe_stripe_webhooks_total{{status=\"accepted\"}} {wh_ok}\n\
