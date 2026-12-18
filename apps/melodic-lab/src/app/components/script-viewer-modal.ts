@@ -10,7 +10,7 @@ import {
 } from '@angular/core';
 import { NativeDialogRef } from '../shared/accessible-dialog';
 import { MatIconModule } from '@angular/material/icon';
-import { ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
+import { ArkheLiveAnnouncerService, ArkheScrollRegionDirective } from '@arkhe/preflight-a11y';
 import { PipelineService } from '../services/pipeline.service';
 import { AsyncStatusState } from '../shared/async-state-primitives';
 
@@ -40,7 +40,7 @@ interface KeyFunctionChip {
           </div>
           <div>
             <div class="flex items-center space-x-2">
-              <h3 [id]="titleId" class="text-base font-bold text-white font-mono">arkhe_melodic_pipeline.py</h3>
+              <h2 [id]="titleId" class="text-base font-bold text-white font-mono">arkhe_melodic_pipeline.py</h2>
               <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
                 v11 · Motor Forense
               </span>
@@ -56,7 +56,7 @@ interface KeyFunctionChip {
             type="button"
             [disabled]="!scriptLoaded()"
             (click)="copyCode()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ copied() ? 'Copiado' : 'Copiar Script' }}</span>
@@ -89,6 +89,18 @@ interface KeyFunctionChip {
           >{{ fn.name }}()</button>
         }
       </div>
+
+      <!-- Screen reader DOM-inspectable status mirror (announcements delegated to ArkheLiveAnnouncerService) -->
+      <div role="status" aria-live="off" class="sr-only">{{ statusMessage() }}</div>
+
+      @if (copyError(); as copyErr) {
+        <div
+          role="alert"
+          class="mx-4 mt-3 rounded-xl border border-rose-500/30 bg-rose-950/20 px-4 py-2.5 text-xs font-mono text-rose-300"
+        >
+          {{ copyErr }}
+        </div>
+      }
 
       <!-- Code Block -->
       <div
@@ -141,6 +153,7 @@ interface KeyFunctionChip {
 export class ScriptViewerModal {
   readonly pipeline = inject(PipelineService);
   readonly dialogRef = inject(NativeDialogRef<void>);
+  private readonly liveAnnouncer = inject(ArkheLiveAnnouncerService);
   readonly titleId = SCRIPT_VIEWER_DIALOG_TITLE_ID;
   readonly copied = signal<boolean>(false);
   readonly statusMessage = signal<string>('');
@@ -216,12 +229,30 @@ export class ScriptViewerModal {
       `[data-line-number="${lineNumber}"]`,
     );
     lineEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+
+    const message = `Navegado para a função ${name} na linha ${lineNumber}.`;
+    this.statusMessage.set(message);
+    this.liveAnnouncer.announce(message, 'polite');
   }
 
-  copyCode(): void {
+  async copyCode(): Promise<void> {
     if (!this.scriptLoaded() || !this.pythonCode()) return;
-    navigator.clipboard?.writeText(this.pythonCode());
-    this.copied.set(true);
-    setTimeout(() => this.copied.set(false), 2000);
+    this.copyError.set(null);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API indisponível');
+      }
+      await navigator.clipboard.writeText(this.pythonCode());
+      this.copied.set(true);
+      const message = 'Script copiado para a área de transferência.';
+      this.statusMessage.set(message);
+      this.liveAnnouncer.announce(message, 'polite');
+      setTimeout(() => this.copied.set(false), 2000);
+    } catch {
+      this.copied.set(false);
+      const errorMessage = 'Não foi possível copiar o script para a área de transferência.';
+      this.copyError.set(errorMessage);
+      this.liveAnnouncer.announce(errorMessage, 'assertive');
+    }
   }
 }

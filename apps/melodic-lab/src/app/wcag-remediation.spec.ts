@@ -278,8 +278,7 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
 
     // Switch to Biblioteca de Casos tab and check inactive case preset cards
     appFixture.componentInstance.selectTab('cases');
-    appFixture.detectChanges();
-    await appFixture.whenStable();
+    await appFixture.componentInstance.pipeline.ensureAllPresetsLoaded();
     appFixture.detectChanges();
 
     const presetCards = Array.from(

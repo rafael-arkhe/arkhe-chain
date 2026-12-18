@@ -72,7 +72,7 @@ import { AccessibleSelect } from '../shared/accessible-form-controls';
           <button
             type="button"
             (click)="viewScript.emit()"
-            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-800 bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-mono transition"
+            class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-900/80 hover:bg-slate-800 text-slate-300 hover:text-white text-xs font-mono transition"
             title="Inspecionar código-fonte Python arkhe_melodic_pipeline.py"
           >
             <mat-icon class="text-sm text-amber-400" svgIcon="code"></mat-icon>
