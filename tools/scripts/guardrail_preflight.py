@@ -21,6 +21,16 @@ TOML_ERR_LINE_RE = re.compile(r"\(at line (\d+)")
 
 PREFLIGHT_STEPS: list[tuple[str, list[str]]] = [
     ("architecture", [sys.executable, "scripts/check_architecture.py"]),
+    (
+        "architecture-registry",
+        [
+            sys.executable,
+            "scripts/check_architecture_registry.py",
+            "--repo",
+            "rafael-arkhe/arkhe-chain",
+        ],
+    ),
+    ("release-gates", [sys.executable, "scripts/check_release_gates.py", "--check"]),
     ("telemetry-deps", [sys.executable, "scripts/check_telemetry_deps.py"]),
     ("ci-ignored-tests", [sys.executable, "scripts/check_ci_ignored_tests.py"]),
     ("repo-hygiene", [sys.executable, "tools/scripts/check_repo_hygiene.py"]),

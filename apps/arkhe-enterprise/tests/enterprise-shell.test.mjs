@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = resolve(root, '../..');
 
 test('Arkhe Enterprise uses a single @arkhe/ui light-mode topbar with no nested .ent-header or /cockpit', () => {
   const layout = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
@@ -128,7 +130,7 @@ test('Arkhe Enterprise EvidenceDialog restores trigger focus and Inspecionar but
 
   assert.match(
     dialogSection,
-    /document\.activeElement/,
+    /document\.activeElement\s+instanceof\s+HTMLElement/,
     'EvidenceDialog must capture document.activeElement before opening the modal',
   );
   assert.match(
@@ -138,13 +140,57 @@ test('Arkhe Enterprise EvidenceDialog restores trigger focus and Inspecionar but
   );
   assert.match(
     dialogSection,
-    /\.focus\(\)/,
-    'EvidenceDialog must restore focus to the triggering element on close/unmount',
+    /isConnected[\s\S]*?\.focus\(\)/,
+    'EvidenceDialog must restore focus to the triggering element on close/unmount when still connected',
   );
 
   assert.match(
     dashboard,
     /aria-label=\{`Inspecionar evidências de \$\{doc\.title\}`\}/,
     'Each Inspecionar button must expose a document-specific aria-label',
+  );
+});
+
+test('Vendored @arkhe/ui enterprise.css binds WCAG-compliant contrast tokens and fieldset reset', () => {
+  const tgzPath = join(repoRoot, 'vendor/arkhe-ui-0.1.0.tgz');
+  const enterpriseCss = execFileSync(
+    'tar',
+    ['-xOf', tgzPath, 'package/dist/styles/enterprise.css'],
+    { encoding: 'utf8' },
+  );
+
+  const choiceSmallMatch = enterpriseCss.match(/\.ent-choice small\s*\{([^}]*)\}/);
+  assert.ok(choiceSmallMatch, '.ent-choice small rule must exist in vendored enterprise.css');
+  assert.match(
+    choiceSmallMatch[1],
+    /color:\s*var\(--arkhe-on-surface-variant\)/,
+    '.ent-choice small must use var(--arkhe-on-surface-variant)',
+  );
+
+  const choiceMatch = enterpriseCss.match(/\.ent-choice\s*\{([^}]*)\}/);
+  assert.ok(choiceMatch, '.ent-choice rule must exist in vendored enterprise.css');
+  assert.match(
+    choiceMatch[1],
+    /border:\s*1px solid var\(--arkhe-input-border\)/,
+    '.ent-choice must bind border to var(--arkhe-input-border)',
+  );
+
+  const focusRowMatch = enterpriseCss.match(/\.ent-focus-row\s*\{([^}]*)\}/);
+  assert.ok(focusRowMatch, '.ent-focus-row rule must exist in vendored enterprise.css');
+  assert.match(
+    focusRowMatch[1],
+    /border:\s*1px solid var\(--arkhe-input-border\)/,
+    '.ent-focus-row must bind border to var(--arkhe-input-border)',
+  );
+
+  assert.match(
+    enterpriseCss,
+    /\.ent-fieldset\s*\{[^}]*border:\s*0/,
+    'vendored enterprise.css must define .ent-fieldset reset rules',
+  );
+  assert.match(
+    enterpriseCss,
+    /\.ent-fieldset\s*>\s*legend\s*\{/,
+    'vendored enterprise.css must define .ent-fieldset > legend styling',
   );
 });

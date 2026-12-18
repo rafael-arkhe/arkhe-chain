@@ -12,7 +12,7 @@ mock-fetcher = []
 [dependencies]
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
 arkhe-p2p.workspace = true
-arkhe-p2p-guard.workspace = true
+arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 futures = "0.3"
 libp2p-connection-limits = "0.6"
 libp2p-core = "0.43"

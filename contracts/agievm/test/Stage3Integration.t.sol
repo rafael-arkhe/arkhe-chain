@@ -15,7 +15,7 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
 
 interface Vm {
@@ -145,6 +145,7 @@ contract Stage3IntegrationTest {
     ModelRegistry private modelRegistry;
     MockChatModel private mockModel;
     ActionGate private gate;
+    SeamS7Stub private seamS7;
     MockSmartWallet private smartWallet;
 
     address private eoaSigner;
@@ -186,6 +187,8 @@ contract Stage3IntegrationTest {
         modelRegistry.setModel(MODEL_ID, address(mockModel));
 
         gate = new ActionGate(safetyPlane, router, modelRegistry, GATE_VERSION, POLICY_ID);
+        seamS7 = new SeamS7Stub();
+        gate.setSeamS7(seamS7);
         safetyPlane.setAuthorizedGate(address(gate));
     }
 
@@ -753,5 +756,82 @@ contract Stage3IntegrationTest {
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);
         _assertValidS3Receipt(res, PROPOSAL_HASH, MODEL_ID, 42, ReasonCodes.SCHEME_ED25519, vm.getRecordedLogs());
+    }
+
+    /// 8. Guardrail 1 (teste de consumidor Stage 3): bloqueia execução sem conjunção `S3 && S7`
+    ///    e faz curto-circuito para `G_FAIL` com `chat_calls = 0` em falhas de G0-G4 ou S7.
+    function test_seamS7_blocksExecutionWithoutConjunctionAndShortCircuitsToGFail() public {
+        ActionGate ungatedS7 = new ActionGate(safetyPlane, router, modelRegistry, GATE_VERSION, POLICY_ID);
+        safetyPlane.setAuthorizedGate(address(ungatedS7));
+
+        bytes32 digest = ungatedS7.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 7, PROMPT);
+        bytes memory sig = _signEcdsa(EOA_PK, digest);
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+
+        // Exatamente 1 chamada a IChatModel.chat no teste inteiro (0 em A, 0 em B, 0 em C, 1 em D).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        // A. Sem Seam S7 configurado: bloqueia com REJECTED_SEAM_S7_MISSING e estado terminal G_FAIL.
+        ActionGate.GateResult memory resMissing = ungatedS7.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!resMissing.approved);
+        assert(resMissing.reasonCode == ReasonCodes.REJECTED_SEAM_S7_MISSING);
+        assert(resMissing.reply.length == 0);
+        assert(resMissing.chatSeed == bytes32(0));
+        assert(ungatedS7.lastTerminalState() == ReasonCodes.G_FAIL);
+        assert(ungatedS7.proposalTerminalState(PROPOSAL_HASH) == ReasonCodes.G_FAIL);
+        assert(ungatedS7.proposalFailureCause(PROPOSAL_HASH) == ReasonCodes.REJECTED_SEAM_S7_MISSING);
+
+        // B. Seam S7 configurado mas falhando ou revertendo -> curto-circuito para G_FAIL com chat_calls = 0.
+        SeamS7Stub s7 = new SeamS7Stub();
+        s7.setShouldRevert(true);
+        ungatedS7.setSeamS7(s7);
+
+        ActionGate.GateResult memory resRevert = ungatedS7.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!resRevert.approved);
+        assert(resRevert.reasonCode == ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assert(resRevert.reply.length == 0);
+        assert(resRevert.chatSeed == bytes32(0));
+        assert(ungatedS7.lastTerminalState() == ReasonCodes.G_FAIL);
+
+        // C. Falha em G0-G4 (veto SafetyPlane) mesmo com S7 válido -> curto-circuito para G_FAIL com chat_calls = 0.
+        s7.setShouldRevert(false);
+        s7.setApproved(true);
+        safetyPlane.tripCircuitBreaker();
+
+        ActionGate.GateResult memory resCb = ungatedS7.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!resCb.approved);
+        assert(resCb.reasonCode == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+        assert(resCb.reply.length == 0);
+        assert(resCb.chatSeed == bytes32(0));
+        assert(ungatedS7.lastTerminalState() == ReasonCodes.G_FAIL);
+        assert(ungatedS7.proposalFailureCause(PROPOSAL_HASH) == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+
+        // D. Restaurado G0-G4 via quórum 2-de-3 do Warden Triumvirate + conjunção válida S3 && S7 -> E_EXEC com 1 chamada a chat().
+        address warden1 = address(0x2001);
+        address warden2 = address(0x2002);
+        address warden3 = address(0x2003);
+        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+        bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(disarmHash);
+        vm.prank(warden2);
+        safetyPlane.disarmCircuitBreaker();
+        ActionGate.GateResult memory resOk = ungatedS7.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(resOk.approved);
+        assert(resOk.reasonCode == ReasonCodes.APPROVED);
+        assert(ungatedS7.lastTerminalState() == ReasonCodes.APPROVED);
+        assert(ungatedS7.receiptSeamS7Digest(resOk.receiptHash) != bytes32(0));
     }
 }

@@ -11,6 +11,7 @@ import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISeamS6} from "./ISeamS6.sol";
+import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
@@ -95,6 +96,13 @@ contract ActionGate {
     event SeamS6Updated(address indexed previousSeamS6, address indexed newSeamS6);
     event SeamS6RequiredUpdated(bool required);
     event ExpectedConstitutionalRootUpdated(bytes32 indexed previousRoot, bytes32 indexed newRoot);
+    event SeamS7Updated(address indexed previousVerifier, address indexed newVerifier);
+    event SeamS7Verified(
+        bytes32 indexed receiptHash, bytes32 indexed proposalHash, bytes32 indexed modelId, bytes32 seamDigest
+    );
+    event GateShortCircuited(
+        bytes32 indexed terminalState, bytes32 indexed causeCode, bytes32 indexed proposalHash, bytes32 modelId
+    );
     event IdentityProofVerified(
         bytes32 indexed receiptHash, bytes32 indexed nullifier, bytes32 indexed issuerId, bytes32 merkleRoot
     );
@@ -178,6 +186,12 @@ contract ActionGate {
     ISeamS6 public seamS6;
     bool public seamS6Required;
     bytes32 public expectedConstitutionalRoot;
+    ISeamS7 public seamS7;
+    bytes32 public lastTerminalState;
+    bytes32 public lastFailureCause;
+    mapping(bytes32 => bytes32) public proposalTerminalState;
+    mapping(bytes32 => bytes32) public proposalFailureCause;
+    mapping(bytes32 => bytes32) public receiptSeamS7Digest;
 
     mapping(bytes32 => address) public verifiers;
     address public p256StylusVerifier;
@@ -333,6 +347,13 @@ contract ActionGate {
         bytes32 previous = expectedConstitutionalRoot;
         expectedConstitutionalRoot = root_;
         emit ExpectedConstitutionalRootUpdated(previous, root_);
+    }
+
+    /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido em conjunção `S3 && S7 -> E_EXEC`.
+    function setSeamS7(ISeamS7 verifier_) external onlyGovernance {
+        address previous = address(seamS7);
+        seamS7 = verifier_;
+        emit SeamS7Updated(previous, address(verifier_));
     }
 
     /// @notice Resolve o `AegisPolicyRegistry` vinculado diretamente ou exposto por `safetyPlane`.
@@ -617,7 +638,7 @@ contract ActionGate {
         if (enforceG0) {
             (bool g0Ok, bytes32 g0Reason) = _verifyIdentityG0(hasIdentity, identityProof, messageHash);
             if (!g0Ok) {
-                return _rejected(g0Reason);
+                return _shortCircuitGFail(g0Reason, req.proposalHash, req.modelId);
             }
         }
 
@@ -630,7 +651,7 @@ contract ActionGate {
             (s6Ok, s6Reason, s6ConstitutionalRoot, s6QuorumDigest) =
                 _evaluateSeamS6(req.proposalHash, req.modelId, signerKey);
             if (!s6Ok) {
-                return _rejected(s6Reason);
+                return _shortCircuitGFail(s6Reason, req.proposalHash, req.modelId);
             }
         }
 
@@ -638,7 +659,7 @@ contract ActionGate {
         {
             (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
             if (!allowed) {
-                return _rejected(safetyReason);
+                return _shortCircuitGFail(safetyReason, req.proposalHash, req.modelId);
             }
         }
 
@@ -647,7 +668,7 @@ contract ActionGate {
             (bool validSig, bytes32 verifyReason) =
                 _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
             if (!validSig) {
-                return _rejected(verifyReason);
+                return _shortCircuitGFail(verifyReason, req.proposalHash, req.modelId);
             }
         }
 
@@ -655,39 +676,39 @@ contract ActionGate {
         {
             (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
             if (!trustOk) {
-                return _rejected(trustReason);
+                return _shortCircuitGFail(trustReason, req.proposalHash, req.modelId);
             }
         }
 
         // 4. Verificação monotônica de nonce por signatário + esquema
         if (req.nonce <= lastNonce[signerKey]) {
-            return _rejected(ReasonCodes.REJECTED_REPLAY_NONCE);
+            return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash, req.modelId);
         }
 
         // 5. Validação de capacidades V2 (skill pin / ação tipada)
         if (isV2) {
             if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
-                return _rejected(ReasonCodes.REJECTED_POLICY_VIOLATION);
+                return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash, req.modelId);
             }
             if ((req.capabilityFlags & CAP_SKILL_PIN) != 0) {
                 (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
                 if (!skillAllowed) {
-                    return _rejected(skillReason);
+                    return _shortCircuitGFail(skillReason, req.proposalHash, req.modelId);
                 }
             }
             if ((req.capabilityFlags & CAP_TYPED_ACTION) != 0) {
                 (bool typedSkillValid, bytes32 typedSkillReason) =
                     _verifySkillPin(req.actionType, req.dappName, req.skillHash);
                 if (!typedSkillValid) {
-                    return _rejected(typedSkillReason);
+                    return _shortCircuitGFail(typedSkillReason, req.proposalHash, req.modelId);
                 }
             }
         }
 
-        // 6. Resolução do modelo via ModelRegistry e verificação de política/ciclo de vida do esquema de prova
+        // 6. Resolução do modelo via ModelRegistry (S3) e verificação de política/ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
-            return _rejected(ReasonCodes.REJECTED_UNKNOWN_MODEL);
+            return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash, req.modelId);
         }
 
         bool hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
@@ -696,33 +717,44 @@ contract ActionGate {
             (bool schemeOk, bytes32 schemeReason) =
                 _checkModelProofScheme(req.modelId, hasProofEnvelope || hasDualFactor);
             if (!schemeOk) {
-                return _rejected(schemeReason);
+                return _shortCircuitGFail(schemeReason, req.proposalHash, req.modelId);
             }
         }
 
         (bool hvOk, bytes32 hvReason, bytes32 proofDigest) =
             _verifyHighValueProof(req, messageHash, hasProofEnvelope, hasDualFactor);
         if (!hvOk) {
-            return _rejected(hvReason);
+            return _shortCircuitGFail(hvReason, req.proposalHash, req.modelId);
         }
 
-        // 6b. Consumo pós-autenticação do orçamento de ações no SafetyPlane
+        // 6b. Conjunção obrigatória `S3 && S7 -> E_EXEC` via `ISeamS7.verifySeamS7` (fail-closed -> `G_FAIL`)
+        (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
+            _verifySeamS7(req.proposalHash, req.modelId, messageHash, signerKey);
+        if (!s7Ok) {
+            return _shortCircuitGFail(s7Reason, req.proposalHash, req.modelId);
+        }
+
+        // 6c. Consumo pós-autenticação do orçamento de ações no SafetyPlane
         {
             (bool budgetAllowed, bytes32 budgetReason) =
                 safetyPlane.consumeActionBudget(req.proposalHash, req.modelId, signerKey);
             if (!budgetAllowed) {
-                return _rejected(budgetReason);
+                return _shortCircuitGFail(budgetReason, req.proposalHash, req.modelId);
             }
         }
 
-        // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes)
+        // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes) (`E_EXEC`)
         if (enforceG0) {
             (bool consumed, bytes32 consumeReason) = _consumeIdentityG0(identityProof, messageHash);
             if (!consumed) {
-                return _rejected(consumeReason);
+                return _shortCircuitGFail(consumeReason, req.proposalHash, req.modelId);
             }
         }
         lastNonce[signerKey] = req.nonce;
+        lastTerminalState = ReasonCodes.APPROVED;
+        lastFailureCause = bytes32(0);
+        proposalTerminalState[req.proposalHash] = ReasonCodes.APPROVED;
+        proposalFailureCause[req.proposalHash] = bytes32(0);
         IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
         // 8. Ancoragem do recibo (Stage 0 8-field ou V2 17-field com âncora Seam S6)
@@ -792,6 +824,8 @@ contract ActionGate {
                 receiptHash, identityProof.nullifier, identityProof.issuerId, identityProof.merkleRoot
             );
         }
+
+        receiptSeamS7Digest[receiptHash] = seamS7Digest;
 
         if (address(receiptAnchor) != address(0)) {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
@@ -1267,6 +1301,35 @@ contract ActionGate {
         } catch {
             return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
         }
+    }
+
+    function _verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        internal
+        view
+        returns (bool ok, bytes32 reasonCode, bytes32 seamDigest)
+    {
+        address verifierAddr = address(seamS7);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_SEAM_S7_MISSING, bytes32(0));
+        }
+        try seamS7.verifySeamS7(proposalHash, modelId, messageHash, signerKey) returns (
+            bool approved, bytes32 reason, bytes32 digest
+        ) {
+            if (!approved) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_SEAM_S7_FAILED : reason, bytes32(0));
+            }
+            return (true, ReasonCodes.APPROVED, digest);
+        } catch {
+            return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+        }
+    }
+
+    function _shortCircuitGFail(bytes32 causeCode, bytes32 proposalHash, bytes32) private returns (GateResult memory) {
+        lastTerminalState = ReasonCodes.G_FAIL;
+        lastFailureCause = causeCode;
+        proposalTerminalState[proposalHash] = ReasonCodes.G_FAIL;
+        proposalFailureCause[proposalHash] = causeCode;
+        return _rejected(causeCode);
     }
 
     function _rejected(bytes32 reasonCode) private pure returns (GateResult memory) {

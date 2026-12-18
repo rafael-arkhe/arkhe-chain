@@ -110,6 +110,11 @@ impl HttpRevocationFetcher {
         self.max_concurrency = max_concurrency.max(1);
         self
     }
+
+    /// Configura o limite máximo de downloads concorrentes de CRLs via CDP (mínimo 1).
+    pub fn with_max_concurrent_fetches(self, max_concurrent_fetches: usize) -> Self {
+        self.with_max_concurrency(max_concurrent_fetches)
+    }
 }
 
 #[async_trait]

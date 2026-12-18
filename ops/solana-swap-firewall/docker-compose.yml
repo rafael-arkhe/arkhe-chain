@@ -55,42 +55,16 @@ services:
     networks:
       - arkhe-firewall
 
-  tempo:
-    image: docker.io/grafana/tempo:2.7.2
-    container_name: arkhe-firewall-tempo
-    restart: unless-stopped
-    command: ["-config.file=/etc/tempo/tempo.yml"]
-    volumes:
-      - ../tempo/tempo.yml:/etc/tempo/tempo.yml:ro
-      - tempo-data:/var/tempo
-    ports:
-      - "127.0.0.1:3200:3200"
-    networks:
-      - arkhe-firewall
-
-  alertmanager:
-    image: docker.io/prom/alertmanager:v0.28.1
-    container_name: arkhe-firewall-alertmanager
-    restart: unless-stopped
-    command:
-      - "--config.file=/etc/alertmanager/alertmanager.yml"
-      - "--storage.path=/alertmanager"
-    volumes:
-      - ../prometheus/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
-    ports:
-      - "127.0.0.1:9093:9093"
-    networks:
-      - arkhe-firewall
-
   otel-collector:
     image: docker.io/otel/opentelemetry-collector-contrib:0.135.0
     container_name: arkhe-firewall-otel
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
     mem_limit: 320m
-    depends_on:
-      tempo:
-        condition: service_started
+    environment:
+      ARKHE_OTLP_TRACES_ENDPOINT: ${ARKHE_OTLP_TRACES_ENDPOINT:-tempo:4317}
+      ARKHE_OTLP_TRACES_TLS_INSECURE: ${ARKHE_OTLP_TRACES_TLS_INSECURE:-false}
+      ARKHE_OTLP_TRACES_CA_FILE: ${ARKHE_OTLP_TRACES_CA_FILE:-}
     volumes:
       - ../prometheus/otel-collector.yaml:/etc/otelcol/config.yaml:ro
     networks:
@@ -106,13 +80,12 @@ services:
     depends_on:
       otel-collector:
         condition: service_started
-      alertmanager:
-        condition: service_started
       solana-swap-gateway:
         condition: service_healthy
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../prometheus/slo-rules.yml:/etc/prometheus/slo-rules.yml:ro
+      - ../local:/etc/prometheus/targets:ro
       - ${PROMETHEUS_BEARER_TOKEN_FILE:-./secrets/gateway-bearer.token}:/etc/prometheus/gateway-bearer.token:ro
     ports:
       - "127.0.0.1:9090:9090"
@@ -139,7 +112,6 @@ services:
 
 volumes:
   solana_firewall_data:
-  tempo-data:
 
 networks:
   arkhe-firewall:

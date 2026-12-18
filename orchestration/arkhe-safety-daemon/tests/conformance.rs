@@ -301,7 +301,7 @@ fn cg5_cg6_active_stop_stabilization_and_p999_latency_benchmark() {
     let mut latencies_ms = Vec::with_capacity(1000);
     for run in 0..1000 {
         let peak_load = run % 2 == 1;
-        let bridge = arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
+        let bridge = arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(plc_key, 10_000);
         bridge.update_frame_with(true, |frame| {
             frame.sbc_brake = arkhe_safety_core::SbcBrakeState::Engaged;
             for j in &mut frame.joints {

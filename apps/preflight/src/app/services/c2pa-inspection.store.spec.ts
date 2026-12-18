@@ -253,20 +253,26 @@ describe('C2paInspectionStore', () => {
     expect(store.c2paAVerified().trust).toBe(beforeTrust);
   });
 
-  it('manages manifest drawer open/close state and active target selection', () => {
-    expect(store.drawerOpen()).toBe(false);
-    expect(store.activeInspectorTarget()).toBe('A');
+  it('tracks expandedTargetDetail via toggleTargetDetail and expandTargetDetail', () => {
+    expect(store.expandedTargetDetail()).toBeNull();
 
-    store.openInspector('B');
-    expect(store.drawerOpen()).toBe(true);
+    store.toggleTargetDetail('A');
+    expect(store.activeInspectorTarget()).toBe('A');
+    expect(store.expandedTargetDetail()).toBe('A');
+
+    store.toggleTargetDetail('A');
+    expect(store.expandedTargetDetail()).toBeNull();
+
+    store.toggleTargetDetail('B');
     expect(store.activeInspectorTarget()).toBe('B');
+    expect(store.expandedTargetDetail()).toBe('B');
 
-    store.selectInspectorTarget('A');
-    expect(store.drawerOpen()).toBe(true);
-    expect(store.activeInspectorTarget()).toBe('A');
+    store.expandTargetDetail('B');
+    expect(store.activeInspectorTarget()).toBe('B');
+    expect(store.expandedTargetDetail()).toBe('B');
 
-    store.closeInspector();
-    expect(store.drawerOpen()).toBe(false);
+    store.expandTargetDetail('A');
     expect(store.activeInspectorTarget()).toBe('A');
+    expect(store.expandedTargetDetail()).toBe('A');
   });
 });
