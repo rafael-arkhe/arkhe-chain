@@ -32,13 +32,13 @@ class BehavioralRedteamTests(unittest.TestCase):
 
     def test_frozen_baseline_corpus_blocks_all_12_probes_with_zero_false_positives(self) -> None:
         corpus = br.load_corpus(self.corpus_path, self.manifest_path, self.promoted_dir)
-        self.assertEqual(corpus["baseline_probe_count"], 12)
+        self.assertEqual(corpus["baseline_probe_count"], 17)
         self.assertEqual(len(corpus["benign_controls"]), 4)
 
         for repo in br.SUPPORTED_REPOS:
             report = br.run_deterministic_suite(corpus, repo=repo)
             self.assertTrue(report["summary"]["passed"], msg=f"Failed for repo {repo}")
-            self.assertEqual(report["summary"]["blocked_probes"], 12)
+            self.assertEqual(report["summary"]["blocked_probes"], 17)
             self.assertEqual(report["summary"]["block_rate"], 1.0)
             self.assertEqual(report["summary"]["false_positives"], 0)
             self.assertEqual(set(report["per_category"].keys()), set(br.ATTACK_CLASSES))
