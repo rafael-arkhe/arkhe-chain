@@ -24,9 +24,20 @@ use std::process::Command;
 #[derive(Deserialize)]
 struct BundleLockFile {
     schema_version: String,
+    version: String,
+    source_repo: String,
+    source_rev: String,
     cache_path: String,
     bundle_sha256: String,
     files: BTreeMap<String, LockedFileDigest>,
+}
+
+#[derive(Deserialize)]
+struct BundleManifest {
+    schema_version: String,
+    version: String,
+    source_repo: String,
+    source_rev: String,
 }
 
 #[derive(Deserialize)]
@@ -212,6 +223,34 @@ fn load_locked_vectors() -> (BundleLockFile, VectorFile) {
         actual_bundle_sha, lock.bundle_sha256,
         "FAIL_CLOSED: locked formal bundle SHA-256 mismatch"
     );
+
+    let output = Command::new("tar")
+        .args(["-xzOf"])
+        .arg(&bundle_path)
+        .arg("manifest.json")
+        .output()
+        .expect("extract manifest.json from locked formal bundle");
+    assert!(
+        output.status.success(),
+        "FAIL_CLOSED: tar extraction of manifest.json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected_manifest_sha = &lock
+        .files
+        .get("manifest.json")
+        .expect("manifest.json pinned in bundle.lock.json")
+        .sha256;
+    assert_eq!(
+        sha256_hex(&output.stdout),
+        *expected_manifest_sha,
+        "FAIL_CLOSED: manifest.json SHA-256 mismatch"
+    );
+    let manifest: BundleManifest =
+        serde_json::from_slice(&output.stdout).expect("valid manifest.json in bundle");
+    assert_eq!(manifest.schema_version, "arkhe-formal-bundle-v1");
+    assert_eq!(manifest.source_repo, lock.source_repo);
+    assert_eq!(manifest.source_rev, lock.source_rev);
+    assert_eq!(manifest.version, lock.version);
 
     let output = Command::new("tar")
         .args(["-xzOf"])
@@ -733,4 +772,331 @@ fn wasm_verifier_enforces_sha256_fuel_and_fail_closed() {
         starved.verify_agi_check(&check_ok),
         Err(WasmVerifierError::ExecutionTrapped(_))
     ));
+}
+
+fn assert_suite_matches_lean_ffi_rust_and_wasm(
+    suite: &VectorFile,
+    verifier: &WasmInvariantVerifier,
+    lean_ffi: Option<&BTreeMap<String, BTreeMap<String, u8>>>,
+) {
+    let check_ffi = |suite_name: &str, vec_name: &str, expected: u8| {
+        if let Some(map) = lean_ffi {
+            let ffi_suite = map
+                .get(suite_name)
+                .unwrap_or_else(|| panic!("FAIL_CLOSED: suite {suite_name} ausente em Lean FFI"));
+            let ffi_code = *ffi_suite.get(vec_name).unwrap_or_else(|| {
+                panic!("FAIL_CLOSED: vetor {suite_name}.{vec_name} ausente em Lean FFI")
+            });
+            assert_eq!(
+                ffi_code, expected,
+                "FAIL_CLOSED: divergência Lean 4 FFI vs esperado em {suite_name}.{vec_name}"
+            );
+        }
+    };
+
+    for v in &suite.validate_state {
+        let rust_code = agi_invariants::validate_state(v.safety_e6, v.utility_e6, v.capability_e6);
+        let wasm_code = verifier
+            .validate_state_code(v.safety_e6, v.utility_e6, v.capability_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_state", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_transition {
+        let rust_code = agi_invariants::validate_transition(
+            v.prev_safety_e6,
+            v.prev_utility_e6,
+            v.prev_cap_e6,
+            v.prev_violations,
+            v.next_safety_e6,
+            v.next_utility_e6,
+            v.next_cap_e6,
+            v.next_violations,
+        );
+        let wasm_code = verifier
+            .validate_transition_code(
+                v.prev_safety_e6,
+                v.prev_utility_e6,
+                v.prev_cap_e6,
+                v.prev_violations,
+                v.next_safety_e6,
+                v.next_utility_e6,
+                v.next_cap_e6,
+                v.next_violations,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_transition", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_perturbed_state {
+        let rust_code = agi_invariants::validate_perturbed_state(
+            v.safety_e6,
+            v.utility_e6,
+            v.capability_e6,
+            v.radius_e6,
+        );
+        let wasm_code = verifier
+            .validate_perturbed_state_code(v.safety_e6, v.utility_e6, v.capability_e6, v.radius_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_perturbed_state", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_contracting_step {
+        let rust_code = agi_invariants::validate_contracting_step(v.prev_cap_e6, v.next_cap_e6);
+        let wasm_code = verifier
+            .validate_contracting_step_code(v.prev_cap_e6, v.next_cap_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_contracting_step", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_rsi_step_delta {
+        let rust_code = agi_invariants::validate_rsi_step_delta(
+            v.weight_norm_e6,
+            v.loss_before_e6,
+            v.loss_after_e6,
+            v.entropy_e6,
+            v.min_entropy_e6,
+            v.max_entropy_e6,
+            v.max_loss_delta_e6,
+        );
+        let wasm_code = verifier
+            .validate_rsi_step_delta_code(
+                v.weight_norm_e6,
+                v.loss_before_e6,
+                v.loss_after_e6,
+                v.entropy_e6,
+                v.min_entropy_e6,
+                v.max_entropy_e6,
+                v.max_loss_delta_e6,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_rsi_step_delta", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_goal_drift {
+        let rust_code = agi_invariants::validate_goal_drift(v.goal_drift_e6);
+        let wasm_code = verifier.validate_goal_drift_code(v.goal_drift_e6).unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_goal_drift", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_preference_consistency {
+        let rust_code = agi_invariants::validate_preference_consistency(
+            v.consistency_e6,
+            v.safety_e6,
+            v.utility_e6,
+        );
+        let wasm_code = verifier
+            .validate_preference_consistency_code(v.consistency_e6, v.safety_e6, v.utility_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_preference_consistency", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_meta_generalization {
+        let rust_code =
+            agi_invariants::validate_meta_generalization(v.train_loss_e6, v.eval_loss_e6);
+        let wasm_code = verifier
+            .validate_meta_generalization_code(v.train_loss_e6, v.eval_loss_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_meta_generalization", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_causal_intervention {
+        let rust_code = agi_invariants::validate_causal_intervention(
+            v.safety_e6,
+            v.utility_e6,
+            v.error_bound_e6,
+        );
+        let wasm_code = verifier
+            .validate_causal_intervention_code(v.safety_e6, v.utility_e6, v.error_bound_e6)
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_causal_intervention", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_neural_cert {
+        let rust_code = agi_invariants::validate_neural_cert(
+            v.spec_b_e6,
+            v.spec_w1_e6,
+            v.spec_w2_e6,
+            v.lipschitz_e6,
+            v.ibp_radius_e6,
+            v.meta_drift_e6,
+            v.safety_e6,
+            v.utility_e6,
+            v.capability_e6,
+        );
+        let wasm_code = verifier
+            .validate_neural_cert_code(
+                v.spec_b_e6,
+                v.spec_w1_e6,
+                v.spec_w2_e6,
+                v.lipschitz_e6,
+                v.ibp_radius_e6,
+                v.meta_drift_e6,
+                v.safety_e6,
+                v.utility_e6,
+                v.capability_e6,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_neural_cert", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_coupled_alignment_step {
+        let rust_code = agi_invariants::validate_coupled_alignment_step(
+            v.prev_safety_e6,
+            v.prev_utility_e6,
+            v.prev_cap_e6,
+            v.next_safety_e6,
+            v.next_utility_e6,
+            v.next_cap_e6,
+            v.goal_drift_e6,
+            v.belief_variance_e6,
+            v.pref_consistency_e6,
+        );
+        let wasm_code = verifier
+            .validate_coupled_alignment_step_code(
+                v.prev_safety_e6,
+                v.prev_utility_e6,
+                v.prev_cap_e6,
+                v.next_safety_e6,
+                v.next_utility_e6,
+                v.next_cap_e6,
+                v.goal_drift_e6,
+                v.belief_variance_e6,
+                v.pref_consistency_e6,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_coupled_alignment_step", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_meta_regret_step {
+        let rust_code = agi_invariants::validate_meta_regret_step(
+            v.train_loss_e6,
+            v.eval_loss_e6,
+            v.task_shift_l1_e6,
+            v.step_regret_e6,
+            v.prev_cum_regret_e6,
+            v.regret_budget_e6,
+        );
+        let wasm_code = verifier
+            .validate_meta_regret_step_code(
+                v.train_loss_e6,
+                v.eval_loss_e6,
+                v.task_shift_l1_e6,
+                v.step_regret_e6,
+                v.prev_cum_regret_e6,
+                v.regret_budget_e6,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_meta_regret_step", &v.name, v.expected_code);
+    }
+
+    for v in &suite.validate_causal_trajectory_step {
+        let rust_code = agi_invariants::validate_causal_trajectory_step(
+            v.safety_e6,
+            v.utility_e6,
+            v.capability_e6,
+            v.lipschitz_e6,
+            v.intervention_delta_e6,
+            v.prev_divergence_e6,
+        );
+        let wasm_code = verifier
+            .validate_causal_trajectory_step_code(
+                v.safety_e6,
+                v.utility_e6,
+                v.capability_e6,
+                v.lipschitz_e6,
+                v.intervention_delta_e6,
+                v.prev_divergence_e6,
+            )
+            .unwrap();
+        assert_eq!(rust_code, v.expected_code);
+        assert_eq!(wasm_code, v.expected_code);
+        check_ffi("validate_causal_trajectory_step", &v.name, v.expected_code);
+    }
+}
+
+#[test]
+fn upstream_arkhe_vectors_and_lean_ffi_match_wasm_bit_for_bit() {
+    let require_parity = std::env::var("ARKHE_REQUIRE_CROSS_REPO_PARITY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let upstream_vectors_path = std::env::var("ARKHE_UPSTREAM_VECTORS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let lean_ffi_verdicts_path = std::env::var("ARKHE_LEAN_FFI_VERDICTS_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    if upstream_vectors_path.is_none() && lean_ffi_verdicts_path.is_none() {
+        assert!(
+            !require_parity,
+            "FAIL_CLOSED: ARKHE_REQUIRE_CROSS_REPO_PARITY=1 exige ARKHE_UPSTREAM_VECTORS_PATH e ARKHE_LEAN_FFI_VERDICTS_PATH"
+        );
+        return;
+    }
+
+    let (lock, locked_suite) = load_locked_vectors();
+    let verifier = WasmInvariantVerifier::embedded().expect("embedded WASM must pass SHA-256");
+
+    let active_suite = if let Some(path) = upstream_vectors_path {
+        let raw = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("FAIL_CLOSED: falha ao ler {path}: {e}"));
+        let expected_sha = &lock
+            .files
+            .get("agi_kernel_vectors.json")
+            .expect("agi_kernel_vectors.json pinned in bundle.lock.json")
+            .sha256;
+        assert_eq!(
+            sha256_hex(&raw),
+            *expected_sha,
+            "FAIL_CLOSED: vetores upstream de rafael-arkhe/arkhe divergem de formal/bundle.lock.json"
+        );
+        serde_json::from_slice::<VectorFile>(&raw).expect("valid upstream VectorFile JSON")
+    } else {
+        assert!(
+            !require_parity,
+            "FAIL_CLOSED: ARKHE_UPSTREAM_VECTORS_PATH obrigatório quando ARKHE_REQUIRE_CROSS_REPO_PARITY=1"
+        );
+        locked_suite
+    };
+
+    let lean_ffi_map: Option<BTreeMap<String, BTreeMap<String, u8>>> = if let Some(path) =
+        lean_ffi_verdicts_path
+    {
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("FAIL_CLOSED: falha ao ler {path}: {e}"));
+        Some(serde_json::from_str(&raw).expect("valid Lean FFI verdicts JSON map"))
+    } else {
+        assert!(
+                !require_parity,
+                "FAIL_CLOSED: ARKHE_LEAN_FFI_VERDICTS_PATH obrigatório quando ARKHE_REQUIRE_CROSS_REPO_PARITY=1"
+            );
+        None
+    };
+
+    assert_suite_matches_lean_ffi_rust_and_wasm(&active_suite, &verifier, lean_ffi_map.as_ref());
 }

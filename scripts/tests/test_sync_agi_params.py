@@ -160,6 +160,49 @@ class SyncAgiParamsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:.*kernel_max_safety_drop"):
             sync_agi_params.parse_agi_params(json.dumps(bad_safety_drop).encode("utf-8"))
 
+        bad_utility_drop = dict(valid, kernel_max_utility_drop=0.06)
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:.*kernel_max_utility_drop"):
+            sync_agi_params.parse_agi_params(json.dumps(bad_utility_drop).encode("utf-8"))
+
+    def test_load_verified_bundle_rejects_manifest_source_rev_mismatch(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            lock_dst = tmp_root / "formal" / "bundle.lock.json"
+            lock_dst.parent.mkdir(parents=True, exist_ok=True)
+            lock = json.loads((ROOT / "formal" / "bundle.lock.json").read_text(encoding="utf-8"))
+
+            vendor_src = ROOT / lock["cache_path"]
+            vendor_dst = tmp_root / lock["cache_path"]
+            vendor_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(vendor_src, vendor_dst)
+
+            # Adultera source_rev no lockfile mantendo hashes intactos
+            lock["source_rev"] = "f" * 40
+            lock_dst.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+
+            loaded_lock = sync_agi_params.load_lockfile(lock_dst)
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: proveniência divergente"):
+                sync_agi_params.load_verified_bundle_files(tmp_root, loaded_lock)
+
+    def test_verify_upstream_arkhe_provenance_fails_on_missing_or_mismatched_rev(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: diretório upstream arkhe ausente"):
+            sync_agi_params.verify_upstream_arkhe_provenance(
+                lock, Path("/tmp/nonexistent-arkhe-upstream-dir")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
