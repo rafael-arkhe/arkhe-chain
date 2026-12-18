@@ -104,11 +104,11 @@ fn normalize_text(raw: &str) -> (String, bool, Vec<String>) {
 
 fn decode_base64_str(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
-    if bytes.len() < 16 || bytes.len() % 4 != 0 {
+    if bytes.len() < 16 || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &b) in chunk.iter().enumerate() {
@@ -141,7 +141,7 @@ fn extract_and_decode_base64(text: &str) -> Vec<String> {
     for raw_token in text.split_whitespace() {
         let token = raw_token
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=');
-        if token.len() >= 16 && token.len() % 4 == 0 {
+        if token.len() >= 16 && token.len().is_multiple_of(4) {
             if let Some(s) = decode_base64_str(token) {
                 if s.chars().all(|c| !c.is_control() || c.is_whitespace()) {
                     decoded.push(s);
