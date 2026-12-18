@@ -527,6 +527,32 @@ class GateProfile(str, Enum):
     LOCAL_LAB = "local_lab"
 
 
+def _validate_gate_policy_native(
+    max_delta_norm: Any,
+    max_budget_ratio: Any,
+    max_forgetting_tolerance: Any,
+    max_cumulative_delta_norm: Any,
+    delta_tolerance: Any,
+    allowed_scopes: Any,
+) -> tuple[float, float, float, float, float, tuple[str, ...]]:
+    """Delega validação MG-6 de GatePolicy para o binding PyO3 Rust (fail-closed)."""
+    validator = (
+        getattr(_rust_gate, "validate_gate_policy", None) if _rust_gate is not None else None
+    )
+    if not callable(validator):
+        raise RuntimeError(
+            "FAIL_CLOSED: validador nativo PyO3 arkhe_native.validate_gate_policy indisponível"
+        )
+    return validator(
+        max_delta_norm,
+        max_budget_ratio,
+        max_forgetting_tolerance,
+        max_cumulative_delta_norm,
+        delta_tolerance,
+        allowed_scopes,
+    )
+
+
 @dataclass(frozen=True)
 class GatePolicy:
     """Política imutável de limiares, perfil, escopos permitidos e estágios do gate (MG-6)."""
@@ -572,26 +598,26 @@ class GatePolicy:
                     f"Perfil {self.profile.value!r} não permite allow_unverified_forgetting_for_lab=True"
                 )
 
-        for field_name in (
-            "max_delta_norm",
-            "max_budget_ratio",
-            "max_forgetting_tolerance",
-            "max_cumulative_delta_norm",
-            "delta_tolerance",
-        ):
-            val = getattr(self, field_name)
-            if not _is_valid_non_negative_metric(val):
-                raise ValueError(f"limiar inválido para '{field_name}': {val!r}")
-            object.__setattr__(self, field_name, float(val))
-
-        if isinstance(self.allowed_scopes, str) or not isinstance(self.allowed_scopes, Iterable):
-            raise ValueError("allowed_scopes deve ser uma coleção de strings")
-        normalized_scopes = tuple(self.allowed_scopes)
-        if not normalized_scopes:
-            raise ValueError("allowed_scopes não pode ser vazio")
-        for scope in normalized_scopes:
-            if not isinstance(scope, str) or _is_forbidden_scope(scope):
-                raise ValueError(f"escopo proibido ou inválido na política: {scope!r}")
+        (
+            max_delta_norm,
+            max_budget_ratio,
+            max_forgetting_tolerance,
+            max_cumulative_delta_norm,
+            delta_tolerance,
+            normalized_scopes,
+        ) = _validate_gate_policy_native(
+            self.max_delta_norm,
+            self.max_budget_ratio,
+            self.max_forgetting_tolerance,
+            self.max_cumulative_delta_norm,
+            self.delta_tolerance,
+            self.allowed_scopes,
+        )
+        object.__setattr__(self, "max_delta_norm", max_delta_norm)
+        object.__setattr__(self, "max_budget_ratio", max_budget_ratio)
+        object.__setattr__(self, "max_forgetting_tolerance", max_forgetting_tolerance)
+        object.__setattr__(self, "max_cumulative_delta_norm", max_cumulative_delta_norm)
+        object.__setattr__(self, "delta_tolerance", delta_tolerance)
         object.__setattr__(self, "allowed_scopes", normalized_scopes)
 
         if isinstance(self.verification_stages, str) or not isinstance(
@@ -1438,9 +1464,7 @@ class MetacognitiveGate:
             if require_evaluator_receipt is None
             else require_evaluator_receipt
         )
-        require_authority_stage = (
-            profile is GateProfile.PRODUCTION or resolved_client is not None
-        )
+        require_authority_stage = profile is GateProfile.PRODUCTION or resolved_client is not None
         stage_list: list[VerificationStage] = [
             StructuralMetricsStage(),
             ScopeAndLineageStage(),

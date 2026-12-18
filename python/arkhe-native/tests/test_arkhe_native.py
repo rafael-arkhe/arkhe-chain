@@ -227,3 +227,32 @@ def test_arkhe_validators_importable_without_sys_path_hacks():
 
 def test_arkhe_validators_omits_duplicate_melodic_pipeline():
     assert importlib.util.find_spec("arkhe_validators.arkhe_melodic_pipeline") is None
+
+
+def test_validate_gate_policy_enforces_mg6_rules():
+    import pytest
+
+    validated = arkhe_native.validate_gate_policy(
+        2.0,
+        0.8,
+        0.15,
+        4.0,
+        1e-6,
+        ["lifelong_projector.encoder"],
+    )
+    assert validated == (2.0, 0.8, 0.15, 4.0, 1e-6, ("lifelong_projector.encoder",))
+
+    for bad_args in (
+        (0.0, 0.8, 0.15, 10.0, 1e-6, ["lifelong_projector.encoder"]),
+        (5.0, 0.8, 0.15, 2.0, 1e-6, ["lifelong_projector.encoder"]),
+        (5.0, 0.0, 0.15, 10.0, 1e-6, ["lifelong_projector.encoder"]),
+        (5.0, 1.01, 0.15, 10.0, 1e-6, ["lifelong_projector.encoder"]),
+        (5.0, 0.8, 1.01, 10.0, 1e-6, ["lifelong_projector.encoder"]),
+        (1.0, 0.8, 0.15, 10.0, 1.5, ["lifelong_projector.encoder"]),
+        (5.0, 0.8, 0.15, 10.0, 1e-6, []),
+        (5.0, 0.8, 0.15, 10.0, 1e-6, ["gate.policy"]),
+        (True, 0.8, 0.15, 10.0, 1e-6, ["lifelong_projector.encoder"]),
+        (5.0, 0.8, 0.15, 10.0, 1e-6, "lifelong_projector.encoder"),
+    ):
+        with pytest.raises(ValueError):
+            arkhe_native.validate_gate_policy(*bad_args)

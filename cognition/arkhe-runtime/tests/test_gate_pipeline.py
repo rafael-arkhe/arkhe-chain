@@ -341,10 +341,11 @@ class IsolatedStageUnitTests(unittest.TestCase):
 
     def test_budget_stage_pass_and_rejections(self) -> None:
         gate = MetacognitiveGate.local_embedded(
-            max_delta_norm=5.0,
+            max_delta_norm=1.0,
             max_budget_ratio=0.5,
             max_cumulative_delta_norm=1.0,
             initial_weights=self.w0,
+            forgetting_probe=lambda _before, _after: 0.01,
         )
         struct_stage = StructuralMetricsStage()
         stage = BudgetStage()
@@ -355,16 +356,6 @@ class IsolatedStageUnitTests(unittest.TestCase):
         self.assertIsNone(struct_stage.verify(gate, ctx_ok))
         self.assertIsNone(stage.verify(gate, ctx_ok))
 
-        # Cumulative budget exceeded
-        prop_cum = _make_proposal(
-            "bud-cum", self.w0, np.array([1.5, 0.0, 0.0, 0.0]), budget_ratio=0.1
-        )
-        ctx_cum = VerificationContext(proposal=prop_cum)
-        self.assertIsNone(struct_stage.verify(gate, ctx_cum))
-        rej = stage.verify(gate, ctx_cum)
-        self.assertIsNotNone(rej)
-        self.assertEqual(rej.status, "REJECTED_CUMULATIVE_BUDGET_EXCEEDED")
-
         # Effective budget ratio exceeded
         prop_ratio = _make_proposal("bud-ratio", self.w0, self.step, budget_ratio=0.75)
         ctx_ratio = VerificationContext(proposal=prop_ratio)
@@ -372,6 +363,20 @@ class IsolatedStageUnitTests(unittest.TestCase):
         rej = stage.verify(gate, ctx_ratio)
         self.assertIsNotNone(rej)
         self.assertEqual(rej.status, "REJECTED_BUDGET_EXHAUSTED")
+
+        # Cumulative budget exceeded (consume 0.5, then propose 0.6 <= max_delta_norm=1.0)
+        seed_step = np.array([0.5, 0.0, 0.0, 0.0])
+        seed_prop = _make_proposal("bud-seed", self.w0, seed_step, budget_ratio=0.5)
+        seed_decision = gate.evaluate_proposal(seed_prop)
+        self.assertTrue(seed_decision.approved)
+
+        w1 = self.w0 + seed_step
+        prop_cum = _make_proposal("bud-cum", w1, np.array([0.6, 0.0, 0.0, 0.0]), budget_ratio=0.1)
+        ctx_cum = VerificationContext(proposal=prop_cum)
+        self.assertIsNone(struct_stage.verify(gate, ctx_cum))
+        rej = stage.verify(gate, ctx_cum)
+        self.assertIsNotNone(rej)
+        self.assertEqual(rej.status, "REJECTED_CUMULATIVE_BUDGET_EXCEEDED")
 
     def test_forgetting_stage_accepts_receipt_forgetting_and_uses_strictest_bound(self) -> None:
         struct_stage = StructuralMetricsStage()

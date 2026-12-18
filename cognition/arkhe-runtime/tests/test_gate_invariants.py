@@ -329,8 +329,8 @@ class GateInvariantsTests(unittest.TestCase):
             ("max_budget_ratio", 1.0),
             ("max_forgetting_tolerance", 1.0),
             ("max_cumulative_delta_norm", 9999.0),
-            ("policy", GatePolicy(max_delta_norm=999.0)),
-            ("_policy", GatePolicy(max_delta_norm=999.0)),
+            ("policy", GatePolicy(max_delta_norm=999.0, max_cumulative_delta_norm=999.0)),
+            ("_policy", GatePolicy(max_delta_norm=999.0, max_cumulative_delta_norm=999.0)),
             ("stages", ()),
             ("_stages", ()),
             ("_active_model_hash", "a" * 64),
@@ -1162,6 +1162,56 @@ class ProductionDefaultContractTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("RuntimeError", proc.stderr)
         self.assertIn("local_embedded", proc.stderr)
+
+    def test_gate_policy_delegates_to_rust_pyo3_validator(self):
+        from unittest import mock
+
+        from arkhe_runtime import gate as gate_mod
+
+        # Fronteiras válidas MG-6 aceitas e normalizadas pelo validador Rust PyO3
+        valid = GatePolicy(
+            max_delta_norm=1.0,
+            max_budget_ratio=1.0,
+            max_forgetting_tolerance=-0.0,
+            max_cumulative_delta_norm=1.0,
+            delta_tolerance=1.0,
+            allowed_scopes=["lifelong_projector.encoder"],
+        )
+        self.assertEqual(valid.allowed_scopes, ("lifelong_projector.encoder",))
+        self.assertEqual(valid.max_forgetting_tolerance, 0.0)
+
+        # Todas as 5 regras canônicas MG-6 + escopos/tipos inválidos falham com ValueError
+        for bad_kwargs in (
+            {"max_delta_norm": 0.0},
+            {"max_delta_norm": -1.0},
+            {"max_delta_norm": float("nan")},
+            {"max_delta_norm": float("inf")},
+            {"max_delta_norm": True},
+            {"max_delta_norm": 5.0, "max_cumulative_delta_norm": 4.9},
+            {"max_budget_ratio": 0.0},
+            {"max_budget_ratio": 1.01},
+            {"max_forgetting_tolerance": 1.01},
+            {"max_delta_norm": 1.0, "delta_tolerance": 1.01},
+            {"allowed_scopes": ()},
+            {"allowed_scopes": "lifelong_projector.encoder"},
+            {"allowed_scopes": ("gate.policy",)},
+        ):
+            with self.assertRaises(ValueError, msg=f"Esperava ValueError para {bad_kwargs}"):
+                GatePolicy(**bad_kwargs)
+
+        # Verifica invocação real do binding PyO3
+        with mock.patch.object(
+            gate_mod._rust_gate,
+            "validate_gate_policy",
+            wraps=gate_mod._rust_gate.validate_gate_policy,
+        ) as spy:
+            GatePolicy()
+            self.assertEqual(spy.call_count, 1)
+
+        # Ausência do binding PyO3 deve falhar fechado com RuntimeError
+        with mock.patch.object(gate_mod, "_rust_gate", None):
+            with self.assertRaises(RuntimeError):
+                GatePolicy()
 
 
 if __name__ == "__main__":

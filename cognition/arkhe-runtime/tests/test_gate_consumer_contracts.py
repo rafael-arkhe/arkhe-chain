@@ -13,6 +13,7 @@ from arkhe_runtime.gate import (
     PRODUCTION_STAGE_NAMES,
     PRODUCTION_STAGES,
     GateProfile,
+    MetacognitiveGate,
 )
 from arkhe_runtime.lifelong import LifelongProjector
 from arkhe_runtime.local_testing_authority import (
@@ -52,6 +53,25 @@ class ConsumerProductionDefaultContractTests(unittest.TestCase):
         self.assertTrue(out["parameter_update"]["proposed"])
         self.assertFalse(out["parameter_update"]["applied"])
         self.assertEqual(out["parameter_update"]["status"], "REJECTED_MISSING_EVALUATOR_RECEIPT")
+
+    def test_lifelong_projector_and_meta_controller_reject_mg6_degenerate_policy(self) -> None:
+        degenerate_cases = (
+            {"max_delta_norm": 0.0},
+            {"max_delta_norm": 5.0, "max_cumulative_delta_norm": 2.0},
+            {"max_budget_ratio": 0.0},
+            {"max_budget_ratio": 1.01},
+            {"max_forgetting_tolerance": 1.01},
+            {"max_delta_norm": 1.0, "delta_tolerance": 1.5},
+            {"allowed_scopes": ()},
+            {"allowed_scopes": ("gate.policy",)},
+        )
+        for bad_kwargs in degenerate_cases:
+            with self.subTest(consumer="LifelongProjector", kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    LifelongProjector(seed=7, gate=MetacognitiveGate(**bad_kwargs))
+            with self.subTest(consumer="MetaController", kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    MetaController(gate=MetacognitiveGate(**bad_kwargs))
 
 
 class ConsumerEvaluatorSeamTests(unittest.TestCase):
