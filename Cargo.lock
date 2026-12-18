@@ -1883,6 +1883,7 @@ dependencies = [
  "arkhe-safety-mcu",
  "arkhe-safety-protocol",
  "arkhe-safety-transport",
+ "arkhe-spdx-prover",
  "arkhe-verify-core",
  "async-trait",
  "base64 0.22.1",
