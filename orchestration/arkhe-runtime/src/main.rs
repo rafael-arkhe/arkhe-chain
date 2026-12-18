@@ -248,9 +248,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()
         .map_err(std::io::Error::other)?
         .map(Arc::new);
-    if federation.is_some() {
+    if let Some(ref coordinator) = federation {
+        let prewarm = coordinator.prewarm_hub_clients().await;
         tracing::info!(
             tenant = %tenant_id,
+            total_endpoints = prewarm.total_endpoints,
+            warmed_endpoints = prewarm.warmed_endpoints,
+            failed_endpoints = prewarm.failed_endpoints.len(),
             "mTLS gRPC federation coordinator initialized fail-closed from environment"
         );
     }
