@@ -1200,3 +1200,229 @@ async fn record_and_seal_holds_no_db_transaction_during_kms_tsa_io() {
     server.abort();
     cleanup(&base_journal, admin, schema).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn cached_frontier_advances_mmr_and_recovers_on_external_insert() {
+    use arkhe_ask::events::AskCustodyConfig;
+    use arkhe_core::evidence::EvidenceEnvelope;
+    use arkhe_runtime::portable_wer::{HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider};
+    use arkhe_verify_core::rfc3161::{
+        build_p256_tsa_chain_from_seeds, build_rfc3161_cms_resp_der,
+        build_rfc3161_cms_token_from_seed,
+    };
+    use arkhe_wormgraph::{
+        anchor::{CheckpointTrust, TimestampAuthorityTrust},
+        regenerate::rebuild,
+    };
+    use axum::{body::Bytes, routing::post, Json, Router};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (base_journal, admin, schema) = fixture().await;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kms_key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let kms_pk = kms_key.verifying_key().to_bytes();
+    let tsa_root_seed = [0x72u8; 32];
+    let tsa_leaf_seed = [0x73u8; 32];
+    let (tsa_root_der, tsa_leaf_der) =
+        build_p256_tsa_chain_from_seeds(&tsa_root_seed, &tsa_leaf_seed, now - 3600, now + 86_400)
+            .unwrap();
+
+    let kms_sign_calls = Arc::new(AtomicUsize::new(0));
+    let kms_sign_calls_srv = Arc::clone(&kms_sign_calls);
+
+    let app = Router::new()
+        .route(
+            "/kms/sign",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let sk = kms_key.clone();
+                let counter = Arc::clone(&kms_sign_calls_srv);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let payload = hex::decode(req["payload_hex"].as_str().unwrap()).unwrap();
+                    let sig = sk.sign(&payload);
+                    Json(serde_json::json!({ "signature_hex": hex::encode(sig.to_bytes()) }))
+                }
+            }),
+        )
+        .route(
+            "/tsa",
+            post(move |body: Bytes| {
+                let leaf_der = tsa_leaf_der.clone();
+                async move {
+                    let pos = body
+                        .windows(2)
+                        .position(|w| w == [0x04, 0x20])
+                        .expect("SHA-256 imprint in TimeStampReq");
+                    let imprint: [u8; 32] = body[pos + 2..pos + 34].try_into().unwrap();
+                    let token_der = build_rfc3161_cms_token_from_seed(
+                        &imprint,
+                        99,
+                        now,
+                        &tsa_leaf_seed,
+                        &[leaf_der],
+                    )
+                    .unwrap();
+                    (StatusCode::OK, build_rfc3161_cms_resp_der(&token_der))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let policy_digest = Digest32::blake3(b"AKG:ASK:POLICY:v1\0", b"frontier-cache-v1");
+    let kms_backend =
+        Arc::new(HttpKmsBackend::new(format!("http://{addr}/kms/sign"), None).unwrap());
+    let signer = Arc::new(KmsHsmSigner::new("ask-kms-frontier-1", kms_pk, kms_backend).unwrap());
+    let tsa = Arc::new(
+        Rfc3161TsaProvider::new("arkhe-ask-tsa@1", format!("http://{addr}/tsa"), None).unwrap(),
+    );
+    let trust = CheckpointTrust {
+        log_id: Digest32::blake3(b"AKG:ASK:LOG-ID:v1\0", b"arkhe-ask").0,
+        public_key: kms_pk,
+        tenant_id: "arkhe-ask".into(),
+        stream_id: "citation-proofs".into(),
+        minimum_leaf_count: 1,
+        maximum_leaf_count: 1_000_000,
+        earliest_issued_at: now - 3600,
+        latest_issued_at: now + 3600,
+        rotated_keys: vec![],
+        witness_quorum: None,
+        timestamp_trust: None,
+        timestamp_authority: Some(TimestampAuthorityTrust {
+            trusted_authorities: BTreeMap::new(),
+            pinned_tsa_root_certs_der_hex: vec![hex::encode(&tsa_root_der)],
+            max_skew_secs: 300,
+            required: true,
+            require_rfc3161_cms: true,
+        }),
+    };
+    let custody = Arc::new(AskCustodyConfig {
+        policy_digest,
+        signer,
+        tsa_provider: tsa,
+        trust,
+        require_production_custody: true,
+    });
+
+    // Two independent journal instances simulating separate replicas with independent caches.
+    let journal_a = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await
+    .unwrap();
+    let journal_b = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await
+    .unwrap();
+
+    let mk_proof = |tag: &[u8]| CitationProof {
+        tenant_id: "tenant-a".into(),
+        evidence_ids: vec!["e1".into()],
+        record_digest: Digest32::blake3(b"frontier-test", tag),
+    };
+
+    // Steady-state writes on journal_a advance MMR in a single KMS sign call per event.
+    let p1 = journal_a
+        .record_and_seal(&mk_proof(b"ev-1"))
+        .await
+        .unwrap()
+        .expect("p1 custody proof");
+    assert_eq!(p1.checkpoint.leaf_count, 1);
+    assert_eq!(kms_sign_calls.load(Ordering::SeqCst), 1);
+
+    let p2 = journal_a
+        .record_and_seal(&mk_proof(b"ev-2"))
+        .await
+        .unwrap()
+        .expect("p2 custody proof");
+    assert_eq!(p2.checkpoint.leaf_count, 2);
+    assert_eq!(kms_sign_calls.load(Ordering::SeqCst), 2);
+
+    // Second replica (journal_b) still holds stale empty frontier; it must detect the head
+    // divergence under pg_advisory_xact_lock, refresh from p2's checkpoint, and retry cleanly.
+    let p3 = journal_b
+        .record_and_seal(&mk_proof(b"ev-3"))
+        .await
+        .unwrap()
+        .expect("p3 custody proof");
+    assert_eq!(p3.checkpoint.leaf_count, 3);
+    assert_eq!(
+        kms_sign_calls.load(Ordering::SeqCst),
+        4,
+        "journal_b must retry once after detecting head divergence"
+    );
+
+    // First replica (journal_a) now has a stale frontier (leaf_count=2); it must detect the
+    // external insert from journal_b, refresh from p3's checkpoint, and retry cleanly.
+    let p4 = journal_a
+        .record_and_seal(&mk_proof(b"ev-4"))
+        .await
+        .unwrap()
+        .expect("p4 custody proof");
+    assert_eq!(p4.checkpoint.leaf_count, 4);
+    assert_eq!(
+        kms_sign_calls.load(Ordering::SeqCst),
+        6,
+        "journal_a must retry once after external insert by journal_b"
+    );
+
+    // Startup replay on a fresh journal_c must hydrate AnchorFrontier so the next seal hits
+    // the cache on the first attempt with zero retries.
+    let journal_c = PgProofJournal::connect_with_custody(
+        base_journal.pool().clone(),
+        Some(Arc::clone(&custody)),
+    )
+    .await
+    .unwrap();
+    let p5 = journal_c
+        .record_and_seal(&mk_proof(b"ev-5"))
+        .await
+        .unwrap()
+        .expect("p5 custody proof");
+    assert_eq!(p5.checkpoint.leaf_count, 5);
+    assert_eq!(
+        kms_sign_calls.load(Ordering::SeqCst),
+        7,
+        "rehydrated journal_c must commit on first attempt without retry"
+    );
+
+    // Verify the final incremental MMR checkpoint matches a full rebuild over all 5 rows bit-for-bit.
+    let env_rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT envelope FROM ask_proof_anchors ORDER BY anchored_at ASC, event_id ASC",
+    )
+    .fetch_all(base_journal.pool())
+    .await
+    .unwrap();
+    assert_eq!(env_rows.len(), 5);
+    let hashes: Vec<Digest32> = env_rows
+        .into_iter()
+        .map(|(v,)| {
+            serde_json::from_value::<EvidenceEnvelope>(v)
+                .unwrap()
+                .record_hash
+        })
+        .collect();
+    let expected = rebuild(&hashes).unwrap();
+    let expected_peaks: Vec<[u8; 32]> = expected.peaks.iter().map(|p| p.0).collect();
+    assert_eq!(p5.checkpoint.leaf_count, expected.leaf_count);
+    assert_eq!(p5.checkpoint.mmr_size, expected.mmr_size);
+    assert_eq!(p5.checkpoint.root, expected.root.0);
+    assert_eq!(p5.checkpoint.peaks, expected_peaks);
+
+    server.abort();
+    cleanup(&base_journal, admin, schema).await;
+}
