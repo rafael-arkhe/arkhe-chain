@@ -165,16 +165,22 @@ test('shell oculta Evolução de não-owners, remove /bancada e remove botão lo
   assert.equal(existsSync(join(appRoot, 'components/bench-modal.tsx')), false, 'BenchModal must be removed');
 
   const shellSrc = readFileSync(join(appRoot, 'components/shell.tsx'), 'utf8');
+  const typesSrc = readFileSync(join(appRoot, 'lib/types.ts'), 'utf8');
   assert.equal(shellSrc.includes("'/bancada'"), false, '/bancada must be removed from Shell sidebar');
   assert.match(
-    shellSrc,
-    /\['\/desenvolvimento',\s*'Desenvolvimento Arkhe',\s*Sparkles,\s*true\]/,
-    '/desenvolvimento must be ownerOnly in Shell',
+    typesSrc,
+    /'\/desenvolvimento':\s*\{\s*href:\s*'\/desenvolvimento',\s*ownerOnly:\s*true\s*\}/,
+    '/desenvolvimento must be ownerOnly in shared ROUTE_ACCESS',
+  );
+  assert.match(
+    typesSrc,
+    /'\/avaliacoes':\s*\{\s*href:\s*'\/avaliacoes',\s*ownerOnly:\s*true\s*\}/,
+    '/avaliacoes must be ownerOnly in shared ROUTE_ACCESS',
   );
   assert.match(
     shellSrc,
-    /\['\/avaliacoes',\s*'Avaliações de capacidade',\s*Fingerprint,\s*true\]/,
-    '/avaliacoes must be ownerOnly in Shell',
+    /canAccessRoute\(/,
+    'Shell must derive link visibility from shared canAccessRoute',
   );
   assert.match(
     shellSrc,
