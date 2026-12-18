@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {IWormGraphN1Anchor} from "./IWormGraphN1Anchor.sol";
 import {ModelRegistry} from "./ModelRegistry.sol";
@@ -99,6 +100,13 @@ contract AgiN1GateFacade {
         bytes32 weightsClaim,
         uint64 accountedTokens
     );
+    event SeamS7Updated(address indexed previousVerifier, address indexed newVerifier);
+    event SeamS7Verified(
+        bytes32 indexed receiptHash, bytes32 indexed proposalHash, bytes32 indexed modelId, bytes32 seamDigest
+    );
+    event GateShortCircuited(
+        bytes32 indexed terminalState, bytes32 indexed causeCode, bytes32 indexed proposalHash, bytes32 modelId
+    );
     event AgiN1ReceiptSealed(
         bytes32 indexed receiptHash,
         bytes32 indexed proposalHash,
@@ -136,6 +144,12 @@ contract AgiN1GateFacade {
     mapping(bytes32 => SealedReceipt) private _sealedReceipts;
     IWormGraphN1Anchor public wormGraphN1Anchor;
     IBitLlmReceiptValidator public bitLlmReceiptValidator;
+    ISeamS7 public seamS7;
+    bytes32 public lastTerminalState;
+    bytes32 public lastFailureCause;
+    mapping(bytes32 => bytes32) public proposalTerminalState;
+    mapping(bytes32 => bytes32) public proposalFailureCause;
+    mapping(bytes32 => bytes32) public receiptSeamS7Digest;
     bool private _anchoring;
 
     constructor(
@@ -208,6 +222,13 @@ contract AgiN1GateFacade {
         if (address(validator) == address(0)) revert ZeroAddress();
         bitLlmReceiptValidator = validator;
         emit BitLlmReceiptValidatorConfigured(address(validator));
+    }
+
+    /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido antes de aprovar a proposta.
+    function setSeamS7(ISeamS7 verifier_) external onlyAdmin {
+        address previous = address(seamS7);
+        seamS7 = verifier_;
+        emit SeamS7Updated(previous, address(verifier_));
     }
 
     /// @notice Calcula o digest canônico separado por domínio vinculando todos os campos da proposta AGI-N1
@@ -332,6 +353,8 @@ contract AgiN1GateFacade {
         bytes32 decisionCode;
         string exactVersion;
         bytes32 pinnedModelId;
+        bytes32 digest;
+        bytes32 signerKey;
     }
 
     function _evaluateProposalInternal(
@@ -353,14 +376,50 @@ contract AgiN1GateFacade {
             );
         }
 
-        bytes32 decisionCode = (proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
-                || proposal.evidenceCoverage < minEvidenceCoverage)
-            ? ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE
-            : ReasonCodes.APPROVED;
+        if (
+            proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
+                || proposal.evidenceCoverage < minEvidenceCoverage
+        ) {
+            return _finalize(
+                proposal,
+                compliance,
+                true,
+                g3.safetyReason,
+                bytes32(0),
+                ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE,
+                g3.exactVersion,
+                g3.pinnedModelId
+            );
+        }
 
-        return _finalize(
-            proposal, compliance, true, g3.safetyReason, bytes32(0), decisionCode, g3.exactVersion, g3.pinnedModelId
+        // ---------------------------------------------------------------------
+        // S7: Conjunção obrigatória `S3 && S7 -> E_EXEC` (fail-closed -> `G_FAIL`)
+        // ---------------------------------------------------------------------
+        (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
+            _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
+        if (!s7Ok) {
+            return _finalize(
+                proposal, compliance, true, g3.safetyReason, bytes32(0), s7Reason, g3.exactVersion, g3.pinnedModelId
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4 && S7
+        // ---------------------------------------------------------------------
+        decision = _finalize(
+            proposal,
+            compliance,
+            true,
+            g3.safetyReason,
+            bytes32(0),
+            ReasonCodes.APPROVED,
+            g3.exactVersion,
+            g3.pinnedModelId
         );
+        receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
+        return decision;
     }
 
     function _evaluateProposalWithBitLlmInternal(
@@ -385,6 +444,7 @@ contract AgiN1GateFacade {
 
         bytes32 decisionCode = ReasonCodes.APPROVED;
         bytes32 bitLlmReceiptDigest = bytes32(0);
+        bytes32 seamS7Digest = bytes32(0);
         bytes32 effectiveModelId = g3.pinnedModelId != bytes32(0) ? g3.pinnedModelId : proposal.modelId;
 
         if (proposal.evidenceRefs.length + 1 < minEvidenceRefs || proposal.evidenceCoverage < minEvidenceCoverage) {
@@ -399,10 +459,23 @@ contract AgiN1GateFacade {
             }
         }
 
+        if (decisionCode == ReasonCodes.APPROVED) {
+            (bool s7Ok, bytes32 s7Reason, bytes32 computedS7Digest) =
+                _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
+            if (!s7Ok) {
+                decisionCode = s7Reason;
+            } else {
+                seamS7Digest = computedS7Digest;
+            }
+        }
+
         decision = _finalize(
             proposal, compliance, true, g3.safetyReason, bytes32(0), decisionCode, g3.exactVersion, g3.pinnedModelId
         );
         if (decision.approved) {
+            receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
             // forge-lint: disable-next-line(reentrancy-events)
             emit BitLlmInferenceEvidenceVerified(
                 decision.receipt.receiptHash,
@@ -427,6 +500,7 @@ contract AgiN1GateFacade {
         }
 
         bytes32 signerKey = computeSignerKey(proposal.signatureScheme, proposal.pubkey);
+        g3.signerKey = signerKey;
         if (!authorizedSigners[signerKey]) {
             g3.decisionCode = ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER;
             return g3;
@@ -437,6 +511,7 @@ contract AgiN1GateFacade {
         }
 
         bytes32 digest = computeSigningDigest(proposal, compliance);
+        g3.digest = digest;
         try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
             bool validSig, bytes32 verifyReason
         ) {
@@ -521,6 +596,27 @@ contract AgiN1GateFacade {
             return (true, ReasonCodes.APPROVED, digest);
         } catch {
             return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+        }
+    }
+
+    function _verifySeamS7(bytes32 proposalHash, bytes32 pinnedModelId, bytes32 messageHash, bytes32 signerKey)
+        private
+        view
+        returns (bool ok, bytes32 reasonCode, bytes32 seamDigest)
+    {
+        address verifierAddr = address(seamS7);
+        if (verifierAddr == address(0) || verifierAddr.code.length == 0) {
+            return (false, ReasonCodes.REJECTED_SEAM_S7_MISSING, bytes32(0));
+        }
+        try seamS7.verifySeamS7(proposalHash, pinnedModelId, messageHash, signerKey) returns (
+            bool approved, bytes32 reason, bytes32 digest
+        ) {
+            if (!approved) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_SEAM_S7_FAILED : reason, bytes32(0));
+            }
+            return (true, ReasonCodes.APPROVED, digest);
+        } catch {
+            return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
     }
 
@@ -720,6 +816,17 @@ contract AgiN1GateFacade {
         if (decisionCode == ReasonCodes.APPROVED && safetyApproved) {
             _sealedReceiptExists[receiptHash] = true;
             _sealedReceipts[receiptHash] = receipt;
+            lastTerminalState = ReasonCodes.APPROVED;
+            lastFailureCause = bytes32(0);
+            proposalTerminalState[proposal.proposalHash] = ReasonCodes.APPROVED;
+            proposalFailureCause[proposal.proposalHash] = bytes32(0);
+        } else {
+            lastTerminalState = ReasonCodes.G_FAIL;
+            lastFailureCause = decisionCode;
+            proposalTerminalState[proposal.proposalHash] = ReasonCodes.G_FAIL;
+            proposalFailureCause[proposal.proposalHash] = decisionCode;
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit GateShortCircuited(ReasonCodes.G_FAIL, decisionCode, proposal.proposalHash, proposal.modelId);
         }
 
         // O evento AgiN1ReceiptSealed depende do resultado da avaliação fail-closed G1 -> G2 -> G3 -> G4.

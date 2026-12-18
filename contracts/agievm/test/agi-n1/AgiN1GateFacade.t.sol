@@ -13,6 +13,7 @@ import {MockChatModel} from "../../src/MockChatModel.sol";
 import {ModelRegistry} from "../../src/ModelRegistry.sol";
 import {ReasonCodes} from "../../src/ReasonCodes.sol";
 import {SafetyPlane} from "../../src/SafetyPlane.sol";
+import {SeamS7Stub} from "../mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock de ModelRegistry que reverte para validar fallback fail-closed (REJECTED_INDETERMINATE).
 contract RevertingModelRegistry {
@@ -172,6 +173,7 @@ contract AgiN1GateFacadeTest is Test {
     ModelRegistry private modelRegistry;
     MockChatModel private mockModel;
     AgiN1GateFacade private facade;
+    SeamS7Stub private seamS7;
 
     bytes32 private modelId;
     address private proposer;
@@ -218,6 +220,8 @@ contract AgiN1GateFacadeTest is Test {
         );
         facade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        seamS7 = new SeamS7Stub();
+        facade.setSeamS7(seamS7);
         safetyPlane.setAuthorizedGate(address(facade));
     }
 
@@ -1045,6 +1049,7 @@ contract AgiN1GateFacadeTest is Test {
         );
         goldenFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         goldenFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        goldenFacade.setSeamS7(seamS7);
         vm.stopPrank();
 
         vm.prank(safetyDeployer);
@@ -1138,5 +1143,61 @@ contract AgiN1GateFacadeTest is Test {
                 dIndet.receipt.receiptHash, bytes32(0x7bc57795c642639007c21a7d49ae68675b00d2cbb60cd58e267faca44792daba)
             );
         }
+    }
+
+    /// @notice Verifica que `AgiN1GateFacade` exige `ISeamS7` e propaga o estado terminal `G_FAIL`
+    ///         tanto na ausência/falha de S7 quanto em falhas de G1-G4.
+    function test_seamS7_blocksWithoutVerifierAndPropagatesGFail() public {
+        AgiN1GateFacade strictFacade = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            safetyPlane,
+            POLICY_ID,
+            POLICY_VERSION,
+            MAX_RISK_SCORE,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        strictFacade.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
+        strictFacade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(proposer), true);
+        safetyPlane.setAuthorizedGate(address(strictFacade));
+
+        AgiN1GateFacade.Proposal memory p1 = _defaultProposal();
+        p1.nonce = 1;
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        bytes memory sig1 = _signProposal(strictFacade, PROPOSER_PK, p1, ctx);
+
+        // 1. Sem ISeamS7 configurado -> REJECTED_SEAM_S7_MISSING e estado terminal G_FAIL.
+        AgiN1GateFacade.FacadeDecision memory dMissing = strictFacade.evaluateProposalWithCompliance(p1, ctx, sig1);
+        assertFalse(dMissing.approved);
+        assertEq(dMissing.reasonCode, ReasonCodes.REJECTED_SEAM_S7_MISSING);
+        assertEq(strictFacade.lastTerminalState(), ReasonCodes.G_FAIL);
+        assertEq(strictFacade.proposalTerminalState(p1.proposalHash), ReasonCodes.G_FAIL);
+
+        // 2. Com ISeamS7 rejeitando -> REJECTED_SEAM_S7_FAILED e estado terminal G_FAIL.
+        SeamS7Stub localS7 = new SeamS7Stub();
+        localS7.setApproved(false);
+        strictFacade.setSeamS7(localS7);
+
+        AgiN1GateFacade.Proposal memory p2 = _defaultProposal();
+        p2.proposalHash = keccak256("agi-n1-s7-failed");
+        p2.nonce = 2;
+        bytes memory sig2 = _signProposal(strictFacade, PROPOSER_PK, p2, ctx);
+        AgiN1GateFacade.FacadeDecision memory dFailed = strictFacade.evaluateProposalWithCompliance(p2, ctx, sig2);
+        assertFalse(dFailed.approved);
+        assertEq(dFailed.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertEq(strictFacade.lastTerminalState(), ReasonCodes.G_FAIL);
+
+        // 3. Com ISeamS7 aprovado -> APPROVED e digest S7 vinculado ao recibo selado.
+        localS7.setApproved(true);
+        AgiN1GateFacade.Proposal memory p3 = _defaultProposal();
+        p3.proposalHash = keccak256("agi-n1-s7-approved");
+        p3.nonce = 3;
+        bytes memory sig3 = _signProposal(strictFacade, PROPOSER_PK, p3, ctx);
+        AgiN1GateFacade.FacadeDecision memory dOk = strictFacade.evaluateProposalWithCompliance(p3, ctx, sig3);
+        assertTrue(dOk.approved);
+        assertEq(dOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(strictFacade.lastTerminalState(), ReasonCodes.APPROVED);
+        assertTrue(strictFacade.receiptSeamS7Digest(dOk.receipt.receiptHash) != bytes32(0));
     }
 }

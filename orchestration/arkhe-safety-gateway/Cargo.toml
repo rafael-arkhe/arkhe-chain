@@ -7,14 +7,15 @@ description = "Gateway federado de E-stop e relayer de heartbeat on-chain sobre 
 
 [dependencies]
 arkhe-federation-proto = { path = "../../integration/arkhe-federation-proto" }
+arkhe-health = { workspace = true, features = ["axum"] }
 arkhe-kernel = { path = "../../kernel/arkhe-kernel" }
-arkhe-observability = { path = "../../probes/arkhe-observability", default-features = false }
+arkhe-lease-distributor = { path = "../arkhe-lease-distributor" }
+arkhe-observability.workspace = true
 arkhe-safety-daemon = { path = "../arkhe-safety-daemon" }
 arkhe-safety-transport.workspace = true
 arkhe-telemetry.workspace = true
 tonic = { version = "0.12", features = ["transport", "tls"] }
 async-trait.workspace = true
-base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 ciborium.workspace = true
@@ -22,7 +23,6 @@ clap = { workspace = true, features = ["derive", "env"] }
 ed25519-dalek.workspace = true
 hex.workspace = true
 libc = "0.2"
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -33,6 +33,7 @@ tracing.workspace = true
 arkhe-core = { path = "../../kernel/arkhe-core" }
 arkhe-gate = { path = "../../kernel/arkhe-gate" }
 arkhe-governance = { path = "../../governance/arkhe-governance" }
+arkhe-safety-daemon = { path = "../arkhe-safety-daemon", features = ["sim-test-only"] }
 rcgen = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.12", features = ["transport", "tls"] }

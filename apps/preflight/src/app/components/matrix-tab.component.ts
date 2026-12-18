@@ -72,9 +72,9 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
           </button>
         </div>
 
-        <!-- Search input & Report Export -->
+        <!-- Search input & Report Export controls -->
         <div class="flex flex-wrap items-center gap-2">
-          <div class="w-64">
+          <div class="w-56">
             <arkhe-form-field
               controlId="matrix-search-input"
               label="Buscar verificação"
@@ -91,12 +91,24 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                 svgIcon="search"></mat-icon>
             </arkhe-form-field>
           </div>
-          <app-report-export-actions
-            testIdPrefix="matrix"
-            [compact]="true"
-            [disabled]="!verificationReport()"
-            (exportJson)="exportReportJson.emit()"
-            (exportCsv)="exportReportCsv.emit()" />
+          <div class="flex items-center gap-1.5 text-xs">
+            <app-report-export-actions
+              testIdPrefix="matrix"
+              [compact]="true"
+              [disabled]="!verificationReport()"
+              (exportJson)="exportReportJson.emit()"
+              (exportCsv)="exportReportCsv.emit()" />
+            <button
+              type="button"
+              data-testid="matrix-print-report"
+              aria-label="Imprimir relatório de verificação"
+              [disabled]="!verificationReport()"
+              (click)="printReport.emit()"
+              class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed">
+              <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
+              <span>Imprimir</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -253,6 +265,7 @@ export class MatrixTabComponent {
   readonly downloadPythonScript = output<void>();
   readonly exportReportJson = output<void>();
   readonly exportReportCsv = output<void>();
+  readonly printReport = output<void>();
 
   readonly filterStatusAnnouncement = computed(() => {
     const shown = this.filteredChecks().length;

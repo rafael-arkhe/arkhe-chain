@@ -44,10 +44,29 @@ export interface ReleaseAudioRequest {
   audioId: string;
 }
 
+export interface AudioMetricsDspResult {
+  rmsEnergyDistance: number;
+  zeroCrossingDelta: number;
+  spectralCentroidCosine: number;
+  chromaCorrelation: number;
+  sampleRate: number;
+  analyzedDurationSec: number;
+  computeTimeMs: number;
+}
+
+export interface ComputeAudioMetricsRequest {
+  type: 'COMPUTE_AUDIO_METRICS';
+  requestId: number;
+  sampleRate: number;
+  pcmA: Float32Array;
+  pcmB: Float32Array;
+}
+
 export type PreflightWorkerRequest =
   | RegisterAudioRequest
   | RunVerificationRequest
-  | ReleaseAudioRequest;
+  | ReleaseAudioRequest
+  | ComputeAudioMetricsRequest;
 
 export interface AudioRegisteredResponse {
   type: 'AUDIO_REGISTERED';
@@ -73,6 +92,12 @@ export interface AudioReleasedResponse {
   audioId: string;
 }
 
+export interface AudioMetricsResultResponse {
+  type: 'AUDIO_METRICS_RESULT';
+  requestId: number;
+  metrics: AudioMetricsDspResult;
+}
+
 export interface WorkerErrorResponse {
   type: 'ERROR';
   requestId: number;
@@ -83,4 +108,5 @@ export type PreflightWorkerResponse =
   | AudioRegisteredResponse
   | VerificationResultResponse
   | AudioReleasedResponse
+  | AudioMetricsResultResponse
   | WorkerErrorResponse;

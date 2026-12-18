@@ -27,13 +27,14 @@ use arkhe_safety_gateway::{
     daemon_client::SafetyDaemonClient,
     jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_BRIDGE_DRAIN_TIMEOUT},
     jules_wire::{
-        read_frame, write_frame, ContentHash, Did, RequestIdentity, SafetyClearance,
-        SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntent, WorkIntentType,
+        read_frame, write_frame, ContentHash, Did, JulesWorkIntent, RequestIdentity,
+        SafetyClearance, SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntentType,
         MAX_IPC_FRAME_BYTES,
     },
     relayer::{
-        HeartbeatRelayer, HeartbeatStateResponse, OnChainSafetyStatus, RelayerConfig,
-        RelayerTickOutcome, SafetyPlaneOnChainClient, XClockSupervisorClient,
+        derive_evm_proof_hash, DistributorError, EvmSafetyPlaneState, HeartbeatRelayer,
+        RelayerConfig, RelayerTickOutcome, SafetyPlaneEvmClient, XClockHeartbeatState,
+        XClockObserver,
     },
 };
 use async_trait::async_trait;
@@ -66,7 +67,7 @@ fn current_uid() -> u32 {
 
 fn sample_jules_request(prompt: &str) -> SidecarEvalRequest {
     SidecarEvalRequest {
-        intent: WorkIntent {
+        intent: JulesWorkIntent {
             requested_by: Did("did:arkhe:jules-agent".into()),
             intent_type: WorkIntentType::RunJulesSession,
             target: ContentHash::hash(b"rafael-arkhe/quadratic-agi"),
@@ -158,42 +159,45 @@ async fn spawn_mock_jules_sidecar(
 }
 
 struct MockXClockSupervisor {
-    state: Mutex<Result<HeartbeatStateResponse, String>>,
+    state: Mutex<Result<XClockHeartbeatState, String>>,
 }
 
 #[async_trait]
-impl XClockSupervisorClient for MockXClockSupervisor {
-    async fn query_heartbeat_state(&self) -> Result<HeartbeatStateResponse, String> {
-        self.state.lock().unwrap().clone()
+impl XClockObserver for MockXClockSupervisor {
+    async fn fetch_heartbeat_state(&self) -> Result<XClockHeartbeatState, DistributorError> {
+        self.state
+            .lock()
+            .unwrap()
+            .clone()
+            .map_err(DistributorError::XClock)
     }
 }
 
 struct MockSafetyPlaneOnChain {
-    status: Mutex<OnChainSafetyStatus>,
+    status: Mutex<EvmSafetyPlaneState>,
     recorded: Mutex<Vec<(u64, u64, [u8; 32])>>,
 }
 
 #[async_trait]
-impl SafetyPlaneOnChainClient for MockSafetyPlaneOnChain {
+impl SafetyPlaneEvmClient for MockSafetyPlaneOnChain {
+    async fn fetch_safety_state(&self) -> Result<EvmSafetyPlaneState, DistributorError> {
+        Ok(self.status.lock().unwrap().clone())
+    }
+
     async fn record_heartbeat(
         &self,
         juno_height: u64,
         juno_timestamp: u64,
         proof_hash: [u8; 32],
-    ) -> Result<String, String> {
+    ) -> Result<String, DistributorError> {
         self.recorded
             .lock()
             .unwrap()
             .push((juno_height, juno_timestamp, proof_hash));
         let mut st = self.status.lock().unwrap();
         st.last_heartbeat_block_height = juno_height;
-        st.last_heartbeat_timestamp = juno_timestamp;
-        st.heartbeat_fresh = true;
+        st.is_heartbeat_fresh = true;
         Ok(format!("0xtx-{juno_height}"))
-    }
-
-    async fn query_onchain_status(&self) -> Result<OnChainSafetyStatus, String> {
-        Ok(self.status.lock().unwrap().clone())
     }
 }
 
@@ -435,7 +439,7 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     .unwrap();
 
     let supervisor = Arc::new(MockXClockSupervisor {
-        state: Mutex::new(Ok(HeartbeatStateResponse {
+        state: Mutex::new(Ok(XClockHeartbeatState {
             tick_count: 1,
             last_block_height: 100,
             last_block_time: 1_700_000_000,
@@ -446,12 +450,13 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
         })),
     });
     let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(OnChainSafetyStatus {
-            heartbeat_fresh: true,
+        status: Mutex::new(EvmSafetyPlaneState {
             circuit_breaker_tripped: false,
-            last_heartbeat_block_height: 99,
-            last_heartbeat_timestamp: 1_699_999_990,
+            safety_veto_active: false,
+            heartbeat_enforced: true,
             heartbeat_ttl_seconds: 30,
+            last_heartbeat_block_height: 99,
+            is_heartbeat_fresh: true,
         }),
         recorded: Mutex::new(Vec::new()),
     });
@@ -467,7 +472,7 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
     );
 
     // 1. Ciclo nominal: lê xclock-heartbeat-supervisor, chama recordHeartbeat em SafetyPlane.sol,
-    //    sincroniza TTL com arkhe-safety-daemon.
+    //    sincroniza TTL com arkhe-safety-daemon usando proof_hash SHA-256 canônico.
     let outcome = relayer.sync_once_at(1_700_000_005).await;
     assert!(matches!(
         outcome,
@@ -476,7 +481,12 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
             ..
         }
     ));
-    assert_eq!(onchain.recorded.lock().unwrap().len(), 1);
+    let expected_proof = derive_evm_proof_hash(100, 1_700_000_000, "block-hash-100");
+    {
+        let recorded = onchain.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], (100, 1_700_000_000, expected_proof));
+    }
 
     let kernel_client =
         UnixSocketSafetyPlaneClient::new(daemon_sock.clone(), Duration::from_millis(300))
@@ -550,7 +560,9 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
             &self,
             _request: Request<CoherenceReport>,
         ) -> Result<Response<QuarantineAck>, Status> {
-            Err(Status::unimplemented("peer only receives quarantine orders"))
+            Err(Status::unimplemented(
+                "peer only receives quarantine orders",
+            ))
         }
 
         async fn propagate_quarantine(
@@ -612,13 +624,12 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
     let clock = Arc::new(MockMonotonicClock::new(1_000_000_000));
     let daemon_key = SigningKey::from_bytes(&[0x62u8; 32]);
     let daemon_vk = daemon_key.verifying_key();
-    let (daemon_journal, _daemon_writer) =
-        arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
-            dir.join("daemon-audit.ndjson"),
-            daemon_key.clone(),
-            arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
-        )
-        .unwrap();
+    let (daemon_journal, _daemon_writer) = arkhe_safety_daemon::audit::AuditJournalHandle::spawn(
+        dir.join("daemon-audit.ndjson"),
+        daemon_key.clone(),
+        arkhe_safety_daemon::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+    )
+    .unwrap();
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -694,7 +705,7 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
     });
 
     let supervisor = Arc::new(MockXClockSupervisor {
-        state: Mutex::new(Ok(HeartbeatStateResponse {
+        state: Mutex::new(Ok(XClockHeartbeatState {
             tick_count: 1,
             last_block_height: 100,
             last_block_time: 1_700_000_000,
@@ -705,12 +716,13 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
         })),
     });
     let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(OnChainSafetyStatus {
-            heartbeat_fresh: true,
+        status: Mutex::new(EvmSafetyPlaneState {
             circuit_breaker_tripped: false,
-            last_heartbeat_block_height: 99,
-            last_heartbeat_timestamp: 1_699_999_990,
+            safety_veto_active: false,
+            heartbeat_enforced: true,
             heartbeat_ttl_seconds: 30,
+            last_heartbeat_block_height: 99,
+            is_heartbeat_fresh: true,
         }),
         recorded: Mutex::new(Vec::new()),
     });
@@ -809,12 +821,20 @@ fn gateway_rejects_startup_without_signing_key() {
         .arg("--admin-socket")
         .arg(dir.join("admin.sock"))
         .output()
-        .expect("run arkhe-safety-gateway without signing key");
+        .expect("executar arkhe-safety-gateway sem chave");
+
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !output.status.success(),
-        "arkhe-safety-gateway must fail closed when no Ed25519 signing key is configured"
+        "arkhe-safety-gateway deve falhar fechado quando nenhuma chave Ed25519 é configurada"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+            || stderr.contains("chave")
+            || stderr.contains("signing"),
+        "mensagem de erro deve orientar sobre chave obrigatória, obtido: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -931,6 +951,10 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
         .await
         .expect("serve_admin_socket must exit cleanly after draining")
         .expect("admin_handle join");
+    assert!(
+        !admin_sock.exists(),
+        "admin_socket deve ser removido após drenagem"
+    );
 
     let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);

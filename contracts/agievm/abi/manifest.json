@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "b26874aa41437e8d29ed9c54051e0f62507a0ead7fda69ba5da116c3ccc84868",
+      "abi_sha256": "0973789b34d4a22b75531e329d637bf111a3bf486d687398a84fecbfba1afe29",
       "file": "ActionGate.json",
-      "file_sha256": "2ece501aa1deb64f06779e392b5750885d5aa070059ed48da481b9f9d40e3c75"
+      "file_sha256": "9ecb49a733fdb64d5acabbadd276f4f513c61a49f442101f3598b7b8b0adc697"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -11,9 +11,14 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "f656c4543aadc191d62acd3aa25a6e67229a1fbda8219b2e27c1d0a0d708b110",
+      "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "8974efa02e93e4dcde2f8fbe3ef5ee5cf40ee5bc4388c304da412bda372ad78e"
+      "file_sha256": "e055b8adcc1083b9beeabfe1645a0b6273b9b77ab63611b3a8d77d99e053c315"
+    },
+    "AutomataDcapQuoteAdapter": {
+      "abi_sha256": "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
+      "file": "AutomataDcapQuoteAdapter.json",
+      "file_sha256": "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c"
     },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
@@ -51,9 +56,9 @@
       "file_sha256": "d1268900fa81392d741d85e41959575623afb4e577658ff10a29964d82e0457c"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
+      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552"
+      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",

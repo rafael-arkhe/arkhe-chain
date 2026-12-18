@@ -21,8 +21,8 @@ required-features = ["mmr"]
 default = ["gate", "mmr", "ethercat", "perception"]
 gate = ["dep:arkhe-core", "dep:arkhe-kernel", "dep:arkhe-governance"]
 mmr = ["dep:arkhe-verify-core"]
-ethercat = ["dep:arkhe-ethercat-bus", "dep:arkhe-barrier"]
-sim-test-only = ["ethercat", "arkhe-ethercat-bus/sim-test-only", "dep:ed25519-dalek", "dep:hex"]
+ethercat = ["dep:arkhe-ethercat-types", "dep:arkhe-barrier"]
+sim-test-only = ["ethercat", "arkhe-ethercat-types/sim-test-only", "dep:ed25519-dalek", "dep:hex"]
 dev-auth = ["ethercat", "dep:ed25519-dalek"]
 perception = ["dep:arkhe-perception"]
 
@@ -31,7 +31,7 @@ arkhe-verify-core = { path = "../../../verification/crates/arkhe-verify-core", d
 arkhe-core = { path = "../../../kernel/arkhe-core", optional = true }
 arkhe-kernel = { path = "../../../kernel/arkhe-kernel", optional = true }
 arkhe-governance = { path = "../../../governance/arkhe-governance", optional = true }
-arkhe-ethercat-bus = { path = "../../../integration/arkhe-ethercat-bus", optional = true }
+arkhe-ethercat-types = { path = "../../../integration/arkhe-ethercat-types", optional = true }
 arkhe-barrier = { path = "../../../barrier/arkhe-barrier", optional = true }
 arkhe-perception = { path = "../../../cognition/arkhe-perception", optional = true }
 ed25519-dalek = { workspace = true, optional = true }
@@ -40,4 +40,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+arkhe-ethercat-bus = { path = "../../../integration/arkhe-ethercat-bus", default-features = false, features = ["sim-test-only"] }
 ed25519-dalek.workspace = true

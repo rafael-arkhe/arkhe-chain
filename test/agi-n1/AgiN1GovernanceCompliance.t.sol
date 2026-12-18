@@ -12,6 +12,7 @@ import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 import {WormGraphN1Anchor} from "@agi-n1/WormGraphN1Anchor.sol";
 
@@ -48,6 +49,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     ModelRegistry private modelRegistry;
     SafetyPlane private safetyPlane;
     AgiN1GateFacade private gate;
+    SeamS7Stub private seamS7;
     WormGraphReceiptAnchor private baseAnchor;
     WormGraphN1Anchor private n1Anchor;
 
@@ -96,6 +98,8 @@ contract AgiN1GovernanceComplianceTest is Test {
         safetyPlane.setAuthorizedAttendant(attendant, true);
 
         gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        seamS7 = new SeamS7Stub();
+        gate.setSeamS7(seamS7);
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
@@ -540,6 +544,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor unlinkedBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade atomicGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        atomicGate.setSeamS7(seamS7);
         atomicGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor unlinkedN1Anchor =
             new WormGraphN1Anchor(unlinkedBaseAnchor, verifier, safetyPlane, atomicGate);
@@ -660,6 +665,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor secondBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade secondGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        secondGate.setSeamS7(seamS7);
         secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor secondN1Anchor = new WormGraphN1Anchor(secondBaseAnchor, verifier, safetyPlane, secondGate);
         secondBaseAnchor.setActionGate(address(secondN1Anchor));

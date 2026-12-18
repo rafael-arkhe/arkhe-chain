@@ -35,7 +35,7 @@ jobs:
         with:
           manifests: |
             verification/crates/arkhe-verify-core/Cargo.toml
-            verification/crates/arkhe-host-dispatch/Cargo.toml
+            orchestration/arkhe-host-dispatch/Cargo.toml
             verification/crates/arkhe-policy-verify-wasm/Cargo.toml
           extra-paths: |
             verification/**

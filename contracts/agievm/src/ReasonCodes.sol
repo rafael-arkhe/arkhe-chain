@@ -83,6 +83,11 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_UNAUTHORIZED_ISSUER = keccak256("REJECTED_UNAUTHORIZED_ISSUER");
     bytes32 internal constant REJECTED_IDENTITY_POLICY_MISMATCH = keccak256("REJECTED_IDENTITY_POLICY_MISMATCH");
 
+    // Códigos canônicos do Seam S7 e estado terminal de curto-circuito G_FAIL.
+    bytes32 internal constant G_FAIL = keccak256("G_FAIL");
+    bytes32 internal constant REJECTED_SEAM_S7_MISSING = keccak256("REJECTED_SEAM_S7_MISSING");
+    bytes32 internal constant REJECTED_SEAM_S7_FAILED = keccak256("REJECTED_SEAM_S7_FAILED");
+
     // Códigos canônicos da integração BitLLM Fase 0 (validação de recibos de inferência na camada G4).
     bytes32 internal constant REJECTED_INVALID_INFERENCE_RECEIPT = keccak256("REJECTED_INVALID_INFERENCE_RECEIPT");
     bytes32 internal constant REJECTED_MODEL_WEIGHTS_MISMATCH = keccak256("REJECTED_MODEL_WEIGHTS_MISMATCH");
