@@ -12,8 +12,11 @@ import {
 } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import * as d3 from 'd3';
+import { MelodicNote } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
 import { AudioSynthService } from '../services/audio-synth.service';
+import { ContourSplitView } from './contour-split-view';
+import { ContourDeltaView } from './contour-delta-view';
 
 export interface ContourTableRow {
   beat: number;
@@ -24,10 +27,76 @@ export interface ContourTableRow {
   delta: number | null;
 }
 
+export interface ContourHoverData {
+  beat: number;
+  pitchA: number | null;
+  pitchB: number | null;
+}
+
+export interface ContourHoverEvent {
+  data: ContourHoverData;
+  position: { x: number; y: number };
+}
+
+export interface ContourPitchBounds {
+  minPitch: number;
+  maxPitch: number;
+}
+
+export interface ContourViewportContract {
+  notesA: readonly MelodicNote[];
+  notesB: readonly MelodicNote[];
+  titleA: string;
+  titleB: string;
+  pitchBounds: ContourPitchBounds;
+  maxBeat: number;
+  contourRows: readonly ContourTableRow[];
+  isStepped: boolean;
+  playbackProgress: number;
+  chartSummary: string;
+  onHoverChange: (event: ContourHoverEvent | null) => void;
+}
+
+export function computeContourPitchBounds(
+  notesA: readonly MelodicNote[],
+  notesB: readonly MelodicNote[],
+): ContourPitchBounds {
+  const pitches: number[] = [];
+  for (const note of notesA) {
+    if (Number.isFinite(note.pitch)) {
+      pitches.push(note.pitch);
+    }
+  }
+  for (const note of notesB) {
+    if (Number.isFinite(note.pitch)) {
+      pitches.push(note.pitch);
+    }
+  }
+
+  if (pitches.length === 0) {
+    return { minPitch: 60, maxPitch: 72 };
+  }
+
+  const rawMin = Math.min(...pitches);
+  const rawMax = Math.max(...pitches);
+  let minPitch = Math.max(0, Math.floor(rawMin) - 2);
+  let maxPitch = Math.min(127, Math.ceil(rawMax) + 2);
+
+  if (minPitch >= maxPitch) {
+    if (maxPitch < 127) {
+      maxPitch = Math.min(127, minPitch + 2);
+    } else {
+      minPitch = Math.max(0, maxPitch - 2);
+    }
+  }
+
+  return { minPitch, maxPitch };
+}
+
 @Component({
   selector: 'app-melodic-contour-d3',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule],
+  imports: [MatIconModule, ContourSplitView, ContourDeltaView],
   template: `
     <div class="rounded-2xl border border-slate-800 bg-slate-900/50 p-5 space-y-4">
       <!-- Section Header -->
@@ -48,7 +117,7 @@ export interface ContourTableRow {
           <div
             role="group"
             aria-label="Modo de visualização do contorno"
-            class="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5"
+            class="flex rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-950 p-0.5"
           >
             <button
               type="button"
@@ -85,7 +154,7 @@ export interface ContourTableRow {
             (click)="toggleCurveType()"
             [attr.aria-pressed]="isStepped()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="gesture"></mat-icon>
             <span>Curva em Degrau</span>
@@ -98,7 +167,7 @@ export interface ContourTableRow {
             [attr.aria-expanded]="showDataTable()"
             aria-controls="melodic-contour-data-table"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="table_chart"></mat-icon>
             <span>{{ showDataTable() ? 'Ocultar Tabela' : 'Tabela de Dados' }}</span>
@@ -122,10 +191,20 @@ export interface ContourTableRow {
         </div>
 
         <div class="flex items-center space-x-2 text-[11px]">
-          <span class="px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-bold flex items-center gap-1">
-            <mat-icon class="text-xs" aria-hidden="true" svgIcon="check_circle"></mat-icon>
+          <span
+            data-testid="smith-waterman-badge"
+            [attr.data-decision-status]="pipeline.decisionStatus()"
+            class="px-2 py-0.5 rounded-full border font-bold flex items-center gap-1"
+            [class]="decisionBadge().classes"
+          >
+            <mat-icon
+              class="text-xs"
+              aria-hidden="true"
+              [svgIcon]="decisionBadge().icon"
+              [attr.data-icon-name]="decisionBadge().icon"
+            ></mat-icon>
             Alinhamento Smith-Waterman: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
-            (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do Limiar' : 'Abaixo do Limiar' }})
+            (Status: {{ decisionBadge().label }})
           </span>
         </div>
       </div>
@@ -140,7 +219,38 @@ export interface ContourTableRow {
         (blur)="onChartBlur()"
         (keydown)="onChartKeydown($event)"
       >
-        <div #chartContainer class="w-full h-80 sm:h-96"></div>
+        @switch (viewMode()) {
+          @case ('superimposed') {
+            <div #chartContainer class="w-full h-80 sm:h-96" data-contour-view="superimposed"></div>
+          }
+          @case ('split') {
+            <app-contour-split-view
+              [notesA]="targetA().notes"
+              [notesB]="targetB().notes"
+              [titleA]="targetA().title"
+              [titleB]="targetB().title"
+              [pitchBounds]="pitchBounds()"
+              [maxBeat]="maxBeat()"
+              [contourRows]="contourRows()"
+              [isStepped]="isStepped()"
+              [playbackProgress]="audio.playbackProgress()"
+              [chartSummary]="chartSummary()"
+              (hoverChange)="onSubcomponentHover($event)"
+            />
+          }
+          @case ('diff') {
+            <app-contour-delta-view
+              [titleA]="targetA().title"
+              [titleB]="targetB().title"
+              [maxBeat]="maxBeat()"
+              [contourRows]="contourRows()"
+              [isStepped]="isStepped()"
+              [playbackProgress]="audio.playbackProgress()"
+              [chartSummary]="chartSummary()"
+              (hoverChange)="onSubcomponentHover($event)"
+            />
+          }
+        }
         <p class="sr-only" aria-live="polite" aria-atomic="true">{{ keyboardAnnouncement() }}</p>
 
         <!-- Tooltip overlay -->
@@ -312,11 +422,50 @@ export class MelodicContourD3 {
   readonly showDataTable = signal<boolean>(false);
   readonly focusedRowIndex = signal<number>(-1);
 
-  readonly hoveredData = signal<{ beat: number; pitchA: number | null; pitchB: number | null } | null>(null);
+  readonly hoveredData = signal<ContourHoverData | null>(null);
   readonly tooltipPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
   readonly dismissedAnnouncement = signal<string>('');
 
   readonly Math = Math;
+
+  readonly pitchBounds = computed<ContourPitchBounds>(() =>
+    computeContourPitchBounds(this.pipeline.activeTargetA().notes, this.pipeline.activeTargetB().notes),
+  );
+
+  readonly maxBeat = computed<number>(() => {
+    const notesA = this.pipeline.activeTargetA().notes;
+    const notesB = this.pipeline.activeTargetB().notes;
+    const maxBeatA = notesA.length ? notesA[notesA.length - 1].onset + notesA[notesA.length - 1].duration : 10;
+    const maxBeatB = notesB.length ? notesB[notesB.length - 1].onset + notesB[notesB.length - 1].duration : 10;
+    return Math.max(maxBeatA, maxBeatB, 9.5);
+  });
+
+  readonly decisionBadge = computed<{
+    icon: 'check_circle' | 'info' | 'warning_amber';
+    label: string;
+    classes: string;
+  }>(() => {
+    switch (this.pipeline.decisionStatus()) {
+      case 'above_threshold':
+        return {
+          icon: 'check_circle',
+          label: 'Acima do Limiar',
+          classes: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20',
+        };
+      case 'below_threshold':
+        return {
+          icon: 'info',
+          label: 'Abaixo do Limiar',
+          classes: 'bg-sky-500/10 text-sky-300 border-sky-500/20',
+        };
+      case 'uncalibrated':
+        return {
+          icon: 'warning_amber',
+          label: 'Não Calibrado',
+          classes: 'bg-amber-500/10 text-amber-300 border-amber-500/20',
+        };
+    }
+  });
 
   readonly contourRows = computed<ContourTableRow[]>(() => {
     const notesA = this.pipeline.activeTargetA().notes;
@@ -389,25 +538,42 @@ export class MelodicContourD3 {
     });
 
     effect(() => {
-      // Re-render whenever notes, preset, viewMode, or curve type changes
+      // Re-render superimposed chart whenever notes, preset, viewMode, curve type, or host container changes
       this.pipeline.activeTargetA();
       this.pipeline.activeTargetB();
-      this.viewMode();
+      const mode = this.viewMode();
       this.isStepped();
+      this.chartContainer();
       this.focusedRowIndex.set(-1);
-      this.renderChart();
+      this.hoveredData.set(null);
+      if (mode === 'superimposed') {
+        this.renderChart();
+      }
     });
 
     effect(() => {
-      // Update playhead line position
+      // Update playhead line position in superimposed mode
       const progress = this.audio.playbackProgress();
-      this.updatePlayhead(progress);
+      if (this.viewMode() === 'superimposed') {
+        this.updatePlayhead(progress);
+      }
     });
   }
 
   private onResize = () => {
-    this.renderChart();
+    if (this.viewMode() === 'superimposed') {
+      this.renderChart();
+    }
   };
+
+  onSubcomponentHover(event: ContourHoverEvent | null): void {
+    if (!event) {
+      this.hoveredData.set(null);
+      return;
+    }
+    this.hoveredData.set(event.data);
+    this.tooltipPos.set(event.position);
+  }
 
   targetA() {
     return this.pipeline.activeTargetA();
@@ -519,9 +685,7 @@ export class MelodicContourD3 {
     if (!notesA.length && !notesB.length) return;
 
     // Maximum beat length
-    const maxBeatA = notesA.length ? notesA[notesA.length - 1].onset + notesA[notesA.length - 1].duration : 10;
-    const maxBeatB = notesB.length ? notesB[notesB.length - 1].onset + notesB[notesB.length - 1].duration : 10;
-    const maxBeat = Math.max(maxBeatA, maxBeatB, 9.5);
+    const maxBeat = this.maxBeat();
 
     // Create SVG
     const svg = d3
@@ -552,15 +716,16 @@ export class MelodicContourD3 {
     // Scales
     const xScale = d3.scaleLinear().domain([0, maxBeat]).range([margin.left, margin.left + innerWidth]);
 
-    const minPitch = 59; // B3
-    const maxPitch = 71; // B4
+    const { minPitch, maxPitch } = this.pitchBounds();
     const yScale = d3.scaleLinear().domain([minPitch, maxPitch]).range([margin.top + innerHeight, margin.top]);
 
     // Curve factory
     const curveFactory = this.isStepped() ? d3.curveStepAfter : d3.curveMonotoneX;
 
-    // Gridlines (Pitches / Horizontal)
-    const pitches = d3.range(minPitch, maxPitch + 1);
+    // Gridlines (Pitches / Horizontal) with adaptive tick density for wide pitch spans
+    const pitchSpan = Math.max(1, maxPitch - minPitch);
+    const pitchStep = pitchSpan <= 16 ? 1 : pitchSpan <= 32 ? 2 : pitchSpan <= 48 ? 4 : pitchSpan <= 72 ? 6 : 12;
+    const pitches = d3.range(minPitch, maxPitch + 1, pitchStep);
     svg
       .append('g')
       .attr('class', 'grid-horizontal')
@@ -653,133 +818,75 @@ export class MelodicContourD3 {
       .y1((d) => yScale(d.pitch))
       .curve(curveFactory);
 
-    const mode = this.viewMode();
+    // Superimposed view: Area fills, lines, note markers, and pitch labels
+    svg
+      .append('path')
+      .datum(dataPointsA)
+      .attr('fill', 'url(#grad-a)')
+      .attr('d', areaGenA);
 
-    if (mode === 'superimposed' || mode === 'split') {
-      // Area Fill Target A
-      svg
-        .append('path')
-        .datum(dataPointsA)
-        .attr('fill', 'url(#grad-a)')
-        .attr('d', areaGenA);
+    svg
+      .append('path')
+      .datum(dataPointsB)
+      .attr('fill', 'url(#grad-b)')
+      .attr('d', areaGenB);
 
-      // Area Fill Target B
-      svg
-        .append('path')
-        .datum(dataPointsB)
-        .attr('fill', 'url(#grad-b)')
-        .attr('d', areaGenB);
+    svg
+      .append('path')
+      .datum(dataPointsB)
+      .attr('fill', 'none')
+      .attr('stroke', '#f43f5e')
+      .attr('stroke-width', 2.8)
+      .attr('stroke-dasharray', '5 4')
+      .attr('d', lineGenB);
 
-      // Target B Line (Rose, dashed or subtle offset)
-      svg
-        .append('path')
-        .datum(dataPointsB)
-        .attr('fill', 'none')
-        .attr('stroke', '#f43f5e')
-        .attr('stroke-width', 2.8)
-        .attr('stroke-dasharray', mode === 'superimposed' ? '5 4' : 'none')
-        .attr('d', lineGenB);
+    svg
+      .append('path')
+      .datum(dataPointsA)
+      .attr('fill', 'none')
+      .attr('stroke', '#f59e0b')
+      .attr('stroke-width', 3)
+      .attr('d', lineGenA);
 
-      // Target A Line (Amber, solid glowing)
-      svg
-        .append('path')
-        .datum(dataPointsA)
-        .attr('fill', 'none')
-        .attr('stroke', '#f59e0b')
-        .attr('stroke-width', 3)
-        .attr('d', lineGenA);
+    svg
+      .append('g')
+      .attr('data-series', 'target-a')
+      .selectAll('circle')
+      .data(dataPointsA)
+      .join('circle')
+      .attr('cx', (d) => xScale(d.beat))
+      .attr('cy', (d) => yScale(d.pitch))
+      .attr('r', 4.5)
+      .attr('fill', '#f59e0b')
+      .attr('stroke', '#1e293b')
+      .attr('stroke-width', 1.5);
 
-      // Circles for Target A
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(dataPointsA)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yScale(d.pitch))
-        .attr('r', 4.5)
-        .attr('fill', '#f59e0b')
-        .attr('stroke', '#1e293b')
-        .attr('stroke-width', 1.5);
+    svg
+      .append('g')
+      .attr('data-series', 'target-b')
+      .selectAll('circle')
+      .data(dataPointsB)
+      .join('circle')
+      .attr('cx', (d) => xScale(d.beat))
+      .attr('cy', (d) => yScale(d.pitch))
+      .attr('r', 3.5)
+      .attr('fill', '#f43f5e')
+      .attr('stroke', '#1e293b')
+      .attr('stroke-width', 1.5);
 
-      // Circles for Target B
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(dataPointsB)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yScale(d.pitch))
-        .attr('r', 3.5)
-        .attr('fill', '#f43f5e')
-        .attr('stroke', '#1e293b')
-        .attr('stroke-width', 1.5);
-
-      // Pitch Name text labels at prominent peaks
-      svg
-        .append('g')
-        .selectAll('text')
-        .data(dataPointsA)
-        .join('text')
-        .attr('x', (d) => xScale(d.beat))
-        .attr('y', (d) => yScale(d.pitch) - 8)
-        .attr('text-anchor', 'middle')
-        .attr('fill', 'rgba(254, 240, 138, 0.9)')
-        .attr('font-size', '9px')
-        .attr('font-family', 'JetBrains Mono, monospace')
-        .attr('font-weight', 'bold')
-        .text((d) => d.name);
-    } else if (mode === 'diff') {
-      // Differential Ribbon mode: shows absolute pitch delta across time
-      const diffPoints: { beat: number; delta: number }[] = [];
-      const len = Math.min(dataPointsA.length, dataPointsB.length);
-      for (let i = 0; i < len; i++) {
-        const beat = dataPointsA[i].beat;
-        const delta = Math.abs(dataPointsA[i].pitch - dataPointsB[i].pitch);
-        diffPoints.push({ beat, delta });
-      }
-
-      const yDiffScale = d3.scaleLinear().domain([0, 12]).range([margin.top + innerHeight, margin.top]);
-
-      const diffAreaGen = d3
-        .area<{ beat: number; delta: number }>()
-        .x((d) => xScale(d.beat))
-        .y0(margin.top + innerHeight)
-        .y1((d) => yDiffScale(d.delta))
-        .curve(curveFactory);
-
-      const diffLineGen = d3
-        .line<{ beat: number; delta: number }>()
-        .x((d) => xScale(d.beat))
-        .y((d) => yDiffScale(d.delta))
-        .curve(curveFactory);
-
-      // Shaded area
-      svg.append('path').datum(diffPoints).attr('fill', 'rgba(16, 185, 129, 0.25)').attr('d', diffAreaGen);
-      svg.append('path').datum(diffPoints).attr('fill', 'none').attr('stroke', '#10b981').attr('stroke-width', 3).attr('d', diffLineGen);
-
-      svg
-        .append('g')
-        .selectAll('circle')
-        .data(diffPoints)
-        .join('circle')
-        .attr('cx', (d) => xScale(d.beat))
-        .attr('cy', (d) => yDiffScale(d.delta))
-        .attr('r', 4)
-        .attr('fill', '#10b981')
-        .attr('stroke', '#064e3b');
-
-      // Zero delta baseline indicator
-      svg
-        .append('text')
-        .attr('x', margin.left + 15)
-        .attr('y', margin.top + innerHeight - 10)
-        .attr('fill', '#34d399')
-        .attr('font-size', '11px')
-        .attr('font-family', 'JetBrains Mono, monospace')
-        .attr('font-weight', 'bold')
-        .text('DELTA = 0 SEMITONS (CONTORNO MELÓDICO 100% IDÊNTICO)');
-    }
+    svg
+      .append('g')
+      .selectAll('text')
+      .data(dataPointsA)
+      .join('text')
+      .attr('x', (d) => xScale(d.beat))
+      .attr('y', (d) => yScale(d.pitch) - 8)
+      .attr('text-anchor', 'middle')
+      .attr('fill', 'rgba(254, 240, 138, 0.9)')
+      .attr('font-size', '9px')
+      .attr('font-family', 'JetBrains Mono, monospace')
+      .attr('font-weight', 'bold')
+      .text((d) => d.name);
 
     // Playhead glowing lines
     svg

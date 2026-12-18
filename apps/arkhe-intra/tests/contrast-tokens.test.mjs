@@ -473,3 +473,79 @@ test('WCAG 2.2 SC 1.4.11: development.css interactive selectors meet >= 3:1 in l
     }
   }
 });
+
+test('WCAG 2.2 SC 1.4.11: API keys input and directory modal button borders meet >= 3:1 in light and dark themes', () => {
+  const borderCases = [
+    {
+      selector: '.api-key-secret-box input',
+      prop: 'border',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#ecfdf5'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)', 'var(--arkhe-pass-bg)'],
+    },
+    {
+      selector: '.directory-action-btn.secondary',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#f9fbff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.directory-action-btn.primary',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#f9fbff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.directory-close-btn',
+      prop: 'border',
+      expectedToken: 'var(--arkhe-input-border)',
+      lightSurfaces: ['#ffffff', '#f9fbff'],
+      darkSurfaces: ['var(--arkhe-surface-lowest)'],
+    },
+    {
+      selector: '.directory-action-btn.danger-soft',
+      prop: 'border-color',
+      expectedToken: 'var(--arkhe-fail)',
+      lightSurfaces: ['#fff0ee', '#f9fbff'],
+      darkSurfaces: ['var(--arkhe-fail-bg)', 'var(--arkhe-surface-lowest)'],
+    },
+  ];
+
+  for (const item of borderCases) {
+    const rule = credentialsRules.get(item.selector);
+    assert.ok(rule, `credentials.css must define ${item.selector}`);
+
+    const rawDecl = rule.get(item.prop);
+    assert.ok(rawDecl, `${item.selector} must declare ${item.prop}`);
+
+    const borderColorDecl =
+      item.prop === 'border' ? extractBorderColor(rawDecl) : rawDecl.trim();
+    assert.equal(
+      borderColorDecl,
+      item.expectedToken,
+      `${item.selector} ${item.prop} must use ${item.expectedToken}, got "${rawDecl}"`,
+    );
+
+    const lightBorderHex = resolveColor(borderColorDecl, lightTokens);
+    for (const surface of item.lightSurfaces) {
+      const surfaceHex = resolveColor(surface, lightTokens);
+      const ratio = contrastRatio(lightBorderHex, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `${item.selector} (light) border ${lightBorderHex} vs ${surface} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    const darkBorderHex = resolveColor(borderColorDecl, darkTokens);
+    for (const surface of item.darkSurfaces) {
+      const surfaceHex = resolveColor(surface, darkTokens);
+      const ratio = contrastRatio(darkBorderHex, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `${item.selector} (dark) border ${darkBorderHex} vs ${surface} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+});
