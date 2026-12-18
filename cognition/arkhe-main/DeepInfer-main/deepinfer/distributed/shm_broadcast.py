@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Derived from vLLM; modified by DeepSeek.
 
+import hashlib
+import hmac
+import io
 import os
 import pickle
+import secrets
+import struct
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -28,6 +33,123 @@ from deepinfer.logger import init_logger
 from deepinfer.utils import get_ip, get_open_port, is_valid_ipv6_address
 
 logger = init_logger(__name__)
+
+FRAME_MAGIC = b"DIMQ"
+FRAME_VERSION = 1
+FRAME_PREFIX_STRUCT = struct.Struct(">4sBI")
+HMAC_KEY_SIZE = 32
+HMAC_TAG_SIZE = 32
+FRAME_HEADER_SIZE = FRAME_PREFIX_STRUCT.size + HMAC_TAG_SIZE
+
+ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        # Safe builtin data constructors
+        ("builtins", "bytearray"),
+        ("builtins", "bytes"),
+        ("builtins", "complex"),
+        ("builtins", "frozenset"),
+        ("builtins", "range"),
+        ("builtins", "set"),
+        ("builtins", "slice"),
+        # NumPy 2.x and 1.x array/scalar reconstruction
+        ("numpy", "dtype"),
+        ("numpy", "ndarray"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy._core.numeric", "_frombuffer"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy.core.numeric", "_frombuffer"),
+        # PyTorch metadata types
+        ("torch", "Size"),
+        ("torch", "bfloat16"),
+        ("torch", "bool"),
+        ("torch", "complex64"),
+        ("torch", "complex128"),
+        ("torch", "float16"),
+        ("torch", "float32"),
+        ("torch", "float64"),
+        ("torch", "float8_e4m3fn"),
+        ("torch", "float8_e4m3fnuz"),
+        ("torch", "float8_e5m2"),
+        ("torch", "float8_e5m2fnuz"),
+        ("torch", "int16"),
+        ("torch", "int32"),
+        ("torch", "int64"),
+        ("torch", "int8"),
+        ("torch", "uint16"),
+        ("torch", "uint32"),
+        ("torch", "uint64"),
+        ("torch", "uint8"),
+        # DeepInfer distributed metadata types
+        ("deepinfer.model_executor.parallel_utils.communication_op", "TensorMetadata"),
+        ("deepinfer.model_executor.input_metadata.input_metadata", "InputMetadata"),
+        ("deepinfer.model_executor.input_metadata.input_metadata", "InputMetadataV4"),
+        ("deepinfer.model_executor.input_metadata.input_metadata", "InputMetadataVL"),
+        ("deepinfer.model_executor.input_metadata.input_metadata", "InputMetadataV4VL"),
+        ("deepinfer.model_executor.input_metadata.prepare_tensor_input_zos", "DecodeInputsZOS"),
+        ("deepinfer.model_executor.input_metadata.prepare_tensor_input_zos", "CommonDecodeBuffersZOS"),
+    }
+)
+
+
+class RestrictedUnpickler(pickle.Unpickler):
+    """Unpickler restricted to an explicit allowlist of safe data constructors."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) not in ALLOWED_PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(f"Disallowed pickle global: {module}.{name}")
+        return super().find_class(module, name)
+
+
+def restricted_loads(payload: bytes) -> Any:
+    """Deserialize pickle payload using RestrictedUnpickler."""
+    return RestrictedUnpickler(io.BytesIO(payload)).load()
+
+
+def _validate_auth_key(auth_key: bytes) -> None:
+    if not isinstance(auth_key, bytes) or len(auth_key) != HMAC_KEY_SIZE:
+        raise ValueError(f"MessageQueue auth_key must be {HMAC_KEY_SIZE} bytes")
+
+
+def pack_authenticated_frame(payload: bytes, auth_key: bytes) -> bytes:
+    """Wrap serialized payload with versioned header and HMAC-SHA256 tag."""
+    _validate_auth_key(auth_key)
+    prefix = FRAME_PREFIX_STRUCT.pack(FRAME_MAGIC, FRAME_VERSION, len(payload))
+    tag = hmac.new(auth_key, prefix + payload, hashlib.sha256).digest()
+    return prefix + tag + payload
+
+
+def unpack_authenticated_frame(
+    raw_frame: bytes | memoryview,
+    auth_key: bytes,
+    *,
+    allow_trailing: bool = False,
+) -> bytes:
+    """Verify frame header and HMAC-SHA256 tag in constant time before returning payload."""
+    _validate_auth_key(auth_key)
+    if len(raw_frame) < FRAME_HEADER_SIZE:
+        raise ValueError("Truncated MessageQueue frame")
+
+    prefix = bytes(raw_frame[: FRAME_PREFIX_STRUCT.size])
+    magic, version, payload_len = FRAME_PREFIX_STRUCT.unpack(prefix)
+    if magic != FRAME_MAGIC or version != FRAME_VERSION:
+        raise ValueError("Invalid MessageQueue frame header")
+
+    expected_total = FRAME_HEADER_SIZE + payload_len
+    if allow_trailing:
+        if expected_total > len(raw_frame):
+            raise ValueError("Invalid MessageQueue frame length")
+    elif expected_total != len(raw_frame):
+        raise ValueError("Invalid MessageQueue frame length")
+
+    tag = bytes(raw_frame[FRAME_PREFIX_STRUCT.size : FRAME_HEADER_SIZE])
+    payload = bytes(raw_frame[FRAME_HEADER_SIZE:expected_total])
+    expected_tag = hmac.new(auth_key, prefix + payload, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("Invalid MessageQueue frame HMAC")
+
+    return payload
 
 
 class ShmRingBuffer:
@@ -157,6 +279,7 @@ class Handle:
     buffer_handle: tuple[int, int, int, str] | None = None
     local_subscribe_port: int | None = None
     remote_subscribe_port: int | None = None
+    auth_key: bytes = field(default_factory=lambda: secrets.token_bytes(HMAC_KEY_SIZE), repr=False)
 
 
 class MessageQueue:
