@@ -738,13 +738,34 @@ fn pg_audit_to_global(entry: PgKillSwitchAuditEntry) -> KillSwitchAuditEntry {
 /// Pluggable durable journal backend for `arkhe-capability-broker`, supporting
 /// both single-node SQLite WAL and multi-node PostgreSQL with FORCE RLS.
 pub enum BrokerJournal {
-    Sqlite(std::sync::Mutex<SqliteDispatchJournal>),
+    Sqlite(Arc<std::sync::Mutex<SqliteDispatchJournal>>),
     Postgres(PgDispatchJournal),
 }
 
 impl BrokerJournal {
     pub fn sqlite(journal: SqliteDispatchJournal) -> Self {
-        Self::Sqlite(std::sync::Mutex::new(journal))
+        Self::Sqlite(Arc::new(std::sync::Mutex::new(journal)))
+    }
+
+    /// Executa uma operação síncrona do `SqliteDispatchJournal` fora das threads
+    /// worker do Tokio por meio de `tokio::task::spawn_blocking`.
+    pub async fn run_sqlite_blocking<T, F>(
+        journal: &Arc<std::sync::Mutex<SqliteDispatchJournal>>,
+        op: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut SqliteDispatchJournal) -> Result<T, String> + Send + 'static,
+    {
+        let journal = Arc::clone(journal);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = journal
+                .lock()
+                .map_err(|_| "sqlite journal mutex poisoned".to_string())?;
+            op(&mut guard)
+        })
+        .await
+        .map_err(|e| format!("sqlite blocking task failed: {e}"))?
     }
 
     pub async fn global_kill_switch_state(&self) -> Result<GlobalKillSwitchState, String> {
@@ -827,7 +848,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<Reservation, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .reserve_authenticated(caller, operation, binding, nonce),
             Self::Postgres(j) => j.reserve_authenticated(caller, operation, binding, nonce),
@@ -844,7 +865,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<Reservation, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .reserve_payment(caller, operation, binding, closed_mandate, nonce),
             Self::Postgres(j) => {
@@ -863,7 +884,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<Reservation, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .reserve_payment_authenticated(caller, operation, binding, closed_mandate, nonce),
             Self::Postgres(j) => {
@@ -880,7 +901,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<Reservation, String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .reserve(caller, operation, binding),
             Self::Postgres(j) => j.reserve(caller, operation, binding),
@@ -896,7 +917,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<(), String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .complete(caller, operation, binding, receipt),
             Self::Postgres(j) => j.complete(caller, operation, binding, receipt),
@@ -913,7 +934,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<(), String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .complete_reconciled(caller, operation, binding, expected_fence, receipt),
             Self::Postgres(j) => {
@@ -932,7 +953,7 @@ impl DispatchJournal for BrokerJournal {
     ) -> Result<(), String> {
         match self {
             Self::Sqlite(j) => j
-                .get_mut()
+                .lock()
                 .map_err(|_| "sqlite journal mutex poisoned".to_string())?
                 .escalate_manual_reconciliation(caller, operation, binding, expected_fence, reason),
             Self::Postgres(j) => {
@@ -1154,6 +1175,58 @@ impl<R: PolicyResolver, X: AsyncCapabilityExecutor> BrokerDaemonState<R, X> {
         allowed_admin_uids: Vec<u32>,
     ) -> Result<Self, String> {
         let journal = BrokerJournal::sqlite(SqliteDispatchJournal::open_halted(db_path)?);
+        let broker = AsyncCapabilityBroker::new(
+            ContainmentGate::with_capability_gate(
+                resolver,
+                capability_gate,
+                arkhe_kernel::kill_switch_model::EStopState::Nominal,
+            ),
+            journal,
+            executor,
+        );
+        Ok(Self {
+            broker,
+            backend_description: format!("sqlite:{}", db_path.display()),
+            allowed_admin_uids,
+        })
+    }
+
+    /// Abre o broker em modo fail-closed no SQLite (`SqliteDispatchJournal::open_halted`)
+    /// fora das threads worker do Tokio via `tokio::task::spawn_blocking`.
+    pub async fn open_halted_async(
+        db_path: &Path,
+        resolver: R,
+        executor: X,
+        allowed_admin_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        Self::open_halted_with_gate_async(
+            db_path,
+            resolver,
+            arkhe_gate::Gate {
+                capabilities: Vec::new(),
+            },
+            executor,
+            allowed_admin_uids,
+        )
+        .await
+    }
+
+    /// Abre o broker em modo fail-closed no SQLite (`SqliteDispatchJournal::open_halted`)
+    /// com um conjunto explícito de capacidades `arkhe-gate`, executando a abertura
+    /// síncrona em `tokio::task::spawn_blocking`.
+    pub async fn open_halted_with_gate_async(
+        db_path: &Path,
+        resolver: R,
+        capability_gate: arkhe_gate::Gate,
+        executor: X,
+        allowed_admin_uids: Vec<u32>,
+    ) -> Result<Self, String> {
+        let db_path_owned = db_path.to_path_buf();
+        let sqlite_journal =
+            tokio::task::spawn_blocking(move || SqliteDispatchJournal::open_halted(&db_path_owned))
+                .await
+                .map_err(|e| format!("sqlite open_halted blocking task failed: {e}"))??;
+        let journal = BrokerJournal::sqlite(sqlite_journal);
         let broker = AsyncCapabilityBroker::new(
             ContainmentGate::with_capability_gate(
                 resolver,
