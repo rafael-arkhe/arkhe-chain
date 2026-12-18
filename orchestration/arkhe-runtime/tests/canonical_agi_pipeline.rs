@@ -365,6 +365,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
         calls: exec_calls.clone(),
     };
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
 
@@ -373,6 +374,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             store.as_ref(),
             Some((&journal, &executor)),
             Some(bridge),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -447,6 +449,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let (sk, vk) = telemetry_keys();
 
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     for (bad_bundle, expected_verdict) in [
         (
             sign_host_telemetry(&sk, intent.digest(), 500_000, 850_000, 700_000),
@@ -466,6 +469,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
                 store.as_ref(),
                 Some((&journal, &executor)),
                 Some(PythonCognitionBridge::new(BridgeConfig::default())),
+                &acal_monitor,
                 Some(&verifier),
                 &intent,
                 Some(&analysis),
@@ -534,11 +538,13 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
 
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let err = runtime
         .execute_governed_agi_pipeline(
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&offline),
             &intent,
             Some(&analysis),
@@ -588,11 +594,13 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
         )
         .with_agi_gate_binding(binding.clone()),
     };
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -641,6 +649,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -674,12 +683,13 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
 
 #[tokio::test]
 async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_formal_state() {
+    use arkhe_runtime::acal_monitor::{AcalMonitorService, AcalMonitorSnapshot};
     use arkhe_runtime::lean_bridge::CommittedFormalState;
     use arkhe_runtime::server::{commit_protected_via_canonical_pipeline, ProposedWork};
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
-        routing::post,
+        routing::{get, post},
         Json, Router,
     };
     use tower::ServiceExt;
@@ -717,6 +727,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let (sk, vk) = telemetry_keys();
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
     let latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>> = Arc::new(Mutex::new(None));
+    let acal_monitor = Arc::new(AcalMonitorService::new());
 
     let st_store = store.clone();
     let st_runtime = runtime.clone();
@@ -725,42 +736,54 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let st_verifier = verifier.clone();
     let st_latest = latest_formal_state.clone();
     let st_policy = policy.clone();
+    let st_acal_work = acal_monitor.clone();
+    let st_acal_snap = acal_monitor.clone();
 
-    let app = Router::new().route(
-        "/v1/work",
-        post(move |Json(work): Json<ProposedWork>| {
-            let store = st_store.clone();
-            let runtime = st_runtime.clone();
-            let journal = st_journal.clone();
-            let executor = st_executor.clone();
-            let verifier = st_verifier.clone();
-            let latest = st_latest.clone();
-            let policy = st_policy.clone();
-            async move {
-                let res = commit_protected_via_canonical_pipeline(
-                    &runtime,
-                    store.as_ref(),
-                    Some((journal.as_ref(), executor.as_ref())),
-                    Some(PythonCognitionBridge::new(BridgeConfig::default())),
-                    Some(verifier.as_ref()),
-                    Some(&vk),
-                    latest.as_ref(),
-                    &policy,
-                    work,
-                    now,
-                    arkhe_l10n::Locale::EnUs,
-                )
-                .await;
-                match res {
-                    Ok(val) => (StatusCode::OK, Json(val)),
-                    Err(err) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": format!("{err:?}") })),
-                    ),
+    let app = Router::new()
+        .route(
+            "/v1/work",
+            post(move |Json(work): Json<ProposedWork>| {
+                let store = st_store.clone();
+                let runtime = st_runtime.clone();
+                let journal = st_journal.clone();
+                let executor = st_executor.clone();
+                let verifier = st_verifier.clone();
+                let latest = st_latest.clone();
+                let policy = st_policy.clone();
+                let acal_monitor = st_acal_work.clone();
+                async move {
+                    let res = commit_protected_via_canonical_pipeline(
+                        &runtime,
+                        store.as_ref(),
+                        Some((journal.as_ref(), executor.as_ref())),
+                        Some(PythonCognitionBridge::new(BridgeConfig::default())),
+                        acal_monitor.as_ref(),
+                        Some(verifier.as_ref()),
+                        Some(&vk),
+                        latest.as_ref(),
+                        &policy,
+                        work,
+                        now,
+                        arkhe_l10n::Locale::EnUs,
+                    )
+                    .await;
+                    match res {
+                        Ok(val) => (StatusCode::OK, Json(val)),
+                        Err(err) => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": format!("{err:?}") })),
+                        ),
+                    }
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .route(
+            "/v1/acal/snapshot",
+            get(move || {
+                let acal_monitor = st_acal_snap.clone();
+                async move { Json(acal_monitor.snapshot()) }
+            }),
+        );
 
     let payload = serde_json::json!({
         "intent": intent,
@@ -770,6 +793,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     });
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -814,4 +838,74 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
             "missing envelope for {key}"
         );
     }
+
+    // Verifica que o AcalMonitorService compartilhado acumulou o passo 1 via POST /v1/work.
+    let snap_1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/acal/snapshot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_1_resp.status(), StatusCode::OK);
+    let snap_1: AcalMonitorSnapshot =
+        serde_json::from_slice(&to_bytes(snap_1_resp.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(snap_1.step_index, 1);
+    assert_eq!(snap_1.monitored_evaluations, 1);
+    assert!(snap_1.previous_focus.is_some());
+    assert!(snap_1.metacognition_active);
+
+    // Aplica lesão metacognitiva e envia 2ª chamada consecutiva a POST /v1/work protegido:
+    // passos devem acumular (1 -> 2) e a lesão deve permanecer preservada em GET /v1/acal/snapshot.
+    assert!(acal_monitor.lesion_metacognition());
+
+    let mut intent_2 = intent.clone();
+    intent_2.request_identity = RequestIdentity::new(b"req-agi-canonical-2");
+    intent_2.claimed_created_at = now + 1;
+    let telemetry_bundle_2 =
+        sign_host_telemetry(&sk, intent_2.digest(), 950_000, 885_000, 725_000);
+    let payload_2 = serde_json::json!({
+        "intent": intent_2,
+        "worker_record": analysis,
+        "telemetry": sample_telemetry(),
+        "telemetry_attestation": telemetry_bundle_2,
+    });
+
+    let response_2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload_2).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response_2.status(), StatusCode::OK);
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 2);
+
+    let snap_2_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/acal/snapshot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_2_resp.status(), StatusCode::OK);
+    let snap_2: AcalMonitorSnapshot =
+        serde_json::from_slice(&to_bytes(snap_2_resp.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(snap_2.step_index, 2);
+    assert_eq!(snap_2.monitored_evaluations, 2);
+    assert!(snap_2.previous_focus.is_some());
+    assert!(!snap_2.metacognition_active);
+    assert_eq!(snap_2.monitoring_authority, "observational_only");
 }

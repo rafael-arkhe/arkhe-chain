@@ -8,6 +8,7 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
+    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
     http_error::{resolve_locale, HttpApiError},
@@ -70,6 +71,8 @@ pub struct MetacognitiveAssessmentSummary {
     pub sample_count: u32,
     pub uncertainty: String,
     pub assessment_record_digest: Digest32,
+    #[serde(default)]
+    pub tau_label: String,
 }
 
 /// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
@@ -269,6 +272,10 @@ pub struct ShadowRsiResponse {
     pub cases_evaluated: u32,
     pub uncertainty_bps: u16,
     pub metacognitive_assessment: MetacognitiveAssessmentSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
+    #[serde(default)]
+    pub tau_label: String,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -556,6 +563,7 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+    acal_monitor: Arc<AcalMonitorService>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -580,6 +588,7 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
+            acal_monitor: Arc::new(AcalMonitorService::new()),
         }
     }
 
@@ -593,6 +602,11 @@ where
         provider: Arc<dyn CohortCalibrationProvider>,
     ) -> Self {
         self.calibration = Some(provider);
+        self
+    }
+
+    pub fn with_acal_monitor(mut self, acal_monitor: Arc<AcalMonitorService>) -> Self {
+        self.acal_monitor = acal_monitor;
         self
     }
 
@@ -859,6 +873,7 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
+            tau_label: String::new(),
         };
 
         let proposal_digest = record.output_digest;
@@ -887,6 +902,8 @@ where
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
             metacognitive_assessment,
+            acal_snapshot: None,
+            tau_label: String::new(),
             worker_record: record,
             persisted_record_hash,
             containment_decision,

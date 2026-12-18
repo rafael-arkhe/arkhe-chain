@@ -435,6 +435,7 @@ impl<R: PolicyResolver> Runtime<R> {
         store: &S,
         dispatch: Option<(&J, &X)>,
         bridge: Option<PythonCognitionBridge>,
+        _acal_monitor: &crate::acal_monitor::AcalMonitorService,
         formal_verifier: Option<&dyn lean_bridge::FormalKernelVerifier>,
         intent: &WorkIntent,
         admitted_analysis: Option<&WorkerExecutionRecord>,

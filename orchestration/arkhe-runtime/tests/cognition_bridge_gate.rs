@@ -471,6 +471,10 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert_eq!(snap_1.step_index, 1);
     assert_eq!(snap_1.monitored_evaluations, 1);
     assert!(snap_1.previous_focus.is_some());
+    assert!(snap_1.metacognition_active);
+
+    // Lesão aplicada no monitor compartilhado deve persistir na 2ª avaliação consecutiva.
+    assert!(state.acal_monitor.lesion_metacognition());
 
     // 2ª avaliação assíncrona consecutiva: step_index deve avançar e previous_focus persistir.
     let _eval_2 = state
@@ -488,6 +492,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert_eq!(snap_2.step_index, 2);
     assert_eq!(snap_2.monitored_evaluations, 2);
     assert!(snap_2.previous_focus.is_some());
+    assert!(!snap_2.metacognition_active);
 
     // Valida exposição do snapshot observacional via rota HTTP em `server.rs`.
     let app = build_router(state);
@@ -510,5 +515,6 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert_eq!(json["step_index"], 2);
     assert_eq!(json["monitored_evaluations"], 2);
     assert!(json["previous_focus"].is_string());
+    assert_eq!(json["metacognition_active"], false);
     assert_eq!(json["monitoring_authority"], "observational_only");
 }

@@ -2388,6 +2388,16 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
         .metacognitive_assessment
         .evidence_coverage_bps
         .is_some());
+    assert_eq!(rsi_ok_body.metacognitive_assessment.tau_label, "DERIVADO");
+    assert_eq!(rsi_ok_body.tau_label, "DERIVADO");
+    assert!(arkhe_metacognition::TauEpistemicStatus::is_valid_tau_label(
+        &rsi_ok_body.tau_label
+    ));
+    let acal_snap = rsi_ok_body
+        .acal_snapshot
+        .as_ref()
+        .expect("ShadowRsiResponse deve propagar AcalMonitorSnapshot");
+    assert_eq!(acal_snap.monitoring_authority, "observational_only");
     assert_eq!(rsi_ok_body.worker_record.confidence_bps, Some(8_000));
     assert!(store
         .get(rsi_ok_body.persisted_record_hash)
