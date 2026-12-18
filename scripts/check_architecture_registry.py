@@ -350,6 +350,35 @@ def load_registry(registry_path: Path) -> dict:
                     f"Contrato CosmWasm reservado {contract_name!r} sem campo obrigatório {field!r}"
                 )
 
+    reserved_python = data.get("reserved_python_packages", {})
+    if not isinstance(reserved_python, dict):
+        raise ValueError(
+            "Seção [reserved_python_packages] inválida em architecture-registry.toml"
+        )
+    for pkg_name, entry in reserved_python.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_python_packages.{pkg_name}]")
+        for field in ("owner_repo", "canonical_path"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Pacote Python reservado {pkg_name!r} sem campo obrigatório {field!r}"
+                )
+        if entry.get("kind") != "python":
+            raise ValueError(
+                f"Pacote Python reservado {pkg_name!r} deve declarar kind = 'python'"
+            )
+        if "directory_names" in entry:
+            dir_names = entry["directory_names"]
+            if (
+                not isinstance(dir_names, list)
+                or not dir_names
+                or not all(isinstance(d, str) and d.strip() for d in dir_names)
+            ):
+                raise ValueError(
+                    f"Pacote Python reservado {pkg_name!r} possui 'directory_names' inválido "
+                    f"(esperada lista não vazia de strings)"
+                )
+
     excluded_integrations = data.get("excluded_integrations", {})
     if not isinstance(excluded_integrations, dict):
         raise ValueError("Seção [excluded_integrations] inválida em architecture-registry.toml")
@@ -1714,6 +1743,13 @@ def validate_repository(
         )
     )
 
+    # 13c. Validar pacotes Python reservados (ex.: causal-topological-blockchain em arkhe-chain).
+    errors.extend(
+        validate_reserved_python_packages(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
+    )
+
     # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
     errors.extend(
         validate_git_dependency_ancestry(
@@ -2463,6 +2499,114 @@ def validate_python_copilot_boundaries(
                     f"{repo_name}:{rel_file}; proprietário canônico único: "
                     f"{owner_repo}:{canonical_path}"
                 )
+
+    return errors
+
+
+def _normalize_python_package_name(name: str) -> str:
+    """Normaliza nome de pacote Python segundo PEP 503."""
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def validate_reserved_python_packages(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Valida propriedade canônica de pacotes Python em [reserved_python_packages] (fail-closed)."""
+    errors: list[str] = []
+    reserved_python = registry.get("reserved_python_packages", {})
+    if not isinstance(reserved_python, dict) or not reserved_python:
+        return errors
+
+    dir_to_spec: dict[str, tuple[str, str, str]] = {}
+    norm_pkg_to_spec: dict[str, tuple[str, str, str]] = {}
+    for pkg_name, entry in sorted(reserved_python.items()):
+        if not isinstance(entry, dict):
+            continue
+        owner_repo = str(entry.get("owner_repo", "")).strip()
+        canonical_path = str(entry.get("canonical_path", "")).strip().strip("/")
+        if not owner_repo or not canonical_path:
+            continue
+        spec_tuple = (pkg_name, owner_repo, canonical_path)
+        norm_pkg_to_spec[_normalize_python_package_name(pkg_name)] = spec_tuple
+        raw_dir_names = entry.get("directory_names", [pkg_name])
+        if isinstance(raw_dir_names, list):
+            for dirname in raw_dir_names:
+                if isinstance(dirname, str) and dirname.strip():
+                    dir_to_spec[dirname.strip()] = spec_tuple
+
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        current_dir = Path(dirpath)
+        is_root = current_dir == repo_root
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
+                continue
+            if dirname in dir_to_spec:
+                pkg_name, owner_repo, canonical_path = dir_to_spec[dirname]
+                rel_dir = (current_dir / dirname).relative_to(repo_root).as_posix()
+                if repo_name != owner_repo:
+                    errors.append(
+                        f"Pacote Python reservado {pkg_name!r} proibido em {repo_name} "
+                        f"(diretório '{rel_dir}'); proprietário canônico único: "
+                        f"{owner_repo}:{canonical_path}"
+                    )
+                    continue
+                if rel_dir != canonical_path:
+                    errors.append(
+                        f"Pacote Python reservado {pkg_name!r} fora do caminho canônico em "
+                        f"{repo_name}: encontrado em '{rel_dir}', esperado em '{canonical_path}'"
+                    )
+                    continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        if "pyproject.toml" in filenames:
+            pyproject_path = current_dir / "pyproject.toml"
+            try:
+                pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            project_tbl = pyproject_data.get("project")
+            if not isinstance(project_tbl, dict):
+                continue
+            raw_name = project_tbl.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            norm_name = _normalize_python_package_name(raw_name)
+            if norm_name in norm_pkg_to_spec:
+                pkg_name, owner_repo, canonical_path = norm_pkg_to_spec[norm_name]
+                rel_dir = current_dir.relative_to(repo_root).as_posix()
+                rel_file = f"{rel_dir}/pyproject.toml" if rel_dir != "." else "pyproject.toml"
+                if repo_name != owner_repo:
+                    errors.append(
+                        f"Pacote Python reservado {pkg_name!r} proibido em {repo_name} "
+                        f"({rel_file}); proprietário canônico único: "
+                        f"{owner_repo}:{canonical_path}"
+                    )
+                elif rel_dir != canonical_path:
+                    errors.append(
+                        f"Pacote Python reservado {pkg_name!r} fora do caminho canônico em "
+                        f"{repo_name}: encontrado em {rel_file}, esperado em "
+                        f"{canonical_path}/pyproject.toml"
+                    )
+
+    if (repo_root / ".git").exists():
+        for pkg_name, entry in sorted(reserved_python.items()):
+            if not isinstance(entry, dict):
+                continue
+            owner_repo = str(entry.get("owner_repo", "")).strip()
+            canonical_path = str(entry.get("canonical_path", "")).strip().strip("/")
+            if owner_repo == repo_name and canonical_path:
+                expected_pyproject = repo_root / canonical_path / "pyproject.toml"
+                if not expected_pyproject.is_file():
+                    errors.append(
+                        f"Pacote Python canônico {pkg_name!r} ausente em "
+                        f"{repo_name}:{canonical_path}/pyproject.toml"
+                    )
 
     return errors
 
