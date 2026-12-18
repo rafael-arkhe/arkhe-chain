@@ -38,6 +38,19 @@ logger = init_logger(__name__)
 
 _PR_SET_PDEATHSIG = 1
 
+ALLOWED_SLAVE_RPC_METHODS: frozenset[str] = frozenset(
+    {
+        "load_model",
+        "stop",
+        "profile_num_available_blocks",
+        "init_cache_engine",
+        "warm_up_model",
+        "clone_and_zero_states_and_blocks_on_default_stream",
+        "execute_model_step",
+        "flush_inflight_reqs",
+    }
+)
+
 
 def set_pdeathsig(sig: int = signal.SIGKILL) -> None:
     """Ask the kernel to send `sig` to this process when its parent dies (libc prctl)."""
@@ -126,11 +139,18 @@ class WorkerBase:
     def gpu_id(self) -> int:
         return int(os.environ["CUDA_VISIBLE_DEVICES"].split(",")[self.local_rank])
 
+    def _dispatch_slave_rpc(self, method: Any, kwargs: Any) -> Any:
+        if not isinstance(method, str) or method not in ALLOWED_SLAVE_RPC_METHODS:
+            raise ValueError(f"Disallowed slave worker RPC method: {method!r}")
+        if not isinstance(kwargs, dict):
+            raise TypeError(f"Expected dict kwargs for slave worker RPC {method!r}, got {type(kwargs).__name__}")
+        return getattr(self, method)(**kwargs)
+
     def start_slave_worker_loop(self) -> None:
         set_pdeathsig(signal.SIGKILL)
         while True:
             method, kwargs = cp_broadcast_object(None)
-            getattr(self, method)(**kwargs)
+            self._dispatch_slave_rpc(method, kwargs)
 
     def stop(self) -> None:
         # `os._exit(0)` below skips destructors, which would leave the driver worker's UB
