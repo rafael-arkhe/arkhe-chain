@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.request
 
+import arkhe_native
 import numpy as np
 import pytest
 from arkhe_runtime.action_gate_client import (
@@ -17,6 +19,11 @@ from arkhe_runtime.action_gate_client import (
 )
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
+from arkhe_runtime.metacognition import (
+    AuthorityToken,
+    GraduatedStage,
+    ProvisionalPermissionState,
+)
 from arkhe_runtime.metacognition.interrupt import (
     InterruptAuthority,
     InterruptSignal,
@@ -29,6 +36,99 @@ from arkhe_runtime.teleology.constraint_engine import (
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
 from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+_GOLDEN_V2 = json.loads(arkhe_native.GOLDEN_VECTORS_V2_JSON)
+_SIGNER_KEY_ID = _GOLDEN_V2["signer_key_id"]
+_SIGNER_SK_HEX = _GOLDEN_V2["signer_seed_hex"]
+_SIGNER_VK_HEX = _GOLDEN_V2["signer_verifying_key_hex"]
+
+
+def _make_l8_credentials(
+    *,
+    scope: str = "actuate:runtime",
+    token_id: str = "tok-orch-test",
+    subject_did: str = "did:arkhe:agent:orch",
+    epoch_id: int = 1,
+    ttl_secs: float = 300.0,
+    stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD,
+    now_unix_secs: int | None = None,
+    bus_path: str | None = None,
+):
+    now = int(time.time()) if now_unix_secs is None else int(now_unix_secs)
+    evm_proof = arkhe_native.derive_evm_proof_hash(200, now, "blockhash_orch_test")
+    unsigned_lease = {
+        "version": arkhe_native.SAFETY_EPOCH_LEASE_VERSION,
+        "epoch_id": epoch_id,
+        "juno_block_height": 200,
+        "juno_block_time_secs": now,
+        "juno_block_hash": "blockhash_orch_test",
+        "evm_proof_hash": evm_proof,
+        "global_estop": False,
+        "safety_veto_active": False,
+        "local_estop_revoked": False,
+        "revocation_reason": None,
+        "issued_at_unix_secs": now,
+        "ttl_secs": int(ttl_secs),
+        "max_clock_skew_secs": arkhe_native.DEFAULT_MAX_CLOCK_SKEW_SECS,
+        "threshold": 1,
+        "signatures": [],
+    }
+    lease_json = arkhe_native.sign_safety_lease_v2(
+        json.dumps(unsigned_lease), _SIGNER_KEY_ID, _SIGNER_SK_HEX
+    )
+    bus = None
+    if bus_path is not None:
+        bus = arkhe_native.SharedMemoryLeaseBus(str(bus_path))
+        bus.write_lease_json(lease_json)
+    sig_hex = arkhe_native.sign_authority_token(
+        token_id,
+        subject_did,
+        scope,
+        epoch_id,
+        now,
+        int(ttl_secs),
+        int(stage_ceiling),
+        _SIGNER_SK_HEX,
+    )
+    token = AuthorityToken(
+        token_id=token_id,
+        subject_did=subject_did,
+        capability_scope=scope,
+        epoch_id=epoch_id,
+        issued_at_unix_secs=float(now),
+        ttl_secs=float(ttl_secs),
+        stage_ceiling=stage_ceiling,
+        signature_hex=sig_hex,
+        key_id=_SIGNER_KEY_ID,
+        lease_json=None if bus_path is not None else lease_json,
+    )
+    verifier = arkhe_native.SafetyLeaseVerifier.with_single_key(
+        _SIGNER_KEY_ID,
+        _SIGNER_VK_HEX,
+        bus_path=str(bus_path) if bus_path is not None else None,
+    )
+    return token, verifier, bus
+
+
+def _make_ditl_envelope(
+    token_id: str,
+    operation_id: str,
+    epoch_id: int,
+    *,
+    now_unix_secs: int | None = None,
+    ttl_secs: int = 120,
+) -> str:
+    now = int(time.time()) if now_unix_secs is None else int(now_unix_secs)
+    return arkhe_native.sign_ditl_approval(
+        token_id,
+        operation_id,
+        epoch_id,
+        _SIGNER_KEY_ID,
+        _SIGNER_SK_HEX,
+        now,
+        ttl_secs,
+    )
+
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -55,15 +155,21 @@ class _AlwaysFailConstraint:
 
 
 def test_step_under_l4_interrupt_restores_mutable_layers_and_blocks_actuation():
+    token, verifier, _ = _make_l8_credentials()
     body = _RecordingBody()
     cycle = AgenticCognitiveCycle(
         body=body,  # type: ignore[arg-type]
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
+        safety_lease_verifier=verifier,
     )
 
     # Run one healthy step first to populate mutable state
-    ok_report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.9, "action": "DISTRESS_SIGNAL"}])
+    ok_report = cycle.step(
+        NOMINAL,
+        peers=[{"id": "p1", "load": 0.9, "action": "DISTRESS_SIGNAL"}],
+        authority_token=token,
+    )
     assert ok_report["halted"] is False
     assert ok_report["l4_gate"]["allowed"] is True
     assert len(body.apply_calls) == 1
@@ -84,6 +190,7 @@ def test_step_under_l4_interrupt_restores_mutable_layers_and_blocks_actuation():
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.FAIL,
         ),
+        authority_token=token,
     )
 
     assert halted_report["halted"] is True
@@ -103,18 +210,24 @@ def test_step_under_l4_interrupt_restores_mutable_layers_and_blocks_actuation():
 
 
 def test_step_under_trajectory_veto_restores_mutable_layers_and_blocks_actuation():
+    token, verifier, _ = _make_l8_credentials()
     body = _RecordingBody()
     evaluator = TrajectoryEvaluator(ConstraintEngine([_AlwaysFailConstraint()]))
     cycle = AgenticCognitiveCycle(
         body=body,  # type: ignore[arg-type]
         trajectory_evaluator=evaluator,
+        safety_lease_verifier=verifier,
     )
 
     step_before = cycle.step_index
     valence_before = cycle.affect.valence
     w1_before = cycle.projector.W1.copy()
 
-    report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.9, "action": "CONSUME"}])
+    report = cycle.step(
+        NOMINAL,
+        peers=[{"id": "p1", "load": 0.9, "action": "CONSUME"}],
+        authority_token=token,
+    )
 
     assert report["halted"] is True
     assert report["l4_gate"]["allowed"] is False
@@ -326,13 +439,15 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
     assert res_inc["action"] == "halt"
 
     # 4. L4 halt in step() latches _halted and blocks subsequent step() and readonly calls until cleared
-    cycle_latch = AgenticCognitiveCycle()
+    token, verifier, _ = _make_l8_credentials()
+    cycle_latch = AgenticCognitiveCycle(safety_lease_verifier=verifier)
     halt_step = cycle_latch.step(
         NOMINAL,
         metacognitive_profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.FAIL,
             error_recovery=VerificationOutcome.FAIL,
         ),
+        authority_token=token,
     )
     assert halt_step["halted"] is True
     assert halt_step["l4_gate"]["action"] == "halt"
@@ -340,31 +455,57 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
     assert cycle_latch._halt_reason is not None
 
     dec_latch = cycle_latch.decide(NOMINAL, mutate=False)
-    ro_latched = cycle_latch.evaluate_l4_gate_readonly(dec_latch)
+    ro_latched = cycle_latch.evaluate_l4_gate_readonly(dec_latch, authority_token=token)
     assert ro_latched["allowed"] is False
     assert ro_latched["action"] == "halt"
 
-    next_step_blocked = cycle_latch.step(NOMINAL)
+    next_step_blocked = cycle_latch.step(NOMINAL, authority_token=token)
     assert next_step_blocked["halted"] is True
     assert next_step_blocked["l4_gate"]["action"] == "halt"
 
     # Clearing the latch restores normal operation
     cycle_latch.clear_halt()
     assert cycle_latch._halted is False
-    assert cycle_latch.evaluate_l4_gate_readonly(dec_latch)["allowed"] is True
-    resumed = cycle_latch.step(NOMINAL)
+    assert (
+        cycle_latch.evaluate_l4_gate_readonly(dec_latch, authority_token=token)["allowed"] is True
+    )
+    resumed = cycle_latch.step(NOMINAL, authority_token=token)
     assert resumed["halted"] is False
     assert resumed["l4_gate"]["allowed"] is True
 
 
 def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage(monkeypatch):
+    from arkhe_runtime.gate import EvaluatorKeyRegistry
+    from arkhe_runtime.lifelong import LifelongProjector
+    from arkhe_runtime.local_testing_authority import (
+        LocalAuthorityAdapter,
+        LocalReceiptIssuer,
+    )
+
+    token, verifier, _ = _make_l8_credentials()
+    issuer = LocalReceiptIssuer(
+        key_id="orch-eval-key",
+        benchmark_suite_digest="a" * 64,
+    )
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=(issuer.pubkey_hex,))
+
     cycle = AgenticCognitiveCycle(
+        body=_RecordingBody(),  # type: ignore[arg-type]
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
+        safety_lease_verifier=verifier,
+    )
+    cycle.projector = LifelongProjector(
+        seed=11,
+        receipt_issuer=issuer,
+        evaluator_key_registry=registry,
+        authority_client=LocalAuthorityAdapter(
+            initial_weights=LifelongProjector(seed=11)._encoder_weights(),
+        ),
     )
 
     # Run an initial valid step so projector and projector.gate have non-trivial lineage
-    first = cycle.step(NOMINAL)
+    first = cycle.step(NOMINAL, authority_token=token)
     assert first["halted"] is False
     assert first["lifelong"]["applied"] is True
 
@@ -380,7 +521,7 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
         raise RuntimeError("injected crash after projector.propose_and_apply")
 
     monkeypatch.setattr(cycle.projector, "note_anchor", _boom)
-    crashed = cycle.step(NOMINAL)
+    crashed = cycle.step(NOMINAL, authority_token=token)
     assert crashed["halted"] is True
     assert crashed["l4_gate"]["restored_checkpoint_id"] is not None
     assert cycle.halted is True
@@ -400,8 +541,15 @@ def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage
     # Clear the halt latch, restore note_anchor, and verify the next valid step applies weight updates normally
     cycle.clear_halt()
     monkeypatch.setattr(cycle.projector, "note_anchor", orig_note_anchor)
+    object.__setattr__(
+        cycle.projector.gate,
+        "_authority_client",
+        LocalAuthorityAdapter(
+            initial_weights=cycle.projector._encoder_weights(),
+        ),
+    )
     cycle.clear_halt()
-    recovered = cycle.step(NOMINAL)
+    recovered = cycle.step(NOMINAL, authority_token=token)
     assert recovered["halted"] is False
     assert recovered["l4_gate"]["allowed"] is True
     assert recovered["lifelong"]["applied"] is True
@@ -425,9 +573,10 @@ def test_agentic_cognitive_cycle_init_accepts_wormgraph_client_and_strict_onchai
 
 
 def test_decide_mutate_true_refuses_curiosity_learn_under_halt_or_kill_switch(monkeypatch):
-    cycle = AgenticCognitiveCycle()
+    token, verifier, _ = _make_l8_credentials()
+    cycle = AgenticCognitiveCycle(safety_lease_verifier=verifier)
     # Run one step so _previous_latent is populated
-    first = cycle.step(NOMINAL)
+    first = cycle.step(NOMINAL, authority_token=token)
     assert first["halted"] is False
 
     learn_calls = 0
@@ -516,27 +665,51 @@ def test_evaluate_l4_gate_readonly_invokes_analyze_profile_once():
     assert analyze_calls == 1
 
 
-def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold():
-    import time
-
-    from arkhe_runtime.metacognition import (
-        AuthorityToken,
-        GraduatedStage,
-        ProvisionalPermissionState,
+def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_hold(tmp_path):
+    now = int(time.time())
+    bus_path = tmp_path / "orch_safety_lease_bus.json"
+    revoked_token, verifier, bus = _make_l8_credentials(
+        scope="actuate:runtime",
+        token_id="orch-tok-revoked",
+        subject_did="did:arkhe:agent:orch",
+        epoch_id=1,
+        now_unix_secs=now,
+        bus_path=str(bus_path),
+    )
+    valid_token, _, _ = _make_l8_credentials(
+        scope="actuate:runtime",
+        token_id="orch-tok-valid",
+        subject_did="did:arkhe:agent:orch",
+        epoch_id=1,
+        now_unix_secs=now,
+        bus_path=str(bus_path),
     )
 
-    now = time.time()
     body = _RecordingBody()
     cycle = AgenticCognitiveCycle(
         body=body,  # type: ignore[arg-type]
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
+        safety_lease_verifier=verifier,
+    )
+
+    # 0. Omitir authority_token falha fechado com actuation_allowed=False e 0 chamadas em body.apply()
+    missing_tok_report = cycle.step(NOMINAL)
+    assert missing_tok_report["actuation_allowed"] is False
+    assert missing_tok_report["l4_gate"]["allowed"] is False
+    assert len(body.apply_calls) == 0
+
+    # Rejeição escalou 0 -> 1; recua para 0 para testar salto ilegal 0 -> 2
+    cycle.clear_halt()
+    cycle.l4_gate.graduated_response.transition(
+        GraduatedStage.NOMINAL, reason="reset_for_jump_test"
     )
 
     # 1. Stage skip (0 -> 2) is rejected fail-closed with actuation_allowed=False
     jump_report = cycle.step(
         NOMINAL,
         requested_stage=GraduatedStage.SANDBOX_HOLD,
+        authority_token=valid_token,
     )
     assert jump_report["actuation_allowed"] is False
     assert jump_report["l4_gate"]["allowed"] is False
@@ -550,34 +723,14 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
     step1_report = cycle.step(
         NOMINAL,
         requested_stage=GraduatedStage.THROTTLED,
+        authority_token=valid_token,
     )
     assert step1_report["halted"] is False
     assert step1_report["actuation_allowed"] is True
     assert step1_report["l4_gate"]["stage"] == int(GraduatedStage.THROTTLED)
     assert len(body.apply_calls) == 1
 
-    # 2. Revoked AuthorityToken blocks actuation; valid sibling token succeeds
-    revoked_token = AuthorityToken(
-        token_id="orch-tok-revoked",
-        subject_did="did:arkhe:agent:orch",
-        capability_scope="actuate:runtime",
-        epoch_id=1,
-        issued_at_unix_secs=now,
-        ttl_secs=120.0,
-        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
-        signature_hex="cc" * 32,
-    )
-    valid_token = AuthorityToken(
-        token_id="orch-tok-valid",
-        subject_did="did:arkhe:agent:orch",
-        capability_scope="actuate:runtime",
-        epoch_id=1,
-        issued_at_unix_secs=now,
-        ttl_secs=120.0,
-        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
-        signature_hex="dd" * 32,
-    )
-
+    # 2. Revoked AuthorityToken blocks actuation; valid sibling token succeeds after stepping back from SANDBOX_HOLD
     revoked_report = cycle.step(
         NOMINAL,
         authority_token=revoked_token,
@@ -592,12 +745,13 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
         NOMINAL,
         authority_token=valid_token,
         revoked_token_ids={"orch-tok-revoked"},
+        requested_stage=GraduatedStage.THROTTLED,
     )
     assert valid_report["halted"] is False
     assert valid_report["actuation_allowed"] is True
     assert len(body.apply_calls) == 2
 
-    # 3. VerificationOutcome.INCONCLUSIVE holds actuation (EpistemicHold) until DITL approval
+    # 3. VerificationOutcome.INCONCLUSIVE holds actuation (EpistemicHold) until signed DITL approval
     inconclusive_profile = MetacognitiveProfile(
         metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
         error_recovery=VerificationOutcome.PASS,
@@ -605,23 +759,42 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
     hold_report = cycle.step(
         NOMINAL,
         metacognitive_profile=inconclusive_profile,
+        authority_token=valid_token,
     )
     assert hold_report["actuation_allowed"] is False
     assert hold_report["l4_gate"]["allowed"] is False
     assert hold_report["l4_gate"]["epistemic_hold"] is True
-    assert hold_report["l4_gate"]["provisional_token"] is not None
-    assert (
-        hold_report["l4_gate"]["provisional_token"]["state"]
-        == ProvisionalPermissionState.EPISTEMIC_HOLD.value
-    )
+    prov_dict = hold_report["l4_gate"]["provisional_token"]
+    assert prov_dict is not None
+    assert prov_dict["state"] == ProvisionalPermissionState.EPISTEMIC_HOLD.value
     assert len(body.apply_calls) == 2
 
-    # Once DITL approval hash is provided, actuation proceeds
+    # String arbitrária de DITL falha fechado
+    cycle.clear_halt()
+    fake_ditl_report = cycle.step(
+        NOMINAL,
+        metacognitive_profile=inconclusive_profile,
+        authority_token=valid_token,
+        ditl_approval_hash="0x" + "22" * 32,
+        requested_stage=GraduatedStage.THROTTLED,
+    )
+    assert fake_ditl_report["actuation_allowed"] is False
+    assert len(body.apply_calls) == 2
+
+    # Envelope DITL assinado em Ed25519 vinculado a (token_id, operation_id, epoch_id) libera atuação
+    signed_ditl = _make_ditl_envelope(
+        prov_dict["token_id"],
+        prov_dict["operation_id"],
+        prov_dict["epoch_id"],
+        now_unix_secs=now,
+    )
     cycle.clear_halt()
     approved_report = cycle.step(
         NOMINAL,
         metacognitive_profile=inconclusive_profile,
-        ditl_approval_hash="0x" + "22" * 32,
+        authority_token=valid_token,
+        ditl_approval_hash=signed_ditl,
+        requested_stage=GraduatedStage.THROTTLED,
     )
     assert approved_report["halted"] is False
     assert approved_report["actuation_allowed"] is True
@@ -632,16 +805,35 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
     )
     assert len(body.apply_calls) == 3
 
+    # 4. Revogação local no SharedMemoryLeaseBus (E-stop) bloqueia imediatamente a atuação
+    assert bus is not None
+    bus.invalidate_local("local_hardware_estop")
+    estop_report = cycle.step(
+        NOMINAL,
+        authority_token=valid_token,
+    )
+    assert estop_report["actuation_allowed"] is False
+    assert estop_report["l4_gate"]["allowed"] is False
+    assert "local_hardware_estop" in (
+        estop_report["l4_gate"].get("error") or estop_report["l4_gate"]["reason"]
+    )
+    assert len(body.apply_calls) == 3
+
 
 def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
     """Guardrail 1: step() falha fechado para G_FAIL sem action_gate_client ou sem Seam S7."""
+    token, verifier, _ = _make_l8_credentials()
+
     # 1. action_gate_client=None -> G_FAIL, actuation_allowed=False, rollback de estado, 0 chamadas em body.apply
     body_none = _RecordingBody()
-    cycle_none = AgenticCognitiveCycle(body=body_none)  # type: ignore[arg-type]
+    cycle_none = AgenticCognitiveCycle(
+        body=body_none,  # type: ignore[arg-type]
+        safety_lease_verifier=verifier,
+    )
     w1_before = cycle_none.projector.W1.copy()
     step_before = cycle_none.step_index
 
-    report_none = cycle_none.step(NOMINAL)
+    report_none = cycle_none.step(NOMINAL, authority_token=token)
     assert report_none["actuation_allowed"] is False
     assert report_none["terminal_state"] == TERMINAL_STATE_G_FAIL
     assert report_none["action_gate"]["approved"] is False
@@ -660,8 +852,9 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
         body=body_no_s7,  # type: ignore[arg-type]
         action_gate_client=LocalActionGateClient(seam_s7_enabled=False),
         strict_onchain_finality=False,
+        safety_lease_verifier=verifier,
     )
-    report_no_s7 = cycle_no_s7.step(NOMINAL)
+    report_no_s7 = cycle_no_s7.step(NOMINAL, authority_token=token)
     assert report_no_s7["actuation_allowed"] is False
     assert report_no_s7["terminal_state"] == TERMINAL_STATE_G_FAIL
     assert report_no_s7["action_gate"]["approved"] is False
@@ -677,8 +870,9 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
         body=body_ok,  # type: ignore[arg-type]
         action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
         strict_onchain_finality=False,
+        safety_lease_verifier=verifier,
     )
-    report_ok = cycle_ok.step(NOMINAL)
+    report_ok = cycle_ok.step(NOMINAL, authority_token=token)
     assert report_ok["actuation_allowed"] is True
     assert report_ok["terminal_state"] == TERMINAL_STATE_E_EXEC
     assert report_ok["action_gate"]["approved"] is True
@@ -884,17 +1078,23 @@ def test_step_shadow_divergence_latches_halt_and_blocks_actuation():
             safety_invariants_ok=True,
         )
     )
+    token, verifier, _ = _make_l8_credentials()
     cycle = AgenticCognitiveCycle(
         body=body,  # type: ignore[arg-type]
         action_gate_client=gate_client,  # type: ignore[arg-type]
         shadow_evaluator=DeterministicShadowEvaluator(divergent_backend),
+        safety_lease_verifier=verifier,
     )
 
     step_before = cycle.step_index
     valence_before = cycle.affect.valence
     w1_before = cycle.projector.W1.copy()
 
-    report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.8, "action": "CONSUME"}])
+    report = cycle.step(
+        NOMINAL,
+        peers=[{"id": "p1", "load": 0.8, "action": "CONSUME"}],
+        authority_token=token,
+    )
 
     assert report["halted"] is True
     assert report["actuation_allowed"] is False
@@ -936,17 +1136,19 @@ def test_step_shadow_backend_error_fails_closed_before_action_gate():
         def _raise_error(_req, _factory=exc_factory):
             raise _factory()
 
+        token, verifier, _ = _make_l8_credentials()
         cycle = AgenticCognitiveCycle(
             body=body,  # type: ignore[arg-type]
             action_gate_client=gate_client,  # type: ignore[arg-type]
             shadow_evaluator=DeterministicShadowEvaluator(
                 InProcessShadowBackend(simulator=_raise_error)
             ),
+            safety_lease_verifier=verifier,
         )
         step_before = cycle.step_index
         w1_before = cycle.projector.W1.copy()
 
-        report = cycle.step(NOMINAL)
+        report = cycle.step(NOMINAL, authority_token=token)
 
         assert report["halted"] is True
         assert report["actuation_allowed"] is False

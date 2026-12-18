@@ -300,9 +300,7 @@ class MetacognitiveGate:
 
         if effective_stage >= GraduatedStage.SANDBOX_HOLD:
             if requested_stage is not None and commit_stage and effective_stage != prev_stage:
-                self.graduated_response.transition(
-                    effective_stage, reason="stage_blocks_actuation"
-                )
+                self.graduated_response.transition(effective_stage, reason="stage_blocks_actuation")
             action = "halt" if effective_stage is GraduatedStage.HALT else "rollback"
             err = f"stage_blocks_actuation: effective_stage={effective_stage.name}({int(effective_stage)})"
             return (

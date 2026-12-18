@@ -2350,3 +2350,242 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod safety_lease_tests {
+    use super::*;
+    use arkhe_safety_lease_core::SafetyLeaseError as CoreErr;
+    use serde::Deserialize;
+
+    #[test]
+    fn golden_vectors_v2_and_v1_rejection_via_verifier() {
+        #[derive(Deserialize)]
+        struct VectorEntry {
+            now_unix_secs: u64,
+            expected_evm_proof_hash: String,
+            canonical_signing_bytes_hex: String,
+            lease: SafetyEpochLease,
+        }
+
+        #[derive(Deserialize)]
+        struct GoldenVectors {
+            signer_key_id: String,
+            signer_verifying_key_hex: String,
+            nominal_none: VectorEntry,
+            revoked_some: VectorEntry,
+            legacy_v1: VectorEntry,
+        }
+
+        let vectors: GoldenVectors =
+            serde_json::from_str(GOLDEN_VECTORS_V2_JSON).expect("parse golden vectors v2");
+        let vk = parse_ed25519_verifying_key_hex(&vectors.signer_verifying_key_hex, "vk")
+            .expect("valid verifying key");
+        let mut keys = HashMap::new();
+        keys.insert(vectors.signer_key_id.clone(), vk);
+        let verifier = PySafetyLeaseVerifier::from_trusted_map(keys, 1, None).unwrap();
+
+        let nominal = &vectors.nominal_none;
+        assert_eq!(
+            derive_evm_proof_hash(
+                nominal.lease.juno_block_height,
+                nominal.lease.juno_block_time_secs,
+                &nominal.lease.juno_block_hash,
+            ),
+            nominal.expected_evm_proof_hash
+        );
+        assert_eq!(
+            hex::encode(nominal.lease.canonical_signing_bytes()),
+            nominal.canonical_signing_bytes_hex
+        );
+        let nominal_json = serde_json::to_string(&nominal.lease).unwrap();
+        let verified = verifier
+            .verify_lease_json_at_internal(&nominal_json, Some(nominal.now_unix_secs))
+            .expect("golden nominal v2 lease must verify");
+        assert_eq!(verified.epoch_id, nominal.lease.epoch_id);
+
+        // Revoked lease fails with LocalEStopRevoked; stripping revocation fails signature
+        let revoked_json = serde_json::to_string(&vectors.revoked_some.lease).unwrap();
+        assert!(matches!(
+            verifier.verify_lease_json_at_internal(
+                &revoked_json,
+                Some(vectors.revoked_some.now_unix_secs)
+            ),
+            Err(CoreErr::LocalEStopRevoked(_))
+        ));
+        let mut stripped = vectors.revoked_some.lease.clone();
+        stripped.local_estop_revoked = false;
+        stripped.revocation_reason = None;
+        let stripped_json = serde_json::to_string(&stripped).unwrap();
+        assert!(matches!(
+            verifier.verify_lease_json_at_internal(
+                &stripped_json,
+                Some(vectors.revoked_some.now_unix_secs)
+            ),
+            Err(CoreErr::InvalidSignature { .. })
+        ));
+
+        // Legacy v1 rejected fail-closed
+        let legacy_json = serde_json::to_string(&vectors.legacy_v1.lease).unwrap();
+        assert_eq!(
+            verifier
+                .verify_lease_json_at_internal(&legacy_json, Some(vectors.legacy_v1.now_unix_secs)),
+            Err(CoreErr::UnsupportedVersion(1))
+        );
+    }
+
+    #[test]
+    fn shared_memory_bus_invalidation_blocks_immediately() {
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let now = current_unix_secs();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "arkhe-native-bus-test-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let bus = RustSharedMemoryLeaseBus::new(&path);
+        let mut keys = HashMap::new();
+        keys.insert("signer-1".to_string(), sk.verifying_key());
+        let verifier = PySafetyLeaseVerifier::from_trusted_map(
+            keys,
+            1,
+            Some(path.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+
+        let proof = derive_evm_proof_hash(2000, now, "blockhash_v2");
+        let mut lease = SafetyEpochLease {
+            version: SAFETY_EPOCH_LEASE_VERSION,
+            epoch_id: 42,
+            juno_block_height: 2000,
+            juno_block_time_secs: now,
+            juno_block_hash: "blockhash_v2".into(),
+            evm_proof_hash: proof,
+            global_estop: false,
+            safety_veto_active: false,
+            local_estop_revoked: false,
+            revocation_reason: None,
+            issued_at_unix_secs: now,
+            ttl_secs: 60,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            threshold: 1,
+            signatures: Vec::new(),
+        };
+        lease.sign_with("signer-1", &sk);
+        bus.write_lease(&lease).unwrap();
+
+        let ok = verifier.inner.verify_from_bus().expect("nominal bus lease");
+        assert_eq!(ok.epoch_id, 42);
+
+        bus.invalidate_local("local_estop_test").unwrap();
+        assert!(matches!(
+            verifier.inner.verify_from_bus(),
+            Err(CoreErr::LocalEStopRevoked(msg)) if msg == "local_estop_test"
+        ));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn authority_token_and_ditl_envelope_verify_and_reject_tampering_and_replay() {
+        let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+        let sk_hex = hex::encode(sk.to_bytes());
+        let mut keys = HashMap::new();
+        keys.insert("issuer-1".to_string(), sk.verifying_key());
+        let verifier = PySafetyLeaseVerifier::from_trusted_map(keys, 1, None).unwrap();
+        let now = 1_750_000_000u64;
+
+        let sig_hex = sign_authority_token(
+            "tok-1",
+            "did:arkhe:agent:1",
+            "actuate:runtime",
+            9,
+            now,
+            120,
+            2,
+            &sk_hex,
+        )
+        .expect("sign token");
+
+        verifier
+            .verify_authority_token_internal(
+                "tok-1",
+                "did:arkhe:agent:1",
+                "actuate:runtime",
+                9,
+                now,
+                120,
+                2,
+                "issuer-1",
+                &sig_hex,
+                "actuate:runtime",
+                Some(now + 10),
+            )
+            .expect("valid token must verify");
+
+        // Wrong scope fails
+        assert!(verifier
+            .verify_authority_token_internal(
+                "tok-1",
+                "did:arkhe:agent:1",
+                "actuate:runtime",
+                9,
+                now,
+                120,
+                2,
+                "issuer-1",
+                &sig_hex,
+                "actuate:gripper",
+                Some(now + 10),
+            )
+            .is_err());
+
+        // Signed DITL envelope verifies once, rejects binding mismatch and replay
+        let env_json = sign_ditl_approval(
+            "ephold-1",
+            "metacognitive_profile_gate",
+            9,
+            "issuer-1",
+            &sk_hex,
+            now,
+            30,
+        )
+        .expect("sign ditl");
+
+        // Wrong epoch fails before consuming
+        assert!(verifier
+            .verify_ditl_approval_internal(
+                &env_json,
+                "ephold-1",
+                "metacognitive_profile_gate",
+                10,
+                Some(now + 5),
+            )
+            .is_err());
+
+        // Valid verification returns 64-char BLAKE3 digest
+        let digest = verifier
+            .verify_ditl_approval_internal(
+                &env_json,
+                "ephold-1",
+                "metacognitive_profile_gate",
+                9,
+                Some(now + 5),
+            )
+            .expect("valid ditl envelope must verify");
+        assert_eq!(digest.len(), 64);
+
+        // Replay of the same envelope must fail closed
+        assert!(verifier
+            .verify_ditl_approval_internal(
+                &env_json,
+                "ephold-1",
+                "metacognitive_profile_gate",
+                9,
+                Some(now + 6),
+            )
+            .is_err());
+    }
+}
