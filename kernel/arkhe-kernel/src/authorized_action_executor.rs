@@ -2,14 +2,14 @@
 //! de atuadores em tempo real.
 //!
 //! Ordem normativa obrigatória:
-//! `fail-closed watchdog/kill switch -> safety (MCU) -> token -> nonce (journal mmap) -> dispatch`.
+//! `fail-closed watchdog/kill switch -> safety (MCU) -> token -> nonce (SQLite WAL) -> dispatch`.
 //!
 //! Integra-se diretamente a:
 //! - [`McuSafetyPlaneClient`] sobre o protocolo de `arkhe-safety-mcu` (`CanFdIntentFrame`,
 //!   `ProceedToken`, `EtherCatMailboxReceipt`), atendendo integralmente `CG-7`;
-//! - journal binário append-only pré-alocado [`MmapNonceJournal`] com CRC32C e `fdatasync`
-//!   síncrono pré-despacho (`UNCERTAIN -> COMPLETED`), com projetor secundário SQLite para
-//!   reconciliação (`list_uncertain`);
+//! - journal durável [`SqliteNonceJournal`] respaldado pela tabela `aae_consumed_nonces` em
+//!   SQLite WAL (`PRAGMA synchronous = FULL`, transações `BEGIN IMMEDIATE`) com lock exclusivo
+//!   de escritor único e reconciliação direta (`list_uncertain`);
 //! - verificação assimétrica Ed25519 via [`Ed25519AuthorizationStore`];
 //! - despacho opcional para barramento EtherCAT de 33 DOF via [`EtherCatMailboxDispatcher`]
 //!   (`#[cfg(feature = "ethercat-dispatch")]`);
@@ -1979,6 +1979,8 @@ impl SqliteNonceJournal {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;
+             PRAGMA cache_size = -16384;
              PRAGMA wal_autocheckpoint = 10000;
              CREATE TABLE IF NOT EXISTS aae_consumed_nonces(
                  nonce BLOB PRIMARY KEY NOT NULL,
@@ -3296,13 +3298,13 @@ fn query_uncertain_from_sqlite(conn: &Connection) -> Result<Vec<UncertainActionR
 /// Executor híbrido de ações autorizadas (`AuthorizedActionExecutor`).
 ///
 /// Conecta-se à `SafetyPlane` isolada via [`SafetyPlaneClient`] (`McuSafetyPlaneClient` por padrão)
-/// e persiste nonces sincronamente no [`DurableNonceJournal`] (`MmapNonceJournal` por padrão)
-/// com projetor secundário SQLite para reconciliação (`list_uncertain`).
+/// e persiste nonces transacionalmente no [`DurableNonceJournal`] (`SqliteNonceJournal` por padrão,
+/// em SQLite WAL com `PRAGMA synchronous = FULL` e `BEGIN IMMEDIATE`).
 pub struct AuthorizedActionExecutor<
     A: AuthorizationStore,
     D: ActuatorDispatcher,
     S: SafetyPlaneClient = McuSafetyPlaneClient,
-    J: DurableNonceJournal = MmapNonceJournal,
+    J: DurableNonceJournal = SqliteNonceJournal,
 > {
     safety_plane: S,
     authorization_store: A,
@@ -3318,7 +3320,7 @@ pub struct AuthorizedActionExecutor<
 }
 
 impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
-    AuthorizedActionExecutor<A, D, S, MmapNonceJournal>
+    AuthorizedActionExecutor<A, D, S, SqliteNonceJournal>
 {
     /// Construtor conservador fail-closed (`InitialKillSwitchMode::Halted`).
     pub fn open_halted(
@@ -3335,15 +3337,16 @@ impl<A: AuthorizationStore, D: ActuatorDispatcher, S: SafetyPlaneClient>
         )
     }
 
-    /// Abre o executor reproduzindo o [`MmapNonceJournal`] e projetando entradas no SQLite de auditoria.
+    /// Abre o executor usando [`SqliteNonceJournal`] em SQLite WAL (`PRAGMA synchronous = FULL`),
+    /// migrando automaticamente eventual `.mmap-journal` legado antes de removê-lo.
     pub fn open(
         config: HybridNonceWalConfig,
         safety_plane: S,
         authorization_store: A,
         dispatcher: D,
     ) -> Result<Self, String> {
-        let journal_path = journal_path_for_db(&config.nonce_db_path);
-        let journal = MmapNonceJournal::open(&journal_path)?;
+        let journal_path = config.nonce_db_path.clone();
+        let journal = SqliteNonceJournal::open(&journal_path)?;
         Self::open_with_journal(
             config,
             journal_path,
@@ -3577,20 +3580,12 @@ impl<
         res
     }
 
-    /// Sincroniza o projetor secundário SQLite a partir do journal mmap e retorna
-    /// todas as ações em estado `UNCERTAIN` para reconciliação segura (`AAE-3`).
+    /// Retorna todas as ações atualmente em estado `UNCERTAIN` para reconciliação segura (`AAE-3`).
     pub fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
-        let entries = self.journal.replay_entries()?;
-        let mut guard = self.sqlite_conn.lock().map_err(|_| {
-            self.nonce_db_healthy.store(false, Ordering::Release);
-            "lock de SQLite envenenado ao listar UNCERTAIN".to_owned()
-        })?;
-        let Some(conn) = guard.as_mut() else {
-            self.nonce_db_healthy.store(false, Ordering::Release);
-            return Err("handle SQLite desconectado ao listar UNCERTAIN".to_owned());
-        };
-        project_entries_into_sqlite(conn, &entries)?;
-        query_uncertain_from_sqlite(conn)
+        if !self.nonce_db_healthy.load(Ordering::Acquire) {
+            return Err("nonce_db indisponível ao listar UNCERTAIN".to_owned());
+        }
+        self.journal.list_uncertain()
     }
 
     /// Executa verificação ativa do watchdog sobre `journal`, `nonce_db`, kill switch,
@@ -3822,7 +3817,7 @@ impl<
             proposal.context_id,
         );
 
-        // Etapa 3: Consumo atômico de nonce em memória + reserva síncrona UNCERTAIN no journal mmap (AAE-2, AAE-3).
+        // Etapa 3: Consumo atômico de nonce em memória + reserva transacional UNCERTAIN no journal SQLite WAL (AAE-2, AAE-3).
         let shard_idx = (proposal.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
         let inserted = match self.nonce_shards[shard_idx].lock() {
             Ok(mut shard) => shard.insert(proposal.nonce),
@@ -3854,7 +3849,9 @@ impl<
             self.nonce_db_healthy.store(false, Ordering::Release);
             return ExecutionDecision::Blocked {
                 code: BlockedCode::BlockedDependencyUnavailable,
-                reason: format!("falha ao sincronizar reserva UNCERTAIN no journal mmap: {err}"),
+                reason: format!(
+                    "falha ao sincronizar reserva UNCERTAIN no journal SQLite WAL: {err}"
+                ),
             };
         }
 
@@ -3866,7 +3863,7 @@ impl<
                     return ExecutionDecision::Blocked {
                         code: BlockedCode::BlockedDependencyUnavailable,
                         reason: format!(
-                            "falha ao registrar conclusão COMPLETED no journal mmap: {err}"
+                            "falha ao registrar conclusão COMPLETED no journal SQLite WAL: {err}"
                         ),
                     };
                 }
@@ -3882,7 +3879,7 @@ impl<
                     actuator_response,
                 })
             }
-            // Preserva UNCERTAIN no journal mmap para reconciliação e bloqueio de replay (AAE-3).
+            // Preserva UNCERTAIN no journal SQLite WAL para reconciliação e bloqueio de replay (AAE-3).
             Err(reason) => ExecutionDecision::Blocked {
                 code: BlockedCode::BlockedDispatchFailed,
                 reason,
