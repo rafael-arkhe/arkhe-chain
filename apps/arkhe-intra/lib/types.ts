@@ -3,7 +3,79 @@ export type Signature = { actorId: string; action: string; statement: string; si
 export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
 export type RevisionSnapshot = { title: string; department: string; body: string };
 export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null; snapshot?: RevisionSnapshot };
+export type DiffLineType = 'unchanged' | 'context' | 'added' | 'removed';
+export type DiffLine = {
+  type: DiffLineType;
+  text: string;
+  oldLine: number | null;
+  newLine: number | null;
+  baseLine: number | null;
+  targetLine: number | null;
+};
+export type DiffHunk = {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  baseStart: number;
+  baseCount: number;
+  targetStart: number;
+  targetCount: number;
+  lines: DiffLine[];
+};
+export type SideBySideRow = { left: DiffLine | null; right: DiffLine | null; changed: boolean };
+export type FieldDiff = { field: 'title' | 'department'; label: string; before: string; after: string; changed: boolean };
+export type RevisionDiffMode = 'line' | 'paragraph';
+export type RevisionDiffResult = {
+  mode: RevisionDiffMode;
+  granularity: RevisionDiffMode;
+  titleChanged: boolean;
+  departmentChanged: boolean;
+  bodyChanged: boolean;
+  hasChanges: boolean;
+  previousTitle: string;
+  currentTitle: string;
+  previousDepartment: string;
+  currentDepartment: string;
+  addedCount: number;
+  removedCount: number;
+  unchangedCount: number;
+  lines: DiffLine[];
+  hunks: DiffHunk[];
+  sideBySideRows: SideBySideRow[];
+  metadataDiffs: FieldDiff[];
+  stats: { added: number; removed: number; unchanged: number; totalHunks: number };
+  identical: boolean;
+  truncatedToParagraph: boolean;
+};
+export type SnapshotVerificationStatus = 'pending' | 'verified' | 'mismatch' | 'unavailable';
+export type RevisionComparatorEntry = {
+  revision: number;
+  digest: string;
+  isCurrent: boolean;
+  hasSnapshot: boolean;
+  snapshot: RevisionSnapshot | null;
+  archivedAt?: string;
+  rejection?: RevisionRejection | null;
+  signaturesCount: number;
+};
 export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; revisionHistory?: RevisionCycle[]; receipt: Record<string, any> | null };
+export type DocumentTemplate = {
+  id: string;
+  department: string;
+  title: string;
+  body: string;
+};
+export type DraftStorageScope =
+  | { kind: 'new' }
+  | { kind: 'document'; documentId: string; revision: number };
+export type LocalDocumentDraft = {
+  title: string;
+  department: string;
+  body: string;
+  updatedAt: string;
+  baseRevision: number | null;
+};
 export type TeamReadiness = { activeAuthors: number; activeReviewers: number; pendingInvitations: number; pendingRequests: number };
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; team?: TeamReadiness | null; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string | null; details: Record<string, unknown> } };

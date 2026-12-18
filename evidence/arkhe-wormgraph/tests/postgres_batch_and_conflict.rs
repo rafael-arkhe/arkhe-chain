@@ -42,6 +42,7 @@ fn make_worker(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: format!("exec-{seed}"),
+        formal_invariant_proof: None,
     }
 }
 

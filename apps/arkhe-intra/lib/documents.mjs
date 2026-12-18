@@ -6,7 +6,14 @@ import { anchor, checkReceipt, rekorConfig } from './rekor.mjs';
 import { trustAccountsV2 } from './account-state.mjs';
 import { accounts } from './auth.mjs';
 import { verifyBundle } from '../public/offline/verify.mjs';
-export class Fault extends Error { constructor(status, message) { super(message); this.status = status; } }
+export function Fault(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  Object.setPrototypeOf(err, new.target ? new.target.prototype : Fault.prototype);
+  return err;
+}
+Object.setPrototypeOf(Fault.prototype, Error.prototype);
+Object.setPrototypeOf(Fault, Error);
 export function demand(condition, status, message) { if (!condition) throw new Fault(status, message); }
 export function requireDocument(id) { const doc = getDocument(id); demand(doc, 404, 'Documento não encontrado.'); return doc; }
 // Single organization per installation. Drafts are private to their author and governance.

@@ -102,8 +102,13 @@
     "source": null,
     "version": "0.1.0"
   },
+  "arkhe-agi-invariant-plane": {
+    "manifest": "cognition/arkhe-agi-invariant-plane/Cargo.toml",
+    "source": null,
+    "version": "0.1.0"
+  },
   "arkhe-agi-lean-bridge": {
-    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=37a2638c314a9b3fd75c7a930ce3b08aca9f1803#37a2638c314a9b3fd75c7a930ce3b08aca9f1803",
+    "source": "git+https://github.com/rafael-arkhe/arkhe?rev=b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c#b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c",
     "version": "0.1.0"
   },
   "arkhe-cognition-bridge": {
@@ -1185,10 +1190,16 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.1.35"
   },
-  "js-sys": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.3.85"
-  },
+  "js-sys": [
+    {
+      "version": "0.3.107",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.85"
+    }
+  ],
   "keccak": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.1.6"
@@ -1233,10 +1244,16 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.1.25"
   },
-  "linux-raw-sys": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.12.1"
-  },
+  "linux-raw-sys": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.12.1"
+    },
+    {
+      "version": "0.4.15",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
   "litemap": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.8.3"
@@ -1795,10 +1812,16 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.4.1"
   },
-  "rustix": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.1.6"
-  },
+  "rustix": [
+    {
+      "version": "0.38.44",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.6"
+    }
+  ],
   "rustls": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.23.49"
@@ -2093,10 +2116,16 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "0.4.46"
   },
-  "tempfile": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "3.27.0"
-  },
+  "tempfile": [
+    {
+      "version": "3.15.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "3.27.0"
+    }
+  ],
   "thiserror": [
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -2331,30 +2360,66 @@
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "1.0.4+wasi-0.2.12"
   },
-  "wasm-bindgen": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.2.108"
-  },
-  "wasm-bindgen-futures": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.4.58"
-  },
-  "wasm-bindgen-macro": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.2.108"
-  },
-  "wasm-bindgen-macro-support": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.2.108"
-  },
-  "wasm-bindgen-shared": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.2.108"
-  },
-  "web-sys": {
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "0.3.85"
-  },
+  "wasm-bindgen": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.108"
+    },
+    {
+      "version": "0.2.130",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "wasm-bindgen-futures": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.58"
+    },
+    {
+      "version": "0.4.80",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "wasm-bindgen-macro": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.108"
+    },
+    {
+      "version": "0.2.130",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "wasm-bindgen-macro-support": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.108"
+    },
+    {
+      "version": "0.2.130",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "wasm-bindgen-shared": [
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.108"
+    },
+    {
+      "version": "0.2.130",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }
+  ],
+  "web-sys": [
+    {
+      "version": "0.3.107",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
+    },
+    {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.85"
+    }
+  ],
   "web-time": {
     "source": "registry+https://github.com/rust-lang/crates.io-index",
     "version": "1.1.0"
@@ -2449,6 +2514,10 @@
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "0.52.0"
+    },
+    {
+      "version": "0.59.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
       "source": "registry+https://github.com/rust-lang/crates.io-index",

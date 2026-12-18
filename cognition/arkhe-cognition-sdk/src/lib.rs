@@ -3,6 +3,15 @@
 //! A host must authenticate evidence before supplying a snapshot.
 #![forbid(unsafe_code)]
 
+pub mod invariant;
+pub use invariant::{
+    AgiCausalInterventionInput, AgiCausalTrajectoryStepInput, AgiCoupledAlignmentStepInput,
+    AgiInvariantVerifier, AgiMetaGeneralizationInput, AgiMetaRegretStepInput,
+    AgiPerturbedStateInput, AgiPreferenceConsistencyInput, AgiRsiStepDeltaInput, AgiStateInput,
+    AgiTransitionInput, FormalInvariantAttestation, FormalInvariantProofRef, InvariantBackendId,
+    InvariantError, COMPILED_AGI_ABI_VERSION, COMPILED_AGI_PARAMS_DIGEST,
+    COMPILED_AGI_PARAMS_DIGEST_HEX,
+};
 pub use arkhe_core::evidence::EvidenceEnvelope;
 pub use arkhe_core::{CanonicalEncode, Digest32};
 pub mod output_proof {
@@ -12,7 +21,10 @@ pub mod formal_proof {
     pub use arkhe_core::formal_proof::*;
 }
 pub mod worker {
-    pub use arkhe_core::worker::WorkerExecutionRecord;
+    pub use arkhe_core::worker::{
+        FormalInvariantAttestation, FormalInvariantProofRef, InvariantBackendId,
+        WorkerExecutionRecord,
+    };
 }
 pub mod work {
     pub use arkhe_core::work::{
@@ -887,6 +899,27 @@ impl HostAdmission {
         }])?;
         Ok((record_hash, reader))
     }
+
+    /// Verifica em modo fail-closed uma referência [`FormalInvariantProofRef`] contra
+    /// o `params_digest` compilado, `abi_version` compilada e `verdict_code == 0`.
+    pub fn verify_formal_invariant_proof(
+        proof: &FormalInvariantProofRef,
+    ) -> Result<(), &'static str> {
+        proof.validate_against_compiled_pins()
+    }
+
+    /// Verifica em modo fail-closed que um [`worker::WorkerExecutionRecord`] transporta
+    /// uma [`FormalInvariantProofRef`] válida e fixada ao `params_digest` e `abi_version` compilados.
+    pub fn verify_worker_invariant_proof(
+        record: &worker::WorkerExecutionRecord,
+    ) -> Result<&FormalInvariantProofRef, &'static str> {
+        let proof = record
+            .formal_invariant_proof
+            .as_ref()
+            .ok_or("missing formal invariant proof on WorkerExecutionRecord")?;
+        Self::verify_formal_invariant_proof(proof)?;
+        Ok(proof)
+    }
 }
 
 #[cfg(test)]
@@ -1267,5 +1300,53 @@ mod tests {
             host.admit_model_candidate(&invalid, b"", b"").unwrap_err(),
             "invalid model candidate envelope"
         );
+    }
+
+    #[test]
+    fn host_admission_rejects_missing_stale_abi_and_nonzero_invariant_proof() {
+        let valid_proof = invariant::FormalInvariantProofRef {
+            backend_id: invariant::InvariantBackendId::VerifyCore,
+            params_digest: invariant::COMPILED_AGI_PARAMS_DIGEST,
+            abi_version: invariant::COMPILED_AGI_ABI_VERSION,
+            verdict_code: 0,
+            check_kind: "check_state".into(),
+        };
+        let mut record = worker::WorkerExecutionRecord {
+            classification: None,
+            operation: None,
+            module_id: "arkhe-world-model".into(),
+            module_version: "0.1.0".into(),
+            input_digest: Digest32::blake3(b"AKG:TEST:IN:v1\0", b"in"),
+            output_digest: Digest32::blake3(b"AKG:TEST:OUT:v1\0", b"out"),
+            evidence_refs: vec![],
+            confidence_bps: Some(9_000),
+            uncertainty_note: None,
+            execution_id: "test:01".into(),
+            formal_invariant_proof: Some(valid_proof.clone()),
+        };
+
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_ok());
+
+        // 1. Ausência de prova formal deve falhar fechado.
+        record.formal_invariant_proof = None;
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 2. params_digest obsoleto deve ser rejeitado.
+        let mut stale = valid_proof.clone();
+        stale.params_digest = Digest32::blake3(b"AKG:STALE:v1\0", b"stale");
+        record.formal_invariant_proof = Some(stale);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 3. abi_version incorreta deve ser rejeitada.
+        let mut wrong_abi = valid_proof.clone();
+        wrong_abi.abi_version = invariant::COMPILED_AGI_ABI_VERSION + 1;
+        record.formal_invariant_proof = Some(wrong_abi);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
+
+        // 4. verdict_code != 0 deve ser rejeitado.
+        let mut nonzero = valid_proof;
+        nonzero.verdict_code = 7;
+        record.formal_invariant_proof = Some(nonzero);
+        assert!(HostAdmission::verify_worker_invariant_proof(&record).is_err());
     }
 }

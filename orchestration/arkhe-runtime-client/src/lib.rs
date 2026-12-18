@@ -621,6 +621,7 @@ impl ProposedWork {
             confidence_bps: None,
             uncertainty_note: Some("proposta submetida via arkhe-runtime-client".into()),
             execution_id: format!("client:{}", output_digest.to_hex()),
+            formal_invariant_proof: None,
         };
         Self {
             intent,
@@ -1592,6 +1593,7 @@ mod tests {
                     confidence_bps: Some(9500),
                     uncertainty_note: None,
                     execution_id: "exec-1".into(),
+                    formal_invariant_proof: None,
                 },
                 telemetry_attestation: None,
                 review_decision: None,

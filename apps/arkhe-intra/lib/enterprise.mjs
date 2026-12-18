@@ -24,6 +24,36 @@ function selection(value, catalog, label) {
   demand(Array.isArray(value) && value.length > 0 && value.length <= catalog.length && value.every(id => typeof id === 'string' && catalog.some(item => item.id === id)), 400, `${label} inválidos.`);
   return [...new Set(value)].sort();
 }
+function buildOnboardingReadiness(registryConfigured, policy) {
+  const blockers = [];
+  if (!registryConfigured) {
+    blockers.push({
+      code: 'serpro_unconfigured',
+      title: 'Consulta cadastral Receita Federal (Serpro)',
+      detail: 'Configure as credenciais Serpro no servidor para validar CNPJ, razão social e CNAE antes da confirmação do perfil.',
+    });
+  }
+  if (!policy.gatewayConfigured) {
+    blockers.push({
+      code: 'gateway_unconfigured',
+      title: 'Verificação ICP-Brasil (arkhe-pix-gateway)',
+      detail: 'Configure o serviço arkhe-pix-gateway no servidor para validar o certificado e-CNPJ ou procuração ICP-Brasil e sua revogação.',
+    });
+  }
+  if (!policy.custodyConfigured) {
+    blockers.push({
+      code: 'custody_unconfigured',
+      title: 'Carimbo do tempo RFC 3161 (arkhe-custody)',
+      detail: 'Configure o serviço arkhe-custody no servidor para selar o resumo da representação com carimbo do tempo externo RFC 3161.',
+    });
+  }
+  const canCommit = blockers.length === 0;
+  return {
+    canCommit,
+    mode: canCommit ? 'ready' : 'preview_only',
+    blockers,
+  };
+}
 export function enterpriseState(user) {
   authenticated(user); tables();
   const row = db().prepare('SELECT value FROM enterprise_personas WHERE user_id=?').get(user.id);
@@ -36,7 +66,9 @@ export function enterpriseState(user) {
       pendingPreview = { configuration, previewHash: previewRow.hash, expiresAt: previewRow.expires, suggestedSector: suggestSector(configuration.cnae) };
     }
   }
-  return { sectors, personas, integrations, profile: currentProfile, pendingPreview, preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', registryConfigured: cnpjRegistryConfigured(), representationPolicy: representationPolicy() };
+  const registryConfigured = cnpjRegistryConfigured();
+  const policy = representationPolicy();
+  return { sectors, personas, integrations, profile: currentProfile, pendingPreview, preferences: row ? JSON.parse(row.value) : { available: ['legal'], active: 'legal' }, canConfigure: user.role === 'owner', catalogStatus: 'unsigned-proposal', registryConfigured, representationPolicy: policy, onboardingReadiness: buildOnboardingReadiness(registryConfigured, policy) };
 }
 export function savePersonas(user, input) {
   authenticated(user); tables();

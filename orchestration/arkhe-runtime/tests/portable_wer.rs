@@ -131,6 +131,7 @@ impl Fixture {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: id.into(),
+            formal_invariant_proof: None,
         };
         (intent, worker)
     }

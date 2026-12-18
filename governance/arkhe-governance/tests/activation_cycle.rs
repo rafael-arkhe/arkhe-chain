@@ -24,7 +24,7 @@ use ed25519_dalek::SigningKey;
 
 const POLICY_ID: &str = "arkhe-constitution";
 const AGENT_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-const KEY_ID: &str = "dev-founder-key-NOT-FOR-PRODUCTION";
+const KEY_ID: &str = "test-founder-key-v1";
 const ISSUED_AT: i64 = 1_795_132_800; // 2026-11-20T00:00:00Z
 const EXPIRES_AT: i64 = 1_797_724_800; // 2026-12-20T00:00:00Z
 const NOW: i64 = 1_795_200_000;
@@ -466,4 +466,66 @@ fn the_activation_event_commits_to_every_field_it_carries() {
             "a changed field left the event digest untouched"
         );
     }
+}
+
+#[test]
+fn test_production_constitution_rejects_dev_founder_key() {
+    let camada0_files = [
+        (
+            "CONSTITUTION-v1.json",
+            include_str!("../../camada0/CONSTITUTION-v1.json"),
+        ),
+        (
+            "MANDATE-engineering-v1.json",
+            include_str!("../../camada0/MANDATE-engineering-v1.json"),
+        ),
+        (
+            "MANDATE-evidence-v1.json",
+            include_str!("../../camada0/MANDATE-evidence-v1.json"),
+        ),
+        (
+            "DEV-TRUST-STORE.json",
+            include_str!("../../camada0/DEV-TRUST-STORE.json"),
+        ),
+    ];
+    for (name, content) in camada0_files {
+        assert!(
+            !content.contains("dev-founder-key-NOT-FOR-PRODUCTION"),
+            "artefato de produção governance/camada0/{name} ainda contém dev-founder-key-NOT-FOR-PRODUCTION"
+        );
+    }
+
+    let mut store = MemoryActivationStore::new();
+    let candidate = b"policy v2: dev key rejected in production".to_vec();
+    let prop = proposal(0xdd, None, &candidate, TargetKind::Policy);
+    let dev_bundle = sign_policy_bundle(
+        PolicyPayload {
+            policy_id: POLICY_ID.into(),
+            statements: serde_json::to_value(&prop).unwrap(),
+        },
+        2,
+        1,
+        "arkhe-founder",
+        "dev-founder-key-NOT-FOR-PRODUCTION",
+        ISSUED_AT,
+        EXPIRES_AT,
+        &key(),
+    );
+    let mut dev_trust = TrustStore::new();
+    dev_trust
+        .insert_signing("dev-founder-key-NOT-FOR-PRODUCTION", &key())
+        .unwrap();
+
+    let result = activate(
+        &mut store,
+        &dev_bundle,
+        &candidate,
+        &dev_trust,
+        SignaturePolicy::Required,
+        NOW,
+    );
+    assert!(
+        result.is_err(),
+        "SignaturePolicy::Required deve rejeitar dev-founder-key-NOT-FOR-PRODUCTION"
+    );
 }

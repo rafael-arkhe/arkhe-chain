@@ -94,7 +94,8 @@ impl JtiReplayCache {
     }
 }
 
-/// Ator autenticado injetado como `Extension<AuthenticatedActor>` pelo middleware Axum.
+/// Ator autenticado após validação HMAC delegada (`v1.*`) ou fallback estático de desenvolvimento,
+/// injetado como `Extension<AuthenticatedActor>` pelo middleware Axum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedActor {
     pub actor: String,
@@ -107,7 +108,6 @@ impl AuthenticatedActor {
     pub fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
-
     pub fn require_scope(&self, required_scope: &str, locale: Locale) -> Result<(), HttpApiError> {
         if !self.has_scope(required_scope) {
             return Err(HttpApiError::new(
@@ -123,6 +123,20 @@ impl AuthenticatedActor {
         }
         Ok(())
     }
+}
+
+/// Política compartilhada de autenticação HTTP do `arkhe-runtime`.
+///
+/// Opera em modo fail-closed: tokens estáticos são rejeitados quando
+/// `allow_static_dev_token` é `false` e tokens delegados `v1.*` são rejeitados
+/// quando `delegation_key` está ausente ou vazia.
+#[derive(Debug, Clone, Copy)]
+pub struct DelegatedAuthPolicy<'a> {
+    pub delegation_key: Option<&'a [u8]>,
+    pub allow_static_dev_token: bool,
+    pub static_token: &'a str,
+    pub static_actor: &'a str,
+    pub jti_replay_cache: Option<&'a JtiReplayCache>,
 }
 
 /// Política de autenticação HTTP aplicada pelo middleware Axum.
@@ -194,10 +208,11 @@ fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
     })
 }
 
-/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e retorna o [`AuthenticatedActor`].
-pub fn authenticate_headers(
+/// Verifica o cabeçalho `Authorization: Bearer <token>` usando autenticação HMAC delegada (`v1.*`)
+/// com fallback opcional controlado por `allow_static_dev_token`.
+pub fn authenticate_delegated_bearer(
     headers: &HeaderMap,
-    config: &HttpAuthConfig,
+    policy: DelegatedAuthPolicy<'_>,
     locale: Locale,
 ) -> Result<AuthenticatedActor, HttpApiError> {
     let unauthorized = || {
@@ -219,16 +234,17 @@ pub fn authenticate_headers(
     };
 
     if token.starts_with("v1.") {
-        let Some(key) = config.delegation_key.as_deref().filter(|k| !k.is_empty()) else {
+        let Some(key) = policy.delegation_key.filter(|k| !k.is_empty()) else {
             return Err(unauthorized());
         };
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
-        config
-            .jti_replay_cache
-            .check_and_insert(&claims.jti, claims.exp, now)
-            .map_err(|_| unauthorized())?;
+        if let Some(cache) = policy.jti_replay_cache {
+            cache
+                .check_and_insert(&claims.jti, claims.exp, now)
+                .map_err(|_| unauthorized())?;
+        }
         let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
@@ -238,9 +254,9 @@ pub fn authenticate_headers(
         });
     }
 
-    if config.allow_static_dev_token && verify_bearer_token(headers, &config.static_token) {
+    if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
         return Ok(AuthenticatedActor {
-            actor: config.static_actor.clone(),
+            actor: policy.static_actor.to_string(),
             scopes: vec![
                 arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
                 arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
@@ -251,6 +267,25 @@ pub fn authenticate_headers(
     }
 
     Err(unauthorized())
+}
+
+/// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e retorna o [`AuthenticatedActor`].
+pub fn authenticate_headers(
+    headers: &HeaderMap,
+    config: &HttpAuthConfig,
+    locale: Locale,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    authenticate_delegated_bearer(
+        headers,
+        DelegatedAuthPolicy {
+            delegation_key: config.delegation_key.as_deref(),
+            allow_static_dev_token: config.allow_static_dev_token,
+            static_token: &config.static_token,
+            static_actor: &config.static_actor,
+            jti_replay_cache: Some(&config.jti_replay_cache),
+        },
+        locale,
+    )
 }
 
 /// Middleware Axum que aplica `HttpAuthConfig`, rejeita credenciais inválidas em modo
@@ -369,6 +404,87 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
+    #[test]
+    fn delegated_auth_accepts_valid_hmac_and_rejects_static_when_disabled() {
+        use super::{authenticate_delegated_bearer, DelegatedAuthPolicy};
+        use arkhe_l10n::Locale;
+        use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let key = b"unit-test-delegation-secret-32bytes";
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let claims = DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-hmac".into(),
+            iss: "arkhe-control-plane".into(),
+            aud: "arkhe-runtime".into(),
+            scope: "cognition".into(),
+            iat: now - 5,
+            exp: now + 240,
+            jti: "jti-unit-1".into(),
+        };
+        let token = sign_delegated_runtime_token(&claims, key).unwrap();
+
+        let policy_strict = DelegatedAuthPolicy {
+            delegation_key: Some(key),
+            allow_static_dev_token: false,
+            static_token: "static-dev-token",
+            static_actor: "dev-actor",
+            jti_replay_cache: None,
+        };
+        let actor = authenticate_delegated_bearer(
+            &headers_with_auth(&format!("Bearer {token}")),
+            policy_strict,
+            Locale::PtBr,
+        )
+        .expect("token HMAC delegado válido deve ser aceito");
+        assert_eq!(actor.actor, "tenant-hmac");
+        assert!(actor.has_scope("cognition"));
+        assert_eq!(actor.issuer, "arkhe-control-plane");
+        assert_eq!(actor.jti, "jti-unit-1");
+
+        // Token estático deve ser rejeitado quando allow_static_dev_token=false.
+        assert!(authenticate_delegated_bearer(
+            &headers_with_auth("Bearer static-dev-token"),
+            policy_strict,
+            Locale::PtBr,
+        )
+        .is_err());
+
+        // Sem delegation_key, token v1.* falha fechado.
+        let policy_no_key = DelegatedAuthPolicy {
+            delegation_key: None,
+            allow_static_dev_token: false,
+            static_token: "static-dev-token",
+            static_actor: "dev-actor",
+            jti_replay_cache: None,
+        };
+        assert!(authenticate_delegated_bearer(
+            &headers_with_auth(&format!("Bearer {token}")),
+            policy_no_key,
+            Locale::PtBr,
+        )
+        .is_err());
+
+        // Com allow_static_dev_token=true, token estático é aceito.
+        let policy_dev = DelegatedAuthPolicy {
+            delegation_key: None,
+            allow_static_dev_token: true,
+            static_token: "static-dev-token",
+            static_actor: "dev-actor",
+            jti_replay_cache: None,
+        };
+        let dev_actor = authenticate_delegated_bearer(
+            &headers_with_auth("Bearer static-dev-token"),
+            policy_dev,
+            Locale::PtBr,
+        )
+        .expect("token estático deve ser aceito quando allow_static_dev_token=true");
+        assert_eq!(dev_actor.actor, "dev-actor");
+    }
+
     #[tokio::test]
     async fn middleware_blocks_static_token_when_disabled_and_injects_delegated_actor() {
         let delegation_key = b"middleware-test-delegation-key-32b".to_vec();
@@ -435,5 +551,41 @@ mod tests {
         // 3. authenticate_headers direto mantém mesma política fail-closed
         let static_headers = headers_with_auth("Bearer static-dev-secret");
         assert!(authenticate_headers(&static_headers, &config, Locale::PtBr).is_err());
+
+        // 4. Token estático é aceito quando allow_static_dev_token == true e possui escopos padrão
+        let dev_config = HttpAuthConfig::static_dev("static-dev-secret", "dev-actor");
+        let dev_auth = authenticate_headers(&static_headers, &dev_config, Locale::PtBr)
+            .expect("static token must authenticate when dev mode is enabled");
+        assert_eq!(dev_auth.actor, "dev-actor");
+        assert!(dev_auth.require_scope("work:submit", Locale::PtBr).is_ok());
+        assert!(dev_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .is_ok());
+
+        // 5. Replay do mesmo jti é rejeitado com 401 AUTH_REQUIRED e novo jti valida require_scope
+        let replay_headers = headers_with_auth(&format!("Bearer {token}"));
+        let replay_err = authenticate_headers(&replay_headers, &config, Locale::PtBr)
+            .expect_err("replay do mesmo jti deve ser rejeitado");
+        assert_eq!(replay_err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(replay_err.code, "AUTH_REQUIRED");
+
+        let fresh_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            jti: "jti-middleware-43".into(),
+            ..claims
+        };
+        let fresh_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&fresh_claims, &delegation_key)
+                .unwrap();
+        let v1_headers = headers_with_auth(&format!("Bearer {fresh_token}"));
+        let delegated_auth = authenticate_headers(&v1_headers, &config, Locale::PtBr)
+            .expect("valid v1 delegated token must authenticate");
+        assert!(delegated_auth
+            .require_scope("work:submit", Locale::PtBr)
+            .is_ok());
+        let scope_err = delegated_auth
+            .require_scope("evidence:read", Locale::PtBr)
+            .expect_err("work:submit token must be rejected for evidence:read");
+        assert_eq!(scope_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(scope_err.code, "INSUFFICIENT_SCOPE");
     }
 }

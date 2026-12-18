@@ -618,6 +618,7 @@ mod tests {
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: "tee-spdx-1".into(),
+            formal_invariant_proof: None,
         };
         let intent = WorkIntent {
             requested_by: "supplier".into(),

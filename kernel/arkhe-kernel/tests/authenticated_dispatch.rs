@@ -124,6 +124,7 @@ fn fixture_at_with_nonce(target: u8, now: i64, nonce: &[u8]) -> Fixture {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "legacy-1".into(),
+        formal_invariant_proof: None,
     };
     intent.context = vec![
         ContextEntry {

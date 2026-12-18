@@ -45,6 +45,7 @@ pub(crate) fn build_proposal_record(p: Proposal) -> WorkerExecutionRecord {
             confidence_bps: None,
             uncertainty_note: Some("rejected malformed proposal: zero or identical digests".into()),
             execution_id: format!("learn:rejected:{}", out.to_hex()),
+            formal_invariant_proof: None,
         };
     }
     WorkerExecutionRecord {
@@ -58,5 +59,6 @@ pub(crate) fn build_proposal_record(p: Proposal) -> WorkerExecutionRecord {
         confidence_bps: None,
         uncertainty_note: Some("proposal only; requires containment review and shadow run".into()),
         execution_id: format!("learn:{}", out.to_hex()),
+        formal_invariant_proof: None,
     }
 }

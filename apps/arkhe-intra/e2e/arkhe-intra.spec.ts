@@ -107,4 +107,93 @@ test.describe('Arkhe-Intra E2E workflows', () => {
 
     await ownerContext.close();
   });
+
+  test('draft autosave, template insertion, and reload recovery across NewDocument and DocumentDetail', async ({ browser }) => {
+    const fixture = loadFixture() as FixtureHandle;
+    const authorContext = await browser.newContext({ baseURL: fixture.origin });
+    const authorPage = await authorContext.newPage();
+
+    // 1. Author logs in and opens /documentos/novo.
+    await loginAs(authorPage, 'author');
+    await authorPage.goto(`${fixture.origin}/documentos/novo`);
+
+    // 2. Insert a starter template on an empty form and verify fields populate.
+    await authorPage.getByRole('button', { name: 'Jurídico & Compliance' }).click();
+    await expect(authorPage.locator('input[name="title"]')).toHaveValue(
+      'Política de Uso de Inteligência Artificial',
+    );
+    await expect(authorPage.locator('select[name="department"]')).toHaveValue('Jurídico & Compliance');
+    await expect(authorPage.locator('textarea[name="body"]')).toContainText('1. Objetivo');
+
+    // 3. Edit draft text and confirm replacing non-empty text prompts before overwriting.
+    const customTitle = `Política de IA Autosave ${Date.now()}`;
+    await authorPage.locator('input[name="title"]').fill(customTitle);
+    await authorPage.locator('textarea[name="body"]').fill(
+      '1. Objetivo\nConteúdo personalizado antes do reload para validar persistência local.',
+    );
+    await expect(authorPage.getByText(/Rascunho salvo localmente às/i)).toBeVisible();
+
+    await authorPage.getByRole('button', { name: 'Tecnologia' }).click();
+    await expect(authorPage.getByText(/Substituir o texto atual pelo modelo/i)).toBeVisible();
+    await authorPage.getByRole('button', { name: 'Cancelar' }).click();
+    await expect(authorPage.locator('input[name="title"]')).toHaveValue(customTitle);
+
+    // 4. Reload /documentos/novo (accepting beforeunload guard) and verify recovery banner + state.
+    let beforeUnloadFired = false;
+    authorPage.once('dialog', async dialog => {
+      if (dialog.type() === 'beforeunload') beforeUnloadFired = true;
+      await dialog.accept();
+    });
+    await authorPage.reload();
+    expect(beforeUnloadFired).toBe(true);
+
+    await expect(authorPage.getByText(/Rascunho local recuperado/i)).toBeVisible();
+    await expect(authorPage.locator('input[name="title"]')).toHaveValue(customTitle);
+    await expect(authorPage.locator('textarea[name="body"]')).toContainText(
+      'Conteúdo personalizado antes do reload',
+    );
+    await maybeCapture(authorPage, 'e2e-new-document-draft-recovery.png');
+
+    // 5. Submit draft and verify localStorage key for new draft is cleared.
+    await authorPage.getByRole('button', { name: /Salvar rascunho/i }).click();
+    await authorPage.waitForURL(/\/documentos\/[0-9a-f-]+$/);
+    const docUrl = authorPage.url();
+    const docId = docUrl.split('/').at(-1)!;
+    expect(docId).toBeTruthy();
+
+    const remainingNewDraft = await authorPage.evaluate(() =>
+      window.localStorage.getItem('arkhe-intra:draft:new'),
+    );
+    expect(remainingNewDraft).toBeNull();
+
+    // 6. On DocumentDetail, open inline editor, edit text, wait for autosave, and reload.
+    await authorPage.locator('details.edit-section summary').click();
+    const editedBody = '1. Objetivo\nRevisão local em andamento que deve sobreviver ao recarregamento.';
+    await authorPage.locator('details.edit-section textarea[name="body"]').fill(editedBody);
+    await expect(authorPage.locator('details.edit-section').getByText(/Rascunho salvo localmente às/i)).toBeVisible();
+
+    let detailBeforeUnloadFired = false;
+    authorPage.once('dialog', async dialog => {
+      if (dialog.type() === 'beforeunload') detailBeforeUnloadFired = true;
+      await dialog.accept();
+    });
+    await authorPage.reload();
+    expect(detailBeforeUnloadFired).toBe(true);
+
+    // 7. Verify revision-scoped recovery Notice banner and restored text.
+    await expect(authorPage.getByText(/Rascunho local da revisão 1 recuperado/i)).toBeVisible();
+    await expect(authorPage.locator('details.edit-section textarea[name="body"]')).toHaveValue(editedBody);
+    await maybeCapture(authorPage, 'e2e-document-detail-draft-recovery.png');
+
+    // 8. Save revision and verify revision-scoped draft key is cleared.
+    await authorPage.getByRole('button', { name: /Salvar revisão/i }).click();
+    await expect(authorPage.getByText(/Nova revisão salva/i)).toBeVisible();
+    const remainingRev1Draft = await authorPage.evaluate(
+      id => window.localStorage.getItem(`arkhe-intra:draft:doc:${id}:rev:1`),
+      docId,
+    );
+    expect(remainingRev1Draft).toBeNull();
+
+    await authorContext.close();
+  });
 });
