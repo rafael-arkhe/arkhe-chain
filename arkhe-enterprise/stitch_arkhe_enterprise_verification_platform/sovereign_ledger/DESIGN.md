@@ -132,109 +132,109 @@ spacing:
   space-xl: 2rem
 ---
 
-## Brand & Style
+## Marca e Estilo
 
-This design system delivers an institutional, high-assurance visual language crafted specifically for mission-critical sovereign cryptographic infrastructure, regulatory compliance, and distributed trust anchors (RBB, ICP-Brasil, Hardware Security Modules, and Rekor transparency logs).
+Este design system oferece uma linguagem visual institucional de alta garantia, concebida especificamente para infraestrutura criptográfica soberana de missão crítica, conformidade regulatória e âncoras distribuídas de confiança (RBB, ICP-Brasil, Hardware Security Modules e logs de transparência Rekor).
 
-The brand targets C-level enterprise stakeholders, compliance officers, security auditors, and cryptographic systems engineers. The visual atmosphere conveys unyielding technical integrity, cryptographic finality, and sovereign legal validity. It rejects playful consumer tropes in favor of an exacting, high-density, mathematical aesthetic: cold obsidian environments, surgical hairline delimiters, clear cryptographic telemetry, and distinct status signifiers that indicate mathematical proof rather than optimistic assumptions.
+A marca é voltada para executivos C-level corporativos, responsáveis por conformidade, auditores de segurança e engenheiros de sistemas criptográficos. A atmosfera visual transmite integridade técnica rigorosa, finalidade criptográfica e validade jurídica soberana. Ela rejeita convenções lúdicas de aplicativos de consumo em favor de uma estética matemática exata e de alta densidade: ambientes em obsidiana fria, delimitadores cirúrgicos de 1px, telemetria criptográfica clara e indicadores de estado distintos que sinalizam prova matemática em vez de suposições otimistas.
 
-The aesthetic fuses **Modern Technical Minimalist** and **Cryptographic Console**:
-- Obsidian surfaces with layered depth to reduce eye strain during continuous audit operations.
-- Ultra-precise 1px micro-borders to maintain structural grid density without visual noise.
-- Monospace typographic accents for cryptographic artifacts (hashes, public key fingerprints, digest signatures, merkle roots).
-- Crisp chromatic indicators tied strictly to regulatory and verification states: anchored finality, mathematical lemmas, pending consensus, and compliance warnings.
+A estética funde **Minimalismo Técnico Moderno** e **Console Criptográfico**:
+- Superfícies em obsidiana com profundidade em camadas para reduzir a fadiga visual durante operações contínuas de auditoria.
+- Microbordas ultraprecisas de 1px para manter a densidade estrutural da grade sem ruído visual.
+- Destaques tipográficos monoespaçados para artefatos criptográficos (hashes, impressões digitais de chaves públicas, assinaturas de resumo e raízes Merkle).
+- Indicadores cromáticos nítidos vinculados estritamente aos estados regulatórios e de verificação: finalidade ancorada, lemas matemáticos, consenso pendente e alertas de conformidade.
 
-## Colors
+## Cores
 
-The palette is engineered around dark cryptographic substrates, contrasting clinical neutral backgrounds against illuminated functional accents:
+A paleta é projetada em torno de substratos criptográficos escuros, contrastando fundos neutros clínicos com destaques funcionais iluminados:
 
-- **Surface & Canvas:**
-  - `canvas-default`: `#0B0F17` (Deep Obsidian) serves as the primary canvas.
-  - `surface-base`: `#111827` (Deep Slate) for structural navigation, sidebars, and panels.
-  - `surface-elevated`: `#161F30` for cards, verification manifests, and dialogs.
-  - `surface-overlay`: `#1E293B` for hover states and active inspection drawers.
-  - `border-subtle`: `#1F2937` (Standard 1px micro-borders).
-  - `border-prominent`: `#374151` (Active or highlighted containers).
+- **Superfície e Canvas:**
+  - `canvas-default`: `#0B0F17` (Obsidiana Profunda) serve como canvas principal.
+  - `surface-base`: `#111827` (Ardósia Profunda) para navegação estrutural, barras laterais e painéis.
+  - `surface-elevated`: `#161F30` para cartões, manifestos de verificação e diálogos.
+  - `surface-overlay`: `#1E293B` para estados de foco/hover e gavetas ativas de inspeção.
+  - `border-subtle`: `#1F2937` (microbordas padrão de 1px).
+  - `border-prominent`: `#374151` (contêineres ativos ou destacados).
 
-- **Cryptographic & Institutional Accents:**
-  - `primary` (`#06B6D4` / `#0891B2`): Cryptographic Cyan. Denotes telemetry, cryptographic proofs, cryptographic queries, and key state transitions.
-  - `secondary` (`#2563EB`): Sovereign Cobalt. Anchors institutional authority, executive controls, root sector selectors, and sovereign identity contexts.
-  - `tertiary` / `integrity` (`#10B981`): Audit Emerald. Used exclusively for verified states, immutable merkle receipts, valid ICP-Brasil certificates, and active HSM integrity.
-  - `warning` (`#F59E0B`): Regulatory Amber. Highlights pending reconciliations, conjecture states, time-drift notices, and statutory review obligations (BACEN / LGPD flags).
-  - `danger` (`#EF4444`): Proof invalidation, hash collisions, signature revoking, or HSM airgap alerts.
-  - `neutral-text-primary`: `#F9FAFB` for high-contrast legible data readouts.
-  - `neutral-text-secondary`: `#94A3B8` for metadata, labels, and secondary context.
-  - `neutral-text-muted`: `#64748B` for disabled states and passive timestamps.
+- **Destaques Criptográficos e Institucionais:**
+  - `primary` (`#06B6D4` / `#0891B2`): Ciano Criptográfico. Indica telemetria, provas criptográficas, consultas criptográficas e transições de estado de chaves.
+  - `secondary` (`#2563EB`): Cobalto Soberano. Ancora autoridade institucional, controles executivos, seletores de setor raiz e contextos de identidade soberana.
+  - `tertiary` / `integrity` (`#10B981`): Esmeralda de Auditoria. Usado exclusivamente para estados verificados, recibos Merkle imutáveis, certificados ICP-Brasil válidos e integridade ativa de HSM.
+  - `warning` (`#F59E0B`): Âmbar Regulatório. Destaca reconciliações pendentes, estados de conjectura, avisos de desvio temporal e obrigações legais de revisão (sinalizadores BACEN / LGPD).
+  - `danger` (`#EF4444`): Invalidação de prova, colisões de hash, revogação de assinatura ou alertas de airgap de HSM.
+  - `neutral-text-primary`: `#F9FAFB` para leituras de dados de alto contraste e alta legibilidade.
+  - `neutral-text-secondary`: `#94A3B8` para metadados, rótulos e contexto secundário.
+  - `neutral-text-muted`: `#64748B` para estados desabilitados e carimbos de data/hora passivos.
 
-## Typography
+## Tipografia
 
-The typography couples the institutional neutrality of **Inter** with the rigorous technical precision of **JetBrains Mono**.
+A tipografia combina a neutralidade institucional da fonte **Inter** com a precisão técnica rigorosa da **JetBrains Mono**.
 
-- **Inter** handles narrative structure, executive dashboard metrics, section titles, and user inputs. Its neutral geometric proportions maintain balance across data-dense views.
-- **JetBrains Mono** governs all cryptographic materials: SHA-256 digests, transaction receipts, RBB block numbers, public-key IDs, Rekor log indices, payload sizes, and verification state badges (`ANCHORED`, `VERIFIED`, `CONJECTURE`).
-- **Cryptographic Artifact Display Rule:** Never truncate raw hashes unpredictably. Hash values must use `mono-md` or `mono-sm` alongside middle-ellipsis truncation (e.g., `0x7a4e…b91f`) with complete copy/inspect micro-actions.
+- **Inter** conduz a estrutura narrativa, métricas de painéis executivos, títulos de seção e entradas de usuário. Suas proporções geométricas neutras mantêm o equilíbrio em visualizações densas em dados.
+- **JetBrains Mono** rege todo o material criptográfico: resumos SHA-256, recibos de transação, números de bloco RBB, identificadores de chave pública, índices de log Rekor, tamanhos de payload e selos de estado de verificação (`ANCHORED`, `VERIFIED`, `CONJECTURE`).
+- **Regra de Exibição de Artefatos Criptográficos:** Nunca truncar hashes brutos de forma imprevisível. Valores de hash devem usar `mono-md` ou `mono-sm` acompanhados de truncamento com reticências centrais (por exemplo, `0x7a4e…b91f`) e microações completas para copiar e inspecionar.
 
-## Layout & Spacing
+## Layout e Espaçamento
 
-The layout operates on a **Fixed Grid with Fluid Interior Columns**, configured for multi-monitor auditing environments and high-density operator dashboards.
+O layout opera sobre uma **Grade Fixa com Colunas Internas Fluidas**, configurada para ambientes de auditoria multimonitor e painéis operacionais de alta densidade.
 
-- **Desktop (1280px+):** 12-column layout with fixed 240px utility sidebar, `margin: 2rem`, and `gutter: 1rem`. Content centers within a maximum boundary of `1600px` for ultra-wide displays to maintain rapid visual scanning.
-- **Tablet (768px - 1279px):** 8-column layout with collapsable sidebar navigation, `margin: 1.5rem`, and `gutter: 1rem`.
-- **Mobile (< 768px):** 4-column layout, `margin: 1rem`, `gutter: 0.75rem`. Complex audit manifests reflow from multi-attribute data tables into linear verification cards.
+- **Desktop (1280px+):** Layout de 12 colunas com barra lateral utilitária fixa de 240px, `margin: 2rem` e `gutter: 1rem`. O conteúdo centraliza dentro de um limite máximo de `1600px` em monitores ultrawide para preservar a leitura visual rápida.
+- **Tablet (768px - 1279px):** Layout de 8 colunas com barra lateral de navegação recolhível, `margin: 1.5rem` e `gutter: 1rem`.
+- **Mobile (< 768px):** Layout de 4 colunas, `margin: 1rem`, `gutter: 0.75rem`. Manifestos complexos de auditoria reorganizam-se de tabelas multiatributo para cartões lineares de verificação.
 
-Vertical rhythm relies strictly on the `space-*` scale. High-frequency telemetry displays leverage `space-xs` (4px) and `space-sm` (8px) gaps to optimize visual density without crowding data points. Section wrappers employ `space-lg` (24px) to `space-xl` (32px).
+O ritmo vertical segue estritamente a escala `space-*`. Visualizações de telemetria de alta frequência utilizam espaçamentos `space-xs` (4px) e `space-sm` (8px) para otimizar a densidade visual sem aglomerar pontos de dados. Contêineres de seção empregam de `space-lg` (24px) a `space-xl` (32px).
 
-## Elevation & Depth
+## Elevação e Profundidade
 
-Visual hierarchy uses a **Tonal Layering and Micro-Border Architecture** rather than heavy blurred drop shadows. This preserves clarity across dark surfaces:
+A hierarquia visual utiliza uma **Arquitetura de Camadas Tonais e Microbordas** em vez de sombras projetadas difusas e pesadas. Isso preserva a clareza sobre superfícies escuras:
 
-- **Tier 0 (Root Bedrock):** `#0B0F17`. Deepest background plane. Flat, unlit.
-- **Tier 1 (Surface Module):** `#111827` framed with a 1px border of `#1F2937`. Used for primary dashboard cards, ledger feed containers, and tabular wrappers.
-- **Tier 2 (Elevated Inspection):** `#161F30` framed with 1px `#374151`. Used for active drawers, modal dialogs, and expanded transaction inspector panels.
-- **Tier 3 (State Glow / Focus Context):** Controlled 0px 0px 12px ambient light halos tinting the respective semantic channel:
-  - Cyan proof halo: `rgba(6, 182, 212, 0.15)`
-  - Emerald validation glow: `rgba(16, 185, 129, 0.15)`
-  - Amber pending aura: `rgba(245, 158, 11, 0.15)`
-- **Glass Transparency Rule:** Restrict backdrop-blur strictly to persistent top header rails and contextual HUD strips using `rgba(11, 15, 23, 0.85)` with `backdrop-filter: blur(8px)`.
+- **Nível 0 (Base Raiz):** `#0B0F17`. Plano de fundo mais profundo, plano e sem iluminação.
+- **Nível 1 (Módulo de Superfície):** `#111827` enquadrado por borda de 1px em `#1F2937`. Usado em cartões principais de painel, contêineres de feed do ledger e envoltórios tabulares.
+- **Nível 2 (Inspeção Elevada):** `#161F30` enquadrado por 1px em `#374151`. Usado em gavetas ativas, diálogos modais e painéis expandidos de inspeção de transações.
+- **Nível 3 (Brilho de Estado / Contexto de Foco):** Halos controlados de luz ambiente de `0px 0px 12px` tingindo o respectivo canal semântico:
+  - Halo ciano de prova: `rgba(6, 182, 212, 0.15)`
+  - Brilho esmeralda de validação: `rgba(16, 185, 129, 0.15)`
+  - Aura âmbar de pendência: `rgba(245, 158, 11, 0.15)`
+- **Regra de Transparência em Vidro:** Restringir `backdrop-blur` exclusivamente às barras superiores persistentes de cabeçalho e faixas contextuais de HUD usando `rgba(11, 15, 23, 0.85)` com `backdrop-filter: blur(8px)`.
 
-## Shapes
+## Formas
 
-The design uses **Soft (Level 1)** geometry, employing precise 4px corners (`0.25rem`) for base controls and 8px corners (`0.5rem`) for structural containers. 
+O design adota geometria **Suave (Nível 1)**, empregando cantos precisos de 4px (`0.25rem`) para controles básicos e cantos de 8px (`0.5rem`) para contêineres estruturais.
 
-This restrained rounding conveys architectural stability, technical rigour, and terminal precision, deliberately avoiding the playfulness of pill-shaped or bubbly interfaces. Circular or pill geometries are reserved exclusively for compliance guarantee indicators and micro-status badges to maximize distinction against structural cards.
+Esse arredondamento contido transmite estabilidade arquitetônica, rigor técnico e precisão de terminal, evitando deliberadamente a informalidade de interfaces em formato de pílula ou arredondamento excessivo. Geometrias circulares ou em pílula são reservadas exclusivamente a indicadores de garantia de conformidade e microselos de estado para maximizar a distinção em relação aos cartões estruturais.
 
-## Components
+## Componentes
 
-### 1. Header Navigation & Context Selectors
-- **Sector & Persona Switcher:** Top-bar anchored, dual segmented dropdown framed with 1px `#1F2937`. Accommodates organizational context (e.g., `Financial Services / BACEN Tier 1`) and operational persona (e.g., `Auditor-General`, `Security Operator`, `Compliance Officer`). Active selection displays a subtle `#2563EB` left-border accent.
-- **Compliance Guarantee Badges:** Compact institutional capsules located at the top right:
-  - `ICP-Brasil`: Cobalt border, `#161F30` fill, monospace label, accompanied by an authentic cryptographic shield glyph.
-  - `BACEN`: Amber-toned compliance check indicator.
-  - `LGPD`: Emerald data privacy assurance indicator.
+### 1. Navegação de Cabeçalho e Seletores de Contexto
+- **Seletor de Setor e Persona:** Ancorado na barra superior, com menu suspenso duplo segmentado e borda de 1px `#1F2937`. Acomoda contexto organizacional (por exemplo, `Serviços Financeiros / BACEN Tier 1`) e persona operacional (por exemplo, `Auditor-Geral`, `Operador de Segurança`, `Diretor de Conformidade`). A seleção ativa exibe uma borda esquerda sutil em `#2563EB`.
+- **Selos de Garantia de Conformidade:** Cápsulas institucionais compactas posicionadas no canto superior direito:
+  - `ICP-Brasil`: Borda cobalto, preenchimento `#161F30`, rótulo monoespaçado acompanhado de um glifo autêntico de escudo criptográfico.
+  - `BACEN`: Indicador de verificação de conformidade em tom âmbar.
+  - `LGPD`: Indicador esmeralda de garantia de privacidade de dados.
 
-### 2. State & Proof Badges (Verification Tags)
-Badges use `label-badge` typography in uppercase, with uppercase track spacing (`0.05em`) and high-density padding (`2px 6px`):
-- `LEMMA`: Cyan border (`#0891B2`), background `rgba(6, 182, 212, 0.10)`, text `#06B6D4`. Indicates formal cryptographic claim.
-- `CONJECTURE`: Indigo border (`#4F46E5`), background `rgba(79, 70, 229, 0.10)`, text `#818CF8`. Indicates unverified computation.
-- `PENDING`: Amber border (`#D97706`), background `rgba(245, 158, 11, 0.10)`, text `#F59E0B`. Indicates awaiting inclusion in RBB or HSM queue.
-- `ANCHORED`: Cobalt border (`#2563EB`), background `rgba(37, 99, 235, 0.12)`, text `#60A5FA`. Indicates proof locked to RBB block/Rekor index.
-- `VERIFIED`: Emerald border (`#059669`), background `rgba(16, 185, 129, 0.12)`, text `#34D399`. Indicates complete cryptographic validation across all anchors.
+### 2. Selos de Estado e Prova (Etiquetas de Verificação)
+Os selos utilizam tipografia `label-badge` em caixa alta, com espaçamento entre letras de `0.05em` e preenchimento interno de alta densidade (`2px 6px`):
+- `LEMMA`: Borda ciano (`#0891B2`), fundo `rgba(6, 182, 212, 0.10)`, texto `#06B6D4`. Indica afirmação criptográfica formal.
+- `CONJECTURE`: Borda índigo (`#4F46E5`), fundo `rgba(79, 70, 229, 0.10)`, texto `#818CF8`. Indica computação ainda não verificada.
+- `PENDING`: Borda âmbar (`#D97706`), fundo `rgba(245, 158, 11, 0.10)`, texto `#F59E0B`. Indica espera por inclusão na RBB ou na fila de HSM.
+- `ANCHORED`: Borda cobalto (`#2563EB`), fundo `rgba(37, 99, 235, 0.12)`, texto `#60A5FA`. Indica prova fixada em bloco RBB ou índice Rekor.
+- `VERIFIED`: Borda esmeralda (`#059669`), fundo `rgba(16, 185, 129, 0.12)`, texto `#34D399`. Indica validação criptográfica completa em todas as âncoras.
 
-### 3. Buttons & Action Anchors
-- **Primary Sovereign Action:** Solid `#06B6D4` background, text `#0B0F17` in medium-weight Inter, transitioning to `#22D3EE` on hover. Used for final verification runs, key-signing invocations, and ledger commitments.
-- **Secondary Institutional Action:** Surface `#111827`, border 1px `#374151`, text `#F9FAFB`. Border transitions to `#06B6D4` on hover.
-- **Destructive Action:** Border 1px `#EF4444`, background `rgba(239, 68, 68, 0.10)`, text `#FCA5A5`. Used for root-key revocation or ledger dispute filing.
+### 3. Botões e Âncoras de Ação
+- **Ação Soberana Primária:** Fundo sólido `#06B6D4`, texto `#0B0F17` em Inter peso médio, com transição para `#22D3EE` no hover. Usado em execuções finais de verificação, invocações de assinatura de chave e consolidações no ledger.
+- **Ação Institucional Secundária:** Superfície `#111827`, borda de 1px `#374151`, texto `#F9FAFB`. A borda muda para `#06B6D4` no hover.
+- **Ação Destrutiva:** Borda de 1px `#EF4444`, fundo `rgba(239, 68, 68, 0.10)`, texto `#FCA5A5`. Usado para revogação de chave raiz ou abertura de contestação no ledger.
 
-### 4. Input Fields & Cryptographic Parameter Controls
-- Background `#0B0F17`, border 1px `#1F2937`, text `#F9FAFB`.
-- Focus state triggers an immediate crisp border color change to `#06B6D4` alongside an ambient cyan ring (`0 0 0 1px #06B6D4`).
-- Monospace inputs (for hashes, public keys, and Merkle tree roots) feature embedded instant-validation checks and dedicated one-click copy tokens.
+### 4. Campos de Entrada e Controles de Parâmetros Criptográficos
+- Fundo `#0B0F17`, borda de 1px `#1F2937`, texto `#F9FAFB`.
+- O estado de foco aciona mudança imediata da cor da borda para `#06B6D4` acompanhada de anel ciano ambiente (`0 0 0 1px #06B6D4`).
+- Entradas monoespaçadas (para hashes, chaves públicas e raízes de árvore Merkle) incluem validação instantânea embutida e botões dedicados de cópia em um clique.
 
-### 5. Cards & Ledger Manifest Containers
-- Built on `#111827` surface with 1px `#1F2937` borders and 8px border radius.
-- Cards feature a structural metadata header divided by a 1px inner hairline, containing the proof timestamp, ledger sequence number, and verified status badge.
-- Interactive cards exhibit a 1px border highlight shift to `#374151` and an elevated surface tint of `#161F30` on hover.
+### 5. Cartões e Contêineres de Manifesto do Ledger
+- Construídos sobre superfície `#111827` com bordas de 1px `#1F2937` e raio de borda de 8px.
+- Os cartões possuem cabeçalho estrutural de metadados separado por linha fina interna de 1px, exibindo carimbo de data/hora da prova, número de sequência do ledger e selo de estado verificado.
+- Cartões interativos apresentam realce de borda de 1px para `#374151` e tonalidade elevada `#161F30` no hover.
 
-### 6. Verification Timeline & Merkle Tree Visualizers
-- Vertical or horizontal pipeline nodes rendered with 2px connecting lines in `#1F2937` (unverified) or `#10B981` (anchored).
-- Nodes contain micro-indicators reflecting real-time state: HSM signature generation -> RBB consensus anchor -> Rekor transparency log recording.
+### 6. Linha do Tempo de Verificação e Visualizadores de Árvore Merkle
+- Nós de pipeline verticais ou horizontais renderizados com linhas conectoras de 2px em `#1F2937` (não verificado) ou `#10B981` (ancorado).
+- Os nós contêm microindicadores refletindo o estado em tempo real: geração de assinatura em HSM -> âncora de consenso RBB -> registro em log de transparência Rekor.

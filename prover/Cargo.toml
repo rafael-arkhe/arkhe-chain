@@ -1,0 +1,48 @@
+# Workspace Cargo isolado para os provers RISC Zero (`arkhe-spdx-prover` e `arkhe-zkvm-prover`).
+# Mantém `risc0-zkvm/prove` (e suas dependências transitivas `malachite*` LGPL-3.0-only)
+# completamente isolados do workspace raiz `Cargo.toml` e de `Cargo.lock`.
+[workspace]
+resolver = "2"
+members = [
+  "../verification/crates/arkhe-spdx-prover",
+  "../p2p/crates/common/arkhe-zkvm-prover",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+arkhe-afir = { path = "../p2p/crates/l2-provenance/arkhe-afir" }
+arkhe-crypto = { path = "../p2p/crates/common/arkhe-crypto" }
+arkhe-hyperspace-sdk = { path = "../p2p/crates/l1-distribution/arkhe-hyperspace-sdk" }
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+hex = "0.4"
+postcard = { version = "1.0", features = ["alloc"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net", "signal", "io-util"] }
+tracing = "0.1"
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.risc0-core]
+opt-level = 3
+[profile.dev.package.risc0-zkp]
+opt-level = 3
+[profile.dev.package.risc0-circuit-rv32im]
+opt-level = 2
+[profile.dev.package.risc0-circuit-rv32im-sys]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion]
+opt-level = 2
+[profile.dev.package.risc0-circuit-recursion-sys]
+opt-level = 2
+[profile.dev.package.risc0-zkvm]
+opt-level = 2

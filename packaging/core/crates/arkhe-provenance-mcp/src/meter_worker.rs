@@ -786,214 +786,119 @@ impl QuotaAlertEvaluator {
         let mut report = AlertEvalReport::default();
         let (cycle_key, period_start, period_end) = current_cycle_window(now);
 
-        let mut tenant_ids: Vec<String> = self.alerts.list_tenants();
+        let mut seen = std::collections::HashSet::new();
+        let mut tenant_ids: Vec<String> = Vec::new();
+        for tid in self.alerts.list_tenants() {
+            if seen.insert(tid.clone()) {
+                tenant_ids.push(tid);
+            }
+        }
         for acc in self.ledger.list_accounts() {
-            if !tenant_ids.contains(&acc.tenant_id) {
+            if seen.insert(acc.tenant_id.clone()) {
                 tenant_ids.push(acc.tenant_id);
             }
         }
 
-        if let Some(pool) = &self.pool {
-            if tenant_ids.is_empty() {
-                return report;
-            }
-            let db_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DB_OPS));
-            let mut tasks = JoinSet::new();
-            for tenant_id in tenant_ids {
-                let pool = pool.clone();
-                let ledger = Arc::clone(&self.ledger);
-                let plans = self.plans.clone();
-                let alerts = Arc::clone(&self.alerts);
-                let notifier = Arc::clone(&self.notifier);
-                let metrics = Arc::clone(&self.metrics);
-                let cycle_key = cycle_key.clone();
-                let db_sem = Arc::clone(&db_sem);
-
-                tasks.spawn(async move {
-                    let mut tenant_report = AlertEvalReport::default();
-
-                    let ctx_res = {
-                        let _db_permit = db_sem
-                            .acquire()
-                            .await
-                            .expect("db semaphore should never be closed");
-                        billing_api::pg_load_tenant_quota_context(
-                            &pool,
-                            &tenant_id,
-                            period_start,
-                            period_end,
-                        )
-                        .await
-                    };
-
-                    let (rules, account, current_units) = match ctx_res {
-                        Ok(ctx) => {
-                            let rules = if !ctx.rules.is_empty() {
-                                ctx.rules
-                                    .into_iter()
-                                    .map(|r| QuotaAlertRule {
-                                        threshold_percent: r.threshold_percent,
-                                        enabled: r.enabled,
-                                        channel: r.channel,
-                                        destination: r.destination,
-                                        last_triggered_cycle: r.last_triggered_cycle,
-                                        last_triggered_at: r.last_triggered_at,
-                                    })
-                                    .collect()
-                            } else {
-                                alerts.get_rules(&tenant_id)
-                            };
-                            let account = ctx.account.or_else(|| ledger.get_account(&tenant_id));
-                            (rules, account, ctx.current_units)
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                tenant_id = %tenant_id,
-                                error = %err,
-                                "failed to load tenant quota context from postgres; falling back to in-memory state"
-                            );
-                            let rules = alerts.get_rules(&tenant_id);
-                            let account = ledger.get_account(&tenant_id);
-                            let current_units: u64 = ledger
-                                .meter_events_in_window(&tenant_id, period_start, period_end)
-                                .iter()
-                                .map(|e| e.units)
-                                .sum();
-                            (rules, account, current_units)
-                        }
-                    };
-
-                    if rules.is_empty() {
-                        return tenant_report;
-                    }
-                    tenant_report.tenants_checked = 1;
-
-                    let plan_tier = account
-                        .as_ref()
-                        .map(|a| a.plan_tier.as_str())
-                        .unwrap_or("starter");
-                    let included_units = plans
-                        .iter()
-                        .find(|p| p.plan_tier == plan_tier)
-                        .or_else(|| plans.first())
-                        .map(|p| p.included_units)
-                        .unwrap_or(10_000)
-                        .max(1);
-
-                    let usage_percent = current_units.saturating_mul(100) / included_units;
-
-                    let crossed: Vec<(QuotaAlertRule, String)> = rules
-                        .into_iter()
-                        .filter(|r| r.enabled && usage_percent >= u64::from(r.threshold_percent))
-                        .map(|r| {
-                            let idempotency_key = format!(
-                                "quota:{tenant_id}:{cycle_key}:{}",
-                                r.threshold_percent
-                            );
-                            (r, idempotency_key)
-                        })
-                        .collect();
-
-                    if crossed.is_empty() {
-                        return tenant_report;
-                    }
-
-                    let candidates: Vec<billing_api::QuotaAlertDeliveryCandidate> = crossed
-                        .iter()
-                        .map(|(rule, key)| billing_api::QuotaAlertDeliveryCandidate {
-                            threshold_percent: rule.threshold_percent,
-                            channel: rule.channel.clone(),
-                            destination: rule.destination.clone(),
-                            idempotency_key: key.clone(),
-                        })
-                        .collect();
-
-                    let delivery_res = {
-                        let _db_permit = db_sem
-                            .acquire()
-                            .await
-                            .expect("db semaphore should never be closed");
-                        billing_api::pg_record_tenant_quota_alert_deliveries(
-                            &pool,
-                            &tenant_id,
-                            &cycle_key,
-                            &candidates,
-                        )
-                        .await
-                    };
-
-                    match delivery_res {
-                        Ok(inserted_flags) => {
-                            for ((rule, idempotency_key), first_time) in
-                                crossed.into_iter().zip(inserted_flags)
-                            {
-                                if first_time {
-                                    let _ = alerts.record_delivery(
-                                        &tenant_id,
-                                        &cycle_key,
-                                        rule.threshold_percent,
-                                        &idempotency_key,
-                                        now,
-                                    );
-                                    let notification = QuotaAlertNotification {
-                                        idempotency_key,
-                                        tenant_id: tenant_id.clone(),
-                                        cycle_key: cycle_key.clone(),
-                                        threshold_percent: rule.threshold_percent,
-                                        current_units,
-                                        included_units,
-                                        usage_percent,
-                                        channel: rule.channel,
-                                        destination: rule.destination,
-                                        triggered_at: now,
-                                    };
-                                    notifier.notify(&notification);
-                                    metrics
-                                        .quota_alerts_triggered
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tenant_report.alerts_triggered += 1;
-                                } else {
-                                    tenant_report.alerts_skipped_idempotent += 1;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                tenant_id = %tenant_id,
-                                error = %err,
-                                "failed to record quota alert deliveries in postgres"
-                            );
-                            tenant_report.alerts_skipped_idempotent += crossed.len() as u64;
-                        }
-                    }
-
-                    tenant_report
-                });
-            }
-
-            while let Some(res) = tasks.join_next().await {
-                if let Ok(tenant_report) = res {
-                    report.tenants_checked += tenant_report.tenants_checked;
-                    report.alerts_triggered += tenant_report.alerts_triggered;
-                    report.alerts_skipped_idempotent += tenant_report.alerts_skipped_idempotent;
-                }
-            }
-
+        if tenant_ids.is_empty() {
             return report;
         }
 
+        // Batch-read enabled alert rules, plan tiers, and cycle usage totals in
+        // O(ceil(T / B)) queries via `arkhe_batch_eval_quota_alerts`.
+        let batch_by_tenant: Option<
+            std::collections::HashMap<String, Vec<billing_api::BatchQuotaAlertEvalRow>>,
+        > = if let Some(pool) = &self.pool {
+            match billing_api::pg_batch_eval_quota_alerts(
+                pool,
+                &tenant_ids,
+                period_start,
+                period_end,
+            )
+            .await
+            {
+                Ok(rows) => {
+                    let mut grouped: std::collections::HashMap<
+                        String,
+                        Vec<billing_api::BatchQuotaAlertEvalRow>,
+                    > = std::collections::HashMap::new();
+                    for row in rows {
+                        grouped.entry(row.tenant_id.clone()).or_default().push(row);
+                    }
+                    Some(grouped)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        tenant_count = tenant_ids.len(),
+                        "failed to batch-evaluate quota alerts in postgres; falling back to in-memory stores"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         for tenant_id in tenant_ids {
-            let rules = self.alerts.get_rules(&tenant_id);
+            let (rules, plan_tier_opt, current_units) = if let Some(batch_map) = &batch_by_tenant {
+                if let Some(rows) = batch_map.get(&tenant_id) {
+                    let plan_tier = rows
+                        .first()
+                        .and_then(|r| r.plan_tier.clone())
+                        .or_else(|| self.ledger.get_account(&tenant_id).map(|a| a.plan_tier));
+                    let units = rows.first().map(|r| r.current_units).unwrap_or(0);
+                    let rules: Vec<QuotaAlertRule> = rows
+                        .iter()
+                        .map(|r| QuotaAlertRule {
+                            threshold_percent: r.threshold_percent,
+                            enabled: true,
+                            channel: r.channel.clone(),
+                            destination: r.destination.clone(),
+                            last_triggered_cycle: r.last_triggered_cycle.clone(),
+                            last_triggered_at: r.last_triggered_at,
+                        })
+                        .collect();
+                    (rules, plan_tier, units)
+                } else {
+                    let fallback_rules: Vec<QuotaAlertRule> = self
+                        .alerts
+                        .get_rules(&tenant_id)
+                        .into_iter()
+                        .filter(|r| r.enabled)
+                        .collect();
+                    if fallback_rules.is_empty() {
+                        continue;
+                    }
+                    let plan_tier = self.ledger.get_account(&tenant_id).map(|a| a.plan_tier);
+                    let units: u64 = self
+                        .ledger
+                        .meter_events_in_window(&tenant_id, period_start, period_end)
+                        .iter()
+                        .map(|e| e.units)
+                        .sum();
+                    (fallback_rules, plan_tier, units)
+                }
+            } else {
+                let fallback_rules = self.alerts.get_rules(&tenant_id);
+                if fallback_rules.is_empty() {
+                    continue;
+                }
+                let plan_tier = self.ledger.get_account(&tenant_id).map(|a| a.plan_tier);
+                let units: u64 = self
+                    .ledger
+                    .meter_events_in_window(&tenant_id, period_start, period_end)
+                    .iter()
+                    .map(|e| e.units)
+                    .sum();
+                (fallback_rules, plan_tier, units)
+            };
+
             if rules.is_empty() {
                 continue;
             }
             report.tenants_checked += 1;
 
-            let account = self.ledger.get_account(&tenant_id);
-            let plan_tier = account
-                .as_ref()
-                .map(|a| a.plan_tier.as_str())
-                .unwrap_or("starter");
+            let plan_tier = plan_tier_opt.as_deref().unwrap_or("starter");
             let included_units = self
                 .plans
                 .iter()
@@ -1003,29 +908,80 @@ impl QuotaAlertEvaluator {
                 .unwrap_or(10_000)
                 .max(1);
 
-            let current_units: u64 = self
-                .ledger
-                .meter_events_in_window(&tenant_id, period_start, period_end)
-                .iter()
-                .map(|e| e.units)
-                .sum();
-
             let usage_percent = current_units.saturating_mul(100) / included_units;
 
-            for rule in rules.into_iter().filter(|r| r.enabled) {
-                if usage_percent < u64::from(rule.threshold_percent) {
-                    continue;
-                }
-                let idempotency_key =
-                    format!("quota:{tenant_id}:{cycle_key}:{}", rule.threshold_percent);
-                let first_time = self.alerts.record_delivery(
-                    &tenant_id,
-                    &cycle_key,
-                    rule.threshold_percent,
-                    &idempotency_key,
-                    now,
-                );
+            let triggered: Vec<(QuotaAlertRule, String)> = rules
+                .into_iter()
+                .filter(|r| r.enabled && usage_percent >= u64::from(r.threshold_percent))
+                .map(|r| {
+                    let idempotency_key =
+                        format!("quota:{tenant_id}:{cycle_key}:{}", r.threshold_percent);
+                    (r, idempotency_key)
+                })
+                .collect();
 
+            if triggered.is_empty() {
+                continue;
+            }
+
+            let delivery_outcomes: Vec<bool> = if let Some(pool) = &self.pool {
+                let inputs: Vec<billing_api::QuotaAlertDeliveryInput<'_>> = triggered
+                    .iter()
+                    .map(|(rule, key)| billing_api::QuotaAlertDeliveryInput {
+                        threshold_percent: rule.threshold_percent,
+                        channel: &rule.channel,
+                        destination: &rule.destination,
+                        idempotency_key: key,
+                    })
+                    .collect();
+                match billing_api::pg_record_quota_alert_deliveries_for_tenant(
+                    pool, &tenant_id, &cycle_key, &inputs,
+                )
+                .await
+                {
+                    Ok(outcomes) => {
+                        for ((rule, idempotency_key), &inserted) in
+                            triggered.iter().zip(outcomes.iter())
+                        {
+                            if inserted {
+                                let _ = self.alerts.record_delivery(
+                                    &tenant_id,
+                                    &cycle_key,
+                                    rule.threshold_percent,
+                                    idempotency_key,
+                                    now,
+                                );
+                            }
+                        }
+                        outcomes
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %tenant_id,
+                            error = %err,
+                            "failed to record quota alert delivery in postgres"
+                        );
+                        vec![false; triggered.len()]
+                    }
+                }
+            } else {
+                triggered
+                    .iter()
+                    .map(|(rule, idempotency_key)| {
+                        self.alerts.record_delivery(
+                            &tenant_id,
+                            &cycle_key,
+                            rule.threshold_percent,
+                            idempotency_key,
+                            now,
+                        )
+                    })
+                    .collect()
+            };
+
+            for ((rule, idempotency_key), first_time) in
+                triggered.into_iter().zip(delivery_outcomes)
+            {
                 if first_time {
                     let notification = QuotaAlertNotification {
                         idempotency_key,
