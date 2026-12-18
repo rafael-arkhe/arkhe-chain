@@ -165,6 +165,7 @@
   "http.error.DISPATCH_RESERVATION_REJECTED": "Reserva de despacho recusada.",
   "http.error.DISPATCH_UNAVAILABLE": "Executor de despacho síncrono indisponível; execução bloqueada em modo fail-closed.",
   "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED": "Reconciliação manual obrigatória; o despacho não foi repetido.",
+  "http.error.DOMAIN_EVIDENCE_REQUIRED": "Pacote de evidências de domínio assinado via Ed25519 é obrigatório quando a chave de verificação de domínio está configurada; operação bloqueada em modo fail-closed.",
   "http.error.EVIDENCE_COMMIT_FAILED": "Falha ao gravar evidência no armazenamento durável.",
   "http.error.EVIDENCE_NOT_FOUND": "Evidência não encontrada.",
   "http.error.EVIDENCE_STORE_UNAVAILABLE": "Armazenamento de evidências indisponível no momento.",

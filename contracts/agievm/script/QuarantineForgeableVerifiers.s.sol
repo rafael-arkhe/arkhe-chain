@@ -31,6 +31,25 @@ contract QuarantineForgeableVerifiers is Script {
         vm.stopBroadcast();
     }
 
+    /// @notice Executa a quarentena seletiva de `PROOF_SCHEME_PQ_STARK_HASH` via broadcast usando
+    ///         variáveis de ambiente `MODEL_REGISTRY` e `PROOF_SCHEME_ROUTER`.
+    function runPqStark() external {
+        address modelRegistryAddr = vm.envAddress("MODEL_REGISTRY");
+        address proofSchemeRouterAddr = vm.envAddress("PROOF_SCHEME_ROUTER");
+        runPqStark(modelRegistryAddr, proofSchemeRouterAddr);
+    }
+
+    /// @notice Executa a quarentena seletiva de `PROOF_SCHEME_PQ_STARK_HASH` via broadcast
+    ///         para os contratos informados, preservando BN254 e BLS12-381.
+    function runPqStark(address modelRegistryAddr, address proofSchemeRouterAddr) public {
+        if (modelRegistryAddr == address(0) || proofSchemeRouterAddr == address(0)) {
+            revert ZeroAddress();
+        }
+        vm.startBroadcast();
+        quarantinePqStark(ModelRegistry(modelRegistryAddr), ProofSchemeRouter(proofSchemeRouterAddr));
+        vm.stopBroadcast();
+    }
+
     /// @notice Revoga `PROOF_SCHEME_BLS12_381_GROTH16` e `PROOF_SCHEME_PQ_STARK_HASH` no registro
     ///         de modelos e remove seus verificadores do roteador, sem afetar BN254 Groth16.
     function quarantine(ModelRegistry modelRegistry, ProofSchemeRouter proofSchemeRouter) public {
@@ -38,6 +57,14 @@ contract QuarantineForgeableVerifiers is Script {
         _revokeIfActiveOrDeprecated(modelRegistry, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
 
         proofSchemeRouter.removeSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        proofSchemeRouter.removeSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+    }
+
+    /// @notice Revoga exclusivamente `PROOF_SCHEME_PQ_STARK_HASH` em `ModelRegistry` e remove seu
+    ///         adaptador de `ProofSchemeRouter`, mantendo `PROOF_SCHEME_BN254_GROTH16` e
+    ///         `PROOF_SCHEME_BLS12_381_GROTH16` operacionais.
+    function quarantinePqStark(ModelRegistry modelRegistry, ProofSchemeRouter proofSchemeRouter) public {
+        _revokeIfActiveOrDeprecated(modelRegistry, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
         proofSchemeRouter.removeSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
     }
 

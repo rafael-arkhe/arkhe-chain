@@ -43,6 +43,13 @@ class CheckSingleWorkspaceTest(unittest.TestCase):
             )
             self.assertEqual(guard.main(["--repo-root", str(root)]), 1)
 
+    def test_accepts_root_and_isolated_prover_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_file(root, "Cargo.toml", "[workspace]\nmembers = []\n")
+            self._write_file(root, "prover/Cargo.toml", "[workspace]\nmembers = []\n")
+            self.assertEqual(guard.main(["--repo-root", str(root)]), 0)
+
     def test_rejects_arbitrary_secondary_workspace(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
