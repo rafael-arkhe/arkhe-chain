@@ -67,6 +67,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
     env,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
@@ -120,6 +121,16 @@ pub struct RegionalHubEndpoint {
     pub hub_verifying_key: VerifyingKey,
 }
 
+/// Explicit persistence mode for the correlated audit sink (Layer L10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FederationAuditSinkMode {
+    /// Durable append-only NDJSON audit log (`sync_data`).
+    Ndjson(PathBuf),
+    /// In-memory sink permitted only under explicit non-production development override
+    /// (`ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true`) or test builds.
+    InMemoryDevOverride,
+}
+
 /// Fail-closed multi-hub configuration for the 5-layer mTLS gRPC federation mesh (Layer L10).
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
@@ -134,6 +145,11 @@ pub struct FederationConfig {
     pub mtls: MtlsMaterials,
     pub tenant_id: String,
     pub rpc_timeout: Duration,
+    /// Path to the durable append-only NDJSON correlated audit log (`ARKHE_FEDERATION_AUDIT_LOG_PATH`).
+    pub audit_log_path: Option<PathBuf>,
+    /// Explicit non-production override allowing `InMemoryCorrelatedAuditSink` when `audit_log_path` is unset
+    /// (`ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true`).
+    pub allow_inmemory_audit: bool,
 }
 
 fn decode_verifying_key_env(var: &str) -> Result<VerifyingKey, String> {
@@ -160,6 +176,24 @@ fn decode_signing_key_env(var: &str) -> Result<SigningKey, String> {
 }
 
 impl FederationConfig {
+    /// Resolves the active correlated audit sink mode in fail-closed mode.
+    pub fn audit_sink_mode(&self) -> Result<FederationAuditSinkMode, FederationError> {
+        if let Some(path) = &self.audit_log_path {
+            if path.as_os_str().is_empty() {
+                return Err(FederationError::InvalidConfig(
+                    "ARKHE_FEDERATION_AUDIT_LOG_PATH must be non-empty".into(),
+                ));
+            }
+            return Ok(FederationAuditSinkMode::Ndjson(path.clone()));
+        }
+        if self.allow_inmemory_audit {
+            return Ok(FederationAuditSinkMode::InMemoryDevOverride);
+        }
+        Err(FederationError::InvalidConfig(
+            "ARKHE_FEDERATION_AUDIT_LOG_PATH is required when federation is enabled (or set ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true for non-production development)".into(),
+        ))
+    }
+
     /// Validates the multi-hub quorum policy and mTLS materials in fail-closed mode.
     ///
     /// Rejects:
@@ -238,6 +272,7 @@ impl FederationConfig {
                 )));
             }
         }
+        self.audit_sink_mode()?;
         Ok(())
     }
 
@@ -297,88 +332,110 @@ impl FederationConfig {
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_RPC_TIMEOUT);
 
-        let (regional_hubs, quorum_k, trusted_quarantine_signers) =
-            if let Ok(raw_quorum) = env::var("ARKHE_VERIFIER_QUORUM") {
-                let mut hubs = Vec::new();
-                let mut signers = vec![gateway_verifying_key];
-                for (idx, entry) in raw_quorum
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .enumerate()
-                {
-                    let parts: Vec<&str> = entry.split('|').collect();
-                    if parts.len() != 3 {
-                        return Err(
-                            "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex"
-                                .into(),
-                        );
-                    }
-                    let key_bytes = hex::decode(parts[2].trim())
-                        .map_err(|e| format!("FAIL_CLOSED: invalid quorum pubkey hex: {e}"))?;
-                    let arr: [u8; 32] = key_bytes
-                        .try_into()
-                        .map_err(|_| "FAIL_CLOSED: quorum pubkey must be 32 bytes".to_string())?;
-                    let verifying_key = VerifyingKey::from_bytes(&arr)
-                        .map_err(|e| format!("FAIL_CLOSED: invalid quorum Ed25519 key: {e}"))?;
-                    if !signers.contains(&verifying_key) {
-                        signers.push(verifying_key);
-                    }
-                    hubs.push(RegionalHubEndpoint {
-                        hub_id: format!("{hub_id}-{idx}"),
-                        region_id: region_id.clone(),
-                        cognition_url: cognition_url.clone(),
-                        cognition_server_domain: cognition_server_domain.clone(),
-                        cognition_verifying_key,
-                        verifier_url: parts[0].trim().to_string(),
-                        verifier_server_domain: parts[1].trim().to_string(),
-                        verifier_verifying_key: verifying_key,
-                        evidence_anchor: if idx == 0 {
-                            evidence_anchor.clone()
-                        } else {
-                            None
-                        },
-                        quarantine_url: None,
-                        quarantine_server_domain: None,
-                        hub_verifying_key: verifying_key,
-                    });
+        let (regional_hubs, quorum_k, trusted_quarantine_signers) = if let Ok(raw_quorum) =
+            env::var("ARKHE_VERIFIER_QUORUM")
+        {
+            let mut hubs = Vec::new();
+            let mut signers = vec![gateway_verifying_key];
+            for (idx, entry) in raw_quorum
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let parts: Vec<&str> = entry.split('|').collect();
+                if parts.len() != 3 {
+                    return Err(
+                        "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM entries must be url|domain|pubkey_hex"
+                            .into(),
+                    );
                 }
-                if hubs.is_empty() {
-                    return Err("FAIL_CLOSED: ARKHE_VERIFIER_QUORUM is empty".into());
+                let key_bytes = hex::decode(parts[2].trim())
+                    .map_err(|e| format!("FAIL_CLOSED: invalid quorum pubkey hex: {e}"))?;
+                let arr: [u8; 32] = key_bytes
+                    .try_into()
+                    .map_err(|_| "FAIL_CLOSED: quorum pubkey must be 32 bytes".to_string())?;
+                let verifying_key = VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("FAIL_CLOSED: invalid quorum Ed25519 key: {e}"))?;
+                if !signers.contains(&verifying_key) {
+                    signers.push(verifying_key);
                 }
-                let k = env::var("ARKHE_VERIFIER_QUORUM_THRESHOLD")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&k| k >= 1)
-                    .unwrap_or_else(|| (hubs.len() / 2) + 1);
-                (hubs, k, signers)
-            } else {
-                let verifier_url = env::var("ARKHE_VERIFIER_GRPC_URL").map_err(|_| {
-                    "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM or ARKHE_VERIFIER_GRPC_URL is required"
-                })?;
-                let verifier_server_domain = env::var("ARKHE_VERIFIER_SERVER_DOMAIN")
-                    .unwrap_or_else(|_| "verifier.arkhe.local".into());
-                let verifier_verifying_key = decode_verifying_key_env("ARKHE_VERIFIER_PUBKEY_HEX")?;
-                let hub = RegionalHubEndpoint {
-                    hub_id,
+                hubs.push(RegionalHubEndpoint {
+                    hub_id: format!("{hub_id}-{idx}"),
                     region_id: region_id.clone(),
-                    cognition_url,
-                    cognition_server_domain,
+                    cognition_url: cognition_url.clone(),
+                    cognition_server_domain: cognition_server_domain.clone(),
                     cognition_verifying_key,
-                    verifier_url,
-                    verifier_server_domain,
-                    verifier_verifying_key,
-                    evidence_anchor,
+                    verifier_url: parts[0].trim().to_string(),
+                    verifier_server_domain: parts[1].trim().to_string(),
+                    verifier_verifying_key: verifying_key,
+                    evidence_anchor: if idx == 0 {
+                        evidence_anchor.clone()
+                    } else {
+                        None
+                    },
                     quarantine_url: None,
                     quarantine_server_domain: None,
-                    hub_verifying_key: verifier_verifying_key,
-                };
-                (
-                    vec![hub],
-                    1,
-                    vec![gateway_verifying_key, verifier_verifying_key],
-                )
+                    hub_verifying_key: verifying_key,
+                });
+            }
+            if hubs.is_empty() {
+                return Err("FAIL_CLOSED: ARKHE_VERIFIER_QUORUM is empty".into());
+            }
+            let k = env::var("ARKHE_VERIFIER_QUORUM_THRESHOLD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&k| k >= 1)
+                .unwrap_or_else(|| (hubs.len() / 2) + 1);
+            (hubs, k, signers)
+        } else {
+            let verifier_url = env::var("ARKHE_VERIFIER_GRPC_URL").map_err(|_| {
+                "FAIL_CLOSED: ARKHE_VERIFIER_QUORUM or ARKHE_VERIFIER_GRPC_URL is required"
+            })?;
+            let verifier_server_domain = env::var("ARKHE_VERIFIER_SERVER_DOMAIN")
+                .unwrap_or_else(|_| "verifier.arkhe.local".into());
+            let verifier_verifying_key = decode_verifying_key_env("ARKHE_VERIFIER_PUBKEY_HEX")?;
+            let hub = RegionalHubEndpoint {
+                hub_id,
+                region_id: region_id.clone(),
+                cognition_url,
+                cognition_server_domain,
+                cognition_verifying_key,
+                verifier_url,
+                verifier_server_domain,
+                verifier_verifying_key,
+                evidence_anchor,
+                quarantine_url: None,
+                quarantine_server_domain: None,
+                hub_verifying_key: verifier_verifying_key,
             };
+            (
+                vec![hub],
+                1,
+                vec![gateway_verifying_key, verifier_verifying_key],
+            )
+        };
+
+        let audit_log_path = env::var("ARKHE_FEDERATION_AUDIT_LOG_PATH")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let allow_inmemory_audit = matches!(
+            env::var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("true")
+        );
+        if audit_log_path.is_none() && !allow_inmemory_audit {
+            return Err(
+                "FAIL_CLOSED: ARKHE_FEDERATION_AUDIT_LOG_PATH is required when federation is enabled (or set ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT=true for non-production development)"
+                    .into(),
+            );
+        }
 
         let quorum_n = regional_hubs.len();
         let cfg = Self {
@@ -393,6 +450,8 @@ impl FederationConfig {
             mtls,
             tenant_id: tenant_id.to_string(),
             rpc_timeout,
+            audit_log_path,
+            allow_inmemory_audit,
         };
         cfg.validate().map_err(|e| e.to_string())?;
         Ok(Some(cfg))
@@ -572,8 +631,8 @@ impl FederationCoordinator {
                 trusted.push(hub.hub_verifying_key);
             }
         }
-        let (order_digest, _) = verify_quarantine_order_any_trusted(&order, &trusted).map_err(
-            |err| match err {
+        let (order_digest, _) =
+            verify_quarantine_order_any_trusted(&order, &trusted).map_err(|err| match err {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -581,17 +640,17 @@ impl FederationCoordinator {
                     stage: "network_quarantine",
                     reason: other.to_string(),
                 },
-            },
-        )?;
+            })?;
 
         let active = order.expires_at_unix > now_unix;
         if active {
-            let mut guard = self.quarantine_state.write().map_err(|_| {
-                FederationError::ContractRejected {
-                    stage: "network_quarantine",
-                    reason: "quarantine_state lock poisoned".into(),
-                }
-            })?;
+            let mut guard =
+                self.quarantine_state
+                    .write()
+                    .map_err(|_| FederationError::ContractRejected {
+                        stage: "network_quarantine",
+                        reason: "quarantine_state lock poisoned".into(),
+                    })?;
             *guard = Some(order.clone());
         }
 
@@ -818,12 +877,11 @@ impl FederationCoordinator {
         let (proposal, proposal_digest, cognition_vk) = match selected_proposal {
             Some(p) => p,
             None => {
-                let err = last_cognition_err.unwrap_or_else(|| {
-                    FederationError::ServiceUnavailable {
+                let err =
+                    last_cognition_err.unwrap_or_else(|| FederationError::ServiceUnavailable {
                         stage: "cognition",
                         reason: "no regional cognition hub available".into(),
-                    }
-                });
+                    });
                 self.record_block(
                     store,
                     &correlation_id,
@@ -1556,12 +1614,14 @@ impl FederationCoordinator {
         {
             return Err(FederationError::ProtocolVersionMismatch { expected, actual });
         }
-        let proposal = cog_resp.proposal.ok_or_else(|| FederationError::ContractRejected {
-            stage: "cognition",
-            reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
-        })?;
-        let proposal_digest = verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(
-            |e| match e {
+        let proposal = cog_resp
+            .proposal
+            .ok_or_else(|| FederationError::ContractRejected {
+                stage: "cognition",
+                reason: format!("hub={}: missing CognitiveProposal in response", hub.hub_id),
+            })?;
+        let proposal_digest =
+            verify_proposal(&proposal, &hub.cognition_verifying_key).map_err(|e| match e {
                 ContractError::ProtocolVersionMismatch { expected, actual } => {
                     FederationError::ProtocolVersionMismatch { expected, actual }
                 }
@@ -1569,8 +1629,7 @@ impl FederationCoordinator {
                     stage: "cognition",
                     reason: format!("hub={}: {other}", hub.hub_id),
                 },
-            },
-        )?;
+            })?;
         if proposal.intent_digest.as_slice() != intent_digest.as_slice() {
             return Err(FederationError::ContractRejected {
                 stage: "cognition",
@@ -1933,5 +1992,112 @@ fn build_verify_bundle(
             commit_certificate_digest: receipt.commit_certificate_digest.clone(),
             authority_token_digest: receipt.authority_token_digest.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_config_from_env_fails_closed_without_audit_log_path() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("arkhe-fed-env-audit-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ca_path = tmp_dir.join("ca.pem");
+        let cert_path = tmp_dir.join("cert.pem");
+        let key_path = tmp_dir.join("key.pem");
+        std::fs::write(&ca_path, b"test-ca").unwrap();
+        std::fs::write(&cert_path, b"test-cert").unwrap();
+        std::fs::write(&key_path, b"test-key").unwrap();
+
+        let cog_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let gw_sk = SigningKey::from_bytes(&[0x22; 32]);
+        let rt_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let ver_sk = SigningKey::from_bytes(&[0x44; 32]);
+
+        let vars = [
+            "ARKHE_COGNITION_GRPC_URL",
+            "ARKHE_VERIFIER_GRPC_URL",
+            "ARKHE_VERIFIER_QUORUM",
+            "ARKHE_FEDERATION_MTLS_CA_CERT",
+            "ARKHE_FEDERATION_MTLS_CERT",
+            "ARKHE_FEDERATION_MTLS_KEY",
+            "ARKHE_COGNITION_PUBKEY_HEX",
+            "ARKHE_GATEWAY_PUBKEY_HEX",
+            "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+            "ARKHE_VERIFIER_PUBKEY_HEX",
+            "ARKHE_FEDERATION_AUDIT_LOG_PATH",
+            "ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+
+        std::env::set_var("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051");
+        std::env::set_var("ARKHE_VERIFIER_GRPC_URL", "https://127.0.0.1:50052");
+        std::env::remove_var("ARKHE_VERIFIER_QUORUM");
+        std::env::set_var("ARKHE_FEDERATION_MTLS_CA_CERT", &ca_path);
+        std::env::set_var("ARKHE_FEDERATION_MTLS_CERT", &cert_path);
+        std::env::set_var("ARKHE_FEDERATION_MTLS_KEY", &key_path);
+        std::env::set_var(
+            "ARKHE_COGNITION_PUBKEY_HEX",
+            hex::encode(cog_sk.verifying_key().to_bytes()),
+        );
+        std::env::set_var(
+            "ARKHE_GATEWAY_PUBKEY_HEX",
+            hex::encode(gw_sk.verifying_key().to_bytes()),
+        );
+        std::env::set_var(
+            "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+            hex::encode(rt_sk.to_bytes()),
+        );
+        std::env::set_var(
+            "ARKHE_VERIFIER_PUBKEY_HEX",
+            hex::encode(ver_sk.verifying_key().to_bytes()),
+        );
+        std::env::remove_var("ARKHE_FEDERATION_AUDIT_LOG_PATH");
+        std::env::remove_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT");
+
+        // 1. Missing both ARKHE_FEDERATION_AUDIT_LOG_PATH and dev override must fail closed.
+        let err = FederationConfig::from_env("tenant-test")
+            .expect_err("missing audit log path without dev override must fail closed");
+        assert!(
+            err.contains("ARKHE_FEDERATION_AUDIT_LOG_PATH"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Explicit dev override allows in-memory sink.
+        std::env::set_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT", "true");
+        let cfg_dev = FederationConfig::from_env("tenant-test")
+            .expect("dev override must succeed")
+            .expect("federation enabled");
+        assert_eq!(
+            cfg_dev.audit_sink_mode().unwrap(),
+            FederationAuditSinkMode::InMemoryDevOverride
+        );
+
+        // 3. Explicit audit log path selects Ndjson sink without dev override.
+        let audit_path = tmp_dir.join("audit.ndjson");
+        std::env::remove_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT");
+        std::env::set_var("ARKHE_FEDERATION_AUDIT_LOG_PATH", &audit_path);
+        let cfg_ndjson = FederationConfig::from_env("tenant-test")
+            .expect("audit log path must succeed")
+            .expect("federation enabled");
+        assert_eq!(
+            cfg_ndjson.audit_sink_mode().unwrap(),
+            FederationAuditSinkMode::Ndjson(audit_path)
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

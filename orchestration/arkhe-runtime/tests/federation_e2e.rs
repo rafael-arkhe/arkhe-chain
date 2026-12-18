@@ -737,6 +737,8 @@ async fn spawn_mesh_with_options(
         mtls: rt_tls,
         tenant_id: "tenant-e2e".into(),
         rpc_timeout: Duration::from_secs(3),
+        audit_log_path: None,
+        allow_inmemory_audit: true,
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1317,6 +1319,8 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         mtls: rt_tls,
         tenant_id: "tenant-cross-repo".into(),
         rpc_timeout: Duration::from_secs(5),
+        audit_log_path: None,
+        allow_inmemory_audit: true,
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1415,8 +1419,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<VerifyProposalResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1463,8 +1471,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<ProposeVerdictResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1644,6 +1656,8 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        audit_log_path: None,
+        allow_inmemory_audit: true,
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1667,6 +1681,8 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        audit_log_path: None,
+        allow_inmemory_audit: true,
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -1916,10 +1932,7 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     };
     use std::collections::HashMap;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "arkhe-fed-audit-corr-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-fed-audit-corr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");
@@ -1991,5 +2004,107 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     std::fs::write(&tampered_path, raw.replacen("eu-west-1", "ap-east-9", 1)).unwrap();
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn federation_config_from_env_fails_closed_without_audit_log_path() {
+    use arkhe_runtime::federation::FederationAuditSinkMode;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().expect("env lock");
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-fed-e2e-env-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let ca_path = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    std::fs::write(&ca_path, b"test-ca").unwrap();
+    std::fs::write(&cert_path, b"test-cert").unwrap();
+    std::fs::write(&key_path, b"test-key").unwrap();
+
+    let cog_sk = SigningKey::from_bytes(&[0x11; 32]);
+    let gw_sk = SigningKey::from_bytes(&[0x22; 32]);
+    let rt_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let ver_sk = SigningKey::from_bytes(&[0x44; 32]);
+
+    let vars = [
+        "ARKHE_COGNITION_GRPC_URL",
+        "ARKHE_VERIFIER_GRPC_URL",
+        "ARKHE_VERIFIER_QUORUM",
+        "ARKHE_FEDERATION_MTLS_CA_CERT",
+        "ARKHE_FEDERATION_MTLS_CERT",
+        "ARKHE_FEDERATION_MTLS_KEY",
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        "ARKHE_FEDERATION_AUDIT_LOG_PATH",
+        "ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT",
+    ];
+    let saved: Vec<(&str, Option<String>)> =
+        vars.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+
+    std::env::set_var("ARKHE_COGNITION_GRPC_URL", "https://127.0.0.1:50051");
+    std::env::set_var("ARKHE_VERIFIER_GRPC_URL", "https://127.0.0.1:50052");
+    std::env::remove_var("ARKHE_VERIFIER_QUORUM");
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CA_CERT", &ca_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_CERT", &cert_path);
+    std::env::set_var("ARKHE_FEDERATION_MTLS_KEY", &key_path);
+    std::env::set_var(
+        "ARKHE_COGNITION_PUBKEY_HEX",
+        hex::encode(cog_sk.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_GATEWAY_PUBKEY_HEX",
+        hex::encode(gw_sk.verifying_key().to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_RUNTIME_SIGNING_KEY_HEX",
+        hex::encode(rt_sk.to_bytes()),
+    );
+    std::env::set_var(
+        "ARKHE_VERIFIER_PUBKEY_HEX",
+        hex::encode(ver_sk.verifying_key().to_bytes()),
+    );
+    std::env::remove_var("ARKHE_FEDERATION_AUDIT_LOG_PATH");
+    std::env::remove_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT");
+
+    let err = FederationConfig::from_env("tenant-test")
+        .expect_err("missing audit log path without dev override must fail closed");
+    assert!(
+        err.contains("ARKHE_FEDERATION_AUDIT_LOG_PATH"),
+        "unexpected error: {err}"
+    );
+
+    std::env::set_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT", "true");
+    let cfg_dev = FederationConfig::from_env("tenant-test")
+        .expect("dev override must succeed")
+        .expect("federation enabled");
+    assert_eq!(
+        cfg_dev.audit_sink_mode().unwrap(),
+        FederationAuditSinkMode::InMemoryDevOverride
+    );
+
+    let audit_path = tmp_dir.join("audit.ndjson");
+    std::env::remove_var("ARKHE_ALLOW_INMEMORY_FEDERATION_AUDIT");
+    std::env::set_var("ARKHE_FEDERATION_AUDIT_LOG_PATH", &audit_path);
+    let cfg_ndjson = FederationConfig::from_env("tenant-test")
+        .expect("audit log path must succeed")
+        .expect("federation enabled");
+    assert_eq!(
+        cfg_ndjson.audit_sink_mode().unwrap(),
+        FederationAuditSinkMode::Ndjson(audit_path)
+    );
+
+    for (k, v) in saved {
+        match v {
+            Some(val) => std::env::set_var(k, val),
+            None => std::env::remove_var(k),
+        }
+    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

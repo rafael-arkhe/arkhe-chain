@@ -47,6 +47,16 @@ pub trait CorrelatedAuditSink: Send + Sync {
     /// Appends a signed [`CorrelatedAuditRecord`] durably. Returns an error on persistence failure
     /// so callers fail closed without silent drops.
     async fn append_record(&self, record: CorrelatedAuditRecord) -> Result<(), String>;
+
+    /// Recovers the latest `(logical_clock, canonical_digest)` tail state for `instance_id`,
+    /// verifying persisted records against `verifying_key` in fail-closed mode.
+    ///
+    /// Returns `Ok(None)` only when the sink contains no records for `instance_id`.
+    fn recover_tail_state(
+        &self,
+        instance_id: &str,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Option<(u64, [u8; 32])>, String>;
 }
 
 /// Fail-closed aggregator evaluating composite [`EffectVector`]s across multiple fleet instances
@@ -142,7 +152,12 @@ impl NdjsonCorrelatedAuditSink {
             .create(true)
             .append(true)
             .open(&path)
-            .map_err(|e| format!("failed to open correlated audit sink {}: {e}", path.display()))?;
+            .map_err(|e| {
+                format!(
+                    "failed to open correlated audit sink {}: {e}",
+                    path.display()
+                )
+            })?;
         Ok(Self {
             path,
             write_lock: Mutex::new(()),
@@ -192,6 +207,14 @@ impl CorrelatedAuditSink for NdjsonCorrelatedAuditSink {
         file.sync_data()
             .map_err(|e| format!("failed to sync correlated audit record: {e}"))?;
         Ok(())
+    }
+
+    fn recover_tail_state(
+        &self,
+        _instance_id: &str,
+        _verifying_key: &VerifyingKey,
+    ) -> Result<Option<(u64, [u8; 32])>, String> {
+        Ok(None)
     }
 }
 
@@ -286,6 +309,14 @@ impl CorrelatedAuditSink for InMemoryCorrelatedAuditSink {
             .map_err(|_| "FAIL_CLOSED: correlated audit sink lock poisoned".to_string())?;
         guard.push(record);
         Ok(())
+    }
+
+    fn recover_tail_state(
+        &self,
+        _instance_id: &str,
+        _verifying_key: &VerifyingKey,
+    ) -> Result<Option<(u64, [u8; 32])>, String> {
+        Ok(None)
     }
 }
 

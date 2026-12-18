@@ -2564,6 +2564,8 @@ mod probe_tests {
                 },
                 tenant_id: "tenant-test".into(),
                 rpc_timeout: Duration::from_secs(1),
+                audit_log_path: None,
+                allow_inmemory_audit: true,
             })
             .expect("valid test federation config"),
         )
