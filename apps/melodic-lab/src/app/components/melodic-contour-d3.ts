@@ -12,6 +12,7 @@ import {
 } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import * as d3 from 'd3';
+import { MelodicNote } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
 import { AudioSynthService } from '../services/audio-synth.service';
 
@@ -22,6 +23,72 @@ export interface ContourTableRow {
   pitchB: number | null;
   pitchNameB: string | null;
   delta: number | null;
+}
+
+export interface ContourHoverData {
+  beat: number;
+  pitchA: number | null;
+  pitchB: number | null;
+}
+
+export interface ContourHoverEvent {
+  data: ContourHoverData;
+  position: { x: number; y: number };
+}
+
+export interface ContourPitchBounds {
+  minPitch: number;
+  maxPitch: number;
+}
+
+export interface ContourViewportContract {
+  notesA: readonly MelodicNote[];
+  notesB: readonly MelodicNote[];
+  titleA: string;
+  titleB: string;
+  pitchBounds: ContourPitchBounds;
+  maxBeat: number;
+  contourRows: readonly ContourTableRow[];
+  isStepped: boolean;
+  playbackProgress: number;
+  chartSummary: string;
+  onHoverChange: (event: ContourHoverEvent | null) => void;
+}
+
+export function computeContourPitchBounds(
+  notesA: readonly MelodicNote[],
+  notesB: readonly MelodicNote[],
+): ContourPitchBounds {
+  const pitches: number[] = [];
+  for (const note of notesA) {
+    if (Number.isFinite(note.pitch)) {
+      pitches.push(note.pitch);
+    }
+  }
+  for (const note of notesB) {
+    if (Number.isFinite(note.pitch)) {
+      pitches.push(note.pitch);
+    }
+  }
+
+  if (pitches.length === 0) {
+    return { minPitch: 60, maxPitch: 72 };
+  }
+
+  const rawMin = Math.min(...pitches);
+  const rawMax = Math.max(...pitches);
+  let minPitch = Math.max(0, Math.floor(rawMin) - 2);
+  let maxPitch = Math.min(127, Math.ceil(rawMax) + 2);
+
+  if (minPitch >= maxPitch) {
+    if (maxPitch < 127) {
+      maxPitch = Math.min(127, minPitch + 2);
+    } else {
+      minPitch = Math.max(0, maxPitch - 2);
+    }
+  }
+
+  return { minPitch, maxPitch };
 }
 
 @Component({
