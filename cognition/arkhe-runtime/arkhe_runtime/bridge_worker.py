@@ -190,8 +190,13 @@ def _build_propose_broadcast_items(
     telemetry: dict,
 ) -> list[dict]:
     anchor = str(decision["anchor"])
-    goal_name = str(decision["goal"]["goal"])
-    urgency = float(decision["goal"].get("urgency", 0.5))
+    raw_goal = decision["goal"]
+    if isinstance(raw_goal, dict):
+        goal_name = str(raw_goal["goal"])
+        urgency = float(raw_goal.get("urgency", 0.5))
+    else:
+        goal_name = str(raw_goal)
+        urgency = 0.5
     action = str(decision["action"] or "MAINTAIN_STEADY_STATE")
     prediction_error = float(decision["prediction_error"])
     saturation = float(decision["saturation"])
@@ -265,7 +270,6 @@ def _handle_propose(payload: dict) -> dict:
         .strip()
         .lower()
     )
-
     normalized_telemetry = {
         "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
         "network_latency": float(telemetry.get("network_latency", 0.0)),

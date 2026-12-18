@@ -137,6 +137,7 @@
   "http.error.AGI_INVARIANT_VIOLATED": "Transição excluída pelo kernel formal Lean 4 AGIKernel (veredito: {verdict}).",
   "http.error.AGI_KERNEL_UNAVAILABLE": "Kernel formal Lean 4 AGIKernel indisponível ou inválido; operação bloqueada em modo fail-closed.",
   "http.error.AP2_ATTESTATION_REJECTED": "Atestação AP2 rejeitada na validação criptográfica ou de restrições.",
+  "http.error.ACAL_SCHEMA_INVALID": "Telemetria IPC ACAL inválida ou com rótulo CONFIRMADO sem atestação; execução bloqueada em modo fail-closed.",
   "http.error.AP2_CHALLENGE_FAILED": "Falha ao emitir desafio criptográfico AP2.",
   "http.error.AP2_ROLE_UNCONFIGURED": "O serviço externo de papel AP2 não está configurado (ARKHE_AP2_ROLE_URL ausente).",
   "http.error.AP2_UPSTREAM_FAILED": "Falha ao comunicar com o serviço externo de papel AP2.",

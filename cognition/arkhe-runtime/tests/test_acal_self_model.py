@@ -253,6 +253,13 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions(
     assert acal["self_report"]["schema_active"] is True
     assert acal["broadcast_event"]["metacognition_active"] is True
 
+    # Verifica que o worker realmente lê as chaves de telemetria (não equivale a telemetria vazia).
+    empty_resp = handle_request(dict(payload, telemetry={}))
+    assert (
+        acal["broadcast_event"]["effective_noise"]
+        > empty_resp["acal_telemetry"]["broadcast_event"]["effective_noise"]
+    )
+
     lesioned_payload = dict(payload, acal_lesion="metacognition")
     lesioned_resp = handle_request(lesioned_payload)
     assert "action" in lesioned_resp
