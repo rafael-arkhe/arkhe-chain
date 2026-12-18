@@ -95,8 +95,8 @@ export interface ContourChartModelContract {
 
 const MIDI_MIN = 0;
 const MIDI_MAX = 127;
-const DEFAULT_MIN_PITCH = 59;
-const DEFAULT_MAX_PITCH = 71;
+const DEFAULT_MIN_PITCH = 60;
+const DEFAULT_MAX_PITCH = 72;
 const DENSE_TICK_SPAN_LIMIT = 16;
 
 function buildSteppedRange(start: number, end: number, step: number): number[] {
@@ -230,8 +230,8 @@ export function computeContourDiffSummary(
   }
 
   const maxDelta = points.length > 0 ? Math.max(...points.map((p) => p.delta)) : 0;
-  const yDomainMax = Math.max(12, maxDelta);
-  const tickStep = yDomainMax <= 12 ? 2 : yDomainMax <= 24 ? 4 : yDomainMax <= 48 ? 6 : Math.ceil(yDomainMax / 6);
+  const yDomainMax = Math.max(12, Math.ceil(maxDelta));
+  const tickStep = yDomainMax <= 12 ? 2 : yDomainMax <= 24 ? 4 : yDomainMax <= 48 ? 6 : 12;
   const tickValues = buildSteppedRange(0, yDomainMax, tickStep);
 
   const totalDelta = points.reduce((sum, p) => sum + p.delta, 0);
@@ -243,10 +243,10 @@ export function computeContourDiffSummary(
   if (points.length === 0) {
     verdictLabel = 'SEM TEMPOS ALINHADOS PARA CÁLCULO DE DELTA';
   } else if (maxDelta === 0) {
-    verdictLabel = `Δ MÉDIO: 0.0 st · MÁX: 0 st · EXATOS: 100% (${exactMatchCount}/${points.length})`;
+    verdictLabel = 'DELTA = 0 SEMITONS (CONTORNO MELÓDICO 100% IDÊNTICO)';
   } else {
-    const exactPct = Math.round(exactMatchRatio * 100);
-    verdictLabel = `Δ MÉDIO: ${meanDelta.toFixed(1)} st · MÁX: ${maxDelta} st · EXATOS: ${exactPct}% (${exactMatchCount}/${points.length})`;
+    const maxUnit = maxDelta === 1 ? 'SEMITOM' : 'SEMITONS';
+    verdictLabel = `DELTA MÉDIO = ${meanDelta.toFixed(1)} SEMITONS · MÁX = ${maxDelta} ${maxUnit} (${exactMatchCount}/${points.length} TEMPOS EXATOS)`;
   }
 
   return {
@@ -281,14 +281,14 @@ export function mapAlignmentBadgeState(
         status,
         icon: 'info',
         statusLabel: 'Abaixo do Limiar',
-        containerClasses: 'bg-slate-800/80 text-slate-200 border-slate-600/60',
+        containerClasses: 'bg-sky-500/10 text-sky-300 border-sky-500/20',
       };
     case 'uncalibrated':
       return {
         status,
         icon: 'warning_amber',
         statusLabel: 'Não Calibrado',
-        containerClasses: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
+        containerClasses: 'bg-amber-500/10 text-amber-300 border-amber-500/20',
       };
   }
 }

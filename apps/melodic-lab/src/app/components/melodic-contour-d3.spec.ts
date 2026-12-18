@@ -1,7 +1,14 @@
 import { TestBed } from '@angular/core/testing';
-import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
-import { PipelineService } from '../services/pipeline.service';
 import { MelodicContourD3 } from './melodic-contour-d3';
+import {
+  computeContourDiffSummary,
+  computePitchDomain,
+  computeSplitPaneLayout,
+  mapAlignmentBadgeState,
+} from './melodic-contour-chart.model';
+import { PipelineService } from '../services/pipeline.service';
+import { AudioSynthService } from '../services/audio-synth.service';
+import { provideMelodicLabIcons } from '../icons/melodic-lab-icons';
 
 describe('MelodicContourD3 accessibility', () => {
   it('renders region landmark, descriptive aria-label, SVG title, and AA contrast metadata', () => {
@@ -123,221 +130,295 @@ describe('MelodicContourD3 accessibility', () => {
     expect(curveBtn?.textContent?.trim()).toBe('Curva em Degrau');
   });
 
-  it('renders dynamic pitch bounds without clipping C#5 or multi-octave custom sessions', async () => {
-    await TestBed.configureTestingModule({
+  it('renders dynamic pitch bounds without clipping C#5 or multi-octave custom sessions', () => {
+    TestBed.configureTestingModule({
       imports: [MelodicContourD3],
       providers: [provideMelodicLabIcons()],
-    }).compileComponents();
-
-    const fixture = TestBed.createComponent(MelodicContourD3);
+    });
     const pipeline = TestBed.inject(PipelineService);
-    fixture.detectChanges();
-    await fixture.whenStable();
+    const fixture = TestBed.createComponent(MelodicContourD3);
     fixture.detectChanges();
 
+    const component = fixture.componentInstance;
     const el = fixture.nativeElement as HTMLElement;
-    const svg = el.querySelector<SVGSVGElement>('svg[role="img"]')!;
-    const height = Number(svg.getAttribute('height'));
-    const plotTop = 25;
-    const plotBottom = height - 35;
 
-    // Default benjor-stewart preset includes C#5 (73) and C5 (72) without clipping
-    const yTickLabels = Array.from(svg.querySelectorAll('.y-axis .tick text')).map((t) =>
-      (t.textContent ?? '').trim(),
-    );
-    expect(yTickLabels).toContain('C#5');
-    expect(yTickLabels).toContain('C5');
+    // Default benjor-stewart preset contains C#5 (73) and C5 (72), previously clipped by hardcoded maxPitch=71
+    expect(component.pitchBounds()).toEqual({ minPitch: 60, maxPitch: 75 });
 
-    const defaultCircles = Array.from(svg.querySelectorAll('circle'));
-    expect(defaultCircles.length).toBeGreaterThan(0);
-    for (const circle of defaultCircles) {
-      const cy = Number(circle.getAttribute('cy'));
-      expect(cy).toBeGreaterThanOrEqual(plotTop);
-      expect(cy).toBeLessThanOrEqual(plotBottom);
-    }
+    const assertCirclesWithinBounds = (svg: SVGSVGElement) => {
+      const height = Number(svg.getAttribute('height'));
+      const plotTop = 25;
+      const plotBottom = height - 35;
+      const circles = Array.from(svg.querySelectorAll('circle'));
+      expect(circles.length).toBeGreaterThan(0);
+      for (const circle of circles) {
+        const cy = Number(circle.getAttribute('cy'));
+        expect(cy).toBeGreaterThanOrEqual(plotTop);
+        expect(cy).toBeLessThanOrEqual(plotBottom);
+      }
+    };
 
-    // Multi-octave custom session spanning MIDI 48 (C3) to 84 (C6)
-    const customA = pipeline.createCustomTarget({
+    const presetSvg = el.querySelector('[data-contour-view="superimposed"] svg') as SVGSVGElement | null;
+    expect(presetSvg).not.toBeNull();
+    assertCirclesWithinBounds(presetSvg!);
+
+    // Custom multi-octave session spanning C2 (36) to C6 (84)
+    const targetA = pipeline.createCustomTarget({
       id: 'A',
-      title: 'Baixo C3',
+      title: 'Baixo Extremo',
       artist: 'Sessão Teste',
       notes: [
-        { pitch: 48, pitchName: 'C3', onset: 0, duration: 1 },
-        { pitch: 60, pitchName: 'C4', onset: 1, duration: 1 },
-        { pitch: 72, pitchName: 'C5', onset: 2, duration: 1 },
-        { pitch: 84, pitchName: 'C6', onset: 3, duration: 1 },
+        { pitch: 36, pitchName: 'C2', onset: 0, duration: 1 },
+        { pitch: 60, pitchName: 'C4', onset: 2, duration: 1 },
+        { pitch: 84, pitchName: 'C6', onset: 4, duration: 1 },
       ],
-      inputMode: 'manual',
     });
-    const customB = pipeline.createCustomTarget({
+    const targetB = pipeline.createCustomTarget({
       id: 'B',
-      title: 'Agudo C6',
+      title: 'Agudo Extremo',
       artist: 'Sessão Teste',
       notes: [
-        { pitch: 50, pitchName: 'D3', onset: 0, duration: 1 },
-        { pitch: 62, pitchName: 'D4', onset: 1, duration: 1 },
-        { pitch: 74, pitchName: 'D5', onset: 2, duration: 1 },
-        { pitch: 82, pitchName: 'Bb5', onset: 3, duration: 1 },
+        { pitch: 40, pitchName: 'E2', onset: 0, duration: 1 },
+        { pitch: 64, pitchName: 'E4', onset: 2, duration: 1 },
+        { pitch: 81, pitchName: 'A5', onset: 4, duration: 1 },
       ],
-      inputMode: 'manual',
     });
-
-    pipeline.applyCustomTargets(customA, customB);
-    fixture.detectChanges();
-    await fixture.whenStable();
+    pipeline.applyCustomTargets(targetA, targetB);
     fixture.detectChanges();
 
-    const customSvg = el.querySelector<SVGSVGElement>('svg[role="img"]')!;
-    const customCircles = Array.from(customSvg.querySelectorAll('circle'));
-    expect(customCircles.length).toBe(8);
-    for (const circle of customCircles) {
-      const cy = Number(circle.getAttribute('cy'));
-      expect(cy).toBeGreaterThanOrEqual(plotTop);
-      expect(cy).toBeLessThanOrEqual(plotBottom);
-    }
-
-    // Span is (84 + 2) - (48 - 2) = 40 > 16, so Y-axis ticks must be thinned cleanly
-    const customYTicks = Array.from(customSvg.querySelectorAll('.y-axis .tick text'));
-    expect(customYTicks.length).toBeGreaterThanOrEqual(6);
-    expect(customYTicks.length).toBeLessThan(41);
+    expect(component.pitchBounds()).toEqual({ minPitch: 34, maxPitch: 86 });
+    const customSvg = el.querySelector('[data-contour-view="superimposed"] svg') as SVGSVGElement | null;
+    expect(customSvg).not.toBeNull();
+    assertCirclesWithinBounds(customSvg!);
   });
 
-  it('renders stacked panes in split mode and semitone axis with computed verdict in diff mode', async () => {
-    await TestBed.configureTestingModule({
+  it('mounts ContourSplitView in split mode and ContourDeltaView with semitone axis in diff mode', () => {
+    TestBed.configureTestingModule({
       imports: [MelodicContourD3],
       providers: [provideMelodicLabIcons()],
-    }).compileComponents();
-
+    });
+    const pipeline = TestBed.inject(PipelineService);
+    const audio = TestBed.inject(AudioSynthService);
     const fixture = TestBed.createComponent(MelodicContourD3);
     fixture.detectChanges();
-    await fixture.whenStable();
-    fixture.detectChanges();
 
-    const el = fixture.nativeElement as HTMLElement;
     const component = fixture.componentInstance;
+    const el = fixture.nativeElement as HTMLElement;
+    const viewGroup = el.querySelector<HTMLElement>('[role="group"][aria-label="Modo de visualização do contorno"]')!;
+    const [superimposedBtn, splitBtn, diffBtn] = Array.from(viewGroup.querySelectorAll<HTMLButtonElement>('button'));
 
-    // Split mode: two vertically separated non-overlapping panes + shared beat X-axis
-    component.viewMode.set('split');
-    fixture.detectChanges();
-    await fixture.whenStable();
+    // 1. Switch to Dividido (split) mode
+    splitBtn.click();
     fixture.detectChanges();
 
-    const splitSvg = el.querySelector<SVGSVGElement>('svg[role="img"]')!;
-    const paneA = splitSvg.querySelector<SVGGElement>('[data-pane="target-a"]');
-    const paneB = splitSvg.querySelector<SVGGElement>('[data-pane="target-b"]');
+    const splitEl = el.querySelector('app-contour-split-view');
+    expect(splitEl).not.toBeNull();
+    expect(el.querySelector('[data-contour-view="superimposed"]')).toBeNull();
+
+    const paneA = splitEl!.querySelector<SVGGElement>('[data-pane="target-a"]');
+    const paneB = splitEl!.querySelector<SVGGElement>('[data-pane="target-b"]');
     expect(paneA).not.toBeNull();
     expect(paneB).not.toBeNull();
 
-    const paneACirclesY = Array.from(paneA!.querySelectorAll('circle')).map((c) =>
-      Number(c.getAttribute('cy')),
-    );
-    const paneBCirclesY = Array.from(paneB!.querySelectorAll('circle')).map((c) =>
-      Number(c.getAttribute('cy')),
-    );
-    expect(paneACirclesY.length).toBeGreaterThan(0);
-    expect(paneBCirclesY.length).toBeGreaterThan(0);
-    expect(Math.max(...paneACirclesY)).toBeLessThan(Math.min(...paneBCirclesY));
+    const paneATop = Number(paneA!.getAttribute('data-y-top'));
+    const paneABottom = Number(paneA!.getAttribute('data-y-bottom'));
+    const paneBTop = Number(paneB!.getAttribute('data-y-top'));
+    const paneBBottom = Number(paneB!.getAttribute('data-y-bottom'));
+    expect(paneATop).toBeLessThan(paneABottom);
+    expect(paneABottom).toBeLessThan(paneBTop);
+    expect(paneBTop).toBeLessThan(paneBBottom);
 
-    const splitXAxisTicks = Array.from(splitSvg.querySelectorAll('.x-axis .tick text')).map((t) =>
-      (t.textContent ?? '').trim(),
-    );
-    expect(splitXAxisTicks.some((label) => label.startsWith('Tempo '))).toBe(true);
-
-    // Diff mode: semitone Y-axis ("0 st", ...) and computed verdict (not hardcoded 100% IDÊNTICO)
-    component.viewMode.set('diff');
-    fixture.detectChanges();
-    await fixture.whenStable();
-    fixture.detectChanges();
-
-    const diffSvg = el.querySelector<SVGSVGElement>('svg[role="img"]')!;
-    const diffYTickLabels = Array.from(diffSvg.querySelectorAll('.y-axis .tick text')).map((t) =>
-      (t.textContent ?? '').trim(),
-    );
-    expect(diffYTickLabels.length).toBeGreaterThan(0);
-    expect(diffYTickLabels).toContain('0 st');
-    for (const label of diffYTickLabels) {
-      expect(label).toMatch(/^\d+\s+st$/);
+    for (const circle of Array.from(paneA!.querySelectorAll('circle'))) {
+      const cy = Number(circle.getAttribute('cy'));
+      expect(cy).toBeGreaterThanOrEqual(paneATop);
+      expect(cy).toBeLessThanOrEqual(paneABottom);
+    }
+    for (const circle of Array.from(paneB!.querySelectorAll('circle'))) {
+      const cy = Number(circle.getAttribute('cy'));
+      expect(cy).toBeGreaterThanOrEqual(paneBTop);
+      expect(cy).toBeLessThanOrEqual(paneBBottom);
     }
 
-    const banner = diffSvg.querySelector('[data-testid="diff-summary-banner"]');
-    expect(banner).not.toBeNull();
-    const bannerText = banner?.textContent ?? '';
-    expect(bannerText).not.toContain('100% IDÊNTICO');
-    expect(bannerText).toContain('Δ MÉDIO:');
-    expect(bannerText).toContain('MÁX: 1 st');
+    // Synchronized playhead across both panes
+    audio.playbackProgress.set(50);
+    fixture.detectChanges();
+    const playheadA = paneA!.querySelector<SVGLineElement>('.d3-playhead');
+    const playheadB = paneB!.querySelector<SVGLineElement>('.d3-playhead');
+    expect(playheadA).not.toBeNull();
+    expect(playheadB).not.toBeNull();
+    expect(playheadA!.getAttribute('x1')).toBe(playheadB!.getAttribute('x1'));
+    expect(playheadA!.style.opacity).toBe('1');
+    expect(playheadB!.style.opacity).toBe('1');
+    audio.playbackProgress.set(0);
+
+    // Hover callback from split subcomponent updates host tooltip
+    component.onSubcomponentHover({
+      data: { beat: 0, pitchA: 73, pitchB: 72 },
+      position: { x: 40, y: 30 },
+    });
+    fixture.detectChanges();
+    expect(component.hoveredData()?.beat).toBe(0);
+    expect(el.textContent).toContain('TEMPO 0.00');
+
+    // 2. Switch to Delta (Δ) mode on benjor-stewart (non-zero deltas exist: C#5 vs C5, F#4 vs F4)
+    diffBtn.click();
+    fixture.detectChanges();
+
+    const deltaEl = el.querySelector('app-contour-delta-view');
+    expect(deltaEl).not.toBeNull();
+    expect(el.querySelector('app-contour-split-view')).toBeNull();
+
+    const yTickLabels = Array.from(deltaEl!.querySelectorAll('.delta-y-axis .tick text')).map(
+      (node) => node.textContent?.trim() ?? '',
+    );
+    expect(yTickLabels.length).toBeGreaterThan(0);
+    expect(yTickLabels.every((label) => /semito(m|ns)/.test(label))).toBe(true);
+
+    const presetBanner = deltaEl!.querySelector('.delta-verdict-banner')?.textContent ?? '';
+    expect(presetBanner).not.toContain('100% IDÊNTICO');
+    expect(presetBanner).toContain('DELTA MÉDIO');
+
+    // Dynamic upper bound when delta exceeds 12 semitones (24 semitones)
+    const wideA = pipeline.createCustomTarget({
+      id: 'A',
+      title: 'Oitava Baixa',
+      artist: 'Teste',
+      notes: [
+        { pitch: 48, pitchName: 'C3', onset: 0, duration: 1 },
+        { pitch: 52, pitchName: 'E3', onset: 1, duration: 1 },
+      ],
+    });
+    const wideB = pipeline.createCustomTarget({
+      id: 'B',
+      title: 'Oitava Alta',
+      artist: 'Teste',
+      notes: [
+        { pitch: 72, pitchName: 'C5', onset: 0, duration: 1 },
+        { pitch: 76, pitchName: 'E5', onset: 1, duration: 1 },
+      ],
+    });
+    pipeline.applyCustomTargets(wideA, wideB);
+    fixture.detectChanges();
+
+    const wideTickLabels = Array.from(deltaEl!.querySelectorAll('.delta-y-axis .tick text')).map(
+      (node) => node.textContent?.trim() ?? '',
+    );
+    expect(wideTickLabels).toContain('24 semitons');
+    const wideBanner = deltaEl!.querySelector('.delta-verdict-banner')?.textContent ?? '';
+    expect(wideBanner).not.toContain('100% IDÊNTICO');
+    expect(wideBanner).toContain('MÁX = 24 SEMITONS');
+
+    // Switching back to Sobreposto remounts host SVG with 2 .domain axes
+    superimposedBtn.click();
+    fixture.detectChanges();
+    expect(el.querySelector('app-contour-delta-view')).toBeNull();
+    const hostSvg = el.querySelector('[data-contour-view="superimposed"] svg');
+    expect(hostSvg).not.toBeNull();
+    expect(hostSvg!.querySelectorAll('.domain').length).toBe(2);
   });
 
   it('updates Smith-Waterman badge styling and icon for below_threshold and uncalibrated states', async () => {
-    await TestBed.configureTestingModule({
+    TestBed.configureTestingModule({
       imports: [MelodicContourD3],
       providers: [provideMelodicLabIcons()],
-    }).compileComponents();
-
-    const fixture = TestBed.createComponent(MelodicContourD3);
+    });
     const pipeline = TestBed.inject(PipelineService);
     await pipeline.ensureAllPresetsLoaded();
-    fixture.detectChanges();
-    await fixture.whenStable();
+    const fixture = TestBed.createComponent(MelodicContourD3);
     fixture.detectChanges();
 
     const el = fixture.nativeElement as HTMLElement;
-    const getBadge = () => el.querySelector<HTMLElement>('[data-testid="alignment-status-badge"]')!;
-    const getIcon = () => getBadge().querySelector('mat-icon')!;
+    const getBadge = () => el.querySelector<HTMLElement>('[data-testid="smith-waterman-badge"]')!;
+    const getIconName = () => getBadge().querySelector('mat-icon')?.getAttribute('data-icon-name');
 
-    // Hydrated benjor-stewart state: above_threshold -> emerald + check_circle
+    // 1. Default preset is above_threshold
     expect(pipeline.decisionStatus()).toBe('above_threshold');
-    expect(getBadge().getAttribute('data-status')).toBe('above_threshold');
+    expect(getBadge().getAttribute('data-decision-status')).toBe('above_threshold');
     expect(getBadge().className).toContain('bg-emerald-500/10');
     expect(getBadge().className).toContain('text-emerald-300');
-    expect(getIcon().getAttribute('data-mat-icon-name')).toBe('check_circle');
+    expect(getIconName()).toBe('check_circle');
     expect(getBadge().textContent).toContain('Acima do Limiar');
 
-    // Trigger below_threshold with maximally divergent custom melodies
-    const customA = pipeline.createCustomTarget({
+    // 2. Divergent pair triggers below_threshold
+    const divergentA = pipeline.createCustomTarget({
       id: 'A',
-      title: 'Ascendente A',
-      artist: 'Teste A',
+      title: 'Ascendente',
+      artist: 'Teste',
       notes: [
-        { pitch: 60, pitchName: 'C4', onset: 0, duration: 0.5 },
-        { pitch: 67, pitchName: 'G4', onset: 0.5, duration: 0.5 },
-        { pitch: 74, pitchName: 'D5', onset: 1.0, duration: 0.5 },
-        { pitch: 81, pitchName: 'A5', onset: 1.5, duration: 0.5 },
-        { pitch: 88, pitchName: 'E6', onset: 2.0, duration: 0.5 },
+        { pitch: 48, pitchName: 'C3', onset: 0, duration: 1 },
+        { pitch: 55, pitchName: 'G3', onset: 1, duration: 1 },
+        { pitch: 62, pitchName: 'D4', onset: 2, duration: 1 },
+        { pitch: 69, pitchName: 'A4', onset: 3, duration: 1 },
+        { pitch: 76, pitchName: 'E5', onset: 4, duration: 1 },
       ],
-      inputMode: 'manual',
     });
-    const customB = pipeline.createCustomTarget({
+    const divergentB = pipeline.createCustomTarget({
       id: 'B',
-      title: 'Descendente B',
-      artist: 'Teste B',
+      title: 'Descendente',
+      artist: 'Teste',
       notes: [
-        { pitch: 80, pitchName: 'Ab5', onset: 0, duration: 0.5 },
-        { pitch: 79, pitchName: 'G5', onset: 0.5, duration: 0.5 },
-        { pitch: 71, pitchName: 'B4', onset: 1.0, duration: 0.5 },
-        { pitch: 70, pitchName: 'Bb4', onset: 1.5, duration: 0.5 },
-        { pitch: 61, pitchName: 'C#4', onset: 2.0, duration: 0.5 },
+        { pitch: 84, pitchName: 'C6', onset: 0, duration: 1 },
+        { pitch: 83, pitchName: 'B5', onset: 1, duration: 1 },
+        { pitch: 70, pitchName: 'A#4', onset: 2, duration: 1 },
+        { pitch: 58, pitchName: 'A#3', onset: 3, duration: 1 },
+        { pitch: 45, pitchName: 'A2', onset: 4, duration: 1 },
       ],
-      inputMode: 'manual',
     });
-    pipeline.applyCustomTargets(customA, customB);
+    pipeline.applyCustomTargets(divergentA, divergentB);
     fixture.detectChanges();
 
     expect(pipeline.decisionStatus()).toBe('below_threshold');
-    expect(getBadge().getAttribute('data-status')).toBe('below_threshold');
-    expect(getBadge().className).not.toContain('emerald');
-    expect(getBadge().className).toContain('slate');
-    expect(getIcon().getAttribute('data-mat-icon-name')).toBe('info');
+    expect(getBadge().getAttribute('data-decision-status')).toBe('below_threshold');
+    expect(getBadge().className).not.toContain('bg-emerald-500/10');
+    expect(getBadge().className).toContain('bg-sky-500/10');
+    expect(getBadge().className).toContain('text-sky-300');
+    expect(getIconName()).toBe('info');
     expect(getBadge().textContent).toContain('Abaixo do Limiar');
 
-    // Trigger uncalibrated state by requesting an alpha too strict for calibration sample size
-    pipeline.alpha.set(0.01);
+    // 3. Invalid calibration alpha triggers uncalibrated
+    pipeline.alpha.set(0.0001);
     fixture.detectChanges();
 
     expect(pipeline.decisionStatus()).toBe('uncalibrated');
-    expect(getBadge().getAttribute('data-status')).toBe('uncalibrated');
-    expect(getBadge().className).not.toContain('emerald');
-    expect(getBadge().className).toContain('amber');
-    expect(getIcon().getAttribute('data-mat-icon-name')).toBe('warning_amber');
+    expect(getBadge().getAttribute('data-decision-status')).toBe('uncalibrated');
+    expect(getBadge().className).not.toContain('bg-emerald-500/10');
+    expect(getBadge().className).toContain('bg-amber-500/10');
+    expect(getBadge().className).toContain('text-amber-300');
+    expect(getIconName()).toBe('warning_amber');
     expect(getBadge().textContent).toContain('Não Calibrado');
+  });
+});
+
+describe('melodic-contour-chart.model pure functions', () => {
+  it('computes padded pitch domain and thins Y-axis ticks for wide multi-octave spans', () => {
+    const domain = computePitchDomain([{ pitch: 48 }, { pitch: 84 }], [{ pitch: 50 }, { pitch: 82 }]);
+    expect(domain.minPitch).toBe(46);
+    expect(domain.maxPitch).toBe(86);
+    expect(domain.span).toBe(40);
+    expect(domain.tickStep).toBeGreaterThan(1);
+    expect(domain.tickValues[0]).toBe(46);
+    expect(domain.tickValues[domain.tickValues.length - 1]).toBe(86);
+  });
+
+  it('computes non-overlapping split pane bounds and beat-aligned diff summary', () => {
+    const layout = computeSplitPaneLayout(24, 300, 28);
+    expect(layout.paneA.top).toBe(24);
+    expect(layout.paneA.bottom).toBeLessThan(layout.paneB.top);
+    expect(layout.dividerY).toBeGreaterThan(layout.paneA.bottom);
+    expect(layout.dividerY).toBeLessThan(layout.paneB.top);
+
+    const summary = computeContourDiffSummary([
+      { beat: 0, pitchA: 73, pitchNameA: 'C#5', pitchB: 72, pitchNameB: 'C5', delta: 1 },
+      { beat: 1, pitchA: 69, pitchNameA: 'A4', pitchB: 69, pitchNameB: 'A4', delta: 0 },
+    ]);
+    expect(summary.maxDelta).toBe(1);
+    expect(summary.yDomainMax).toBe(12);
+    expect(summary.exactMatchCount).toBe(1);
+    expect(summary.verdictLabel).toContain('DELTA MÉDIO = 0.5 SEMITONS');
+    expect(summary.verdictLabel).not.toContain('100% IDÊNTICO');
+
+    expect(mapAlignmentBadgeState('above_threshold').icon).toBe('check_circle');
+    expect(mapAlignmentBadgeState('below_threshold').icon).toBe('info');
+    expect(mapAlignmentBadgeState('uncalibrated').icon).toBe('warning_amber');
   });
 });

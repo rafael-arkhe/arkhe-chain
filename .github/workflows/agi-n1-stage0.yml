@@ -172,7 +172,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - network_profile: arbitrum-sepolia
