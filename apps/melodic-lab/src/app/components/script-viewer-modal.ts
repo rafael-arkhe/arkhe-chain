@@ -159,10 +159,10 @@ export class ScriptViewerModal {
   readonly copied = signal<boolean>(false);
   readonly loadState = signal<ScriptLoadState>('loading');
   readonly copyError = signal<string | null>(null);
-  readonly statusAnnouncement = signal<string>('');
-  readonly scriptLoaded = computed(() => this.loadState() === 'ready');
   readonly pythonCode = signal('');
   readonly loadError = signal<string | null>(null);
+  readonly statusAnnouncement = signal<string>('');
+  readonly scriptLoaded = computed(() => this.loadState() === 'ready');
   readonly canCopy = computed(() => this.loadState() === 'ready' && this.pythonCode().length > 0);
   readonly copyErrorState = computed<AsyncStatusState | null>(() => {
     const message = this.copyError();

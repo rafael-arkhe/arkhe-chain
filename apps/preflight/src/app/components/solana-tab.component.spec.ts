@@ -75,6 +75,8 @@ describe('SolanaTabComponent', () => {
 
     const el = fixture.nativeElement as HTMLElement;
     expect(el.textContent).toContain('42 ms');
+    expect(el.textContent).toContain('1.000.000.000 lamports');
+    expect(el.textContent).not.toContain('1,000,000,000 lamports');
 
     const sigInput = el.querySelector('#solana-tx-signature-input') as HTMLInputElement;
     expect(sigInput).toBeTruthy();
