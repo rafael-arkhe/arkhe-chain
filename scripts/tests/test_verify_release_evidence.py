@@ -247,10 +247,11 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "salesforce-sandbox-run.v1.schema.json",
             "onprem-rehearsals.v1.schema.json",
             "windows-signed-release.v1.schema.json",
-            "podman-runtime-qualification.v1.schema.json",
+            "podman-containment.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
+        self.assertNotIn("podman-runtime-qualification.v1.schema.json", actual)
         for name in expected:
             data = json.loads((schema_dir / name).read_text(encoding="utf-8"))
             self.assertEqual(data["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -469,6 +470,46 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertTrue(full_eval["eligible_for_release"], msg=full_eval)
             self.assertEqual(full_eval["missing_gates"], [])
             self.assertEqual(full_eval["invalid_bundle_count"], 0)
+
+    def test_commercial_ga_passes_with_all_six_canonical_bundles(self) -> None:
+        self.assertEqual(ev.TIER_REQUIRED_GATES[ev.TIER_COMMERCIAL_GA], ev.COMMERCIAL_GA_GATES)
+        self.assertEqual(ev.REQUIRED_RELEASE_GATES, ev.COMMERCIAL_GA_GATES)
+        self.assertIn("podman_runtime_containment", ev.REQUIRED_RELEASE_GATES)
+        self.assertNotIn("podman_runtime_qualification", ev.REQUIRED_RELEASE_GATES)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = root / "evidence" / "release-ledger"
+            ledger.mkdir(parents=True)
+
+            canonical_bundles = {
+                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
+                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
+                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
+                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
+                "windows.json": _sign_bundle(
+                    _make_windows_payload(), signer_identity="ci@arkhe.org"
+                ),
+                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+            }
+            for filename, bundle in canonical_bundles.items():
+                (ledger / filename).write_text(json.dumps(bundle), encoding="utf-8")
+
+            default_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
+            self.assertTrue(default_eval["eligible_for_release"], msg=default_eval)
+            self.assertTrue(default_eval["tiers"]["commercial_ga"]["eligible"], msg=default_eval)
+            self.assertEqual(default_eval["missing_gates"], [])
+            self.assertEqual(default_eval["error_codes"], [])
+            self.assertEqual(default_eval["invalid_bundle_count"], 0)
+
+            ga_eval = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertTrue(ga_eval["eligible_for_release"], msg=ga_eval)
+            self.assertTrue(ga_eval["tiers"]["commercial_ga"]["eligible"], msg=ga_eval)
+            self.assertEqual(ga_eval["missing_gates"], [])
+            self.assertEqual(ga_eval["error_codes"], [])
+            self.assertEqual(ga_eval["invalid_bundle_count"], 0)
 
 
 if __name__ == "__main__":

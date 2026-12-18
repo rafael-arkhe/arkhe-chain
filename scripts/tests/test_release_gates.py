@@ -144,13 +144,28 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(tp["status"], "OPEN")
 
         self.assertTrue(ga["claims_production_readiness"])
-        self.assertIn("podman_runtime_qualification", ga["required_gates"])
-        self.assertIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
+        self.assertIn("podman_runtime_containment", ga["required_gates"])
+        self.assertIn("podman_runtime_containment", ga["external_evidence"]["blocking_gates"])
+        self.assertNotIn("podman_runtime_qualification", ga["required_gates"])
+        self.assertNotIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
         self.assertEqual(ga["onprem_signoffs"]["completed_count"], 0)
         self.assertEqual(ga["onprem_signoffs"]["status"], "OPEN")
         self.assertFalse(ga["eligible"])
         self.assertEqual(ga["status"], "OPEN")
+
+    def test_commercial_ga_gates_have_no_duplicates(self) -> None:
+        manifest = rg.build_release_gate_manifest(ROOT)
+        ga = manifest["release_tier"]["commercial_ga"]
+        required_gates = ga["required_gates"]
+        blocking_gates = ga["external_evidence"]["blocking_gates"]
+
+        self.assertEqual(len(required_gates), len(set(required_gates)), msg=required_gates)
+        self.assertEqual(len(blocking_gates), len(set(blocking_gates)), msg=blocking_gates)
+        self.assertEqual(required_gates.count("windows_signed_release"), 1)
+        self.assertEqual(required_gates.count("podman_runtime_containment"), 1)
+        self.assertNotIn("podman_runtime_qualification", required_gates)
+        self.assertNotIn("podman_runtime_qualification", blocking_gates)
 
     def test_freshness_check_fails_when_release_workflow_changes_without_status_md_update(
         self,

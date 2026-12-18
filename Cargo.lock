@@ -2369,6 +2369,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",
  "serde",
@@ -2823,6 +2824,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "metrics",
  "rcgen",
  "serde",
  "serde_json",
