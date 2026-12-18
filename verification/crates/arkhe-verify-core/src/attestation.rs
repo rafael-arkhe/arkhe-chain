@@ -416,13 +416,20 @@ pub struct AttestationRecord {
     pub mldsa65_public_key: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mldsa65_signature: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_tau_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_provenance: Option<String>,
 }
 
 impl AttestationRecord {
     /// Converte apenas o payload base sem assinatura (excluindo `record_hash` e campos de assinatura)
-    /// em um [`Cbor::Map`] canônico.
+    /// em um [`Cbor::Map`] canônico. Campos opcionais ACAL (`acal_digest`, `acal_tau_status`,
+    /// `acal_provenance`) são incluídos apenas quando presentes, preservando paridade byte a byte com v1.
     pub fn to_unsigned_cbor(&self) -> Cbor {
-        Cbor::Map(vec![
+        let mut pairs = vec![
             ("name".into(), Cbor::Text(self.name.clone())),
             ("item_count".into(), Cbor::Uint(self.item_count)),
             ("falsifier_count".into(), Cbor::Uint(self.falsifier_count)),
@@ -444,7 +451,17 @@ impl AttestationRecord {
                 "counterexamples_equivalent".into(),
                 Cbor::Uint(self.counterexamples_equivalent),
             ),
-        ])
+        ];
+        if let Some(ref d) = self.acal_digest {
+            pairs.push(("acal_digest".into(), Cbor::Text(d.clone())));
+        }
+        if let Some(ref t) = self.acal_tau_status {
+            pairs.push(("acal_tau_status".into(), Cbor::Text(t.clone())));
+        }
+        if let Some(ref p) = self.acal_provenance {
+            pairs.push(("acal_provenance".into(), Cbor::Text(p.clone())));
+        }
+        Cbor::Map(pairs)
     }
 
     /// Codifica o registro completo em CBOR canônico RFC 8949 (omitindo campos opcionais `None`).
@@ -521,6 +538,9 @@ impl AttestationRecord {
             "ed25519_signature",
             "mldsa65_public_key",
             "mldsa65_signature",
+            "acal_digest",
+            "acal_tau_status",
+            "acal_provenance",
         ];
 
         let mut map = BTreeMap::new();
@@ -578,6 +598,9 @@ impl AttestationRecord {
             ed25519_signature: get_opt_bytes("ed25519_signature")?,
             mldsa65_public_key: get_opt_bytes("mldsa65_public_key")?,
             mldsa65_signature: get_opt_bytes("mldsa65_signature")?,
+            acal_digest: get_opt_text("acal_digest")?,
+            acal_tau_status: get_opt_text("acal_tau_status")?,
+            acal_provenance: get_opt_text("acal_provenance")?,
         };
 
         if let Some(ref rh) = rec.record_hash {
@@ -1114,7 +1137,37 @@ mod tests {
             ed25519_signature: None,
             mldsa65_public_key: None,
             mldsa65_signature: None,
+            acal_digest: None,
+            acal_tau_status: None,
+            acal_provenance: None,
         }
+    }
+
+    #[test]
+    fn attestation_record_acal_v2_fields_bound_in_digest_and_cbor_roundtrip() {
+        let v1 = sample_record();
+        let v1_digest = v1.compute_digest();
+
+        let mut v2 = sample_record();
+        v2.acal_digest = Some(format!("blake3:{}", "a".repeat(64)));
+        v2.acal_tau_status = Some("CONFIRMADO".into());
+        v2.acal_provenance = Some("hardware_attested".into());
+        let v2_digest = v2.compute_digest();
+        assert_ne!(v1_digest, v2_digest);
+
+        v2.record_hash = Some(v2_digest.to_hex());
+        let cbor = v2.to_canonical_cbor();
+        let decoded = AttestationRecord::from_canonical_cbor(&cbor).unwrap();
+        assert_eq!(decoded, v2);
+
+        let mut tampered = v2.clone();
+        tampered.acal_digest = Some(format!("blake3:{}", "b".repeat(64)));
+        assert_ne!(tampered.compute_digest(), v2_digest);
+        let bad_cbor = tampered.to_canonical_cbor();
+        assert!(matches!(
+            AttestationRecord::from_canonical_cbor(&bad_cbor),
+            Err(AttestationError::InvalidRecordHash { .. })
+        ));
     }
 
     #[test]

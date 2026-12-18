@@ -39,6 +39,11 @@ from .co_attestation import (
     derive_co_attestation_report_data_with_domain,
 )
 from .contract import (
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+    ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+    ACAL_PROVENANCE_VALUES,
+    ACAL_TAU_LABELS,
+    RFC0002_VERIFICATION_RECORD_V2_SCHEMA,
     SIG_ALG_ED25519,
     SIG_ALG_MLDSA65,
     SIGNATURE_ALGORITHM_ED25519,
@@ -48,6 +53,7 @@ from .contract import (
     Attestation,
     GateDecision,
     SignedAttestation,
+    VerificationRecordV2,
     _require_native,
     canonicalize_rfc0002_object,
     derive_ed25519_public_key,
@@ -71,6 +77,10 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "_native",
+    "ACAL_PROVENANCE_HARDWARE_ATTESTED",
+    "ACAL_PROVENANCE_IN_MEMORY_SIMULATION",
+    "ACAL_PROVENANCE_VALUES",
+    "ACAL_TAU_LABELS",
     "APPROVED",
     "Attestation",
     "AuthorizationRejected",
@@ -90,6 +100,7 @@ __all__ = [
     "REJECTED_INVALID_TEE_ATTESTATION",
     "REJECTED_MISSING_TEE_ATTESTATION",
     "REJECTED_UNSUPPORTED_PROOF_SCHEME",
+    "RFC0002_VERIFICATION_RECORD_V2_SCHEMA",
     "SIG_ALG_ED25519",
     "SIG_ALG_MLDSA65",
     "SIGNATURE_ALGORITHM_ED25519",
@@ -99,6 +110,7 @@ __all__ = [
     "SchemeProofEnvelope",
     "SignedAttestation",
     "SignedAttestationGate",
+    "VerificationRecordV2",
     "WavsSgxTeeAttestation",
     "build_wormgraph_node",
     "canonical_agent_identity",
