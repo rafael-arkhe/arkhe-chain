@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
+import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IOpenACVerifier} from "../src/IOpenACVerifier.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {LeanIMTPlus} from "../src/LeanIMTPlus.sol";
@@ -155,12 +156,44 @@ contract VerifierContractTest is Test {
     }
 
     function test_openac_lean_imt_plus_contract_invariants() public {
+        ECDSAVerifier ecdsaVerifier = new ECDSAVerifier();
         LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        assertFalse(leanImt.isProductionVerifier(), "sem signatureVerifier deve retornar false");
+
+        leanImt.setSignatureVerifier(ecdsaVerifier);
         bytes32 issuerId = keccak256("issuer.contract.v1");
         bytes32 leaf = keccak256("cred.contract.0");
+        uint256 holderPk = 0xA11CE;
+        address holder = vm.addr(holderPk);
         leanImt.setIssuer(issuerId, true);
-        (, bytes32 root) = leanImt.registerCredentialLeaf(issuerId, leaf);
+        (, bytes32 root) = leanImt.registerHolderCredentialLeaf(issuerId, leaf, holder);
 
-        _assertOpenACContractInvariants(leanImt, issuerId, leaf, root, false);
+        _assertOpenACContractInvariants(leanImt, issuerId, leaf, root, true);
+
+        // Prova assinada pelo titular vinculado deve ser aprovada.
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        bytes32 policyId = keccak256("openac-contract-policy-v1");
+        bytes32 actionHash = keccak256("openac-contract-action-v1");
+        bytes32 nullifier = keccak256("openac-contract-valid-nullifier");
+        bytes32 digest = leanImt.computeIdentityProofDigest(
+            nullifier, policyId, actionHash, issuerId, leaf, root, nowTs, nowTs + 300
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(holderPk, digest);
+        IOpenACVerifier.IdentityProof memory validProof = IOpenACVerifier.IdentityProof({
+            nullifier: nullifier,
+            policyId: policyId,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf,
+            merkleRoot: root,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: nowTs,
+            expiresAt: nowTs + 300,
+            proof: abi.encode(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(holder), abi.encodePacked(r, s, v))
+        });
+        (bool okValid, bytes32 reasonValid) = leanImt.verifyIdentity(validProof, policyId, actionHash);
+        assertTrue(okValid, "prova assinada pelo titular deve aprovar");
+        assertEq(reasonValid, ReasonCodes.APPROVED);
     }
 }
