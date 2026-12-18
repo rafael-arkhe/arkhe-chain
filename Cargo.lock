@@ -2849,6 +2849,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
+ "rustix 1.1.6",
  "thiserror 2.0.21",
  "tokio",
 ]
