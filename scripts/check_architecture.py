@@ -272,6 +272,47 @@ def discover_migration_dirs(root, excluded=None):
     return sorted(found)
 
 
+def _parse_postgres_migration_matrix_suites(ci_yml_path):
+    """Extract suite names from jobs.postgres-migration-matrix.strategy.matrix.suite in ci.yml."""
+    lines = ci_yml_path.read_text(encoding="utf-8").splitlines()
+    in_job = False
+    job_indent = 0
+    in_suite_list = False
+    suite_indent = 0
+    suites = set()
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if not in_job:
+            if stripped == "postgres-migration-matrix:":
+                in_job = True
+                job_indent = indent
+            continue
+
+        if indent <= job_indent:
+            break
+
+        if not in_suite_list:
+            if stripped == "suite:":
+                in_suite_list = True
+                suite_indent = indent
+            continue
+
+        if indent <= suite_indent:
+            break
+
+        if stripped.startswith("- "):
+            value = stripped[2:].split("#", 1)[0].strip().strip("'\"")
+            if value:
+                suites.add(value)
+
+    return suites
+
+
 def check_migration_manifest(root, ignored_roots=None, waivers=None):
     """Validate versioned multi-suite config/migrations.lock.json and reject unregistered SQL migration directories."""
     errors = []
@@ -302,6 +343,18 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
     default_suite = manifest.get("default_suite")
     if default_suite not in manifest["suites"]:
         errors.append(f"config/migrations.lock.json default_suite {default_suite!r} not in suites")
+    ci_yml_path = root / ".github/workflows/ci.yml"
+    matrix_suites = None
+    if not ci_yml_path.is_file():
+        errors.append(
+            "missing .github/workflows/ci.yml for postgres-migration-matrix coverage check"
+        )
+    else:
+        matrix_suites = _parse_postgres_migration_matrix_suites(ci_yml_path)
+        if not matrix_suites:
+            errors.append(
+                ".github/workflows/ci.yml missing non-empty postgres-migration-matrix suite list"
+            )
     registered_dirs = set()
     total_migrations = 0
     for suite_name, suite in manifest["suites"].items():
@@ -310,6 +363,27 @@ def check_migration_manifest(root, ignored_roots=None, waivers=None):
         if not rel_dir or not isinstance(expected, dict):
             errors.append(f"invalid migration suite definition: {suite_name}")
             continue
+        rls_roles = suite.get("rls_roles")
+        if not isinstance(rls_roles, list) or not any(
+            isinstance(role, str) and role.strip() for role in rls_roles
+        ):
+            errors.append(
+                f"migration suite {suite_name} must declare non-empty rls_roles in config/migrations.lock.json"
+            )
+        rls_tables = suite.get("rls_tables", [])
+        rls_exempt_tables = suite.get("rls_exempt_tables", [])
+        if not isinstance(rls_tables, list) or not isinstance(rls_exempt_tables, list):
+            errors.append(
+                f"migration suite {suite_name} must declare list values for rls_tables and rls_exempt_tables"
+            )
+        elif not rls_tables and not rls_exempt_tables:
+            errors.append(
+                f"migration suite {suite_name} must declare non-empty rls_tables or rls_exempt_tables in config/migrations.lock.json"
+            )
+        if matrix_suites is not None and suite_name not in matrix_suites:
+            errors.append(
+                f"migration suite {suite_name} is absent from postgres-migration-matrix in .github/workflows/ci.yml"
+            )
         registered_dirs.add(Path(rel_dir).as_posix())
         suite_dir = root / rel_dir
         if not suite_dir.is_dir():

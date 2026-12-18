@@ -1,8 +1,9 @@
 use crate::{
     crypto::{Envelope, Hash},
     protocol::*,
-    require, Error, Result,
+    require, Error, Result, ASSERT_TENANT_FN, ROLE_ADMIN, ROLE_APP, ROLE_WORKER,
 };
+use arkhe_sql::tenant::{begin_role_tx, begin_tenant_tx};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -43,8 +44,10 @@ impl Store {
     /// Test/admin funding in local units. Does not contact a wallet or token contract.
     pub async fn set_simulated_balance(&self, tenant: Uuid, balance: i64) -> Result<()> {
         require(balance >= 0, "negative balance")?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_ADMIN).await?;
         sqlx::query("INSERT INTO ritual_fee_accounts(tenant,balance) VALUES($1,$2) ON CONFLICT(tenant) DO UPDATE SET balance=$2")
-            .bind(tenant).bind(balance).execute(&self.pool).await?;
+            .bind(tenant).bind(balance).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     pub fn pool(&self) -> &PgPool {
@@ -55,17 +58,21 @@ impl Store {
     }
     /// Host-owned trust configuration, never populated from a receipt.
     pub async fn register_destination(&self, name: &str, key: &VerifyingKey) -> Result<()> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_ADMIN).await?;
         sqlx::query("INSERT INTO ritual_destination_keys(destination,public_key) VALUES($1,$2) ON CONFLICT(destination) DO UPDATE SET public_key=$2")
-            .bind(name).bind(key.as_bytes().as_slice()).execute(&self.pool).await?;
+            .bind(name).bind(key.as_bytes().as_slice()).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     async fn trusted_destination(&self, name: &str, key: &VerifyingKey) -> Result<()> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let stored: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT public_key FROM ritual_destination_keys WHERE destination=$1",
         )
         .bind(name)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         require(
             stored.as_deref() == Some(key.as_bytes().as_slice()),
             "untrusted destination key",
@@ -84,7 +91,7 @@ impl Store {
     }
     /// Administrative host operation; do not expose as an unauthenticated endpoint.
     pub async fn set_policy(&self, policy: Hash, active: bool) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_ADMIN).await?;
         control(&mut tx).await?;
         sqlx::query("INSERT INTO ritual_policies(digest,active) VALUES($1,$2) ON CONFLICT(digest) DO UPDATE SET active=$2")
             .bind(policy.as_slice()).bind(active).execute(&mut *tx).await?;
@@ -92,10 +99,12 @@ impl Store {
         Ok(())
     }
     pub async fn emergency_stop(&self, enabled: bool) -> Result<()> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_ADMIN).await?;
         sqlx::query("UPDATE ritual_control SET emergency_stop=$1 WHERE singleton")
             .bind(enabled)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
     pub async fn issue_challenge(
@@ -111,16 +120,19 @@ impl Store {
         let mut nonce = [0; 32];
         getrandom::getrandom(&mut nonce)
             .map_err(|_| Error::Rejected("secure randomness unavailable"))?;
+        let mut tx =
+            begin_tenant_tx(&self.pool, ROLE_APP, &tenant.to_string(), ASSERT_TENANT_FN).await?;
         let c = Challenge {
             id: Uuid::new_v4(),
             tenant,
             nonce,
             request: request.commitment()?,
             profile: PROFILE.into(),
-            expires: self.now().await? + ttl,
+            expires: db_now(&mut tx).await? + ttl,
         };
         sqlx::query("INSERT INTO ritual_challenges(id,tenant,nonce,request,profile,expires) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(c.id).bind(c.tenant).bind(c.nonce.as_slice()).bind(c.request.as_slice()).bind(&c.profile).bind(c.expires).execute(&self.pool).await?;
+            .bind(c.id).bind(c.tenant).bind(c.nonce.as_slice()).bind(c.request.as_slice()).bind(&c.profile).bind(c.expires).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(c)
     }
     // Keep host identity, untrusted artifacts and verifier configuration distinct.
@@ -157,7 +169,8 @@ impl Store {
             "gate auth_id mismatch or expired",
         )?;
         let auth_hash = auth.commitment()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            begin_tenant_tx(&self.pool, ROLE_APP, &tenant.to_string(), ASSERT_TENANT_FN).await?;
         let row = sqlx::query("SELECT * FROM ritual_challenges WHERE id=$1 FOR UPDATE")
             .bind(challenge.id)
             .fetch_one(&mut *tx)
@@ -247,7 +260,7 @@ impl Store {
             !worker.is_empty() && lease_seconds > 0 && lease_seconds <= 300,
             "lease invalid",
         )?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         if control(&mut tx).await? {
             tx.rollback().await?;
             return Ok(None);
@@ -285,7 +298,7 @@ impl Store {
         Ok(Some(acquired))
     }
     pub async fn recover_stale(&self, effect: Hash) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let e = sqlx::query("SELECT state,epoch FROM ritual_effects WHERE id=$1 FOR UPDATE")
             .bind(effect.as_slice())
             .fetch_one(&mut *tx)
@@ -315,11 +328,13 @@ impl Store {
         evidence: &Envelope,
         destination_key: &VerifyingKey,
     ) -> Result<Envelope> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let json: serde_json::Value =
             sqlx::query_scalar("SELECT request_json FROM ritual_effects WHERE id=$1")
                 .bind(acquired.effect.as_slice())
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
         let request: Request = serde_json::from_value(json)?;
         self.trusted_destination(&request.destination, destination_key)
             .await?;
@@ -338,11 +353,13 @@ impl Store {
         evidence: &Envelope,
         destination_key: &VerifyingKey,
     ) -> Result<Envelope> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let json: serde_json::Value =
             sqlx::query_scalar("SELECT request_json FROM ritual_effects WHERE id=$1")
                 .bind(effect.as_slice())
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await?;
+        tx.commit().await?;
         let request: Request = serde_json::from_value(json)?;
         self.trusted_destination(&request.destination, destination_key)
             .await?;
@@ -395,7 +412,8 @@ impl Store {
                 && auth.expires - auth.issued <= 300,
             "retry authorization invalid",
         )?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx =
+            begin_tenant_tx(&self.pool, ROLE_APP, &tenant.to_string(), ASSERT_TENANT_FN).await?;
         let c = sqlx::query("SELECT * FROM ritual_challenges WHERE id=$1 FOR UPDATE")
             .bind(challenge.id)
             .fetch_one(&mut *tx)
@@ -460,7 +478,7 @@ impl Store {
         expected: Option<(Uuid, i64)>,
         observed: DestinationEvidence,
     ) -> Result<Envelope> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let e = sqlx::query(
             "SELECT state,epoch,auth_id,receipt FROM ritual_effects WHERE id=$1 FOR UPDATE",
         )

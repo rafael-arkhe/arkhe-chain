@@ -6,8 +6,9 @@ use crate::{
     protocol::DestinationEvidence,
     require,
     store::Acquired,
-    Error,
+    Error, ROLE_WORKER,
 };
+use arkhe_sql::tenant::begin_role_tx;
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -36,6 +37,8 @@ pub enum StripeError {
     Core(#[from] Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Sql(#[from] arkhe_sql::error::ArkheSqlError),
     #[error(transparent)]
     Encoding(#[from] serde_json::Error),
 }
@@ -201,7 +204,7 @@ impl<T: StripeTransport> StripeTestDestination<T> {
         acquired.request.check_payload(&acquired.payload)?;
         let payment: TestPayment = serde_json::from_slice(&acquired.payload)?;
         payment.validate()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let row=sqlx::query("SELECT e.state,e.epoch,e.request_json,e.payload,a.id,a.epoch AS attempt_epoch,a.state AS attempt_state FROM ritual_effects e JOIN ritual_attempts a ON a.effect=e.id WHERE e.id=$1 AND a.id=$2 FOR UPDATE OF e,a")
             .bind(acquired.effect.as_slice()).bind(acquired.attempt).fetch_one(&mut *tx).await?;
         require(
@@ -261,11 +264,13 @@ impl<T: StripeTransport> StripeTestDestination<T> {
         acquired.request.check_payload(&acquired.payload)?;
         let payment: TestPayment = serde_json::from_slice(&acquired.payload)?;
         payment.validate()?;
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let id: Option<Option<String>> =
             sqlx::query_scalar("SELECT remote_id FROM ritual_stripe_requests WHERE effect=$1")
                 .bind(acquired.effect.as_slice())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+        tx.commit().await?;
         let Some(Some(id)) = id else {
             return Ok(None);
         };
@@ -280,8 +285,10 @@ impl<T: StripeTransport> StripeTestDestination<T> {
         .map(Some)
     }
     pub async fn lookup_effect(&self, effect: Hash) -> StripeResult<Option<Observation>> {
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let row=sqlx::query("SELECT e.request_json,e.payload,a.id,a.epoch FROM ritual_effects e JOIN ritual_attempts a ON a.effect=e.id WHERE e.id=$1 ORDER BY a.epoch DESC LIMIT 1")
-            .bind(effect.as_slice()).fetch_optional(&self.pool).await?;
+            .bind(effect.as_slice()).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -356,13 +363,15 @@ impl<T: StripeTransport> StripeTestDestination<T> {
             evidence: evidence.clone(),
         };
         // Never replace an earlier ID or regress a confirmed success.
+        let mut tx = begin_role_tx(&self.pool, ROLE_WORKER).await?;
         let n=sqlx::query("UPDATE ritual_stripe_requests SET remote_id=$2,remote_request_id=$3,provider_status=$4,evidence=$5 WHERE effect=$1 AND (remote_id IS NULL OR remote_id=$2) AND (provider_status IS DISTINCT FROM 'succeeded' OR $4='succeeded')")
-            .bind(effect.as_slice()).bind(id).bind(response.request_id).bind(status).bind(evidence.map(serde_json::to_value).transpose()?).execute(&self.pool).await?.rows_affected();
+            .bind(effect.as_slice()).bind(id).bind(response.request_id).bind(status).bind(evidence.map(serde_json::to_value).transpose()?).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(StripeError::Protocol(
                 "provider ID changed or success regressed",
             ));
         }
+        tx.commit().await?;
         Ok(observation)
     }
 }

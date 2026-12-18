@@ -761,8 +761,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = tmp_path / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 f'dep-ok = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c1}" }}\n',
                 encoding="utf-8",
             )
@@ -782,8 +782,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = tmp_path / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 f'dep-unmerged = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c_side}" }}\n',
                 encoding="utf-8",
             )
@@ -802,8 +802,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = Path(tmp) / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 'dep-short = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70" }\n',
                 encoding="utf-8",
             )
@@ -825,27 +825,57 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "GIT_COMMITTER_NAME": "Test",
                 "GIT_COMMITTER_EMAIL": "test@example.com",
             }
-            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "init", "-b", "main"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             (upstream / "README.md").write_text("root\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
-            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "add", "README.md"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-m", "init"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             ancestor_sha = subprocess.check_output(
                 ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
             ).strip()
 
             # Create an unmerged branch commit (not an ancestor of main).
-            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-am", "unmerged"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             orphan_sha = subprocess.check_output(
                 ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
             ).strip()
-            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "checkout", "main"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
 
             consumer = tmp_path / "consumer"
             consumer.mkdir()
             (consumer / "Cargo.toml").write_text(
-                '[workspace]\n[workspace.dependencies]\n'
+                "[workspace]\n[workspace.dependencies]\n"
                 f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
                 encoding="utf-8",
             )
@@ -856,7 +886,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertEqual(ok_errors, [])
 
             (consumer / "Cargo.toml").write_text(
-                '[workspace]\n[workspace.dependencies]\n'
+                "[workspace]\n[workspace.dependencies]\n"
                 f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
                 encoding="utf-8",
             )
@@ -898,9 +928,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             (dup_dir / "__init__.py").write_text("", encoding="utf-8")
             (dup_dir / "propose.py").write_text("# duplicata proibida\n", encoding="utf-8")
 
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertTrue(
                 any(
                     "agi_n1_copilot" in e
@@ -928,10 +956,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 root, "rafael-arkhe/arkhe-solana", self.registry_path
             )
             self.assertTrue(
-                any(
-                    "agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e
-                    for e in errors
-                ),
+                any("agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e for e in errors),
                 errors,
             )
 
@@ -1030,13 +1055,13 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n',
+                "[workspace]\nmembers = []\n",
                 encoding="utf-8",
             )
             p2p_dir = root / "arkhe-agi-p2p"
             p2p_dir.mkdir(parents=True)
             (p2p_dir / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n',
+                "[workspace]\nmembers = []\n",
                 encoding="utf-8",
             )
             errors = guard.validate_repository(
@@ -1312,6 +1337,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
 
     def test_migration_manifest_rejects_empty_rls_roles(self) -> None:
         import hashlib
+
         import check_architecture as arch
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1370,7 +1396,10 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             )
             errors, _ = arch.check_migration_manifest(root)
             self.assertTrue(
-                any("rls_tables" in e and "rls_exempt_tables" in e and "demo-suite" in e for e in errors),
+                any(
+                    "rls_tables" in e and "rls_exempt_tables" in e and "demo-suite" in e
+                    for e in errors
+                ),
                 errors,
             )
 

@@ -4,9 +4,10 @@
 use crate::{
     crypto::{Envelope, Hash},
     protocol::{Authorization, ExecutionReceipt, AUTH, RECEIPT},
-    require, Error, Result,
+    require, Error, Result, ASSERT_TENANT_FN, ROLE_APP,
 };
 use arkhe_core::Digest32;
+use arkhe_sql::tenant::begin_tenant_tx;
 use arkhe_verify_core::anchor_attestation::{
     AnchorTimestampProof, AnchorWitnessSignature as AttestationWitness,
 };
@@ -397,7 +398,7 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     audit_key: &VerifyingKey,
     gateway: &G,
 ) -> Result<InclusionPackage> {
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_tenant_tx(pool, ROLE_APP, &tenant.to_string(), ASSERT_TENANT_FN).await?;
     sqlx::query("SELECT singleton FROM ritual_control WHERE singleton FOR UPDATE")
         .fetch_one(&mut *tx)
         .await?;
@@ -501,12 +502,8 @@ pub fn verify(
         receipt.commitment()? == package.record,
         "receipt record mismatch",
     )?;
-    verify_inclusion_proof_bytes_checked(
-        &package.record,
-        &package.proof,
-        &package.checkpoint.root,
-    )
-    .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
+    verify_inclusion_proof_bytes_checked(&package.record, &package.proof, &package.checkpoint.root)
+        .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
     Ok(())
 }
 /// Verify signed gate authorization separately from membership. Policy revocation

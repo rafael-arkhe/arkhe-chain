@@ -176,12 +176,26 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             sql_file.write_bytes(sql_bytes)
 
             (root / "config").mkdir()
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  postgres-migration-matrix:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        suite:\n"
+                "          - storage-sql\n",
+                encoding="utf-8",
+            )
             manifest = {
                 "schema_version": 2,
                 "default_suite": "storage-sql",
                 "suites": {
                     "storage-sql": {
                         "directory": "storage/sql/migrations",
+                        "rls_roles": ["arkhe_append"],
+                        "rls_tables": ["usage_events"],
+                        "rls_exempt_tables": [],
                         "migrations": {
                             "20261201000001_init.sql": hashlib.sha256(sql_bytes).hexdigest()
                         },
@@ -228,6 +242,17 @@ class ArchitectureBoundariesTests(unittest.TestCase):
             mig_dir = root / "apps/demo/migrations"
             mig_dir.mkdir(parents=True)
             (root / "config").mkdir(parents=True)
+            wf_dir = root / ".github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  postgres-migration-matrix:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        suite:\n"
+                "          - demo\n",
+                encoding="utf-8",
+            )
             m1 = mig_dir / "20261201000001_init.sql"
             m1.write_text("SELECT 1;\n", encoding="utf-8")
             manifest = {
@@ -236,6 +261,9 @@ class ArchitectureBoundariesTests(unittest.TestCase):
                 "suites": {
                     "demo": {
                         "directory": "apps/demo/migrations",
+                        "rls_roles": ["demo_app"],
+                        "rls_tables": ["demo_records"],
+                        "rls_exempt_tables": [],
                         "migrations": {
                             "20261201000001_init.sql": hashlib.sha256(m1.read_bytes()).hexdigest()
                         },
