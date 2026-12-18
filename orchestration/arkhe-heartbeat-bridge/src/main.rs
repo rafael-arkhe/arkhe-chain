@@ -198,6 +198,7 @@ async fn run(args: Args) -> Result<(), String> {
         &bridge,
         Duration::from_millis(args.poll_interval_ms.max(50)),
         args.heartbeat_file.as_deref(),
+        Arc::clone(&ready),
         shutdown_rx,
     )
     .await;

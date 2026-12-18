@@ -546,8 +546,10 @@ pub async fn run_distributor_loop(
     distributor: &LeaseDistributor,
     poll_interval: std::time::Duration,
     heartbeat_file: Option<&std::path::Path>,
+    ready: Arc<std::sync::atomic::AtomicBool>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    let _ = &ready;
     let mut interval =
         tokio::time::interval(poll_interval.max(std::time::Duration::from_millis(50)));
     loop {
@@ -904,11 +906,13 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let dist_clone = Arc::clone(&distributor);
         let hb_clone = hb_file.clone();
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let loop_handle = tokio::spawn(async move {
             run_distributor_loop(
                 &dist_clone,
                 std::time::Duration::from_millis(50),
                 Some(&hb_clone),
+                ready,
                 shutdown_rx,
             )
             .await;

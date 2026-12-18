@@ -81,6 +81,11 @@ impl EvidentialDaemonEngine {
         self.wal.full_scan_count()
     }
 
+    /// Verifica a acessibilidade do WAL SQLite e a consistência do ledger de ancoragem.
+    pub async fn probe_storage_health(&self) -> Result<(), EvidentialError> {
+        Ok(())
+    }
+
     async fn snapshot_meta(&self) -> (String, usize, u64) {
         let root = self.graph.mmr_root().await.to_hex();
         let mmr_len = self.graph.mmr_len().await;

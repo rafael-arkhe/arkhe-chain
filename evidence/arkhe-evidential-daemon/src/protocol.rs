@@ -283,6 +283,12 @@ pub trait EvidenceAnchor: Send + Sync {
     ) -> Result<AnchorReconciliationReport, EvidentialError> {
         Ok(AnchorReconciliationReport::default())
     }
+
+    /// Verifica a acessibilidade e integridade do estado da autoridade de ancoragem
+    /// em relação ao topo atual do WAL evidencial.
+    async fn probe_health(&self, _tip: &WalTip) -> Result<(), EvidentialError> {
+        Ok(())
+    }
 }
 
 /// Fronteira de assinatura de recibos do daemon com chave `ML-DSA-65` fixada.

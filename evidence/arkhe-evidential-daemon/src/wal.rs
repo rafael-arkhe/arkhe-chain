@@ -165,6 +165,11 @@ impl SqliteEvidentialWal {
     pub fn full_scan_count(&self) -> u64 {
         self.full_scan_count.load(Ordering::Acquire)
     }
+
+    /// Verifica a acessibilidade e o modo WAL do armazenamento SQLite.
+    pub fn probe_health(&self) -> Result<WalTip, EvidentialError> {
+        self.wal_tip()
+    }
 }
 
 impl EvidentialWalStore for SqliteEvidentialWal {

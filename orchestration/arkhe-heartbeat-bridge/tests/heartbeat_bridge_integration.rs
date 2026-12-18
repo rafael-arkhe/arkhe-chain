@@ -349,11 +349,13 @@ async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let hb_clone = hb_file.clone();
     let bridge_clone = Arc::clone(&bridge);
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loop_handle = tokio::spawn(async move {
         arkhe_heartbeat_bridge::run_bridge_loop(
             &bridge_clone,
             Duration::from_millis(50),
             Some(&hb_clone),
+            ready,
             shutdown_rx,
         )
         .await;
