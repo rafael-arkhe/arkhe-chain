@@ -1,14 +1,14 @@
 //! Fixed-point AGI safety parameters (auto-generated from locked `arkhe-formal-bundle`).
 //!
 //! Bundle version: `v2.0.0`
-//! Bundle SHA-256: `c3908a84d4f4ae1a27f9a001cecda133c0c9232e40348b077e7d72121ef821bf`
+//! Bundle SHA-256: `c77203dd66cc59e82a4b09d22220b1cb63a6e9bbcfb9835db988069e1d8d3fa1`
 //! Lockfile: `formal/bundle.lock.json`
 //! Generator: `python3 scripts/sync_agi_params.py --generate`
 //! DO NOT EDIT MANUALLY — update `formal/bundle.lock.json` and re-run the generator.
 
 /// Pinned SHA-256 digest of the canonical `arkhe-formal-bundle` used to generate this module.
 pub const FORMAL_BUNDLE_SHA256: &str =
-    "c3908a84d4f4ae1a27f9a001cecda133c0c9232e40348b077e7d72121ef821bf";
+    "c77203dd66cc59e82a4b09d22220b1cb63a6e9bbcfb9835db988069e1d8d3fa1";
 
 /// Canonical fixed-point scale (1_000_000 = millionths).
 pub const FIXED_POINT_SCALE: u64 = 1_000_000;
