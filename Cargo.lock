@@ -1160,6 +1160,7 @@ dependencies = [
  "arkhe-rag",
  "arkhe-world-model",
  "llguidance",
+ "ring",
  "serde",
  "serde_json",
 ]

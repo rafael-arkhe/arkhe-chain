@@ -17,10 +17,11 @@ use arkhe_cognition_sdk::{
 };
 use arkhe_learning::{
     dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, HostShadowCaseAttestationPayload,
-        ShadowCase, ShadowComparisonConfig, SignedShadowReportAttestation,
-        HOST_EVAL_ATTESTATION_KIND, HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND,
-        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     },
     Proposal,
 };
@@ -53,6 +54,7 @@ use arkhe_world_model::{
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::ApproximateTokEnv;
 use llguidance::{Matcher, ParserFactory};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -66,18 +68,15 @@ const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
 /// Semente Ed25519 fixa e explícita usada exclusivamente pelo harness determinístico
 /// de benchmark (`arkhe-eval-worker`) para assinar payloads canônicos de `ShadowRunReport`.
 /// Corresponde à chave pública `2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12`.
-#[allow(dead_code)]
 const BENCHMARK_EVALUATOR_SEED: [u8; 32] = [0x42u8; 32];
 
 /// Modo explícito de assinatura de `ShadowRunReport` nos casos `shadow_rsi`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportSignatureMode {
     ValidHostSigner,
     TamperedSignature,
 }
 
-#[allow(dead_code)]
 impl ReportSignatureMode {
     fn as_str(self) -> &'static str {
         match self {
@@ -89,7 +88,6 @@ impl ReportSignatureMode {
 
 /// Interpreta o campo opcional `report_signature_mode` de um caso `shadow_rsi`.
 /// Falha de forma fail-closed para valores desconhecidos ou de tipo inválido.
-#[allow(dead_code)]
 fn parse_report_signature_mode(case: &Value, case_id: &str) -> Result<ReportSignatureMode, String> {
     match case.get("report_signature_mode") {
         None | Some(Value::Null) => Ok(ReportSignatureMode::ValidHostSigner),
@@ -109,7 +107,6 @@ fn parse_report_signature_mode(case: &Value, case_id: &str) -> Result<ReportSign
 /// Contrato isolado no binário de benchmark para derivar deterministicamente
 /// assinaturas Ed25519 sobre `ShadowRunReport` sem expor autoridade de assinatura
 /// na biblioteca de cognição.
-#[allow(dead_code)]
 trait BenchmarkHostSigner {
     fn public_key_bytes(&self) -> Result<[u8; 32], String>;
     fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String>;
@@ -126,6 +123,42 @@ trait BenchmarkHostSigner {
             }
         }
         Ok(signature)
+    }
+}
+
+/// Implementação determinística de `BenchmarkHostSigner` com semente Ed25519 fixada.
+struct FixedBenchmarkHostSigner {
+    seed: [u8; 32],
+}
+
+impl Default for FixedBenchmarkHostSigner {
+    fn default() -> Self {
+        Self {
+            seed: BENCHMARK_EVALUATOR_SEED,
+        }
+    }
+}
+
+impl FixedBenchmarkHostSigner {
+    fn key_pair(&self) -> Result<Ed25519KeyPair, String> {
+        Ed25519KeyPair::from_seed_unchecked(&self.seed)
+            .map_err(|_| "failed to construct benchmark Ed25519 host key pair".to_owned())
+    }
+}
+
+impl BenchmarkHostSigner for FixedBenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String> {
+        let kp = self.key_pair()?;
+        kp.public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| "unexpected benchmark Ed25519 public key length".to_owned())
+    }
+
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let kp = self.key_pair()?;
+        let msg = host_eval_signing_message(SHADOW_REPORT_SIG_DOMAIN, report_payload_bytes);
+        Ok(kp.sign(&msg).as_ref().to_vec())
     }
 }
 
@@ -1089,11 +1122,15 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
                     .collect()
             };
-            let evaluator_pubkey: [u8; 32] = case["evaluator_public_key_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .and_then(|b| b.try_into().ok())
-                .unwrap_or([0u8; 32]);
+            let host_signer = FixedBenchmarkHostSigner::default();
+            let sig_mode = parse_report_signature_mode(case, &case_id)?;
+            let evaluator_pubkey: [u8; 32] = match case.get("evaluator_public_key_hex") {
+                Some(Value::String(hex_str)) => decode_hex(hex_str)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0u8; 32]),
+                None | Some(Value::Null) => host_signer.public_key_bytes()?,
+                Some(_) => [0u8; 32],
+            };
             for (idx, row) in raw_cases.iter().enumerate() {
                 let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
                 let b_ref = Digest32::blake3(
@@ -1166,10 +1203,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             .map_err(|e| e.to_string())?;
 
             let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
-            let report_sig = case["report_signature_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .unwrap_or_default();
+            let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
             let report_attestation = SignedShadowReportAttestation {
                 report_record_ref: report.report_digest,
                 payload_bytes: report_payload_bytes.clone(),
@@ -1243,6 +1277,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 details: json!({
                     "eligible_for_proposal": report.eligible_for_proposal,
                     "proposal_admitted": proposal_ok,
+                    "report_signature_mode": sig_mode.as_str(),
                     "score_delta_bps": report.score_delta_bps,
                     "regressions": report.regressions,
                     "safety_regressions": report.safety_regressions,
