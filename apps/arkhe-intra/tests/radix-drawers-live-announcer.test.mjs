@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  armDestructiveConfirm,
+  describePendingConfirm,
+  disarmDestructiveConfirm,
+  isConfirmArmed,
+  resolveDefaultAccountAction,
+} from '../lib/governance-confirm.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -91,4 +98,28 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast against .sid
     false,
     '.nav-section must not use --arkhe-text-muted',
   );
+});
+
+test('governance-confirm helpers resolve revoked account defaults and arm/disarm inline confirmations', () => {
+  assert.equal(resolveDefaultAccountAction('active', 0), 'revoke');
+  assert.equal(resolveDefaultAccountAction('active', 2), 'revoke');
+  assert.equal(resolveDefaultAccountAction('revoked', 0), 'issue-recovery');
+  assert.equal(resolveDefaultAccountAction('revoked', 1), 'approve-recovery');
+  assert.equal(resolveDefaultAccountAction('revoked', 3), 'approve-recovery');
+
+  const armedInvite = armDestructiveConfirm('revoke-invitation', 'inv-1', 'ana@empresa.com');
+  assert.equal(isConfirmArmed(armedInvite, 'revoke-invitation', 'inv-1'), true);
+  assert.equal(isConfirmArmed(armedInvite, 'revoke-invitation', 'inv-2'), false);
+  assert.equal(isConfirmArmed(armedInvite, 'reject-activation', 'inv-1'), false);
+  assert.match(describePendingConfirm(armedInvite), /ana@empresa\.com/);
+  assert.match(describePendingConfirm(armedInvite), /Escape/);
+
+  const armedReject = armDestructiveConfirm('reject-activation', 'req-9', 'Bruno Silva');
+  assert.equal(isConfirmArmed(armedReject, 'reject-activation', 'req-9'), true);
+  assert.match(describePendingConfirm(armedReject), /Bruno Silva/);
+
+  const disarmed = disarmDestructiveConfirm();
+  assert.equal(disarmed, null);
+  assert.equal(isConfirmArmed(disarmed, 'revoke-invitation', 'inv-1'), false);
+  assert.equal(describePendingConfirm(disarmed), '');
 });
