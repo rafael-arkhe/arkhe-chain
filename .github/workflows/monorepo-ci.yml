@@ -430,10 +430,46 @@ jobs:
         run: |
           set -euo pipefail
           lake exe cache get
-      - name: Compilar provas formais Lean 4
+      - name: Verificar cobertura de módulos Lake e manifesto canônico do AGIKernel
+        run: |
+          set -euo pipefail
+          python3 ../../scripts/verify_lake_module_coverage.py --package . --require-lean --require-canonical-manifest
+      - name: Compilar provas formais Lean 4, kernel reproduzível e verificar axiomas
         run: |
           set -euo pipefail
           lake build
+          ./build_reproducible.sh /tmp/arkhe-agi-kernel-dist
+          axioms_out="$(lake env lean --stdin <<'EOF'
+          import Boundary
+          import LLM
+          import Percolation
+          import AGI
+          import AGIKernel
+
+          #print axioms Boundary.step_contraction_satisfiability_iff
+          #print axioms Boundary.agi_kernel_step_contraction_bound
+          #print axioms Boundary.agi_kernel_step_contraction_satisfiable
+          #print axioms Boundary.agi_kernel_safety_margin_and_utility_drop_bounds
+          #print axioms LLM.llm_amend_preserves_audit
+          #print axioms LLM.llm_amend_preserves_fidelity
+          #print axioms Percolation.threshold_in_gap1
+          #print axioms Percolation.zeno_restores_coherence
+          #print axioms AGI.validateState_refines_agi_invariant
+          #print axioms AGI.validateTransition_refines_causal_transition
+          #print axioms AGI.validatePerturbedState_guarantees_robust_invariant
+          #print axioms AGI.validateContractingStep_refines_contraction
+          #print axioms AGI.validateRsiStepDelta_refines_bounds
+          #print axioms AGIKernel.validateStateC_sound
+          #print axioms AGIKernel.validateTransitionC_sound
+          #print axioms AGIKernel.validateNeuralCertC_sound
+          #print axioms AGIKernel.validateCausalTrajectoryStepC_sound
+          EOF
+          )"
+          printf '%s\n' "$axioms_out"
+          if printf '%s\n' "$axioms_out" | grep -q "sorryAx"; then
+            echo "::error::Axioma sorryAx detectado nas provas formais (Boundary, LLM, Percolation, AGI, AGIKernel)"
+            exit 1
+          fi
 
   python-runtime:
     name: Python — Scripts
