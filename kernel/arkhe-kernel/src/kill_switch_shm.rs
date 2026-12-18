@@ -13,6 +13,30 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use thiserror::Error;
+
+/// Erros normativos da página compartilhada de 64 bytes do kill switch.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum KillSwitchShmError {
+    /// Escrita rejeitada porque `epoch` regrediu ou tentou desengajar no mesmo `epoch` de um estado engajado/indisponível.
+    #[error(
+        "escrita obsoleta rejeitada na página SHM do kill switch: \
+         epoch atual={current_epoch} (estado={current_state}), \
+         tentativa epoch={attempted_epoch} (estado={attempted_state})"
+    )]
+    StaleEpochRejected {
+        current_epoch: u64,
+        current_state: u8,
+        attempted_epoch: u64,
+        attempted_state: u8,
+    },
+    /// Erro de E/S ao abrir, bloquear, ler, gravar ou sincronizar a página SHM.
+    #[error("{0}")]
+    Io(String),
+    /// Página SHM corrompida, truncada ou com checksum CRC32C inválido.
+    #[error("{0}")]
+    Corrupted(String),
+}
 
 /// Magic de 8 bytes da página compartilhada do kill switch.
 const KS_SHM_MAGIC: &[u8; 8] = b"ARKHKS01";
@@ -139,14 +163,16 @@ impl KillSwitchShm {
             shm.file
                 .set_len(KS_SHM_PAGE_BYTES as u64)
                 .map_err(|e| format!("falha ao alocar página de 64B do kill switch: {e}"))?;
-            shm.write_state(initial_state, initial_epoch, initial_updated_at_ns)?;
+            shm.write_state_monotonic(initial_state, initial_epoch, initial_updated_at_ns)
+                .map_err(|e| e.to_string())?;
         } else {
             if meta_len < KS_SHM_PAGE_BYTES as u64 {
                 return Err("página compartilhada do kill switch truncada (< 64 bytes)".into());
             }
             let (_existing_state, existing_epoch) = shm.read_state()?;
             if initial_epoch >= existing_epoch {
-                shm.write_state(initial_state, initial_epoch, initial_updated_at_ns)?;
+                shm.write_state_monotonic(initial_state, initial_epoch, initial_updated_at_ns)
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(shm)
@@ -201,14 +227,26 @@ impl KillSwitchShm {
         Err(last_err)
     }
 
-    /// Atualiza atomicamente os 64 bytes da página compartilhada com `CRC32C` e `fdatasync`.
-    pub fn write_state(&self, state: u8, epoch: u64, updated_at_ns: i64) -> Result<(), String> {
+    /// Atualiza monotonicamente os 64 bytes da página compartilhada com `CRC32C` e `fdatasync`,
+    /// rejeitando regressão de `epoch` ou desengajamento no mesmo `epoch` com
+    /// [`KillSwitchShmError::StaleEpochRejected`].
+    pub fn write_state_monotonic(
+        &self,
+        state: u8,
+        epoch: u64,
+        updated_at_ns: i64,
+    ) -> Result<(), KillSwitchShmError> {
         let page = encode_page(state, epoch, updated_at_ns);
-        write_page_at(&self.file, &page)
-            .map_err(|e| format!("falha ao gravar página compartilhada do kill switch: {e}"))?;
-        self.file
-            .sync_data()
-            .map_err(|e| format!("falha no fdatasync da página compartilhada do kill switch: {e}"))
+        write_page_at(&self.file, &page).map_err(|e| {
+            KillSwitchShmError::Io(format!(
+                "falha ao gravar página compartilhada do kill switch: {e}"
+            ))
+        })?;
+        self.file.sync_data().map_err(|e| {
+            KillSwitchShmError::Io(format!(
+                "falha no fdatasync da página compartilhada do kill switch: {e}"
+            ))
+        })
     }
 }
 
@@ -301,7 +339,8 @@ pub fn update_cross_process_kill_switch(
         KS_SHM_DISENGAGED
     };
     let shm = KillSwitchShm::open_or_init(&shm_path, state_code, next_epoch, now_ns)?;
-    shm.write_state(state_code, next_epoch, now_ns)?;
+    shm.write_state_monotonic(state_code, next_epoch, now_ns)
+        .map_err(|e| e.to_string())?;
 
     Ok(GlobalKillSwitchState {
         engaged: engage,
@@ -310,4 +349,76 @@ pub fn update_cross_process_kill_switch(
         updated_at_ns: now_ns,
         epoch: next_epoch,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_shm_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "arkhe-ks-shm-{tag}-{}.kill-switch-shm",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn stale_disengage_cannot_clobber_newer_engage_epoch() {
+        let shm_path = temp_shm_path("stale-disengage");
+        let shm = KillSwitchShm::open_or_init(&shm_path, KS_SHM_ENGAGED, 10, 10_000)
+            .expect("abertura inicial do SHM deve ter sucesso");
+
+        // 1. Escrita com epoch menor (disengage antigo) deve ser rejeitada com StaleEpochRejected.
+        let err_older = shm
+            .write_state_monotonic(KS_SHM_DISENGAGED, 9, 11_000)
+            .expect_err("disengage com epoch antigo deve falhar com StaleEpochRejected");
+        assert!(
+            matches!(
+                err_older,
+                KillSwitchShmError::StaleEpochRejected {
+                    current_epoch: 10,
+                    current_state: KS_SHM_ENGAGED,
+                    attempted_epoch: 9,
+                    attempted_state: KS_SHM_DISENGAGED,
+                }
+            ),
+            "erro inesperado para epoch antigo: {err_older:?}"
+        );
+
+        // 2. Tentativa de ENGAGED -> DISENGAGED no mesmo epoch também deve ser rejeitada.
+        let err_same_epoch = shm
+            .write_state_monotonic(KS_SHM_DISENGAGED, 10, 12_000)
+            .expect_err("ENGAGED -> DISENGAGED no mesmo epoch deve falhar com StaleEpochRejected");
+        assert!(
+            matches!(
+                err_same_epoch,
+                KillSwitchShmError::StaleEpochRejected {
+                    current_epoch: 10,
+                    current_state: KS_SHM_ENGAGED,
+                    attempted_epoch: 10,
+                    attempted_state: KS_SHM_DISENGAGED,
+                }
+            ),
+            "erro inesperado para ENGAGED -> DISENGAGED no mesmo epoch: {err_same_epoch:?}"
+        );
+
+        // Estado persistido no SHM deve permanecer intacto (ENGAGED, epoch 10).
+        let (state, epoch) = shm.read_state().expect("leitura do SHM deve ter sucesso");
+        assert_eq!(state, KS_SHM_ENGAGED);
+        assert_eq!(epoch, 10);
+
+        // 3. Reabertura com initial_epoch == existing_epoch e DISENGAGED não pode sobrescrever ENGAGED.
+        let reopened = KillSwitchShm::open_or_init(&shm_path, KS_SHM_DISENGAGED, 10, 13_000)
+            .expect("open_or_init deve preservar estado mais restritivo");
+        let (reopened_state, reopened_epoch) = reopened.read_state().unwrap();
+        assert_eq!(reopened_state, KS_SHM_ENGAGED);
+        assert_eq!(reopened_epoch, 10);
+
+        // 4. Desengajamento com epoch estritamente maior (11) deve ser aceito.
+        shm.write_state_monotonic(KS_SHM_DISENGAGED, 11, 14_000)
+            .expect("disengage com epoch estritamente maior deve ser aceito");
+        assert_eq!(shm.read_state().unwrap(), (KS_SHM_DISENGAGED, 11));
+
+        let _ = std::fs::remove_file(&shm_path);
+    }
 }
