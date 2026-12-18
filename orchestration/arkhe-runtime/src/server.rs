@@ -3,6 +3,8 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
+    calibration::CalibrationProjectionService,
+    cognition_orchestrator::CognitiveOrchestrationEngine,
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
     federation::FederationCoordinator,
     http_error::{resolve_locale, HttpApiError},
@@ -414,6 +416,8 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub calibration: Option<Arc<CalibrationProjectionService>>,
+    pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
 }
 
 impl LiveState {
@@ -2524,6 +2528,8 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            calibration: None,
+            cognition_orchestrator: None,
         })
     }
 

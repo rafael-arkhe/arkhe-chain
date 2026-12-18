@@ -47,6 +47,61 @@ use std::{
     sync::Arc,
 };
 
+/// Resumo serializável da observação determinística produzida por `arkhe-perception`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerceptionObservationSummary {
+    pub input_digest: Digest32,
+    pub representation_digest: Digest32,
+    pub rejected: bool,
+    pub feature_count: u32,
+    pub observation_record_digest: Digest32,
+}
+
+/// Resumo serializável da avaliação metacognitiva produzida por `arkhe-metacognition`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetacognitiveAssessmentSummary {
+    pub confidence_bps: Option<u16>,
+    pub evidence_coverage_bps: Option<u16>,
+    pub brier_score_ppm: Option<u32>,
+    pub expected_calibration_error_bps: Option<u16>,
+    pub calibration_status: HistoryStatus,
+    pub sample_count: u32,
+    pub uncertainty: String,
+    pub assessment_record_digest: Digest32,
+}
+
+/// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
+pub trait ContainmentAuthorizer: Send + Sync {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision;
+}
+
+impl<R: PolicyResolver + Send + Sync> ContainmentAuthorizer for ContainmentGate<R> {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        self.authorize(intent, Some(record), policy)
+    }
+}
+
+impl<T: ContainmentAuthorizer + ?Sized> ContainmentAuthorizer for Arc<T> {
+    fn authorize_cognition(
+        &self,
+        intent: &WorkIntent,
+        record: &WorkerExecutionRecord,
+        policy: &PolicyBinding,
+    ) -> AuthorizationDecision {
+        self.as_ref().authorize_cognition(intent, record, policy)
+    }
+}
+
 /// Decisão serializável de contenção aplicada pelo `ContainmentGate` sobre saídas protegidas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -131,6 +186,7 @@ pub struct CausalSimulationResponse {
     pub capability_tier: CapabilityTier,
     pub scenario_digest: Digest32,
     pub forecast_digest: Digest32,
+    pub perception: PerceptionObservationSummary,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -189,6 +245,11 @@ pub struct ShadowRsiRequest {
     #[serde(default)]
     pub max_ece_regression_bps: i32,
     #[serde(default)]
+    pub cohort_id: Option<String>,
+    /// Confiança nominal prevista em pontos-base (0..=10000) para avaliação metacognitiva calibrada.
+    #[serde(default)]
+    pub predicted_bps: Option<u16>,
+    #[serde(default)]
     pub evidence_refs: Vec<Digest32>,
     #[serde(default)]
     pub protected_intent: Option<WorkIntent>,
@@ -205,6 +266,7 @@ pub struct ShadowRsiResponse {
     pub candidate_recommended: bool,
     pub cases_evaluated: u32,
     pub uncertainty_bps: u16,
+    pub metacognitive_assessment: MetacognitiveAssessmentSummary,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -254,6 +316,8 @@ pub struct RagGroundResponse {
     pub tenant: String,
     pub citations: Vec<RagCitationSummary>,
     pub retrieved_doc_ids: Vec<String>,
+    pub perception: PerceptionObservationSummary,
+    pub hydrated_evidence_refs: Vec<Digest32>,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -480,24 +544,34 @@ impl CohortCalibrationProvider for InMemoryCalibrationProvider {
 /// `verified_plan::plan_verified`, `dream_rsi::evaluate_shadow_traces` e
 /// `arkhe-metacognition::assess_with_snapshot`, persiste todos os `WorkerExecutionRecord`s
 /// e aplica `ContainmentGate` de forma fail-closed em toda saída protegida.
-pub struct DeterministicCognitiveOrchestrator<R, S>
+pub struct DeterministicCognitiveOrchestrator<G, S>
 where
-    R: PolicyResolver + Send + Sync,
+    G: ContainmentAuthorizer + Send + Sync,
     S: CognitiveEvidenceStore + Send + Sync,
 {
-    gate: ContainmentGate<R>,
+    gate: G,
     store: Arc<S>,
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
 }
 
-impl<R, S> DeterministicCognitiveOrchestrator<R, S>
+impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
 where
     R: PolicyResolver + Send + Sync,
     S: CognitiveEvidenceStore + Send + Sync,
 {
     pub fn new(gate: ContainmentGate<R>, store: Arc<S>) -> Self {
+        Self::with_authorizer(gate, store)
+    }
+}
+
+impl<G, S> DeterministicCognitiveOrchestrator<G, S>
+where
+    G: ContainmentAuthorizer + Send + Sync,
+    S: CognitiveEvidenceStore + Send + Sync,
+{
+    pub fn with_authorizer(gate: G, store: Arc<S>) -> Self {
         Self {
             gate,
             store,
@@ -531,7 +605,7 @@ where
                 "política obrigatória ausente para autorização no ContainmentGate".into(),
             ));
         };
-        match self.gate.authorize(intent, Some(record), policy) {
+        match self.gate.authorize_cognition(intent, record, policy) {
             AuthorizationDecision::Allow { authorization_ref } => {
                 Ok(ContainmentDecisionSummary::Allow { authorization_ref })
             }
@@ -543,9 +617,9 @@ where
 }
 
 #[async_trait::async_trait]
-impl<R, S> CognitiveOrchestrationEngine for DeterministicCognitiveOrchestrator<R, S>
+impl<G, S> CognitiveOrchestrationEngine for DeterministicCognitiveOrchestrator<G, S>
 where
-    R: PolicyResolver + Send + Sync,
+    G: ContainmentAuthorizer + Send + Sync,
     S: CognitiveEvidenceStore + Send + Sync,
 {
     async fn simulate_causal(
@@ -611,6 +685,13 @@ where
             capability_tier: outcome.capability_tier,
             scenario_digest: outcome.scenario_digest,
             forecast_digest: outcome.forecast_digest,
+            perception: PerceptionObservationSummary {
+                input_digest: Digest32::ZERO,
+                representation_digest: Digest32::ZERO,
+                rejected: false,
+                feature_count: 0,
+                observation_record_digest: Digest32::ZERO,
+            },
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -767,6 +848,16 @@ where
             candidate_recommended: comparison.recommended_for_review,
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
+            metacognitive_assessment: MetacognitiveAssessmentSummary {
+                confidence_bps: None,
+                evidence_coverage_bps: None,
+                brier_score_ppm: None,
+                expected_calibration_error_bps: None,
+                calibration_status: HistoryStatus::InsufficientHistory,
+                sample_count: 0,
+                uncertainty: String::new(),
+                assessment_record_digest: Digest32::ZERO,
+            },
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -875,6 +966,14 @@ where
             tenant: request.tenant,
             citations: citation_summaries,
             retrieved_doc_ids,
+            perception: PerceptionObservationSummary {
+                input_digest: Digest32::ZERO,
+                representation_digest: Digest32::ZERO,
+                rejected: false,
+                feature_count: 0,
+                observation_record_digest: Digest32::ZERO,
+            },
+            hydrated_evidence_refs: Vec::new(),
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -886,6 +985,8 @@ where
 pub struct CognitiveEndpoint {
     pub engine: Arc<dyn CognitiveOrchestrationEngine>,
     pub token: String,
+    pub delegation_key: Option<Vec<u8>>,
+    pub allow_static_dev_token: bool,
 }
 
 impl CognitiveEndpoint {
@@ -893,7 +994,19 @@ impl CognitiveEndpoint {
         Self {
             engine,
             token: token.into(),
+            delegation_key: None,
+            allow_static_dev_token: true,
         }
+    }
+
+    pub fn with_delegated_auth(
+        mut self,
+        delegation_key: Option<Vec<u8>>,
+        allow_static_dev_token: bool,
+    ) -> Self {
+        self.delegation_key = delegation_key;
+        self.allow_static_dev_token = allow_static_dev_token;
+        self
     }
 }
 

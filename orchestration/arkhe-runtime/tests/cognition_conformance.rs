@@ -1751,6 +1751,15 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert_eq!(sim_cal_body.confidence_bps, Some(8_000));
     assert_eq!(sim_cal_body.uncertainty_bps, Some(2_000));
     assert_eq!(sim_cal_body.worker_record.confidence_bps, Some(8_000));
+    assert_ne!(sim_cal_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(
+        sim_cal_body.perception.representation_digest,
+        Digest32::ZERO
+    );
+    assert_ne!(
+        sim_cal_body.perception.observation_record_digest,
+        Digest32::ZERO
+    );
 
     // 3a. RAG com violação de tenant: deve falhar fechado com 403 Forbidden.
     let rag_cross_tenant_resp = app
@@ -1819,6 +1828,10 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert!(rag_ok_body.grounded);
     assert_eq!(rag_ok_body.retrieved_doc_ids, vec!["doc-alpha-1"]);
     assert_eq!(rag_ok_body.citations.len(), 1);
+    assert_ne!(rag_ok_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(rag_ok_body.perception.representation_digest, Digest32::ZERO);
+    assert!(!rag_ok_body.perception.rejected);
+    assert!(rag_ok_body.perception.feature_count > 0);
     assert!(store
         .get(rag_ok_body.persisted_record_hash)
         .await
@@ -1992,6 +2005,8 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
                 evaluator_public_key_hex: eval_pk_hex.clone(),
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
+                cohort_id: None,
+                predicted_bps: None,
                 evidence_refs: vec![trace_ev_ref],
                 protected_intent: None,
                 policy: None,
@@ -2002,7 +2017,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
         .unwrap();
     assert_eq!(rsi_bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 5b. Atestação Ed25519 válida -> 200 OK com recomendação de revisão e persistência.
+    // 5b. Atestação Ed25519 válida com coorte calibrada -> 200 OK com avaliação metacognitiva real.
     let rsi_ok_resp = app
         .oneshot(post_json(
             "/v1/cognition/shadow-rsi",
@@ -2016,6 +2031,8 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
                 evaluator_public_key_hex: eval_pk_hex,
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
+                cohort_id: Some("scm-prod-cohort".into()),
+                predicted_bps: Some(8_000),
                 evidence_refs: vec![trace_ev_ref],
                 protected_intent: None,
                 policy: None,
@@ -2031,6 +2048,19 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
     assert!(rsi_ok_body.candidate_recommended);
     assert!(rsi_ok_body.accuracy_delta_bps > 0);
     assert_eq!(rsi_ok_body.cases_evaluated, 1);
+    assert_eq!(
+        rsi_ok_body.metacognitive_assessment.calibration_status,
+        HistoryStatus::DescriptiveMetricsAvailable
+    );
+    assert_eq!(
+        rsi_ok_body.metacognitive_assessment.confidence_bps,
+        Some(8_000)
+    );
+    assert!(rsi_ok_body
+        .metacognitive_assessment
+        .evidence_coverage_bps
+        .is_some());
+    assert_eq!(rsi_ok_body.worker_record.confidence_bps, Some(8_000));
     assert!(store
         .get(rsi_ok_body.persisted_record_hash)
         .await

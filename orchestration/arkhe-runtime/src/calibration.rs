@@ -1374,6 +1374,8 @@ impl From<String> for CalibrationError {
 pub struct CalibrationEndpoint {
     pub service: Arc<CalibrationProjectionService>,
     pub token: String,
+    pub delegation_key: Option<Vec<u8>>,
+    pub allow_static_dev_token: bool,
 }
 
 fn authenticate(
