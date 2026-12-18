@@ -148,13 +148,19 @@ pub fn verify_request(
     if req.mime_type.trim().is_empty() || req.mime_type.len() > 128 {
         return Err("mime_type must be non-empty and at most 128 bytes".into());
     }
-    let trust_pem = req
-        .trust_anchors_pem
-        .as_deref()
-        .or(cli_trust_anchors_pem)
-        .ok_or_else(|| {
-            "explicit trust_anchors_pem or --trust-anchors path is required".to_string()
-        })?;
+    let trust_pem = match (cli_trust_anchors_pem, req.trust_anchors_pem.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "stdin trust_anchors_pem is forbidden when --trust-anchors is configured by the operator"
+                    .into(),
+            );
+        }
+        (Some(cli_pem), None) => cli_pem,
+        (None, Some(req_pem)) => req_pem,
+        (None, None) => {
+            return Err("explicit trust_anchors_pem or --trust-anchors path is required".into());
+        }
+    };
     if trust_pem.trim().is_empty() || trust_pem.len() > MAX_TRUST_ANCHORS_BYTES {
         return Err("trust_anchors_pem is empty or exceeds size limit".into());
     }
@@ -384,5 +390,95 @@ fn main() {
             eprintln!("arkhe-c2pa-sidecar error: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_signer() -> SidecarSigner {
+        SidecarSigner {
+            key_id: "arkhe-c2pa-sidecar-unit-test".into(),
+            signing_key: SigningKey::from_bytes(&[0x42u8; 32]),
+        }
+    }
+
+    #[test]
+    fn stdin_trust_anchors_cannot_override_cli_pinned_anchors() {
+        let golden_jpeg = include_bytes!("../tests/fixtures/c2pa_rs_golden_es256.jpg");
+        let golden_root_pem = include_str!("../tests/fixtures/c2pa_rs_golden_root.pem");
+        let operator_pinned_pem =
+            "-----BEGIN CERTIFICATE-----\nT1BFUkFUT1JfUElOTkVEX1JPT1Q=\n-----END CERTIFICATE-----\n";
+        let signer = test_signer();
+
+        // 1. Payload stdin tenta injetar a âncora válida para sobrescrever --trust-anchors do operador:
+        // deve falhar fechado (Err) mesmo que o PEM do stdin validasse o ativo.
+        let override_req = SidecarRequest {
+            schema: 1,
+            asset_base64: BASE64.encode(golden_jpeg),
+            mime_type: "image/jpeg".into(),
+            trust_anchors_pem: Some(golden_root_pem.to_string()),
+            expected_claim_canonical_sha256: None,
+            vector_id: Some("C2PA-OVERRIDE-TEST".into()),
+        };
+        let err = verify_request(&override_req, Some(operator_pinned_pem), Some(&signer))
+            .expect_err(
+            "stdin trust_anchors_pem deve ser rejeitado quando --trust-anchors estiver configurado",
+        );
+        assert!(
+            err.contains("--trust-anchors") && err.contains("trust_anchors_pem"),
+            "mensagem de erro inesperada: {err}"
+        );
+
+        // 2. Mesmo quando idêntico ou vazio, stdin trust_anchors_pem com --trust-anchors deve ser rejeitado.
+        let duplicate_req = SidecarRequest {
+            schema: 1,
+            asset_base64: BASE64.encode(golden_jpeg),
+            mime_type: "image/jpeg".into(),
+            trust_anchors_pem: Some(golden_root_pem.to_string()),
+            expected_claim_canonical_sha256: None,
+            vector_id: None,
+        };
+        assert!(
+            verify_request(&duplicate_req, Some(golden_root_pem), Some(&signer)).is_err(),
+            "stdin trust_anchors_pem idêntico ao CLI ainda deve ser rejeitado"
+        );
+
+        let empty_stdin_anchor_req = SidecarRequest {
+            schema: 1,
+            asset_base64: BASE64.encode(golden_jpeg),
+            mime_type: "image/jpeg".into(),
+            trust_anchors_pem: Some(String::new()),
+            expected_claim_canonical_sha256: None,
+            vector_id: None,
+        };
+        assert!(
+            verify_request(
+                &empty_stdin_anchor_req,
+                Some(golden_root_pem),
+                Some(&signer)
+            )
+            .is_err(),
+            "stdin trust_anchors_pem vazio com --trust-anchors deve ser rejeitado"
+        );
+
+        // 3. Sem trust_anchors_pem no stdin, a âncora fixada pelo operador (--trust-anchors) é usada.
+        let clean_req = SidecarRequest {
+            schema: 1,
+            asset_base64: BASE64.encode(golden_jpeg),
+            mime_type: "image/jpeg".into(),
+            trust_anchors_pem: None,
+            expected_claim_canonical_sha256: None,
+            vector_id: Some("C2PA-CLI-PINNED".into()),
+        };
+        let verdict = verify_request(&clean_req, Some(golden_root_pem), Some(&signer))
+            .expect("verificação com --trust-anchors sem override no stdin deve suceder");
+        assert_eq!(verdict.c2pa_standard_validation, "VALID");
+        assert!(verdict.trust_chain_valid);
+        assert_eq!(
+            verdict.trust_anchors_sha256,
+            sha256_hex(golden_root_pem.as_bytes())
+        );
     }
 }
