@@ -127,7 +127,7 @@ contract MockTokenMessenger {
 contract MockMessageTransmitter {
     MockERC20 public immutable usdc;
     bytes32 public requiredAttestationHash;
-    mapping(bytes32 => bool) public usedNonces;
+    mapping(bytes32 => uint256) public usedNonces;
 
     event MessageReceived(
         bytes32 indexed messageHash, bytes32 indexed sourceNonce, address indexed recipient, uint256 amount
@@ -147,10 +147,10 @@ contract MockMessageTransmitter {
         uint32 sourceDomain = uint32(bytes4(message[4:8]));
         bytes32 sourceNonce = bytes32(message[12:44]);
         bytes32 nonceKey = keccak256(abi.encode(sourceDomain, sourceNonce));
-        if (usedNonces[nonceKey]) {
+        if (usedNonces[nonceKey] != 0) {
             return false;
         }
-        usedNonces[nonceKey] = true;
+        usedNonces[nonceKey] = 1;
 
         // Parse mintRecipient (bytes 184..216) and amount (bytes 216..248) from CCTP V2 BurnMessage.
         bytes32 mintRecipient = bytes32(message[184:216]);
@@ -241,6 +241,8 @@ contract MockNttManager {
     uint64 public nextSequence = 1;
     uint256 public outboundCapacity;
     uint64 public rateLimitDuration = 1 days;
+    uint256 public deliveryPrice;
+    uint256 public lastTransferAmount;
     bytes public lastInstructions;
     bytes public lastAdditionalPayload;
     bool public failInboundDelivery;
@@ -280,6 +282,10 @@ contract MockNttManager {
         rateLimitDuration = duration_;
     }
 
+    function setDeliveryPrice(uint256 price_) external {
+        deliveryPrice = price_;
+    }
+
     function setFailInboundDelivery(bool fail_) external {
         failInboundDelivery = fail_;
     }
@@ -315,6 +321,7 @@ contract MockNttManager {
         bytes memory additionalPayload
     ) external payable returns (uint64 msgId) {
         _validateTransceiverInstructions(transceiverInstructions);
+        require(msg.value >= deliveryPrice, "MockNttManager: insufficient delivery fee");
 
         token.transferFrom(msg.sender, address(this), amount);
         if (mode == Mode.BURNING) {
@@ -323,10 +330,17 @@ contract MockNttManager {
         if (outboundCapacity >= amount) {
             outboundCapacity -= amount;
         }
+        lastTransferAmount = amount;
         lastInstructions = transceiverInstructions;
         lastAdditionalPayload = additionalPayload;
         msgId = nextSequence++;
         emit NttTransferInitiated(msgId, amount, recipientChain, recipient, shouldQueue);
+
+        uint256 excess = msg.value - deliveryPrice;
+        if (excess > 0) {
+            (bool refunded,) = payable(msg.sender).call{value: excess}("");
+            require(refunded, "MockNttManager: excess msg.value refund failed");
+        }
     }
 
     /// @notice Called exclusively by the configured Wormhole transceiver on inbound attestation.

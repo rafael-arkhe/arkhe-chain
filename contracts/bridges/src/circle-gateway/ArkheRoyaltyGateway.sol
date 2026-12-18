@@ -36,6 +36,8 @@ interface ITokenMessenger {
 /// @notice Minimal Circle CCTP MessageTransmitter interface for attestation-verified minting.
 interface IMessageTransmitter {
     function receiveMessage(bytes calldata message, bytes calldata attestation) external returns (bool success);
+
+    function usedNonces(bytes32 sourceAndNonce) external view returns (uint256);
 }
 
 /// @title ArkheRoyaltyGateway (Circle CCTP)
