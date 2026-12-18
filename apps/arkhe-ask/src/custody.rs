@@ -15,6 +15,7 @@ use arkhe_wormgraph::{
     regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
 };
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -679,40 +680,133 @@ impl BatchSealer {
         }))
     }
 
-    /// Poll pending sealed batches and upgrade their OpenTimestamps proofs with
-    /// Bitcoin block header attestations once confirmed by the calendar server.
+    /// Consulta lotes selados pendentes em paralelo com concorrência limitada e timeout
+    /// por requisição para atualizar provas OpenTimestamps com atestações de blocos Bitcoin.
+    /// Falhas ou timeouts em um calendário são isolados e registrados sem travar lotes irmãos.
     pub async fn upgrade_pending_ots_once(&self) -> Result<usize, String> {
         let Some(ref ots) = self.ots_client else {
             return Ok(0);
         };
         let batches = self.store.list_pending_ots_batches(32).await?;
-        let mut upgraded_count = 0usize;
-        for batch in batches {
-            let commitment = hex::decode(&batch.ots_pending_commitment_hex)
-                .map_err(|_| "invalid stored ots_pending_commitment_hex".to_string())?;
-            let Some(upgraded_ops) = ots
-                .upgrade_commitment(&batch.ots_calendar_url, &commitment)
-                .await?
-            else {
-                continue;
-            };
-            let existing_ots = hex::decode(&batch.ots_proof_hex)
-                .map_err(|_| "invalid stored ots_proof_hex".to_string())?;
-            let upgraded_ots = upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops)?;
-            let verified = verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)?;
-            let Some((height, merkle_root)) = verified.first_bitcoin() else {
-                continue;
-            };
-            self.store
-                .mark_batch_anchored(
-                    &batch.batch_id,
-                    &hex::encode(&upgraded_ots),
-                    height,
-                    &hex::encode(merkle_root),
-                )
-                .await?;
-            upgraded_count += 1;
+        if batches.is_empty() {
+            return Ok(0);
         }
+        let concurrency = self.ots_concurrency.max(1);
+        let request_timeout = self.ots_upgrade_timeout;
+        let store = Arc::clone(&self.store);
+        let ots = Arc::clone(ots);
+
+        let upgraded_count = stream::iter(batches)
+            .map(|batch| {
+                let store = Arc::clone(&store);
+                let ots = Arc::clone(&ots);
+                async move {
+                    let commitment = match hex::decode(&batch.ots_pending_commitment_hex) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            tracing::warn!(
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                "ots_pending_commitment_hex armazenado inválido; ignorando lote"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgrade_res = match tokio::time::timeout(
+                        request_timeout,
+                        ots.upgrade_commitment(&batch.ots_calendar_url, &commitment),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::warn!(
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                timeout_ms = request_timeout.as_millis() as u64,
+                                "timeout na atualização OpenTimestamps do lote; lotes irmãos preservados"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgraded_ops = match upgrade_res {
+                        Ok(Some(ops)) => ops,
+                        Ok(None) => return false,
+                        Err(err) => {
+                            tracing::warn!(
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                error = %err,
+                                "falha na atualização OpenTimestamps do lote; lotes irmãos preservados"
+                            );
+                            return false;
+                        }
+                    };
+                    let existing_ots = match hex::decode(&batch.ots_proof_hex) {
+                        Ok(raw) => raw,
+                        Err(_) => {
+                            tracing::warn!(
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                "ots_proof_hex armazenado inválido; ignorando lote"
+                            );
+                            return false;
+                        }
+                    };
+                    let upgraded_ots =
+                        match upgrade_ots_proof(&existing_ots, &commitment, &upgraded_ops) {
+                            Ok(proof) => proof,
+                            Err(err) => {
+                                tracing::warn!(
+                                    batch_id = %batch.batch_id,
+                                    calendar_url = %batch.ots_calendar_url,
+                                    error = %err,
+                                    "falha ao compor prova OpenTimestamps atualizada"
+                                );
+                                return false;
+                            }
+                        };
+                    let verified = match verify_ots_proof(&upgraded_ots, &batch.checkpoint_imprint)
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                batch_id = %batch.batch_id,
+                                calendar_url = %batch.ots_calendar_url,
+                                error = %err,
+                                "prova OpenTimestamps atualizada falhou na verificação offline"
+                            );
+                            return false;
+                        }
+                    };
+                    let Some((height, merkle_root)) = verified.first_bitcoin() else {
+                        return false;
+                    };
+                    if let Err(err) = store
+                        .mark_batch_anchored(
+                            &batch.batch_id,
+                            &hex::encode(&upgraded_ots),
+                            height,
+                            &hex::encode(merkle_root),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            batch_id = %batch.batch_id,
+                            error = %err,
+                            "falha ao persistir lote ancorado após atualização OpenTimestamps"
+                        );
+                        return false;
+                    }
+                    true
+                }
+            })
+            .buffer_unordered(concurrency)
+            .fold(0usize, |acc, upgraded| async move {
+                acc + usize::from(upgraded)
+            })
+            .await;
+
         Ok(upgraded_count)
     }
 }
@@ -949,22 +1043,43 @@ impl CustodyReceiptStore for InMemoryCustodyStore {
         batch: &CustodyBatchRecord,
         updates: &[SealedReceiptUpdate],
     ) -> Result<(), String> {
+        {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| "custody store lock poisoned".to_string())?;
+            guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        }
+        self.mark_events_sealed_batch(&batch.batch_id, batch.status, updates)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<u64, String> {
         let mut guard = self
             .state
             .write()
             .map_err(|_| "custody store lock poisoned".to_string())?;
-        guard.batches.insert(batch.batch_id.clone(), batch.clone());
+        let mut updated = 0u64;
         for upd in updates {
             if let Some(row) = guard.receipts.get_mut(&upd.receipt_id) {
-                row.status = batch.status;
-                row.envelope = upd.envelope.clone();
-                row.batch_id = Some(batch.batch_id.clone());
-                row.leaf_index = Some(upd.leaf_index);
-                row.leaf_count = Some(upd.leaf_count);
-                row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                if row.status == ReceiptStatus::Pending {
+                    row.status = status;
+                    row.envelope = upd.envelope.clone();
+                    row.batch_id = Some(batch_id.to_string());
+                    row.leaf_index = Some(upd.leaf_index);
+                    row.leaf_count = Some(upd.leaf_count);
+                    row.mmr_inclusion_steps = Some(upd.mmr_inclusion_steps.clone());
+                    updated += 1;
+                }
             }
         }
-        Ok(())
+        Ok(updated)
     }
 
     async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String> {

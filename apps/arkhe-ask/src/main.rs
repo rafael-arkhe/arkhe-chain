@@ -449,7 +449,9 @@ async fn main() {
                 custody_cfg,
                 ots_client,
                 sealer_cfg.batch_max_size,
-            );
+            )
+            .with_ots_concurrency(sealer_cfg.ots_concurrency)
+            .with_ots_upgrade_timeout(sealer_cfg.ots_upgrade_timeout);
             if let Some(rekor) = rekor_submitter {
                 sealer = sealer.with_rekor_submitter(rekor);
             }

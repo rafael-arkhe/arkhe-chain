@@ -1279,6 +1279,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "http-body-util",
  "jsonwebtoken",
