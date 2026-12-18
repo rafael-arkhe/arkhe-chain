@@ -12,12 +12,12 @@
 #[cfg(feature = "cognition-full")]
 use std::sync::Mutex;
 
-#[cfg(feature = "cognition-full")]
-use arkhe_cognition_bridge::AcalTelemetryIpc;
 use arkhe_cognition_bridge::{
     AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, CognitiveProposal,
     PythonCognitionBridge, TelemetryInput,
 };
+#[cfg(feature = "cognition-full")]
+use arkhe_cognition_bridge::{AcalTauLabel, AcalTelemetryIpc};
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_sdk::Digest32 as CognitionDigest32;
 #[cfg(feature = "cognition-full")]
@@ -104,7 +104,12 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
         &mut self,
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
-        // Fail-closed antes de qualquer mutação de estado em `self.gate`.
+        // Fail-closed antes de qualquer mutação de estado em `self.gate`:
+        // rejeita `CONFIRMADO` sem atestação de hardware/runtime e valida o esquema completo.
+        let validated_tau_status = match telemetry.tau_status {
+            AcalTauLabel::Confirmado => return Err(AcalSchemaError::UnattestedConfirmedTau),
+            other => other,
+        };
         telemetry.validate()?;
         let actual_transition = parse_control_transition(&telemetry.observation.actual_transition)?;
         let _ = parse_control_transition(&telemetry.self_report.reported_transition)?;
@@ -160,7 +165,7 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
         let self_report = self.gate.metacognitive_self_report();
 
         Ok(AcalBridgeIngestReport {
-            tau_status: telemetry.tau_status,
+            tau_status: validated_tau_status,
             modeling_scope: scope_to_str(self_report.modeling_scope).to_string(),
             broadcast_attended: marker.as_ref().is_some_and(|m| m.attended),
             effective_noise: marker
@@ -377,15 +382,24 @@ impl PersistentAcalMonitor {
 pub struct PersistentAcalMonitor;
 
 #[cfg(feature = "cognition-full")]
-fn ingest_proposal_acal_default(proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    let acal = proposal.acal_telemetry.as_ref()?;
+fn ingest_proposal_acal_default(
+    proposal: &CognitiveProposal,
+) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
+    let Some(acal) = proposal.acal_telemetry.as_ref() else {
+        return Ok(None);
+    };
     let mut adapter = MetacognitiveAcalAdapter::default();
-    adapter.ingest_acal_telemetry(acal).ok()
+    adapter.ingest_acal_telemetry(acal).map(Some)
 }
 
 #[cfg(not(feature = "cognition-full"))]
-fn ingest_proposal_acal_default(_proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    None
+fn ingest_proposal_acal_default(
+    proposal: &CognitiveProposal,
+) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
+    if let Some(acal) = proposal.acal_telemetry.as_ref() {
+        acal.validate()?;
+    }
+    Ok(None)
 }
 
 /// Strictly observational ACAL monitoring trace captured during cognitive
@@ -587,6 +601,7 @@ impl<R: PolicyResolver> Runtime<R> {
     /// any bridged ACAL IPC payload, and validates the resulting
     /// `WorkerExecutionRecord` solely through `ContainmentGate`.
     #[cfg(feature = "cognition-full")]
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_cognitive_proposal_with_acal<A: LiveAcalTelemetryAdapter>(
         &self,
         bridge: &PythonCognitionBridge,
@@ -597,8 +612,8 @@ impl<R: PolicyResolver> Runtime<R> {
         step_index: u64,
         previous_focus: Option<Digest32>,
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
-        let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
+        let (proposal, record) = bridge.propose_or_fallback_checked(intent, telemetry, None)?;
+        let acal_evaluation = ingest_proposal_acal_default(&proposal)?;
         let acal_monitoring = observe_proposal_with_acal(
             adapter,
             intent,
@@ -631,8 +646,8 @@ impl<R: PolicyResolver> Runtime<R> {
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         #[cfg(feature = "cognition-full")]
         {
-            let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-            let acal_evaluation = ingest_proposal_acal_default(&proposal);
+            let (proposal, record) = bridge.propose_or_fallback_checked(intent, telemetry, None)?;
+            let acal_evaluation = ingest_proposal_acal_default(&proposal)?;
             let acal_monitoring = monitor.observe(intent, &proposal, telemetry);
             let decision = self.gate.authorize(intent, Some(&record), policy);
             Ok(CognitiveEvaluation {
@@ -646,8 +661,8 @@ impl<R: PolicyResolver> Runtime<R> {
         #[cfg(not(feature = "cognition-full"))]
         {
             let _ = monitor;
-            let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-            let acal_evaluation = ingest_proposal_acal_default(&proposal);
+            let (proposal, record) = bridge.propose_or_fallback_checked(intent, telemetry, None)?;
+            let acal_evaluation = ingest_proposal_acal_default(&proposal)?;
             let decision = self.gate.authorize(intent, Some(&record), policy);
             Ok(CognitiveEvaluation {
                 proposal,
@@ -674,7 +689,7 @@ impl<R: PolicyResolver> Runtime<R> {
         monitor: &PersistentAcalMonitor,
     ) -> Result<CognitiveEvaluation, AcalSchemaError> {
         let (proposal, record) =
-            bridge.propose_or_fallback_with_lesion(intent, telemetry, acal_lesion);
+            bridge.propose_or_fallback_checked(intent, telemetry, acal_lesion)?;
         let acal_evaluation = match proposal.acal_telemetry.as_ref() {
             Some(acal) => Some(acal_adapter.ingest_acal_telemetry(acal)?),
             None => None,
@@ -707,7 +722,7 @@ impl<R: PolicyResolver> Runtime<R> {
         let intent_for_worker = intent.clone();
         let telemetry_for_worker = telemetry.clone();
         let (proposal, record) = tokio::task::spawn_blocking(move || {
-            bridge.propose_or_fallback(&intent_for_worker, &telemetry_for_worker)
+            bridge.propose_or_fallback_checked(&intent_for_worker, &telemetry_for_worker, None)
         })
         .await
         .unwrap_or_else(|join_err| {
@@ -718,9 +733,10 @@ impl<R: PolicyResolver> Runtime<R> {
                 )),
                 ..Default::default()
             };
-            PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
-        });
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
+            Ok(PythonCognitionBridge::new(fallback_bridge_cfg)
+                .propose_or_fallback(&intent, &telemetry))
+        })?;
+        let acal_evaluation = ingest_proposal_acal_default(&proposal)?;
         #[cfg(feature = "cognition-full")]
         let acal_monitoring = monitor.observe(&intent, &proposal, &telemetry);
         #[cfg(not(feature = "cognition-full"))]

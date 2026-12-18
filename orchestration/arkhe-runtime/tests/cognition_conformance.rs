@@ -897,6 +897,104 @@ fn runtime_bridge_acal_ablation_fails_without_lesion_effect() {
         before_snapshot
     );
 }
+
+/// Controle negativo obrigatório: falha se `AcalTauLabel::Confirmado` não atestado
+/// ou payload IPC ACAL malformado forem engolidos em vez de retornar `Err(AcalSchemaError)`
+/// sem mutar o estado do `MetacognitiveGate`.
+#[cfg(feature = "cognition-full")]
+#[test]
+fn runtime_bridge_rejects_unattested_confirmado_and_malformed_acal_fail_closed() {
+    use arkhe_cognition_bridge::{
+        AcalBridgeAdapter, AcalBroadcastEventIpc, AcalCompetingSignalIpc,
+        AcalProcessObservationIpc, AcalSchemaError, AcalSelfReportIpc, AcalTauLabel,
+        AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION,
+    };
+    use arkhe_metacognition::{AttentionSchemaSelfModel, BroadcastToMetacognition};
+    use arkhe_runtime::cognition_bridge::MetacognitiveAcalAdapter;
+
+    let base_valid = AcalTelemetryIpc {
+        schema_version: ACAL_IPC_SCHEMA_VERSION.into(),
+        tau_status: AcalTauLabel::Derivado,
+        modeling_scope: "ProcessDynamics".into(),
+        observation: AcalProcessObservationIpc {
+            step_index: 0,
+            competing_signals: vec![AcalCompetingSignalIpc {
+                signal_id: "sig-0".into(),
+                label: "anchor".into(),
+                salience_bps: 7_500,
+                noise_level: 0.08,
+            }],
+            attended_focus_id: "sig-0".into(),
+            actual_focus_share_bps: 7_500,
+            actual_competition_bps: 2_500,
+            actual_transition: "Acquire".into(),
+            first_order_task_succeeded: true,
+        },
+        self_report: AcalSelfReportIpc {
+            modeling_scope: "ProcessDynamics".into(),
+            reported_focus_id: Some("sig-0".into()),
+            reported_focus_share_bps: 7_500,
+            reported_competition_bps: 2_500,
+            reported_transition: "Acquire".into(),
+            process_confidence_bps: Some(8_200),
+            schema_active: true,
+            process_model_active: true,
+            reported_dwell_steps: 1,
+        },
+        broadcast_event: AcalBroadcastEventIpc {
+            broadcast_id: "sig-0".into(),
+            source_module: "arkhe-runtime-python".into(),
+            salience_bps: 7_500,
+            noise_level: 0.08,
+            effective_noise: 0.04,
+            calibrated_confidence_bps: Some(7_000),
+            broadcast_active: true,
+            metacognition_active: true,
+        },
+        focus_dwell_steps: 1,
+        focus_transitions_tracked: 0,
+    };
+
+    let mut adapter = MetacognitiveAcalAdapter::default();
+    let before_status = adapter.gate().attended_status();
+    let before_ast = adapter.gate().attention_schema_status();
+
+    // 1. Rejeita CONFIRMADO não atestado sem mutar o gate.
+    let mut unattested = base_valid.clone();
+    unattested.tau_status = AcalTauLabel::Confirmado;
+    let err = adapter
+        .ingest_acal_telemetry(&unattested)
+        .expect_err("CONFIRMADO sem atestação deve falhar fechado");
+    assert_eq!(err, AcalSchemaError::UnattestedConfirmedTau);
+    assert_eq!(adapter.gate().attended_status(), before_status);
+    assert_eq!(adapter.gate().attention_schema_status(), before_ast);
+
+    // 2. Rejeita payload malformado (schema_version inválido) sem mutar o gate.
+    let mut bad_schema = base_valid.clone();
+    bad_schema.schema_version = "acal-ipc/v0-broken".into();
+    let err = adapter
+        .ingest_acal_telemetry(&bad_schema)
+        .expect_err("schema_version inválido deve falhar fechado");
+    assert!(matches!(err, AcalSchemaError::InvalidSchemaVersion { .. }));
+    assert_eq!(adapter.gate().attended_status(), before_status);
+    assert_eq!(adapter.gate().attention_schema_status(), before_ast);
+
+    // 3. Rejeita payload malformado (effective_noise NaN) sem mutar o gate.
+    let mut bad_noise = base_valid.clone();
+    bad_noise.broadcast_event.effective_noise = f64::NAN;
+    let err = adapter
+        .ingest_acal_telemetry(&bad_noise)
+        .expect_err("effective_noise NaN deve falhar fechado");
+    assert!(matches!(err, AcalSchemaError::MalformedField(_)));
+    assert_eq!(adapter.gate().attended_status(), before_status);
+    assert_eq!(adapter.gate().attention_schema_status(), before_ast);
+
+    // 4. Payload válido com DERIVADO é aceito e retorna DERIVADO.
+    let report = adapter
+        .ingest_acal_telemetry(&base_valid)
+        .expect("payload DERIVADO válido deve ser aceito");
+    assert_eq!(report.tau_status, AcalTauLabel::Derivado);
+}
 #[cfg(feature = "cognition-full")]
 #[test]
 fn runtime_acal_coupling_fails_on_lesion_noop() {
