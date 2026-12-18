@@ -94,6 +94,14 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
+    function authorizedGates(address) external pure override returns (bool) {
+        revert("safety-plane-unavailable");
+    }
+
+    function setAuthorizedGateStatus(address, bool) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
     function recordSignedSafetyVeto(bytes32, bytes32, bytes calldata, bytes calldata, bytes32)
         external
         pure

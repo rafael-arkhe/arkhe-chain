@@ -9,6 +9,7 @@ import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock de ModelRegistry que reverte para validar modo fail-closed (REJECTED_INDETERMINATE).
 contract RevertingModelRegistryStage0 {
@@ -96,6 +97,14 @@ contract RevertingSafetyPlaneStage0 is ISafetyPlane {
     }
 
     function consumeActionBudget(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function authorizedGates(address) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function setAuthorizedGateStatus(address, bool) external pure override {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
@@ -211,6 +220,7 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
@@ -520,5 +530,62 @@ contract AgiN1Stage0Test is Test {
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         assertEq(bytes(decision.receipt.modelVersion).length, 0);
+    }
+
+    /// 8. Stage 0 consome orçamento de ações no SafetyPlane, rejeita excessos com REJECTED_RATE_LIMIT
+    ///    e falha fechado com REJECTED_INDETERMINATE para fachada não autorizada.
+    function test_stage0_enforces_action_budget_and_rejects_rate_limit() public {
+        safetyPlane.setWindowConfig(120, 2);
+        safetyPlane.setModelWindowBudget(modelId, 2);
+
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        uint256 windowId = block.timestamp / 120;
+
+        // Duas propostas válidas consomem o orçamento completo da janela.
+        AgiN1GateFacade.Proposal memory p1 = _validProposal(keccak256("prop-stage0-budget-1"));
+        AgiN1GateFacade.FacadeDecision memory d1 =
+            gate.evaluateProposalWithCompliance(p1, ctx, _signProposal(gate, SIGNER_PK, p1, ctx));
+        assertTrue(d1.approved);
+        assertEq(d1.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 1);
+
+        AgiN1GateFacade.Proposal memory p2 = _validProposal(keccak256("prop-stage0-budget-2"));
+        AgiN1GateFacade.FacadeDecision memory d2 =
+            gate.evaluateProposalWithCompliance(p2, ctx, _signProposal(gate, SIGNER_PK, p2, ctx));
+        assertTrue(d2.approved);
+        assertEq(d2.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // Terceira proposta na mesma janela é bloqueada com REJECTED_RATE_LIMIT.
+        AgiN1GateFacade.Proposal memory p3 = _validProposal(keccak256("prop-stage0-budget-3"));
+        AgiN1GateFacade.FacadeDecision memory d3 =
+            gate.evaluateProposalWithCompliance(p3, ctx, _signProposal(gate, SIGNER_PK, p3, ctx));
+        assertFalse(d3.approved);
+        assertEq(d3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+        assertFalse(d3.receipt.safetyApproved);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // Fachada não autorizada no SafetyPlane falha fechado com REJECTED_INDETERMINATE na próxima janela.
+        vm.warp(block.timestamp + 120);
+        AgiN1GateFacade unauthorizedGate = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            safetyPlane,
+            POLICY_ID,
+            POLICY_VERSION,
+            POLICY_MAX_RISK,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        unauthorizedGate.setSeamS7(new SeamS7Stub());
+        unauthorizedGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
+
+        AgiN1GateFacade.Proposal memory p4 = _validProposal(keccak256("prop-stage0-unauth-gate"));
+        AgiN1GateFacade.FacadeDecision memory d4 = unauthorizedGate.evaluateProposalWithCompliance(
+            p4, ctx, _signProposal(unauthorizedGate, SIGNER_PK, p4, ctx)
+        );
+        assertFalse(d4.approved);
+        assertEq(d4.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertFalse(d4.receipt.safetyApproved);
     }
 }

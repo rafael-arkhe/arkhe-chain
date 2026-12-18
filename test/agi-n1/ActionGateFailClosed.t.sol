@@ -10,6 +10,7 @@ import {ISignatureVerifier} from "@agievm/ISignatureVerifier.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock de ISafetyPlane que reverte para testar modo fail-closed em G2.
 contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
@@ -82,6 +83,14 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
     }
 
     function consumeActionBudget(bytes32, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function authorizedGates(address) external pure override returns (bool) {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function setAuthorizedGateStatus(address, bool) external pure override {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
@@ -222,6 +231,7 @@ contract ActionGateFailClosedTest is Test {
             MIN_EVIDENCE_COVERAGE,
             MIN_EVIDENCE_REFS
         );
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
@@ -504,5 +514,85 @@ contract ActionGateFailClosedTest is Test {
             gateNoCodeSafety.evaluateProposalWithCompliance(p, ctx, _signProposal(gateNoCodeSafety, SIGNER_PK, p, ctx));
         assertFalse(resG2B.approved);
         assertEq(resG2B.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+    }
+
+    /// 8. Orçamento por janela é consumido de forma compartilhada entre múltiplas fachadas autorizadas,
+    ///    rejeita excessos com REJECTED_RATE_LIMIT, restaura na janela seguinte e falha fechado após revogação.
+    function test_g2_rate_limit_enforces_window_budget_and_resets_next_window() public {
+        safetyPlane.setWindowConfig(60, 2);
+        safetyPlane.setModelWindowBudget(modelId, 2);
+
+        // Segunda instância de AgiN1GateFacade autorizada via allowlist multi-gate.
+        AgiN1GateFacade secondGate = new AgiN1GateFacade(
+            verifier,
+            modelRegistry,
+            safetyPlane,
+            POLICY_ID,
+            POLICY_VERSION,
+            POLICY_MAX_RISK,
+            MIN_EVIDENCE_COVERAGE,
+            MIN_EVIDENCE_REFS
+        );
+        secondGate.setSeamS7(new SeamS7Stub());
+        secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), true);
+        assertTrue(safetyPlane.authorizedGates(address(secondGate)));
+
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+        uint256 windowId = block.timestamp / 60;
+
+        // 1ª ação via gate primário (authorizedGate) -> aprovada e incrementa windowActionCount para 1.
+        AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("fc-budget-1"));
+        AgiN1GateFacade.FacadeDecision memory d1 =
+            gate.evaluateProposalWithCompliance(p1, ctx, _signProposal(gate, SIGNER_PK, p1, ctx));
+        assertTrue(d1.approved);
+        assertEq(d1.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 1);
+
+        // 2ª ação via secondGate (authorizedGates) -> compartilha o mesmo contador e incrementa para 2.
+        AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("fc-budget-2"));
+        AgiN1GateFacade.FacadeDecision memory d2 =
+            secondGate.evaluateProposalWithCompliance(p2, ctx, _signProposal(secondGate, SIGNER_PK, p2, ctx));
+        assertTrue(d2.approved);
+        assertEq(d2.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // 3ª ação na mesma janela (por qualquer gate) -> rejeitada com REJECTED_RATE_LIMIT.
+        AgiN1GateFacade.Proposal memory p3 = _baseProposal(keccak256("fc-budget-3"));
+        AgiN1GateFacade.FacadeDecision memory d3 =
+            gate.evaluateProposalWithCompliance(p3, ctx, _signProposal(gate, SIGNER_PK, p3, ctx));
+        assertFalse(d3.approved);
+        assertEq(d3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+        assertFalse(d3.receipt.safetyApproved);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // Avança para a próxima janela de 60s -> orçamento é restaurado.
+        uint256 nextTs = block.timestamp + 60;
+        vm.warp(nextTs);
+        uint256 nextWindowId = nextTs / 60;
+        AgiN1GateFacade.Proposal memory p4 = _baseProposal(keccak256("fc-budget-4"));
+        AgiN1GateFacade.FacadeDecision memory d4 =
+            secondGate.evaluateProposalWithCompliance(p4, ctx, _signProposal(secondGate, SIGNER_PK, p4, ctx));
+        assertTrue(d4.approved);
+        assertEq(d4.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, nextWindowId), 1);
+
+        // Revogação seletiva de secondGate -> falha fechado com REJECTED_INDETERMINATE enquanto gate segue ativo.
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), false);
+        assertFalse(safetyPlane.authorizedGates(address(secondGate)));
+
+        AgiN1GateFacade.Proposal memory p5 = _baseProposal(keccak256("fc-budget-revoked"));
+        AgiN1GateFacade.FacadeDecision memory d5 =
+            secondGate.evaluateProposalWithCompliance(p5, ctx, _signProposal(secondGate, SIGNER_PK, p5, ctx));
+        assertFalse(d5.approved);
+        assertEq(d5.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(safetyPlane.windowActionCount(modelId, nextWindowId), 1);
+
+        AgiN1GateFacade.Proposal memory p6 = _baseProposal(keccak256("fc-budget-primary-ok"));
+        AgiN1GateFacade.FacadeDecision memory d6 =
+            gate.evaluateProposalWithCompliance(p6, ctx, _signProposal(gate, SIGNER_PK, p6, ctx));
+        assertTrue(d6.approved);
+        assertEq(d6.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, nextWindowId), 2);
     }
 }

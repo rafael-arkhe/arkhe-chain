@@ -32,6 +32,9 @@ interface ISafetyPlane is IGuardianHierarchy {
         bool lgpdAnonymizationOpinion;
     }
 
+    /// @notice Emitido quando o status de autorização de um gate na lista `authorizedGates` é atualizado.
+    event AuthorizedGateStatusUpdated(address indexed gate, bool allowed);
+
     /// @notice Emitido quando um `SAFETY_VETO` assinado irreversível é gravado on-chain.
     event SignedSafetyVetoRecorded(
         bytes32 indexed proposalHash,
@@ -63,10 +66,10 @@ interface ISafetyPlane is IGuardianHierarchy {
         external
         returns (bool allowed, bytes32 reasonCode);
 
-    /// @notice Consome o orçamento de rate-limit da janela atual após autenticação completa no ActionGate.
-    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` configurado (fail-closed com `Unauthorized()`).
-    ///      Revalida o teto da janela atual, emite `SafetyVetoRecorded` se esgotado e incrementa o contador apenas
-    ///      quando permitido.
+    /// @notice Consome o orçamento de rate-limit da janela atual após autenticação completa no gate autorizado.
+    /// @dev Deve ser chamada exclusivamente pelo `authorizedGate` legado ou por um gate habilitado em `authorizedGates`
+    ///      (fail-closed com `Unauthorized()`). Revalida o teto da janela atual, emite `SafetyVetoRecorded` se esgotado
+    ///      e incrementa o contador apenas quando permitido.
     /// @param proposalHash Hash canônico da proposta de ação.
     /// @param modelId Identificador imutável do modelo no ModelRegistry.
     /// @param signerKey Chave derivada do esquema e chave pública do signatário.
@@ -75,6 +78,15 @@ interface ISafetyPlane is IGuardianHierarchy {
     function consumeActionBudget(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey)
         external
         returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Retorna verdadeiro se o endereço `gate` estiver habilitado na lista de permissão `authorizedGates`.
+    /// @param gate Endereço do gate (`ActionGate` ou `AgiN1GateFacade`) consultado.
+    function authorizedGates(address gate) external view returns (bool);
+
+    /// @notice Autoriza ou revoga um gate específico na lista de permissão `authorizedGates` sob controle administrativo.
+    /// @param gate Endereço do gate (`ActionGate` ou `AgiN1GateFacade`) a atualizar.
+    /// @param allowed Verdadeiro para autorizar ou falso para revogar o gate.
+    function setAuthorizedGateStatus(address gate, bool allowed) external;
 
     /// @notice Registra um `SAFETY_VETO` assinado irreversível para uma proposta específica (append-only).
     /// @param proposalHash Hash canônico da proposta de ação vetada.

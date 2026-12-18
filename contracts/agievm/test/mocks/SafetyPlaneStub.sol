@@ -31,6 +31,7 @@ contract SafetyPlaneStub is ISafetyPlane {
     mapping(bytes32 => SignedSafetyVeto) private _signedSafetyVetos;
     mapping(bytes32 => ProposalHoldState) private _proposalHoldState;
     mapping(address => bool) public authorizedAttendants;
+    mapping(address => bool) public override authorizedGates;
 
     constructor() {
         deployer = msg.sender;
@@ -262,6 +263,13 @@ contract SafetyPlaneStub is ISafetyPlane {
         returns (bool allowed, bytes32 reasonCode)
     {
         return isActionAllowed(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function setAuthorizedGateStatus(address gate, bool allowed) external override onlyDeployer {
+        if (gate == address(0)) revert ZeroAddress();
+        authorizedGates[gate] = allowed;
+        emit AuthorizedGateStatusUpdated(gate, allowed);
     }
 
     /// @inheritdoc ISafetyPlane

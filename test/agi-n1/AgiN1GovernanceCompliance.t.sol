@@ -5,11 +5,13 @@ import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
+import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {IWormGraphN1Anchor} from "@agievm/IWormGraphN1Anchor.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 import {HumanDecisionRecord} from "@agi-n1/AgiN1Types.sol";
 import {WormGraphN1Anchor} from "@agi-n1/WormGraphN1Anchor.sol";
 
@@ -94,6 +96,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         safetyPlane.setAuthorizedAttendant(attendant, true);
 
         gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
@@ -538,6 +541,8 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor unlinkedBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade atomicGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        atomicGate.setSeamS7(new SeamS7Stub());
+        safetyPlane.setAuthorizedGateStatus(address(atomicGate), true);
         atomicGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor unlinkedN1Anchor =
             new WormGraphN1Anchor(unlinkedBaseAnchor, verifier, safetyPlane, atomicGate);
@@ -658,6 +663,8 @@ contract AgiN1GovernanceComplianceTest is Test {
         WormGraphReceiptAnchor secondBaseAnchor = new WormGraphReceiptAnchor(address(0));
         AgiN1GateFacade secondGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        secondGate.setSeamS7(new SeamS7Stub());
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), true);
         secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor secondN1Anchor = new WormGraphN1Anchor(secondBaseAnchor, verifier, safetyPlane, secondGate);
         secondBaseAnchor.setActionGate(address(secondN1Anchor));
@@ -750,5 +757,73 @@ contract AgiN1GovernanceComplianceTest is Test {
             d2.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000, sig2
         );
         assertFalse(n1Anchor.hasHumanDecision(d2.receipt.receiptHash));
+    }
+
+    /// 14. Governança multi-gate no SafetyPlane: apenas admin altera `authorizedGates`, rejeita endereço zero,
+    ///     emite `AuthorizedGateStatusUpdated`, compartilha orçamento e revoga seletivamente sem interromper outros gates.
+    function test_multi_gate_shared_budget_and_selective_revocation() public {
+        address nonAdmin = address(0xBAD004);
+
+        AgiN1GateFacade secondGate =
+            new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        secondGate.setSeamS7(new SeamS7Stub());
+        secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
+
+        // Chamador não-admin é rejeitado com Unauthorized().
+        vm.prank(nonAdmin);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), true);
+
+        // Endereço zero é rejeitado com ZeroAddress().
+        vm.expectRevert(SafetyPlane.ZeroAddress.selector);
+        safetyPlane.setAuthorizedGateStatus(address(0), true);
+
+        // Admin autoriza secondGate emitindo AuthorizedGateStatusUpdated.
+        vm.expectEmit(true, false, false, true, address(safetyPlane));
+        emit ISafetyPlane.AuthorizedGateStatusUpdated(address(secondGate), true);
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), true);
+        assertTrue(safetyPlane.authorizedGates(address(secondGate)));
+
+        safetyPlane.setWindowConfig(60, 2);
+        safetyPlane.setModelWindowBudget(modelV1Id, 2);
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+
+        // gate + secondGate consomem o mesmo orçamento (1 + 1 = 2).
+        AgiN1GateFacade.Proposal memory p1 = _baseProposal(keccak256("m6-multi-gate-1"));
+        AgiN1GateFacade.FacadeDecision memory d1 = gate.evaluateProposalWithCompliance(p1, ctx, _signProposal(p1, ctx));
+        assertTrue(d1.approved);
+
+        AgiN1GateFacade.Proposal memory p2 = _baseProposal(keccak256("m6-multi-gate-2"));
+        bytes32 p2Digest = secondGate.computeSigningDigest(p2, ctx);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, p2Digest);
+        AgiN1GateFacade.FacadeDecision memory d2 =
+            secondGate.evaluateProposalWithCompliance(p2, ctx, abi.encodePacked(r2, s2, v2));
+        assertTrue(d2.approved);
+
+        // Excesso na janela é bloqueado com REJECTED_RATE_LIMIT.
+        AgiN1GateFacade.Proposal memory p3 = _baseProposal(keccak256("m6-multi-gate-3"));
+        AgiN1GateFacade.FacadeDecision memory d3 = gate.evaluateProposalWithCompliance(p3, ctx, _signProposal(p3, ctx));
+        assertFalse(d3.approved);
+        assertEq(d3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+
+        // Próxima janela: revogar secondGate faz apenas secondGate falhar fechado com REJECTED_INDETERMINATE.
+        vm.warp(block.timestamp + 60);
+        vm.expectEmit(true, false, false, true, address(safetyPlane));
+        emit ISafetyPlane.AuthorizedGateStatusUpdated(address(secondGate), false);
+        safetyPlane.setAuthorizedGateStatus(address(secondGate), false);
+        assertFalse(safetyPlane.authorizedGates(address(secondGate)));
+
+        AgiN1GateFacade.Proposal memory p4 = _baseProposal(keccak256("m6-multi-gate-revoked"));
+        bytes32 p4Digest = secondGate.computeSigningDigest(p4, ctx);
+        (uint8 v4, bytes32 r4, bytes32 s4) = vm.sign(SIGNER_PK, p4Digest);
+        AgiN1GateFacade.FacadeDecision memory d4 =
+            secondGate.evaluateProposalWithCompliance(p4, ctx, abi.encodePacked(r4, s4, v4));
+        assertFalse(d4.approved);
+        assertEq(d4.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+
+        AgiN1GateFacade.Proposal memory p5 = _baseProposal(keccak256("m6-multi-gate-primary-continues"));
+        AgiN1GateFacade.FacadeDecision memory d5 = gate.evaluateProposalWithCompliance(p5, ctx, _signProposal(p5, ctx));
+        assertTrue(d5.approved);
+        assertEq(d5.reasonCode, ReasonCodes.APPROVED);
     }
 }
