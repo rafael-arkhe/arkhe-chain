@@ -76,6 +76,9 @@ jobs:
             cognition/arkhe-runtime/arkhe_runtime/gate.py
             cognition/arkhe-runtime/arkhe_runtime/perception.py
             python/arkhe-attestation/**
+            pyproject.toml
+            uv.lock
+            .github/actions/setup-arkhe-native/**
             .github/workflows/humanoid-conformance-gate.yml
 
   build-arkhe-native-wheel:
