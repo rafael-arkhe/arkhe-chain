@@ -1339,8 +1339,11 @@ async fn commit_proposed_work_inner(
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    Extension(_auth): Extension<AuthenticatedActor>,
+    Extension(auth): Extension<AuthenticatedActor>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    auth.require_scope(crate::http_auth::RUNTIME_SCOPE_ACAL_READ, locale)?;
     let snapshot = s.acal_snapshot();
     Ok(Json(json!(snapshot)))
 }
@@ -3707,6 +3710,7 @@ mod probe_tests {
             arkhe_runtime_client::sign_delegated_runtime_token(&write_only_evidence_claims, &key)
                 .unwrap();
         let evidence_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -3729,6 +3733,64 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(evidence_resp.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(evidence_body["code"], "INSUFFICIENT_SCOPE");
+
+        // GET /v1/acal/snapshot exige escopo explícito `acal:read` (rejeita `evidence:read`).
+        let acal_denied_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            jti: "jti-acal-denied".into(),
+            ..write_only_evidence_claims.clone()
+        };
+        let acal_denied_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&acal_denied_claims, &key).unwrap();
+        let acal_denied_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/acal/snapshot")
+                    .header("authorization", format!("Bearer {acal_denied_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            acal_denied_resp.status(),
+            StatusCode::FORBIDDEN,
+            "token evidence:read deve ser bloqueado em GET /v1/acal/snapshot"
+        );
+        let acal_denied_body: Value =
+            serde_json::from_slice(&to_bytes(acal_denied_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(acal_denied_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(
+            acal_denied_body["required_scope"],
+            crate::http_auth::RUNTIME_SCOPE_ACAL_READ
+        );
+
+        let acal_allowed_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: crate::http_auth::RUNTIME_SCOPE_ACAL_READ.into(),
+            jti: "jti-acal-allowed".into(),
+            ..write_only_evidence_claims
+        };
+        let acal_allowed_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&acal_allowed_claims, &key).unwrap();
+        let acal_allowed_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/acal/snapshot")
+                    .header("authorization", format!("Bearer {acal_allowed_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            acal_allowed_resp.status(),
+            StatusCode::OK,
+            "token acal:read deve acessar GET /v1/acal/snapshot"
+        );
     }
 
     #[tokio::test]

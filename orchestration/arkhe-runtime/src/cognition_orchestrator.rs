@@ -9,7 +9,10 @@
 
 use crate::{
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
+    http_auth::{
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        RUNTIME_SCOPE_COGNITION_EXECUTE,
+    },
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -36,7 +39,7 @@ use arkhe_rag::{
 };
 use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
 use axum::{
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -1084,13 +1087,29 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
     }
 }
 
+fn require_matching_actor(
+    auth: &AuthenticatedActor,
+    claimed_actor: &str,
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    if claimed_actor != auth.actor {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        ));
+    }
+    Ok(())
+}
+
 async fn require_cognition_auth(
     State(ep): State<Arc<CognitiveEndpoint>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    authenticate_delegated_bearer(
+    let actor = authenticate_delegated_bearer(
         request.headers(),
         DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1101,15 +1120,21 @@ async fn require_cognition_auth(
         },
         locale,
     )?;
+    request.extensions_mut().insert(actor);
     Ok(next.run(request).await)
 }
 
 async fn simulate_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(RUNTIME_SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        require_matching_actor(&auth, &intent.requested_by, locale)?;
+    }
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1120,10 +1145,13 @@ async fn simulate_handler(
 
 async fn plan_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(RUNTIME_SCOPE_COGNITION_EXECUTE, locale)?;
+    require_matching_actor(&auth, &req.intent.requested_by, locale)?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1134,10 +1162,15 @@ async fn plan_handler(
 
 async fn shadow_rsi_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(RUNTIME_SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        require_matching_actor(&auth, &intent.requested_by, locale)?;
+    }
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1148,10 +1181,16 @@ async fn shadow_rsi_handler(
 
 async fn rag_ground_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(RUNTIME_SCOPE_COGNITION_EXECUTE, locale)?;
+    require_matching_actor(&auth, &req.tenant, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        require_matching_actor(&auth, &intent.requested_by, locale)?;
+    }
     let resp = ep
         .engine
         .ground_rag(req)
@@ -1187,4 +1226,190 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
         require_cognition_auth,
     ))
     .with_state(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arkhe_core::work::{RequestIdentity, WorkIntentType};
+    use arkhe_governance::PolicyVerdict;
+    use arkhe_runtime_client::{
+        sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_SCOPE_EVIDENCE_READ,
+        RUNTIME_TOKEN_AUDIENCE,
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt;
+
+    struct AllowAllResolver;
+    impl PolicyResolver for AllowAllResolver {
+        fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+            PolicyVerdict::Allow
+        }
+    }
+
+    #[tokio::test]
+    async fn cognition_ground_rejects_mismatched_actor_tenant() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::new(
+            ContainmentGate::new(AllowAllResolver),
+            store,
+        ));
+        let delegation_key = b"cognition-actor-binding-key-32byte".to_vec();
+        let app = router(Arc::new(
+            CognitiveEndpoint::new(orchestrator, "static-dev-unused")
+                .with_delegated_auth(Some(delegation_key.clone()), false),
+        ));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let make_token = |tenant_id: &str, scope: &str, jti: &str| {
+            sign_delegated_runtime_token(
+                &DelegatedRuntimeTokenClaims {
+                    tenant_id: tenant_id.into(),
+                    iss: "arkhe-control-plane".into(),
+                    aud: RUNTIME_TOKEN_AUDIENCE.into(),
+                    scope: scope.into(),
+                    iat: now - 5,
+                    exp: now + 120,
+                    jti: jti.into(),
+                },
+                &delegation_key,
+            )
+            .unwrap()
+        };
+
+        let rag_payload = |tenant: &str| {
+            serde_json::to_vec(&RagGroundRequest {
+                tenant: tenant.into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate exige evidências admitidas".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-1".into(),
+                    tenant: tenant.into(),
+                    text: "Containment gate exige evidências admitidas".into(),
+                }],
+                top_k: Some(1),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap()
+        };
+
+        // 1. Token delegado com escopo `evidence:read` deve ser bloqueado com 403 INSUFFICIENT_SCOPE.
+        let read_only_token = make_token("tenant-alpha", RUNTIME_SCOPE_EVIDENCE_READ, "jti-cog-1");
+        let scope_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_resp.status(), StatusCode::FORBIDDEN);
+        let scope_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(scope_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(scope_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(
+            scope_body["required_scope"],
+            RUNTIME_SCOPE_COGNITION_EXECUTE
+        );
+
+        // 2. Token delegado `cognition:execute` de `tenant-alpha` tentando operar em `tenant-beta` -> 403 ACTOR_MISMATCH.
+        let exec_token = make_token("tenant-alpha", RUNTIME_SCOPE_COGNITION_EXECUTE, "jti-cog-2");
+        let mismatch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-beta")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let mismatch_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(mismatch_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 3. Mesmo token tentando `/v1/cognition/plan` com `intent.requested_by` divergente -> 403 ACTOR_MISMATCH.
+        let plan_mismatch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/plan")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(
+                        serde_json::to_vec(&ConstrainedPlanRequest {
+                            intent: WorkIntent {
+                                requested_by: "tenant-beta".into(),
+                                intent_type: WorkIntentType::DraftDocument,
+                                target: Digest32([0x11; 32]),
+                                parameters_digest: Digest32([0x22; 32]),
+                                context: vec![],
+                                context_refs: vec![],
+                                request_identity: RequestIdentity::new(b"plan-mismatch"),
+                                claimed_created_at: now,
+                            },
+                            task: Some(PlanningTask {
+                                task_id: "dag-1".into(),
+                                nodes: vec!["step-1".into()],
+                                dependencies: vec![],
+                                protected_nodes: BTreeSet::new(),
+                            }),
+                            candidate_plan_json: None,
+                            candidate_evidence_ref: None,
+                            initial_facts: vec![],
+                            evidence_refs: vec![],
+                            policy: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let plan_mismatch_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(plan_mismatch_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 4. Token delegado `cognition:execute` com `tenant` coincidente com `auth.actor` -> 200 OK.
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+    }
 }
