@@ -16,8 +16,9 @@ use arkhe_kernel::authorized_action_executor::{
     journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token, ActionProposal,
     ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
     Ed25519AuthorizationStore, EtherCatMailboxDispatcher, ExecutionDecision, McuSafetyPlaneClient,
-    MmapNonceJournal, SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
-    SafetyRejection, WatchdogStage, MMAP_JOURNAL_LOCKED_ERROR, REJECTED_AUTHORITY_VIOLATION,
+    MmapNonceJournal, SafeActuatorCommand, SafetyCommand, SafetyDecision, SafetyLimits,
+    SafetyPlaneClient, SafetyRejection, WatchdogStage, MMAP_JOURNAL_LOCKED_ERROR,
+    REJECTED_AUTHORITY_VIOLATION,
 };
 use ed25519_dalek::SigningKey;
 use std::path::PathBuf;
@@ -759,5 +760,136 @@ fn ethercat_aae_journal_expansion_replays_nonces_after_restart() {
         }
     }
 
+    cleanup_db(&db_path);
+}
+
+#[test]
+fn ethercat_aae_7_mismatched_joint_index_and_actuator_id_blocked_fail_closed() {
+    let db_path = temp_db_path("aae7-mismatch");
+    let key = signing_key(0x77);
+    let mut master = EtherCatMaster::new(InMemoryRedundantRing::new());
+    let dispatcher = EtherCatMailboxDispatcher::new(master.mailbox());
+
+    let high_limit_joint = JointId::LeftHipPitch;
+    let low_limit_joint = JointId::RightAnkleRoll;
+
+    let mut per_joint_limits = [SafetyLimits::new(15.0, 4.0, -0.04, 0.18); 33];
+    per_joint_limits[high_limit_joint.index()] = SafetyLimits::new(80.0, 6.0, -0.5, 0.5);
+    per_joint_limits[low_limit_joint.index()] = SafetyLimits::new(5.0, 1.5, -0.04, 0.10);
+
+    let mcu_client = McuSafetyPlaneClient::new_loopback_per_joint(per_joint_limits);
+    mcu_client.transport().physical_key_reset_estop();
+
+    let executor = AuthorizedActionExecutor::open_halted(
+        &db_path,
+        mcu_client,
+        Ed25519AuthorizationStore::from_signing_key(&key),
+        dispatcher,
+    )
+    .unwrap();
+    executor
+        .disengage_kill_switch(
+            &operator(),
+            "habilitando regressão CG-3 de correspondência joint_index/actuator_id",
+            1_000,
+        )
+        .unwrap();
+
+    let state_hash = digest(77);
+    let mismatched_proposal = ActionProposal {
+        actuator_id: low_limit_joint.name().to_owned(),
+        joint_index: high_limit_joint.index() as u8,
+        proposal_hash: digest(78),
+        nonce: digest_u64(77_001),
+        context_id: digest(99),
+        requested_torque_nm: 30.0,
+        requested_velocity_radps: 1.0,
+        requested_position_rad: 0.05,
+        payload: Vec::new(),
+    };
+    let token = sign_authorization_token(
+        &key,
+        mismatched_proposal.proposal_hash,
+        state_hash,
+        mismatched_proposal.nonce,
+        mismatched_proposal.context_id,
+        100_000,
+    );
+
+    let decision = executor.execute(&mismatched_proposal, &token, state_hash, 2_000);
+    assert!(
+        matches!(
+            decision.blocked_code(),
+            Some(BlockedCode::BlockedSafetyViolation | BlockedCode::BlockedDispatchFailed)
+        ),
+        "divergência entre joint_index={} e actuator_id='{}' deve falhar fechado, obtido: {decision:?}",
+        mismatched_proposal.joint_index,
+        mismatched_proposal.actuator_id
+    );
+
+    // Nenhum comando deve alcançar o mestre EtherCAT para nenhuma das duas juntas.
+    let report = master.run_pdo_cycle().unwrap();
+    assert_eq!(report.health, RingHealth::Healthy);
+    assert_eq!(report.reconciled_wkc, EXPECTED_RING_WKC);
+    assert_eq!(
+        master.target_commands()[low_limit_joint.index()].target_torque_nm,
+        0.0
+    );
+    assert_eq!(
+        master.target_commands()[high_limit_joint.index()].target_torque_nm,
+        0.0
+    );
+
+    // Defesa em profundidade: despacho direto com SafeActuatorCommand divergente ou índice inválido
+    // também deve falhar fechado sem alterar o quadro nem publicar na caixa postal.
+    let direct_dispatcher = EtherCatMailboxDispatcher::new(master.mailbox());
+    let mismatched_cmd = SafeActuatorCommand {
+        actuator_id: low_limit_joint.name().to_owned(),
+        joint_index: high_limit_joint.index() as u8,
+        proposal_hash: mismatched_proposal.proposal_hash,
+        nonce: mismatched_proposal.nonce,
+        context_id: mismatched_proposal.context_id,
+        requested_torque_nm: 30.0,
+        applied_torque_nm: 30.0,
+        requested_velocity_radps: 1.0,
+        applied_velocity_radps: 1.0,
+        requested_position_rad: 0.05,
+        applied_position_rad: 0.05,
+        clamped: false,
+        watchdog_stage: WatchdogStage::Nominal,
+        payload: Vec::new(),
+    };
+    assert!(
+        direct_dispatcher.dispatch(&mismatched_cmd).is_err(),
+        "EtherCatMailboxDispatcher::dispatch deve falhar fechado quando joint_index e actuator_id divergem"
+    );
+
+    let out_of_range_cmd = SafeActuatorCommand {
+        actuator_id: JointId::TorsoYaw.name().to_owned(),
+        joint_index: 33,
+        ..mismatched_cmd
+    };
+    assert!(
+        direct_dispatcher.dispatch(&out_of_range_cmd).is_err(),
+        "EtherCatMailboxDispatcher::dispatch deve falhar fechado quando joint_index >= 33"
+    );
+
+    let report_after_direct = master.run_pdo_cycle().unwrap();
+    assert_eq!(report_after_direct.health, RingHealth::Healthy);
+    assert_eq!(
+        master.target_commands()[low_limit_joint.index()].target_torque_nm,
+        0.0
+    );
+    assert_eq!(
+        master.target_commands()[high_limit_joint.index()].target_torque_nm,
+        0.0
+    );
+    assert_eq!(
+        master.target_commands()[JointId::TorsoYaw.index()].target_torque_nm,
+        0.0
+    );
+
+    executor.shutdown().unwrap();
+    drop(executor);
     cleanup_db(&db_path);
 }

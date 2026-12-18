@@ -276,6 +276,29 @@ pub fn read_peer_credentials(
     })
 }
 
+/// Extrai credenciais autenticadas via `SO_PEERCRED` de um [`std::os::unix::net::UnixStream`]
+/// síncrono, sem exigir um runtime Tokio ativo.
+#[cfg(unix)]
+pub fn read_std_peer_credentials(
+    stream: &std::os::unix::net::UnixStream,
+) -> Result<PeerCredentials, TransportError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let cred = rustix::net::sockopt::socket_peercred(stream)
+            .map_err(|e| TransportError::PeerCredUnavailable(e.to_string()))?;
+        Ok(PeerCredentials {
+            uid: cred.uid.as_raw(),
+            gid: cred.gid.as_raw(),
+            pid: Some(cred.pid.as_raw_nonzero().get()),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = stream;
+        Err(TransportError::UnsupportedPlatform)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +387,13 @@ mod tests {
         assert!(creds.pid.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_std_peer_credentials_succeeds_without_tokio_runtime() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let creds = read_std_peer_credentials(&a).unwrap();
+        assert_eq!(creds.pid, Some(std::process::id() as i32));
     }
 }
