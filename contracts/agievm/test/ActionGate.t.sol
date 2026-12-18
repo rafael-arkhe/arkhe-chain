@@ -19,6 +19,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
+import {MockPhase0OpenACVerifier} from "./mocks/MockPhase0OpenACVerifier.sol";
 import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
@@ -55,6 +56,37 @@ contract RevertingOpenACVerifier is IOpenACVerifier {
 
     function isProductionVerifier() external pure override returns (bool) {
         return true;
+    }
+}
+
+contract RevertingProductionCheckOpenACVerifier is IOpenACVerifier {
+    function verifyIdentity(IdentityProof calldata, bytes32, bytes32) external pure override returns (bool, bytes32) {
+        return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+    }
+
+    function verifyAndConsumeIdentity(IdentityProof calldata, bytes32, bytes32)
+        external
+        pure
+        override
+        returns (bool, bytes32)
+    {
+        return (false, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+    }
+
+    function isNullifierConsumed(address, bytes32, bytes32) external pure override returns (bool) {
+        return false;
+    }
+
+    function currentRoot() external pure override returns (bytes32) {
+        return bytes32(0);
+    }
+
+    function isKnownRoot(bytes32) external pure override returns (bool) {
+        return false;
+    }
+
+    function isProductionVerifier() external pure override returns (bool) {
+        revert("PRODUCTION_CHECK_FAILED");
     }
 }
 
@@ -1574,5 +1606,87 @@ contract ActionGateTest is Test {
         assertFalse(res.approved, "ActionGate deve bloquear proposta em HOLD");
         assertEq(res.reasonCode, ReasonCodes.SAFETY_HOLD, "ActionGate deve propagar ReasonCodes.SAFETY_HOLD");
         assertEq(gate.lastNonce(signerKey), 0, "HOLD nao deve consumir nonce antes da verificacao");
+    }
+
+    /// @notice Seam test (Commit 2): observador externo que reconstrói apenas entradas públicas
+    ///         de `CredentialLeafRegistered` (compromisso Fase 0 sem segredo ZK nem TEE) é rejeitado
+    ///         em G0 antes de `ISafetyPlane.evaluateAction` e `IChatModel.chat`.
+    function test_openac_g0_rejects_public_commitment_forgery_without_zk_and_tee() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        bytes32 issuerId = keccak256("issuer.arkhe.forgery.v1");
+        bytes32 leaf0 = keccak256("cred.public.0");
+        bytes32 leaf1 = keccak256("cred.public.1");
+
+        leanImt.setIssuer(issuerId, true);
+        leanImt.registerCredentialLeaf(issuerId, leaf0);
+        (, bytes32 publicRoot) = leanImt.registerCredentialLeaf(issuerId, leaf1);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        (ActionGate.ActionRequestV2 memory req, bytes32 actionHash) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        // Observador externo reconstrói irmãos Merkle e compromisso público Fase 0 sem nenhum segredo.
+        bytes32[] memory publicSiblings = new bytes32[](1);
+        publicSiblings[0] = leanImt.computeLeafHash(issuerId, leaf1);
+        bytes32 forgedNullifier = keccak256("forged-nullifier-from-public-logs");
+        bytes32 forgedCommitment = keccak256(
+            abi.encode(
+                keccak256("ARKHE_OPENAC_G0_PHASE0_PROOF_V1"),
+                block.chainid,
+                address(leanImt),
+                forgedNullifier,
+                POLICY_ID,
+                actionHash,
+                issuerId,
+                leaf0,
+                publicRoot,
+                nowTs,
+                nowTs + 600
+            )
+        );
+        IOpenACVerifier.IdentityProof memory forgedProof = IOpenACVerifier.IdentityProof({
+            nullifier: forgedNullifier,
+            policyId: POLICY_ID,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: publicRoot,
+            leafIndex: 0,
+            merkleSiblings: publicSiblings,
+            issuedAt: nowTs,
+            expiresAt: nowTs + 600,
+            proof: abi.encode(forgedCommitment)
+        });
+
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        ActionGate.GateResult memory res = gate.executeRequestV2WithIdentity(req, forgedProof);
+        assertFalse(res.approved, "compromisso publico Fase 0 sem ZK/TEE nao pode aprovar G0");
+        assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
+        assertFalse(leanImt.isNullifierConsumed(address(gate), POLICY_ID, forgedNullifier));
+    }
+
+    /// @notice Seam test (Commit 2): `ActionGate.setOpenACVerifier` reverte em modo fail-closed
+    ///         quando recebe mock Fase 0 (`isProductionVerifier() == false`), EOA sem bytecode ou
+    ///         contrato cuja consulta `isProductionVerifier()` reverte.
+    function test_set_openac_verifier_reverts_for_non_production_or_mock_verifier() public {
+        bytes4 expectedSelector = bytes4(keccak256("NonProductionOpenACVerifier()"));
+
+        MockPhase0OpenACVerifier mockPhase0 = new MockPhase0OpenACVerifier(3600);
+        vm.expectRevert(expectedSelector);
+        gate.setOpenACVerifier(mockPhase0);
+
+        vm.expectRevert(expectedSelector);
+        gate.setOpenACVerifier(IOpenACVerifier(address(0xBEEF)));
+
+        RevertingProductionCheckOpenACVerifier revertingCheck = new RevertingProductionCheckOpenACVerifier();
+        vm.expectRevert(expectedSelector);
+        gate.setOpenACVerifier(revertingCheck);
     }
 }
