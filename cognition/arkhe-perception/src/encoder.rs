@@ -167,6 +167,7 @@ impl FeatureEncoder for StatisticalFeatureEncoder {
                 "baseline statistical feature encoder; semantic perception not demonstrated".into(),
             ),
             execution_id: format!("perception-feat:{}", representation_digest.to_hex()),
+            formal_invariant_proof: None,
         };
 
         Ok((features, record))

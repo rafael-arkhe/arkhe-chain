@@ -700,7 +700,11 @@ impl EtherCatDaemonHandle {
         }
         let governance_vk = VerifyingKey::from_bytes(&config.verifying_key)
             .map_err(|_| DaemonError::InvalidVerifyingKey)?;
-        let master = EtherCatMaster::with_transport_metadata(ring, HARDWARE_TRANSPORT_KIND, true);
+        let master = EtherCatMaster::with_transport_metadata(
+            ring,
+            EtherCatMaster::<EtherCrabDualRing>::HARDWARE_TRANSPORT_KIND,
+            true,
+        );
         Self::spawn_with_master(config, master, governance_vk)
     }
 
@@ -759,7 +763,9 @@ impl EtherCatDaemonHandle {
         let rt_telemetry = Arc::clone(&telemetry);
         let rt_tid_slot = Arc::clone(&rt_os_tid);
         let verifying_key = config.verifying_key;
-        let cycle_period_ns = config.cycle_period_us.max(50).saturating_mul(1_000);
+        let cycle_period_us = config.cycle_period_us.max(50);
+        let cycle_period_ns = cycle_period_us.saturating_mul(1_000);
+        let cycle_period = Duration::from_micros(cycle_period_us);
         let realtime = config.realtime;
 
         let (upper_ready_tx, upper_ready_rx) = mpsc::sync_channel::<Result<(), DaemonError>>(1);
@@ -797,10 +803,7 @@ impl EtherCatDaemonHandle {
                     }
                 }
                 let _ = lower_ready_tx.send(Ok(()));
-                run_rt_lower_companion_loop(
-                    rt_lower_shutdown,
-                    Duration::from_nanos(cycle_period_ns),
-                );
+                run_rt_lower_companion_loop(rt_lower_shutdown, cycle_period);
             }) {
             Ok(handle) => handle,
             Err(err) => {

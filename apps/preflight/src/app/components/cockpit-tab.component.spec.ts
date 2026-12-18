@@ -440,4 +440,80 @@ describe('CockpitTabComponent', () => {
       ),
     ).toBeNull();
   });
+
+  it('hides demo artist and hardcoded 44.1kHz on local audio uploads', () => {
+    const fixture = TestBed.createComponent(CockpitTabComponent);
+    fixture.componentRef.setInput('verificationReport', sampleReport);
+    fixture.componentRef.setInput('scenarios', scenarios);
+    fixture.componentRef.setInput('selectedScenarioId', scenarios[0].id);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.componentRef.setInput('totalChecksCount', 15);
+    fixture.componentRef.setInput('passCount', 15);
+    fixture.componentRef.setInput('failCount', 0);
+    fixture.componentRef.setInput('warnCount', 0);
+    fixture.componentRef.setInput('currentLedger', scenarios[0].ledger);
+    fixture.componentRef.setInput('deckA', {
+      target: 'A',
+      source: 'local',
+      isLocalUpload: true,
+      isTampered: false,
+      title: 'gravacao_estudio.mp3',
+      fileName: 'gravacao_estudio.mp3',
+      mimeType: 'audio/mpeg',
+      formatLabel: 'MP3',
+      subtitleLabel: 'Origem do Arquivo',
+      subtitle: 'Upload local · MP3',
+      sizeKb: '320.5',
+      sampleRateHz: 48000,
+      sampleRateLabel: '48.000 Hz · Estéreo',
+      compactFormatLabel: '48 kHz · MP3',
+      durationSec: 5.2,
+      durationLabel: '0s - 5.2s',
+      channelCount: 2,
+      waveformLabel: 'Forma de Onda Decodificada (0s - 5.2s)',
+      waveformPoints: [],
+      computedSha: '11223344',
+      declaredSha: scenarios[0].ledger.target_a.sha256,
+    });
+    fixture.componentRef.setInput('deckB', {
+      target: 'B',
+      source: 'local',
+      isLocalUpload: true,
+      isTampered: false,
+      title: 'remix_final.m4a',
+      fileName: 'remix_final.m4a',
+      mimeType: 'audio/mp4',
+      formatLabel: 'M4A',
+      subtitleLabel: 'Origem do Arquivo',
+      subtitle: 'Upload local · M4A',
+      sizeKb: '410.0',
+      sampleRateHz: 96000,
+      sampleRateLabel: '96.000 Hz · Estéreo',
+      compactFormatLabel: '96 kHz · M4A',
+      durationSec: 7.1,
+      durationLabel: '0s - 7.1s',
+      channelCount: 2,
+      waveformLabel: 'Forma de Onda Decodificada (0s - 7.1s)',
+      waveformPoints: [],
+      computedSha: '55667788',
+      declaredSha: scenarios[0].ledger.target_b.sha256,
+    });
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const deckACard = el.querySelector('[data-testid="cockpit-deck-A-card"]')!;
+    const deckBCard = el.querySelector('[data-testid="cockpit-deck-B-card"]')!;
+
+    expect(deckACard.textContent).toContain('gravacao_estudio.mp3');
+    expect(deckACard.textContent).toContain('Upload local · MP3');
+    expect(deckACard.textContent).toContain('48 kHz · MP3');
+    expect(deckACard.textContent).not.toContain('44.1kHz');
+    expect(deckACard.textContent).not.toContain(scenarios[0].ledger.target_a.artist);
+
+    expect(deckBCard.textContent).toContain('remix_final.m4a');
+    expect(deckBCard.textContent).toContain('Upload local · M4A');
+    expect(deckBCard.textContent).toContain('96 kHz · M4A');
+    expect(deckBCard.textContent).not.toContain('44.1kHz');
+    expect(deckBCard.textContent).not.toContain(scenarios[0].ledger.target_b.artist);
+  });
 });

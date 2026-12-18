@@ -42,21 +42,24 @@ pub use arkhe_gate::{
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
-    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_key,
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+    compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
+    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
+    x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
+    ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt, JointActuationCommand,
+    McuCommandError, McuEstablishedSession, McuSessionKeys, ProceedToken,
+    DOF_COUNT as MCU_DOF_COUNT,
 };
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use sha2::{Digest as Sha2Digest, Sha512};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -293,12 +296,13 @@ pub trait McuTransport: Send + Sync {
         now_ns: i64,
     ) -> Result<WatchdogStage, McuTransportError>;
     fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError>;
-    /// Estabelece sessão autenticada ancorada em Ed25519 para laços de 1 kHz (`Ok(None)` usa fallback completo).
+    /// Estabelece sessão autenticada via X25519 + Ed25519 para laços de 1 kHz (`Ok(None)` usa fallback completo).
     fn establish_session(
         &self,
         _frame: &CanFdIntentFrame,
+        _client_eph_pk: [u8; 32],
         _now_ns: i64,
-    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+    ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         Ok(None)
     }
     /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
@@ -578,23 +582,24 @@ impl McuTransport for LoopbackMcuTransport {
     fn establish_session(
         &self,
         frame: &CanFdIntentFrame,
+        client_eph_pk: [u8; 32],
         now_ns: i64,
-    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+    ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         self.check_link()?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
         self.sync_clock_locked(&mut guard, now_ns);
-        let (session_id, mut receipt) = guard
+        let mut established = guard
             .mcu
-            .establish_authenticated_session(frame)
+            .establish_authenticated_session(frame, client_eph_pk)
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
-            receipt.mcu_signature[0] ^= 0xFF;
+            established.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok(Some((session_id, receipt)))
+        Ok(Some(established))
     }
 
     fn execute_fast_actuation_cycle(
@@ -660,7 +665,21 @@ impl McuTransport for LoopbackMcuTransport {
 #[derive(Debug, Clone, Copy)]
 struct ClientAuthSession {
     session_id: u64,
-    session_key: [u8; 32],
+    keys: McuSessionKeys,
+    expires_at_ms: u64,
+    established_uptime_ms: u64,
+    established_now_ns: i64,
+}
+
+impl ClientAuthSession {
+    fn estimated_uptime_ms(&self, now_ns: i64) -> u64 {
+        let delta_ms = now_ns.saturating_sub(self.established_now_ns).max(0) as u64 / 1_000_000;
+        self.established_uptime_ms.saturating_add(delta_ms)
+    }
+
+    fn is_expired_at(&self, now_ns: i64) -> bool {
+        self.estimated_uptime_ms(now_ns) >= self.expires_at_ms
+    }
 }
 
 /// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
@@ -734,14 +753,33 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         }
     }
 
+    fn generate_ephemeral_secret(&self, seq: u64, uptime_ms: u64, now_ns: i64) -> [u8; 32] {
+        let mut os_entropy = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut urandom) = File::open("/dev/urandom") {
+                let _ = urandom.read_exact(&mut os_entropy);
+            }
+        }
+        let mut hasher = blake3::Hasher::new_keyed(&self.governance_signing_key.to_bytes());
+        hasher.update(b"AKG:MCU:CLIENT:EPH:v2\0");
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&uptime_ms.to_le_bytes());
+        hasher.update(&now_ns.to_le_bytes());
+        hasher.update(&os_entropy);
+        *hasher.finalize().as_bytes()
+    }
+
     fn ensure_authenticated_session(
         &self,
-        intent_digest: [u8; 32],
         now_ns: i64,
     ) -> Result<Option<ClientAuthSession>, (BlockedCode, String)> {
         if let Ok(guard) = self.session.read() {
             if let Some(active) = *guard {
-                return Ok(Some(active));
+                if !active.is_expired_at(now_ns) {
+                    return Ok(Some(active));
+                }
             }
         }
         let mut write_guard = self.session.write().map_err(|_| {
@@ -751,40 +789,82 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             )
         })?;
         if let Some(active) = *write_guard {
-            return Ok(Some(active));
+            if !active.is_expired_at(now_ns) {
+                return Ok(Some(active));
+            }
+            *write_guard = None;
         }
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let uptime_ms = self
             .transport
             .uptime_ms()
             .map_err(Self::map_transport_err)?;
-        let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
+        let client_eph_sk = self.generate_ephemeral_secret(seq, uptime_ms, now_ns);
+        let client_eph_pk = x25519_public_key_from_secret(&client_eph_sk);
+        let handshake_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        let token = self.get_or_sign_proceed_token(handshake_digest, seq, uptime_ms);
         let frame = CanFdIntentFrame {
             kind: CanFdCommandKind::Actuate33Dof,
             sequence: seq,
-            intent_digest,
+            intent_digest: handshake_digest,
             proceed_token: Some(token),
         };
-        let Some((session_id, receipt)) = self
+        let Some(established) = self
             .transport
-            .establish_session(&frame, now_ns)
+            .establish_session(&frame, client_eph_pk, now_ns)
             .map_err(Self::map_transport_err)?
         else {
             return Ok(None);
         };
-        verify_mcu_receipt(&receipt, &self.mcu_verifying_key, &intent_digest)?;
-        let session_key = derive_mcu_session_key(
+        if established.receipt.cycle_seq != established.session_id
+            || established.receipt.mcu_uptime_ms >= established.expires_at_ms
+        {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "metadados de sessão ou TTL do EtherCatMailboxReceipt da MCU inválidos".into(),
+            ));
+        }
+        let expected_receipt_digest = compute_mcu_session_receipt_digest(
+            established.session_id,
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.expires_at_ms,
+        );
+        verify_mcu_receipt(
+            &established.receipt,
+            &self.mcu_verifying_key,
+            &expected_receipt_digest,
+        )?;
+        let Some(shared_secret) = x25519_shared_secret(&client_eph_sk, &established.mcu_eph_pk)
+        else {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "segredo compartilhado X25519 inválido (ponto de ordem baixa)".into(),
+            ));
+        };
+        let Some(keys) = derive_mcu_session_keys(
+            &shared_secret,
             &self.governance_signing_key.verifying_key(),
             &self.mcu_verifying_key,
-            intent_digest,
-            session_id,
-        );
-        let established = ClientAuthSession {
-            session_id,
-            session_key,
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.session_id,
+            established.expires_at_ms,
+        ) else {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "falha ao derivar chaves direcionais da sessão MCU".into(),
+            ));
         };
-        *write_guard = Some(established);
-        Ok(Some(established))
+        let active = ClientAuthSession {
+            session_id: established.session_id,
+            keys,
+            expires_at_ms: established.expires_at_ms,
+            established_uptime_ms: established.receipt.mcu_uptime_ms,
+            established_now_ns: now_ns,
+        };
+        *write_guard = Some(active);
+        Ok(Some(active))
     }
 
     fn invalidate_session(&self) {
@@ -1031,17 +1111,18 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     "lock de despacho CAN FD do cliente MCU envenenado".into(),
                 )
             })?;
-            let mut session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+            let mut session_opt = self.ensure_authenticated_session(now_ns)?;
             let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
                 None;
 
             if let Some(active) = session_opt {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let req_mac = compute_mcu_session_request_mac(
-                    &active.session_key,
+                    &active.keys.req_key,
                     active.session_id,
                     seq,
                     &intent_digest,
+                    &requested,
                 );
                 match self.transport.execute_fast_actuation_cycle(
                     active.session_id,
@@ -1057,16 +1138,17 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                         session_opt = None;
                     }
                     Err(McuTransportError::McuRejected(McuCommandError::InvalidProceedToken)) => {
-                        // A MCU pode ter invalidado a sessão após reset físico; refaz handshake Ed25519 uma vez.
+                        // A MCU pode ter invalidado ou expirado a sessão; refaz handshake X25519 + Ed25519 uma vez.
                         self.invalidate_session();
-                        session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+                        session_opt = self.ensure_authenticated_session(now_ns)?;
                         if let Some(renewed) = session_opt {
                             let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                             let retry_mac = compute_mcu_session_request_mac(
-                                &renewed.session_key,
+                                &renewed.keys.req_key,
                                 renewed.session_id,
                                 retry_seq,
                                 &intent_digest,
+                                &requested,
                             );
                             fast_result = self
                                 .transport
@@ -1114,7 +1196,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         if let Some(active) = used_session {
             verify_mcu_session_receipt(
                 &outcome.receipt,
-                &active.session_key,
+                &active.keys.rcpt_key,
                 active.session_id,
                 &intent_digest,
             )?;
@@ -1180,11 +1262,11 @@ fn verify_mcu_receipt(
 
 fn verify_mcu_session_receipt(
     receipt: &EtherCatMailboxReceipt,
-    session_key: &[u8; 32],
+    rcpt_key: &[u8; 32],
     session_id: u64,
     expected_intent_digest: &[u8; 32],
 ) -> Result<(), (BlockedCode, String)> {
-    let expected = compute_mcu_session_receipt_mac(session_key, session_id, receipt);
+    let expected = compute_mcu_session_receipt_mac(rcpt_key, session_id, receipt);
     let mut diff = 0u8;
     for i in 0..64 {
         diff |= expected[i] ^ receipt.mcu_signature[i];
@@ -1216,6 +1298,9 @@ const JOURNAL_ENTRY_MAGIC: &[u8; 4] = b"AAER";
 const JOURNAL_ENTRY_BYTES: usize = 160;
 /// Capacidade inicial pré-alocada de registros no arquivo binário.
 const DEFAULT_JOURNAL_CAPACITY_ENTRIES: u64 = 32_768;
+/// Mensagem determinística de erro quando o journal mmap já possui lock exclusivo ativo.
+pub const MMAP_JOURNAL_LOCKED_ERROR: &str =
+    "journal mmap já está bloqueado exclusivamente por outra instância";
 
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -1384,6 +1469,21 @@ fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Resul
     file.read_exact(buf)
 }
 
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let dir = File::open(parent)?;
+    dir.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 struct MmapJournalInner {
     file: File,
     capacity_entries: u64,
@@ -1405,6 +1505,16 @@ struct PendingJournalQueue {
     last_error: Option<String>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct MmapJournalSyncTelemetry {
+    creation_sync_all_barriers: AtomicU64,
+    parent_dir_syncs: AtomicU64,
+    expansion_sync_all_barriers: AtomicU64,
+    forced_sync_data_calls: AtomicU64,
+    steady_state_sync_data_calls: AtomicU64,
+}
+
 /// Journal binário append-only pré-alocado com CRC32C e group commit leader-follower
 /// (`fdatasync` síncrono pré-despacho preservando `AAE-2` e `AAE-3`).
 pub struct MmapNonceJournal {
@@ -1414,6 +1524,8 @@ pub struct MmapNonceJournal {
     batch_cv: Condvar,
     completed_ticket_atomic: AtomicU64,
     healthy: AtomicBool,
+    #[cfg(test)]
+    sync_telemetry: Arc<MmapJournalSyncTelemetry>,
 }
 
 impl MmapNonceJournal {
@@ -1439,6 +1551,22 @@ impl MmapNonceJournal {
             .open(&path)
             .map_err(|e| format!("falha ao abrir journal mmap em {}: {e}", path.display()))?;
 
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!("{MMAP_JOURNAL_LOCKED_ERROR}: {}", path.display()));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!(
+                    "falha ao adquirir lock exclusivo do journal mmap em {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+
+        #[cfg(test)]
+        let sync_telemetry = Arc::new(MmapJournalSyncTelemetry::default());
+
         let meta_len = file
             .metadata()
             .map_err(|e| format!("falha ao inspecionar metadados do journal mmap: {e}"))?
@@ -1449,11 +1577,27 @@ impl MmapNonceJournal {
                 (JOURNAL_HEADER_BYTES as u64) + capacity * (JOURNAL_ENTRY_BYTES as u64);
             file.set_len(total_bytes)
                 .map_err(|e| format!("falha ao pré-alocar journal mmap: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("falha no fsync de pré-alocação do journal mmap: {e}"))?;
+            #[cfg(test)]
+            sync_telemetry
+                .creation_sync_all_barriers
+                .fetch_add(1, Ordering::Relaxed);
             let header = encode_journal_header(capacity);
             write_exact_at(&file, &header, 0)
                 .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
-            file.sync_data()
-                .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("falha no fsync inicial do cabeçalho do journal mmap: {e}"))?;
+            #[cfg(test)]
+            sync_telemetry
+                .creation_sync_all_barriers
+                .fetch_add(1, Ordering::Relaxed);
+            sync_parent_dir(&path)
+                .map_err(|e| format!("falha no fsync do diretório pai do journal mmap: {e}"))?;
+            #[cfg(all(test, unix))]
+            sync_telemetry
+                .parent_dir_syncs
+                .fetch_add(1, Ordering::Relaxed);
             (capacity, 0u64, HashMap::new())
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
@@ -1505,7 +1649,14 @@ impl MmapNonceJournal {
             batch_cv: Condvar::new(),
             completed_ticket_atomic: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
+            #[cfg(test)]
+            sync_telemetry,
         })
+    }
+
+    #[cfg(test)]
+    fn sync_telemetry(&self) -> Arc<MmapJournalSyncTelemetry> {
+        Arc::clone(&self.sync_telemetry)
     }
 
     pub fn path(&self) -> &Path {
@@ -1538,11 +1689,27 @@ impl MmapNonceJournal {
                     self.healthy.store(false, Ordering::Release);
                     format!("falha ao expandir journal mmap: {e}")
                 })?;
+                guard.file.sync_all().map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha no fsync de expansão de tamanho do journal mmap: {e}")
+                })?;
+                #[cfg(test)]
+                self.sync_telemetry
+                    .expansion_sync_all_barriers
+                    .fetch_add(1, Ordering::Relaxed);
                 let header = encode_journal_header(new_cap);
                 write_exact_at(&guard.file, &header, 0).map_err(|e| {
                     self.healthy.store(false, Ordering::Release);
                     format!("falha ao atualizar cabeçalho do journal mmap: {e}")
                 })?;
+                guard.file.sync_all().map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha no fsync de cabeçalho após expansão do journal mmap: {e}")
+                })?;
+                #[cfg(test)]
+                self.sync_telemetry
+                    .expansion_sync_all_barriers
+                    .fetch_add(1, Ordering::Relaxed);
                 guard.capacity_entries = new_cap;
             }
 
@@ -1550,9 +1717,7 @@ impl MmapNonceJournal {
             let start_offset =
                 (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
-            guard
-                .write_buf
-                .reserve(batch.len() * JOURNAL_ENTRY_BYTES);
+            guard.write_buf.reserve(batch.len() * JOURNAL_ENTRY_BYTES);
             for (idx, item) in batch.iter().enumerate() {
                 let seq = start_seq + (idx as u64);
                 let encoded = encode_journal_entry(seq, &item.entry);
@@ -1570,6 +1735,17 @@ impl MmapNonceJournal {
                 self.healthy.store(false, Ordering::Release);
                 format!("falha no fdatasync em grupo do journal mmap: {e}")
             })?;
+            #[cfg(test)]
+            {
+                self.sync_telemetry
+                    .steady_state_sync_data_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                if force_sync {
+                    self.sync_telemetry
+                        .forced_sync_data_calls
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
 
         if !batch.is_empty() {
@@ -1733,7 +1909,7 @@ impl MmapNonceJournal {
 impl Drop for MmapNonceJournal {
     fn drop(&mut self) {
         if self.healthy.load(Ordering::Acquire) {
-            let _ = self.drain_pending(false);
+            let _ = self.drain_pending(true);
         }
     }
 }
@@ -3817,6 +3993,203 @@ mod contract_tests {
             corrupted.is_err(),
             "corrupção de 1 bit no journal binário deve falhar fechado por CRC32C"
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_nonce_journal_concurrent_open_fails_closed_until_dropped() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-lock-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        {
+            let _first = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            let second = MmapNonceJournal::open_with_capacity(&path, 64);
+            let err = match second {
+                Ok(_) => panic!("segunda abertura concorrente do journal mmap deve falhar fechado"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains(MMAP_JOURNAL_LOCKED_ERROR),
+                "erro inesperado ao tentar lock exclusivo concorrente: {err}"
+            );
+        }
+
+        // Após liberar o primeiro descritor via Drop, uma nova abertura deve ter sucesso.
+        let reopened = MmapNonceJournal::open_with_capacity(&path, 64)
+            .expect("abertura após liberação do lock exclusivo deve ter sucesso");
+        assert!(reopened.replay_entries().unwrap().is_empty());
+        drop(reopened);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_nonce_journal_expansion_sync_barriers_and_torn_recovery() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-expand-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let total_entries = 70u64;
+        {
+            let journal = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            let telemetry = journal.sync_telemetry();
+
+            assert_eq!(
+                telemetry.creation_sync_all_barriers.load(Ordering::Acquire),
+                2,
+                "criação inicial deve executar duas barreiras sync_all (pré-alocação e cabeçalho)"
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                telemetry.parent_dir_syncs.load(Ordering::Acquire),
+                1,
+                "criação inicial em Unix deve sincronizar o diretório pai"
+            );
+
+            // Escreve 64 registros dentro da capacidade inicial: não deve disparar expansão.
+            for i in 0..64u64 {
+                let entry = DurableNonceEntry {
+                    nonce: Digest32::blake3(b"EXP-NONCE\0", &i.to_le_bytes()),
+                    proposal_hash: Digest32::blake3(b"EXP-PROP\0", &i.to_le_bytes()),
+                    state_hash: Digest32::blake3(b"EXP-STATE\0", &i.to_le_bytes()),
+                    context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
+                    consumed_at_ns: (i as i64) + 1,
+                    state: NonceRecordState::Uncertain,
+                };
+                journal.reserve_uncertain(&entry).unwrap();
+            }
+            assert_eq!(
+                telemetry
+                    .expansion_sync_all_barriers
+                    .load(Ordering::Acquire),
+                0,
+                "caminho quente sem expansão não deve executar sync_all de expansão"
+            );
+            assert!(
+                telemetry
+                    .steady_state_sync_data_calls
+                    .load(Ordering::Acquire)
+                    >= 64,
+                "reserve_uncertain em regime permanente deve manter fdatasync/sync_data"
+            );
+
+            // Escreve além da capacidade inicial (64), forçando expansão + barreiras sync_all.
+            for i in 64..total_entries {
+                let entry = DurableNonceEntry {
+                    nonce: Digest32::blake3(b"EXP-NONCE\0", &i.to_le_bytes()),
+                    proposal_hash: Digest32::blake3(b"EXP-PROP\0", &i.to_le_bytes()),
+                    state_hash: Digest32::blake3(b"EXP-STATE\0", &i.to_le_bytes()),
+                    context_id: Digest32::blake3(b"EXP-CTX\0", &i.to_le_bytes()),
+                    consumed_at_ns: (i as i64) + 1,
+                    state: NonceRecordState::Uncertain,
+                };
+                journal.reserve_uncertain(&entry).unwrap();
+            }
+
+            assert_eq!(
+                telemetry.expansion_sync_all_barriers.load(Ordering::Acquire),
+                2,
+                "expansão de capacidade deve executar duas barreiras sync_all (set_len e cabeçalho)"
+            );
+        }
+
+        // Verifica tamanho expandido e capacidade no cabeçalho em disco.
+        let expected_cap = 64u64 + 16_384u64;
+        let expected_len =
+            (JOURNAL_HEADER_BYTES as u64) + expected_cap * (JOURNAL_ENTRY_BYTES as u64);
+        let disk_len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(disk_len, expected_len);
+
+        {
+            let reopened = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            let all = reopened.replay_entries().unwrap();
+            assert_eq!(all.len() as u64, total_entries);
+            for i in 0..total_entries {
+                let expected_nonce = Digest32::blake3(b"EXP-NONCE\0", &i.to_le_bytes());
+                assert!(
+                    all.iter().any(|e| e.nonce == expected_nonce),
+                    "nonce {i} ausente após reabertura pós-expansão"
+                );
+            }
+        }
+
+        // Simula expansão rasgada (cabeçalho com nova capacidade gravado antes do tamanho em disco):
+        // a abertura deve falhar fechado com "journal mmap truncado".
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(expected_len - (JOURNAL_ENTRY_BYTES as u64))
+                .unwrap();
+            file.sync_all().unwrap();
+        }
+        let truncated = MmapNonceJournal::open_with_capacity(&path, 64);
+        let err = match truncated {
+            Ok(_) => panic!("journal truncado após expansão deve falhar fechado"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("journal mmap truncado"),
+            "erro inesperado para journal truncado: {err}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mmap_nonce_journal_drop_forces_sync_for_completed_only_batch() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "arkhe-mmap-journal-drop-sync-{}.bin",
+            uuid::Uuid::new_v4()
+        ));
+
+        let entry = DurableNonceEntry {
+            nonce: Digest32([0xA5; 32]),
+            proposal_hash: Digest32([0xB6; 32]),
+            state_hash: Digest32([0xC7; 32]),
+            context_id: Digest32([0xD8; 32]),
+            consumed_at_ns: 42_000,
+            state: NonceRecordState::Uncertain,
+        };
+
+        let telemetry;
+        {
+            let journal = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+            telemetry = journal.sync_telemetry();
+            journal.reserve_uncertain(&entry).unwrap();
+            journal.mark_completed(&entry).unwrap();
+            assert_eq!(
+                telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+                0,
+                "mark_completed não deve forçar sync síncrono antes do Drop"
+            );
+            // Drop deve executar drain_pending(true) para sincronizar o lote somente Completed.
+        }
+
+        assert_eq!(
+            telemetry.forced_sync_data_calls.load(Ordering::Acquire),
+            1,
+            "Drop de MmapNonceJournal saudável deve executar drain_pending(true) com sync_data"
+        );
+
+        let reopened = MmapNonceJournal::open_with_capacity(&path, 64).unwrap();
+        assert!(
+            reopened.list_uncertain().unwrap().is_empty(),
+            "registro Completed drenado no Drop deve persistir como Completed após reabertura"
+        );
+        let replayed = reopened.replay_entries().unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].state, NonceRecordState::Completed);
+        drop(reopened);
 
         let _ = std::fs::remove_file(&path);
     }

@@ -632,6 +632,7 @@ impl<C: HackenProofMcpClient, L: LlmAnalyzer, K: Kernel, O: OperationalLog, R: P
             confidence_bps: None,
             uncertainty_note: None,
             execution_id: op.to_hex(),
+            formal_invariant_proof: None,
         };
         match self.kernel.admit(&record).await {
             Ok(h) if h == record.digest() => (),

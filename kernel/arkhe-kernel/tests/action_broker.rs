@@ -121,6 +121,7 @@ fn fixture() -> (
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "test".into(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: "operator".into(),

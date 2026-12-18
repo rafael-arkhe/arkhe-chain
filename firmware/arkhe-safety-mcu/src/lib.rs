@@ -43,9 +43,12 @@ pub use arkhe_safety_mcu_stm32h7_hal::{
     Stm32h7MmioTim2 as Stm32h7MmioTim2Timer,
 };
 pub use controller::{
-    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_key,
-    CycleOutcome, McuCommandError, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
-    MCU_SESSION_KEY_DOMAIN, MCU_SESSION_RCPT_MAC_DOMAIN, MCU_SESSION_REQ_MAC_DOMAIN,
+    compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
+    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
+    x25519_public_key_from_secret, x25519_shared_secret, CycleOutcome, McuCommandError,
+    McuEstablishedSession, McuSessionKeys, SafetyMcuController, DEFAULT_AUDIT_RING_CAPACITY,
+    MCU_SESSION_CLIENT_HANDSHAKE_DOMAIN, MCU_SESSION_ESTABLISH_RECEIPT_DOMAIN,
+    MCU_SESSION_MAX_TTL_MS, MCU_SESSION_RCPT_KEY_DOMAIN, MCU_SESSION_REQ_KEY_DOMAIN,
     REJECTED_WATCHDOG_DE_ENERGIZED,
 };
 pub use hal::{EStopContactorRelay, HardwareTimer, NonVolatileFlash};

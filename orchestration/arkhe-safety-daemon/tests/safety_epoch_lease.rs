@@ -95,6 +95,18 @@ fn make_engine(
         DEFAULT_AUDIT_QUEUE_CAPACITY,
     )
     .expect("spawn audit journal");
+    let plc_key = [0x42u8; 32];
+    let sim_driver = Arc::new(
+        arkhe_safety_daemon::hardware::EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+            Arc::new(arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(
+                plc_key, 0,
+            )),
+            arkhe_safety_core::SafetyLayer::with_uniform_limits(
+                arkhe_safety_core::SafetyLimits::default(),
+                plc_key,
+            ),
+        ),
+    );
     let engine = SafetyPlaneEngine::new(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
@@ -112,6 +124,7 @@ fn make_engine(
         audit_journal,
     )
     .expect("construct safety plane engine")
+    .with_hardware_driver(sim_driver)
     .with_lease_verifier(verifier);
     (engine, clock)
 }

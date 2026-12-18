@@ -91,7 +91,7 @@
     {
       "name": "causal_traj_nominal_ok",
       "safety_e6": 900000, "utility_e6": 850000, "cap_e6": 500000,
-      "lipschitz_e6": 500000, "intervention_delta_e6": 40000, "cumulative_error_e6": 20000,
+      "lipschitz_e6": 1000000, "intervention_delta_e6": 25000, "cumulative_error_e6": 25000,
       "expected_code": 0
     },
     {

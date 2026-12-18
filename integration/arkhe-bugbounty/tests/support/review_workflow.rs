@@ -74,6 +74,7 @@ fn approval(item: &ReviewItem) -> HumanReviewEvidence {
         confidence_bps: None,
         uncertainty_note: Some("Synthetic admission fixture, not human approval".into()),
         execution_id: "test-review".into(),
+        formal_invariant_proof: None,
     };
     HumanReviewEvidence {
         review: r,

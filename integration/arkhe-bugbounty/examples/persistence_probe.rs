@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         confidence_bps: None,
         uncertainty_note: Some("synthetic storage probe; no external operation".into()),
         execution_id: i.operation_id().to_hex(),
+        formal_invariant_proof: None,
     };
     let j = PgOperations::connect(&url, &tenant).await?;
     let k = PgKernel::connect(&url, &tenant, Pinned(r.digest())).await?;

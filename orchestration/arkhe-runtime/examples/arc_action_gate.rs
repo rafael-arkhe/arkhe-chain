@@ -74,6 +74,7 @@ async fn evaluate(i: Input) -> Result<Value, String> {
             "unsigned host-reported ARC observation; no execution attestation".into(),
         ),
         execution_id: i.run_id,
+        formal_invariant_proof: None,
     };
     let policy = PolicyBinding {
         policy_id: "arc-local-dev-unprotected-v1".into(),

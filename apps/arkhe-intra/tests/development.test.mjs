@@ -204,11 +204,16 @@ test('haltRun and POST /api/development/runs/:id/halt enforce owner role, reject
   assert.equal(auditIntegrity(), true);
 });
 
-test('desenvolvimento/page.tsx formats native challenge expiration explicitly in pt-BR', () => {
+test('desenvolvimento page formats native challenge expiration with explicit pt-BR locale', () => {
   const pageSource = readFileSync(new URL('../app/desenvolvimento/page.tsx', import.meta.url), 'utf8');
   assert.match(
     pageSource,
     /new Date\(nativeChallenge\.expires_at \* 1000\)\.toLocaleString\(['"]pt-BR['"]\)/,
+    "expected nativeChallenge.expires_at to be formatted with toLocaleString('pt-BR')",
   );
-  assert.doesNotMatch(pageSource, /\.toLocale(?:Time|Date)?String\(\s*\)/);
+  assert.doesNotMatch(
+    pageSource,
+    /\.toLocale(?:Date|Time)?String\s*\(\s*(?:['"]en-US['"]\s*(?:,|\))|\))/,
+    'desenvolvimento/page.tsx must not call toLocale*String without locale or with en-US',
+  );
 });

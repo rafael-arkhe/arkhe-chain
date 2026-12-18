@@ -36,6 +36,7 @@ fn worker(intent: &WorkIntent) -> WorkerExecutionRecord {
         confidence_bps: Some(9_500),
         uncertainty_note: None,
         execution_id: "1".into(),
+        formal_invariant_proof: None,
     }
 }
 struct NeverResolve;

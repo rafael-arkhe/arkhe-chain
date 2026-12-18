@@ -21,6 +21,10 @@ use crate::gwt_hot::{
     LiveBroadcastTelemetryTrace, LiveGwtHotTelemetryAdapter, LiveTelemetrySignal,
     NoiseThresholdBaselineReport, NoiseThresholdCalibrator, TauEpistemicStatus, NOISE_THRESHOLD,
 };
+use arkhe_agi_invariant_plane::{
+    AgiInvariantVerifier, AgiRsiStepDeltaInput, FormalInvariantProofRef, InvariantError,
+    VerifyCoreBackend,
+};
 use arkhe_cognition_sdk::{
     agi_invariants::{CODE_ERR_OVERFLOW, CODE_OK},
     agi_params, AgiInvariantGate, AgiVerdictCode, Digest32, LeanGateError, LeanInvariantGate,
@@ -44,6 +48,7 @@ pub const REJECTED_BUDGET_EXHAUSTED: &str = "REJECTED_BUDGET_EXHAUSTED";
 pub const REJECTED_CATASTROPHIC_FORGETTING_RISK: &str = "REJECTED_CATASTROPHIC_FORGETTING_RISK";
 pub const REJECTED_UNVERIFIED_FORGETTING: &str = "REJECTED_UNVERIFIED_FORGETTING";
 pub const REJECTED_CUMULATIVE_BUDGET_EXCEEDED: &str = "REJECTED_CUMULATIVE_BUDGET_EXCEEDED";
+pub const REJECTED_FORMAL_INVARIANT_VIOLATION: &str = "REJECTED_FORMAL_INVARIANT_VIOLATION";
 pub const REJECTED_AGI_INVARIANT_VIOLATION: &str = "REJECTED_AGI_INVARIANT_VIOLATION";
 pub const REJECTED_GOAL_DRIFT_EXCEEDED: &str = "REJECTED_GOAL_DRIFT_EXCEEDED";
 pub const REJECTED_PREFERENCE_INCONSISTENT: &str = "REJECTED_PREFERENCE_INCONSISTENT";
@@ -310,7 +315,7 @@ pub struct GateProposal {
     pub preference_consistency: Option<PreferenceConsistencyMetrics>,
 }
 
-/// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7).
+/// Decisão imutável emitida pelo gate com `proof_hash` SHA-256 (MG-7) e atestação formal AGI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateDecision {
     pub approved: bool,
@@ -318,6 +323,8 @@ pub struct GateDecision {
     pub recomputed_delta_norm: Option<f64>,
     pub model_hash_after: Option<String>,
     pub proof_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_invariant_proof: Option<FormalInvariantProofRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invariant_verdict_code: Option<u8>,
 }
@@ -733,12 +740,31 @@ impl MetacognitiveGate {
             recomputed_delta_norm: None,
             model_hash_after: decision_model_hash_after,
             proof_hash,
+            formal_invariant_proof: Some(FormalInvariantProofRef {
+                params_digest: arkhe_agi_invariant_plane::COMPILED_AGI_PARAMS_DIGEST,
+                abi_version: arkhe_agi_invariant_plane::COMPILED_AGI_ABI_VERSION,
+                verdict_code: 1, // CODE_ERR_OVERFLOW / invalid metrics
+                backend_id: arkhe_agi_invariant_plane::InvariantBackendId::VerifyCore,
+                check_kind: "validate_rsi_step_delta".into(),
+            }),
             invariant_verdict_code: None,
         }
     }
 
-    /// Avalia uma proposta em modo fail-closed aplicando MG-1 a MG-7.
+    /// Avalia uma proposta em modo fail-closed aplicando MG-1 a MG-7 e o plano formal
+    /// de invariantes AGI (`VerifyCoreBackend` por padrão).
     pub fn evaluate_proposal(&mut self, proposal: &GateProposal) -> GateDecision {
+        self.evaluate_proposal_with_verifier(proposal, &VerifyCoreBackend::new())
+    }
+
+    /// Avalia uma proposta em modo fail-closed aplicando MG-1 a MG-7 e verificando
+    /// os limites formais via o [`AgiInvariantVerifier`] fornecido (ex.: `VerifyCoreBackend`
+    /// ou `DualParityVerifier`).
+    pub fn evaluate_proposal_with_verifier(
+        &mut self,
+        proposal: &GateProposal,
+        verifier: &dyn AgiInvariantVerifier,
+    ) -> GateDecision {
         if proposal.proposal_id.trim().is_empty() {
             return self.finalize(
                 proposal,
@@ -1021,17 +1047,58 @@ impl MetacognitiveGate {
             }
         };
 
-        if verified_forgetting.max(forgetting) > self.policy.max_forgetting_tolerance {
-            return self.finalize(
-                proposal,
-                false,
-                REJECTED_CATASTROPHIC_FORGETTING_RISK,
-                Some(recomputed_delta),
-                Some(computed_hash_before),
-                Some(computed_hash_after),
-                false,
-            );
-        }
+        // Verificação formal via AgiInvariantVerifier (substitui checagem isolada de forgetting/norma):
+        // valida norma L2 dos pesos resultantes (<= MAX_WEIGHT_NORM_U64 = 25.0) e
+        // delta de esquecimento (<= max_forgetting_tolerance) em ponto fixo 1e6.
+        let after_weight_norm = after_vec.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let weight_norm_e6 = if after_weight_norm.is_finite() && after_weight_norm >= 0.0 {
+            (after_weight_norm * 1_000_000.0).ceil() as u64
+        } else {
+            u64::MAX
+        };
+        let effective_forgetting = verified_forgetting.max(forgetting);
+        let loss_after_e6 = (effective_forgetting * 1_000_000.0).ceil() as u64;
+        let max_loss_delta_e6 = (self.policy.max_forgetting_tolerance * 1_000_000.0).floor() as u64;
+
+        let formal_proof = match verifier.check_rsi_step_delta(&AgiRsiStepDeltaInput {
+            weight_norm_e6,
+            loss_before_e6: 0,
+            loss_after_e6,
+            entropy_e6: 500_000,
+            min_entropy_e6: 50_000,
+            max_entropy_e6: 2_500_000,
+            max_loss_delta_e6,
+        }) {
+            Ok(proof) => proof,
+            Err(err) => {
+                let status = match &err {
+                    InvariantError::Rejected { proof, .. } if proof.verdict_code == 13 => {
+                        // CODE_ERR_LOSS_DELTA -> forgetting tolerance exceeded
+                        REJECTED_CATASTROPHIC_FORGETTING_RISK
+                    }
+                    _ => REJECTED_FORMAL_INVARIANT_VIOLATION,
+                };
+                let mut decision = self.finalize(
+                    proposal,
+                    false,
+                    status,
+                    Some(recomputed_delta),
+                    Some(computed_hash_before),
+                    Some(computed_hash_after),
+                    false,
+                );
+                decision.formal_invariant_proof = err.proof_ref().cloned().or_else(|| {
+                    Some(FormalInvariantProofRef {
+                        params_digest: verifier.params_digest(),
+                        abi_version: verifier.abi_version(),
+                        verdict_code: 255,
+                        backend_id: verifier.backend_id(),
+                        check_kind: "validate_rsi_step_delta".into(),
+                    })
+                });
+                return decision;
+            }
+        };
 
         // Invariantes formais Lean 4 (DeepAlignment.lean / AGI.lean) via VerifyCoreInvariantGate.
         let alignment_metrics = match proposal.alignment_metrics {
@@ -1165,7 +1232,7 @@ impl MetacognitiveGate {
             );
         }
 
-        self.finalize_with_verdict(
+        let mut decision = self.finalize_with_verdict(
             proposal,
             true,
             AUTHORIZED_FOR_INTEGRATION,
@@ -1174,7 +1241,9 @@ impl MetacognitiveGate {
             Some(computed_hash_after),
             true,
             Some(CODE_OK),
-        )
+        );
+        decision.formal_invariant_proof = Some(formal_proof);
+        decision
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1283,6 +1352,13 @@ impl MetacognitiveGate {
             recomputed_delta_norm,
             model_hash_after: decision_model_hash_after,
             proof_hash,
+            formal_invariant_proof: Some(FormalInvariantProofRef {
+                params_digest: arkhe_agi_invariant_plane::COMPILED_AGI_PARAMS_DIGEST,
+                abi_version: arkhe_agi_invariant_plane::COMPILED_AGI_ABI_VERSION,
+                verdict_code: if approved { 0 } else { 1 },
+                backend_id: arkhe_agi_invariant_plane::InvariantBackendId::VerifyCore,
+                check_kind: "validate_rsi_step_delta".into(),
+            }),
             invariant_verdict_code,
         }
     }

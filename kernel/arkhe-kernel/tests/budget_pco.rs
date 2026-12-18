@@ -115,6 +115,7 @@ fn fixture() -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
         confidence_bps: None,
         uncertainty_note: None,
         execution_id: "budget-1".into(),
+        formal_invariant_proof: None,
     };
     let intent = WorkIntent {
         requested_by: "test-operator".into(),

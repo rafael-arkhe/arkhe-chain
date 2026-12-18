@@ -53,5 +53,6 @@ pub fn registration_record(
         confidence_bps: None,
         uncertainty_note: None,
         execution_id,
+        formal_invariant_proof: None,
     })
 }

@@ -578,7 +578,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
         self,
     ) -> None:
         registry = guard.load_registry(self.registry_path)
-        # Outside contracts/agievm inside arkhe-chain (e.g. legacy contracts/agi-n1).
+        # Outside contracts/agievm inside arkhe-chain (consolidated AGI-N1 facade & safety plane).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             wrong_dir = root / "contracts/agi-n1"
@@ -762,8 +762,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = tmp_path / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 f'dep-ok = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c1}" }}\n',
                 encoding="utf-8",
             )
@@ -783,8 +783,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = tmp_path / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 f'dep-unmerged = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{c_side}" }}\n',
                 encoding="utf-8",
             )
@@ -803,8 +803,8 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             repo_root = Path(tmp) / "consumer"
             repo_root.mkdir()
             (repo_root / "Cargo.toml").write_text(
-                '[workspace]\nmembers = []\n\n'
-                '[workspace.dependencies]\n'
+                "[workspace]\nmembers = []\n\n"
+                "[workspace.dependencies]\n"
                 'dep-short = { git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "4569d70" }\n',
                 encoding="utf-8",
             )
@@ -826,27 +826,57 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "GIT_COMMITTER_NAME": "Test",
                 "GIT_COMMITTER_EMAIL": "test@example.com",
             }
-            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "init", "-b", "main"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             (upstream / "README.md").write_text("root\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=git_env, capture_output=True)
-            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "add", "README.md"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-m", "init"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             ancestor_sha = subprocess.check_output(
                 ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
             ).strip()
 
             # Create an unmerged branch commit (not an ancestor of main).
-            subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "checkout", "-b", "unmerged-branch"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             (upstream / "README.md").write_text("unmerged\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(upstream), "commit", "-am", "unmerged"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "commit", "-am", "unmerged"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
             orphan_sha = subprocess.check_output(
                 ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
             ).strip()
-            subprocess.run(["git", "-C", str(upstream), "checkout", "main"], check=True, env=git_env, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(upstream), "checkout", "main"],
+                check=True,
+                env=git_env,
+                capture_output=True,
+            )
 
             consumer = tmp_path / "consumer"
             consumer.mkdir()
             (consumer / "Cargo.toml").write_text(
-                '[workspace]\n[workspace.dependencies]\n'
+                "[workspace]\n[workspace.dependencies]\n"
                 f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{ancestor_sha}" }}\n',
                 encoding="utf-8",
             )
@@ -857,7 +887,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             self.assertEqual(ok_errors, [])
 
             (consumer / "Cargo.toml").write_text(
-                '[workspace]\n[workspace.dependencies]\n'
+                "[workspace]\n[workspace.dependencies]\n"
                 f'arkhe-p2p-core = {{ git = "https://github.com/rafael-arkhe/quadratic-agi.git", rev = "{orphan_sha}" }}\n',
                 encoding="utf-8",
             )
@@ -899,9 +929,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             (dup_dir / "__init__.py").write_text("", encoding="utf-8")
             (dup_dir / "propose.py").write_text("# duplicata proibida\n", encoding="utf-8")
 
-            errors = guard.validate_repository(
-                root, "rafael-arkhe/arkhe-chain", self.registry_path
-            )
+            errors = guard.validate_repository(root, "rafael-arkhe/arkhe-chain", self.registry_path)
             self.assertTrue(
                 any(
                     "agi_n1_copilot" in e
@@ -929,10 +957,7 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 root, "rafael-arkhe/arkhe-solana", self.registry_path
             )
             self.assertTrue(
-                any(
-                    "agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e
-                    for e in errors
-                ),
+                any("agi_n1_copilot" in e and "rafael-arkhe/quadratic-agi" in e for e in errors),
                 errors,
             )
 
@@ -948,6 +973,104 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
             )
             self.assertFalse(
                 any("agi_n1_copilot" in e for e in errors),
+                errors,
+            )
+
+    def test_blocks_causal_topological_blockchain_outside_arkhe_chain(self) -> None:
+        """Valida propriedade canônica de causal-topological-blockchain em rafael-arkhe/arkhe-chain."""
+        registry = guard.load_registry(self.registry_path)
+        entry = registry.get("reserved_python_packages", {}).get("causal-topological-blockchain")
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertEqual(entry["owner_repo"], "rafael-arkhe/arkhe-chain")
+        self.assertEqual(
+            entry["canonical_path"], "python/packages/causal-topological-blockchain"
+        )
+        self.assertEqual(entry["kind"], "python")
+
+        # 1. O proprietário canônico rafael-arkhe/arkhe-chain aceita o pacote no caminho canônico.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            canonical_pkg = root / "python/packages/causal-topological-blockchain"
+            canonical_pkg.mkdir(parents=True)
+            (canonical_pkg / "pyproject.toml").write_text(
+                '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
+            )
+            self.assertFalse(
+                any("causal-topological-blockchain" in e for e in errors),
+                errors,
+            )
+
+        # 2. Cópia em diretório fora do caminho canônico dentro de arkhe-chain deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_arkhe_chain(root)
+            rogue_dir = root / "causal-topological-blockchain"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "README.md").write_text("# cópia duplicada\n", encoding="utf-8")
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "causal-topological-blockchain" in e
+                    and "python/packages/causal-topological-blockchain" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        # 3. Cópia de diretório causal-topological-blockchain/ em cada repositório satélite deve falhar fechado.
+        for foreign_repo in (
+            "rafael-arkhe/arkhe",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+            "rafael-arkhe/quadratic-agi",
+        ):
+            with self.subTest(foreign_repo=foreign_repo):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    dup_dir = root / "causal-topological-blockchain"
+                    dup_dir.mkdir(parents=True)
+                    (dup_dir / "README.md").write_text("# cópia proibida\n", encoding="utf-8")
+                    errors = guard.validate_repository(
+                        root, foreign_repo, self.registry_path
+                    )
+                    self.assertTrue(
+                        any(
+                            "causal-topological-blockchain" in e
+                            and "rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain"
+                            in e
+                            for e in errors
+                        ),
+                        errors,
+                    )
+
+        # 4. pyproject.toml não registrado nomeando causal-topological-blockchain em outro diretório deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rogue_pkg = root / "research/ctb_copy"
+            rogue_pkg.mkdir(parents=True)
+            (rogue_pkg / "pyproject.toml").write_text(
+                '[project]\nname = "causal-topological-blockchain"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/arkhe", self.registry_path
+            )
+            self.assertTrue(
+                any(
+                    "causal-topological-blockchain" in e
+                    and "research/ctb_copy/pyproject.toml" in e
+                    and "rafael-arkhe/arkhe-chain:python/packages/causal-topological-blockchain"
+                    in e
+                    for e in errors
+                ),
                 errors,
             )
 

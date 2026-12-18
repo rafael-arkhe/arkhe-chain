@@ -293,6 +293,7 @@ pub async fn admit<C: EvidenceCommitter>(
         confidence_bps: None,
         uncertainty_note: note,
         execution_id: format!("{}:{}", run.execution_id, invariant.id()),
+        formal_invariant_proof: None,
     };
     let analysis_hash = analysis.digest();
 

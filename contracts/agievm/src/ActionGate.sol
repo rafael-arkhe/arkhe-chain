@@ -33,6 +33,7 @@ contract ActionGate {
     error ReceiptAnchorAlreadySet();
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
+    error NonProductionOpenACVerifier();
 
     enum ActionType {
         CHAT,
@@ -315,8 +316,15 @@ contract ActionGate {
     }
 
     /// @notice Configura o verificador OpenAC+ G0 (`IOpenACVerifier`); restrito à governança.
+    /// @dev Bloqueia em modo fail-closed qualquer contrato simulador Fase 0 ou sem `isProductionVerifier() == true`.
     function setOpenACVerifier(IOpenACVerifier verifier_) external onlyGovernance {
         if (address(verifier_) == address(0)) revert ZeroAddress();
+        if (address(verifier_).code.length == 0) revert NonProductionOpenACVerifier();
+        try verifier_.isProductionVerifier() returns (bool isProd) {
+            if (!isProd) revert NonProductionOpenACVerifier();
+        } catch {
+            revert NonProductionOpenACVerifier();
+        }
         address previous = address(openACVerifier);
         openACVerifier = verifier_;
         emit OpenACVerifierUpdated(previous, address(verifier_));

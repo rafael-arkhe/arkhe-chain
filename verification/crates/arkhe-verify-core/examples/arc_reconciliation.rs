@@ -56,6 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 confidence_bps: None,
                 uncertainty_note: Some("RPC observation; source and consensus not independently authenticated; no invoice supplied".into()),
                 execution_id: target.to_hex(),
+                formal_invariant_proof: None,
             };
             let record = Record { intent, input, decision, worker };
             let mmr = Mmr::from_raw_leaves(&[record.leaf_bytes()]);
