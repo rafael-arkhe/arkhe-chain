@@ -3,32 +3,32 @@
 
 from __future__ import annotations
 
-import io
 import logging
 import multiprocessing
 import os
 import pickle
 import random
-import sys
 import time
-import types
 from collections.abc import Callable
 from multiprocessing import shared_memory
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
-from deepinfer import environ
-from deepinfer.distributed.shm_broadcast import (
-    FRAME_HEADER_SIZE,
-    MessageQueue,
-    RestrictedUnpickler,
-    ShmRingBuffer,
-    pack_authenticated_frame,
+from deepinfer import envs
+from deepinfer.distributed.mq_codec import (
+    MessageAuthError,
+    MessageCodecError,
+    TypedMessageCodec,
+    frame_message,
+    generate_auth_key,
 )
+from deepinfer.distributed.shm_broadcast import Handle, MessageQueue, ShmRingBuffer
+from deepinfer.model_executor.parallel_utils.communication_op import TensorMetadata
 from deepinfer.utils import get_ip, get_open_port
 
 
@@ -159,254 +159,217 @@ def test_shm_broadcast() -> None:
     distributed_run(worker_fn, 4)
 
 
-class _EvalPayload:
-    def __init__(self, expr: str) -> None:
-        self.expr = expr
-
-    def __reduce__(self) -> tuple[Any, tuple[str]]:
-        return (eval, (self.expr,))
+_EXPLOIT_EXECUTED = False
 
 
-class _OsSystemPayload:
-    def __init__(self, cmd: str) -> None:
-        self.cmd = cmd
-
-    def __reduce__(self) -> tuple[Any, tuple[str]]:
-        return (os.system, (self.cmd,))
+def _mark_exploit_executed() -> str:
+    global _EXPLOIT_EXECUTED
+    _EXPLOIT_EXECUTED = True
+    return "pwned"
 
 
-def _close_mq(mq: MessageQueue) -> None:
-    if mq.local_socket is not None:
-        mq.local_socket.close(linger=0)
-    if mq.remote_socket is not None:
-        mq.remote_socket.close(linger=0)
-    if mq.buffer is not None:
-        mq.buffer.__del__()
+class _PickleExploit:
+    def __reduce__(self) -> tuple[Callable[[], str], tuple[()]]:
+        return (_mark_exploit_executed, ())
 
 
 @pytest.mark.ci
 @pytest.mark.ci_npu
-def test_message_queue_rejects_unauthenticated_and_arbitrary_pickle(tmp_path: Any) -> None:
-    """Verify HMAC-SHA256 frame authentication and RestrictedUnpickler allowlisting fail closed."""
-    sentinel_file = tmp_path / "pwned.txt"
+def test_message_queue_rejects_unauthenticated_and_arbitrary_pickle() -> None:
+    """Consumer security test: MessageQueue must reject unauthenticated frames and arbitrary pickle callables."""
+    global _EXPLOIT_EXECUTED
+    _EXPLOIT_EXECUTED = False
 
-    # 1. Valid allowlisted payloads round-trip cleanly (inline shm + overflow socket).
-    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=512, max_chunks=4)
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+    auth_key = generate_auth_key()
+    codec = TypedMessageCodec()
+    writer = MessageQueue(
+        n_reader=2,
+        n_local_reader=1,
+        local_reader_ranks=[1],
+        max_chunk_bytes=512,
+        max_chunks=4,
+        connect_ip="127.0.0.1",
+        auth_key=auth_key,
+    )
+    handle = writer.export_handle()
+    local_reader = MessageQueue.create_from_handle(handle, rank=1)
+    remote_reader = MessageQueue.create_from_handle(handle, rank=2)
+
+    # Complete XPUB/SUB handshake so sockets are ready.
+    writer.local_socket.recv()
+    writer.local_socket.send(b"READY")
+    assert local_reader.local_socket.recv() == b"READY"
+    writer.remote_socket.recv()
+    writer.remote_socket.send(b"READY")
+    assert remote_reader.remote_socket.recv() == b"READY"
+
     try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
+        # 1. Valid typed payloads (worker RPC, InputMetadata non-tensors, TensorMetadata, np.ndarray) round-trip cleanly.
+        rpc_payload = (
+            "clone_and_zero_states_and_blocks_on_default_stream",
+            {
+                "clone_states": np.array([1, 2, 3], dtype=np.int32),
+                "clone_blocks": np.array([[4, 5], [6, 7]], dtype=np.int32)[::1, ::-1],
+                "zero_states": np.array([], dtype=np.int32),
+            },
+        )
+        writer.enqueue(rpc_payload)
+        for reader in (local_reader, remote_reader):
+            method, kwargs = reader.dequeue(timeout=2.0)
+            assert method == rpc_payload[0]
+            assert np.array_equal(kwargs["clone_states"], rpc_payload[1]["clone_states"])
+            assert np.array_equal(kwargs["clone_blocks"], rpc_payload[1]["clone_blocks"])
+            assert np.array_equal(kwargs["zero_states"], rpc_payload[1]["zero_states"])
 
-        # Inline shm payload: tuple, dict, torch.Size, torch.dtype, contiguous and non-contiguous numpy arrays.
-        small_arr = np.arange(12, dtype=np.int32).reshape(3, 4)[:, ::2]
-        small_msg = ("execute_model_step", {"is_prompt": True, "size": torch.Size([2, 3]), "dtype": torch.bfloat16, "arr": small_arr})
-        writer.enqueue(small_msg)
-        received = reader.dequeue(timeout=5.0)
-        assert received[0] == "execute_model_step"
-        assert received[1]["size"] == torch.Size([2, 3])
-        assert received[1]["dtype"] == torch.bfloat16
-        assert np.array_equal(received[1]["arr"], small_arr)
+        metadata_payload = [
+            ("hidden_states", TensorMetadata(torch.bfloat16, torch.Size([2, 16, 128]))),
+            ("is_prompt", True),
+            ("num_reqs", 4),
+            ("nested", {"empty": {}, "vit_attn_cu_seqlens": [16, 32], "ratio": 0.5, "none": None}),
+        ]
+        writer.enqueue(metadata_payload)
+        for reader in (local_reader, remote_reader):
+            decoded = reader.dequeue(timeout=2.0)
+            assert isinstance(decoded[0][1], TensorMetadata)
+            assert decoded[0][1].dtype == torch.bfloat16
+            assert decoded[0][1].size == torch.Size([2, 16, 128])
+            assert decoded[1:] == metadata_payload[1:]
 
-        # Overflow local ZMQ socket payload (> max_chunk_bytes).
+        # 2. Overflow payload (> max_chunk_bytes) over local_socket and remote_socket.
         large_arr = np.arange(512, dtype=np.int64)
         writer.enqueue(large_arr)
-        received_large = reader.dequeue(timeout=5.0)
-        assert np.array_equal(received_large, large_arr)
-    finally:
-        _close_mq(reader)
-        _close_mq(writer)
+        for reader in (local_reader, remote_reader):
+            assert np.array_equal(reader.dequeue(timeout=2.0), large_arr)
 
-    # 2. Tampered HMAC tag in shared memory is rejected before unpickling.
-    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=512, max_chunks=2)
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
+        # 3. Unauthenticated raw pickle payload injected directly into remote_socket must fail-closed.
+        crafted_pickle = pickle.dumps(_PickleExploit(), protocol=pickle.HIGHEST_PROTOCOL)
+        writer.remote_socket.send(crafted_pickle)
+        with pytest.raises(MessageAuthError):
+            remote_reader.dequeue(timeout=2.0)
+        assert not _EXPLOIT_EXECUTED
 
-        payload = pickle.dumps(("stop", {}), protocol=pickle.HIGHEST_PROTOCOL)
-        tampered = bytearray(pack_authenticated_frame(payload, writer._auth_key))
-        tampered[FRAME_HEADER_SIZE - 1] ^= 0xFF
-        with writer.acquire_write(timeout=5.0) as buf:
+        # 4. Tampered HMAC tag on a validly encoded frame must fail-closed before decode.
+        valid_frame = bytearray(frame_message(codec.encode({"ok": True}), auth_key))
+        valid_frame[20] ^= 0xFF
+        writer.remote_socket.send(bytes(valid_frame))
+        with pytest.raises(MessageAuthError):
+            remote_reader.dequeue(timeout=2.0)
+
+        # 5. Even if an attacker possessed the HMAC key and framed raw pickle bytes, typed codec rejects it without executing.
+        framed_pickle = frame_message(crafted_pickle, auth_key)
+        writer.remote_socket.send(framed_pickle)
+        with pytest.raises(MessageCodecError):
+            remote_reader.dequeue(timeout=2.0)
+        assert not _EXPLOIT_EXECUTED
+
+        # 6. Unauthenticated raw pickle injected into shared memory slot must fail-closed.
+        with writer.acquire_write(timeout=2.0) as buf:
             buf[0] = 0
-            buf[1 : len(tampered) + 1] = tampered
-        with pytest.raises(ValueError, match="HMAC"):
-            reader.dequeue(timeout=5.0)
+            buf[1 : len(crafted_pickle) + 1] = crafted_pickle
+        with pytest.raises(MessageAuthError):
+            local_reader.dequeue(timeout=2.0)
+        assert not _EXPLOIT_EXECUTED
+
+        # 7. Encoder itself rejects arbitrary callables and object-dtype numpy arrays.
+        with pytest.raises(MessageCodecError):
+            writer.enqueue(_PickleExploit())
+        with pytest.raises(MessageCodecError):
+            writer.enqueue(np.array([_PickleExploit()], dtype=object))
     finally:
-        _close_mq(reader)
-        _close_mq(writer)
-
-    # 3. Unauthenticated raw pickle frame (no header/MAC) is rejected without executing builtins.eval.
-    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=512, max_chunks=2)
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
-
-        raw_evil = pickle.dumps(_EvalPayload(f"open({str(sentinel_file)!r}, 'w').write('x')"), protocol=pickle.HIGHEST_PROTOCOL)
-        with writer.acquire_write(timeout=5.0) as buf:
-            buf[0] = 0
-            buf[1 : len(raw_evil) + 1] = raw_evil
-        with pytest.raises(ValueError, match="Invalid MessageQueue frame header"):
-            reader.dequeue(timeout=5.0)
-        assert not sentinel_file.exists()
-    finally:
-        _close_mq(reader)
-        _close_mq(writer)
-
-    # 4. Tampered HMAC tag on local overflow socket is rejected.
-    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=64, max_chunks=2)
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
-
-        payload = pickle.dumps(b"x" * 128, protocol=pickle.HIGHEST_PROTOCOL)
-        tampered = bytearray(pack_authenticated_frame(payload, writer._auth_key))
-        tampered[-1] ^= 0x01
-        with writer.acquire_write(timeout=5.0) as buf:
-            buf[0] = 1
-        writer.local_socket.send(bytes(tampered))
-        with pytest.raises(ValueError, match="HMAC"):
-            reader.dequeue(timeout=5.0)
-    finally:
-        _close_mq(reader)
-        _close_mq(writer)
-
-    # 5. Even with a valid HMAC, arbitrary pickle globals (builtins.eval and os.system) are rejected.
-    writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunk_bytes=1024, max_chunks=4)
-    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
-    try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
-
-        writer.enqueue(_EvalPayload(f"open({str(sentinel_file)!r}, 'w').write('eval')"))
-        with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
-            reader.dequeue(timeout=5.0)
-        assert not sentinel_file.exists()
-
-        writer.enqueue(_OsSystemPayload(f"touch {sentinel_file}"))
-        with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
-            reader.dequeue(timeout=5.0)
-        assert not sentinel_file.exists()
-    finally:
-        _close_mq(reader)
-        _close_mq(writer)
-
-    # 6. Direct RestrictedUnpickler check for non-allowlisted symbols.
-    evil_bytes = pickle.dumps(_OsSystemPayload("echo never"))
-    with pytest.raises(pickle.UnpicklingError, match="Disallowed pickle global"):
-        RestrictedUnpickler(io.BytesIO(evil_bytes)).load()
+        for mq in (writer, local_reader, remote_reader):
+            if mq.local_socket is not None:
+                mq.local_socket.close(linger=0)
+            if mq.remote_socket is not None:
+                mq.remote_socket.close(linger=0)
 
 
 @pytest.mark.ci
 @pytest.mark.ci_npu
-def test_message_queue_remote_bind_policy_and_log_redaction(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Verify remote socket binding is disabled by default, rejects wildcards, and omits secrets from logs."""
-    # Remote readers disabled by default.
-    monkeypatch.delenv("DEEPINFER_MQ_ALLOW_REMOTE", raising=False)
-    monkeypatch.delenv("DEEPINFER_MQ_BIND_HOST", raising=False)
-    environ.rearm_all()
-    with pytest.raises(RuntimeError, match="DEEPINFER_MQ_ALLOW_REMOTE"):
-        MessageQueue(n_reader=1, n_local_reader=0, local_reader_ranks=[])
+def test_message_queue_explicit_bind_host_and_redacted_handle_logs(caplog: pytest.LogCaptureFixture) -> None:
+    """MessageQueue binds remote_socket to an explicit interface and redacts secrets from INFO logs."""
+    auth_key = generate_auth_key()
+    bound_endpoints: list[str] = []
 
-    # Wildcard bind host is rejected even when remote is enabled.
-    monkeypatch.setenv("DEEPINFER_MQ_ALLOW_REMOTE", "1")
-    monkeypatch.setenv("DEEPINFER_MQ_BIND_HOST", "*")
-    environ.rearm_all()
-    with pytest.raises(ValueError, match="Wildcard"):
-        MessageQueue(n_reader=1, n_local_reader=0, local_reader_ranks=[])
-
-    # Explicit bind host works and auth_key is redacted from Handle repr and INFO logs.
-    monkeypatch.setenv("DEEPINFER_MQ_ALLOW_REMOTE", "1")
-    monkeypatch.setenv("DEEPINFER_MQ_BIND_HOST", "127.0.0.1")
-    environ.rearm_all()
-    fixed_key = b"\xab" * 32
-    with caplog.at_level(logging.INFO, logger="deepinfer.distributed.shm_broadcast"):
-        writer = MessageQueue(n_reader=1, n_local_reader=0, local_reader_ranks=[], auth_key=fixed_key)
-    handle = writer.export_handle()
-    assert handle.connect_ip == "127.0.0.1"
-    assert "auth_key" not in repr(handle)
-    assert fixed_key.hex() not in caplog.text
-    assert repr(fixed_key) not in caplog.text
-
-    reader = MessageQueue.create_from_handle(handle, rank=0)
-    try:
-        writer.wait_until_ready()
-        reader.wait_until_ready()
-        writer.enqueue({"ok": True})
-        assert reader.dequeue(timeout=5.0) == {"ok": True}
-
-        # Tampered remote ZMQ frame is rejected.
-        writer.remote_socket.send(b"tampered-remote-frame")
-        with pytest.raises(ValueError):
-            reader.dequeue(timeout=5.0)
-    finally:
-        _close_mq(reader)
-        _close_mq(writer)
-
-
-@pytest.mark.ci
-@pytest.mark.ci_npu
-def test_worker_base_slave_rpc_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify WorkerBase._dispatch_slave_rpc enforces the explicit RPC method allowlist."""
-    # Stub heavy optional CUDA extension modules so deepinfer.worker.base can be imported on CPU-only hosts.
-    stub_modules = [
-        "deepinfer._C",
-        "deepinfer._C.engine",
-        "deepinfer.model_executor.parallel_utils.parallel_state",
-        "deepinfer.model_executor.parallel_utils.userbuffer",
-        "deepinfer.model_executor.utils",
-        "deepinfer.worker.cache_engine",
-        "deepinfer.worker.model_runner",
-        "deepinfer.worker.runtime_config",
-    ]
-    for mod_name in stub_modules:
-        if mod_name not in sys.modules:
-            stub = types.ModuleType(mod_name)
-            for attr in (
-                "clone_and_zero_states_and_blocks",
-                "set_engram_lookup_table",
-                "PG",
-                "cp_broadcast_object",
-                "init_parallel_groups",
-                "userbuffer",
-                "set_random_seed",
-                "CacheEngine",
-                "ModelRunner",
-                "configure_worker_environment",
-                "configure_worker_kernels",
-            ):
-                setattr(stub, attr, lambda *args, **kwargs: None)
-            monkeypatch.setitem(sys.modules, mod_name, stub)
-
-    monkeypatch.delitem(sys.modules, "deepinfer.worker.base", raising=False)
-    from deepinfer.worker.base import ALLOWED_SLAVE_RPC_METHODS, WorkerBase
-
-    called: list[tuple[str, dict[str, Any]]] = []
-
-    class _DummyWorker(WorkerBase):
-        def __init__(self) -> None:
+    class _FakeSocket:
+        def setsockopt(self, *args: Any, **kwargs: Any) -> None:
             pass
 
-        def load_model(self, skip_load: bool = False) -> str:
-            called.append(("load_model", {"skip_load": skip_load}))
-            return "loaded"
+        def bind(self, addr: str) -> None:
+            bound_endpoints.append(addr)
 
-        def dangerous_method(self) -> str:
-            called.append(("dangerous_method", {}))
-            return "pwned"
+        def close(self, *args: Any, **kwargs: Any) -> None:
+            pass
 
-    worker = _DummyWorker()
-    assert "load_model" in ALLOWED_SLAVE_RPC_METHODS
-    assert worker._dispatch_slave_rpc("load_model", {"skip_load": True}) == "loaded"
-    assert called == [("load_model", {"skip_load": True})]
+    fake_ctx = MagicMock()
+    fake_ctx.socket.side_effect = lambda *_args, **_kwargs: _FakeSocket()
 
-    for bad_method in ("dangerous_method", "__init__", "init_dist", "eval", 123):
-        with pytest.raises(ValueError, match="Disallowed slave worker RPC method"):
-            worker._dispatch_slave_rpc(bad_method, {})
+    with (
+        patch("deepinfer.distributed.shm_broadcast.Context.instance", return_value=fake_ctx),
+        caplog.at_level(logging.INFO, logger="deepinfer.distributed.shm_broadcast"),
+    ):
+        mq = MessageQueue(
+            n_reader=2,
+            n_local_reader=1,
+            local_reader_ranks=[1],
+            max_chunk_bytes=256,
+            max_chunks=2,
+            connect_ip="127.0.0.1",
+            auth_key=auth_key,
+        )
 
-    with pytest.raises(TypeError, match="Expected dict kwargs"):
-        worker._dispatch_slave_rpc("load_model", ["not-a-dict"])
+    assert len(bound_endpoints) == 2
+    assert all(not ep.startswith("tcp://*:") for ep in bound_endpoints)
+    assert bound_endpoints[1].startswith("tcp://127.0.0.1:")
+
+    handle = mq.export_handle()
+    assert handle.buffer_handle is not None
+    shm_name = handle.buffer_handle[3]
+    rendered = repr(handle)
+    assert auth_key.hex() not in rendered
+    assert shm_name not in rendered
+    assert "<redacted>" in rendered
+
+    info_text = "\n".join(rec.getMessage() for rec in caplog.records if rec.levelno == logging.INFO)
+    assert auth_key.hex() not in info_text
+    assert shm_name not in info_text
+
+    # Wildcard bind host is explicitly rejected.
+    with (
+        patch.object(envs, "DEEPINFER_MQ_BIND_HOST", "*"),
+        patch("deepinfer.distributed.shm_broadcast.Context.instance", return_value=fake_ctx),
+        pytest.raises(ValueError, match="wildcard"),
+    ):
+        MessageQueue(
+            n_reader=1,
+            n_local_reader=0,
+            local_reader_ranks=[],
+            connect_ip="127.0.0.1",
+            auth_key=auth_key,
+        )
+
+    # Handle without valid auth_key is rejected fail-closed.
+    bad_handle = Handle(connect_ip="127.0.0.1", local_reader_ranks=[], remote_subscribe_port=12345, auth_key=b"")
+    with pytest.raises(MessageAuthError):
+        MessageQueue.create_from_handle(bad_handle, rank=1)
+
+
+@pytest.mark.ci
+@pytest.mark.ci_npu
+def test_worker_slave_loop_rejects_non_allowlisted_methods() -> None:
+    """WorkerBase.start_slave_worker_loop rejects dunder, private, and non-allowlisted method names."""
+    from deepinfer.worker.base import ALLOWED_SLAVE_WORKER_METHODS, WorkerBase, validate_worker_method
+
+    for allowed in ALLOWED_SLAVE_WORKER_METHODS:
+        assert validate_worker_method(allowed) == allowed
+
+    for disallowed in ("__init__", "__class__", "_init_torch", "os.system", "eval", ""):
+        with pytest.raises(ValueError, match="Disallowed worker RPC method"):
+            validate_worker_method(disallowed)
+
+    worker = WorkerBase.__new__(WorkerBase)
+    with (
+        patch("deepinfer.worker.base.set_pdeathsig"),
+        patch("deepinfer.worker.base.cp_broadcast_object", return_value=("__init__", {})),
+        pytest.raises(ValueError, match="Disallowed worker RPC method"),
+    ):
+        worker.start_slave_worker_loop()

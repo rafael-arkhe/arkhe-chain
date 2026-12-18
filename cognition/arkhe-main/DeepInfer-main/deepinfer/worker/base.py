@@ -38,18 +38,28 @@ logger = init_logger(__name__)
 
 _PR_SET_PDEATHSIG = 1
 
-ALLOWED_SLAVE_RPC_METHODS: frozenset[str] = frozenset(
+ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = frozenset(
     {
-        "load_model",
-        "stop",
-        "profile_num_available_blocks",
-        "init_cache_engine",
-        "warm_up_model",
         "clone_and_zero_states_and_blocks_on_default_stream",
         "execute_model_step",
         "flush_inflight_reqs",
+        "init_cache_engine",
+        "load_model",
+        "profile_num_available_blocks",
+        "stop",
+        "warm_up_model",
     }
 )
+
+
+def validate_worker_method(
+    method: str,
+    allowed_methods: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS,
+) -> str:
+    """Validate that a slave worker RPC method name is explicitly allowlisted."""
+    if not isinstance(method, str) or not method or method.startswith("_") or method not in allowed_methods:
+        raise ValueError(f"Disallowed worker RPC method: {method!r}")
+    return method
 
 
 def set_pdeathsig(sig: int = signal.SIGKILL) -> None:
@@ -67,6 +77,8 @@ class WorkerBase:
     inference, each worker is assigned a partition of the model. Per-step
     model execution lives in the concrete Worker (deepinfer/worker/worker.py).
     """
+
+    ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS
 
     def __init__(
         self,
@@ -139,18 +151,17 @@ class WorkerBase:
     def gpu_id(self) -> int:
         return int(os.environ["CUDA_VISIBLE_DEVICES"].split(",")[self.local_rank])
 
-    def _dispatch_slave_rpc(self, method: Any, kwargs: Any) -> Any:
-        if not isinstance(method, str) or method not in ALLOWED_SLAVE_RPC_METHODS:
-            raise ValueError(f"Disallowed slave worker RPC method: {method!r}")
-        if not isinstance(kwargs, dict):
-            raise TypeError(f"Expected dict kwargs for slave worker RPC {method!r}, got {type(kwargs).__name__}")
-        return getattr(self, method)(**kwargs)
-
     def start_slave_worker_loop(self) -> None:
         set_pdeathsig(signal.SIGKILL)
         while True:
-            method, kwargs = cp_broadcast_object(None)
-            self._dispatch_slave_rpc(method, kwargs)
+            payload = cp_broadcast_object(None)
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                raise ValueError(f"Invalid worker RPC payload: expected (method, kwargs) tuple, got {type(payload).__name__}")
+            method, kwargs = payload
+            validated_method = validate_worker_method(method, self.ALLOWED_SLAVE_WORKER_METHODS)
+            if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
+                raise ValueError("Invalid worker RPC kwargs: expected dict[str, Any]")
+            getattr(self, validated_method)(**kwargs)
 
     def stop(self) -> None:
         # `os._exit(0)` below skips destructors, which would leave the driver worker's UB
