@@ -11,6 +11,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title AegisSafetyPlaneTest
 /// @notice Testes de integração do `SafetyPlane` canônico com `AegisPolicyRegistry`
@@ -94,6 +95,7 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.setModelAllowed(MODEL_ID, true);
 
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
     }
 
@@ -359,5 +361,106 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_HASH));
         safetyPlane.releaseProposalHold(PROPOSAL_HASH);
+    }
+
+    function test_rotated_out_warden_pre_staged_approval_cannot_count_toward_quorum() public {
+        bytes memory pubkey = abi.encodePacked(signer);
+        address newWarden = vm.addr(0x4444);
+
+        // 1. Guardian AI ALPHA aciona o disjuntor global (fail-closed).
+        vm.prank(GUARDIAN_ALPHA);
+        safetyPlane.tripCircuitBreaker();
+        assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve estar acionado");
+
+        // 2. warden1 pré-aprova o desarme do disjuntor para o próximo nonce (tanto na época atual quanto para o hash da próxima época).
+        uint256 nextNonce = safetyPlane.recoveryNonce() + 1;
+        bytes32 preStagedSameEpochHash =
+            safetyPlane.computeRecoveryActionHash(safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), nextNonce);
+        bytes32 preStagedNextEpochHash = keccak256(
+            abi.encode(
+                "WARDEN_RECOVERY_ACTION",
+                block.chainid,
+                address(safetyPlane),
+                safetyPlane.wardenEpoch() + 1,
+                safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(),
+                bytes32(0),
+                nextNonce
+            )
+        );
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(preStagedSameEpochHash);
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(preStagedNextEpochHash);
+
+        // 3. warden2 e warden3 rotacionam o assento 0 (substituindo warden1 por newWarden).
+        bytes32 rotateTarget = keccak256(abi.encode(uint8(0), newWarden));
+        bytes32 rotateHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_ROTATE_WARDEN(), rotateTarget, safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(rotateHash);
+        vm.prank(warden3);
+        safetyPlane.approveRecoveryAction(rotateHash);
+
+        vm.prank(warden2);
+        safetyPlane.rotateWarden(0, newWarden);
+
+        assertEq(safetyPlane.wardenEpoch(), 1, "wardenEpoch deve incrementar apos rotateWarden");
+        assertFalse(safetyPlane.isWarden(warden1), "warden1 revogado nao deve mais ser Warden");
+        assertTrue(safetyPlane.isWarden(newWarden), "newWarden deve assumir o assento 0");
+
+        // 4. Na nova época, apenas 1 voto ativo (warden2) não pode desarmar o disjuntor (nem contando pré-aprovações de warden1).
+        bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
+        );
+        assertEq(disarmHash, preStagedNextEpochHash, "hash da nova epoca deve coincidir com o pre-calculado");
+
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(disarmHash);
+
+        vm.prank(warden2);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, disarmHash, uint8(1), uint8(2)));
+        safetyPlane.disarmCircuitBreaker();
+        assertTrue(safetyPlane.circuitBreakerTripped(), "disjuntor deve permanecer acionado com apenas 1 voto ativo");
+
+        // ActionGate continua bloqueando com REJECTED_CIRCUIT_BREAKER sem chamar verifier nem chat enquanto não houver quórum 2-de-3 ativo.
+        vm.expectCall(address(verifier), abi.encodeWithSelector(ECDSAVerifier.verify.selector), 1);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        ActionGate.GateResult memory blockedRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(blockedRes.approved);
+        assertEq(blockedRes.reasonCode, ReasonCodes.REJECTED_CIRCUIT_BREAKER);
+
+        // Ex-Warden revogado não pode mais aprovar nem desarmar.
+        vm.prank(warden1);
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.approveRecoveryAction(disarmHash);
+
+        // 5. newWarden completa o quórum 2-de-3 ativo -> desarme bem-sucedido e ActionGate libera execução.
+        vm.prank(newWarden);
+        safetyPlane.approveRecoveryAction(disarmHash);
+
+        vm.prank(newWarden);
+        safetyPlane.disarmCircuitBreaker();
+        assertFalse(safetyPlane.circuitBreakerTripped(), "disjuntor deve desarmar apos quorum 2-de-3 ativo");
+
+        ActionGate.GateResult memory okRes = gate.executeAction(
+            PROPOSAL_HASH,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, MODEL_ID, 1),
+            pubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(okRes.approved);
+        assertEq(okRes.reasonCode, ReasonCodes.APPROVED);
     }
 }

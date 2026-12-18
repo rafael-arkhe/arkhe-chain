@@ -1,13 +1,47 @@
+import time
+
 import pytest
 from arkhe_runtime.metacognition import (
+    AuthorityKeyRegistry,
+    AuthorityToken,
+    AuthorityTokenError,
+    DitlApprovalEnvelope,
     GateDecision,
+    GraduatedStage,
     InterruptAuthority,
     MetacognitiveGate,
     MetacognitiveProfile,
     RollbackManager,
     VerificationOutcome,
+    generate_authority_keypair,
 )
 from arkhe_runtime.teleology import ConstraintEngine, TrajectoryEvaluator
+
+_TEST_PRIV_HEX, _TEST_PUB_HEX = generate_authority_keypair()
+
+
+def _test_key_registry() -> AuthorityKeyRegistry:
+    return AuthorityKeyRegistry(trusted_pubkeys=[_TEST_PUB_HEX])
+
+
+def _test_authority_token(
+    *,
+    token_id: str = "tok-test-default",
+    capability_scope: str = "actuate:runtime",
+    epoch_id: int = 0,
+    stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD,
+    private_key_hex: str = _TEST_PRIV_HEX,
+) -> AuthorityToken:
+    return AuthorityToken.sign(
+        token_id=token_id,
+        subject_did="did:arkhe:agent:test",
+        capability_scope=capability_scope,
+        epoch_id=epoch_id,
+        issued_at_unix_secs=time.time() - 1.0,
+        ttl_secs=300.0,
+        stage_ceiling=stage_ceiling,
+        private_key_hex=private_key_hex,
+    )
 
 
 class StaticConstraint:
@@ -39,7 +73,12 @@ def test_gate_allows_valid_step():
     rollback_manager = RollbackManager()
     evaluator = _passing_evaluator()
 
-    gate = MetacognitiveGate(authority, rollback_manager, evaluator)
+    gate = MetacognitiveGate(
+        authority,
+        rollback_manager,
+        evaluator,
+        authority_key_registry=_test_key_registry(),
+    )
     decision = gate.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
@@ -47,6 +86,8 @@ def test_gate_allows_valid_step():
         ),
         trajectory={"step": 1},
         objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert isinstance(decision, GateDecision)
@@ -82,6 +123,7 @@ def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
     gate.trajectory_evaluator = None  # type: ignore[assignment]
 
@@ -92,6 +134,8 @@ def test_gate_halts_fail_closed_if_trajectory_evaluator_cleared_at_runtime():
         ),
         trajectory={"step": 1},
         objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -129,6 +173,7 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -138,6 +183,8 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_interrupt():
         ),
         trajectory={"step": 2},
         objective="safe-task",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -189,9 +236,14 @@ def test_gate_halts_and_restores_checkpoint_on_corrupted_or_blind_profile(profil
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
-    decision = gate.enforce(profile=profile)
+    decision = gate.enforce(
+        profile=profile,
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+    )
 
     assert decision.allowed is False
     assert decision.action == "halt"
@@ -227,6 +279,7 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=evaluator,
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -236,6 +289,8 @@ def test_gate_rolls_back_and_invokes_restore_hooks_on_teleology_veto(
         ),
         trajectory={"step": 3},
         objective="goal",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -259,6 +314,7 @@ def test_gate_blocks_when_constraint_engine_is_empty():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=TrajectoryEvaluator(ConstraintEngine()),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -268,6 +324,8 @@ def test_gate_blocks_when_constraint_engine_is_empty():
         ),
         trajectory={"step": 1},
         objective="goal",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -284,6 +342,7 @@ def test_gate_halts_when_no_checkpoint_exists():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -291,6 +350,8 @@ def test_gate_halts_when_no_checkpoint_exists():
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.FAIL,
         ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -310,6 +371,7 @@ def test_gate_halts_when_explicit_checkpoint_missing():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -318,6 +380,8 @@ def test_gate_halts_when_explicit_checkpoint_missing():
             error_recovery=VerificationOutcome.FAIL,
         ),
         checkpoint_id="missing_cp",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -341,6 +405,7 @@ def test_gate_halts_when_restore_callback_raises():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -348,6 +413,8 @@ def test_gate_halts_when_restore_callback_raises():
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.FAIL,
         ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -371,6 +438,7 @@ def test_gate_halts_when_constraint_raises():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=evaluator,
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -380,6 +448,8 @@ def test_gate_halts_when_constraint_raises():
         ),
         trajectory="traj",
         objective="obj",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -399,6 +469,7 @@ def test_gate_halts_when_interrupt_authority_raises():
         interrupt_authority=FailingAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -406,6 +477,8 @@ def test_gate_halts_when_interrupt_authority_raises():
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
         ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -426,13 +499,16 @@ def test_gate_halts_fail_closed_on_runtime_none_managers():
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
     gate.interrupt_authority = None  # type: ignore[assignment]
     decision = gate.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
-        )
+        ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
     assert decision.allowed is False
     assert decision.action == "halt"
@@ -482,6 +558,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         interrupt_authority=MalformedAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
@@ -491,6 +568,8 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         ),
         trajectory={"step": 1},
         objective="safe",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -513,12 +592,15 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         interrupt_authority=BadFlagAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
     decision_flag = gate_bad_flag.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
-        )
+        ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
     assert decision_flag.allowed is False
     assert decision_flag.action == "halt"
@@ -539,12 +621,15 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
         interrupt_authority=InconsistentAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
     decision_inc = gate_inconsistent.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
-        )
+        ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
     assert decision_inc.allowed is False
     assert decision_inc.action == "halt"
@@ -553,6 +638,7 @@ def test_gate_halts_on_none_or_malformed_interrupt_signal(bad_signal):
 
 def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_interrupt_and_agi_veto():
     from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
     telemetry = {
         "cpu_usage": 35.0,
@@ -561,9 +647,13 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
         "memory_usage": 45.0,
     }
 
-    # 1. Normal step passes L4 gate and advances step_index
-    cycle = AgenticCognitiveCycle()
-    ok_res = cycle.step(telemetry)
+    # 1. Normal step passes L4 gate + S3 && S7 ActionGate and advances step_index
+    cycle = AgenticCognitiveCycle(
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+        authority_key_registry=_test_key_registry(),
+    )
+    ok_res = cycle.step(telemetry, authority_token=_test_authority_token())
     assert ok_res["halted"] is False
     assert ok_res["actuation_allowed"] is True
     assert ok_res["metacognitive_gate"]["allowed"] is True
@@ -577,6 +667,7 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.FAIL,
         ),
+        authority_token=_test_authority_token(),
     )
     assert halted_res["halted"] is True
     assert halted_res["actuation_allowed"] is False
@@ -587,8 +678,11 @@ def test_agentic_cognitive_cycle_step_rolls_back_and_halts_actuation_on_l4_inter
     assert cycle.step_index == 1
 
     # 3. AGI invariant checker rejection also rolls back live state and halts actuation
-    cycle_agi = AgenticCognitiveCycle(agi_invariant_checker=lambda _res: False)
-    agi_res = cycle_agi.step(telemetry)
+    cycle_agi = AgenticCognitiveCycle(
+        agi_invariant_checker=lambda _res: False,
+        authority_key_registry=_test_key_registry(),
+    )
+    agi_res = cycle_agi.step(telemetry, authority_token=_test_authority_token())
     assert agi_res["halted"] is True
     assert agi_res["actuation_allowed"] is False
     assert agi_res["plan"]["selected_action"] is None
@@ -635,13 +729,16 @@ def test_gate_preserves_rollback_error_when_authority_raises():
         interrupt_authority=FailingAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     decision = gate.enforce(
         profile=MetacognitiveProfile(
             metacognitive_accuracy=VerificationOutcome.PASS,
             error_recovery=VerificationOutcome.PASS,
-        )
+        ),
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
     )
 
     assert decision.allowed is False
@@ -753,6 +850,7 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
         interrupt_authority=InterruptAuthority(),
         rollback_manager=rollback_manager,
         trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=_test_key_registry(),
     )
 
     # Orphaned PREPARED row blocks both evaluate_readonly and enforce without mutating layers
@@ -764,7 +862,13 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     assert ro_decision.action == "halt"
     assert "prepared" in ro_decision.reason.lower()
 
-    enf_decision = gate.enforce(healthy_profile, trajectory={"step": 1}, objective="ok")
+    enf_decision = gate.enforce(
+        healthy_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+    )
     assert enf_decision.allowed is False
     assert enf_decision.action == "halt"
     assert "prepared" in enf_decision.reason.lower()
@@ -775,7 +879,13 @@ def test_gate_fails_closed_while_prepared_rollback_lease_exists_until_reconciled
     assert rollback_manager.reconcile_prepared_rollback() == "COMPENSATED"
     assert rollback_manager.has_prepared_rollback is False
 
-    ok_decision = gate.enforce(healthy_profile, trajectory={"step": 2}, objective="ok")
+    ok_decision = gate.enforce(
+        healthy_profile,
+        trajectory={"step": 2},
+        objective="ok",
+        authority_token=_test_authority_token(),
+        required_capability="actuate:runtime",
+    )
     assert ok_decision.allowed is True
     assert ok_decision.action == "continue"
 
@@ -791,9 +901,9 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
         "active_connections": 150.0,
         "memory_usage": 45.0,
     }
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(authority_key_registry=_test_key_registry())
     # Run one valid step so _previous_latent is populated and curiosity.learn() would run
-    ok_res = cycle.step(telemetry)
+    ok_res = cycle.step(telemetry, authority_token=_test_authority_token())
     assert ok_res["halted"] is False
     assert cycle.rollback_manager.has_prepared_lease is False
 
@@ -843,3 +953,386 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
         cycle.decide(telemetry, mutate=True)
     assert cycle.halted is True
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+
+def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
+    from arkhe_runtime.metacognition import (
+        DitlReplayRegistry,
+        GraduatedResponse,
+        ProvisionalPermissionState,
+        StageJumpError,
+    )
+
+    now = time.time()
+    priv_hex, pub_hex = generate_authority_keypair()
+    untrusted_priv_hex, _ = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    epoch_id = 1
+
+    # 1. GraduatedResponse enforces |next - prev| <= 1 directly
+    gr = GraduatedResponse(GraduatedStage.NOMINAL)
+    assert gr.can_transition(GraduatedStage.THROTTLED) is True
+    assert gr.can_transition(GraduatedStage.SANDBOX_HOLD) is False
+    with pytest.raises(StageJumpError):
+        gr.transition(GraduatedStage.SANDBOX_HOLD, reason="illegal jump")
+    tr = gr.transition(GraduatedStage.THROTTLED, reason="step to stage 1", now_unix_secs=now)
+    assert tr.previous_stage is GraduatedStage.NOMINAL
+    assert tr.next_stage is GraduatedStage.THROTTLED
+    assert gr.current_stage is GraduatedStage.THROTTLED
+
+    # 1b. InterruptAuthority.analyze_profile() synchronizes graduated_response without stage skip
+    ia = InterruptAuthority(epoch_id=epoch_id)
+    sig_rb = ia.analyze_profile(
+        MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        )
+    )
+    assert sig_rb.stage is GraduatedStage.ROLLBACK_ONLY
+    assert ia.graduated_response.current_stage is GraduatedStage.ROLLBACK_ONLY
+    assert all(
+        abs(int(h.next_stage) - int(h.previous_stage)) <= 1 for h in ia.graduated_response.history
+    )
+
+    # 2. MetacognitiveGate blocks missing token, missing capability, and illegal stage jump (0 -> 2)
+    restored = {}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
+    )
+    rollback_manager.save_checkpoint("cp_stage", {"core": {"ok": True}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(epoch_id=epoch_id),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+    )
+    passing_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    gripper_token = AuthorityToken.sign(
+        token_id="tok-gripper-main",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+
+    # Omitted authority_token fails closed
+    missing_tok_decision = gate.enforce(
+        profile=passing_profile,
+        required_capability="actuate:gripper",
+    )
+    assert missing_tok_decision.allowed is False
+    assert "authority_token_missing" in (missing_tok_decision.error or "")
+
+    # Omitted required_capability fails closed
+    missing_cap_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=gripper_token,
+    )
+    assert missing_cap_decision.allowed is False
+    assert "required_capability_missing" in (missing_cap_decision.error or "")
+
+    # Illegal stage jump (0 -> 2) fails closed
+    jump_decision = gate.enforce(
+        profile=passing_profile,
+        requested_stage=GraduatedStage.SANDBOX_HOLD,
+        authority_token=gripper_token,
+        required_capability="actuate:gripper",
+    )
+    assert jump_decision.allowed is False
+    assert "illegal_stage_jump" in (jump_decision.error or jump_decision.reason)
+    assert jump_decision.stage is GraduatedStage.NOMINAL
+    assert gate.graduated_response.current_stage is GraduatedStage.NOMINAL
+
+    # Valid step 0 -> 1 succeeds with signed Ed25519 token
+    step1_decision = gate.enforce(
+        profile=passing_profile,
+        requested_stage=GraduatedStage.THROTTLED,
+        authority_token=gripper_token,
+        required_capability="actuate:gripper",
+    )
+    assert step1_decision.allowed is True
+    assert step1_decision.stage is GraduatedStage.THROTTLED
+    assert step1_decision.previous_stage is GraduatedStage.NOMINAL
+    assert gate.graduated_response.current_stage is GraduatedStage.THROTTLED
+
+    # 3. AuthorityToken Ed25519 negative vectors: forged, untrusted, wrong epoch, wildcard, revoked
+    forged_token = AuthorityToken(
+        token_id="tok-forged",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        signature_hex="aa" * 64,
+        issuer_pubkey_hex=pub_hex,
+    )
+    with pytest.raises(AuthorityTokenError, match="invalid_signature"):
+        forged_token.verify(key_registry=registry, expected_epoch_id=epoch_id)
+    forged_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=forged_token,
+        required_capability="actuate:gripper",
+    )
+    assert forged_decision.allowed is False
+
+    untrusted_token = AuthorityToken.sign(
+        token_id="tok-untrusted",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=untrusted_priv_hex,
+    )
+    assert (
+        gate.enforce(
+            profile=passing_profile,
+            authority_token=untrusted_token,
+            required_capability="actuate:gripper",
+        ).allowed
+        is False
+    )
+
+    wrong_epoch_token = AuthorityToken.sign(
+        token_id="tok-stale-epoch",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id + 1,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+    wrong_epoch_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=wrong_epoch_token,
+        required_capability="actuate:gripper",
+    )
+    assert wrong_epoch_decision.allowed is False
+    assert "epoch_mismatch" in (wrong_epoch_decision.error or "")
+
+    wildcard_token = AuthorityToken.sign(
+        token_id="tok-wildcard",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="*",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+    assert (
+        gate.enforce(
+            profile=passing_profile,
+            authority_token=wildcard_token,
+            required_capability="actuate:gripper",
+        ).allowed
+        is False
+    )
+
+    revoked_token = AuthorityToken.sign(
+        token_id="tok-revoked-1",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+    sibling_token = AuthorityToken.sign(
+        token_id="tok-valid-2",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+
+    revoked_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=revoked_token,
+        revoked_token_ids={"tok-revoked-1"},
+        required_capability="actuate:gripper",
+    )
+    assert revoked_decision.allowed is False
+    assert "revoked" in revoked_decision.reason.lower()
+
+    sibling_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=sibling_token,
+        revoked_token_ids={"tok-revoked-1"},
+        required_capability="actuate:gripper",
+    )
+    assert sibling_decision.allowed is True
+
+    # 4. VerificationOutcome.INCONCLUSIVE emits ProvisionalPermissionToken (EpistemicHold)
+    inconclusive_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    hold_decision = gate.enforce(
+        profile=inconclusive_profile,
+        authority_token=sibling_token,
+        required_capability="actuate:gripper",
+    )
+    assert hold_decision.allowed is False
+    assert hold_decision.epistemic_hold is True
+    assert hold_decision.stage is GraduatedStage.SANDBOX_HOLD
+    assert gate.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+    assert hold_decision.provisional_token is not None
+    pending_token = hold_decision.provisional_token
+    assert pending_token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
+    assert pending_token.is_actuation_allowed(now_unix_secs=now) is False
+
+    # Arbitrary non-empty ditl_approval_hash is rejected fail-closed
+    arb_ditl_decision = gate.enforce(
+        profile=inconclusive_profile,
+        authority_token=sibling_token,
+        required_capability="actuate:gripper",
+        ditl_approval_hash="0x" + "11" * 32,
+    )
+    assert arb_ditl_decision.allowed is False
+    assert arb_ditl_decision.epistemic_hold is True
+
+    # Signed DITL envelope with wrong token_id or wrong operation_id is rejected
+    wrong_tok_env = DitlApprovalEnvelope.sign(
+        token_id="ephold-wrong-id",
+        operation_id=pending_token.operation_id,
+        epoch_id=epoch_id,
+        nonce="ditl-nonce-bad-1",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=30.0,
+        private_key_hex=priv_hex,
+    )
+    assert (
+        gate.enforce(
+            profile=inconclusive_profile,
+            authority_token=sibling_token,
+            required_capability="actuate:gripper",
+            ditl_approval_hash=wrong_tok_env,
+        ).allowed
+        is False
+    )
+
+    # Legitimate signed Ed25519 DITL envelope lifts EpistemicHold once
+    valid_ditl_env = DitlApprovalEnvelope.sign(
+        token_id=pending_token.token_id,
+        operation_id=pending_token.operation_id,
+        epoch_id=epoch_id,
+        nonce="ditl-nonce-ok-1",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=30.0,
+        private_key_hex=priv_hex,
+    )
+    ditl_decision = gate.enforce(
+        profile=inconclusive_profile,
+        authority_token=sibling_token,
+        required_capability="actuate:gripper",
+        ditl_approval_hash=valid_ditl_env.to_json(),
+    )
+    assert ditl_decision.allowed is True
+    assert ditl_decision.epistemic_hold is False
+    assert ditl_decision.stage is GraduatedStage.THROTTLED
+    assert gate.graduated_response.current_stage is GraduatedStage.THROTTLED
+    assert ditl_decision.provisional_token is not None
+    assert ditl_decision.provisional_token.state is ProvisionalPermissionState.APPROVED
+    assert ditl_decision.provisional_token.is_actuation_allowed() is True
+    assert (
+        ditl_decision.provisional_token.is_actuation_allowed(
+            now_unix_secs=ditl_decision.provisional_token.issued_at_unix_secs
+            + ditl_decision.provisional_token.ttl_secs
+            + 1.0
+        )
+        is False
+    )
+
+    # Replay of the exact same DITL envelope is rejected fail-closed
+    replay_decision = gate.enforce(
+        profile=inconclusive_profile,
+        authority_token=sibling_token,
+        required_capability="actuate:gripper",
+        ditl_approval_hash=valid_ditl_env,
+    )
+    assert replay_decision.allowed is False
+    assert replay_decision.epistemic_hold is True
+
+    # 5. verdict.veto=True with INCONCLUSIVE cannot be overridden by any DITL approval
+    veto_gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(epoch_id=epoch_id),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=TrajectoryEvaluator(
+            ConstraintEngine([StaticConstraint("safety", VerificationOutcome.INCONCLUSIVE)])
+        ),
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+        ditl_replay_registry=DitlReplayRegistry(),
+    )
+    veto_ditl_env = DitlApprovalEnvelope.sign(
+        token_id="ephold-veto-attempt",
+        operation_id="trajectory_verdict_gate",
+        epoch_id=epoch_id,
+        nonce="ditl-nonce-veto-1",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=30.0,
+        private_key_hex=priv_hex,
+    )
+    veto_decision = veto_gate.enforce(
+        profile=passing_profile,
+        trajectory={"step": 1},
+        objective="safe",
+        authority_token=sibling_token,
+        required_capability="actuate:gripper",
+        ditl_approval_hash=veto_ditl_env,
+    )
+    assert veto_decision.allowed is False
+    assert veto_decision.verdict is not None
+    assert veto_decision.verdict.veto is True
+    assert veto_decision.epistemic_hold is False
+    assert veto_decision.stage is GraduatedStage.ROLLBACK_ONLY
+    assert veto_gate.graduated_response.current_stage is GraduatedStage.ROLLBACK_ONLY
+    assert all(
+        abs(int(h.next_stage) - int(h.previous_stage)) <= 1
+        for h in veto_gate.graduated_response.history
+    )
+
+    # 6. Execution at GraduatedStage.HALT is rejected immediately even with valid signed token
+    halt_gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(epoch_id=epoch_id),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+        initial_stage=GraduatedStage.HALT,
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+    )
+    halt_token = AuthorityToken.sign(
+        token_id="tok-halt-ceiling",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.HALT,
+        private_key_hex=priv_hex,
+    )
+    halt_decision = halt_gate.enforce(
+        profile=passing_profile,
+        authority_token=halt_token,
+        required_capability="actuate:gripper",
+    )
+    assert halt_decision.allowed is False
+    assert halt_decision.stage is GraduatedStage.HALT
+    assert "containment_stage_blocks_execution" in (halt_decision.error or "")

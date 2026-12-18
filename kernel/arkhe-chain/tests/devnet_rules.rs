@@ -336,6 +336,7 @@ impl Net {
             seal_at: (index == 0).then_some(TS),
             announce: None,
             settlement: None,
+            settlement_bridge: None,
         })
         .await
     }

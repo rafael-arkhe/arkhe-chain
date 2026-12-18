@@ -1,14 +1,14 @@
 //! Hardware E-stop driver abstraction and EtherCAT CiA 402 preemption adapter (`CG-2`, `CG-4`, `CG-5`).
 //!
-//! Bridges `arkhe-safety-daemon` to `arkhe-ethercat-bus::barrier::EtherCatPreemptionDriver`
+//! Bridges `arkhe-safety-daemon` to `arkhe-ethercat-types::barrier::EtherCatPreemptionDriver`
 //! (`SafeStopMode::QuickStop` and `SafeStopMode::SafeTorqueOff`) plus a fail-closed physical
 //! hardware E-stop input line. All hot-path operations are lock-free and allocation-free.
 
 #[cfg(not(any(test, feature = "sim-test-only")))]
-use arkhe_ethercat_bus::barrier::FailClosedFsoePlcBridge;
+use arkhe_ethercat_types::barrier::FailClosedFsoePlcBridge;
 #[cfg(any(test, feature = "sim-test-only"))]
-use arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge;
-use arkhe_ethercat_bus::barrier::{EtherCatPreemptionDriver, SafeStopMode};
+use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
+use arkhe_ethercat_types::barrier::{EtherCatPreemptionDriver, SafeStopMode};
 use arkhe_safety_core::{
     FsoeCommand, FsoePlcBridge, HardwareEStopState, SafetyAdmitReceipt, SafetyLayer, SafetyLimits,
 };
@@ -84,7 +84,10 @@ impl std::fmt::Debug for EtherCatHardwareEStopAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EtherCatHardwareEStopAdapter")
             .field("sto_confirmed", &self.fsoe_bridge.is_sto_confirmed())
-            .field("quick_stop_confirmed", &self.fsoe_bridge.is_quick_stop_confirmed())
+            .field(
+                "quick_stop_confirmed",
+                &self.fsoe_bridge.is_quick_stop_confirmed(),
+            )
             .field("quick_stop_count", &self.quick_stop_invocations())
             .field("sto_count", &self.sto_invocations())
             .finish()
@@ -115,10 +118,14 @@ impl EtherCatHardwareEStopAdapter {
         #[cfg(not(any(test, feature = "sim-test-only")))]
         let bridge: Arc<dyn FsoePlcBridge + Send + Sync> = Arc::new(FailClosedFsoePlcBridge);
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), plc_key);
-        let quick_stop_driver =
-            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&bridge), SafeStopMode::QuickStop);
-        let sto_driver =
-            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&bridge), SafeStopMode::SafeTorqueOff);
+        let quick_stop_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
+            Arc::clone(&bridge),
+            SafeStopMode::QuickStop,
+        );
+        let sto_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
+            Arc::clone(&bridge),
+            SafeStopMode::SafeTorqueOff,
+        );
         Self {
             quick_stop_driver,
             sto_driver,
@@ -136,10 +143,14 @@ impl EtherCatHardwareEStopAdapter {
         fsoe_bridge: Arc<dyn FsoePlcBridge + Send + Sync>,
         safety_layer: SafetyLayer,
     ) -> Self {
-        let quick_stop_driver =
-            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&fsoe_bridge), SafeStopMode::QuickStop);
-        let sto_driver =
-            EtherCatPreemptionDriver::with_fsoe_bridge(Arc::clone(&fsoe_bridge), SafeStopMode::SafeTorqueOff);
+        let quick_stop_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
+            Arc::clone(&fsoe_bridge),
+            SafeStopMode::QuickStop,
+        );
+        let sto_driver = EtherCatPreemptionDriver::with_fsoe_bridge(
+            Arc::clone(&fsoe_bridge),
+            SafeStopMode::SafeTorqueOff,
+        );
         Self {
             quick_stop_driver,
             sto_driver,
@@ -320,7 +331,7 @@ impl HardwareEStopDriver for CompositeHardwareEStopDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge;
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_safety_core::{SafetyAdmitDecision, TorqueChannelKind, MAX_SAMPLE_AGE_US};
 
     #[test]
@@ -380,7 +391,10 @@ mod tests {
         let err = adapter
             .verify_actuation_frame(now_us + 200)
             .expect_err("encoder-only channel MUST be rejected by SafetyLayer::verify");
-        assert!(err.contains("EncoderOnlyNotTorqueChannel"), "unexpected err: {err}");
+        assert!(
+            err.contains("EncoderOnlyNotTorqueChannel"),
+            "unexpected err: {err}"
+        );
 
         // 3. Stale TOCTOU sample MUST fail closed.
         bridge.update_frame_with(true, |frame| {
@@ -389,7 +403,10 @@ mod tests {
         let stale_err = adapter
             .verify_actuation_frame(now_us + MAX_SAMPLE_AGE_US + 1)
             .expect_err("stale sample MUST be rejected against TOCTOU");
-        assert!(stale_err.contains("StaleSampleToctou"), "unexpected err: {stale_err}");
+        assert!(
+            stale_err.contains("StaleSampleToctou"),
+            "unexpected err: {stale_err}"
+        );
 
         // 4. QuickStop (0x0002) and SafeTorqueOff (0x0000) MUST require confirmed FSoE PLC ACK.
         bridge.set_reject_acks(true);

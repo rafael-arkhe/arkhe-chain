@@ -11,5 +11,8 @@ hex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "net"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

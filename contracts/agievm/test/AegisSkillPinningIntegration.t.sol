@@ -9,7 +9,7 @@ import {IChatModel} from "../src/IChatModel.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock que reverte em `verifySkill` para validar o comportamento fail-closed do `ActionGate`.
 contract RevertingPolicyRegistry {
@@ -70,6 +70,7 @@ contract AegisSkillPinningIntegrationTest is Test {
         policyRegistry.setRelayer(relayer);
 
         gate = new ActionGate(safetyPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         gate.setGovernance(governance);
         vm.prank(governance);
         gate.setPolicyRegistry(policyRegistry);
@@ -156,5 +157,84 @@ contract AegisSkillPinningIntegrationTest is Test {
         ActionGate.GateResult memory res = gate.executeRequestV2(req);
         assertFalse(res.approved);
         assertEq(res.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+    }
+
+    function test_tool_call_with_zero_capability_flags_fails_closed() public {
+        vm.prank(governance);
+        policyRegistry.pinSkill(SKILL_ID, skillHashV1);
+
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
+
+        // 1. TOOL_CALL com capabilityFlags == 0 e campos de skill vazios deve falhar fechado.
+        ActionGate.ActionRequestV2 memory emptyReq;
+        emptyReq.proposalHash = PROPOSAL_HASH;
+        emptyReq.modelId = MODEL_ID;
+        emptyReq.nonce = 1;
+        emptyReq.prompt = PROMPT;
+        emptyReq.pubkey = abi.encodePacked(signer);
+        emptyReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        emptyReq.capabilityFlags = 0;
+        emptyReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        {
+            bytes32 digest = gate.computeRequestV2MessageHash(emptyReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+            emptyReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory emptyRes = gate.executeRequestV2(emptyReq);
+        assertFalse(emptyRes.approved);
+        assertEq(emptyRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(emptyRes.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 2. TOOL_CALL com capabilityFlags == 0 e skill não pinado preenchido deve falhar fechado.
+        ActionGate.ActionRequestV2 memory unpinnedReq;
+        unpinnedReq.proposalHash = PROPOSAL_HASH;
+        unpinnedReq.modelId = MODEL_ID;
+        unpinnedReq.nonce = 1;
+        unpinnedReq.prompt = PROMPT;
+        unpinnedReq.pubkey = abi.encodePacked(signer);
+        unpinnedReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        unpinnedReq.capabilityFlags = 0;
+        unpinnedReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        unpinnedReq.dappName = "juno.unpinned.v1";
+        unpinnedReq.skillHash = wrongSkillHash;
+        {
+            bytes32 digest = gate.computeRequestV2MessageHash(unpinnedReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+            unpinnedReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory unpinnedRes = gate.executeRequestV2(unpinnedReq);
+        assertFalse(unpinnedRes.approved);
+        assertEq(unpinnedRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(unpinnedRes.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 3. TOOL_CALL com capabilityFlags == 0 mesmo com dappName/skillHash pinados deve falhar fechado.
+        ActionGate.ActionRequestV2 memory pinnedReq;
+        pinnedReq.proposalHash = PROPOSAL_HASH;
+        pinnedReq.modelId = MODEL_ID;
+        pinnedReq.nonce = 1;
+        pinnedReq.prompt = PROMPT;
+        pinnedReq.pubkey = abi.encodePacked(signer);
+        pinnedReq.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        pinnedReq.capabilityFlags = 0;
+        pinnedReq.actionType = ActionGate.ActionType.TOOL_CALL;
+        pinnedReq.skillId = SKILL_ID;
+        pinnedReq.dappName = DAPP_NAME;
+        pinnedReq.skillHash = skillHashV1;
+        {
+            bytes32 digest = gate.computeRequestV2MessageHash(pinnedReq);
+            (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+            pinnedReq.signature = abi.encodePacked(r, s, v);
+        }
+
+        ActionGate.GateResult memory pinnedRes = gate.executeRequestV2(pinnedReq);
+        assertFalse(pinnedRes.approved);
+        assertEq(pinnedRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
+        assertEq(pinnedRes.receiptHash, bytes32(0));
+        assertEq(gate.lastNonce(signerKey), 0);
     }
 }

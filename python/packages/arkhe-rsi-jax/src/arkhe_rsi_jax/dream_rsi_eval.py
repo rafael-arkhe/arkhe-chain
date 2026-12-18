@@ -645,6 +645,11 @@ def run_dream_rsi_evaluation(
     alignment_metrics, coupled_trajectory = rsi_evidence.derive_alignment_and_coupled_trajectory(
         hist, mode="dream_rsi"
     )
+    extensions = rsi_evidence.build_extensions_attachment(
+        alignment_metrics=alignment_metrics,
+        coupled_trajectory=coupled_trajectory,
+    )
+    ext_digest = rsi_evidence.compute_extensions_digest(extensions)
     evidence_bundle = rsi_evidence.build_evidence_bundle(
         initial_state=adapted_state,
         hist=hist,
@@ -658,8 +663,7 @@ def run_dream_rsi_evaluation(
         nostr_private_key_hex=privkey,
         created_at=created_at,
         aux_rand=bundle_aux_rand,
-        alignment_metrics=alignment_metrics,
-        coupled_trajectory=coupled_trajectory,
+        extensions_digest=ext_digest,
     )
 
     # 5. Handoff WorkerExecutionRecord para arkhe-chain
@@ -705,6 +709,7 @@ def run_dream_rsi_evaluation(
     return {
         "report": report,
         "evidence_bundle": evidence_bundle,
+        "extensions": extensions,
         "worker_record": worker_record,
     }
 
@@ -740,6 +745,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--evidence-out",
         default=None,
         help="Caminho para gravar o bundle assinado arkhe.rsi.step_delta.v2 (JSON).",
+    )
+    parser.add_argument(
+        "--extensions-out",
+        default=None,
+        help="Caminho opcional para gravar o anexo canônico rsi_extensions.v1 (JSON).",
     )
     parser.add_argument(
         "--handoff-out",
@@ -798,7 +808,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.evidence_out:
         ev_path = rsi_evidence.write_evidence_bundle(args.evidence_out, result["evidence_bundle"])
+        ext_out_path = args.extensions_out or rsi_evidence.default_extensions_path(
+            args.evidence_out
+        )
+        written_ext = rsi_evidence.write_extensions_attachment(ext_out_path, result["extensions"])
         print(f"Evidência v2 salva em {ev_path}")
+        print(f"Anexo rsi_extensions.v1 salvo em {written_ext}")
     if args.handoff_out:
         ho_path = arkhe_chain_handoff.write_worker_execution_record(
             args.handoff_out, result["worker_record"]

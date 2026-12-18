@@ -82,7 +82,10 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         ed25519_pubkey: gw_ed.verifying_key().to_bytes(),
     };
 
-    let now_secs = 1_770_000_200u64;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let afir_kp = MlDsa65KeyPair::generate();
     let afir_pubkey = afir_kp.public.clone();
     let afir_signer = AfirSigner::new(afir_kp);
@@ -134,12 +137,14 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         "client-wal",
         &client_sk,
         serde_json::to_vec(&HyperspaceMessage::SubmitMmrAnchor {
-            commitment: MmrAnchorCommitment {
-                device_id: "dev-wal-1".into(),
-                checkpoint_seq: 1,
-                bagged_peak_hash: arkhe_core::hash_blake3(b"mmr-peak-wal-1"),
-                total_leaves: 8,
-            },
+            commitment: MmrAnchorCommitment::new_signed(
+                "dev-wal-1".into(),
+                1,
+                arkhe_core::hash_blake3(b"mmr-peak-wal-1"),
+                8,
+                &gw_pqc,
+                &gw_ed,
+            ),
         })
         .unwrap(),
         now_secs,
@@ -179,11 +184,13 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             .expect("registrar chave AFiR confiável");
 
         assert!(matches!(
-            engine.process_authenticated_frame(&dag_frame, now_secs),
+            engine.process_authenticated_frame(&dag_frame, now_secs).await,
             HyperspaceResponse::Ack { block_hash, round: 1 } if block_hash == expected_block_hash
         ));
         assert!(matches!(
-            engine.process_authenticated_frame(&mmr_frame, now_secs),
+            engine
+                .process_authenticated_frame(&mmr_frame, now_secs)
+                .await,
             HyperspaceResponse::Rejected { .. }
         ));
         assert_eq!(
@@ -226,7 +233,9 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
         );
 
         // Reenviar o mesmo frame após o reinício deve ser rejeitado pelo AfirReplayGuard restaurado.
-        let replay_resp = reopened.process_authenticated_frame(&mmr_frame, now_secs + 1);
+        let replay_resp = reopened
+            .process_authenticated_frame(&mmr_frame, now_secs + 1)
+            .await;
         assert!(
             matches!(replay_resp, HyperspaceResponse::Rejected { .. }),
             "replay pós-reinício deve ser rejeitado, obtido: {replay_resp:?}"
@@ -249,7 +258,9 @@ async fn hyperspace_persists_dag_replay_and_anchors_across_restart() {
             serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
             now_secs + 2,
         );
-        let poisoned_resp = reopened.process_authenticated_frame(&query_frame, now_secs + 2);
+        let poisoned_resp = reopened
+            .process_authenticated_frame(&query_frame, now_secs + 2)
+            .await;
         assert!(
             matches!(poisoned_resp, HyperspaceResponse::Rejected { .. }),
             "mutex envenenado deve retornar Rejected sem pânico, obtido: {poisoned_resp:?}"

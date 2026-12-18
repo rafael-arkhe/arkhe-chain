@@ -255,17 +255,26 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="content_copy"></mat-icon>
                   <span>Copiar Saída CLI</span>
                 </button>
-                <app-report-export-actions
-                  testIdPrefix="cockpit"
-                  (exportJson)="exportReportJson.emit()"
-                  (exportCsv)="exportReportCsv.emit()" />
                 <button
                   type="button"
                   data-testid="cockpit-download-ledger-btn"
                   (click)="downloadLedger.emit()"
                   class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="code"></mat-icon>
-                  <span>Exportar JSON</span>
+                  <span>Exportar Ledger</span>
+                </button>
+                <app-report-export-actions
+                  testIdPrefix="cockpit"
+                  (exportJson)="exportReportJson.emit()"
+                  (exportCsv)="exportReportCsv.emit()" />
+                <button
+                  type="button"
+                  data-testid="cockpit-print-report"
+                  aria-label="Imprimir relatório de verificação"
+                  (click)="printReport.emit()"
+                  class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
+                  <span>Imprimir</span>
                 </button>
               </div>
             </div>
@@ -653,6 +662,7 @@ export class CockpitTabComponent {
   readonly downloadLedger = output<void>();
   readonly exportReportJson = output<void>();
   readonly exportReportCsv = output<void>();
+  readonly printReport = output<void>();
   readonly selectScenario = output<string>();
   readonly toggleArtifactTrustPolicy = output<void>();
   readonly openAudioTab = output<void>();

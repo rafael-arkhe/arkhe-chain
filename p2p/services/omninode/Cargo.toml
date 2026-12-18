@@ -11,6 +11,8 @@ zkvm-local-prover = ["zkvm-prover", "arkhe-zkvm-prover/local-prover"]
 zkvm-bonsai = ["zkvm-prover", "arkhe-zkvm-prover/bonsai"]
 
 [dependencies]
+# Justificativa: publicação atômica e leitura lock-free de snapshots pré-validados em ReputationStakeAdmissionPolicy::check_peer (já presente no Cargo.lock).
+arc-swap = "1.9"
 arkhe-ann-spec.workspace = true
 arkhe-health = { workspace = true, features = ["axum", "heartbeat"] }
 arkhe-observability = { workspace = true, features = ["axum"] }
@@ -21,9 +23,20 @@ arkhe-afir.workspace = true
 arkhe-spice.workspace = true
 arkhe-inference-router.workspace = true
 arkhe-omninode-client.workspace = true
-arkhe-p2p-guard.workspace = true
+arkhe-openclaw.workspace = true
+arkhe-consensus-core.workspace = true
+arkhe-p2p-guard = { workspace = true, features = ["libp2p"] }
 arkhe-sp1-prover.workspace = true
 arkhe-zkvm-prover = { workspace = true, optional = true }
+futures = "0.3"
+libp2p-connection-limits = "0.6"
+libp2p-core = "0.43"
+libp2p-identity = { version = "0.2", features = ["ed25519", "rand"] }
+libp2p-noise = "0.46"
+libp2p-request-response = { version = "0.29", features = ["cbor"] }
+libp2p-swarm = { version = "0.47", features = ["macros", "tokio"] }
+libp2p-tcp = { version = "0.44", features = ["tokio"] }
+libp2p-yamux = "0.47"
 opentelemetry.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

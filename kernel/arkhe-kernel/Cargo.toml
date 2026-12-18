@@ -13,9 +13,10 @@ ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-core = { path = "../arkhe-core" }
 arkhe-agi-lean-bridge.workspace = true
-arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", optional = true }
+arkhe-ethercat-types = { path = "../../integration/arkhe-ethercat-types", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
 arkhe-safety-core = { path = "../arkhe-safety-core" }
+arkhe-safety-lease-core.workspace = true
 arkhe-safety-protocol.workspace = true
 arkhe-safety-transport.workspace = true
 arkhe-safety-mcu = { path = "../../firmware/arkhe-safety-mcu" }
@@ -24,24 +25,23 @@ arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", defa
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sha3 = { version = "0.10", optional = true }
 thiserror.workspace = true
 wasmi.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 [features]
-default = ["std", "baremetal"]
+default = ["std"]
 std = []
-baremetal = ["dep:sha3"]
 sqlite-broker = ["std", "dep:rusqlite", "dep:uuid", "dep:curve25519-dalek"]
 sqlite-activation = ["std", "dep:rusqlite"]
-ethercat-dispatch = ["std", "dep:arkhe-ethercat-bus"]
+ethercat-dispatch = ["std", "dep:arkhe-ethercat-types"]
 test-unbound-agi = []
-test-utils = ["arkhe-ethercat-bus?/sim-test-only"]
+test-utils = ["arkhe-ethercat-types?/sim-test-only"]
 
 [dev-dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
+arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

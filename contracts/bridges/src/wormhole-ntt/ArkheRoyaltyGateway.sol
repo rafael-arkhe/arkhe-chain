@@ -82,6 +82,12 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     /// @notice Wormhole chain ID for Solana (chain 1).
     uint16 public constant SOLANA_WORMHOLE_CHAIN_ID = 1;
 
+    /// @notice Default local EVM Wormhole chain ID (Ethereum = 2), configurable via governance.
+    uint16 public constant DEFAULT_LOCAL_WORMHOLE_CHAIN_ID = 2;
+
+    /// @notice Maximum decimal precision preserved by Wormhole NTT TrimmedAmount.
+    uint8 public constant MAX_TRIMMED_DECIMALS = 8;
+
     /// @notice Domain-separated tag identifying the canonical binary ARKHE_NTT_PAYLOAD_V1 format.
     bytes32 public constant ARKHE_NTT_PAYLOAD_V1_TAG = keccak256("ARKHE_NTT_PAYLOAD_V1");
 
@@ -166,9 +172,11 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     IWormholeCore public wormhole;
     IWormholeTransceiver public wormholeTransceiver;
     NttMode public nttMode;
+    uint16 public localWormholeChainId;
 
     mapping(uint16 => bool) public allowedChains;
     mapping(uint16 => bytes32) public trustedEmitters;
+    mapping(uint16 => bytes32) public trustedSourceTokens;
     mapping(address => mapping(bytes32 => bool)) public usedClientNonces;
     mapping(bytes32 => OutboundTransfer) public outboundTransfers;
 
@@ -193,6 +201,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     error TokenDeliveryFailed(address recipient, uint256 expected, uint256 actual);
     error TransferAlreadyQueued(bytes32 nttManagerMessageDigest);
     error QueuedSettlementNotFound(bytes32 nttManagerMessageDigest);
+    error InvalidLocalChainId();
+    error NativeRefundFailed(address recipient, uint256 amount);
 
     event RoyaltyTokensBridged(
         bytes32 indexed transferId,
@@ -229,6 +239,8 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     );
 
     event TrustedEmitterUpdated(uint16 indexed chainId, bytes32 emitterAddress);
+    event TrustedSourceTokenUpdated(uint16 indexed chainId, bytes32 sourceToken);
+    event LocalWormholeChainIdUpdated(uint16 previousChainId, uint16 newChainId);
     event ChainAllowedUpdated(uint16 indexed chainId, bool allowed);
     event NttModeUpdated(NttMode previousMode, NttMode newMode);
     event WormholeTransceiverUpdated(address indexed previousTransceiver, address indexed newTransceiver);
@@ -411,10 +423,14 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         wormhole = IWormholeCore(wormholeCore);
         wormholeTransceiver = IWormholeTransceiver(transceiver);
         nttMode = initialMode;
+        localWormholeChainId = DEFAULT_LOCAL_WORMHOLE_CHAIN_ID;
 
         allowedChains[SOLANA_WORMHOLE_CHAIN_ID] = true;
         emit ChainAllowedUpdated(SOLANA_WORMHOLE_CHAIN_ID, true);
     }
+
+    /// @notice Accepts native token refunds returned by `INttManager.transfer` when `msg.value` exceeds delivery cost.
+    receive() external payable {}
 
     /// @notice Locks or burns royalty tokens via Wormhole NTT with provenance hash binding.
     function bridgeRoyaltyTokens(
@@ -436,26 +452,30 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             revert DuplicateClientNonce(msg.sender, clientNonce);
         }
 
+        uint256 trimmedAmount = _trimAmountToTokenDecimals(amount, royaltyTokenDecimals);
+        if (trimmedAmount == 0) revert ZeroAmount();
+
         uint256 capacity = nttManager.getCurrentOutboundCapacity();
-        if (!shouldQueue && amount > capacity) {
-            revert OutboundCapacityExceeded(amount, capacity);
+        if (!shouldQueue && trimmedAmount > capacity) {
+            revert OutboundCapacityExceeded(trimmedAmount, capacity);
         }
 
         usedClientNonces[msg.sender][clientNonce] = true;
 
         transferId = computeTransferId(
-            block.chainid, msg.sender, workId, provenanceHash, amount, recipientChain, recipient, clientNonce
+            block.chainid, msg.sender, workId, provenanceHash, trimmedAmount, recipientChain, recipient, clientNonce
         );
 
-        royaltyToken.safeTransferFrom(msg.sender, address(this), amount);
-        royaltyToken.forceApprove(address(nttManager), amount);
+        royaltyToken.safeTransferFrom(msg.sender, address(this), trimmedAmount);
+        royaltyToken.forceApprove(address(nttManager), trimmedAmount);
 
         bytes memory transceiverInstructions = "";
         bytes memory additionalPayload =
-            encodeNttPayload(workId, provenanceHash, amount, recipient, nttMode, clientNonce);
+            encodeNttPayload(workId, provenanceHash, trimmedAmount, recipient, nttMode, clientNonce);
 
+        uint256 nativeBalanceBefore = address(this).balance - msg.value;
         nttSequence = nttManager.transfer{value: msg.value}(
-            amount,
+            trimmedAmount,
             recipientChain,
             recipient,
             bytes32(uint256(uint160(msg.sender))),
@@ -471,7 +491,7 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
             workId: workId,
             provenanceHash: provenanceHash,
             sender: msg.sender,
-            amount: amount,
+            amount: trimmedAmount,
             recipientChain: recipientChain,
             recipient: recipient,
             nttSequence: nttSequence,
@@ -480,8 +500,22 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         });
 
         emit RoyaltyTokensBridged(
-            transferId, workId, provenanceHash, msg.sender, amount, recipientChain, recipient, nttSequence, nttMode
+            transferId,
+            workId,
+            provenanceHash,
+            msg.sender,
+            trimmedAmount,
+            recipientChain,
+            recipient,
+            nttSequence,
+            nttMode
         );
+
+        uint256 nativeRefund = address(this).balance - nativeBalanceBefore;
+        if (nativeRefund > 0) {
+            (bool refunded,) = payable(msg.sender).call{value: nativeRefund}("");
+            if (!refunded) revert NativeRefundFailed(msg.sender, nativeRefund);
+        }
     }
 
     /// @notice Verifies a Wormhole VAA carrying an official NTT TransceiverMessage/NativeTokenTransfer
@@ -508,6 +542,11 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         if (consumedVaas[vm.hash]) revert VaaAlreadyConsumed(vm.hash);
 
         TransceiverMessage memory transceiverMsg = decodeTransceiverMessage(vm.payload);
+        bytes32 expectedRecipientManager = bytes32(uint256(uint160(address(nttManager))));
+        if (transceiverMsg.recipientNttManagerAddress != expectedRecipientManager) {
+            revert InvalidNttPayload("TransceiverMessage recipientNttManagerAddress mismatch");
+        }
+
         bytes32 digest = computeNttManagerMessageDigest(vm.emitterChainId, transceiverMsg.nttManagerPayload);
         if (pendingQueuedSettlements[digest].vaaHash != bytes32(0)) {
             revert TransferAlreadyQueued(digest);
@@ -515,6 +554,16 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
 
         NttManagerMessage memory managerMsg = decodeNttManagerMessage(transceiverMsg.nttManagerPayload);
         NativeTokenTransfer memory ntt = decodeNativeTokenTransfer(managerMsg.payload);
+        if (ntt.toChain != localWormholeChainId) {
+            revert InvalidNttPayload("NativeTokenTransfer toChain mismatch");
+        }
+        if (ntt.sourceToken == bytes32(0)) {
+            revert InvalidNttPayload("NativeTokenTransfer sourceToken is zero");
+        }
+        bytes32 expectedSourceToken = trustedSourceTokens[vm.emitterChainId];
+        if (expectedSourceToken != bytes32(0) && ntt.sourceToken != expectedSourceToken) {
+            revert InvalidNttPayload("NativeTokenTransfer sourceToken mismatch");
+        }
 
         (bytes32 payloadWorkId, bytes32 payloadProvenanceHash, uint256 amount, bytes32 recipientBytes,,) =
             decodeNttPayload(ntt.additionalPayload);
@@ -722,6 +771,24 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
         emit WormholeRoyaltyQueued(vaaHash, digest, workId, provenanceHash, recipient, amount, queuedAt);
     }
 
+    function _trimAmountToTokenDecimals(uint256 amount, uint8 tokenDecimals) internal pure returns (uint256) {
+        if (tokenDecimals > 18) {
+            revert InvalidNttPayload("invalid NTT decimals");
+        }
+        if (tokenDecimals <= MAX_TRIMMED_DECIMALS) {
+            if (amount > type(uint64).max) {
+                revert InvalidNttPayload("amount exceeds uint64 trimmed max");
+            }
+            return amount;
+        }
+        uint256 scale = 10 ** (tokenDecimals - MAX_TRIMMED_DECIMALS);
+        uint256 trimmed = amount / scale;
+        if (trimmed > type(uint64).max) {
+            revert InvalidNttPayload("amount exceeds uint64 trimmed max");
+        }
+        return trimmed * scale;
+    }
+
     function _untrimAmount(uint64 trimmedAmount, uint8 fromDecimals, uint8 toDecimals) internal pure returns (uint256) {
         if (fromDecimals > 18 || toDecimals > 18) {
             revert InvalidNttPayload("invalid NTT decimals");
@@ -792,6 +859,18 @@ contract ArkheRoyaltyGateway is AccessControl, Pausable, ReentrancyGuard {
     function setTrustedEmitter(uint16 chainId, bytes32 emitterAddress) external onlyRole(GOVERNANCE_ROLE) {
         trustedEmitters[chainId] = emitterAddress;
         emit TrustedEmitterUpdated(chainId, emitterAddress);
+    }
+
+    function setTrustedSourceToken(uint16 chainId, bytes32 sourceToken) external onlyRole(GOVERNANCE_ROLE) {
+        trustedSourceTokens[chainId] = sourceToken;
+        emit TrustedSourceTokenUpdated(chainId, sourceToken);
+    }
+
+    function setLocalWormholeChainId(uint16 newChainId) external onlyRole(GOVERNANCE_ROLE) {
+        if (newChainId == 0) revert InvalidLocalChainId();
+        uint16 previous = localWormholeChainId;
+        localWormholeChainId = newChainId;
+        emit LocalWormholeChainIdUpdated(previous, newChainId);
     }
 
     function setChainAllowed(uint16 chainId, bool allowed) external onlyRole(GOVERNANCE_ROLE) {

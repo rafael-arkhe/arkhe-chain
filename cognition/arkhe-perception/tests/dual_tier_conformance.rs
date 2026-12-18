@@ -1037,11 +1037,12 @@ fn loop_proprioceptivo_reporta_deadline_overruns_sem_reset_silencioso() {
     impl RealTimePacer for SlowTestPacer {
         fn sleep_until_ns(
             &mut self,
-            _clock: &MonotonicClock,
-            _deadline_ns: u64,
+            clock: &MonotonicClock,
+            deadline_ns: u64,
             _running: &AtomicBool,
-        ) {
+        ) -> u64 {
             std::thread::sleep(Duration::from_millis(self.extra_sleep_ms));
+            clock.now_ns().saturating_sub(deadline_ns)
         }
     }
 

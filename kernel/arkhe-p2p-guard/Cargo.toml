@@ -7,12 +7,16 @@ description = "Middleware unificado de segurança P2P fail-closed para arkhe-cha
 
 [features]
 default = []
-libp2p = ["dep:libp2p-connection-limits", "dep:libp2p-identity"]
+libp2p = ["dep:arc-swap", "dep:libp2p-connection-limits", "dep:libp2p-identity"]
 
 [dependencies]
+# Justificativa: publicação atômica e leitura lock-free de snapshots pré-validados em StakeAdmissionPolicy::check_peer (já presente no Cargo.lock).
+arc-swap = { version = "1.9", optional = true }
 blake3.workspace = true
 libp2p-connection-limits = { version = "0.6", optional = true }
-libp2p-identity = { version = "0.2", features = ["rand"], optional = true }
+libp2p-identity = { version = "0.2", features = ["ed25519", "rand"], optional = true }
+# Justificativa: evicção LRU estrita em O(1) nos shards de TokenBucketRateLimiter (já presente no Cargo.lock).
+lru = "0.12"
 serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

@@ -1,29 +1,125 @@
 use arkhe_omninode_client::{
-    CidV1, ContentAddressedFetcher, FetchError, Libp2pChunkServer, Libp2pContentFetcher,
-    Libp2pKeypair, P2pGuardPolicy, PeerId, CHUNK_FETCH_PROTOCOL,
+    ChunkRequest, ChunkResponse, CidV1, ContentAddressedFetcher, FetchError, Libp2pChunkServer,
+    Libp2pContentFetcher, CHUNK_FETCH_PROTOCOL,
+};
+use arkhe_p2p_guard::{
+    P2pGuardPolicy, StakeAdmissionConfig, StakeAdmissionPolicy, StakePeerRecord, StakeSnapshot,
 };
 use futures::StreamExt;
-use libp2p_core::{upgrade, Transport};
+use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_identity::{Keypair, PeerId};
 use libp2p_noise as noise;
 use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::dial_opts::DialOpts;
 use libp2p_swarm::{self as swarm, StreamProtocol, Swarm, SwarmEvent};
 use libp2p_tcp as tcp;
 use libp2p_yamux as yamux;
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+const TEST_SNAPSHOT_NOW: u64 = 1_770_000_000;
+
+fn build_stake_policy(admitted: &[(PeerId, u64, u32)]) -> Arc<StakeAdmissionPolicy> {
+    let mut records = HashMap::new();
+    for &(peer_id, bonded_stake, reputation_bps) in admitted {
+        records.insert(
+            peer_id,
+            StakePeerRecord {
+                bonded_stake,
+                reputation_bps,
+                jailed: false,
+            },
+        );
+    }
+    let snapshot = StakeSnapshot::new(records, TEST_SNAPSHOT_NOW);
+    let root = snapshot.state_root;
+    let config = StakeAdmissionConfig {
+        min_bonded_stake: 100_000,
+        min_reputation_bps: 5_000,
+        max_snapshot_age_secs: 300,
+        max_snapshot_future_skew_secs: 30,
+        current_epoch: 2,
+    };
+    Arc::new(
+        StakeAdmissionPolicy::with_snapshot(config, snapshot)
+            .with_clock(|| TEST_SNAPSHOT_NOW + 10)
+            .with_expected_state_root(root),
+    )
+}
+
+async fn hold_connection(
+    identity: Keypair,
+    remote_peer: PeerId,
+    remote_addr: Multiaddr,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let local_peer_id = identity.public().to_peer_id();
+    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise::Config::new(&identity).expect("noise"))
+        .multiplex(yamux::Config::default())
+        .boxed();
+    let behaviour = request_response::cbor::Behaviour::<ChunkRequest, ChunkResponse>::new(
+        [(
+            StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+            ProtocolSupport::Outbound,
+        )],
+        request_response::Config::default(),
+    );
+    let config =
+        swarm::Config::with_tokio_executor().with_idle_connection_timeout(Duration::from_secs(30));
+    let mut swarm = Swarm::new(transport, behaviour, local_peer_id, config);
+
+    swarm
+        .dial(
+            DialOpts::peer_id(remote_peer)
+                .addresses(vec![remote_addr])
+                .build(),
+        )
+        .expect("dial");
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (close_tx, mut close_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let mut ready_tx = Some(ready_tx);
+        loop {
+            tokio::select! {
+                _ = &mut close_rx => break,
+                event = swarm.select_next_some() => {
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = event {
+                        if peer_id == remote_peer {
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), ready_rx)
+        .await
+        .expect("conexão persistente deve estabelecer")
+        .expect("sinal de conexão");
+
+    (close_tx, handle)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_libp2p_fetcher_retrieves_and_verifies_chunks_over_real_transport() {
-    let server_keypair = Libp2pKeypair::generate_ed25519();
-    let expected_server_peer_id = server_keypair.public().to_peer_id();
-    let client_keypair = Libp2pKeypair::generate_ed25519();
-    let client_peer_id = client_keypair.public().to_peer_id();
+    let server_identity = Keypair::generate_ed25519();
+    let expected_server_peer_id = server_identity.public().to_peer_id();
+    let client_identity = Keypair::generate_ed25519();
+    let client_peer_id = client_identity.public().to_peer_id();
 
+    let admission = build_stake_policy(&[(client_peer_id, 200_000, 8_500)]);
     let server = Libp2pChunkServer::start(
+        server_identity,
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-        server_keypair,
+        admission,
         P2pGuardPolicy::default(),
-        [client_peer_id],
     )
     .await
     .expect("start libp2p chunk server");
@@ -39,8 +135,11 @@ async fn test_libp2p_fetcher_retrieves_and_verifies_chunks_over_real_transport()
         b"maliciously-substituted-weights".to_vec(),
     );
 
-    let fetcher = Libp2pContentFetcher::new(vec![(server.peer_id(), server.listen_addr().clone())])
-        .with_identity(client_keypair);
+    let fetcher = Libp2pContentFetcher::new(
+        client_identity,
+        vec![(server.peer_id(), server.listen_addr().clone())],
+    );
+    assert_eq!(fetcher.local_peer_id(), client_peer_id);
 
     // 1. Async fetch retrieves verified chunk over real libp2p transport
     let retrieved = fetcher
@@ -73,168 +172,98 @@ async fn test_libp2p_fetcher_retrieves_and_verifies_chunks_over_real_transport()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_libp2p_chunk_server_rejects_unlisted_peer_and_enforces_connection_and_rate_limits() {
-    let chunk_data = b"arkhe-protected-shard-payload-v1".to_vec();
-    let cid = CidV1::from_bytes(&chunk_data);
+async fn test_libp2p_chunk_server_denies_unstaked_sybil_peer_and_bounds_connections() {
+    let server_identity = Keypair::generate_ed25519();
+    let peer_1_kp = Keypair::generate_ed25519();
+    let peer_2_kp = Keypair::generate_ed25519();
+    let peer_3_kp = Keypair::generate_ed25519();
+    let sybil_kp = Keypair::generate_ed25519();
+    let low_stake_kp = Keypair::generate_ed25519();
 
-    // 1. Allowlist vazia deve falhar fechada para qualquer peer
-    let empty_server_key = Libp2pKeypair::generate_ed25519();
-    let empty_server = Libp2pChunkServer::start(
-        "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-        empty_server_key,
-        P2pGuardPolicy::default(),
-        Vec::<PeerId>::new(),
-    )
-    .await
-    .expect("start empty-allowlist server");
-    empty_server.insert(&cid, chunk_data.clone());
+    let admission = build_stake_policy(&[
+        (peer_1_kp.public().to_peer_id(), 250_000, 9_000),
+        (peer_2_kp.public().to_peer_id(), 250_000, 9_000),
+        (peer_3_kp.public().to_peer_id(), 250_000, 9_000),
+        (low_stake_kp.public().to_peer_id(), 10_000, 9_000), // abaixo de min_bonded_stake
+    ]);
 
-    let any_fetcher = Libp2pContentFetcher::new(vec![(
-        empty_server.peer_id(),
-        empty_server.listen_addr().clone(),
-    )])
-    .with_timeout(Duration::from_secs(3));
-    let empty_err = any_fetcher
-        .fetch_async(&cid)
-        .await
-        .expect_err("allowlist vazia deve rejeitar fail-closed");
-    assert!(
-        matches!(empty_err, FetchError::Transport(_) | FetchError::Timeout),
-        "esperado erro de transporte/timeout em allowlist vazia, obtido: {empty_err:?}"
-    );
-    empty_server.shutdown().await;
-
-    // 2. Servidor com identidade persistente, limite de 1 conexão e cota de 2 requisições (sem refill)
-    let server_key = Libp2pKeypair::generate_ed25519();
-    let expected_server_peer_id = server_key.public().to_peer_id();
-    let holder_key = Libp2pKeypair::generate_ed25519();
-    let allowed_key = Libp2pKeypair::generate_ed25519();
-    let unlisted_key = Libp2pKeypair::generate_ed25519();
-
-    let strict_policy = P2pGuardPolicy {
-        max_established_incoming: 1,
-        max_established_total: 1,
+    let guard_policy = P2pGuardPolicy {
+        max_established_incoming: 2,
+        max_established_total: 2,
         max_established_per_peer: 1,
-        max_pending_incoming: 1,
-        rate_limit_capacity: 2,
-        rate_limit_refill_per_sec: 0.0,
+        max_pending_incoming: 2,
         ..P2pGuardPolicy::default()
     };
 
     let server = Libp2pChunkServer::start(
+        server_identity,
         "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
-        server_key,
-        strict_policy,
-        [
-            holder_key.public().to_peer_id(),
-            allowed_key.public().to_peer_id(),
-        ],
+        admission,
+        guard_policy,
     )
     .await
-    .expect("start hardened libp2p chunk server");
-    assert_eq!(server.peer_id(), expected_server_peer_id);
+    .expect("iniciar servidor libp2p protegido");
+
+    let chunk_data = b"arkhe-staked-only-shard".to_vec();
+    let cid = CidV1::from_bytes(&chunk_data);
     server.insert(&cid, chunk_data.clone());
 
-    // 2a. PeerId anônimo / não listado na allowlist deve ser rejeitado
-    let unlisted_fetcher =
-        Libp2pContentFetcher::new(vec![(server.peer_id(), server.listen_addr().clone())])
-            .with_identity(unlisted_key)
-            .with_timeout(Duration::from_secs(3));
-    let unlisted_err = unlisted_fetcher
+    // 1. Par Sybil sem stake registrado é recusado imediatamente
+    let sybil_fetcher = Libp2pContentFetcher::new(
+        sybil_kp,
+        vec![(server.peer_id(), server.listen_addr().clone())],
+    )
+    .with_timeout(Duration::from_secs(2));
+    let sybil_err = sybil_fetcher
         .fetch_async(&cid)
         .await
-        .expect_err("peer não listado deve ser rejeitado");
-    assert!(
-        matches!(unlisted_err, FetchError::Transport(_) | FetchError::Timeout),
-        "peer não listado não deve receber chunk, obtido: {unlisted_err:?}"
-    );
+        .expect_err("par Sybil sem stake deve ser rejeitado");
+    assert!(matches!(
+        sybil_err,
+        FetchError::Transport(_) | FetchError::Timeout
+    ));
 
-    // 2b. Teto de conexões de connection_limits::Behaviour (max_established_incoming = 1)
-    let (connected_tx, connected_rx) = oneshot::channel();
-    let (release_holder_tx, mut release_holder_rx) = oneshot::channel();
-    let server_peer_id = server.peer_id();
-    let server_addr = server.listen_addr().clone();
-    let holder_task = tokio::spawn(async move {
-        let holder_peer_id = holder_key.public().to_peer_id();
-        let transport = tcp::tokio::Transport::new(tcp::Config::default())
-            .upgrade(upgrade::Version::V1Lazy)
-            .authenticate(noise::Config::new(&holder_key).expect("holder noise"))
-            .multiplex(yamux::Config::default())
-            .boxed();
-        let behaviour = request_response::cbor::Behaviour::<(), ()>::new(
-            [(
-                StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
-                ProtocolSupport::Outbound,
-            )],
-            request_response::Config::default(),
-        );
-        let config = swarm::Config::with_tokio_executor()
-            .with_idle_connection_timeout(Duration::from_secs(30));
-        let mut holder_swarm = Swarm::new(transport, behaviour, holder_peer_id, config);
-        holder_swarm.add_peer_address(server_peer_id, server_addr.clone());
-        holder_swarm.dial(server_addr).expect("holder dial");
-        let mut notified = Some(connected_tx);
-        loop {
-            tokio::select! {
-                _ = &mut release_holder_rx => break,
-                event = holder_swarm.select_next_some() => {
-                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = event {
-                        if peer_id == server_peer_id {
-                            if let Some(tx) = notified.take() {
-                                let _ = tx.send(());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
+    // 2. Par com stake abaixo do mínimo também é recusado
+    let low_stake_fetcher = Libp2pContentFetcher::new(
+        low_stake_kp,
+        vec![(server.peer_id(), server.listen_addr().clone())],
+    )
+    .with_timeout(Duration::from_secs(2));
+    assert!(low_stake_fetcher.fetch_async(&cid).await.is_err());
 
-    tokio::time::timeout(Duration::from_secs(5), connected_rx)
-        .await
-        .expect("holder deve estabelecer conexão")
-        .expect("holder signal");
+    // 3. Ocupa as 2 conexões simultâneas permitidas por connection_limits::Behaviour
+    let (close_1, handle_1) =
+        hold_connection(peer_1_kp, server.peer_id(), server.listen_addr().clone()).await;
+    let (close_2, handle_2) =
+        hold_connection(peer_2_kp, server.peer_id(), server.listen_addr().clone()).await;
 
-    let allowed_fetcher =
-        Libp2pContentFetcher::new(vec![(server.peer_id(), server.listen_addr().clone())])
-            .with_identity(allowed_key)
-            .with_timeout(Duration::from_secs(2));
-    let conn_limit_err = allowed_fetcher
+    // 4. Terceiro par admitido é bloqueado por connection_limits::Behaviour enquanto 2 conexões estão ativas
+    let peer_3_fetcher = Libp2pContentFetcher::new(
+        peer_3_kp,
+        vec![(server.peer_id(), server.listen_addr().clone())],
+    )
+    .with_timeout(Duration::from_secs(2));
+    let bounded_err = peer_3_fetcher
         .fetch_async(&cid)
         .await
-        .expect_err("2ª conexão simultânea deve ser rejeitada por connection_limits::Behaviour");
-    assert!(
-        matches!(
-            conn_limit_err,
-            FetchError::Transport(_) | FetchError::Timeout
-        ),
-        "esperada rejeição por limite de conexões, obtido: {conn_limit_err:?}"
-    );
+        .expect_err("3a conexão simultânea deve ser recusada por connection_limits::Behaviour");
+    assert!(matches!(
+        bounded_err,
+        FetchError::Transport(_) | FetchError::Timeout
+    ));
 
-    // Libera a 1ª conexão para validar a cota de taxa do peer autorizado
-    let _ = release_holder_tx.send(());
-    let _ = holder_task.await;
+    // 5. Após liberar uma conexão, o terceiro par admitido recupera o chunk normalmente
+    let _ = close_1.send(());
+    let _ = handle_1.await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 2c. TokenBucketRateLimiter<PeerId>: 2 requisições permitidas, 3ª rejeitada
-    for i in 0..2 {
-        let fetched = allowed_fetcher
-            .fetch_async(&cid)
-            .await
-            .unwrap_or_else(|e| panic!("requisição autorizada #{i} deve passar: {e}"));
-        assert_eq!(fetched, chunk_data);
-    }
-    let rate_limit_err = allowed_fetcher
+    let retrieved = peer_3_fetcher
         .fetch_async(&cid)
         .await
-        .expect_err("3ª requisição deve ser rejeitada pelo TokenBucketRateLimiter<PeerId>");
-    assert!(
-        matches!(
-            rate_limit_err,
-            FetchError::Transport(_) | FetchError::Timeout
-        ),
-        "esperada rejeição por rate limit, obtido: {rate_limit_err:?}"
-    );
+        .expect("par admitido deve conseguir buscar chunk após liberação de slot");
+    assert_eq!(retrieved, chunk_data);
 
+    let _ = close_2.send(());
+    let _ = handle_2.await;
     server.shutdown().await;
 }

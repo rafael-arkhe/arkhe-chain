@@ -61,4 +61,7 @@ test('dashboard exposes WCAG 2.2 landmarks, live regions, chart labels, substrat
  assert.ok(!html.includes('#8a6d3b'));
  assert.ok(js.includes('!e.altKey || !e.shiftKey'));
  assert.ok(js.includes('renderSubstratesList()'));
+ assert.match(js,/new Date\(\)\.toLocaleTimeString\(['"]pt-BR['"]\)/);
+ assert.equal((js.match(/toLocaleTimeString\(['"]pt-BR['"]\)/g)||[]).length,3);
+ assert.doesNotMatch(js,/toLocale(?:Time|Date)?String\(\s*\)/);
 });

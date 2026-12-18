@@ -23,7 +23,14 @@ import {
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
 import type { User } from '@/lib/types';
-import { Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import { Digest, Empty, LiveStatus, LoadingCards, Notice, PageTitle } from '@/components/ui';
+import {
+  armDestructiveConfirm,
+  describePendingConfirm,
+  disarmDestructiveConfirm,
+  isConfirmArmed,
+  type PendingDestructiveConfirm,
+} from '@/lib/governance-confirm';
 
 type RequestRow = {
   id: string;
@@ -105,6 +112,7 @@ export default function Credentials() {
   const [reinviteGuide, setReinviteGuide] = useState<RoleChangePrefill | null>(null);
   const [selected, setSelected] = useState('');
   const [showInvite, setShowInvite] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
   const pending = overview.data?.requests.filter(row => row.status === 'pending') || [];
   const invitations = overview.data?.invitations || [];
   const reviewing = pending.find(row => row.id === selected);
@@ -130,6 +138,7 @@ export default function Credentials() {
       setError((err as Error).message);
     } finally {
       setBusy(false);
+      setPendingConfirm(disarmDestructiveConfirm());
     }
   }
 
@@ -143,6 +152,7 @@ export default function Credentials() {
 
   return (
     <>
+      <LiveStatus visuallyHidden message={describePendingConfirm(pendingConfirm)} />
       <PageTitle eyebrow="IDENTIDADE / ACESSO / CONFIANÇA" title="Identidade & credenciais">
         <span className="tag">
           <KeyRound size={14} />
@@ -158,7 +168,10 @@ export default function Credentials() {
 
       <Tabs.Root
         value={activeTab}
-        onValueChange={value => setActiveTab(value as CredentialsTab)}
+        onValueChange={value => {
+          setActiveTab(value as CredentialsTab);
+          setPendingConfirm(disarmDestructiveConfirm());
+        }}
       >
         <Tabs.List className="credential-tabs-bar" aria-label="Abas de credenciais">
           <Tabs.Trigger value="human" className="credential-tab">
@@ -283,21 +296,57 @@ export default function Credentials() {
                             <td className="directory-validity-cell">{formatInviteValidity(row)}</td>
                             <td className="directory-actions-cell">
                               {row.status === 'pending' ? (
-                                <button
-                                  type="button"
-                                  className="directory-action-btn danger-soft"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void operation(async () => {
-                                      await api(`credentials/invitations/${row.id}`, undefined, 'DELETE');
-                                      setSuccess(
-                                        `Convite para ${row.email} revogado. O código anterior foi invalidado.`,
-                                      );
-                                    })
-                                  }
-                                >
-                                  Revogar
-                                </button>
+                                isConfirmArmed(pendingConfirm, 'revoke-invitation', row.id) ? (
+                                  <div
+                                    role="group"
+                                    aria-label={`Confirmar revogação do convite para ${row.email}`}
+                                    style={{ display: 'inline-flex', gap: '6px' }}
+                                    onKeyDown={event => {
+                                      if (event.key === 'Escape') {
+                                        event.preventDefault();
+                                        setPendingConfirm(disarmDestructiveConfirm());
+                                      }
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="directory-action-btn danger-soft"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void operation(async () => {
+                                          await api(`credentials/invitations/${row.id}`, undefined, 'DELETE');
+                                          setSuccess(
+                                            `Convite para ${row.email} revogado. O código anterior foi invalidado.`,
+                                          );
+                                        })
+                                      }
+                                    >
+                                      {busy ? 'Revogando…' : 'Confirmar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="directory-action-btn secondary"
+                                      autoFocus
+                                      disabled={busy}
+                                      onClick={() => setPendingConfirm(disarmDestructiveConfirm())}
+                                    >
+                                      Cancelar
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="directory-action-btn danger-soft"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      setPendingConfirm(
+                                        armDestructiveConfirm('revoke-invitation', row.id, row.email),
+                                      )
+                                    }
+                                  >
+                                    Revogar
+                                  </button>
+                                )
                               ) : (
                                 <span className="directory-muted">—</span>
                               )}
@@ -487,6 +536,7 @@ export default function Credentials() {
                           }
                           onClick={() => {
                             setSelected(row.id);
+                            setPendingConfirm(disarmDestructiveConfirm());
                             setError('');
                             setSuccess('');
                           }}
@@ -577,21 +627,63 @@ export default function Credentials() {
                           <ShieldCheck size={16} />
                           {busy ? 'Validando…' : 'Assinar e ativar credencial'}
                         </button>
-                        <button
-                          className="button secondary full reject-credential"
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void operation(async () => {
-                              await api(`credentials/requests/${reviewing.id}/reject`, {});
-                              setSelected('');
-                              setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
-                            })
-                          }
-                        >
-                          <XCircle size={16} />
-                          Rejeitar solicitação
-                        </button>
+                        {isConfirmArmed(pendingConfirm, 'reject-activation', reviewing.id) ? (
+                          <div
+                            role="group"
+                            aria-label={`Confirmar rejeição da solicitação de ${reviewing.name}`}
+                            style={{ display: 'flex', gap: '8px', marginTop: '10px' }}
+                            onKeyDown={event => {
+                              if (event.key === 'Escape') {
+                                event.preventDefault();
+                                setPendingConfirm(disarmDestructiveConfirm());
+                              }
+                            }}
+                          >
+                            <button
+                              className="button secondary full reject-credential"
+                              style={{ marginTop: 0 }}
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void operation(async () => {
+                                  await api(`credentials/requests/${reviewing.id}/reject`, {});
+                                  setSelected('');
+                                  setSuccess('Solicitação rejeitada. Nenhum acesso foi concedido.');
+                                })
+                              }
+                            >
+                              <XCircle size={16} />
+                              {busy ? 'Rejeitando…' : 'Confirmar'}
+                            </button>
+                            <button
+                              className="button secondary full"
+                              type="button"
+                              autoFocus
+                              disabled={busy}
+                              onClick={() => setPendingConfirm(disarmDestructiveConfirm())}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            className="button secondary full reject-credential"
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setPendingConfirm(
+                                armDestructiveConfirm(
+                                  'reject-activation',
+                                  reviewing.id,
+                                  reviewing.name,
+                                ),
+                              )
+                            }
+                          >
+                            <XCircle size={16} />
+                            Rejeitar solicitação
+                          </button>
+                        )}
                       </form>
                     ) : (
                       <div className="panel">

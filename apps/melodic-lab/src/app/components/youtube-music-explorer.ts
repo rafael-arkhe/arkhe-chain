@@ -1,5 +1,6 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
+import { buildYoutubeSearchQuery, TargetMetadata } from '../models/pipeline.model';
 import { PipelineService } from '../services/pipeline.service';
 import { AccessibleTextInput } from '../shared/accessible-form-controls';
 
@@ -8,23 +9,32 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [MatIconModule, AccessibleTextInput],
   template: `
+    @let session = pipeline.activeSession();
     <div class="rounded-2xl border border-slate-800 bg-slate-900/40 p-5 space-y-4">
       <!-- Section Header -->
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
             <mat-icon class="text-rose-500 text-lg" svgIcon="play_circle_filled"></mat-icon>
-            Gravações Oficiais no YouTube Music &bull; Prova Auditiva Forense
+            @if (session.kind === 'custom') {
+              Referências no YouTube Music &bull; Sessão Personalizada
+            } @else {
+              Gravações Oficiais no YouTube Music &bull; Prova Auditiva Forense
+            }
           </h2>
           <p class="text-xs text-slate-400">
-            Compare as gravações originais no YouTube Music com marcações de tempo precisas apontando para os ganchos melódicos disputados.
+            @if (session.kind === 'custom') {
+              Pesquise as faixas da sessão personalizada no YouTube Music ou no YouTube para comparação auditiva direta.
+            } @else {
+              Compare as gravações originais no YouTube Music com marcações de tempo precisas apontando para os ganchos melódicos disputados.
+            }
           </p>
         </div>
 
         <div class="flex items-center space-x-2">
           <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/10 text-rose-300 border border-rose-500/20">
             <mat-icon class="text-xs mr-1 text-rose-400" svgIcon="headphones"></mat-icon>
-            Prova Auditiva YouTube Music
+            {{ session.kind === 'custom' ? 'Busca no YouTube Music' : 'Prova Auditiva YouTube Music' }}
           </span>
         </div>
       </div>
@@ -43,7 +53,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           (enterPressed)="openCustomSearch()"
           accent="rose"
           extraClass="font-mono"
-          [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + targetA().artist + ' ' + targetA().title + ' vs ' + targetB().artist + ' ' + targetB().title + ')...'"
+          [placeholder]="'Buscar faixa ou artista no YouTube Music (ex.: ' + session.targetA.artist + ' ' + session.targetA.title + ' vs ' + session.targetB.artist + ' ' + session.targetB.title + ')...'"
         />
 
         <button
@@ -63,13 +73,24 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           <div>
             <div class="flex items-center justify-between">
               <span class="px-2 py-0.5 rounded text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 font-bold">
-                ALVO A &bull; OBRA ORIGINAL ({{ targetA().year }})
+                @if (session.kind === 'custom') {
+                  ALVO A &bull; FAIXA PERSONALIZADA
+                } @else {
+                  ALVO A &bull; OBRA ORIGINAL@if (session.targetA.year !== null) { ({{ session.targetA.year }})}
+                }
               </span>
-              <span class="text-slate-400 text-[11px]">{{ targetA().originalKey }} &bull; {{ targetA().bpm }} BPM</span>
+              <span class="text-slate-400 text-[11px]">
+                @if (session.targetA.originalKey) {
+                  {{ session.targetA.originalKey }} &bull;
+                }
+                {{ session.targetA.bpm }} BPM
+              </span>
             </div>
 
-            <h3 class="text-base font-bold text-white mt-2">{{ targetA().title }}</h3>
-            <p class="text-xs text-amber-400 font-medium">{{ targetA().artist }} &mdash; Álbum: {{ targetA().album || 'Lançamento Original' }}</p>
+            <h3 class="text-base font-bold text-white mt-2">{{ session.targetA.title }}</h3>
+            <p class="text-xs text-amber-400 font-medium">
+              {{ session.targetA.artist }}@if (session.kind === 'preset') { &mdash; Álbum: {{ session.targetA.album || 'Lançamento Original' }}} @else if (session.targetA.album) { &mdash; Álbum: {{ session.targetA.album }}}
+            </p>
 
             <!-- Hook timestamp highlight -->
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-amber-500/20 space-y-1">
@@ -77,13 +98,16 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
                 <span class="flex items-center gap-1">
                   <mat-icon class="text-sm" svgIcon="schedule"></mat-icon> Ponto de Referência do Gancho:
                 </span>
-                <span class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">{{ targetA().hookTimestamp || 'Entrada Melódica' }}</span>
+                <span class="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200">{{ session.targetA.hookTimestamp || (session.kind === 'custom' ? 'Trecho Personalizado' : 'Entrada Melódica') }}</span>
               </div>
               <p class="text-slate-300 italic text-[11px]">
-                "{{ targetA().hookLyrics || 'Melodia do motivo principal' }}"
+                "{{ session.targetA.hookLyrics || (session.kind === 'custom' ? 'Sequência melódica carregada na sessão atual' : 'Melodia do motivo principal') }}"
               </p>
               <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
-                Tonalidade: {{ targetA().originalKey }} &bull; {{ targetA().notes.length }} notas analisadas
+                @if (session.targetA.originalKey) {
+                  Tonalidade: {{ session.targetA.originalKey }} &bull;
+                }
+                {{ session.targetA.notes.length }} notas analisadas
               </p>
             </div>
           </div>
@@ -91,7 +115,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           <!-- YouTube Music Links -->
           <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
             <a
-              [href]="targetA().youtubeMusicUrl || getDynamicYtMusicUrl(targetA().artist + ' ' + targetA().title)"
+              [href]="session.targetA.youtubeMusicUrl || getDynamicYtMusicUrl(buildSearchQuery(session.targetA, false))"
               target="_blank"
               rel="noopener noreferrer"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 font-bold transition"
@@ -102,7 +126,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
             </a>
 
             <a
-              [href]="getDynamicYtSearchUrl(targetA().artist + ' ' + targetA().title + ' ' + targetA().year)"
+              [href]="getDynamicYtSearchUrl(buildSearchQuery(session.targetA, true))"
               target="_blank"
               rel="noopener noreferrer"
               class="text-slate-400 hover:text-white transition text-[11px]"
@@ -117,13 +141,24 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           <div>
             <div class="flex items-center justify-between">
               <span class="px-2 py-0.5 rounded text-[10px] bg-rose-500/20 text-rose-300 border border-rose-500/30 font-bold">
-                ALVO B &bull; SUPOSTA DERIVAÇÃO ({{ targetB().year }})
+                @if (session.kind === 'custom') {
+                  ALVO B &bull; FAIXA PERSONALIZADA
+                } @else {
+                  ALVO B &bull; SUPOSTA DERIVAÇÃO@if (session.targetB.year !== null) { ({{ session.targetB.year }})}
+                }
               </span>
-              <span class="text-slate-400 text-[11px]">{{ targetB().originalKey }} &bull; {{ targetB().bpm }} BPM</span>
+              <span class="text-slate-400 text-[11px]">
+                @if (session.targetB.originalKey) {
+                  {{ session.targetB.originalKey }} &bull;
+                }
+                {{ session.targetB.bpm }} BPM
+              </span>
             </div>
 
-            <h3 class="text-base font-bold text-white mt-2">{{ targetB().title }}</h3>
-            <p class="text-xs text-rose-400 font-medium">{{ targetB().artist }} &mdash; Álbum: {{ targetB().album || 'Suposta Infração' }}</p>
+            <h3 class="text-base font-bold text-white mt-2">{{ session.targetB.title }}</h3>
+            <p class="text-xs text-rose-400 font-medium">
+              {{ session.targetB.artist }}@if (session.kind === 'preset') { &mdash; Álbum: {{ session.targetB.album || 'Suposta Infração' }}} @else if (session.targetB.album) { &mdash; Álbum: {{ session.targetB.album }}}
+            </p>
 
             <!-- Hook timestamp highlight -->
             <div class="mt-3 p-3 rounded-lg bg-slate-900 border border-rose-500/20 space-y-1">
@@ -131,13 +166,16 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
                 <span class="flex items-center gap-1">
                   <mat-icon class="text-sm" svgIcon="schedule"></mat-icon> Ponto de Referência do Gancho:
                 </span>
-                <span class="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-200">{{ targetB().hookTimestamp || 'Trecho disputado' }}</span>
+                <span class="px-1.5 py-0.2 rounded bg-rose-500/20 text-rose-200">{{ session.targetB.hookTimestamp || (session.kind === 'custom' ? 'Trecho Personalizado' : 'Trecho disputado') }}</span>
               </div>
               <p class="text-slate-300 italic text-[11px]">
-                "{{ targetB().hookLyrics || 'Resposta melódica disputada' }}"
+                "{{ session.targetB.hookLyrics || (session.kind === 'custom' ? 'Sequência melódica carregada na sessão atual' : 'Resposta melódica disputada') }}"
               </p>
               <p class="text-[10px] text-[color:var(--arkhe-dark-text-muted)]">
-                Tonalidade: {{ targetB().originalKey }} &bull; {{ targetB().notes.length }} notas analisadas
+                @if (session.targetB.originalKey) {
+                  Tonalidade: {{ session.targetB.originalKey }} &bull;
+                }
+                {{ session.targetB.notes.length }} notas analisadas
               </p>
             </div>
           </div>
@@ -145,7 +183,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
           <!-- YouTube Music Links -->
           <div class="pt-2 border-t border-slate-800 flex items-center justify-between">
             <a
-              [href]="targetB().youtubeMusicUrl || getDynamicYtMusicUrl(targetB().artist + ' ' + targetB().title)"
+              [href]="session.targetB.youtubeMusicUrl || getDynamicYtMusicUrl(buildSearchQuery(session.targetB, false))"
               target="_blank"
               rel="noopener noreferrer"
               class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-rose-300 font-bold transition"
@@ -156,7 +194,7 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
             </a>
 
             <a
-              [href]="getDynamicYtSearchUrl(targetB().artist + ' ' + targetB().title + ' ' + targetB().year)"
+              [href]="getDynamicYtSearchUrl(buildSearchQuery(session.targetB, true))"
               target="_blank"
               rel="noopener noreferrer"
               class="text-slate-400 hover:text-white transition text-[11px]"
@@ -171,9 +209,11 @@ import { AccessibleTextInput } from '../shared/accessible-form-controls';
       <div class="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800/80 text-xs text-slate-300 flex items-start space-x-3">
         <mat-icon class="text-rose-400 shrink-0 mt-0.5 text-base" svgIcon="hearing"></mat-icon>
         <div class="space-y-1">
-          <p class="font-bold text-white">Guia Auditivo de Musicologia Forense:</p>
+          <p class="font-bold text-white">
+            {{ session.kind === 'custom' ? 'Guia Auditivo de Comparação Melódica:' : 'Guia Auditivo de Musicologia Forense:' }}
+          </p>
           <p class="text-slate-400 text-[11px] leading-relaxed">
-            Ao ouvir <strong class="text-amber-300">{{ targetA().title }}</strong> ({{ targetA().artist }}, {{ targetA().year }}) e <strong class="text-rose-300">{{ targetB().title }}</strong> ({{ targetB().artist }}, {{ targetB().year }}), observe a progressão dos saltos de intervalos relativos. O algoritmo de alinhamento Smith-Waterman calcula <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% de similaridade melódica</strong> (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? 'Acima do limiar conformal de infração' : 'Abaixo do limiar conformal' }}).
+            Ao ouvir <strong class="text-amber-300">{{ session.targetA.title }}</strong> ({{ session.targetA.artist }}@if (session.targetA.year !== null) {, {{ session.targetA.year }}}) e <strong class="text-rose-300">{{ session.targetB.title }}</strong> ({{ session.targetB.artist }}@if (session.targetB.year !== null) {, {{ session.targetB.year }}}), observe a progressão dos saltos de intervalos relativos. O algoritmo de alinhamento Smith-Waterman calcula <strong>{{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% de similaridade melódica</strong> (Status: {{ pipeline.decisionStatus() === 'above_threshold' ? (session.kind === 'custom' ? 'Acima do limiar conformal' : 'Acima do limiar conformal de infração') : 'Abaixo do limiar conformal' }}).
           </p>
         </div>
       </div>
@@ -185,11 +225,15 @@ export class YoutubeMusicExplorer {
   readonly searchQuery = signal<string>('');
 
   targetA() {
-    return this.pipeline.activeTargetA();
+    return this.pipeline.activeSession().targetA;
   }
 
   targetB() {
-    return this.pipeline.activeTargetB();
+    return this.pipeline.activeSession().targetB;
+  }
+
+  buildSearchQuery(target: TargetMetadata, includeYear = true): string {
+    return buildYoutubeSearchQuery(target, includeYear);
   }
 
   getDynamicYtMusicUrl(query: string): string {

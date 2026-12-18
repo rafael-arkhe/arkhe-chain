@@ -1,5 +1,22 @@
 from ..teleology.constraint_engine import VerificationOutcome
 from .gate import GateDecision, MetacognitiveGate
+from .graduated_response import (
+    AUTHORITY_TOKEN_SIGNATURE_DOMAIN,
+    DITL_APPROVAL_SIGNATURE_DOMAIN,
+    AuthorityKeyRegistry,
+    AuthorityToken,
+    AuthorityTokenError,
+    DitlApprovalEnvelope,
+    DitlReplayRegistry,
+    GraduatedResponse,
+    GraduatedStage,
+    ProvisionalPermissionState,
+    ProvisionalPermissionToken,
+    StageJumpError,
+    StageTransition,
+    authority_pubkey_hex_from_private_hex,
+    generate_authority_keypair,
+)
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import (
     Checkpoint,
@@ -11,16 +28,31 @@ from .rollback import (
 )
 
 __all__ = [
+    "AUTHORITY_TOKEN_SIGNATURE_DOMAIN",
+    "DITL_APPROVAL_SIGNATURE_DOMAIN",
+    "AuthorityKeyRegistry",
+    "AuthorityToken",
+    "AuthorityTokenError",
     "Checkpoint",
     "CheckpointHandle",
     "ContainmentStatus",
+    "DitlApprovalEnvelope",
+    "DitlReplayRegistry",
     "GateDecision",
+    "GraduatedResponse",
+    "GraduatedStage",
     "InterruptAuthority",
     "InterruptSignal",
     "KillSwitchEngagedError",
     "MetacognitiveGate",
     "MetacognitiveProfile",
+    "ProvisionalPermissionState",
+    "ProvisionalPermissionToken",
     "RollbackManager",
     "RollbackVerificationError",
+    "StageJumpError",
+    "StageTransition",
     "VerificationOutcome",
+    "authority_pubkey_hex_from_private_hex",
+    "generate_authority_keypair",
 ]

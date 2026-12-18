@@ -5,7 +5,15 @@ from __future__ import annotations
 import hashlib
 
 import numpy as np
-from arkhe_runtime.action_gate_client import ActionGateClient, LocalActionGateSimulator
+from arkhe_runtime.action_gate_client import (
+    REASON_G_FAIL_HEX,
+    REASON_REJECTED_SEAM_S7_FAILED_HEX,
+    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+    TERMINAL_STATE_E_EXEC,
+    TERMINAL_STATE_G_FAIL,
+    ActionGateClient,
+    LocalActionGateSimulator,
+)
 from arkhe_runtime.embodiment import SimulatedBody
 from arkhe_runtime.episodic_memory import (
     ZERO_BYTES32_HEX,
@@ -47,7 +55,7 @@ def _tx_hash(seed: int) -> str:
 
 def test_default_instantiation_succeeds_without_errors() -> None:
     planner = HierarchicalPlanner()
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(require_authority_token=False)
     report = cycle.step(NOMINAL)
     assert planner is not None
     assert report["halted"] is False
@@ -195,6 +203,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         body=SimulatedBody(),
         episodic_memory=memory,
         action_gate_client=evm_client,
+        require_authority_token=False,
     )
     r_evm = cycle_evm.step(NOMINAL, external_goal="COMPETENCE")
     assert evm_calls == 1
@@ -211,6 +220,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         wormgraph_client=InMemoryWormGraphClient(),
         action_gate_client=wg_client,
         strict_onchain_finality=False,
+        require_authority_token=False,
     )
     r_wg = cycle_wg.step(CRITICAL, external_goal="VIABILITY")
     assert len(wg_client.history) == 1
@@ -230,6 +240,7 @@ def test_single_action_gate_dispatch_per_step_for_evm_and_wormgraph_clients() ->
         body=gated_body,
         action_gate_client=LocalActionGateClient(),
         strict_onchain_finality=False,
+        require_authority_token=False,
     )
     assert gated_body.require_actuation_grant is True
     # Chamada direta sem grant falha fechado
@@ -261,6 +272,64 @@ def test_decide_mutate_false_is_side_effect_free_with_episodic_clients() -> None
     assert np.array_equal(cycle.projector.W1, w1_before)
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
     assert cycle.step_index == step_before
+
+
+def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing() -> None:
+    """Guardrail 1: falha fechado para G_FAIL sem action_gate_client ou com Seam S7 desabilitado."""
+    from unittest import mock
+
+    # 1. action_gate_client=None -> G_FAIL, actuation_allowed=False, 0 chamadas em body.apply
+    body_none = SimulatedBody()
+    cycle_none = AgenticCognitiveCycle(
+        body=body_none,
+        action_gate_client=None,
+        require_authority_token=False,
+    )
+    step_before = cycle_none.step_index
+    with mock.patch.object(body_none, "apply", wraps=body_none.apply) as apply_spy:
+        r_none = cycle_none.step(NOMINAL, external_goal="COMPETENCE")
+    assert r_none["actuation_allowed"] is False
+    assert r_none["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert r_none["action_gate"]["approved"] is False
+    assert r_none["action_gate"]["reason_code"] == REASON_G_FAIL_HEX
+    assert r_none["action_gate"]["metadata"]["cause_code"] == REASON_REJECTED_SEAM_S7_MISSING_HEX
+    assert apply_spy.call_count == 0
+    assert cycle_none.step_index == step_before
+
+    # 2. Cliente EVM com S3 aprovado mas Seam S7 ausente/falhando -> G_FAIL, 0 chamadas em body.apply
+    sim_no_s7 = LocalActionGateSimulator(seam_s7_enabled=False)
+    evm_client_no_s7 = ActionGateClient(executor=sim_no_s7.execute)
+    body_evm = SimulatedBody()
+    cycle_evm = AgenticCognitiveCycle(
+        body=body_evm,
+        episodic_memory=EpisodicMemoryAdapter(transport=sim_no_s7.rpc_transport),
+        action_gate_client=evm_client_no_s7,
+        require_authority_token=False,
+    )
+    with mock.patch.object(body_evm, "apply", wraps=body_evm.apply) as apply_spy_evm:
+        r_evm = cycle_evm.step(NOMINAL, external_goal="COMPETENCE")
+    assert r_evm["actuation_allowed"] is False
+    assert r_evm["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert r_evm["action_gate"]["approved"] is False
+    assert r_evm["action_gate"]["reason_code"] == REASON_REJECTED_SEAM_S7_FAILED_HEX
+    assert apply_spy_evm.call_count == 0
+
+    # 3. Cliente EVM com conjunção válida S3 && S7 -> E_EXEC com atuação executada
+    sim_ok = LocalActionGateSimulator(seam_s7_enabled=True)
+    evm_client_ok = ActionGateClient(executor=sim_ok.execute)
+    body_ok = SimulatedBody()
+    cycle_ok = AgenticCognitiveCycle(
+        body=body_ok,
+        episodic_memory=EpisodicMemoryAdapter(transport=sim_ok.rpc_transport),
+        action_gate_client=evm_client_ok,
+        require_authority_token=False,
+    )
+    with mock.patch.object(body_ok, "apply", wraps=body_ok.apply) as apply_spy_ok:
+        r_ok = cycle_ok.step(NOMINAL, external_goal="COMPETENCE")
+    assert r_ok["actuation_allowed"] is True
+    assert r_ok["terminal_state"] == TERMINAL_STATE_E_EXEC
+    assert r_ok["action_gate"]["approved"] is True
+    assert apply_spy_ok.call_count == 1
 
 
 def _encode_abi_gate_result_hex(
@@ -456,6 +525,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
             body=ok_body,
             action_gate_client=ok_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
         with (
             mock.patch.object(
@@ -499,6 +569,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
                 body=body,
                 action_gate_client=client,
                 strict_onchain_finality=True,
+                require_authority_token=False,
             )
             with (
                 mock.patch.object(
@@ -537,6 +608,7 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
             body=unbound_body,
             action_gate_client=unbound_client,
             strict_onchain_finality=True,
+            require_authority_token=False,
         )
         with (
             mock.patch.object(

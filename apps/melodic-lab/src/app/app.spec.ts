@@ -42,6 +42,57 @@ describe('App', () => {
     expect(el.querySelectorAll('app-youtube-music-explorer').length).toBe(1);
   });
 
+  it('renders Unicode tau on calibration benchmark cards and clears preset ATIVO badge in custom sessions', async () => {
+    const fixture = TestBed.createComponent(App);
+    const pipeline = TestBed.inject(PipelineService);
+
+    // Tab 2: Calibration benchmark cards render Unicode τ and zero raw &tau;
+    fixture.componentInstance.activeTab.set('calibration');
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const calibrationText = el.textContent ?? '';
+    expect(calibrationText).toContain('Acima de τ');
+    expect(calibrationText).toContain('Abaixo de τ');
+    expect(calibrationText).not.toContain('&tau;');
+
+    // Tab 4: Preset mode shows ATIVO badge on active preset
+    fixture.componentInstance.activeTab.set('cases');
+    fixture.detectChanges();
+    expect(el.textContent ?? '').toContain('ATIVO');
+
+    // Switching to custom session clears ATIVO badge on all preset cards
+    pipeline.applyCustomTargets(
+      pipeline.createCustomTarget({
+        id: 'A',
+        title: 'Demo Vocal A',
+        artist: 'Compositor A',
+        notes: [
+          { pitch: 65, pitchName: 'F4', onset: 0, duration: 0.5 },
+          { pitch: 69, pitchName: 'A4', onset: 0.5, duration: 0.5 },
+        ],
+        inputMode: 'manual',
+      }),
+      pipeline.createCustomTarget({
+        id: 'B',
+        title: 'Riff B',
+        artist: 'Compositor B',
+        notes: [
+          { pitch: 65, pitchName: 'F4', onset: 0, duration: 0.5 },
+          { pitch: 69, pitchName: 'A4', onset: 0.5, duration: 0.5 },
+        ],
+        inputMode: 'manual',
+      }),
+    );
+    fixture.detectChanges();
+    expect(el.textContent ?? '').not.toContain('ATIVO');
+    expect(el.querySelector('button.ring-amber-500\\/30')).toBeNull();
+
+    // Selecting a preset restores the ATIVO badge
+    await pipeline.selectPreset('benjor-stewart');
+    fixture.detectChanges();
+    expect(el.textContent ?? '').toContain('ATIVO');
+  });
+
   it('hydrates secondary presets and full calibration benchmarks idempotently via PipelineService.ensureAllPresetsLoaded()', async () => {
     const pipeline = TestBed.inject(PipelineService);
 

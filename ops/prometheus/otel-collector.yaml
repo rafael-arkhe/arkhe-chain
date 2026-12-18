@@ -84,10 +84,11 @@ exporters:
     metric_expiration: 5m
     resource_to_telemetry_conversion:
       enabled: true
-  otlp/tempo:
-    endpoint: tempo:4317
+  otlp/backend:
+    endpoint: ${env:ARKHE_OTLP_TRACES_ENDPOINT}
     tls:
-      insecure: true
+      insecure: ${env:ARKHE_OTLP_TRACES_TLS_INSECURE:-false}
+      ca_file: ${env:ARKHE_OTLP_TRACES_CA_FILE:-}
 
 service:
   telemetry:
@@ -103,7 +104,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [memory_limiter, attributes/drop_high_cardinality, batch]
-      exporters: [otlp/tempo]
+      exporters: [otlp/backend]
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, transform/drop_high_cardinality_metrics, batch]

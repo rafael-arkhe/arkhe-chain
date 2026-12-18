@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "cb760352c8d56369401ba9643655a6f7d954d2f7a9e8c6f6554bd4fba911c6d5",
+      "abi_sha256": "83d09b09734b6749e2eeba018b9dd083567c99d6fa1cd386e150f44e53833373",
       "file": "ActionGate.json",
-      "file_sha256": "7246dff89d50de050f7410a80c70a7cade8c6cd1d5614580c10319dfd250d22a"
+      "file_sha256": "690403fcba1f63b229d135c2a1e5e90c5becb38b5eaea2c86e0fc4fd754b67e5"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -11,9 +11,14 @@
       "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
     },
     "AgiN1GateFacade": {
-      "abi_sha256": "8d3224417ba1d12d4a9008b897f1f376d2ba324b631d43e9ca473a1f5f36b573",
+      "abi_sha256": "175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c",
       "file": "AgiN1GateFacade.json",
-      "file_sha256": "33ee82a1689598cb0c44e535f5653890e91eb6158189f68782f710c0bda3a0cf"
+      "file_sha256": "73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc"
+    },
+    "AutomataDcapQuoteAdapter": {
+      "abi_sha256": "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
+      "file": "AutomataDcapQuoteAdapter.json",
+      "file_sha256": "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c"
     },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
@@ -31,14 +36,14 @@
       "file_sha256": "8d59ebae1cd479711fc480bdd07cda1533f078a2584f814c4fff8159f202e30b"
     },
     "IOpenACVerifier": {
-      "abi_sha256": "3f08c0879a741a79610516907cc126cab874716253a0ceedf75037d36b631f1c",
+      "abi_sha256": "c513df7ed4e0c85e0bcbfabffda5055bc91c4bedae4fc63bfe868314ae0f30e7",
       "file": "IOpenACVerifier.json",
-      "file_sha256": "e027dac48e92d1d19cd68bd636909fa9e14db7c066e322d643f9c7fa4696e0b8"
+      "file_sha256": "278030e2c8888c955e77c434829f361d39cb3e5af0fd945dece04347182dfbec"
     },
     "LeanIMTPlus": {
-      "abi_sha256": "51740c7616c2267d80e83903d564f1b5b0f08676ef26da82bccd4fe48580066a",
+      "abi_sha256": "624f82fd3368bd46d685b9710bc9f4ef75fd1c7d6d6be6c7dea973b0139544ad",
       "file": "LeanIMTPlus.json",
-      "file_sha256": "bf5ced2d78d4219391d7e56b65e92fc0a29eb69348115d06dcc8a79ffb6ee9ca"
+      "file_sha256": "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd"
     },
     "MetacognitiveGate": {
       "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
@@ -51,9 +56,9 @@
       "file_sha256": "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
+      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552"
+      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",
@@ -61,9 +66,9 @@
       "file_sha256": "dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96"
     },
     "SafetyPlane": {
-      "abi_sha256": "ef5c8a6910628c79787fc29cbe61ea1a5ab187f4ee1bcc897f2ed184f650dd0a",
+      "abi_sha256": "d91768a5e94960cf77695cb914388992c2e80390c20da776a14b6fe805bf50a9",
       "file": "SafetyPlane.json",
-      "file_sha256": "764bfe1aeed9920eb3302eee9e99560ba88091c6354933180c29430ce6bff274"
+      "file_sha256": "346b648d2f94540b51237cc7c206c522549ca2a224af050a4c744081c46f0d09"
     },
     "Uni7BridgeReceiver": {
       "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",

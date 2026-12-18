@@ -10,7 +10,8 @@ use arkhe_mobile_wer::{
     build_keymint_attestation_chain, MobileAction, MobileWER, TitanM2AttestationBinding,
     MOBILE_WER_VERSION,
 };
-use arkhe_p2p_guard::P2pGuardPolicy;
+use arkhe_openclaw::reputation::{AgentReputationTracker, ReputationStateSnapshot};
+use arkhe_p2p_guard::{ed25519_pubkey_from_keypair, StakeAdmissionConfig};
 use arkhe_spice::{
     derive_tdx_report_data, AllowedTdxMeasurement, Digest48, EmbeddedDcapCollateral, TcbPolicy,
     TdxMeasurementAllowlist, TeeQuote, ZkmlBackend, ZkmlError, ZkmlProof, ZkmlVerifier,
@@ -21,16 +22,13 @@ use dcap_qvl::quote::{
     AuthData, AuthDataV4, CertificationData, Data, Header, QEReportCertificationData, Quote,
     Report, TDReport10,
 };
-use ed25519_dalek::SigningKey;
-use omninode_service::server::{
-    send_request, AuthenticatedOmniNodeRequest, OmniNodeConfig, OmniNodeRequest, OmniNodeResponse,
-    OmniNodeServer, MAX_REQUEST_BYTES,
-};
+use omninode_service::admission::{ReputationStakeAdmissionPolicy, ReputationStakeSnapshot};
+use omninode_service::server::{send_request, OmniNodeRequest, OmniNodeResponse, OmniNodeServer};
 use omninode_service::storage::ChunkStorage;
+use omninode_service::Libp2pKeypair;
 use scale::Encode;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 const E2E_NOW: u64 = 1_770_000_050;
@@ -205,29 +203,61 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     let dev_hash = dev.compute_device_attestation_hash();
     let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
 
-    // 1. Start real OmniNodeServer over TCP backed by SemanticInferenceRouter + ReplayPolicy
+    // 1. Start real OmniNodeServer over authenticated libp2p (Noise + Yamux + CBOR)
+    // backed by SemanticInferenceRouter + ReplayPolicy + ReputationStakeAdmissionPolicy
+    let server_identity = Libp2pKeypair::generate_ed25519();
+    let client_identity = Libp2pKeypair::generate_ed25519();
+    let client_pubkey = ed25519_pubkey_from_keypair(&client_identity).expect("ed25519 client key");
+
+    let mut rep_tracker = AgentReputationTracker::with_policy(100_000, 1);
+    rep_tracker
+        .enroll_validator(client_pubkey, 250_000, 1)
+        .expect("inscrever cliente caucionado")
+        .record_successes(10);
+    let rep_snapshot =
+        ReputationStateSnapshot::from_tracker(&rep_tracker, &HashSet::new()).expect("snapshot");
+    let rep_root = rep_snapshot.reputation_state_root();
+    let admission_policy = Arc::new(
+        ReputationStakeAdmissionPolicy::with_snapshot(
+            StakeAdmissionConfig {
+                min_bonded_stake: 100_000,
+                min_reputation_bps: 5_000,
+                max_snapshot_age_secs: 300,
+                max_snapshot_future_skew_secs: 30,
+                current_epoch: 5,
+            },
+            ReputationStakeSnapshot::new(rep_snapshot, None, E2E_NOW, Some(rep_root)),
+        )
+        .with_clock(|| E2E_NOW),
+    );
+
     let router = SemanticInferenceRouter::new()
         .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
         .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
-    let server = OmniNodeServer::with_router(ChunkStorage::new(), 0, router);
-    let client_key = SigningKey::from_bytes(&[0x5A; 32]);
-    server.allow_client(client_key.verifying_key().to_bytes());
-    let listener = server.bind_loopback().await.expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
+    let server = OmniNodeServer::with_router(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        server_identity,
+        router,
+        admission_policy,
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
     let server_handle = tokio::spawn({
         let server = server.clone();
-        async move { server.serve_until(listener, shutdown_rx).await }
+        async move { server.serve_until_with_addr(shutdown_rx, bound_tx).await }
     });
+    let (server_peer_id, addr) = bound_rx.await.expect("omninode libp2p bound");
 
     let input_d = arkhe_core::hash_blake3(b"prompt_clinico_autenticado");
     let output_d = arkhe_core::hash_blake3(b"resposta_verificada_omninode");
 
-    // 2. Preview candidate inference_root over TCP
+    // 2. Preview candidate inference_root over authenticated libp2p
     let candidate_root = match send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -261,8 +291,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         .expect("issue receipt");
 
     let envelope = match send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -285,8 +316,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 
     // 4. Replay attack with identical receipt/nonce MUST be rejected without mutating InferenceChain
     let replay_resp = send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -300,8 +332,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 
     // 5. Expired timestamp receipt MUST be rejected without mutating InferenceChain
     let next_root = match send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::PreviewNextRoot {
             input_digest: input_d,
             output_digest: output_d,
@@ -332,8 +365,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         )
         .expect("issue expired receipt");
     let expired_resp = send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-01".to_string(),
             input_digest: input_d,
@@ -359,8 +393,9 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
         ),
     };
     let forged_tee_resp = send_request(
-        addr,
-        &client_key,
+        &client_identity,
+        server_peer_id,
+        addr.clone(),
         &OmniNodeRequest::RouteInference {
             session_id: "sess-e2e-tee".to_string(),
             input_digest: input_d,
@@ -372,7 +407,23 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
     .expect("forged tee");
     assert!(matches!(forged_tee_resp, OmniNodeResponse::Error { .. }));
 
-    // Verify InferenceChain stayed at length 1
+    // Verify ChainStatus over authenticated libp2p and InferenceChain stayed at length 1
+    let chain_status = send_request(
+        &client_identity,
+        server_peer_id,
+        addr,
+        &OmniNodeRequest::ChainStatus,
+    )
+    .await
+    .expect("chain status");
+    assert!(matches!(
+        chain_status,
+        OmniNodeResponse::ChainStatus {
+            inference_root,
+            chain_len: 1
+        } if inference_root == candidate_root
+    ));
+
     let (snap_root, snap_len) = server.router_snapshot().await;
     assert_eq!(snap_len, 1);
     assert_eq!(snap_root, candidate_root);
@@ -531,259 +582,149 @@ async fn test_e2e_omninode_routing_replay_rejection_and_offline_bundle_hardening
 }
 
 #[tokio::test]
-async fn test_e2e_omninode_rejects_unauthenticated_and_oversize_stream_without_oom() {
-    let config = OmniNodeConfig {
-        read_timeout: Duration::from_millis(200),
-        p2p_guard: P2pGuardPolicy::default(),
-        ..OmniNodeConfig::default()
-    };
-    let server = OmniNodeServer::with_router_and_config(
-        ChunkStorage::new(),
-        0,
-        SemanticInferenceRouter::new(),
-        config,
+async fn test_e2e_omninode_rejects_peer_below_stake_and_reputation_threshold() {
+    let afir_signer = AfirSigner::new(MlDsa65KeyPair::generate());
+    let server_identity = Libp2pKeypair::generate_ed25519();
+
+    let admitted_kp = Libp2pKeypair::generate_ed25519();
+    let unstaked_kp = Libp2pKeypair::generate_ed25519();
+    let slashed_kp = Libp2pKeypair::generate_ed25519();
+
+    let admitted_pk = ed25519_pubkey_from_keypair(&admitted_kp).expect("admitted pk");
+    let slashed_pk = ed25519_pubkey_from_keypair(&slashed_kp).expect("slashed pk");
+
+    let mut tracker = AgentReputationTracker::with_policy(100_000, 1);
+    tracker
+        .enroll_validator(admitted_pk, 250_000, 1)
+        .expect("inscrever par admitido")
+        .record_successes(10);
+    let slashed_entry = tracker
+        .enroll_validator(slashed_pk, 250_000, 1)
+        .expect("inscrever par cortado");
+    slashed_entry.record_successes(10);
+    slashed_entry.slash_equivocation(); // corta reputation_bps e stake abaixo do limiar
+    slashed_entry.slash_equivocation();
+
+    let rep_snapshot =
+        ReputationStateSnapshot::from_tracker(&tracker, &HashSet::new()).expect("snapshot");
+    let rep_root = rep_snapshot.reputation_state_root();
+
+    let admission_policy = Arc::new(
+        ReputationStakeAdmissionPolicy::with_snapshot(
+            StakeAdmissionConfig {
+                min_bonded_stake: 100_000,
+                min_reputation_bps: 5_000,
+                max_snapshot_age_secs: 300,
+                max_snapshot_future_skew_secs: 30,
+                current_epoch: 5,
+            },
+            ReputationStakeSnapshot::new(rep_snapshot, None, E2E_NOW, Some(rep_root)),
+        )
+        .with_clock(|| E2E_NOW),
     );
-    let listener = server.bind_loopback().await.expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
+
+    let router = SemanticInferenceRouter::new()
+        .with_trusted_afir_keys(vec![afir_signer.public_key().clone()])
+        .with_replay_policy_and_clock(ReplayPolicy::new(32, 32, 60, 10), || E2E_NOW);
+
+    let server = OmniNodeServer::with_router(
+        ChunkStorage::new(),
+        "/ip4/127.0.0.1/tcp/0".parse().expect("loopback multiaddr"),
+        server_identity,
+        router,
+        admission_policy,
+    );
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (bound_tx, bound_rx) = oneshot::channel();
     let server_handle = tokio::spawn({
         let server = server.clone();
-        async move { server.serve_until(listener, shutdown_rx).await }
+        async move { server.serve_until_with_addr(shutdown_rx, bound_tx).await }
     });
+    let (server_peer_id, addr) = bound_rx.await.expect("omninode libp2p bound");
 
-    let authorized_key = SigningKey::from_bytes(&[0xA1; 32]);
-    let unlisted_key = SigningKey::from_bytes(&[0xB2; 32]);
+    let input_d = arkhe_core::hash_blake3(b"prompt_rejeitado_sem_stake");
+    let output_d = arkhe_core::hash_blake3(b"resposta_rejeitada_sem_stake");
 
-    // 1. Fail-closed: ACL vazia rejeita qualquer remetente antes de acionar SemanticInferenceRouter
-    let empty_acl_resp = send_request(addr, &authorized_key, &OmniNodeRequest::ChainStatus)
-        .await
-        .expect("empty acl io");
+    // Consulta a raiz candidata com par admitido apenas para construir um recibo AFiR válido
+    let candidate_root = match send_request(
+        &admitted_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::PreviewNextRoot {
+            input_digest: input_d,
+            output_digest: output_d,
+        },
+    )
+    .await
+    .expect("preview com par admitido")
+    {
+        OmniNodeResponse::NextRoot {
+            inference_root,
+            chain_len,
+        } => {
+            assert_eq!(chain_len, 0);
+            inference_root
+        }
+        other => panic!("esperava NextRoot, obtido {other:?}"),
+    };
+
+    let valid_receipt = afir_signer
+        .issue_receipt(
+            "sess-reject-01",
+            1,
+            E2E_NOW,
+            [0x42; 16],
+            "bafk2-blake3-llama3-8b",
+            input_d,
+            output_d,
+            candidate_root,
+        )
+        .expect("recibo válido");
+
+    // 1. Par sem stake mínimo é desconectado sem mutar a InferenceChain
+    let unstaked_res = send_request(
+        &unstaked_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::RouteInference {
+            session_id: "sess-reject-01".to_string(),
+            input_digest: input_d,
+            output_digest: output_d,
+            proof: AttestationProof::Afir(valid_receipt.clone()),
+        },
+    )
+    .await;
     assert!(
-        matches!(empty_acl_resp, OmniNodeResponse::Error { ref message } if message.contains("ACL")),
-        "ACL vazia deve rejeitar fail-closed, obtido: {empty_acl_resp:?}"
+        unstaked_res.is_err(),
+        "par sem stake mínimo deve ser desconectado pela política de admissão"
     );
 
-    // 2. Autoriza apenas authorized_key; remetente não listado continua rejeitado
-    server.allow_client(authorized_key.verifying_key().to_bytes());
-    let unlisted_resp = send_request(addr, &unlisted_key, &OmniNodeRequest::ChainStatus)
-        .await
-        .expect("unlisted io");
+    // 2. Par com reputation_bps cortado abaixo do limiar é desconectado sem mutar a InferenceChain
+    let slashed_res = send_request(
+        &slashed_kp,
+        server_peer_id,
+        addr.clone(),
+        &OmniNodeRequest::RouteInference {
+            session_id: "sess-reject-01".to_string(),
+            input_digest: input_d,
+            output_digest: output_d,
+            proof: AttestationProof::Afir(valid_receipt),
+        },
+    )
+    .await;
     assert!(
-        matches!(unlisted_resp, OmniNodeResponse::Error { ref message } if message.contains("ACL")),
-        "remetente fora da ACL deve ser rejeitado, obtido: {unlisted_resp:?}"
+        slashed_res.is_err(),
+        "par com reputation_bps cortado deve ser desconectado pela política de admissão"
     );
 
-    // 3. Envelope com chave autorizada mas assinatura Ed25519 adulterada deve ser rejeitado
-    let mut forged =
-        AuthenticatedOmniNodeRequest::sign(&authorized_key, &OmniNodeRequest::ChainStatus)
-            .expect("sign");
-    forged.signature[0] ^= 0xFF;
-    {
-        let mut stream = TcpStream::connect(addr).await.expect("connect forged");
-        let encoded = serde_json::to_string(&forged).expect("serialize forged");
-        stream.write_all(encoded.as_bytes()).await.expect("write");
-        stream.write_all(b"\n").await.expect("write nl");
-        stream.flush().await.expect("flush");
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.expect("read forged resp");
-        let resp: OmniNodeResponse = serde_json::from_str(line.trim()).expect("parse resp");
-        assert!(
-            matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("Assinatura")),
-            "assinatura adulterada deve ser rejeitada, obtido: {resp:?}"
-        );
-    }
-
-    // 4. Fluxo > MAX_REQUEST_BYTES sem '\n' deve encerrar antes de alocar além do limite (sem OOM)
-    {
-        let mut stream = TcpStream::connect(addr).await.expect("connect oversize");
-        let chunk = vec![b'A'; 64 * 1024];
-        let mut sent = 0usize;
-        while sent < MAX_REQUEST_BYTES + 128 * 1024 {
-            if stream.write_all(&chunk).await.is_err() {
-                break;
-            }
-            sent += chunk.len();
-        }
-        let _ = stream.flush().await;
-
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-            .await
-            .expect("servidor deve rejeitar fluxo oversize sem esperar por '\\n'");
-        // Conexão encerrada imediatamente (Ok(0)/Err) também confirma contenção sem travar
-        if let Ok(1..) = read_res {
-            let resp: OmniNodeResponse =
-                serde_json::from_str(line.trim()).expect("parse oversize resp");
-            assert!(
-                matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("tamanho máximo")),
-                "esperado erro de tamanho máximo, obtido: {resp:?}"
-            );
-        }
-    }
-
-    // 5. Conexão lenta (sem '\n' dentro de read_timeout) deve encerrar por timeout
-    {
-        let mut stream = TcpStream::connect(addr).await.expect("connect slow");
-        stream
-            .write_all(b"{\"sender_pubkey\":")
-            .await
-            .expect("write partial");
-        stream.flush().await.expect("flush partial");
-
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
-            .await
-            .expect("servidor deve aplicar read_timeout em conexão lenta")
-            .expect("read timeout resp");
-        assert!(read_res > 0, "esperada resposta de erro por timeout");
-        let resp: OmniNodeResponse = serde_json::from_str(line.trim()).expect("parse timeout resp");
-        assert!(
-            matches!(resp, OmniNodeResponse::Error { ref message } if message.contains("Tempo limite")),
-            "esperado erro de timeout de leitura, obtido: {resp:?}"
-        );
-    }
-
-    // 6. Após todo tráfego abusivo, cliente autorizado continua operando normalmente
-    let ok_resp = send_request(addr, &authorized_key, &OmniNodeRequest::ChainStatus)
-        .await
-        .expect("authorized status");
-    assert!(matches!(
-        ok_resp,
-        OmniNodeResponse::ChainStatus { chain_len: 0, .. }
-    ));
+    // 3. A InferenceChain permanece intacta (comprimento 0)
+    let (_root, chain_len) = server.router_snapshot().await;
+    assert_eq!(
+        chain_len, 0,
+        "pares rejeitados não devem mutar a InferenceChain"
+    );
 
     let _ = shutdown_tx.send(());
     server_handle.await.expect("join").expect("clean shutdown");
-}
-
-#[tokio::test]
-async fn test_e2e_omninode_rate_limit_and_worker_pool_saturation() {
-    // Parte 1: Esgotamento de tokens no TokenBucketRateLimiter por chave pública
-    let rate_policy = P2pGuardPolicy {
-        rate_limit_capacity: 2,
-        rate_limit_refill_per_sec: 0.0,
-        worker_pool_concurrency: 4,
-        ..P2pGuardPolicy::default()
-    };
-    let rate_server = OmniNodeServer::with_router_and_config(
-        ChunkStorage::new(),
-        0,
-        SemanticInferenceRouter::new(),
-        OmniNodeConfig {
-            p2p_guard: rate_policy,
-            read_timeout: Duration::from_secs(2),
-            ..OmniNodeConfig::default()
-        },
-    );
-    let client_key = SigningKey::from_bytes(&[0xC3; 32]);
-    rate_server.allow_client(client_key.verifying_key().to_bytes());
-
-    let listener = rate_server.bind_loopback().await.expect("bind rate server");
-    let addr = listener.local_addr().expect("rate addr");
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let handle = tokio::spawn({
-        let server = rate_server.clone();
-        async move { server.serve_until(listener, shutdown_rx).await }
-    });
-
-    for _ in 0..2 {
-        let resp = send_request(addr, &client_key, &OmniNodeRequest::ChainStatus)
-            .await
-            .expect("within budget");
-        assert!(matches!(resp, OmniNodeResponse::ChainStatus { .. }));
-    }
-    let limited = send_request(addr, &client_key, &OmniNodeRequest::ChainStatus)
-        .await
-        .expect("rate limited resp");
-    assert!(
-        matches!(limited, OmniNodeResponse::Error { ref message } if message.contains("Limite de taxa")),
-        "3ª requisição deve ser bloqueada por TokenBucketRateLimiter, obtido: {limited:?}"
-    );
-
-    let _ = shutdown_tx.send(());
-    handle.await.expect("join").expect("clean shutdown");
-
-    // Parte 2: Saturação de slots no BoundedWorkerPool (concurrency = 1)
-    let pool_policy = P2pGuardPolicy {
-        worker_pool_concurrency: 1,
-        rate_limit_capacity: 64,
-        rate_limit_refill_per_sec: 64.0,
-        ..P2pGuardPolicy::default()
-    };
-    let pool_server = OmniNodeServer::with_router_and_config(
-        ChunkStorage::new(),
-        0,
-        SemanticInferenceRouter::new(),
-        OmniNodeConfig {
-            p2p_guard: pool_policy,
-            read_timeout: Duration::from_secs(5),
-            ..OmniNodeConfig::default()
-        },
-    );
-    pool_server.allow_client(client_key.verifying_key().to_bytes());
-
-    let pool_listener = pool_server.bind_loopback().await.expect("bind pool server");
-    let pool_addr = pool_listener.local_addr().expect("pool addr");
-    let (pool_shutdown_tx, pool_shutdown_rx) = oneshot::channel();
-    let pool_handle = tokio::spawn({
-        let server = pool_server.clone();
-        async move { server.serve_until(pool_listener, pool_shutdown_rx).await }
-    });
-
-    // Ocupa o único slot do BoundedWorkerPool com uma conexão TCP aberta ociosa
-    let holder = TcpStream::connect(pool_addr).await.expect("connect holder");
-    let mut acquired = false;
-    for _ in 0..40 {
-        if pool_server.available_worker_permits() == 0 {
-            acquired = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        acquired,
-        "conexão inicial deve ocupar o único slot do BoundedWorkerPool"
-    );
-
-    // Nova conexão excedente deve ser encerrada fail-closed sem bloquear
-    let saturated_res = tokio::time::timeout(
-        Duration::from_secs(1),
-        send_request(pool_addr, &client_key, &OmniNodeRequest::ChainStatus),
-    )
-    .await
-    .expect("conexão excedente não deve bloquear quando BoundedWorkerPool está saturado");
-    assert!(
-        saturated_res.is_err(),
-        "conexão excedente deve falhar fechada ao saturar BoundedWorkerPool, obtido: {saturated_res:?}"
-    );
-
-    // Ao liberar a conexão ocupante, o slot volta e requisições válidas voltam a passar
-    drop(holder);
-    let mut released = false;
-    for _ in 0..40 {
-        if pool_server.available_worker_permits() == 1 {
-            released = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        released,
-        "slot do BoundedWorkerPool deve ser liberado após fechamento da conexão"
-    );
-
-    let recovered = send_request(pool_addr, &client_key, &OmniNodeRequest::ChainStatus)
-        .await
-        .expect("recovered status");
-    assert!(matches!(recovered, OmniNodeResponse::ChainStatus { .. }));
-
-    let _ = pool_shutdown_tx.send(());
-    pool_handle
-        .await
-        .expect("join pool")
-        .expect("clean shutdown");
 }
