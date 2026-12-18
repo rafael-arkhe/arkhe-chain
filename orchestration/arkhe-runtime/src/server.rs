@@ -2057,6 +2057,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
+    #[cfg(feature = "cognition-full")]
+    let cognitive_surface = state.cognitive_surface.clone();
     let router = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
@@ -2074,8 +2076,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .with_state(state)
     .merge(arkhe_health::axum::router(health_registry))
     .merge(runs)
-    .merge(tasks)
-    .layer(DefaultBodyLimit::max(262144));
+    .merge(tasks);
+    #[cfg(feature = "cognition-full")]
+    let router = if let Some(surface) = cognitive_surface {
+        router.merge(surface.router())
+    } else {
+        router
+    };
+    let router = router.layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
 

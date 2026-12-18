@@ -1146,6 +1146,16 @@ async fn rag_ground_handler(
     Ok(Json(resp))
 }
 
+pub(crate) fn router_raw(endpoint: Arc<CognitiveEndpoint>) -> Router {
+    http_routes::cognition_routes_raw(
+        post(simulate_handler),
+        post(plan_handler),
+        post(shadow_rsi_handler),
+        post(rag_ground_handler),
+    )
+    .with_state(endpoint)
+}
+
 /// Monta o roteador Axum autenticado das rotas `/v1/cognition/*`.
 pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
     http_routes::cognition_routes(
@@ -1175,8 +1185,20 @@ impl CognitiveHttpMode {
     }
 
     /// Interpreta o valor de `ARKHE_COGNITION_HTTP_MODE` em modo fail-closed.
-    pub fn from_env_value(_raw: Option<&str>) -> Result<Self, String> {
-        Err("FAIL_CLOSED: CognitiveHttpMode::from_env_value ainda não implementado".into())
+    ///
+    /// Valores aceitos: `enabled`, `disabled` ou ausente/vazio (padrão `Disabled`).
+    /// Qualquer outro valor aborta a inicialização em modo fail-closed.
+    pub fn from_env_value(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Disabled);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "FAIL_CLOSED: valor inválido para {COGNITION_HTTP_MODE_ENV} '{other}' (esperado: enabled ou disabled)"
+            )),
+        }
     }
 }
 
@@ -1189,18 +1211,54 @@ pub struct CognitiveHttpSurface {
 
 impl CognitiveHttpSurface {
     /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed.
+    ///
+    /// Em modo [`CognitiveHttpMode::Disabled`], retorna `Ok(None)`.
+    /// Em modo [`CognitiveHttpMode::Enabled`], exige `CalibrationProjectionService` presente
+    /// e ao menos uma credencial válida em [`HttpAuthPolicy`] (`ARKHE_RUNTIME_DELEGATION_KEY`
+    /// ou `allow_static_dev_token=true` com token não vazio), abortando em modo fail-closed
+    /// caso qualquer dependência esteja ausente.
     pub fn try_from_state<R, S>(
-        _mode: CognitiveHttpMode,
-        _calibration_service: Option<Arc<CalibrationProjectionService>>,
-        _gate: ContainmentGate<R>,
-        _store: Arc<S>,
-        _auth: crate::http_auth::HttpAuthPolicy,
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
     ) -> Result<Option<Self>, String>
     where
         R: PolicyResolver + Send + Sync + 'static,
         S: CognitiveEvidenceStore + Send + Sync + 'static,
     {
-        Err("FAIL_CLOSED: CognitiveHttpSurface::try_from_state ainda não implementado".into())
+        if mode == CognitiveHttpMode::Disabled {
+            return Ok(None);
+        }
+
+        let Some(calibration_service) = calibration_service else {
+            return Err(format!(
+                "FAIL_CLOSED: CalibrationProjectionService é obrigatório quando {COGNITION_HTTP_MODE_ENV}=enabled"
+            ));
+        };
+
+        if !auth.has_valid_credential() {
+            return Err(format!(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY é obrigatória quando {COGNITION_HTTP_MODE_ENV}=enabled e allow_static_dev_token=false"
+            ));
+        }
+
+        let orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::new(gate, store).with_calibration_provider(
+                Arc::clone(&calibration_service) as Arc<dyn CohortCalibrationProvider>,
+            ),
+        );
+        let calibration = Arc::new(crate::calibration::CalibrationEndpoint::with_auth(
+            calibration_service,
+            auth.clone(),
+        ));
+        let cognition = Arc::new(CognitiveEndpoint::with_auth(orchestrator, auth));
+
+        Ok(Some(Self {
+            calibration,
+            cognition,
+        }))
     }
 
     /// Retorna referência ao endpoint de calibração encapsulado.
@@ -1215,6 +1273,7 @@ impl CognitiveHttpSurface {
 
     /// Monta o roteador combinado das nove rotas `/v1/calibration/*` e `/v1/cognition/*`.
     pub fn router(&self) -> Router {
-        Router::new()
+        crate::calibration::router_raw(Arc::clone(&self.calibration))
+            .merge(router_raw(Arc::clone(&self.cognition)))
     }
 }

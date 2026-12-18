@@ -216,14 +216,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_token_for_mount = token.clone();
     let actor_for_mount = actor.clone();
     let store_for_mount = store.clone();
-    let capability_checker = Arc::new(UnixSocketCapabilityChecker::from_env());
+    let capability_checker: Arc<dyn arkhe_kernel::CapabilityChecker> =
+        Arc::new(UnixSocketCapabilityChecker::from_env());
     let mut gate = ContainmentGate::with_capability_gate(
         policy_resolver,
         capability_gate,
         EStopState::Nominal,
     )
     .with_agi_gate_binding(AgiGateBinding::from_env_strict())
-    .with_capability_checker(capability_checker);
+    .with_capability_checker(Arc::clone(&capability_checker));
     if let Some(vk) = telemetry_verifying_key {
         gate = gate.with_telemetry_verifying_key(vk);
     }
@@ -254,6 +255,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mTLS gRPC federation coordinator initialized fail-closed from environment"
         );
     }
+    #[cfg(feature = "cognition-full")]
+    let cognitive_surface = {
+        use arkhe_runtime::{
+            calibration::CalibrationProjectionService,
+            cognition_orchestrator::{CognitiveHttpMode, CognitiveHttpSurface},
+            http_auth::HttpAuthPolicy,
+        };
+
+        let mode = CognitiveHttpMode::from_env().map_err(std::io::Error::other)?;
+        match mode {
+            CognitiveHttpMode::Disabled => {
+                tracing::warn!(
+                    "ARKHE_COGNITION_HTTP_MODE=disabled: superfície HTTP cognitiva e de calibração desabilitada"
+                );
+                None
+            }
+            CognitiveHttpMode::Enabled => {
+                let (cognition_policy_resolver, _) =
+                    load_runtime_policy_from_env().map_err(std::io::Error::other)?;
+                let cognition_capability_gate =
+                    load_capability_gate_from_env().map_err(std::io::Error::other)?;
+                let mut cognition_gate = ContainmentGate::with_capability_gate(
+                    cognition_policy_resolver,
+                    cognition_capability_gate,
+                    EStopState::Nominal,
+                )
+                .with_agi_gate_binding(AgiGateBinding::from_env_strict())
+                .with_capability_checker(Arc::clone(&capability_checker));
+                if let Some(vk) = telemetry_verifying_key {
+                    cognition_gate = cognition_gate.with_telemetry_verifying_key(vk);
+                }
+                if let Some(vk) = domain_evidence_verifying_key {
+                    cognition_gate = cognition_gate.with_domain_evidence_verifying_key(vk);
+                }
+                let calibration_service = Arc::new(
+                    CalibrationProjectionService::new(
+                        Arc::clone(&store),
+                        arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+                    )
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+                );
+                let surface = CognitiveHttpSurface::try_from_state(
+                    mode,
+                    Some(calibration_service),
+                    cognition_gate,
+                    Arc::clone(&store),
+                    HttpAuthPolicy {
+                        delegation_key: delegation_key.clone(),
+                        static_dev_token: token.clone(),
+                        static_dev_actor: actor.clone(),
+                        allow_static_dev_token,
+                    },
+                )
+                .map_err(std::io::Error::other)?
+                .map(Arc::new);
+                if surface.is_some() {
+                    tracing::info!(
+                        "mounted /v1/cognition/* and /v1/calibration/* via CognitiveHttpSurface (ARKHE_COGNITION_HTTP_MODE=enabled)"
+                    );
+                }
+                surface
+            }
+        }
+    };
     let state = Arc::new(LiveState {
         runtime: Runtime { gate },
         store,
@@ -271,7 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
         #[cfg(feature = "cognition-full")]
-        cognitive_surface: None,
+        cognitive_surface,
     });
     let app = build_router(state).merge(control_plane_routes);
 

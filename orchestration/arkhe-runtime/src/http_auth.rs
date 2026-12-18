@@ -194,4 +194,83 @@ mod tests {
         let tab_bearer = headers_with_auth("Bearer \t");
         assert!(!verify_bearer_token(&tab_bearer, "\t"));
     }
+
+    #[test]
+    fn delegated_hmac_token_accepted_and_static_dev_token_gated() {
+        use super::{verify_delegated_or_dev_token, HttpAuthPolicy};
+        use arkhe_l10n::Locale;
+        use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let key = b"unit-test-delegated-hmac-key-32bytes";
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let delegated = sign_delegated_runtime_token(
+            &DelegatedRuntimeTokenClaims {
+                tenant_id: "tenant-unit".into(),
+                iss: "arkhe-mcp".into(),
+                aud: "arkhe-runtime".into(),
+                scope: "cognition:write".into(),
+                iat: now - 5,
+                exp: now + 300,
+                jti: "jti-unit-1".into(),
+            },
+            key,
+        )
+        .unwrap();
+
+        let headers = headers_with_auth(&format!("Bearer {delegated}"));
+        let actor = verify_delegated_or_dev_token(
+            &headers,
+            Some(key),
+            "static-dev",
+            "dev-actor",
+            false,
+            Locale::PtBr,
+        )
+        .expect("valid v1.* delegated HMAC token must succeed");
+        assert_eq!(actor.actor, "tenant-unit");
+
+        // Static dev token must be rejected when allow_static_dev_token=false.
+        let static_headers = headers_with_auth("Bearer static-dev");
+        assert!(verify_delegated_or_dev_token(
+            &static_headers,
+            Some(key),
+            "static-dev",
+            "dev-actor",
+            false,
+            Locale::PtBr,
+        )
+        .is_err());
+
+        // Static dev token must be accepted when allow_static_dev_token=true.
+        let dev_actor = verify_delegated_or_dev_token(
+            &static_headers,
+            None,
+            "static-dev",
+            "dev-actor",
+            true,
+            Locale::PtBr,
+        )
+        .expect("static dev token must succeed when allow_static_dev_token=true");
+        assert_eq!(dev_actor.actor, "dev-actor");
+
+        // Policy fail-closed check.
+        assert!(!HttpAuthPolicy {
+            delegation_key: None,
+            static_dev_token: "static-dev".into(),
+            static_dev_actor: "dev-actor".into(),
+            allow_static_dev_token: false,
+        }
+        .has_valid_credential());
+        assert!(HttpAuthPolicy {
+            delegation_key: Some(key.to_vec()),
+            static_dev_token: String::new(),
+            static_dev_actor: "dev-actor".into(),
+            allow_static_dev_token: false,
+        }
+        .has_valid_credential());
+    }
 }

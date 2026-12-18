@@ -931,7 +931,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
                 "allowed_intents": ["Simulate", "Publish"],
                 "review_required_intents": [],
                 "allowed_worker_modules": ["world-model-scm", "agent-planner", "dream-rsi-shadow", "rag-bm25"],
-                "allowed_worker_operations": ["Simulate", "Plan", "Analyze"],
+                "allowed_worker_operations": ["Analyze", "Decide"],
                 "human_review_modules": [],
                 "automatic_review_approved": false
             }),
@@ -1117,9 +1117,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             Method::POST,
             "/v1/calibration/outcomes",
             json!({
-                "cohort_id": "cohort-1",
                 "prediction_ref": Digest32::ZERO.to_hex(),
-                "request_key": "req-2",
                 "observed": true,
                 "resolved_at": now,
                 "source": "native"
@@ -1227,20 +1225,13 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         .await
         .unwrap();
     assert_eq!(sim_resp.status(), StatusCode::OK);
-    let sim_json: Value =
+    let sim_body: arkhe_runtime::cognition_orchestrator::CausalSimulationResponse =
         serde_json::from_slice(&to_bytes(sim_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(
-        sim_json["perception"]["representation_digest"].is_string()
-            && !sim_json["perception"]["representation_digest"]
-                .as_str()
-                .unwrap()
-                .is_empty(),
-        "simulate must propagate arkhe_perception::observe representation_digest: {sim_json}"
-    );
-    assert!(
-        sim_json["perception"]["worker_record_digest"].is_string(),
-        "simulate must propagate perception worker_record_digest: {sim_json}"
-    );
+    assert_ne!(sim_body.perception.input_digest, Digest32::ZERO);
+    assert_ne!(sim_body.perception.representation_digest, Digest32::ZERO);
+    assert_ne!(sim_body.perception.worker_record_digest, Digest32::ZERO);
+    assert!(!sim_body.perception.rejected);
+    assert!(sim_body.perception.feature_count > 0);
 
     let rag_resp = app
         .clone()
@@ -1256,16 +1247,11 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         .await
         .unwrap();
     assert_eq!(rag_resp.status(), StatusCode::OK);
-    let rag_json: Value =
+    let rag_body: arkhe_runtime::cognition_orchestrator::RagGroundResponse =
         serde_json::from_slice(&to_bytes(rag_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(
-        rag_json["perception"]["representation_digest"].is_string(),
-        "rag/ground must propagate perception representation_digest: {rag_json}"
-    );
-    assert!(
-        rag_json["hydrated_evidence_refs"].is_array(),
-        "rag/ground must propagate hydrated_evidence_refs: {rag_json}"
-    );
+    assert_ne!(rag_body.perception.representation_digest, Digest32::ZERO);
+    assert_ne!(rag_body.perception.worker_record_digest, Digest32::ZERO);
+    assert!(rag_body.hydrated_evidence_refs.is_empty());
 
     // Prepara envelopes verificados para shadow-rsi e confirma propagação de metacognição.
     let eval_sk = SigningKey::from_bytes(&[0x55; 32]);
@@ -1369,15 +1355,18 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         .await
         .unwrap();
     assert_eq!(rsi_resp.status(), StatusCode::OK);
-    let rsi_json: Value =
+    let rsi_body: arkhe_runtime::cognition_orchestrator::ShadowRsiResponse =
         serde_json::from_slice(&to_bytes(rsi_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert!(
-        rsi_json["metacognitive_assessment"]["worker_record_digest"].is_string(),
-        "shadow-rsi must propagate metacognitive_assessment.worker_record_digest: {rsi_json}"
+    assert_ne!(
+        rsi_body.metacognitive_assessment.worker_record_digest,
+        Digest32::ZERO
     );
     assert!(
-        rsi_json["metacognitive_assessment"]["evidence_coverage_bps"].is_u64(),
-        "shadow-rsi must compute real evidence_coverage_bps from hydrated EvidenceReader: {rsi_json}"
+        rsi_body
+            .metacognitive_assessment
+            .evidence_coverage_bps
+            .is_some(),
+        "shadow-rsi must compute real evidence_coverage_bps from hydrated EvidenceReader"
     );
 
     // 9. Quando cognitive_surface é None (modo disabled), as rotas retornam 404.

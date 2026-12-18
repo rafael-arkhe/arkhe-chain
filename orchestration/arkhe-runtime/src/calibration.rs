@@ -1635,6 +1635,17 @@ fn pair_receipt_json(receipt: &PairReceipt) -> Value {
     obj
 }
 
+pub(crate) fn router_raw(endpoint: Arc<CalibrationEndpoint>) -> Router {
+    http_routes::calibration_routes_raw(
+        post(submit_prediction),
+        post(submit_outcome),
+        post(submit_pair),
+        get(get_cohort_snapshot),
+        post(assess_handler),
+    )
+    .with_state(endpoint)
+}
+
 pub fn router(endpoint: Arc<CalibrationEndpoint>) -> Router {
     http_routes::calibration_routes(
         post(submit_prediction),
