@@ -100,10 +100,8 @@ impl ActiveStopController {
         }
 
         // Command QuickStop (0x0002) to the certified Safety PLC so SBC brakes engage.
-        let _ = fsoe_bridge.send_safety_command(
-            FsoeCommand::QuickStop,
-            FsoeCommand::QuickStop.controlword(),
-        );
+        let _ = fsoe_bridge
+            .send_safety_command(FsoeCommand::QuickStop, FsoeCommand::QuickStop.controlword());
 
         let max_polls = (self.config.budget_ms / self.config.control_dt_ms.max(1)).max(1);
         let mut peak_torque: f64 = 0.0;
@@ -212,8 +210,9 @@ impl ActiveStopController {
         let de_energized_at_ns = clock.now_ns();
         let transition_latency_us = wall_elapsed_ns / 1_000;
         let transition_latency_ms = (wall_elapsed_ns as f64) / 1_000_000.0;
-        let within_500ms_budget =
-            stabilized && wall_elapsed_ms <= self.config.budget_ms && transition_latency_ms <= (self.config.budget_ms as f64);
+        let within_500ms_budget = stabilized
+            && wall_elapsed_ms <= self.config.budget_ms
+            && transition_latency_ms <= (self.config.budget_ms as f64);
 
         let telemetry = ActiveStopTelemetry {
             triggered_at_ns,
@@ -243,7 +242,7 @@ impl ActiveStopController {
 mod tests {
     use super::*;
     use crate::watchdog::MockMonotonicClock;
-    use arkhe_ethercat_bus::barrier::SimulatedFsoePlcBridge;
+    use arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge;
     use arkhe_safety_core::SafetyLimits;
 
     #[test]

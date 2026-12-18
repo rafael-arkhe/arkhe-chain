@@ -1,8 +1,547 @@
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ark_bn254::Fr;
+use ark_ff::{BigInteger, PrimeField};
 use serde_json::{json, Value};
 
-use crate::ethereum::post_json_authenticated;
-use crate::proof_verification::{check_shape, Groth16Verifier};
+use crate::ethereum::{
+    encode_rlp_bytes, encode_rlp_list, keccak256, post_json_authenticated, RpcAuth,
+};
+use crate::proof_verification::{check_shape, Groth16Verifier, SEAL_LEN};
 use crate::{btc_op_return, check_btc_op_return, ChainError};
+
+/// Assinatura ABI canônica de `ArkheValidityBridge.settleBlockWithProof`.
+const SETTLE_BLOCK_WITH_PROOF_SIGNATURE: &[u8] =
+    b"settleBlockWithProof(uint256,bytes32,bytes32,uint256[2],uint256[2][2],uint256[2],uint256[2],bytes)";
+
+/// Rótulo canônico do esquema de prova padrão em `contracts/ArkheValidityBridge.sol`.
+const PROOF_SCHEME_BN254_GROTH16_TEE_V1_LABEL: &[u8] = b"PROOF_SCHEME_BN254_GROTH16_TEE_V1";
+
+/// Tempo limite padrão para requisições JSON-RPC de liquidação EVM.
+pub const DEFAULT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Intervalo padrão entre consultas `eth_getTransactionReceipt`.
+pub const DEFAULT_SETTLEMENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Número máximo padrão de tentativas de polling de recibo antes de `RpcTimeout`.
+pub const DEFAULT_SETTLEMENT_MAX_POLL_ATTEMPTS: usize = 40;
+
+/// Variável de ambiente protegida opcional contendo uma transação EVM pré-assinada em hex.
+pub const SETTLEMENT_SIGNED_TX_ENV: &str = "ARKHE_SETTLEMENT_SIGNED_TX_HEX";
+
+/// Retorna o identificador `keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1")` canônico.
+pub fn proof_scheme_bn254_groth16_tee_v1() -> [u8; 32] {
+    keccak256(PROOF_SCHEME_BN254_GROTH16_TEE_V1_LABEL)
+}
+
+/// Interface de assinatura externa (HSM/KMS/relayer) para produzir bytes brutos de transação
+/// EVM assinada (`eth_sendRawTransaction`) sem armazenar chaves privadas em argumentos CLI ou genesis.
+pub trait SettlementTxSigner: Send + Sync {
+    fn sign_settlement_tx(&self, bridge: [u8; 20], calldata: &[u8]) -> Result<Vec<u8>, ChainError>;
+}
+
+/// Configuração de liquidação EVM para [`crate::ArkheNode`] e [`HttpSettlementRpc`].
+#[derive(Clone)]
+pub struct SettlementBridgeConfig {
+    pub bridge_address: [u8; 20],
+    pub verifier_address: [u8; 20],
+    pub rpc_url: String,
+    pub auth: Option<RpcAuth>,
+    pub timeout: Duration,
+    pub poll_interval: Duration,
+    pub max_poll_attempts: usize,
+    pub proof_scheme_id: [u8; 32],
+    pub tee_attestation: Vec<u8>,
+    pub signer: Option<Arc<dyn SettlementTxSigner>>,
+}
+
+impl fmt::Debug for SettlementBridgeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettlementBridgeConfig")
+            .field(
+                "bridge_address",
+                &format!("0x{}", hex::encode(self.bridge_address)),
+            )
+            .field(
+                "verifier_address",
+                &format!("0x{}", hex::encode(self.verifier_address)),
+            )
+            .field("rpc_url", &self.rpc_url)
+            .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
+            .field("poll_interval", &self.poll_interval)
+            .field("max_poll_attempts", &self.max_poll_attempts)
+            .field(
+                "proof_scheme_id",
+                &format!("0x{}", hex::encode(self.proof_scheme_id)),
+            )
+            .field("tee_attestation_len", &self.tee_attestation.len())
+            .field("has_signer", &self.signer.is_some())
+            .finish()
+    }
+}
+
+impl SettlementBridgeConfig {
+    /// Cria uma configuração de ponte de liquidação com parâmetros padrão fail-closed.
+    pub fn new(
+        bridge_address: [u8; 20],
+        verifier_address: [u8; 20],
+        rpc_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            bridge_address,
+            verifier_address,
+            rpc_url: rpc_url.into(),
+            auth: None,
+            timeout: DEFAULT_SETTLEMENT_TIMEOUT,
+            poll_interval: DEFAULT_SETTLEMENT_POLL_INTERVAL,
+            max_poll_attempts: DEFAULT_SETTLEMENT_MAX_POLL_ATTEMPTS,
+            proof_scheme_id: proof_scheme_bn254_groth16_tee_v1(),
+            tee_attestation: Vec::new(),
+            signer: None,
+        }
+    }
+
+    pub fn with_auth(mut self, auth: Option<RpcAuth>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::Bearer(token.into()));
+        self
+    }
+
+    pub fn with_api_key(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
+        self.auth = Some(RpcAuth::ApiKey {
+            header: header.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
+        self.poll_interval = poll_interval;
+        self
+    }
+
+    pub fn with_max_poll_attempts(mut self, max_poll_attempts: usize) -> Self {
+        self.max_poll_attempts = max_poll_attempts.max(1);
+        self
+    }
+
+    pub fn with_proof_scheme_id(mut self, proof_scheme_id: [u8; 32]) -> Self {
+        self.proof_scheme_id = proof_scheme_id;
+        self
+    }
+
+    pub fn with_tee_attestation(mut self, tee_attestation: Vec<u8>) -> Self {
+        self.tee_attestation = tee_attestation;
+        self
+    }
+
+    pub fn with_signer(mut self, signer: Arc<dyn SettlementTxSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// Valida endereços, URL e cabeçalhos de autenticação antes de qualquer chamada de rede.
+    pub fn validate(&self) -> Result<(), ChainError> {
+        if self.bridge_address == [0u8; 20] || self.verifier_address == [0u8; 20] {
+            return Err(ChainError::VerifierAbsent);
+        }
+        let url = self.rpc_url.trim();
+        if url.is_empty() {
+            return Err(ChainError::RpcAbsent);
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(ChainError::RpcUnavailable);
+        }
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Cliente HTTP/HTTPS JSON-RPC EVM para liquidação em `contracts/ArkheValidityBridge.sol`.
+///
+/// Codifica chamadas ABI para `settleBlockWithProof`, envia via `eth_sendRawTransaction`
+/// usando `reqwest` e [`RpcAuth`], e consulta `eth_getTransactionReceipt` até mineração
+/// ou reversão. Nunca deriva hashes de recibo localmente.
+#[derive(Clone, Debug)]
+pub struct HttpSettlementRpc {
+    config: SettlementBridgeConfig,
+}
+
+impl HttpSettlementRpc {
+    /// Cria um cliente de liquidação a partir de [`SettlementBridgeConfig`].
+    pub fn new(config: SettlementBridgeConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &SettlementBridgeConfig {
+        &self.config
+    }
+
+    /// Retorna o seletor ABI de 4 bytes de `ArkheValidityBridge.settleBlockWithProof`.
+    pub fn settle_block_with_proof_selector() -> [u8; 4] {
+        let hash = keccak256(SETTLE_BLOCK_WITH_PROOF_SIGNATURE);
+        [hash[0], hash[1], hash[2], hash[3]]
+    }
+
+    /// Codifica o calldata ABI canônico de `ArkheValidityBridge.settleBlockWithProof`.
+    ///
+    /// Layout compatível com `contracts/ArkheValidityBridge.sol`:
+    /// - `blockNumber` (`uint256`), `stateRoot` (`bytes32`), `proofSchemeId` (`bytes32`)
+    /// - `a` (`uint256[2]`), `b` (`uint256[2][2]`), `c` (`uint256[2]`) extraídos de `seal[4..260]`
+    /// - `input[0] = uint256(stateRoot) % SNARK_SCALAR_FIELD`, `input[1] = blockNumber`
+    /// - `teeAttestation` (`bytes`, offset dinâmico `0x1c0`)
+    pub fn encode_settle_block_with_proof_calldata(
+        block_number: u64,
+        state_root: &[u8; 32],
+        proof_scheme_id: &[u8; 32],
+        seal: &[u8],
+        tee_attestation: &[u8],
+    ) -> Result<Vec<u8>, ChainError> {
+        if seal.len() != SEAL_LEN {
+            return Err(ChainError::InvalidSealLength {
+                expected: SEAL_LEN,
+                got: seal.len(),
+            });
+        }
+        if block_number == 0 || *state_root == [0u8; 32] {
+            return Err(ChainError::ProofRejected);
+        }
+
+        let padded_tee_len = tee_attestation.len().div_ceil(32) * 32;
+        let mut calldata = Vec::with_capacity(4 + 14 * 32 + 32 + padded_tee_len);
+        calldata.extend_from_slice(&Self::settle_block_with_proof_selector());
+
+        // Word 0: blockNumber (uint256)
+        calldata.extend_from_slice(&u64_to_abi_word(block_number));
+        // Word 1: stateRoot (bytes32)
+        calldata.extend_from_slice(state_root);
+        // Word 2: proofSchemeId (bytes32)
+        calldata.extend_from_slice(proof_scheme_id);
+        // Words 3..11: a[2], b[2][2], c[2] (8 words = 256 bytes from seal[4..260])
+        calldata.extend_from_slice(&seal[4..SEAL_LEN]);
+        // Word 11: input[0] = uint256(stateRoot) % SNARK_SCALAR_FIELD
+        let root_field = Fr::from_be_bytes_mod_order(state_root)
+            .into_bigint()
+            .to_bytes_be();
+        let mut input0 = [0u8; 32];
+        let start = 32usize.saturating_sub(root_field.len());
+        input0[start..].copy_from_slice(&root_field);
+        calldata.extend_from_slice(&input0);
+        // Word 12: input[1] = blockNumber
+        calldata.extend_from_slice(&u64_to_abi_word(block_number));
+        // Word 13: dynamic offset for `bytes teeAttestation` (14 head words = 448 = 0x1c0)
+        calldata.extend_from_slice(&u64_to_abi_word(14 * 32));
+
+        // Dynamic tail: length (uint256) + right-padded bytes
+        calldata.extend_from_slice(&u64_to_abi_word(tee_attestation.len() as u64));
+        calldata.extend_from_slice(tee_attestation);
+        if padded_tee_len > tee_attestation.len() {
+            calldata.resize(
+                calldata.len() + (padded_tee_len - tee_attestation.len()),
+                0u8,
+            );
+        }
+
+        Ok(calldata)
+    }
+
+    /// Analisa um hash de transação EVM de 32 bytes em hex (`0x...`), rejeitando hashes zerados.
+    pub fn parse_tx_hash_hex(hex_str: &str) -> Result<[u8; 32], ChainError> {
+        let stripped = hex_str
+            .strip_prefix("0x")
+            .or_else(|| hex_str.strip_prefix("0X"))
+            .ok_or(ChainError::RpcUnavailable)?;
+        let raw = hex::decode(stripped).map_err(|_| ChainError::RpcUnavailable)?;
+        if raw.len() != 32 {
+            return Err(ChainError::RpcUnavailable);
+        }
+        let mut tx_hash = [0u8; 32];
+        tx_hash.copy_from_slice(&raw);
+        if tx_hash == [0u8; 32] {
+            return Err(ChainError::RpcUnavailable);
+        }
+        Ok(tx_hash)
+    }
+
+    /// Mapeia um objeto `"error"` JSON-RPC para reversão ou erro de transporte/autenticação.
+    pub fn map_jsonrpc_error(error_obj: &Value) -> Result<RpcOutcome, ChainError> {
+        let code = error_obj.get("code").and_then(Value::as_i64);
+        let message = error_obj
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_revert_data = error_obj
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|d| d.starts_with("0x") && d.len() > 2);
+
+        if code == Some(3)
+            || has_revert_data
+            || message.contains("revert")
+            || message.contains("execution reverted")
+            || message.contains("invalidvalidityproof")
+            || message.contains("proof")
+        {
+            return Ok(RpcOutcome::Reverted(ChainError::ProofRejected));
+        }
+        if message.contains("unauthorized")
+            || message.contains("forbidden")
+            || message.contains("auth")
+        {
+            return Err(ChainError::RpcAuth);
+        }
+        if message.contains("timeout") || message.contains("timed out") {
+            return Err(ChainError::RpcTimeout);
+        }
+        Err(ChainError::RpcUnavailable)
+    }
+
+    /// Analisa o campo `"result"` de `eth_getTransactionReceipt`.
+    /// Retorna `Ok(None)` quando o recibo ainda é `null` (pendente).
+    pub fn parse_receipt_outcome(
+        result: &Value,
+        submitted_tx_hash: [u8; 32],
+    ) -> Result<Option<RpcOutcome>, ChainError> {
+        if result.is_null() {
+            return Ok(None);
+        }
+        let Some(obj) = result.as_object() else {
+            return Err(ChainError::RpcUnavailable);
+        };
+        let status = match obj.get("status") {
+            Some(Value::String(s)) => parse_hex_u64_status(s)?,
+            Some(Value::Number(n)) => n.as_u64().ok_or(ChainError::RpcUnavailable)?,
+            _ => return Err(ChainError::RpcUnavailable),
+        };
+        match status {
+            0 => Ok(Some(RpcOutcome::Reverted(ChainError::ProofRejected))),
+            1 => {
+                let tx_hash = match obj.get("transactionHash").and_then(Value::as_str) {
+                    Some(hash_hex) => Self::parse_tx_hash_hex(hash_hex)?,
+                    None => {
+                        if submitted_tx_hash == [0u8; 32] {
+                            return Err(ChainError::RpcUnavailable);
+                        }
+                        submitted_tx_hash
+                    }
+                };
+                Ok(Some(RpcOutcome::Mined { tx_hash }))
+            }
+            _ => Err(ChainError::RpcUnavailable),
+        }
+    }
+
+    fn build_raw_tx(&self, bridge: [u8; 20], calldata: &[u8]) -> Result<Vec<u8>, ChainError> {
+        if let Some(signer) = &self.config.signer {
+            let signed = signer.sign_settlement_tx(bridge, calldata)?;
+            if signed.is_empty() {
+                return Err(ChainError::RpcUnavailable);
+            }
+            return Ok(signed);
+        }
+        if let Ok(raw_hex) = std::env::var(SETTLEMENT_SIGNED_TX_ENV) {
+            let trimmed = raw_hex.trim();
+            if !trimmed.is_empty() {
+                let stripped = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                let decoded = hex::decode(stripped).map_err(|_| ChainError::RpcAuth)?;
+                if decoded.is_empty() {
+                    return Err(ChainError::RpcAuth);
+                }
+                return Ok(decoded);
+            }
+        }
+        // Envelope RLP canônico (to, data) para relayers custodiais ou testes JSON-RPC sem chave privada local.
+        let items = vec![
+            encode_rlp_bytes(&[]),
+            encode_rlp_bytes(&[]),
+            encode_rlp_bytes(&[]),
+            encode_rlp_bytes(&bridge),
+            encode_rlp_bytes(&[]),
+            encode_rlp_bytes(calldata),
+        ];
+        Ok(encode_rlp_list(&items))
+    }
+
+    fn execute_settlement(&self, raw_tx: &[u8]) -> Result<RpcOutcome, ChainError> {
+        let rpc_url = self.config.rpc_url.clone();
+        let auth = self.config.auth.clone();
+        let timeout = self.config.timeout;
+        let poll_interval = self.config.poll_interval;
+        let max_poll_attempts = self.config.max_poll_attempts.max(1);
+        let raw_tx_hex = format!("0x{}", hex::encode(raw_tx));
+
+        let run_future = move || -> Result<RpcOutcome, ChainError> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ChainError::RpcUnavailable)?;
+            rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .build()
+                    .map_err(|_| ChainError::RpcUnavailable)?;
+
+                let send_payload = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1u64,
+                    "method": "eth_sendRawTransaction",
+                    "params": [raw_tx_hex]
+                });
+                let send_body =
+                    post_jsonrpc(&client, &rpc_url, auth.as_ref(), &send_payload).await?;
+                if let Some(error_obj) = send_body.get("error").filter(|v| !v.is_null()) {
+                    return Self::map_jsonrpc_error(error_obj);
+                }
+                let tx_hash_str = send_body
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .ok_or(ChainError::RpcUnavailable)?;
+                let tx_hash = Self::parse_tx_hash_hex(tx_hash_str)?;
+                let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
+
+                for attempt in 0..max_poll_attempts {
+                    let receipt_payload = json!({
+                        "jsonrpc": "2.0",
+                        "id": (attempt as u64) + 2,
+                        "method": "eth_getTransactionReceipt",
+                        "params": [&tx_hash_hex]
+                    });
+                    let receipt_body =
+                        post_jsonrpc(&client, &rpc_url, auth.as_ref(), &receipt_payload).await?;
+                    if let Some(error_obj) = receipt_body.get("error").filter(|v| !v.is_null()) {
+                        return Self::map_jsonrpc_error(error_obj);
+                    }
+                    let result = receipt_body
+                        .get("result")
+                        .ok_or(ChainError::RpcUnavailable)?;
+                    if let Some(outcome) = Self::parse_receipt_outcome(result, tx_hash)? {
+                        return Ok(outcome);
+                    }
+                    if attempt + 1 < max_poll_attempts && !poll_interval.is_zero() {
+                        tokio::time::sleep(poll_interval).await;
+                    }
+                }
+                Err(ChainError::RpcTimeout)
+            })
+        };
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run_future)
+                .join()
+                .map_err(|_| ChainError::RpcUnavailable)?
+        } else {
+            run_future()
+        }
+    }
+}
+
+impl SettlementRpc for HttpSettlementRpc {
+    fn settle(&self, request: &SettleRequest<'_>) -> Result<RpcOutcome, ChainError> {
+        if request.bridge == [0u8; 20] {
+            return Err(ChainError::VerifierAbsent);
+        }
+        if self.config.rpc_url.trim().is_empty() {
+            return Err(ChainError::RpcAbsent);
+        }
+        if !self.config.rpc_url.trim().starts_with("http://")
+            && !self.config.rpc_url.trim().starts_with("https://")
+        {
+            return Err(ChainError::RpcUnavailable);
+        }
+        if let Some(auth) = &self.config.auth {
+            auth.validate()?;
+        }
+        if request.seal.len() != SEAL_LEN {
+            return Err(ChainError::InvalidSealLength {
+                expected: SEAL_LEN,
+                got: request.seal.len(),
+            });
+        }
+        let selector: [u8; 4] = request.seal[..4]
+            .try_into()
+            .map_err(|_| ChainError::InvalidSelector)?;
+        let anchor = btc_op_return(&request.state_root);
+        check_shape(selector, request.seal, &anchor)?;
+
+        let calldata = Self::encode_settle_block_with_proof_calldata(
+            request.block_number,
+            &request.state_root,
+            &self.config.proof_scheme_id,
+            request.seal,
+            &self.config.tee_attestation,
+        )?;
+        let raw_tx = self.build_raw_tx(request.bridge, &calldata)?;
+        self.execute_settlement(&raw_tx)
+    }
+}
+
+async fn post_jsonrpc(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    auth: Option<&RpcAuth>,
+    payload: &Value,
+) -> Result<Value, ChainError> {
+    let mut req = client.post(rpc_url).json(payload);
+    if let Some(auth) = auth {
+        req = auth.apply_reqwest(req)?;
+    }
+    let response = req.send().await.map_err(|err| {
+        if err.is_timeout() {
+            ChainError::RpcTimeout
+        } else {
+            ChainError::RpcUnavailable
+        }
+    })?;
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Err(ChainError::RpcAuth);
+    }
+    if !response.status().is_success() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    response.json::<Value>().await.map_err(|err| {
+        if err.is_timeout() {
+            ChainError::RpcTimeout
+        } else {
+            ChainError::RpcUnavailable
+        }
+    })
+}
+
+fn u64_to_abi_word(value: u64) -> [u8; 32] {
+    let mut word = [0u8; 32];
+    word[24..32].copy_from_slice(&value.to_be_bytes());
+    word
+}
+
+fn parse_hex_u64_status(hex_str: &str) -> Result<u64, ChainError> {
+    let stripped = hex_str
+        .strip_prefix("0x")
+        .or_else(|| hex_str.strip_prefix("0X"))
+        .ok_or(ChainError::RpcUnavailable)?;
+    if stripped.is_empty() {
+        return Err(ChainError::RpcUnavailable);
+    }
+    u64::from_str_radix(stripped, 16).map_err(|_| ChainError::RpcUnavailable)
+}
 
 /// Variável de ambiente padrão para o token Bearer do `arkhe-anchor-gateway` na liquidação.
 pub const SETTLEMENT_GATEWAY_TOKEN_ENV: &str = "ARKHE_SETTLEMENT_GATEWAY_TOKEN";

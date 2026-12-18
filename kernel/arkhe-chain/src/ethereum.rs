@@ -33,8 +33,8 @@ pub enum RpcAuth {
 }
 
 impl RpcAuth {
-    fn format_header_line(&self) -> Result<String, ChainError> {
-        let (name, value) = match self {
+    pub(crate) fn validate(&self) -> Result<(&str, String), ChainError> {
+        match self {
             Self::Bearer(token) => {
                 if token.is_empty()
                     || token.contains('\r')
@@ -43,7 +43,7 @@ impl RpcAuth {
                 {
                     return Err(ChainError::RpcAuth);
                 }
-                ("Authorization", format!("Bearer {token}"))
+                Ok(("Authorization", format!("Bearer {token}")))
             }
             Self::ApiKey { header, value } => {
                 if header.is_empty()
@@ -51,14 +51,28 @@ impl RpcAuth {
                     || header.contains('\r')
                     || header.contains('\n')
                     || header.contains(':')
+                    || header.contains('\0')
                     || value.contains('\r')
                     || value.contains('\n')
+                    || value.contains('\0')
                 {
                     return Err(ChainError::RpcAuth);
                 }
-                (header.as_str(), value.clone())
+                Ok((header.as_str(), value.clone()))
             }
-        };
+        }
+    }
+
+    pub(crate) fn apply_reqwest(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ChainError> {
+        let (name, value) = self.validate()?;
+        Ok(builder.header(name, value))
+    }
+
+    fn format_header_line(&self) -> Result<String, ChainError> {
+        let (name, value) = self.validate()?;
         Ok(format!("{name}: {value}\r\n"))
     }
 }

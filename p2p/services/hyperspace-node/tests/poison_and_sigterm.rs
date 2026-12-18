@@ -95,7 +95,9 @@ async fn hyperspace_returns_error_on_poisoned_mutex_and_exits_on_sigterm() {
 
     let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
     let frame = sign_frame("client-1", &client_sk, payload, 1_770_000_000);
-    let resp = engine.process_authenticated_frame(&frame, 1_770_000_000);
+    let resp = engine
+        .process_authenticated_frame(&frame, 1_770_000_000)
+        .await;
     match resp {
         HyperspaceResponse::Rejected { reason } => {
             assert!(

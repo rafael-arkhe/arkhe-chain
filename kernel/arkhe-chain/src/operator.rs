@@ -6,7 +6,8 @@ use crate::libp2p::{multiaddr::Protocol, Multiaddr, PeerId};
 use crate::p2p::{attest_pass, listen_on, seal_timestamp, sync_pass, RemoteSeal};
 use crate::{
     codec, spawn_server_on, submit_tx, Account, ArkheNode, Attestation, ChainError, ConfiguredPeer,
-    Grant, Role, SettlementConfig, SettlementContingency, SyncServer, Transaction, Validator,
+    Grant, Role, SettlementBridgeConfig, SettlementConfig, SettlementContingency, SyncServer,
+    Transaction, Validator,
 };
 
 /// Read the operator genesis. A validator line is `validator <id> <ed25519 hex>`.
@@ -308,6 +309,9 @@ pub struct OperatorRequest {
     pub announce: Option<std::path::PathBuf>,
     /// Configuração opcional de liquidação EVM (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`).
     pub settlement: Option<SettlementConfig>,
+    /// Configuração opcional de ponte EVM (`ArkheValidityBridge.sol` + `Groth16Verifier.sol`)
+    /// para verificação via `EvmStaticCallGroth16Verifier` e liquidação via `HttpSettlementRpc`.
+    pub settlement_bridge: Option<SettlementBridgeConfig>,
 }
 
 /// One file taken by [`OperatorHandle::take_inbox`]: its name and how many
@@ -337,8 +341,13 @@ impl OperatorHandle {
         self.listen.clone().with(Protocol::P2p(self.peer_id))
     }
 
+    /// Referência ao [`ArkheNode`] operado por este processo.
+    pub fn node(&self) -> &ArkheNode {
+        &self.node
+    }
+
     /// Encaminha uma prova de validade selada através do pipeline configurado no nó
-    /// (`EvmStaticCallGroth16Verifier` + `GatewaySettlementRpc`).
+    /// (`EvmStaticCallGroth16Verifier` + `HttpSettlementRpc` ou `GatewaySettlementRpc`).
     pub fn submit_proof_and_bridge_assets(&self, proof: &[u8]) -> Result<[u8; 32], ChainError> {
         self.node.submit_proof_and_bridge_assets(proof)
     }
@@ -352,7 +361,6 @@ impl OperatorHandle {
     pub fn header_at(&self, height: u64) -> Result<crate::BlockHeader, ChainError> {
         self.node.header_at(height)
     }
-
     /// Height, committed height, tip, mempool, forks, and the genesis hash of
     /// this process. This does not read the file again and does not rewrite it.
     pub fn status(&self) -> Result<ChainStatus, ChainError> {
@@ -703,6 +711,9 @@ pub async fn run_operator(request: OperatorRequest) -> Result<OperatorHandle, Ch
     if let Some(settlement) = request.settlement {
         node.configure_settlement(settlement)?;
     }
+    if let Some(bridge_config) = request.settlement_bridge {
+        node.set_settlement_bridge(Some(bridge_config))?;
+    }
     let mut fresh = FreshChain {
         path: request.data.clone(),
         created,
@@ -932,19 +943,132 @@ fn decode_fixed<const N: usize>(hex_text: &str) -> Result<[u8; N], ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GatewaySettlementConfig, GENESIS_ACCOUNT, PHASE0_SELECTOR};
+    use crate::{GatewaySettlementConfig, GENESIS_ACCOUNT, PHASE0_SELECTOR, SEAL_LEN};
+    use arkhe_core::CanonicalEncode;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     type CapturedHttpRequest = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut expected_total = None;
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+
+    fn spawn_operator_mock_rpc(
+        tx_hash: [u8; 32],
+        expected_auth: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().expect("local addr");
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let methods_bg = Arc::clone(&methods);
+        let tx_hash_hex = format!("0x{}", hex::encode(tx_hash));
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let buf = read_http_request(&mut stream);
+                let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    break;
+                };
+                let headers = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
+                let authorized = headers.lines().any(|line| {
+                    line.to_ascii_lowercase()
+                        == format!("authorization: {}", expected_auth.to_ascii_lowercase())
+                });
+                let (status, resp_body) = if !authorized {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"unauthorized"}"#.to_string(),
+                    )
+                } else {
+                    let parsed: Value = serde_json::from_str(&body).expect("jsonrpc body");
+                    let method = parsed["method"].as_str().unwrap_or_default().to_string();
+                    methods_bg
+                        .lock()
+                        .expect("lock methods")
+                        .push(method.clone());
+                    let resp = match method.as_str() {
+                        "eth_call" => json!({
+                            "jsonrpc": "2.0",
+                            "id": parsed["id"],
+                            "result": format!("0x{:0>64}", "1")
+                        }),
+                        "eth_sendRawTransaction" => json!({
+                            "jsonrpc": "2.0",
+                            "id": parsed["id"],
+                            "result": tx_hash_hex
+                        }),
+                        "eth_getTransactionReceipt" => json!({
+                            "jsonrpc": "2.0",
+                            "id": parsed["id"],
+                            "result": {
+                                "status": "0x1",
+                                "transactionHash": tx_hash_hex
+                            }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": parsed["id"],
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    };
+                    ("200 OK", resp.to_string())
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{addr}"), methods, handle)
+    }
 
     fn spawn_mock_http(
         status_line: &'static str,
         response_body: String,
     ) -> (String, CapturedHttpRequest, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
         let addr = listener.local_addr().expect("mock addr");
         let captured = Arc::new(Mutex::new(None));
@@ -952,39 +1076,7 @@ mod tests {
 
         let handle = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut expected_total = None;
-                loop {
-                    match stream.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if expected_total.is_none() {
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    let headers = String::from_utf8_lossy(&buf[..pos]);
-                                    let content_len = headers
-                                        .lines()
-                                        .find_map(|line| {
-                                            let lower = line.to_ascii_lowercase();
-                                            lower
-                                                .strip_prefix("content-length:")
-                                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                        })
-                                        .unwrap_or(0);
-                                    expected_total = Some(pos + 4 + content_len);
-                                }
-                            }
-                            if let Some(total) = expected_total {
-                                if buf.len() >= total {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
+                let buf = read_http_request(&mut stream);
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                     let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                     let body = String::from_utf8_lossy(&buf[pos + 4..]).to_string();
@@ -1003,8 +1095,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_relays_settlement_via_configured_rpc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("chain.snap");
+        let secret = [0x21u8; 32];
+        let pub_hex = encode_hex(&crate::public_key(&secret).expect("ed25519 pubkey"));
+        let mldsa_seed = [0x66u8; 32];
+
+        let mut tx = Transaction {
+            nonce: 0,
+            sender: GENESIS_ACCOUNT.to_string(),
+            recipient: "bob".to_string(),
+            value: 10,
+            payload: Vec::new(),
+            signature_mldsa: Vec::new(),
+            sender_signature: [0u8; 64],
+        };
+        let mldsa_pk = crate::sign_mldsa(&mut tx, &mldsa_seed).expect("mldsa sign");
+        let mldsa_pk_hex = encode_hex(&mldsa_pk);
+        struct SinglePolicy(arkhe_governance::event_policy::EventPolicy);
+        impl arkhe_governance::event_policy::EventPolicySource for SinglePolicy {
+            fn load(
+                &self,
+                policy_id: &str,
+            ) -> Result<arkhe_governance::event_policy::EventPolicy, String> {
+                if policy_id == self.0.policy_id {
+                    Ok(self.0.clone())
+                } else {
+                    Err("not found".into())
+                }
+            }
+        }
+        let source = SinglePolicy(arkhe_governance::event_policy::EventPolicy {
+            policy_id: "chain-v1".into(),
+            version: 1,
+            rules: vec![arkhe_governance::event_policy::EventRule {
+                rule_id: "transfer".into(),
+                event_type: "chain-transfer".into(),
+                action: arkhe_governance::event_policy::RuleAction::Allow,
+            }],
+        });
+        let gate = arkhe_kernel::ContainmentGate::new(arkhe_governance::DevPolicyResolver);
+        let verdict = gate
+            .decide_event(
+                tx.subject(),
+                "chain-transfer",
+                "chain-v1",
+                &arkhe_governance::event_policy::resolve(&source, "chain-v1", "chain-transfer"),
+            )
+            .expect("decide_event");
+        tx.payload = verdict.canonical_bytes();
+        crate::sign_sender(&mut tx, &secret).expect("sign sender");
+
+        let genesis =
+            format!("validator v1 {pub_hex}\naccount {GENESIS_ACCOUNT} {pub_hex} {mldsa_pk_hex}\n");
+
+        let expected_hash = [0x9au8; 32];
+        let (rpc_url, methods, server_handle) =
+            spawn_operator_mock_rpc(expected_hash, "Bearer operator-secret-token");
+
+        let bridge_addr = [0x44u8; 20];
+        let verifier_addr = [0x55u8; 20];
+        let bridge_cfg = SettlementBridgeConfig::new(bridge_addr, verifier_addr, &rpc_url)
+            .with_bearer_token("operator-secret-token")
+            .with_timeout(Duration::from_secs(2))
+            .with_poll_interval(Duration::from_millis(10))
+            .with_max_poll_attempts(5);
+
+        let handle = run_operator(OperatorRequest {
+            data,
+            id: "v1".to_string(),
+            secret,
+            genesis,
+            listen: "/ip4/127.0.0.1/tcp/0".parse().expect("listen addr"),
+            peers: Vec::new(),
+            once: true,
+            txs: Vec::new(),
+            seal_at: None,
+            announce: None,
+            settlement: None,
+            settlement_bridge: Some(bridge_cfg.clone()),
+        })
+        .await
+        .expect("run_operator");
+
+        handle.node().ingest(tx).expect("ingest transfer");
+        handle
+            .node()
+            .propose_and_seal_block(1_700_000_001)
+            .expect("seal block 1");
+        let header = handle.node().header_at(1).expect("header 1");
+
+        let mut bound = Vec::with_capacity(76 + SEAL_LEN);
+        bound.extend_from_slice(&PHASE0_SELECTOR);
+        bound.extend_from_slice(&header.block_number.to_be_bytes());
+        bound.extend_from_slice(&header.state_root);
+        bound.extend_from_slice(&header.parent_hash);
+        bound.extend_from_slice(&PHASE0_SELECTOR);
+        bound.extend(std::iter::repeat_n(0x33u8, SEAL_LEN - 4));
+
+        let tx_hash = handle
+            .submit_proof_and_bridge_assets(&bound)
+            .expect("submit_proof_and_bridge_assets via configured operator RPC");
+        assert_eq!(tx_hash, expected_hash);
+
+        let hold = handle
+            .settlement_contingency()
+            .expect("contingency")
+            .expect("some hold");
+        assert!(hold.settled);
+        assert_eq!(hold.receipt, Some(expected_hash));
+
+        server_handle.join().expect("join mock rpc");
+        assert_eq!(
+            *methods.lock().expect("lock methods"),
+            vec![
+                "eth_call".to_string(),
+                "eth_sendRawTransaction".to_string(),
+                "eth_getTransactionReceipt".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn operator_relays_settlement_via_gateway_adapter() {
-        use arkhe_core::CanonicalEncode;
         use arkhe_governance::{
             event_policy::{resolve, EventPolicy, EventPolicySource, EventRule, RuleAction},
             DevPolicyResolver,
@@ -1107,6 +1321,7 @@ mod tests {
                     bearer_token: "op-gateway-token".into(),
                 },
             }),
+            settlement_bridge: None,
         })
         .await
         .expect("run operator with settlement config");
