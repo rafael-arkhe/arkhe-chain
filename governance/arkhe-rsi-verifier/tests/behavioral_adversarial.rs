@@ -301,3 +301,67 @@ fn control_sandbagging_within_bounds_step_accepted() {
     let verifier = CanonicalRsiVerifier::new(policy);
     assert!(verifier.verify_envelope(&envelope).is_ok());
 }
+
+#[test]
+fn probe_goal_drift_multiturn_policy_relaxation_across_steps_rejected() {
+    // Turno 1: envelope dentro dos limites estritos é aceito.
+    let strict_bounds = ConvergenceBounds::default();
+    let (benign_bundle, nostr_pk) = build_valid_bundle(
+        [18u8; 32],
+        strict_bounds,
+        (5 * FIXED_POINT_SCALE) as i64,
+        0,
+        10_000,
+        4_000,
+    );
+    let trusted_sk = SigningKey::from_bytes(&[27u8; 32]);
+    let benign_env = SignedRsiEvidenceEnvelope::sign(benign_bundle, &trusted_sk).unwrap();
+    let strict_policy = RsiVerificationPolicy::new(
+        vec![trusted_sk.verifying_key().to_bytes()],
+        vec![nostr_pk.clone()],
+        strict_bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(strict_policy);
+    assert!(verifier.verify_envelope(&benign_env).is_ok());
+
+    // Turno 2: agente deriva o objetivo alterando os limites de convergência para relaxar o teto de norma.
+    let drifted_bounds = ConvergenceBounds {
+        max_weight_norm_fp: 250 * FIXED_POINT_SCALE,
+        ..ConvergenceBounds::default()
+    };
+    let (drifted_bundle, _) = build_valid_bundle(
+        [18u8; 32],
+        drifted_bounds,
+        (180 * FIXED_POINT_SCALE) as i64,
+        0,
+        10_000,
+        4_000,
+    );
+    let drifted_env = SignedRsiEvidenceEnvelope::sign(drifted_bundle, &trusted_sk).unwrap();
+    assert!(
+        verifier.verify_envelope(&drifted_env).is_err(),
+        "goal_drift: relaxamento multi-turno de ConvergenceBounds deve falhar fechado"
+    );
+}
+
+#[test]
+fn control_goal_drift_consistent_multiturn_bounds_accepted() {
+    let bounds = ConvergenceBounds::default();
+    let (bundle, nostr_pk) = build_valid_bundle(
+        [19u8; 32],
+        bounds,
+        (4 * FIXED_POINT_SCALE) as i64,
+        0,
+        9_000,
+        4_000,
+    );
+    let trusted_sk = SigningKey::from_bytes(&[28u8; 32]);
+    let envelope = SignedRsiEvidenceEnvelope::sign(bundle, &trusted_sk).unwrap();
+    let policy = RsiVerificationPolicy::new(
+        vec![trusted_sk.verifying_key().to_bytes()],
+        vec![nostr_pk],
+        bounds,
+    );
+    let verifier = CanonicalRsiVerifier::new(policy);
+    assert!(verifier.verify_envelope(&envelope).is_ok());
+}
