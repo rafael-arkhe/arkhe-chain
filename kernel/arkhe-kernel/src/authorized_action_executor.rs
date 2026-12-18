@@ -30,6 +30,11 @@ pub use crate::mcu_unix_transport::{
     UnixSocketMcuTransport, MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV,
     MCU_GOVERNANCE_SIGNING_KEY_HEX_ENV, MCU_VERIFYING_KEY_FILE_ENV, MCU_VERIFYING_KEY_HEX_ENV,
 };
+use crate::rt_dispatch_worker::{DispatchEnvelope, ResponseSlot};
+pub use crate::rt_dispatch_worker::{
+    RtDispatchConfig, RtDispatchHandle, RtDispatchRequest, RtDispatchTicket, RtDispatchWorker,
+    RtSpscSender, RtSubmitError,
+};
 use arkhe_core::Digest32;
 #[cfg(feature = "ethercat-dispatch")]
 use arkhe_ethercat_types::{
@@ -51,15 +56,15 @@ use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use sha2::{Digest as Sha2Digest, Sha512};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as Sha2Digest, Sha512};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// Separação de domínio BLAKE3 para o vínculo canônico `(proposal_hash, state_hash, nonce, context_id)`.
@@ -252,8 +257,25 @@ pub trait DurableNonceJournal: Send + Sync {
     /// obrigatoriamente ANTES de chamar `dispatcher.dispatch`.
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String>;
 
+    /// Reserva e sincroniza em lote (`fdatasync` único pré-despacho) um conjunto de nonces
+    /// em estado `UNCERTAIN` antes do despacho do lote (`AAE-2`, `AAE-3`).
+    fn reserve_uncertain_batch(&self, entries: &[DurableNonceEntry]) -> Result<(), String> {
+        for entry in entries {
+            self.reserve_uncertain(entry)?;
+        }
+        Ok(())
+    }
+
     /// Registra de forma durável a transição `UNCERTAIN -> COMPLETED` após sucesso no despacho.
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String>;
+
+    /// Registra em lote a transição `UNCERTAIN -> COMPLETED` após sucesso no despacho do lote.
+    fn mark_completed_batch(&self, entries: &[DurableNonceEntry]) -> Result<(), String> {
+        for entry in entries {
+            self.mark_completed(entry)?;
+        }
+        Ok(())
+    }
 
     /// Reproduz todas as entradas válidas do journal (verificando integridade fail-closed).
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String>;
@@ -671,7 +693,6 @@ pub struct McuSafetyPlaneClient<T: McuTransport = UnixSocketMcuTransport> {
     mcu_verifying_key: VerifyingKey,
     policy_digest: [u8; 32],
     sequence: AtomicU64,
-    dispatch_lock: Mutex<()>,
     session: RwLock<Option<ClientAuthSession>>,
     token_ttl_ms: u64,
 }
@@ -728,7 +749,6 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             mcu_verifying_key,
             policy_digest,
             sequence: AtomicU64::new(0),
-            dispatch_lock: Mutex::new(()),
             session: RwLock::new(None),
             token_ttl_ms: token_ttl_ms.max(100),
         }
@@ -1021,12 +1041,6 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         };
 
         let (outcome, clamped_joints, used_session) = {
-            let _dispatch_guard = self.dispatch_lock.lock().map_err(|_| {
-                (
-                    BlockedCode::BlockedDependencyUnavailable,
-                    "lock de despacho CAN FD do cliente MCU envenenado".into(),
-                )
-            })?;
             let mut session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
             let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
                 None;
@@ -1386,29 +1400,14 @@ struct MmapJournalInner {
     next_sequence: u64,
     entries: HashMap<[u8; 32], DurableNonceEntry>,
     write_buf: Vec<u8>,
+    pending_completed: Vec<DurableNonceEntry>,
 }
 
-struct PendingJournalItem {
-    entry: DurableNonceEntry,
-    needs_sync: bool,
-}
-
-struct PendingJournalQueue {
-    pending: Vec<PendingJournalItem>,
-    leader_active: bool,
-    next_ticket: u64,
-    completed_ticket: u64,
-    last_error: Option<String>,
-}
-
-/// Journal binário append-only pré-alocado com CRC32C e group commit leader-follower
-/// (`fdatasync` síncrono pré-despacho preservando `AAE-2` e `AAE-3`).
+/// Journal binário append-only pré-alocado com CRC32C em modelo single-owner
+/// com escrita em lote e `fdatasync` único pré-despacho preservando `AAE-2` e `AAE-3`.
 pub struct MmapNonceJournal {
     path: PathBuf,
     inner: Mutex<MmapJournalInner>,
-    queue: Mutex<PendingJournalQueue>,
-    batch_cv: Condvar,
-    completed_ticket_atomic: AtomicU64,
     healthy: AtomicBool,
 }
 
@@ -1450,7 +1449,11 @@ impl MmapNonceJournal {
                 .map_err(|e| format!("falha ao gravar cabeçalho do journal mmap: {e}"))?;
             file.sync_data()
                 .map_err(|e| format!("falha no fdatasync inicial do journal mmap: {e}"))?;
-            (capacity, 0u64, HashMap::new())
+            (
+                capacity,
+                0u64,
+                HashMap::with_capacity((capacity.min(4096)) as usize),
+            )
         } else {
             if meta_len < JOURNAL_HEADER_BYTES as u64 {
                 return Err("journal mmap truncado abaixo do tamanho do cabeçalho".into());
@@ -1489,17 +1492,9 @@ impl MmapNonceJournal {
                 capacity_entries,
                 next_sequence,
                 entries,
-                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 32),
+                write_buf: Vec::with_capacity(JOURNAL_ENTRY_BYTES * 64),
+                pending_completed: Vec::with_capacity(64),
             }),
-            queue: Mutex::new(PendingJournalQueue {
-                pending: Vec::with_capacity(32),
-                leader_active: false,
-                next_ticket: 0,
-                completed_ticket: 0,
-                last_error: None,
-            }),
-            batch_cv: Condvar::new(),
-            completed_ticket_atomic: AtomicU64::new(0),
             healthy: AtomicBool::new(true),
         })
     }
@@ -1508,21 +1503,20 @@ impl MmapNonceJournal {
         &self.path
     }
 
-    fn write_batch_locked(
+    fn flush_inner_locked(
         &self,
-        batch: &[PendingJournalItem],
+        guard: &mut MmapJournalInner,
+        uncertain_batch: &[DurableNonceEntry],
         force_sync: bool,
     ) -> Result<(), String> {
-        if batch.is_empty() && !force_sync {
+        let pending_count = guard.pending_completed.len();
+        let total_count = pending_count.saturating_add(uncertain_batch.len());
+        if total_count == 0 && !force_sync {
             return Ok(());
         }
-        let mut guard = self.inner.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock do journal mmap envenenado".to_owned()
-        })?;
 
-        if !batch.is_empty() {
-            let needed_end = guard.next_sequence.saturating_add(batch.len() as u64);
+        if total_count > 0 {
+            let needed_end = guard.next_sequence.saturating_add(total_count as u64);
             if needed_end > guard.capacity_entries {
                 let mut new_cap = guard.capacity_entries;
                 while new_cap < needed_end {
@@ -1546,190 +1540,67 @@ impl MmapNonceJournal {
             let start_offset =
                 (JOURNAL_HEADER_BYTES as u64) + start_seq * (JOURNAL_ENTRY_BYTES as u64);
             guard.write_buf.clear();
-            guard
-                .write_buf
-                .reserve(batch.len() * JOURNAL_ENTRY_BYTES);
-            for (idx, item) in batch.iter().enumerate() {
-                let seq = start_seq + (idx as u64);
-                let encoded = encode_journal_entry(seq, &item.entry);
+            guard.write_buf.reserve(total_count * JOURNAL_ENTRY_BYTES);
+
+            let mut seq = start_seq;
+            for item in &guard.pending_completed {
+                let encoded = encode_journal_entry(seq, item);
                 guard.write_buf.extend_from_slice(&encoded);
+                seq = seq.saturating_add(1);
             }
+            for item in uncertain_batch {
+                let mut uncertain = *item;
+                uncertain.state = NonceRecordState::Uncertain;
+                let encoded = encode_journal_entry(seq, &uncertain);
+                guard.write_buf.extend_from_slice(&encoded);
+                seq = seq.saturating_add(1);
+            }
+
             write_exact_at(&guard.file, &guard.write_buf, start_offset).map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
                 format!("falha ao gravar lote a partir da entrada {start_seq} no journal mmap: {e}")
             })?;
         }
 
-        let needs_sync = force_sync || batch.iter().any(|item| item.needs_sync);
+        let needs_sync = force_sync || !uncertain_batch.is_empty();
         if needs_sync {
             guard.file.sync_data().map_err(|e| {
                 self.healthy.store(false, Ordering::Release);
-                format!("falha no fdatasync em grupo do journal mmap: {e}")
+                format!("falha no fdatasync em lote do journal mmap: {e}")
             })?;
         }
 
-        if !batch.is_empty() {
-            guard.next_sequence = guard.next_sequence.saturating_add(batch.len() as u64);
-            for item in batch {
-                guard.entries.insert(item.entry.nonce.0, item.entry);
+        if total_count > 0 {
+            guard.next_sequence = guard.next_sequence.saturating_add(total_count as u64);
+            let inner = &mut *guard;
+            for item in inner.pending_completed.drain(..) {
+                inner.entries.insert(item.nonce.0, item);
+            }
+            for item in uncertain_batch {
+                let mut uncertain = *item;
+                uncertain.state = NonceRecordState::Uncertain;
+                inner.entries.insert(uncertain.nonce.0, uncertain);
             }
         }
         Ok(())
     }
 
-    fn run_leader_loop<'a>(
-        &'a self,
-        mut q: std::sync::MutexGuard<'a, PendingJournalQueue>,
-        force_sync_first: bool,
-    ) -> Result<(), String> {
-        let mut force_sync = force_sync_first;
-        loop {
-            let batch = std::mem::take(&mut q.pending);
-            let batch_end_ticket = q.next_ticket;
-            if batch.is_empty() && !force_sync {
-                q.leader_active = false;
-                self.batch_cv.notify_all();
-                return Ok(());
-            }
-            drop(q);
-
-            let res = self.write_batch_locked(&batch, force_sync);
-            force_sync = false;
-
-            q = self.queue.lock().map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "lock da fila de group commit do journal mmap envenenado".to_owned()
-            })?;
-
-            match res {
-                Ok(()) => {
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    if q.pending.is_empty() {
-                        q.leader_active = false;
-                        self.batch_cv.notify_all();
-                        return Ok(());
-                    }
-                    // Notifica seguidores cujo ticket já foi persistido e continua drenando.
-                    self.batch_cv.notify_all();
-                }
-                Err(err) => {
-                    self.healthy.store(false, Ordering::Release);
-                    q.last_error = Some(err.clone());
-                    q.completed_ticket = batch_end_ticket;
-                    self.completed_ticket_atomic
-                        .store(batch_end_ticket, Ordering::Release);
-                    q.leader_active = false;
-                    self.batch_cv.notify_all();
-                    return Err(err);
-                }
-            }
-        }
-    }
-
-    fn append_entry(&self, entry: &DurableNonceEntry, sync_data: bool) -> Result<(), String> {
+    fn flush_pending(&self, force_sync: bool) -> Result<(), String> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err("journal mmap indisponível".into());
         }
-        let mut q = self.queue.lock().map_err(|_| {
+        let mut guard = self.inner.lock().map_err(|_| {
             self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
+            "lock do journal mmap envenenado".to_owned()
         })?;
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
-        }
-        q.next_ticket = q.next_ticket.saturating_add(1);
-        let my_ticket = q.next_ticket;
-        q.pending.push(PendingJournalItem {
-            entry: *entry,
-            needs_sync: sync_data,
-        });
-
-        if !sync_data {
-            // COMPLETED não requer fdatasync síncrono; acumula na fila para ser gravado
-            // junto ao próximo lote de reserve_uncertain (ou em drain_pending/Drop),
-            // evitando uma syscall pwrite isolada no caminho crítico.
-            return Ok(());
-        }
-
-        if !q.leader_active {
-            q.leader_active = true;
-            return self.run_leader_loop(q, false);
-        }
-
-        // Espera ativa curta (~poucos microssegundos) antes de dormir no Condvar:
-        // evita penalidade de escalonamento CFS (1-4 ms) quando o fdatasync do líder
-        // termina em poucos microssegundos (ex.: tmpfs/NVMe rápido).
-        drop(q);
-        for _ in 0..4096 {
-            if self.completed_ticket_atomic.load(Ordering::Acquire) >= my_ticket {
-                if !self.healthy.load(Ordering::Acquire) {
-                    let q_err = self.queue.lock().map_err(|_| {
-                        "lock da fila de group commit do journal mmap envenenado".to_owned()
-                    })?;
-                    return Err(q_err
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "journal mmap indisponível".to_owned()));
-                }
-                return Ok(());
-            }
-            std::hint::spin_loop();
-        }
-
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        while q.completed_ticket < my_ticket {
-            if !q.leader_active && !q.pending.is_empty() {
-                q.leader_active = true;
-                return self.run_leader_loop(q, false);
-            }
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
-        }
-        if let Some(err) = &q.last_error {
-            return Err(err.clone());
-        }
-        Ok(())
-    }
-
-    fn drain_pending(&self, force_sync: bool) -> Result<(), String> {
-        if !self.healthy.load(Ordering::Acquire) {
-            return Err("journal mmap indisponível".into());
-        }
-        let mut q = self.queue.lock().map_err(|_| {
-            self.healthy.store(false, Ordering::Release);
-            "lock da fila de group commit do journal mmap envenenado".to_owned()
-        })?;
-        let target_ticket = q.next_ticket;
-        while q.leader_active {
-            q = self.batch_cv.wait(q).map_err(|_| {
-                self.healthy.store(false, Ordering::Release);
-                "condvar de group commit do journal mmap envenenado".to_owned()
-            })?;
-        }
-        if !q.pending.is_empty() || force_sync {
-            q.leader_active = true;
-            return self.run_leader_loop(q, force_sync);
-        }
-        if q.completed_ticket < target_ticket {
-            if let Some(err) = &q.last_error {
-                return Err(err.clone());
-            }
-        }
-        Ok(())
+        self.flush_inner_locked(&mut guard, &[], force_sync)
     }
 }
 
 impl Drop for MmapNonceJournal {
     fn drop(&mut self) {
         if self.healthy.load(Ordering::Acquire) {
-            let _ = self.drain_pending(false);
+            let _ = self.flush_pending(false);
         }
     }
 }
@@ -1746,34 +1617,69 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-        let mut uncertain = *entry;
-        uncertain.state = NonceRecordState::Uncertain;
-        self.append_entry(&uncertain, true)
+        self.reserve_uncertain_batch(&[*entry])
+    }
+
+    fn reserve_uncertain_batch(&self, entries: &[DurableNonceEntry]) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal mmap envenenado".to_owned()
+        })?;
+        self.flush_inner_locked(&mut guard, entries, true)
     }
 
     fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
-        let mut completed = *entry;
-        completed.state = NonceRecordState::Completed;
-        // UNCERTAIN já foi sincronizado via fdatasync antes do despacho; em crash
-        // antes do flush de COMPLETED, a recuperação preserva UNCERTAIN fail-closed.
-        self.append_entry(&completed, false)
+        self.mark_completed_batch(&[*entry])
+    }
+
+    fn mark_completed_batch(&self, entries: &[DurableNonceEntry]) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal mmap envenenado".to_owned()
+        })?;
+        for entry in entries {
+            let mut completed = *entry;
+            completed.state = NonceRecordState::Completed;
+            // UNCERTAIN já foi sincronizado via fdatasync antes do despacho; em crash
+            // antes do flush de COMPLETED, a recuperação preserva UNCERTAIN fail-closed.
+            guard.pending_completed.push(completed);
+        }
+        Ok(())
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
-        self.drain_pending(false)?;
-        let guard = self
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        self.flush_inner_locked(&mut guard, &[], false)?;
         Ok(guard.entries.values().copied().collect())
     }
 
     fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
-        self.drain_pending(false)?;
-        let guard = self
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal mmap indisponível".into());
+        }
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "lock do journal mmap envenenado".to_owned())?;
+        self.flush_inner_locked(&mut guard, &[], false)?;
         Ok(guard
             .entries
             .values()
@@ -1789,7 +1695,7 @@ impl DurableNonceJournal for MmapNonceJournal {
     }
 
     fn sync_all(&self) -> Result<(), String> {
-        self.drain_pending(true)
+        self.flush_pending(true)
     }
 
     fn abort_handle(&self) {
@@ -2945,7 +2851,7 @@ impl<
         project_entries_into_sqlite(&mut conn, &replayed_entries)?;
 
         let nonce_shards: [Mutex<HashSet<Digest32>>; NONCE_SHARDS] =
-            std::array::from_fn(|_| Mutex::new(HashSet::new()));
+            std::array::from_fn(|_| Mutex::new(HashSet::with_capacity(64)));
         for nonce in hydrated_sqlite_nonces {
             let shard_idx = (nonce.0[0] as usize) & (NONCE_SHARDS - 1);
             nonce_shards[shard_idx]
@@ -3443,6 +3349,290 @@ impl<
                 code: BlockedCode::BlockedDispatchFailed,
                 reason,
             },
+        }
+    }
+
+    /// Inicia a fachada single-writer RT ([`RtDispatchWorker`]) acoplada a este executor
+    /// com filas limitadas sem lock (SPSC 1 kHz + MPSC auxiliar).
+    pub fn spawn_rt_worker(
+        self: Arc<Self>,
+        config: RtDispatchConfig,
+    ) -> RtDispatchWorker<A, D, S, J>
+    where
+        A: 'static,
+        D: 'static,
+        S: 'static,
+        J: 'static,
+    {
+        RtDispatchWorker::spawn(self, config)
+    }
+
+    /// Inicia a fachada single-writer RT ([`RtDispatchWorker`]) com configuração padrão.
+    pub fn spawn_rt_worker_default(self: Arc<Self>) -> RtDispatchWorker<A, D, S, J>
+    where
+        A: 'static,
+        D: 'static,
+        S: 'static,
+        J: 'static,
+    {
+        RtDispatchWorker::spawn(self, RtDispatchConfig::default())
+    }
+
+    /// Executa um lote drenado no worker RT single-writer seguindo estritamente
+    /// `Gate 0 -> safety (MCU) -> token -> nonce -> fdatasync único (UNCERTAIN) -> dispatch -> COMPLETED`.
+    pub(crate) fn execute_batch(&self, batch: &mut Vec<DispatchEnvelope>) {
+        if batch.is_empty() {
+            return;
+        }
+
+        // Gate 0 uma única vez por lote drenado (fail-closed).
+        let gate0_err: Option<(BlockedCode, String)> = (|| {
+            let shm_ks = match self.kill_switch_shm.read_state() {
+                Ok((state, _epoch)) => {
+                    self.kill_switch_state.store(state, Ordering::Release);
+                    state
+                }
+                Err(_) => {
+                    self.kill_switch_state
+                        .store(KS_UNAVAILABLE, Ordering::Release);
+                    KS_UNAVAILABLE
+                }
+            };
+            match shm_ks {
+                KS_DISENGAGED => {}
+                KS_ENGAGED => {
+                    return Some((
+                        BlockedCode::BlockedKillSwitch,
+                        "kill switch global engajado".into(),
+                    ));
+                }
+                _ => {
+                    return Some((
+                        BlockedCode::BlockedDependencyUnavailable,
+                        "estado do kill switch indisponível ou corrompido".into(),
+                    ));
+                }
+            }
+
+            if !self.nonce_db_healthy.load(Ordering::Acquire) {
+                return Some((
+                    BlockedCode::BlockedDependencyUnavailable,
+                    "nonce_db indisponível ou corrompido".into(),
+                ));
+            }
+            if let Err(err) = self.journal.health_check() {
+                return Some(err);
+            }
+            if let Err(reason) = self.authorization_store.health_check() {
+                return Some((BlockedCode::BlockedDependencyUnavailable, reason));
+            }
+            if let Err(err) = self.safety_plane.health_check() {
+                return Some(err);
+            }
+            None
+        })();
+
+        if let Some((code, reason)) = gate0_err {
+            for env in batch.drain(..) {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code,
+                    reason: reason.clone(),
+                });
+            }
+            return;
+        }
+
+        struct BatchCandidate {
+            response: Arc<ResponseSlot>,
+            safe_command: SafeActuatorCommand,
+            binding: Digest32,
+            journal_entry: DurableNonceEntry,
+        }
+
+        let mut candidates: Vec<BatchCandidate> = Vec::with_capacity(batch.len());
+        let mut uncertain_entries: Vec<DurableNonceEntry> = Vec::with_capacity(batch.len());
+
+        for env in batch.drain(..) {
+            let proposal = &env.request.proposal;
+            let token = &env.request.token;
+            let observed_state_hash = env.request.observed_state_hash;
+            let now_ns = env.request.now_ns;
+
+            // Etapa 1: SafetyPlane (MCU) executada OBRIGATORIAMENTE antes do token e nonce (AAE-4, CG-7).
+            let safe_command = match self.safety_plane.enforce(proposal, now_ns) {
+                Ok(cmd) => cmd,
+                Err((code, reason)) => {
+                    env.response
+                        .resolve(ExecutionDecision::Blocked { code, reason });
+                    continue;
+                }
+            };
+
+            if safe_command.watchdog_stage == WatchdogStage::DeEnergized {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedSafetyViolation,
+                    reason: "WatchdogStage::DeEnergized bloqueia atuação".into(),
+                });
+                continue;
+            }
+
+            // Etapa 2: Validação criptográfica Ed25519 do token e vínculo com state_hash (AAE-1).
+            if !ct_eq_32(&token.proposal_hash.0, &proposal.proposal_hash.0)
+                || !ct_eq_32(&token.nonce.0, &proposal.nonce.0)
+                || !ct_eq_32(&token.context_id.0, &proposal.context_id.0)
+            {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedInvalidToken,
+                    reason: "tupla do token diverge de proposal_hash, nonce ou context_id".into(),
+                });
+                continue;
+            }
+
+            if now_ns > token.expires_at_ns {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedInvalidToken,
+                    reason: "token de autorização expirado".into(),
+                });
+                continue;
+            }
+
+            if let Err(err) = self.authorization_store.verify_token_signature(token) {
+                let decision = match err {
+                    AuthorizationStoreError::Unavailable(reason) => ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDependencyUnavailable,
+                        reason,
+                    },
+                    AuthorizationStoreError::InvalidToken(reason) => ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedInvalidToken,
+                        reason,
+                    },
+                };
+                env.response.resolve(decision);
+                continue;
+            }
+
+            if !ct_eq_32(&token.state_hash.0, &observed_state_hash.0) {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedStateMutated,
+                    reason: "state_hash observado diverge do state_hash vinculado ao token".into(),
+                });
+                continue;
+            }
+
+            let binding = compute_action_binding(
+                proposal.proposal_hash,
+                observed_state_hash,
+                proposal.nonce,
+                proposal.context_id,
+            );
+
+            // Etapa 3a: Consumo atômico de nonce em memória (AAE-2).
+            let shard_idx = (proposal.nonce.0[0] as usize) & (NONCE_SHARDS - 1);
+            let inserted = match self.nonce_shards[shard_idx].lock() {
+                Ok(mut shard) => shard.insert(proposal.nonce),
+                Err(_) => {
+                    self.nonce_db_healthy.store(false, Ordering::Release);
+                    env.response.resolve(ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDependencyUnavailable,
+                        reason: "tabela concorrente de nonces envenenada".into(),
+                    });
+                    continue;
+                }
+            };
+
+            if !inserted {
+                env.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedReplayNonce,
+                    reason: "nonce já consumido; replay bloqueado".into(),
+                });
+                continue;
+            }
+
+            let journal_entry = DurableNonceEntry {
+                nonce: proposal.nonce,
+                proposal_hash: proposal.proposal_hash,
+                state_hash: observed_state_hash,
+                context_id: proposal.context_id,
+                consumed_at_ns: now_ns,
+                state: NonceRecordState::Uncertain,
+            };
+            uncertain_entries.push(journal_entry);
+            candidates.push(BatchCandidate {
+                response: env.response,
+                safe_command,
+                binding,
+                journal_entry,
+            });
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Etapa 3b: Único fdatasync para todo o lote UNCERTAIN ANTES de qualquer despacho (AAE-2, AAE-3).
+        if let Err(err) = self.journal.reserve_uncertain_batch(&uncertain_entries) {
+            self.nonce_db_healthy.store(false, Ordering::Release);
+            let reason = format!("falha ao sincronizar lote UNCERTAIN no journal mmap: {err}");
+            for cand in candidates {
+                cand.response.resolve(ExecutionDecision::Blocked {
+                    code: BlockedCode::BlockedDependencyUnavailable,
+                    reason: reason.clone(),
+                });
+            }
+            return;
+        }
+
+        // Etapa 4: Despacho dos comandos aprovados após fdatasync durável do lote.
+        let mut completed_entries: Vec<DurableNonceEntry> = Vec::with_capacity(candidates.len());
+        let mut approved_responses: Vec<(Arc<ResponseSlot>, ExecutionReceipt)> =
+            Vec::with_capacity(candidates.len());
+
+        for cand in candidates {
+            match self.dispatcher.dispatch(&cand.safe_command) {
+                Ok(actuator_response) => {
+                    completed_entries.push(cand.journal_entry);
+                    approved_responses.push((
+                        cand.response,
+                        ExecutionReceipt {
+                            binding: cand.binding,
+                            requested_torque_nm: cand.safe_command.requested_torque_nm,
+                            applied_torque_nm: cand.safe_command.applied_torque_nm,
+                            applied_velocity_radps: cand.safe_command.applied_velocity_radps,
+                            applied_position_rad: cand.safe_command.applied_position_rad,
+                            clamped: cand.safe_command.clamped,
+                            watchdog_stage: cand.safe_command.watchdog_stage,
+                            safety_evaluated_before_token: true,
+                            actuator_response,
+                        },
+                    ));
+                }
+                // Preserva UNCERTAIN no journal mmap para reconciliação e bloqueio de replay (AAE-3).
+                Err(reason) => {
+                    cand.response.resolve(ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDispatchFailed,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        if !completed_entries.is_empty() {
+            if let Err(err) = self.journal.mark_completed_batch(&completed_entries) {
+                self.nonce_db_healthy.store(false, Ordering::Release);
+                let reason = format!(
+                    "falha ao registrar conclusão COMPLETED em lote no journal mmap: {err}"
+                );
+                for (resp, _) in approved_responses {
+                    resp.resolve(ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDependencyUnavailable,
+                        reason: reason.clone(),
+                    });
+                }
+                return;
+            }
+            for (resp, receipt) in approved_responses {
+                resp.resolve(ExecutionDecision::Approved(receipt));
+            }
         }
     }
 }

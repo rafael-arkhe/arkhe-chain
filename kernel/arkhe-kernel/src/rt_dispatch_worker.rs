@@ -650,15 +650,7 @@ impl<
                 loop {
                     Self::drain_into_batch(&worker_shared, &mut batch, config.max_batch_size);
                     if !batch.is_empty() {
-                        for env in batch.drain(..) {
-                            let decision = worker_exec.execute(
-                                &env.request.proposal,
-                                &env.request.token,
-                                env.request.observed_state_hash,
-                                env.request.now_ns,
-                            );
-                            env.response.resolve(decision);
-                        }
+                        worker_exec.execute_batch(&mut batch);
                         continue;
                     }
 
@@ -670,15 +662,7 @@ impl<
                         if batch.is_empty() {
                             break;
                         }
-                        for env in batch.drain(..) {
-                            let decision = worker_exec.execute(
-                                &env.request.proposal,
-                                &env.request.token,
-                                env.request.observed_state_hash,
-                                env.request.now_ns,
-                            );
-                            env.response.resolve(decision);
-                        }
+                        worker_exec.execute_batch(&mut batch);
                         continue;
                     }
 
@@ -693,15 +677,7 @@ impl<
                     }
                     if found_work {
                         if !batch.is_empty() {
-                            for env in batch.drain(..) {
-                                let decision = worker_exec.execute(
-                                    &env.request.proposal,
-                                    &env.request.token,
-                                    env.request.observed_state_hash,
-                                    env.request.now_ns,
-                                );
-                                env.response.resolve(decision);
-                            }
+                            worker_exec.execute_batch(&mut batch);
                         }
                         continue;
                     }
