@@ -637,6 +637,15 @@ contract ActionGate {
             return _rejected(hvReason);
         }
 
+        // 6b. Consumo pós-autenticação do orçamento de ações no SafetyPlane
+        {
+            (bool budgetAllowed, bytes32 budgetReason) =
+                safetyPlane.consumeActionBudget(req.proposalHash, req.modelId, signerKey);
+            if (!budgetAllowed) {
+                return _rejected(budgetReason);
+            }
+        }
+
         // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes)
         if (enforceG0) {
             (bool consumed, bytes32 consumeReason) = _consumeIdentityG0(identityProof, messageHash);

@@ -1,7 +1,9 @@
-"""Pipeline off-chain de envelopes multi-esquema (BN254, BLS12-381, PQ STARK) e co-atestação TEE WAVS/SGX.
+"""Fachada Python fina para co-atestação TEE multi-esquema apoiada por `arkhe-native` (`arkhe-tee`).
 
-Compatível bit a bit com `arkhe-tee::co_attestation` (`BLAKE3("ARKHE-TEE-COATTEST-V1" || scheme || action || proof)`)
-e com os contratos `ProofSchemeRouter`, `ModelRegistry`, `ActionGate` e `ArkheValidityBridge` em `arkhe-chain`.
+Delega a derivação determinística de `report_data` (`ARKHE-TEE-COATTEST-V1`, com
+suporte explícito a `ARKHE-TEE-COATTEST-V2`), o digest BLAKE3 de provas e a
+avaliação fail-closed de `ProofSchemePolicy` ao kernel nativo Rust em
+`arkhe_native._native`.
 """
 
 from __future__ import annotations
@@ -14,7 +16,9 @@ from enum import Enum
 
 from .contract import _require_native
 
-CO_ATTESTATION_DOMAIN = b"ARKHE-TEE-COATTEST-V1"
+CO_ATTESTATION_DOMAIN_V1 = b"ARKHE-TEE-COATTEST-V1"
+CO_ATTESTATION_DOMAIN_V2 = b"ARKHE-TEE-COATTEST-V2"
+CO_ATTESTATION_DOMAIN = CO_ATTESTATION_DOMAIN_V1
 PQ_STARK_DOMAIN = b"ARKHE-PQ-STARK-HASH-V1"
 
 APPROVED = "APPROVED"
@@ -51,17 +55,28 @@ class ProofSchemePolicy:
     requires_tee_co_attestation: bool = True
 
     def __post_init__(self) -> None:
-        if self.scheme_id == ProofSchemeId.BN254_GROTH16 and not self.requires_tee_co_attestation:
-            raise ValueError(
-                "BN254 exige requires_tee_co_attestation=True de forma imutável devido à margem de ~68 bits"
-            )
+        if self.sunset_timestamp < 0:
+            raise ValueError("sunset_timestamp deve ser um inteiro não negativo")
+        native = _require_native()
+        native.validate_proof_scheme_policy(
+            self.scheme_id.value,
+            self.status.value,
+            self.sunset_timestamp,
+            self.requires_tee_co_attestation,
+        )
 
     def evaluate(self, now_secs: int) -> tuple[bool, str]:
-        if self.status in (ProofSchemeStatus.DEPRECATED, ProofSchemeStatus.REVOKED):
-            return False, REJECTED_DEPRECATED_PROOF_SCHEME
-        if self.sunset_timestamp != 0 and now_secs >= self.sunset_timestamp:
-            return False, REJECTED_DEPRECATED_PROOF_SCHEME
-        return True, APPROVED
+        if now_secs < 0:
+            raise ValueError("now_secs deve ser um inteiro não negativo")
+        native = _require_native()
+        ok, reason = native.evaluate_proof_scheme_policy(
+            self.scheme_id.value,
+            self.status.value,
+            self.sunset_timestamp,
+            self.requires_tee_co_attestation,
+            now_secs,
+        )
+        return bool(ok), str(reason)
 
 
 @dataclass(frozen=True)
@@ -74,7 +89,8 @@ class SchemeProofEnvelope:
     public_inputs_hex: tuple[str, ...]
 
     def proof_digest(self) -> bytes:
-        return bytes(_require_native().blake3_bytes(self.proof_bytes))
+        native = _require_native()
+        return bytes(native.blake3_bytes(self.proof_bytes))
 
 
 @dataclass(frozen=True)
@@ -99,19 +115,32 @@ class CoAttestedProofBundle:
 
 
 def derive_co_attestation_report_data(
-    scheme_id: ProofSchemeId,
+    scheme_id: ProofSchemeId | str,
     action_digest: bytes,
     proof_digest: bytes,
 ) -> bytes:
-    """Deriva `report_data` de 64 bytes idêntico a `arkhe_tee::derive_co_attestation_report_data`."""
-    if len(action_digest) != 32 or len(proof_digest) != 32:
-        raise ValueError("action_digest e proof_digest devem ter exatamente 32 bytes")
-    digest = bytes(
-        _require_native().blake3_bytes(
-            CO_ATTESTATION_DOMAIN + scheme_id.value.encode("utf-8") + action_digest + proof_digest
+    """Deriva `report_data` de 64 bytes delegando para `arkhe_tee::co_attestation` via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bytes(
+        native.derive_co_attestation_report_data(scheme_str, action_digest, proof_digest)
+    )
+
+
+def derive_co_attestation_report_data_with_domain(
+    domain: bytes,
+    scheme_id: ProofSchemeId | str,
+    action_digest: bytes,
+    proof_digest: bytes,
+) -> bytes:
+    """Deriva `report_data` de 64 bytes com domínio explícito via `arkhe-native`."""
+    scheme_str = scheme_id.value if isinstance(scheme_id, ProofSchemeId) else str(scheme_id)
+    native = _require_native()
+    return bytes(
+        native.derive_co_attestation_report_data_with_domain(
+            domain, scheme_str, action_digest, proof_digest
         )
     )
-    return digest + (b"\x00" * 32)
 
 
 def _sign_tee_attestation(
@@ -202,7 +231,9 @@ class MultiSchemeProverRelayer:
             scheme_id, action_digest, envelope.proof_digest()
         )
         secret = self._attestor_secrets[attestor_id]
-        sig = _sign_tee_attestation(secret, enclave_measurement_hex, report_data, issued_at_secs)
+        sig = _sign_tee_attestation(
+            secret, enclave_measurement_hex, report_data, issued_at_secs
+        )
         tee = WavsSgxTeeAttestation(
             enclave_measurement_hex=enclave_measurement_hex.lower(),
             report_data=report_data,
@@ -217,7 +248,9 @@ class MultiSchemeProverRelayer:
             tee_attestation=tee,
         )
 
-    def verify_bundle(self, bundle: CoAttestedProofBundle, now_secs: int) -> tuple[bool, str]:
+    def verify_bundle(
+        self, bundle: CoAttestedProofBundle, now_secs: int
+    ) -> tuple[bool, str]:
         scheme_id = bundle.envelope.proof_scheme_id
         bound = self._model_bindings.get(bundle.model_id)
         if bound is not None and bound != scheme_id:
@@ -263,3 +296,26 @@ class MultiSchemeProverRelayer:
             return False, REJECTED_INVALID_TEE_ATTESTATION
 
         return True, APPROVED
+
+
+__all__ = [
+    "APPROVED",
+    "CO_ATTESTATION_DOMAIN",
+    "CO_ATTESTATION_DOMAIN_V1",
+    "CO_ATTESTATION_DOMAIN_V2",
+    "CoAttestedProofBundle",
+    "MultiSchemeProverRelayer",
+    "PQ_STARK_DOMAIN",
+    "ProofSchemeId",
+    "ProofSchemePolicy",
+    "ProofSchemeStatus",
+    "REJECTED_DEPRECATED_PROOF_SCHEME",
+    "REJECTED_INVALID_PROOF",
+    "REJECTED_INVALID_TEE_ATTESTATION",
+    "REJECTED_MISSING_TEE_ATTESTATION",
+    "REJECTED_UNSUPPORTED_PROOF_SCHEME",
+    "SchemeProofEnvelope",
+    "WavsSgxTeeAttestation",
+    "derive_co_attestation_report_data",
+    "derive_co_attestation_report_data_with_domain",
+]
