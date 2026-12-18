@@ -5,7 +5,7 @@
 //! - forwards live `CognitiveProposal` and `TelemetryInput` signals through
 //!   `LiveAcalTelemetryAdapter` (`BroadcastToMetacognition` + `AttentionSchemaSelfModel`)
 //!   for strictly observational ACAL monitoring with zero execution or signing authority;
-//! - mirrors bridged ACAL IPC telemetry (`acal-ipc/v1`) from the Python/Rust bridge
+//! - mirrors bridged ACAL IPC telemetry (`acal-ipc/v2`) from the Python/Rust bridge
 //!   into [`arkhe_metacognition::MetacognitiveGate`] via [`MetacognitiveAcalAdapter`],
 //!   without granting execution authority outside `ContainmentGate`.
 
@@ -157,6 +157,7 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
         let self_report = self.gate.metacognitive_self_report();
 
         Ok(AcalBridgeIngestReport {
+            provenance: telemetry.provenance.clone(),
             tau_status: telemetry.tau_status,
             modeling_scope: scope_to_str(self_report.modeling_scope).to_string(),
             broadcast_attended: marker.as_ref().is_some_and(|m| m.attended),
@@ -220,15 +221,24 @@ pub fn verify_bridged_acal_separation(
 }
 
 #[cfg(feature = "cognition-full")]
-fn ingest_proposal_acal_default(proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    let acal = proposal.acal_telemetry.as_ref()?;
+fn ingest_proposal_acal_fail_closed(
+    proposal: &CognitiveProposal,
+) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
+    let Some(acal) = proposal.acal_telemetry.as_ref() else {
+        return Ok(None);
+    };
     let mut adapter = MetacognitiveAcalAdapter::default();
-    adapter.ingest_acal_telemetry(acal).ok()
+    adapter.ingest_acal_telemetry(acal).map(Some)
 }
 
 #[cfg(not(feature = "cognition-full"))]
-fn ingest_proposal_acal_default(_proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    None
+fn ingest_proposal_acal_fail_closed(
+    proposal: &CognitiveProposal,
+) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
+    if let Some(acal) = proposal.acal_telemetry.as_ref() {
+        acal.validate()?;
+    }
+    Ok(None)
 }
 
 /// Strictly observational ACAL monitoring trace captured during cognitive
@@ -441,7 +451,7 @@ impl<R: PolicyResolver> Runtime<R> {
         previous_focus: Option<Digest32>,
     ) -> CognitiveEvaluation {
         let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
+        let acal_result = ingest_proposal_acal_fail_closed(&proposal);
         let acal_monitoring = observe_proposal_with_acal(
             adapter,
             intent,
@@ -450,8 +460,17 @@ impl<R: PolicyResolver> Runtime<R> {
             step_index,
             previous_focus,
         );
-        // ContainmentGate::authorize remains the sole execution authority.
-        let decision = self.gate.authorize(intent, Some(&record), policy);
+        // ContainmentGate::authorize remains the sole execution authority;
+        // erros de esquema ACAL falham fechado sem promover autorização.
+        let (acal_evaluation, decision) = match acal_result {
+            Ok(report) => (report, self.gate.authorize(intent, Some(&record), policy)),
+            Err(err) => (
+                None,
+                AuthorizationDecision::Reject {
+                    reason: format!("acal schema rejected (fail-closed): {err}"),
+                },
+            ),
+        };
         CognitiveEvaluation {
             proposal,
             record,
@@ -472,16 +491,29 @@ impl<R: PolicyResolver> Runtime<R> {
     ) -> CognitiveEvaluation {
         #[cfg(feature = "cognition-full")]
         {
-            let mut gate = MetacognitiveGate::default();
+            let mut adapter = MetacognitiveAcalAdapter::default();
             return self.evaluate_cognitive_proposal_with_acal(
-                bridge, intent, telemetry, policy, &mut gate, 0, None,
+                bridge,
+                intent,
+                telemetry,
+                policy,
+                adapter.gate_mut(),
+                0,
+                None,
             );
         }
         #[cfg(not(feature = "cognition-full"))]
         {
             let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-            let acal_evaluation = ingest_proposal_acal_default(&proposal);
-            let decision = self.gate.authorize(intent, Some(&record), policy);
+            let (acal_evaluation, decision) = match ingest_proposal_acal_fail_closed(&proposal) {
+                Ok(report) => (report, self.gate.authorize(intent, Some(&record), policy)),
+                Err(err) => (
+                    None,
+                    AuthorizationDecision::Reject {
+                        reason: format!("acal schema rejected (fail-closed): {err}"),
+                    },
+                ),
+            };
             CognitiveEvaluation {
                 proposal,
                 record,
@@ -511,8 +543,8 @@ impl<R: PolicyResolver> Runtime<R> {
         };
         #[cfg(feature = "cognition-full")]
         let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, intent, &proposal, telemetry, 0, None)
+            let mut adapter = MetacognitiveAcalAdapter::default();
+            observe_proposal_with_acal(adapter.gate_mut(), intent, &proposal, telemetry, 0, None)
         };
         let decision = self.gate.authorize(intent, Some(&record), policy);
         Ok(CognitiveEvaluation {
@@ -550,13 +582,21 @@ impl<R: PolicyResolver> Runtime<R> {
             };
             PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
         });
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
+        let acal_result = ingest_proposal_acal_fail_closed(&proposal);
         #[cfg(feature = "cognition-full")]
         let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, &intent, &proposal, &telemetry, 0, None)
+            let mut adapter = MetacognitiveAcalAdapter::default();
+            observe_proposal_with_acal(adapter.gate_mut(), &intent, &proposal, &telemetry, 0, None)
         };
-        let decision = self.gate.authorize(&intent, Some(&record), &policy);
+        let (acal_evaluation, decision) = match acal_result {
+            Ok(report) => (report, self.gate.authorize(&intent, Some(&record), &policy)),
+            Err(err) => (
+                None,
+                AuthorizationDecision::Reject {
+                    reason: format!("acal schema rejected (fail-closed): {err}"),
+                },
+            ),
+        };
         CognitiveEvaluation {
             proposal,
             record,

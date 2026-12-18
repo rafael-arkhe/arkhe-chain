@@ -174,17 +174,15 @@ def test_self_model_process_lesion_and_rollback_snapshot() -> None:
 
 
 def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
-    """Valida exportação IPC `acal_telemetry` (τ=CONFIRMADO) e lesões read-only."""
+    """Valida exportação IPC `acal_telemetry` (acal-ipc/v2, τ=DERIVADO) e lesões read-only."""
     payload = {
         "op": "propose",
         "intent": {"id": "acal-test", "type": "publish"},
         "telemetry": {
-            "energy_pct": 78.0,
-            "load_avg": 0.45,
-            "thermal_c": 46.0,
-            "memory_pressure": 0.25,
-            "network_ok": True,
-            "uptime_s": 300,
+            "cpu_usage": 48.0,
+            "network_latency": 95.0,
+            "active_connections": 210.0,
+            "memory_usage": 52.0,
         },
         "deadline_ms": int((time.time() + 10.0) * 1000),
     }
@@ -193,7 +191,8 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
     assert "action" in coupled_resp
     acal = coupled_resp["acal_telemetry"]
     assert acal["schema_version"] == ACAL_IPC_SCHEMA_VERSION
-    assert acal["tau_status"] == "CONFIRMADO"
+    assert acal["provenance"] == "in_memory_simulation"
+    assert acal["tau_status"] == "DERIVADO"
     assert acal["modeling_scope"] == "ProcessDynamics"
     assert acal["self_report"]["schema_active"] is True
     assert acal["broadcast_event"]["metacognition_active"] is True
@@ -202,7 +201,8 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions() -> None:
     lesioned_resp = handle_request(lesioned_payload)
     assert "action" in lesioned_resp
     lesioned_acal = lesioned_resp["acal_telemetry"]
-    assert lesioned_acal["tau_status"] == "CONFIRMADO"
+    assert lesioned_acal["provenance"] == "in_memory_simulation"
+    assert lesioned_acal["tau_status"] == "DERIVADO"
     assert lesioned_acal["broadcast_event"]["metacognition_active"] is False
     assert (
         lesioned_acal["broadcast_event"]["effective_noise"]

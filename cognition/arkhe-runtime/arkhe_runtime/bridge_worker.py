@@ -192,16 +192,18 @@ def _handle_propose(payload: dict) -> dict:
         .strip()
         .lower()
     )
-    if backend == "rsi_jax":
-        return _handle_propose_rsi_jax(telemetry, external_goal)
 
-    cycle = AgenticCognitiveCycle()
     normalized_telemetry = {
         "cpu_usage": float(telemetry.get("cpu_usage", 0.0)),
         "network_latency": float(telemetry.get("network_latency", 0.0)),
         "active_connections": float(telemetry.get("active_connections", 0.0)),
         "memory_usage": float(telemetry.get("memory_usage", 0.0)),
     }
+    if backend == "rsi_jax":
+        result = _handle_propose_rsi_jax(telemetry, external_goal)
+        return result
+
+    cycle = AgenticCognitiveCycle()
     decision = cycle.decide(
         normalized_telemetry,
         external_goal=external_goal,
@@ -239,7 +241,7 @@ def _handle_propose(payload: dict) -> dict:
             cycle.self_model.lesion_process_self_model()
 
     cycle.self_model.broadcast(items)
-    acal_telemetry = cycle.self_model.export_acal_telemetry(tau_status="CONFIRMADO")
+    acal_telemetry = cycle.self_model.export_acal_telemetry()
 
     return {
         "anchor": str(decision["anchor"]),
