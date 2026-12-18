@@ -87,6 +87,16 @@ jobs:
           -p receipt-anchor
           -p xclock-heartbeat-supervisor
 
+      - name: Verify ReceiptAnchor CosmWasm schema and deploy script alignment
+        run: |
+          (
+            cd contracts/cosmwasm/receipt-anchor
+            cargo run --locked --bin schema
+          )
+          git diff --exit-code -- contracts/cosmwasm/receipt-anchor/schema/receipt-anchor.json
+          test -z "$(git status --porcelain -- contracts/cosmwasm/receipt-anchor/schema)"
+          cargo test --locked -p receipt-anchor deploy_script_dry_run_matches_cosmwasm_schema -- --nocapture
+
       - name: Verify Juno x/clock v2 pre-registration gate (Sudo(unjail) & 100k gas cap)
         run: bash contracts/cosmwasm/xclock-heartbeat-supervisor/scripts/verify_preregistration.sh
 
