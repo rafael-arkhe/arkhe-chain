@@ -472,7 +472,6 @@ struct AuthenticatedActor {
 }
 
 impl AuthenticatedActor {
-    #[allow(dead_code)]
     fn has_scope(&self, required_scope: &str) -> bool {
         self.scopes.iter().any(|scope| scope == required_scope)
     }
@@ -530,14 +529,23 @@ fn authenticate(
     Err(unauthorized())
 }
 
-#[allow(dead_code)]
 fn authenticate_with_scope(
     headers: &HeaderMap,
     state: &LiveState,
     locale: Locale,
-    _required_scope: &str,
+    required_scope: &str,
 ) -> Result<AuthenticatedActor, ApiError> {
-    authenticate(headers, state, locale)
+    let auth = authenticate(headers, state, locale)?;
+    if !auth.has_scope(required_scope) {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "INSUFFICIENT_SCOPE",
+            "http.error.AUTHORIZATION_REJECTED",
+        )
+        .with_field("required_scope", Value::String(required_scope.to_string())));
+    }
+    Ok(auth)
 }
 
 fn digest(s: &str, locale: Locale) -> Result<Digest32, ApiError> {
@@ -623,7 +631,7 @@ async fn health(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(&headers, &s, locale, "evidence:read")?;
     s.store.health().await.map_err(|_| {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -640,7 +648,7 @@ async fn retention(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(&headers, &s, locale, "evidence:read")?;
     Ok(Json(json!({
         "policy": s.retention,
         "storage_mode": "append-only-no-purge",
@@ -1229,7 +1237,7 @@ async fn commit(
     Json(work): Json<ProposedWork>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(&headers, &s, locale, "work:submit")?;
     let response = commit_proposed_work_inner(&s, &headers, &auth.actor, locale, work).await?;
     Ok(Json(response))
 }
@@ -1336,7 +1344,7 @@ async fn commit_simple(
     Json(req): Json<SimpleWorkRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(&headers, &s, locale, "work:submit")?;
     let now = current_unix_secs(locale)?;
     let input_tokens = (req.prompt.chars().count() / 4).max(1);
 
@@ -1502,38 +1510,62 @@ async fn evaluate_unattested_handoff<C: arkhe_core::evidence::EvidenceCommitter 
         execution_id: record.execution_id.clone(),
     };
     let decision = runtime.authorize_proposed_work(handoff_intent, &review_record, policy);
-    let (kind, status_label, envelope_hash) = match decision {
+    match decision {
         AuthorizationDecision::Allow { authorization_ref } => {
-            (KIND_WORK_AUTHORIZATION, "admitted", authorization_ref)
+            store
+                .append_verified(EvidenceEnvelope {
+                    record_hash: authorization_ref,
+                    kind: KIND_WORK_AUTHORIZATION.into(),
+                    subject: handoff_intent.digest(),
+                    payload_digest: worker_digest,
+                    policy_digest: Some(policy.policy_digest),
+                    causal_parents: vec![worker_digest],
+                })
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?;
+            Ok((authorization_ref.to_hex(), "admitted".to_string()))
         }
-        AuthorizationDecision::Reject { ref reason } => (
-            "containment-denial",
-            "quarantined",
-            Digest32::blake3(
+        AuthorizationDecision::Reject { reason } => {
+            let denial_hash = Digest32::blake3(
                 b"AKG:RUNTIME:HANDOFF_CONTAINMENT:v1\0",
                 format!("{}:{reason}", worker_digest.to_hex()).as_bytes(),
-            ),
-        ),
-    };
-    store
-        .append_verified(EvidenceEnvelope {
-            record_hash: envelope_hash,
-            kind: kind.into(),
-            subject: handoff_intent.digest(),
-            payload_digest: worker_digest,
-            policy_digest: Some(policy.policy_digest),
-            causal_parents: vec![worker_digest],
-        })
-        .await
-        .map_err(|_| {
-            HttpApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            store
+                .append_verified(EvidenceEnvelope {
+                    record_hash: denial_hash,
+                    kind: "containment-denial".into(),
+                    subject: handoff_intent.digest(),
+                    payload_digest: worker_digest,
+                    policy_digest: Some(policy.policy_digest),
+                    causal_parents: vec![worker_digest],
+                })
+                .await
+                .map_err(|_| {
+                    HttpApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        locale,
+                        "EVIDENCE_COMMIT_FAILED",
+                        "http.error.EVIDENCE_COMMIT_FAILED",
+                    )
+                })?;
+            Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
                 locale,
-                "EVIDENCE_COMMIT_FAILED",
-                "http.error.EVIDENCE_COMMIT_FAILED",
+                "CONTAINMENT_QUARANTINED",
+                "http.error.AUTHORIZATION_REJECTED",
             )
-        })?;
-    Ok((envelope_hash.to_hex(), status_label.to_string()))
+            .with_field("reason", Value::String(reason))
+            .with_field("denial_envelope_hash", Value::String(denial_hash.to_hex()))
+            .with_field("record_hash", Value::String(worker_digest.to_hex())))
+        }
+    }
 }
 
 async fn cognition_handoff(
@@ -1542,7 +1574,7 @@ async fn cognition_handoff(
     Json(input): Json<CognitionHandoffInput>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(&headers, &s, locale, "work:submit")?;
     let now = current_unix_secs(locale)?;
 
     let (record_dto, telemetry_attestation, review_decision, human_review) = match input {
@@ -1799,7 +1831,7 @@ async fn dispatch_status(
     Path(op_hex): Path<String>,
 ) -> Result<Json<DispatchStatusView>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(&headers, &s, locale, "evidence:read")?;
     let op_id = digest(&op_hex, locale)?;
     let Some((_, queue)) = s.dispatch.as_ref().and_then(|d| d.async_queue()) else {
         return Err(HttpApiError::new(
@@ -1837,7 +1869,7 @@ async fn read(
     Path(hash): Path<String>,
 ) -> Result<Json<EvidenceEnvelope>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(&headers, &s, locale, "evidence:read")?;
     s.store
         .get(digest(&hash, locale)?)
         .await
@@ -1866,7 +1898,7 @@ async fn object(
     Path((kind, hash)): Path<(String, String)>,
 ) -> Result<Vec<u8>, ApiError> {
     let locale = resolve_locale(&headers);
-    authenticate(&headers, &s, locale)?;
+    authenticate_with_scope(&headers, &s, locale, "evidence:read")?;
     if !matches!(
         kind.as_str(),
         "WorkIntent"
@@ -1933,7 +1965,7 @@ async fn federated_work(
     Json(payload): Json<FederatedWorkPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let locale = resolve_locale(&headers);
-    let auth = authenticate(&headers, &s, locale)?;
+    let auth = authenticate_with_scope(&headers, &s, locale, "work:submit")?;
     if payload.requested_by != auth.actor {
         return Err(HttpApiError::new(
             StatusCode::FORBIDDEN,
