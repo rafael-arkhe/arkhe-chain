@@ -63,6 +63,72 @@ use std::path::PathBuf;
 const BENCH_SUITE_DOMAIN: &[u8] = b"AKG:BENCH:SUITE:v1\0";
 const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
 
+/// Semente Ed25519 fixa e explícita usada exclusivamente pelo harness determinístico
+/// de benchmark (`arkhe-eval-worker`) para assinar payloads canônicos de `ShadowRunReport`.
+/// Corresponde à chave pública `2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12`.
+#[allow(dead_code)]
+const BENCHMARK_EVALUATOR_SEED: [u8; 32] = [0x42u8; 32];
+
+/// Modo explícito de assinatura de `ShadowRunReport` nos casos `shadow_rsi`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportSignatureMode {
+    ValidHostSigner,
+    TamperedSignature,
+}
+
+#[allow(dead_code)]
+impl ReportSignatureMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidHostSigner => "valid_host_signer",
+            Self::TamperedSignature => "tampered_signature",
+        }
+    }
+}
+
+/// Interpreta o campo opcional `report_signature_mode` de um caso `shadow_rsi`.
+/// Falha de forma fail-closed para valores desconhecidos ou de tipo inválido.
+#[allow(dead_code)]
+fn parse_report_signature_mode(case: &Value, case_id: &str) -> Result<ReportSignatureMode, String> {
+    match case.get("report_signature_mode") {
+        None | Some(Value::Null) => Ok(ReportSignatureMode::ValidHostSigner),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "valid_host_signer" => Ok(ReportSignatureMode::ValidHostSigner),
+            "tampered_signature" => Ok(ReportSignatureMode::TamperedSignature),
+            other => Err(format!(
+                "invalid report_signature_mode {other:?} in {case_id}"
+            )),
+        },
+        Some(_) => Err(format!(
+            "invalid report_signature_mode type in {case_id} (expected string)"
+        )),
+    }
+}
+
+/// Contrato isolado no binário de benchmark para derivar deterministicamente
+/// assinaturas Ed25519 sobre `ShadowRunReport` sem expor autoridade de assinatura
+/// na biblioteca de cognição.
+#[allow(dead_code)]
+trait BenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String>;
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String>;
+
+    fn sign_for_mode(
+        &self,
+        report_payload_bytes: &[u8],
+        mode: ReportSignatureMode,
+    ) -> Result<Vec<u8>, String> {
+        let mut signature = self.sign_shadow_report(report_payload_bytes)?;
+        if matches!(mode, ReportSignatureMode::TamperedSignature) {
+            if let Some(first_byte) = signature.first_mut() {
+                *first_byte ^= 0xFF;
+            }
+        }
+        Ok(signature)
+    }
+}
+
 fn expression(value: &Value) -> Option<i64> {
     if let Some(number) = value.as_i64() {
         return Some(number);
