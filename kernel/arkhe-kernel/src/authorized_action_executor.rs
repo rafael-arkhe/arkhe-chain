@@ -42,9 +42,12 @@ pub use arkhe_gate::{
 #[cfg(any(test, feature = "test-utils"))]
 use arkhe_safety_mcu::SafetyMcuController;
 use arkhe_safety_mcu::{
-    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_key,
-    CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt,
-    JointActuationCommand, McuCommandError, ProceedToken, DOF_COUNT as MCU_DOF_COUNT,
+    compute_mcu_session_handshake_digest, compute_mcu_session_receipt_digest,
+    compute_mcu_session_receipt_mac, compute_mcu_session_request_mac, derive_mcu_session_keys,
+    x25519_public_key_from_secret, x25519_shared_secret, CanFdCommandKind, CanFdIntentFrame,
+    ClampedJointCommand, CycleOutcome, EtherCatMailboxReceipt, JointActuationCommand,
+    McuCommandError, McuEstablishedSession, McuSessionKeys, ProceedToken,
+    DOF_COUNT as MCU_DOF_COUNT,
 };
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -293,12 +296,13 @@ pub trait McuTransport: Send + Sync {
         now_ns: i64,
     ) -> Result<WatchdogStage, McuTransportError>;
     fn tick_watchdog(&self, now_ns: i64) -> Result<WatchdogStage, McuTransportError>;
-    /// Estabelece sessão autenticada ancorada em Ed25519 para laços de 1 kHz (`Ok(None)` usa fallback completo).
+    /// Estabelece sessão autenticada via X25519 + Ed25519 para laços de 1 kHz (`Ok(None)` usa fallback completo).
     fn establish_session(
         &self,
         _frame: &CanFdIntentFrame,
+        _client_eph_pk: [u8; 32],
         _now_ns: i64,
-    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+    ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         Ok(None)
     }
     /// Executa ciclo rápido de 33 DOF sob sessão autenticada (`Ok(None)` usa fallback completo).
@@ -578,23 +582,24 @@ impl McuTransport for LoopbackMcuTransport {
     fn establish_session(
         &self,
         frame: &CanFdIntentFrame,
+        client_eph_pk: [u8; 32],
         now_ns: i64,
-    ) -> Result<Option<(u64, EtherCatMailboxReceipt)>, McuTransportError> {
+    ) -> Result<Option<McuEstablishedSession>, McuTransportError> {
         self.check_link()?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| McuTransportError::BusError("lock do transporte MCU envenenado".into()))?;
         self.sync_clock_locked(&mut guard, now_ns);
-        let (session_id, mut receipt) = guard
+        let mut established = guard
             .mcu
-            .establish_authenticated_session(frame)
+            .establish_authenticated_session(frame, client_eph_pk)
             .map_err(McuTransportError::McuRejected)?;
         drain_mcu_audit_ring(&mut guard.mcu);
         if self.corrupt_receipt_signature.load(Ordering::Acquire) {
-            receipt.mcu_signature[0] ^= 0xFF;
+            established.receipt.mcu_signature[0] ^= 0xFF;
         }
-        Ok(Some((session_id, receipt)))
+        Ok(Some(established))
     }
 
     fn execute_fast_actuation_cycle(
@@ -660,7 +665,21 @@ impl McuTransport for LoopbackMcuTransport {
 #[derive(Debug, Clone, Copy)]
 struct ClientAuthSession {
     session_id: u64,
-    session_key: [u8; 32],
+    keys: McuSessionKeys,
+    expires_at_ms: u64,
+    established_uptime_ms: u64,
+    established_now_ns: i64,
+}
+
+impl ClientAuthSession {
+    fn estimated_uptime_ms(&self, now_ns: i64) -> u64 {
+        let delta_ms = now_ns.saturating_sub(self.established_now_ns).max(0) as u64 / 1_000_000;
+        self.established_uptime_ms.saturating_add(delta_ms)
+    }
+
+    fn is_expired_at(&self, now_ns: i64) -> bool {
+        self.estimated_uptime_ms(now_ns) >= self.expires_at_ms
+    }
 }
 
 /// Cliente de produção da `SafetyPlane` sobre o protocolo binário de `arkhe-safety-mcu`
@@ -734,14 +753,33 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
         }
     }
 
+    fn generate_ephemeral_secret(&self, seq: u64, uptime_ms: u64, now_ns: i64) -> [u8; 32] {
+        let mut os_entropy = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut urandom) = File::open("/dev/urandom") {
+                let _ = urandom.read_exact(&mut os_entropy);
+            }
+        }
+        let mut hasher = blake3::Hasher::new_keyed(&self.governance_signing_key.to_bytes());
+        hasher.update(b"AKG:MCU:CLIENT:EPH:v2\0");
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&uptime_ms.to_le_bytes());
+        hasher.update(&now_ns.to_le_bytes());
+        hasher.update(&os_entropy);
+        *hasher.finalize().as_bytes()
+    }
+
     fn ensure_authenticated_session(
         &self,
-        intent_digest: [u8; 32],
         now_ns: i64,
     ) -> Result<Option<ClientAuthSession>, (BlockedCode, String)> {
         if let Ok(guard) = self.session.read() {
             if let Some(active) = *guard {
-                return Ok(Some(active));
+                if !active.is_expired_at(now_ns) {
+                    return Ok(Some(active));
+                }
             }
         }
         let mut write_guard = self.session.write().map_err(|_| {
@@ -751,40 +789,82 @@ impl<T: McuTransport> McuSafetyPlaneClient<T> {
             )
         })?;
         if let Some(active) = *write_guard {
-            return Ok(Some(active));
+            if !active.is_expired_at(now_ns) {
+                return Ok(Some(active));
+            }
+            *write_guard = None;
         }
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let uptime_ms = self
             .transport
             .uptime_ms()
             .map_err(Self::map_transport_err)?;
-        let token = self.get_or_sign_proceed_token(intent_digest, seq, uptime_ms);
+        let client_eph_sk = self.generate_ephemeral_secret(seq, uptime_ms, now_ns);
+        let client_eph_pk = x25519_public_key_from_secret(&client_eph_sk);
+        let handshake_digest = compute_mcu_session_handshake_digest(&client_eph_pk);
+        let token = self.get_or_sign_proceed_token(handshake_digest, seq, uptime_ms);
         let frame = CanFdIntentFrame {
             kind: CanFdCommandKind::Actuate33Dof,
             sequence: seq,
-            intent_digest,
+            intent_digest: handshake_digest,
             proceed_token: Some(token),
         };
-        let Some((session_id, receipt)) = self
+        let Some(established) = self
             .transport
-            .establish_session(&frame, now_ns)
+            .establish_session(&frame, client_eph_pk, now_ns)
             .map_err(Self::map_transport_err)?
         else {
             return Ok(None);
         };
-        verify_mcu_receipt(&receipt, &self.mcu_verifying_key, &intent_digest)?;
-        let session_key = derive_mcu_session_key(
+        if established.receipt.cycle_seq != established.session_id
+            || established.receipt.mcu_uptime_ms >= established.expires_at_ms
+        {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "metadados de sessão ou TTL do EtherCatMailboxReceipt da MCU inválidos".into(),
+            ));
+        }
+        let expected_receipt_digest = compute_mcu_session_receipt_digest(
+            established.session_id,
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.expires_at_ms,
+        );
+        verify_mcu_receipt(
+            &established.receipt,
+            &self.mcu_verifying_key,
+            &expected_receipt_digest,
+        )?;
+        let Some(shared_secret) = x25519_shared_secret(&client_eph_sk, &established.mcu_eph_pk)
+        else {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "segredo compartilhado X25519 inválido (ponto de ordem baixa)".into(),
+            ));
+        };
+        let Some(keys) = derive_mcu_session_keys(
+            &shared_secret,
             &self.governance_signing_key.verifying_key(),
             &self.mcu_verifying_key,
-            intent_digest,
-            session_id,
-        );
-        let established = ClientAuthSession {
-            session_id,
-            session_key,
+            &client_eph_pk,
+            &established.mcu_eph_pk,
+            established.session_id,
+            established.expires_at_ms,
+        ) else {
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "falha ao derivar chaves direcionais da sessão MCU".into(),
+            ));
         };
-        *write_guard = Some(established);
-        Ok(Some(established))
+        let active = ClientAuthSession {
+            session_id: established.session_id,
+            keys,
+            expires_at_ms: established.expires_at_ms,
+            established_uptime_ms: established.receipt.mcu_uptime_ms,
+            established_now_ns: now_ns,
+        };
+        *write_guard = Some(active);
+        Ok(Some(active))
     }
 
     fn invalidate_session(&self) {
@@ -1031,17 +1111,18 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                     "lock de despacho CAN FD do cliente MCU envenenado".into(),
                 )
             })?;
-            let mut session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+            let mut session_opt = self.ensure_authenticated_session(now_ns)?;
             let mut fast_result: Option<(CycleOutcome, [ClampedJointCommand; MCU_DOF_COUNT])> =
                 None;
 
             if let Some(active) = session_opt {
                 let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                 let req_mac = compute_mcu_session_request_mac(
-                    &active.session_key,
+                    &active.keys.req_key,
                     active.session_id,
                     seq,
                     &intent_digest,
+                    &requested,
                 );
                 match self.transport.execute_fast_actuation_cycle(
                     active.session_id,
@@ -1057,16 +1138,17 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                         session_opt = None;
                     }
                     Err(McuTransportError::McuRejected(McuCommandError::InvalidProceedToken)) => {
-                        // A MCU pode ter invalidado a sessão após reset físico; refaz handshake Ed25519 uma vez.
+                        // A MCU pode ter invalidado ou expirado a sessão; refaz handshake X25519 + Ed25519 uma vez.
                         self.invalidate_session();
-                        session_opt = self.ensure_authenticated_session(intent_digest, now_ns)?;
+                        session_opt = self.ensure_authenticated_session(now_ns)?;
                         if let Some(renewed) = session_opt {
                             let retry_seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
                             let retry_mac = compute_mcu_session_request_mac(
-                                &renewed.session_key,
+                                &renewed.keys.req_key,
                                 renewed.session_id,
                                 retry_seq,
                                 &intent_digest,
+                                &requested,
                             );
                             fast_result = self
                                 .transport
@@ -1114,7 +1196,7 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
         if let Some(active) = used_session {
             verify_mcu_session_receipt(
                 &outcome.receipt,
-                &active.session_key,
+                &active.keys.rcpt_key,
                 active.session_id,
                 &intent_digest,
             )?;
@@ -1180,11 +1262,11 @@ fn verify_mcu_receipt(
 
 fn verify_mcu_session_receipt(
     receipt: &EtherCatMailboxReceipt,
-    session_key: &[u8; 32],
+    rcpt_key: &[u8; 32],
     session_id: u64,
     expected_intent_digest: &[u8; 32],
 ) -> Result<(), (BlockedCode, String)> {
-    let expected = compute_mcu_session_receipt_mac(session_key, session_id, receipt);
+    let expected = compute_mcu_session_receipt_mac(rcpt_key, session_id, receipt);
     let mut diff = 0u8;
     for i in 0..64 {
         diff |= expected[i] ^ receipt.mcu_signature[i];
