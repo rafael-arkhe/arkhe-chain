@@ -32,6 +32,8 @@ pub const MCU_GOVERNANCE_SIGNING_KEY_FILE_ENV: &str = "ARKHE_MCU_GOVERNANCE_SIGN
 pub const MCU_VERIFYING_KEY_HEX_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_HEX";
 /// Variável de ambiente padrão para o arquivo de chave pública Ed25519 da MCU.
 pub const MCU_VERIFYING_KEY_FILE_ENV: &str = "ARKHE_MCU_VERIFYING_KEY_FILE";
+/// Limite máximo de bytes por frame NDJSON no transporte IPC UDS da MCU (64 KiB).
+pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WireSafetyLimits {
@@ -836,12 +838,19 @@ impl McuSafetyPlaneClient<UnixSocketMcuTransport> {
     }
 }
 
+#[cfg(unix)]
+struct ServerMcuState {
+    controller: SafetyMcuController,
+    #[allow(dead_code)]
+    last_tick: std::time::Instant,
+}
+
 /// Servidor IPC de processo isolado da MCU sobre socket Unix `0o600` com `SO_PEERCRED` (`CG-7`).
 #[cfg(unix)]
 pub struct UnixSocketMcuServer {
     socket_path: PathBuf,
     peer_uid_policy: PeerUidPolicy,
-    mcu: Arc<Mutex<(SafetyMcuController, i64)>>,
+    mcu: Arc<Mutex<ServerMcuState>>,
 }
 
 #[cfg(unix)]
@@ -866,7 +875,10 @@ impl UnixSocketMcuServer {
         Self {
             socket_path: socket_path.into(),
             peer_uid_policy,
-            mcu: Arc::new(Mutex::new((controller, 0))),
+            mcu: Arc::new(Mutex::new(ServerMcuState {
+                controller,
+                last_tick: std::time::Instant::now(),
+            })),
         }
     }
 
@@ -919,26 +931,13 @@ impl UnixSocketMcuServer {
 }
 
 #[cfg(unix)]
-fn sync_server_clock(mcu: &mut SafetyMcuController, last_now_ns: &mut i64, now_ns: i64) {
-    let delta_ns = now_ns.saturating_sub(*last_now_ns);
-    if delta_ns > 0 {
-        let delta_ms = (delta_ns as u64) / 1_000_000;
-        if delta_ms > 0 {
-            mcu.advance_hardware_timer_ms(delta_ms.min(2_005));
-            *last_now_ns = now_ns;
-            while mcu.drain_next_audit_frame().is_some() {}
-        }
-    }
-}
-
-#[cfg(unix)]
-fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) -> McuRpcResponse {
+fn handle_rpc(mcu_lock: &Mutex<ServerMcuState>, req: McuRpcRequest) -> McuRpcResponse {
     let Ok(mut guard) = mcu_lock.lock() else {
         return McuRpcResponse::Err(WireMcuError::BusError(
             "lock interno da MCU isolada envenenado".into(),
         ));
     };
-    let (mcu, last_now_ns) = &mut *guard;
+    let mcu = &mut guard.controller;
     match req {
         McuRpcRequest::HealthCheck => McuRpcResponse::Ok,
         McuRpcRequest::JointLimits => McuRpcResponse::JointLimits(
@@ -955,8 +954,7 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
             McuRpcResponse::VerifyingKey(mcu.mcu_verifying_key().to_bytes())
         }
         McuRpcRequest::UptimeMs => McuRpcResponse::Count(mcu.uptime_ms()),
-        McuRpcRequest::SendControlFrame { frame, now_ns } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
+        McuRpcRequest::SendControlFrame { frame, now_ns: _ } => {
             match CanFdIntentFrame::try_from(frame) {
                 Ok(parsed) => match mcu.handle_can_fd_frame(&parsed) {
                     Ok(stage) => {
@@ -971,12 +969,10 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
                 Err(e) => McuRpcResponse::Err(WireMcuError::BusError(e)),
             }
         }
-        McuRpcRequest::TickWatchdog { now_ns } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
+        McuRpcRequest::TickWatchdog { now_ns: _ } => {
             McuRpcResponse::WatchdogStage(mcu.stage().as_u8())
         }
-        McuRpcRequest::EstablishSession { frame, now_ns } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
+        McuRpcRequest::EstablishSession { frame, now_ns: _ } => {
             match CanFdIntentFrame::try_from(frame) {
                 Ok(parsed) => match mcu.establish_authenticated_session(&parsed) {
                     Ok((session_id, receipt)) => McuRpcResponse::SessionEstablished {
@@ -991,9 +987,8 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
         McuRpcRequest::ExecuteActuationCycle {
             frame,
             requested,
-            now_ns,
+            now_ns: _,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let parsed = match CanFdIntentFrame::try_from(frame) {
                 Ok(p) => p,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
@@ -1023,9 +1018,8 @@ fn handle_rpc(mcu_lock: &Mutex<(SafetyMcuController, i64)>, req: McuRpcRequest) 
             intent_digest,
             request_mac,
             requested,
-            now_ns,
+            now_ns: _,
         } => {
-            sync_server_clock(mcu, last_now_ns, now_ns);
             let req_arr = match parse_wire_joints(requested) {
                 Ok(a) => a,
                 Err(e) => return McuRpcResponse::Err(WireMcuError::BusError(e)),
