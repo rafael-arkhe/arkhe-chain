@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+pragma solidity 0.8.28;
+
+/// @title ISeamS7
+/// @notice Interface canônica do Seam S7 exigida em conjunção lógica `S3 && S7 -> E_EXEC`.
+/// @dev Qualquer ausência de verificador, falha de verificação ou reversão deve fazer
+///      curto-circuito fail-closed para o estado terminal `ReasonCodes.G_FAIL`.
+interface ISeamS7 {
+    /// @notice Valida o Seam S7 vinculado ao contexto da proposta antes da transição para `E_EXEC`.
+    /// @param proposalHash Hash canônico da proposta em avaliação.
+    /// @param modelId Identificador do modelo resolvido em S3.
+    /// @param messageHash Digest canônico da requisição ou proposta.
+    /// @param signerKey Chave canônica do signatário autorizado.
+    /// @return approved Verdadeiro somente quando o Seam S7 aprova a transição para `E_EXEC`.
+    /// @return reasonCode `ReasonCodes.APPROVED` em sucesso ou código S7 de rejeição em falha.
+    /// @return seamDigest Digest determinístico do atestado S7 vinculado ao recibo de execução.
+    function verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        external
+        view
+        returns (bool approved, bytes32 reasonCode, bytes32 seamDigest);
+}

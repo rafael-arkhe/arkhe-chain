@@ -17,7 +17,7 @@ import {P256Verifier} from "../src/P256Verifier.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title DualFactorBn254TeeTest
 /// @notice Suíte end-to-end Foundry validando:
@@ -98,6 +98,7 @@ contract DualFactorBn254TeeTest is Test {
         registry.setModelWithScheme(MODEL_ID_HV, address(mockModel), ReasonCodes.PROOF_SCHEME_BN254_GROTH16_TEE_V1);
 
         gate = new ActionGate(safetyPlane, sigVerifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         gate.setDualFactorVerifiers(address(zkVerifier), address(teeVerifier));
     }
 
