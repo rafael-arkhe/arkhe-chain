@@ -3,6 +3,22 @@ export type Signature = { actorId: string; action: string; statement: string; si
 export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
 export type RevisionCycle = { revision: number; digest: string; outcome: 'changes_requested'; archivedAt: string; signatures: Signature[]; rejection: RevisionRejection | null };
 export type Document = { id: string; title: string; body: string; department: string; authorId: string; revision: number; digest: string; state: string; createdAt: string; publishedAt?: string; signatures: Signature[]; revisionHistory?: RevisionCycle[]; receipt: Record<string, any> | null };
+export type DocumentTemplate = {
+  id: string;
+  department: string;
+  title: string;
+  body: string;
+};
+export type DraftStorageScope =
+  | { kind: 'new' }
+  | { kind: 'document'; documentId: string; revision: number };
+export type LocalDocumentDraft = {
+  title: string;
+  department: string;
+  body: string;
+  updatedAt: string;
+  baseRevision: number | null;
+};
 export type TeamReadiness = { activeAuthors: number; activeReviewers: number; pendingInvitations: number; pendingRequests: number };
 export type Dashboard = { documents: Document[]; tasks: Document[]; counts: { documents: number; published: number; pending: number; events: number }; team?: TeamReadiness | null; auditIntegrity: boolean; rekorConfigured: boolean };
 export type AuditEvent = { seq: number; previous: string; hash: string; event: { at: string; actor: string; action: string; documentId: string | null; details: Record<string, unknown> } };
