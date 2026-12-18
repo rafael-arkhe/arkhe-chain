@@ -10,13 +10,14 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { api, ApiError } from '@/lib/client';
-import type {
-  BillingCheckoutResponse,
-  BillingCurrency,
-  BillingPlansResponse,
-  BillingPortalResponse,
-  BillingState,
-  User,
+import {
+  canAccessRoute,
+  type BillingCheckoutResponse,
+  type BillingCurrency,
+  type BillingPlansResponse,
+  type BillingPortalResponse,
+  type BillingState,
+  type User,
 } from '@/lib/types';
 import { LoadingCards, Notice, QueryPanelState } from '@/components/ui';
 import {
@@ -425,7 +426,7 @@ export default function FaturamentoPage() {
     queryFn: () => api<User>('me'),
   });
 
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/faturamento', user.data?.role);
 
   const billingStateQuery = useQuery({
     queryKey: ['billing', 'state'],

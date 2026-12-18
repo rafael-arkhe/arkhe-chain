@@ -20,7 +20,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, signLocally } from '@/lib/client';
-import type { User } from '@/lib/types';
+import { canAccessRoute, type User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -179,7 +179,7 @@ function formatDateShort(iso: string | null): string {
 export default function EquipePage() {
   const queryClient = useQueryClient();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/equipe', user.data?.role);
 
   const [activeTab, setActiveTab] = useState<EquipeTab>('members');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);

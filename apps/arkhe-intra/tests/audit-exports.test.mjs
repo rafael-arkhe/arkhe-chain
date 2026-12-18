@@ -121,30 +121,33 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
   // Append synthetic events with spreadsheet formula prefixes to test CSV escaping
   appendEvent('=HYPERLINK("http://evil.invalid")', 'edited', docId, { note: '+SUM(A1:A2)', tag: '@cmd', neg: '-1+1' });
 
-  await t.test('GET /api/audit supports indexed filtering, pagination, and backwards-compatible array mode', async () => {
-    const legacy = await request('audit', { user: 'owner' });
-    assert.equal(legacy.status, 200);
-    assert.equal(Array.isArray(legacy.data), true);
-    assert.ok(legacy.data.length >= 4);
+  await t.test('GET /api/audit supports indexed filtering, pagination, and canonical events/summary contract', async () => {
+    const defaultPage = await request('audit', { user: 'owner' });
+    assert.equal(defaultPage.status, 200);
+    assert.equal(Array.isArray(defaultPage.data.events), true);
+    assert.ok(defaultPage.data.events.length >= 4);
+    assert.equal(typeof defaultPage.data.summary.totalEvents, 'number');
+    assert.equal(typeof defaultPage.data.summary.distinctDocuments, 'number');
+    assert.equal(typeof defaultPage.data.auditIntegrity, 'boolean');
 
     const paged = await request('audit?page=1&pageSize=2&order=desc', { user: 'owner' });
     assert.equal(paged.status, 200);
-    assert.equal(paged.data.items.length, 2);
+    assert.equal(paged.data.events.length, 2);
     assert.equal(paged.data.page, 1);
     assert.equal(paged.data.pageSize, 2);
     assert.ok(paged.data.total >= 4);
-    assert.ok(paged.data.items[0].seq > paged.data.items[1].seq);
+    assert.ok(paged.data.events[0].seq > paged.data.events[1].seq);
 
     const byAction = await request('audit?action=request_changes&page=1&pageSize=10', { user: 'owner' });
     assert.equal(byAction.status, 200);
     assert.equal(byAction.data.total, 1);
-    assert.equal(byAction.data.items[0].event.action, 'request_changes');
-    assert.equal(byAction.data.items[0].event.actor, reviewer.id);
+    assert.equal(byAction.data.events[0].event.action, 'request_changes');
+    assert.equal(byAction.data.events[0].event.actor, reviewer.id);
 
     const byActor = await request(`audit?actor=${encodeURIComponent(author.id)}&order=asc`, { user: 'owner' });
     assert.equal(byActor.status, 200);
-    assert.ok(byActor.data.items.length >= 2);
-    assert.equal(byActor.data.items.every(row => row.event.actor === author.id), true);
+    assert.ok(byActor.data.events.length >= 2);
+    assert.equal(byActor.data.events.every(row => row.event.actor === author.id), true);
 
     const byQuery = await request(`audit?q=${encodeURIComponent(docId.slice(0, 8))}`, { user: 'owner' });
     assert.equal(byQuery.status, 200);
@@ -194,7 +197,7 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     const exportedEvents = await request('audit?action=audit-exported', { user: 'owner' });
     assert.equal(exportedEvents.status, 200);
     assert.equal(
-      exportedEvents.data.items.some(row => row.event.documentId === `audit-export:${queued.data.id}`),
+      exportedEvents.data.events.some(row => row.event.documentId === `audit-export:${queued.data.id}`),
       true,
     );
     assert.equal(auditIntegrity(), true);
@@ -366,12 +369,70 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(dl.status, 410);
   });
 
-  await t.test('auditoria/page.tsx satisfies UI contracts and includes Ajustes solicitados', () => {
+  await t.test('auditoria/page.tsx satisfies UI/API contract parity, shared RBAC, and manual signing', async () => {
+    const apiRes = await request('audit?page=1&pageSize=25&order=desc', { user: 'owner' });
+    assert.equal(apiRes.status, 200);
+    const payload = apiRes.data;
+
     const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
+    const shellSrc = readFileSync(resolve(cwd, 'components/shell.tsx'), 'utf8');
+
+    // Every data?.<key>, data?.summary.<key>, and data?.facets.<key> consumed by auditoria/page.tsx must exist in GET /api/audit
+    const topLevelProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(topLevelProps.size > 0, 'Expected auditoria/page.tsx to read properties from data');
+    for (const key of topLevelProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload, key),
+        `auditoria/page.tsx reads data?.${key}, which is missing from GET /api/audit keys: ${Object.keys(payload).join(', ')}`,
+      );
+    }
+
+    const summaryProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.summary\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(summaryProps.has('distinctDocuments'), 'auditoria/page.tsx must read data?.summary.distinctDocuments');
+    for (const key of summaryProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload.summary, key),
+        `auditoria/page.tsx reads data?.summary.${key}, which is missing from GET /api/audit summary keys: ${Object.keys(payload.summary).join(', ')}`,
+      );
+    }
+
+    const facetProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.facets\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(facetProps.size > 0, 'Expected auditoria/page.tsx to read properties from data.facets');
+    for (const key of facetProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload.facets, key),
+        `auditoria/page.tsx reads data?.facets.${key}, which is missing from GET /api/audit facets keys: ${Object.keys(payload.facets).join(', ')}`,
+      );
+    }
+
+    assert.ok(pageSrc.includes('AuditQueryResponse'), 'auditoria/page.tsx must consume AuditQueryResponse');
+    assert.equal(pageSrc.includes('data?.items'), false, 'auditoria/page.tsx must not read legacy data?.items');
+    assert.equal(pageSrc.includes('documentCount'), false, 'auditoria/page.tsx must not read legacy documentCount');
     assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
     assert.ok(pageSrc.includes('<ArkheDrawer'));
     assert.ok(pageSrc.includes('Exportar pacote de auditoria'));
+    assert.ok(pageSrc.includes('handleSignJob'), 'auditoria/page.tsx must support manual signing for ready bundles');
+    assert.ok(pageSrc.includes('Assinar Ed25519'), 'auditoria/page.tsx must render manual Ed25519 signing button');
     assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(pageSrc), false);
+
+    // Shared RBAC metadata: /auditoria must be ownerOnly=true in lib/types.ts and consumed by both shell.tsx and auditoria/page.tsx
+    const { ROUTE_ACCESS, canAccessRoute } = await import('../lib/types.ts');
+    assert.equal(ROUTE_ACCESS['/auditoria'].ownerOnly, true);
+    assert.equal(canAccessRoute('/auditoria', 'owner'), true);
+    assert.equal(canAccessRoute('/auditoria', 'author'), false);
+    assert.equal(canAccessRoute('/auditoria', 'reviewer'), false);
+    assert.equal(canAccessRoute('/auditoria', null), false);
+    assert.equal(canAccessRoute('/documentos', 'author'), true);
+    assert.ok(shellSrc.includes('canAccessRoute('), 'components/shell.tsx must derive visibility from shared canAccessRoute');
+    assert.equal(
+      /\['\/auditoria'[^\]]*false\]/.test(shellSrc),
+      false,
+      'components/shell.tsx must not hardcode /auditoria as ownerOnly=false',
+    );
+    assert.ok(
+      pageSrc.includes("canAccessRoute('/auditoria'"),
+      'app/auditoria/page.tsx must guard route access via shared canAccessRoute',
+    );
     assert.equal(auditIntegrity(), true);
   });
 });
