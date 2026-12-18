@@ -10,6 +10,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title ActionGateTrustDecayTest
 /// @notice Falsificadores Foundry para decaimento monotônico de confiança em ponto fixo,
@@ -77,6 +78,7 @@ contract ActionGateTrustDecayTest is Test {
         registry.setModel(UNLISTED_MODEL_ID, address(mockModel));
 
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
     }
 

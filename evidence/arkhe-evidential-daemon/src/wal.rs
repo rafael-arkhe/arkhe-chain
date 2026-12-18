@@ -18,16 +18,24 @@ const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de entradas
 /// recém-criadas ou renomeadas atomicamente no sistema de arquivos.
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let dir_path = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let dir = File::open(dir_path)?;
-    dir.sync_all()
+    #[cfg(unix)]
+    {
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::open(dir_path)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 /// Rejeita fail-closed arquivos existentes não vazios que não possuem o cabeçalho mágico SQLite 3

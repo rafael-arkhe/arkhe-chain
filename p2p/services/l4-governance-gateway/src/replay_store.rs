@@ -57,6 +57,9 @@ impl From<ReplayJournalError> for ReplayError {
             } => Self::Persistence(format!(
                 "época de rotação SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}"
             )),
+            ReplayJournalError::DuplicateConstitutionalEvidence(digest) => Self::Persistence(
+                format!("INV-ARKHE-07 violado: replay de evidência constitucional ({digest})"),
+            ),
             ReplayJournalError::InvalidSlhDsaEnvelope(msg) => {
                 Self::Persistence(format!("envelope SLH-DSA inválido: {msg}"))
             }

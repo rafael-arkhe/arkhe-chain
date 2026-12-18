@@ -154,9 +154,41 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
     assert_eq!(resp_missing.code, "REJECTED_SAFETY_LEASE");
     assert!(resp_missing.receipt.is_none());
 
-    // 2. Nominal lease -> actuation released with signed receipt
+    // 2. Nominal v2 lease -> actuation released with signed receipt
+    assert_eq!(SAFETY_EPOCH_LEASE_VERSION, 2);
     let t0 = now_unix();
     let nominal = make_signed_lease(200, 1, t0, 30, false, &lease_key);
+    assert!(nominal
+        .canonical_signing_bytes()
+        .starts_with(b"ARKHE:SAFETY:EPOCH_LEASE:v2\0"));
+    // Legacy v1 lease on shared-memory bus must be rejected fail-closed
+    let mut legacy_v1 = nominal.clone();
+    legacy_v1.version = 1;
+    bus.write_lease(&legacy_v1).unwrap();
+    let resp_v1 = engine.handle_command(
+        1000,
+        None,
+        SafetyIpcCommand::ActuatorCommand {
+            payload: signed_actuator_cmd(&cmd_key, 99),
+        },
+    );
+    assert!(!resp_v1.ok);
+    assert_eq!(resp_v1.code, "REJECTED_SAFETY_LEASE");
+    assert!(resp_v1.receipt.is_none());
+
+    // Golden v2 vector must match canonical bytes
+    let golden: serde_json::Value =
+        serde_json::from_str(arkhe_kernel::safety_lease::GOLDEN_VECTORS_V2_JSON)
+            .expect("parse golden v2 vectors");
+    let golden_nominal: SafetyEpochLease =
+        serde_json::from_value(golden["nominal_none"]["lease"].clone()).unwrap();
+    assert_eq!(
+        hex::encode(golden_nominal.canonical_signing_bytes()),
+        golden["nominal_none"]["canonical_signing_bytes_hex"]
+            .as_str()
+            .unwrap()
+    );
+
     bus.write_lease(&nominal).unwrap();
     let resp_ok = engine.handle_command(
         1000,

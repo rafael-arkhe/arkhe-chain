@@ -56,8 +56,11 @@ pub mod verifier;
 pub use binding::ProvenanceBinding;
 pub use co_attestation::{
     build_co_attestation_bundle, derive_co_attestation_report_data,
-    derive_co_attestation_report_data_bytes, verify_co_attestation_binding, ProofSchemeId,
-    ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle, CO_ATTESTATION_DOMAIN,
+    derive_co_attestation_report_data_bytes, derive_co_attestation_report_data_v1,
+    derive_co_attestation_report_data_v2, derive_co_attestation_report_data_with_domain,
+    proof_digest_blake3, verify_co_attestation_binding, CoAttestationError, ProofSchemeId,
+    ProofSchemePolicy, ProofSchemeStatus, SchemeProofEnvelope, TeeCoAttestationBundle,
+    CO_ATTESTATION_DOMAIN, CO_ATTESTATION_DOMAIN_V1, CO_ATTESTATION_DOMAIN_V2, PQ_STARK_DOMAIN,
 };
 #[cfg(feature = "tdx")]
 pub use collateral_cache::{
