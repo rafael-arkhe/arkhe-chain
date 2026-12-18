@@ -143,6 +143,18 @@ test('WCAG 2.2: high-contrast input borders, visible focus rings, AppLauncher me
   assert.ok(billingPage.includes("billing/plans"), '/faturamento must load GET /api/billing/plans');
   assert.ok(billingPage.includes("billing/checkout"), '/faturamento must wire POST /api/billing/checkout');
   assert.ok(billingPage.includes("billing/portal"), '/faturamento must wire POST /api/billing/portal');
+  assert.ok(billingPage.includes("from '@/lib/billing-view'"), '/faturamento must import pure helpers from lib/billing-view');
+  assert.ok(billingPage.includes('resolvePanelState'), '/faturamento must gate panels via resolvePanelState');
+  assert.ok(billingPage.includes('aggregateMonthlySeries'), '/faturamento must aggregate monthly series via aggregateMonthlySeries');
+  assert.ok(billingPage.includes('buildStripePath'), '/faturamento must build Stripe SVG paths via buildStripePath');
+  assert.ok(billingPage.includes('computeQuotaBarSegments'), '/faturamento must normalize quota bars via computeQuotaBarSegments');
+  assert.ok(billingPage.includes('&refresh=true'), '/faturamento must send refresh=true on manual reconciliation');
+  assert.equal(billingPage.includes('&refresh=1'), false, '/faturamento must not send mismatched refresh=1');
+  assert.ok(billingPage.includes('alertsHydrated'), '/faturamento must track alert form hydration');
+  assert.ok(billingPage.includes('Tentar novamente'), '/faturamento must render retry actions on panel errors');
+  assert.equal(existsSync(join(root, 'app/faturamento/faturamento.css')), false, 'orphaned faturamento.css must be deleted');
+  const layoutSrc = readFileSync(join(root, 'app/layout.tsx'), 'utf8');
+  assert.equal((layoutSrc.match(/import '\.\/auditoria\.css';/g) || []).length, 1, 'layout.tsx must import ./auditoria.css once');
 
   const shellSrc = readFileSync(join(root, 'components/shell.tsx'), 'utf8');
   assert.ok(shellSrc.includes("'/faturamento'"), 'Shell must include /faturamento nav link');
@@ -202,4 +214,30 @@ test('Bancada Arkhe: owner-gated navigation, read-only reference, no composer, e
 
   const benchResult = readFileSync(join(root, 'components/bench-result.tsx'), 'utf8');
   assert.equal(benchResult.includes("'pass'"), false, 'BenchResult must not define a pass tone');
+});
+
+test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy notice, focus rings, and no orphan .card', () => {
+  const docDetailSrc = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.equal(
+    /className="[^"]*(?:^|\s)card(?:\s|")/.test(docDetailSrc),
+    false,
+    'document-detail.tsx must not contain orphan .card classes; use .panel',
+  );
+  assert.ok(docDetailSrc.includes("from '@/lib/revision-diff.mjs'"), 'document-detail.tsx must import computeRevisionDiff');
+  assert.ok(docDetailSrc.includes('Alterações da revisão'), 'document-detail.tsx must render pt-BR diff toggle label');
+  assert.ok(docDetailSrc.includes('Documento completo'), 'document-detail.tsx must render pt-BR full document toggle label');
+  assert.ok(docDetailSrc.includes('aria-pressed={activeViewMode === \'diff\'}'), 'diff toggle must expose aria-pressed');
+  assert.ok(docDetailSrc.includes("u?.role === 'reviewer' || u?.role === 'owner'"), 'diff default must target reviewer and owner roles');
+  assert.ok(docDetailSrc.includes("d.state === 'review' || d.state === 'reviewed'"), 'diff default must target review and reviewed states');
+  assert.ok(docDetailSrc.includes("line.type === 'added' ? '+' : line.type === 'removed' ? '-' : ' '"), 'diff lines must mark additions and deletions with + and - prefixes');
+  assert.ok(docDetailSrc.includes('Linha adicionada:') && docDetailSrc.includes('Linha removida:'), 'diff lines must expose screen-reader status labels');
+  assert.ok(docDetailSrc.includes('Texto anterior indisponível para o ciclo arquivado'), 'legacy cycles without snapshot must render a pt-BR notice');
+  assert.ok(docDetailSrc.includes('className="panel revision-diff-panel"'), 'diff container must reuse .panel styles');
+
+  const auditoriaCss = readFileSync(join(root, 'app/auditoria.css'), 'utf8');
+  assert.match(
+    auditoriaCss,
+    /\.revision-diff-toggle:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--arkhe-focus-ring/,
+    'auditoria.css must preserve 3px focus-visible outline on revision diff toggle buttons',
+  );
 });

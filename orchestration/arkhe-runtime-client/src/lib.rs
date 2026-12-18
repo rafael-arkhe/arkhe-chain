@@ -40,8 +40,11 @@ pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
 /// Teto máximo de validade (em segundos) aceito para tokens delegados HMAC-SHA256.
 pub const MAX_DELEGATED_TOKEN_TTL_SECS: i64 = 300;
 
-/// Tolerância máxima de desvio futuro de `iat` (em segundos) para tokens delegados.
-pub const MAX_DELEGATED_TOKEN_IAT_SKEW_SECS: i64 = 30;
+/// Tolerância máxima (em segundos) para `iat` no futuro por desvio de relógio.
+pub const MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS: i64 = 30;
+
+/// Alias de compatibilidade para a tolerância máxima de desvio futuro de `iat` (em segundos).
+pub const MAX_DELEGATED_TOKEN_IAT_SKEW_SECS: i64 = MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS;
 
 /// Audiência canônica exigida pelo `arkhe-runtime` nos tokens delegados.
 pub const RUNTIME_TOKEN_AUDIENCE: &str = "arkhe-runtime";
@@ -171,23 +174,21 @@ pub fn verify_delegated_runtime_token(
     let claims: DelegatedRuntimeTokenClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| RuntimeClientError::Unauthorized("claims JSON inválidos".into()))?;
 
-    let has_valid_scope = claims.scope.split_whitespace().next().is_some();
-    let ttl_ok = claims
+    let ttl_valid = claims
         .exp
         .checked_sub(claims.iat)
         .is_some_and(|ttl| ttl > 0 && ttl <= MAX_DELEGATED_TOKEN_TTL_SECS);
-    let iat_skew_ok = now_unix
-        .checked_add(MAX_DELEGATED_TOKEN_IAT_SKEW_SECS)
+    let iat_skew_valid = now_unix
+        .checked_add(MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS)
         .is_some_and(|max_iat| claims.iat <= max_iat);
-
     if claims.tenant_id.trim().is_empty()
         || claims.iss.trim().is_empty()
         || claims.jti.trim().is_empty()
-        || !has_valid_scope
+        || claims.scope.split_whitespace().next().is_none()
         || claims.aud != RUNTIME_TOKEN_AUDIENCE
+        || !iat_skew_valid
         || claims.exp <= now_unix
-        || !iat_skew_ok
-        || !ttl_ok
+        || !ttl_valid
     {
         return Err(RuntimeClientError::Unauthorized(
             "token delegado expirado ou com claims inválidos".into(),
@@ -1297,60 +1298,52 @@ mod tests {
         assert!(verify_delegated_runtime_token(&token, b"wrong-key", 1_700_000_030).is_err());
         assert!(verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err());
 
-        // Claims obrigatórios: iss, jti e scope não podem ser vazios
-        let empty_iss = DelegatedRuntimeTokenClaims {
-            iss: "   ".into(),
-            ..claims.clone()
-        };
-        let empty_iss_tok = sign_delegated_runtime_token(&empty_iss, key).unwrap();
-        assert!(
-            verify_delegated_runtime_token(&empty_iss_tok, key, 1_700_000_030).is_err(),
-            "token sem iss deve ser rejeitado"
-        );
-
-        let empty_jti = DelegatedRuntimeTokenClaims {
-            jti: "".into(),
-            ..claims.clone()
-        };
-        let empty_jti_tok = sign_delegated_runtime_token(&empty_jti, key).unwrap();
-        assert!(
-            verify_delegated_runtime_token(&empty_jti_tok, key, 1_700_000_030).is_err(),
-            "token sem jti deve ser rejeitado"
-        );
-
-        let empty_scope = DelegatedRuntimeTokenClaims {
-            scope: "   ".into(),
-            ..claims.clone()
-        };
-        let empty_scope_tok = sign_delegated_runtime_token(&empty_scope, key).unwrap();
-        assert!(
-            verify_delegated_runtime_token(&empty_scope_tok, key, 1_700_000_030).is_err(),
-            "token sem scope deve ser rejeitado"
-        );
-
-        // TTL acima do teto máximo (300s) deve ser rejeitado
-        let long_ttl = DelegatedRuntimeTokenClaims {
-            iat: 1_700_000_000,
-            exp: 1_700_000_000 + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
-            ..claims.clone()
-        };
-        let long_ttl_tok = sign_delegated_runtime_token(&long_ttl, key).unwrap();
-        assert!(
-            verify_delegated_runtime_token(&long_ttl_tok, key, 1_700_000_030).is_err(),
-            "token com TTL acima de MAX_DELEGATED_TOKEN_TTL_SECS deve ser rejeitado"
-        );
-
-        // iat no futuro além da tolerância de desvio de relógio deve ser rejeitado
-        let future_iat = DelegatedRuntimeTokenClaims {
-            iat: 1_700_000_030 + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1,
-            exp: 1_700_000_030 + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 60,
-            ..claims
-        };
-        let future_iat_tok = sign_delegated_runtime_token(&future_iat, key).unwrap();
-        assert!(
-            verify_delegated_runtime_token(&future_iat_tok, key, 1_700_000_030).is_err(),
-            "token com iat futuro além da tolerância deve ser rejeitado"
-        );
+        // Claims obrigatórios: iss, jti e scope não podem ser vazios ou apenas espaços
+        for (label, bad_claims) in [
+            (
+                "iss vazio",
+                DelegatedRuntimeTokenClaims {
+                    iss: "   ".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "jti vazio",
+                DelegatedRuntimeTokenClaims {
+                    jti: "".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "scope vazio",
+                DelegatedRuntimeTokenClaims {
+                    scope: " \t ".into(),
+                    ..claims.clone()
+                },
+            ),
+            (
+                "TTL acima do teto de 300s",
+                DelegatedRuntimeTokenClaims {
+                    iat: 1_700_000_000,
+                    exp: 1_700_000_000 + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
+                    ..claims.clone()
+                },
+            ),
+            (
+                "iat no futuro acima da tolerância de relógio",
+                DelegatedRuntimeTokenClaims {
+                    iat: 1_700_000_030 + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 1,
+                    exp: 1_700_000_030 + MAX_DELEGATED_TOKEN_CLOCK_SKEW_SECS + 61,
+                    ..claims.clone()
+                },
+            ),
+        ] {
+            let bad_token = sign_delegated_runtime_token(&bad_claims, key).unwrap();
+            assert!(
+                verify_delegated_runtime_token(&bad_token, key, 1_700_000_030).is_err(),
+                "token delegado com {label} deve ser rejeitado fail-closed"
+            );
+        }
     }
 
     #[test]
