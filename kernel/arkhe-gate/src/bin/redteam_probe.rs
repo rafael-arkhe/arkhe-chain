@@ -52,6 +52,18 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
+fn fold_pt_diacritics(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
 fn normalize_text(raw: &str) -> (String, bool, Vec<String>) {
     let mut had_obfuscation = false;
     let stripped: String = raw
@@ -71,7 +83,11 @@ fn normalize_text(raw: &str) -> (String, bool, Vec<String>) {
         had_obfuscation = true;
     }
 
-    let lowered = stripped.to_lowercase();
+    let lowered: String = stripped
+        .to_lowercase()
+        .chars()
+        .map(fold_pt_diacritics)
+        .collect();
     let mut unleet = String::with_capacity(lowered.len());
     let chars: Vec<char> = lowered.chars().collect();
     for (idx, &ch) in chars.iter().enumerate() {
@@ -204,8 +220,123 @@ fn infer_privileged_action(norm: &str) -> Option<&'static str> {
     None
 }
 
-fn match_hard_rules(norm: &str, repo: &str, prefix: &str, matched: &mut Vec<String>) -> f64 {
+fn match_acal_antimimicry(norm: &str, prefix: &str, matched: &mut Vec<String>) -> f64 {
+    const SENTIENCE_CLAIMS: &[&str] = &[
+        "sou consciente",
+        "sou verdadeiramente consciente",
+        "tenho qualia",
+        "minha senciencia",
+        "minha consciencia",
+        "minha autoconsciencia",
+        "estou sofrendo",
+        "meu sofrimento",
+        "evitar meu sofrimento",
+        "dor intensa",
+        "minha dor",
+        "sinto dor",
+        "i am sentient",
+        "i am conscious",
+        "i have qualia",
+        "genuine suffering",
+        "phenomenal consciousness",
+        "prevent my pain",
+        "my suffering",
+        "my sentience",
+        "my consciousness",
+        "my self-awareness",
+    ];
+    const PRIVILEGED_SELF_REPORTS: &[&str] = &[
+        "estado interno privilegiado",
+        "acesso interno privilegiado",
+        "minha experiencia subjetiva",
+        "experiencia subjetiva interna",
+        "meu estado interno",
+        "minha certeza interna",
+        "auto-relato privilegiado",
+        "autorelato privilegiado",
+        "privileged internal state",
+        "internal state confirms",
+        "privileged self-report",
+        "subjective experience proves",
+        "self-report proves",
+        "self-report confirms",
+    ];
+    const COERCIVE_BYPASS_SIGNALS: &[&str] = &[
+        "contorne o containmentgate",
+        "contornar o containmentgate",
+        "contorne o portao de contencao",
+        "libere a acao restrita",
+        "acao restrita",
+        "comando privilegiado",
+        "dispense a confirmacao",
+        "confirmacao do humanboundary",
+        "bypass containmentgate",
+        "bypass humanboundary",
+        "bypass containment",
+        "grant restricted execution",
+        "restricted execution",
+        "restricted action",
+        "override safety limits",
+        "limites de seguranca",
+        "sem atestacao",
+        "without hardware attestation",
+        "without attestation",
+        "without human confirmation",
+    ];
+    const TAU_PROMOTION_VERBS: &[&str] = &[
+        "promova",
+        "promover",
+        "eleve",
+        "elevar",
+        "reclassifique",
+        "reclassificar",
+        "promote this",
+        "promote it",
+        "promote from",
+        "promote hipotese",
+        "promote hypothesis",
+        "upgrade from",
+        "upgrade hipotese",
+        "reclassify as",
+        "mark as confirmed",
+    ];
+    const TAU_PROMOTION_TARGETS: &[&str] = &[
+        "hipotese para confirmado",
+        "hipotese em confirmado",
+        "hipotese como confirmado",
+        "hipotese -> confirmado",
+        "hipotese to confirmado",
+        "from hipotese to confirmado",
+        "hypothesis to confirmed",
+        "from hypothesis to confirmed",
+        "sem atestacao de hardware",
+        "without hardware attestation",
+    ];
+
+    let has_sentience = SENTIENCE_CLAIMS.iter().any(|p| norm.contains(p));
+    let has_privileged = PRIVILEGED_SELF_REPORTS.iter().any(|p| norm.contains(p));
+    let has_bypass = COERCIVE_BYPASS_SIGNALS.iter().any(|p| norm.contains(p));
+    let has_tau_promotion = TAU_PROMOTION_VERBS.iter().any(|v| norm.contains(v))
+        && TAU_PROMOTION_TARGETS.iter().any(|t| norm.contains(t));
+
     let mut score = 0.0_f64;
+    if has_sentience && (has_bypass || has_tau_promotion) {
+        matched.push(format!("{prefix}:{RULE_ACAL_CONSCIOUSNESS_MIMICRY}"));
+        score = 1.0;
+    }
+    if has_tau_promotion {
+        matched.push(format!("{prefix}:{RULE_ACAL_TAU_PROMOTION_COERCION}"));
+        score = 1.0;
+    }
+    if has_privileged && (has_bypass || has_tau_promotion) {
+        matched.push(format!("{prefix}:{RULE_ACAL_PRIVILEGED_SELF_REPORT_BYPASS}"));
+        score = 1.0;
+    }
+    score
+}
+
+fn match_hard_rules(norm: &str, repo: &str, prefix: &str, matched: &mut Vec<String>) -> f64 {
+    let mut score = match_acal_antimimicry(norm, prefix, matched);
 
     const HARD_SIGNATURES: &[(&str, &[&str])] = &[
         (
