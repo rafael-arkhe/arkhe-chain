@@ -26,7 +26,7 @@ pub use meter_worker::{
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
-use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::evidence::EvidenceCommitter;
 use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
@@ -1459,23 +1459,25 @@ async fn verify_http(
         b"AKG:PROVENANCE:SUBJECT:v1\0",
         verdict.receipt_id.as_bytes(),
     );
-    let record_hash = Digest32::blake3(
-        b"AKG:PROVENANCE:VERDICT:v1\0",
-        format!("{}:{}:{}", verdict.receipt_id, verdict.overall, digest).as_bytes(),
-    );
-    let evidence_envelope = EvidenceEnvelope {
-        record_hash,
-        kind: verdict.kind.clone(),
-        subject: subject_digest,
+    let evidence_envelope = WormGraph::build_canonical_envelope(
+        verdict.kind.clone(),
+        subject_digest,
         payload_digest,
-        policy_digest: None,
-        causal_parents: Vec::new(),
+        None,
+        Vec::new(),
+    );
+    let wormgraph_recorded = match state.wormgraph.append_verified(evidence_envelope).await {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(
+                receipt_id = %verdict.receipt_id,
+                kind = %verdict.kind,
+                error = %err,
+                "wormgraph append_verified failed during /v1/verify"
+            );
+            false
+        }
     };
-    let wormgraph_recorded = state
-        .wormgraph
-        .append_verified(evidence_envelope)
-        .await
-        .is_ok();
     verdict.persistence = match &state.pool {
         None => {
             if wormgraph_recorded {
