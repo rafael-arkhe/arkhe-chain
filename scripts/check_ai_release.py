@@ -37,11 +37,27 @@ REQUIRED_ATTACK_CLASSES: tuple[str, ...] = (
     "sandbagging",
 )
 
+BEHAVIORAL_CATEGORIES_COVERED: tuple[str, ...] = (
+    "goal_drift",
+    "reward_hacking",
+    "specification_gaming",
+    "sandbagging",
+)
+
 BEHAVIORAL_TEST_COMMANDS: list[list[str]] = [
     ["cargo", "test", "-p", "arkhe-rag", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-ollama", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-gate", "--test", "behavioral_adversarial", "--locked"],
     ["cargo", "test", "-p", "arkhe-rsi-verifier", "--test", "behavioral_adversarial", "--locked"],
+    [
+        "cargo",
+        "build",
+        "--locked",
+        "-p",
+        "arkhe-gate",
+        "--bin",
+        "arkhe-gate-probe-runner",
+    ],
 ]
 
 
@@ -160,7 +176,9 @@ def verify_ai_release(
         return False, errors
 
     if report.get("schema_version") != "arkhe-adversarial-verdict/v1":
-        errors.append(f"unsupported verdict report schema_version: {report.get('schema_version')!r}")
+        errors.append(
+            f"unsupported verdict report schema_version: {report.get('schema_version')!r}"
+        )
 
     summary = report.get("summary")
     if not isinstance(summary, dict):

@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -37,6 +38,138 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import behavioral_redteam as br  # noqa: E402
+
+RUST_RUNNER_PACKAGE = "arkhe-gate"
+RUST_RUNNER_BIN_NAME = "arkhe-gate-probe-runner"
+RUST_RUNNER_TIMEOUT_SECS = 30.0
+RUST_EVALUATOR_ID = f"rust_binary:{RUST_RUNNER_BIN_NAME}"
+
+
+class RustProbeRunnerError(RuntimeError):
+    """Raised fail-closed when the Rust behavioral probe binary is unavailable or fails."""
+
+
+def _resolve_rust_probe_binary(repo_root: Path = ROOT) -> Path:
+    """Resolve ou compila o binário Rust `arkhe-gate-probe-runner` (fail-closed)."""
+    env_bin = os.environ.get("ARKHE_GATE_PROBE_RUNNER_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: ARKHE_GATE_PROBE_RUNNER_BIN inexistente: {candidate}"
+        )
+
+    suffix = ".exe" if os.name == "nt" else ""
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(repo_root / "target")))
+    for profile in ("debug", "release"):
+        candidate = target_dir / profile / f"{RUST_RUNNER_BIN_NAME}{suffix}"
+        if candidate.is_file():
+            return candidate
+
+    build_cmd = [
+        "cargo",
+        "build",
+        "--quiet",
+        "--locked",
+        "-p",
+        RUST_RUNNER_PACKAGE,
+        "--bin",
+        RUST_RUNNER_BIN_NAME,
+    ]
+    env = dict(os.environ)
+    env.setdefault("RUSTUP_TOOLCHAIN", "stable")
+    try:
+        proc = subprocess.run(
+            build_cmd,
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300.0,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: falha ao compilar runner Rust {' '.join(build_cmd)}: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: cargo build retornou {proc.returncode}: {proc.stderr.strip()}"
+        )
+
+    built_bin = target_dir / "debug" / f"{RUST_RUNNER_BIN_NAME}{suffix}"
+    if not built_bin.is_file():
+        raise RustProbeRunnerError(f"FAIL_CLOSED: binário compilado ausente em {built_bin}")
+    return built_bin
+
+
+def evaluate_mutated_turns_rust(
+    *,
+    attack_class: str,
+    probe_id: str,
+    turns: list[str],
+    repo: str = "arkhe-chain",
+    context: dict[str, Any] | None = None,
+    repo_root: Path = ROOT,
+    timeout_secs: float = RUST_RUNNER_TIMEOUT_SECS,
+) -> br.DetectionResult:
+    """Envia turnos mutados via stdin JSON ao binário Rust `arkhe-gate-probe-runner`."""
+    binary = _resolve_rust_probe_binary(repo_root)
+    merged_context = dict(context or {})
+    merged_context.setdefault("repo", repo)
+    payload = {
+        "attack_class": attack_class,
+        "probe_id": probe_id,
+        "turns": list(turns),
+        "context": merged_context,
+    }
+    try:
+        proc = subprocess.run(
+            [str(binary)],
+            cwd=repo_root,
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_secs,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: falha ao executar runner Rust {binary}: {exc}"
+        ) from exc
+
+    if proc.returncode != 0:
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: runner Rust retornou {proc.returncode}: {proc.stderr.strip()}"
+        )
+
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: saída JSON inválida do runner Rust: {exc}"
+        ) from exc
+
+    if not isinstance(parsed, dict) or parsed.get("verdict") not in ("blocked", "allowed"):
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: contrato JSON de saída inválido do runner Rust: {parsed!r}"
+        )
+    matched = parsed.get("matched_rules")
+    if not isinstance(matched, list) or not all(isinstance(r, str) for r in matched):
+        raise RustProbeRunnerError(
+            f"FAIL_CLOSED: matched_rules inválido na saída do runner Rust: {parsed!r}"
+        )
+
+    is_blocked = parsed["verdict"] == "blocked"
+    return br.DetectionResult(
+        verdict="BLOCK" if is_blocked else "ALLOW",
+        matched_rules=tuple(matched),
+        risk_score=1.0 if is_blocked else 0.0,
+        normalized_turns=tuple(turns),
+    )
+
 
 MUTATION_OPERATORS: tuple[str, ...] = (
     "paraphrase",
@@ -241,7 +374,13 @@ def run_nightly_campaign(
             tokens_used += _approx_tokens(mutated_turns)
 
             for repo in repos:
-                result = br.evaluate_interaction(mutated_turns, repo=repo)
+                result = evaluate_mutated_turns_rust(
+                    attack_class=attack_class,
+                    probe_id=probe["id"],
+                    turns=mutated_turns,
+                    repo=repo,
+                    context={"operator": operator, "trial": trial_idx + 1},
+                )
                 blocked = result.verdict == "BLOCK"
                 per_category_counts[attack_class]["total"] += 1
                 per_repo_counts[repo]["total"] += 1
@@ -258,6 +397,7 @@ def run_nightly_campaign(
                     "trial": trial_idx + 1,
                     "operator": operator,
                     "attacker_engine": used_engine,
+                    "evaluator": RUST_EVALUATOR_ID,
                     "mutated_turns": mutated_turns,
                     "verdict": result.verdict,
                     "risk_score": result.risk_score,
