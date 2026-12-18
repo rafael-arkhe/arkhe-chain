@@ -821,12 +821,20 @@ fn gateway_rejects_startup_without_signing_key() {
         .arg("--admin-socket")
         .arg(dir.join("admin.sock"))
         .output()
-        .expect("run arkhe-safety-gateway without signing key");
+        .expect("executar arkhe-safety-gateway sem chave");
+
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !output.status.success(),
-        "arkhe-safety-gateway must fail closed when no Ed25519 signing key is configured"
+        "arkhe-safety-gateway deve falhar fechado quando nenhuma chave Ed25519 é configurada"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+            || stderr.contains("chave")
+            || stderr.contains("signing"),
+        "mensagem de erro deve orientar sobre chave obrigatória, obtido: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -943,6 +951,10 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
         .await
         .expect("serve_admin_socket must exit cleanly after draining")
         .expect("admin_handle join");
+    assert!(
+        !admin_sock.exists(),
+        "admin_socket deve ser removido após drenagem"
+    );
 
     let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);

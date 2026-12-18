@@ -152,6 +152,9 @@ impl JulesBridge {
     }
 }
 
+/// Timeout padrão de drenagem de conexões em andamento no encerramento gracioso.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Abre o socket Unix (`0o600`) do gateway federado para `arkhe-jules-daemon`.
 pub async fn serve_jules_bridge(
     socket_path: &Path,
@@ -183,6 +186,9 @@ pub async fn serve_jules_bridge(
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             while tasks.try_join_next().is_some() {}
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -195,20 +201,48 @@ pub async fn serve_jules_bridge(
                     };
                     let bridge = Arc::clone(&bridge);
                     tasks.spawn(async move {
-                        let Ok(raw_req) =
-                            read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
+                        let started = std::time::Instant::now();
+                        let Ok(raw_req) = read_frame(&mut stream, MAX_IPC_FRAME_BYTES, io_timeout).await
                         else {
+                            let elapsed = started.elapsed();
+                            arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
+                            arkhe_observability::record_rpc_request(
+                                "arkhe-safety-gateway",
+                                "jules_evaluate",
+                                "error",
+                                elapsed,
+                            );
                             return;
                         };
                         let Ok(req) = serde_json::from_slice::<SidecarEvalRequest>(&raw_req) else {
+                            let elapsed = started.elapsed();
+                            arkhe_telemetry::record_rpc_duration("jules_evaluate", "error", elapsed);
+                            arkhe_observability::record_rpc_request(
+                                "arkhe-safety-gateway",
+                                "jules_evaluate",
+                                "error",
+                                elapsed,
+                            );
                             return;
                         };
                         let resp = bridge.evaluate_request(&req).await;
+                        let status = if matches!(resp, SidecarEvalResponse::Cleared(_)) {
+                            "ok"
+                        } else {
+                            "error"
+                        };
                         if let Ok(encoded) = serde_json::to_vec(&resp) {
                             let _ =
-                                write_frame(&mut stream, &encoded, MAX_IPC_FRAME_BYTES, io_timeout)
-                                    .await;
+                                write_frame(&mut stream, &encoded, MAX_IPC_FRAME_BYTES, io_timeout).await;
                         }
+                        let elapsed = started.elapsed();
+                        arkhe_telemetry::record_rpc_duration("jules_evaluate", status, elapsed);
+                        arkhe_observability::record_rpc_request(
+                            "arkhe-safety-gateway",
+                            "jules_evaluate",
+                            status,
+                            elapsed,
+                        );
                     });
                 }
             }
