@@ -11,6 +11,7 @@ pub mod bundle;
 pub mod revocation;
 pub mod service;
 pub mod store;
+pub mod worker;
 
 use thiserror::Error;
 

@@ -1,0 +1,452 @@
+//! Transporte unificado `libp2p` (TCP + Noise + Yamux + CBOR) do `omninode`.
+//!
+//! Serve simultaneamente os protocolos `/arkhe/omninode/rpc/1.0.0` (`OmniNodeRequest`) e
+//! `/arkhe/omninode/chunk/1.0.0` (`ChunkRequest`) sob um único swarm protegido por
+//! `connection_limits::Behaviour`, `PeerAdmissionPolicy`, `TokenBucketRateLimiter<PeerId>`
+//! e `BoundedWorkerPool`.
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use arkhe_omninode_client::{ChunkRequest, ChunkResponse, CHUNK_FETCH_PROTOCOL};
+use arkhe_p2p_guard::{connection_limits_behaviour, BoundedWorkerPool, TokenBucketRateLimiter};
+use futures::StreamExt;
+use libp2p_connection_limits as connection_limits;
+use libp2p_core::{upgrade, Multiaddr, Transport};
+use libp2p_identity::{Keypair, PeerId};
+use libp2p_noise as noise;
+use libp2p_request_response::{self as request_response, ProtocolSupport};
+use libp2p_swarm::dial_opts::DialOpts;
+use libp2p_swarm::{self as swarm, NetworkBehaviour, StreamProtocol, Swarm, SwarmEvent};
+use libp2p_tcp as tcp;
+use libp2p_yamux as yamux;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::health::OmniNodeHealthMonitor;
+use crate::server::{OmniNodeRequest, OmniNodeResponse, OmniNodeServer, MAX_REQUEST_BYTES};
+
+/// Protocolo `libp2p` request-response CBOR para chamadas RPC do `omninode`.
+pub const OMNINODE_RPC_PROTOCOL: &str = "/arkhe/omninode/rpc/1.0.0";
+
+const DEFAULT_RPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+mod behaviour {
+    #![allow(unreachable_code)]
+    use super::*;
+
+    #[derive(NetworkBehaviour)]
+    #[behaviour(prelude = "libp2p_swarm::derive_prelude")]
+    pub(super) struct OmniNodeBehaviour {
+        pub(super) connection_limits: connection_limits::Behaviour,
+        pub(super) rpc: request_response::Behaviour<
+            request_response::cbor::codec::Codec<OmniNodeRequest, OmniNodeResponse>,
+        >,
+        pub(super) chunks: request_response::Behaviour<
+            request_response::cbor::codec::Codec<ChunkRequest, ChunkResponse>,
+        >,
+    }
+}
+
+use behaviour::{OmniNodeBehaviour, OmniNodeBehaviourEvent};
+
+enum OutboundReply {
+    Rpc(
+        request_response::ResponseChannel<OmniNodeResponse>,
+        Box<OmniNodeResponse>,
+    ),
+    Chunk(
+        request_response::ResponseChannel<ChunkResponse>,
+        ChunkResponse,
+    ),
+}
+
+fn bounded_rpc_codec() -> request_response::cbor::codec::Codec<OmniNodeRequest, OmniNodeResponse> {
+    request_response::cbor::codec::Codec::<OmniNodeRequest, OmniNodeResponse>::default()
+        .set_request_size_maximum(MAX_REQUEST_BYTES as u64)
+        .set_response_size_maximum(MAX_REQUEST_BYTES as u64)
+}
+
+fn bounded_chunk_codec() -> request_response::cbor::codec::Codec<ChunkRequest, ChunkResponse> {
+    request_response::cbor::codec::Codec::<ChunkRequest, ChunkResponse>::default()
+        .set_request_size_maximum(MAX_REQUEST_BYTES as u64)
+        .set_response_size_maximum(MAX_REQUEST_BYTES as u64)
+}
+
+fn build_tcp_swarm<B: NetworkBehaviour>(
+    identity: Keypair,
+    behaviour: B,
+    idle_connection_timeout: Duration,
+) -> io::Result<Swarm<B>> {
+    let peer_id = identity.public().to_peer_id();
+    let noise_cfg =
+        noise::Config::new(&identity).map_err(|err| io::Error::other(err.to_string()))?;
+    let transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(upgrade::Version::V1Lazy)
+        .authenticate(noise_cfg)
+        .multiplex(yamux::Config::default())
+        .boxed();
+    let config =
+        swarm::Config::with_tokio_executor().with_idle_connection_timeout(idle_connection_timeout);
+    Ok(Swarm::new(transport, behaviour, peer_id, config))
+}
+
+/// Carrega uma identidade `libp2p` persistente codificada em protobuf a partir de `path`.
+pub fn load_persistent_keypair(path: &Path) -> io::Result<Keypair> {
+    let bytes = std::fs::read(path)?;
+    Keypair::from_protobuf_encoding(&bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+}
+
+/// Carrega uma identidade `libp2p` persistente de `path`, criando e persistindo uma nova
+/// chave Ed25519 (com permissão `0600` em sistemas Unix) caso o arquivo ainda não exista.
+pub fn load_or_create_persistent_keypair(path: &Path) -> io::Result<Keypair> {
+    if path.exists() {
+        return load_persistent_keypair(path);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let keypair = Keypair::generate_ed25519();
+    let encoded = keypair
+        .to_protobuf_encoding()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    std::fs::write(path, &encoded)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(keypair)
+}
+
+/// Executa o swarm `libp2p` unificado do `OmniNodeServer` servindo `/arkhe/omninode/rpc/1.0.0`
+/// e `/arkhe/omninode/chunk/1.0.0` até o sinal de `shutdown`, atualizando o monitor de saúde.
+pub async fn serve_libp2p_until_with_health(
+    server: &OmniNodeServer,
+    shutdown: oneshot::Receiver<()>,
+    health: &OmniNodeHealthMonitor,
+    bound_tx: Option<oneshot::Sender<(PeerId, Multiaddr)>>,
+) -> io::Result<()> {
+    serve_libp2p_with_health_and_shutdown(
+        server,
+        async move {
+            let _ = shutdown.await;
+        },
+        health,
+        bound_tx,
+    )
+    .await
+}
+
+/// Executa o swarm `libp2p` unificado do `OmniNodeServer` até concluir o futuro `shutdown`,
+/// atualizando o monitor de saúde e opcionalmente notificando o endereço vinculado.
+pub async fn serve_libp2p_with_health_and_shutdown<F>(
+    server: &OmniNodeServer,
+    shutdown: F,
+    health: &OmniNodeHealthMonitor,
+    bound_tx: Option<oneshot::Sender<(PeerId, Multiaddr)>>,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    let guard_policy = server.guard_policy().clone();
+    let admission_policy = server.admission_policy();
+    let rate_limiter = TokenBucketRateLimiter::<PeerId>::from_policy(&guard_policy);
+    let worker_pool = BoundedWorkerPool::from_policy(&guard_policy);
+    let reply_capacity = guard_policy
+        .worker_pool_concurrency
+        .saturating_mul(4)
+        .max(16);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<OutboundReply>(reply_capacity);
+
+    let mut swarm = build_tcp_swarm(
+        server.identity().clone(),
+        OmniNodeBehaviour {
+            connection_limits: connection_limits_behaviour(&guard_policy),
+            rpc: request_response::Behaviour::with_codec(
+                bounded_rpc_codec(),
+                [(
+                    StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
+                    ProtocolSupport::Full,
+                )],
+                request_response::Config::default(),
+            ),
+            chunks: request_response::Behaviour::with_codec(
+                bounded_chunk_codec(),
+                [(
+                    StreamProtocol::new(CHUNK_FETCH_PROTOCOL),
+                    ProtocolSupport::Full,
+                )],
+                request_response::Config::default(),
+            ),
+        },
+        Duration::from_secs(30),
+    )?;
+
+    let local_peer_id = *swarm.local_peer_id();
+    swarm
+        .listen_on(server.listen_addr().clone())
+        .map_err(|err| io::Error::other(err.to_string()))?;
+
+    let bound_addr = loop {
+        match swarm.select_next_some().await {
+            SwarmEvent::NewListenAddr { address, .. } => break address,
+            SwarmEvent::ListenerError { error, .. } => {
+                return Err(io::Error::other(error.to_string()));
+            }
+            _ => {}
+        }
+    };
+
+    let _guard = health.loop_exit_guard();
+    health.set_listener_ready(true);
+    health.beat();
+
+    tracing::info!(
+        service = "omninode",
+        peer_id = %local_peer_id,
+        listen = %bound_addr,
+        "Servidor OmniNode libp2p escutando (Noise + Yamux + CBOR)"
+    );
+
+    if let Some(tx) = bound_tx {
+        let _ = tx.send((local_peer_id, bound_addr));
+    }
+
+    let mut heartbeat_ticker = tokio::time::interval(health.heartbeat_interval());
+    heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            _ = heartbeat_ticker.tick() => {
+                health.beat();
+            }
+            Some(reply) = reply_rx.recv() => {
+                match reply {
+                    OutboundReply::Rpc(channel, response) => {
+                        let _ = swarm.behaviour_mut().rpc.send_response(channel, *response);
+                    }
+                    OutboundReply::Chunk(channel, response) => {
+                        let _ = swarm.behaviour_mut().chunks.send_response(channel, response);
+                    }
+                }
+            }
+            event = swarm.select_next_some() => {
+                health.beat();
+                match event {
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        if let Err(reason) = admission_policy.check_peer(&peer_id) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer_id,
+                                reason = %reason,
+                                "Conexão rejeitada pela política fail-closed de admissão"
+                            );
+                            let _ = swarm.disconnect_peer_id(peer_id);
+                        }
+                    }
+                    SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Rpc(
+                        request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Request {
+                                request,
+                                channel,
+                                ..
+                            },
+                            ..
+                        }
+                    )) => {
+                        if let Err(reason) = admission_policy.check_peer(&peer) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                reason = %reason,
+                                "Requisição RPC recusada antes de alocar verificação"
+                            );
+                            let _ = swarm.disconnect_peer_id(peer);
+                            continue;
+                        }
+                        if !rate_limiter.check_and_consume(&peer) {
+                            let _ = swarm.behaviour_mut().rpc.send_response(
+                                channel,
+                                OmniNodeResponse::Error {
+                                    message: "Limite de taxa excedido para o par".to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                        let srv = server.clone();
+                        let tx = reply_tx.clone();
+                        if worker_pool
+                            .try_spawn(async move {
+                                let response = srv.handle_request(request).await;
+                                let _ = tx
+                                    .send(OutboundReply::Rpc(channel, Box::new(response)))
+                                    .await;
+                            })
+                            .is_err()
+                        {
+                            // Pool de workers saturado: descarta requisição sem travar o loop de eventos.
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                "Pool de workers P2P saturado ao despachar requisição RPC"
+                            );
+                        }
+                    }
+                    SwarmEvent::Behaviour(OmniNodeBehaviourEvent::Chunks(
+                        request_response::Event::Message {
+                            peer,
+                            message: request_response::Message::Request {
+                                request,
+                                channel,
+                                ..
+                            },
+                            ..
+                        }
+                    )) => {
+                        if let Err(reason) = admission_policy.check_peer(&peer) {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                reason = %reason,
+                                "Requisição de chunk recusada antes de leitura de armazenamento"
+                            );
+                            let _ = swarm.disconnect_peer_id(peer);
+                            continue;
+                        }
+                        if !rate_limiter.check_and_consume(&peer) {
+                            let _ = swarm
+                                .behaviour_mut()
+                                .chunks
+                                .send_response(channel, ChunkResponse { data: None });
+                            continue;
+                        }
+                        let storage = server.storage.clone();
+                        let tx = reply_tx.clone();
+                        if worker_pool
+                            .try_spawn(async move {
+                                let data = match storage.get_by_cid_str(&request.cid) {
+                                    Ok(bytes) => bytes,
+                                    Err(err) => {
+                                        tracing::error!(
+                                            service = "omninode",
+                                            cid = %request.cid,
+                                            error = %err,
+                                            "Erro ao ler chunk no armazenamento (lock envenenado)"
+                                        );
+                                        None
+                                    }
+                                };
+                                let _ = tx
+                                    .send(OutboundReply::Chunk(channel, ChunkResponse { data }))
+                                    .await;
+                            })
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                service = "omninode",
+                                peer_id = %peer,
+                                "Pool de workers P2P saturado ao despachar requisição de chunk"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Cliente `libp2p` autenticado para enviar uma requisição `OmniNodeRequest` sobre
+/// TCP + Noise + Yamux + CBOR (`/arkhe/omninode/rpc/1.0.0`), usando identidade persistente
+/// do cliente e autenticando o `PeerId` remoto no handshake Noise.
+pub async fn send_request(
+    client_identity: &Keypair,
+    remote_peer_id: PeerId,
+    remote_addr: Multiaddr,
+    request: &OmniNodeRequest,
+) -> io::Result<OmniNodeResponse> {
+    let mut swarm = build_tcp_swarm(
+        client_identity.clone(),
+        request_response::Behaviour::with_codec(
+            bounded_rpc_codec(),
+            [(
+                StreamProtocol::new(OMNINODE_RPC_PROTOCOL),
+                ProtocolSupport::Outbound,
+            )],
+            request_response::Config::default().with_request_timeout(DEFAULT_RPC_CLIENT_TIMEOUT),
+        ),
+        DEFAULT_RPC_CLIENT_TIMEOUT,
+    )?;
+
+    let dial_opts = DialOpts::peer_id(remote_peer_id)
+        .addresses(vec![remote_addr])
+        .build();
+    swarm
+        .dial(dial_opts)
+        .map_err(|err| io::Error::new(io::ErrorKind::ConnectionRefused, err.to_string()))?;
+
+    let mut request_sent = false;
+    let payload = request.clone();
+
+    let rpc_future = async move {
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, .. }
+                    if peer_id == remote_peer_id && !request_sent =>
+                {
+                    request_sent = true;
+                    swarm
+                        .behaviour_mut()
+                        .send_request(&remote_peer_id, payload.clone());
+                }
+                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        format!("falha ao conectar ao OmniNode: {error}"),
+                    ));
+                }
+                SwarmEvent::ConnectionClosed { peer_id, .. } if peer_id == remote_peer_id => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "conexão encerrada pelo OmniNode (par não admitido ou desconectado)",
+                    ));
+                }
+                SwarmEvent::Behaviour(request_response::Event::Message {
+                    message: request_response::Message::Response { response, .. },
+                    ..
+                }) => {
+                    return Ok(response);
+                }
+                SwarmEvent::Behaviour(request_response::Event::OutboundFailure {
+                    error, ..
+                }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("falha na requisição libp2p ao OmniNode: {error}"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    };
+
+    tokio::time::timeout(DEFAULT_RPC_CLIENT_TIMEOUT, rpc_future)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tempo limite excedido aguardando resposta do OmniNode",
+            )
+        })?
+}

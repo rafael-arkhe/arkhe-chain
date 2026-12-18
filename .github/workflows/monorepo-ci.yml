@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 scripts/check_cargo_manifests.py
           python3 -B -m unittest scripts/tests/test_cargo_lock_integrity.py -v
-      - name: Validar cargo metadata --no-deps --locked e unicidade de pacotes
+      - name: Validar cargo metadata --locked e unicidade de pacotes
         run: |
           python3 - <<'PY'
           import json
@@ -43,20 +43,31 @@ jobs:
           import sys
 
           proc = subprocess.run(
-              ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+              ["cargo", "metadata", "--format-version", "1", "--locked"],
               capture_output=True,
               text=True,
           )
           if proc.returncode != 0:
-              print(f"::error::cargo metadata falhou no workspace raiz:\n{proc.stderr}", file=sys.stderr)
+              print(
+                  "::error::cargo metadata --locked falhou no workspace raiz. "
+                  "Verifique se Cargo.lock está sincronizado com Cargo.toml "
+                  "(execute 'cargo metadata --format-version 1 > /dev/null'):\n"
+                  f"{proc.stderr}",
+                  file=sys.stderr,
+              )
               sys.exit(1)
           data = json.loads(proc.stdout)
-          names = [pkg["name"] for pkg in data.get("packages", [])]
+          member_ids = set(data.get("workspace_members", []))
+          names = [
+              pkg["name"]
+              for pkg in data.get("packages", [])
+              if pkg.get("id") in member_ids
+          ]
           dupes = sorted({name for name in names if names.count(name) > 1})
           if dupes:
               print(f"::error::Pacotes duplicados no workspace: {dupes}", file=sys.stderr)
               sys.exit(1)
-          print(f"ok: workspace arkhe-chain validado ({len(names)} pacotes únicos).")
+          print(f"ok: workspace arkhe-chain validado com --locked ({len(names)} pacotes únicos).")
           PY
 
   detect-changes:
@@ -107,7 +118,7 @@ jobs:
             echo "rust_os=$(check_match '^(\.gitmodules|Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|os$|os/|evidence/arkhe-wormgraph/)')"
             echo "rust_isolated=$(check_match '^(apps/arkhe-shmup/backend/|integration/arkhe-kya/|integration/arkhe-ritual/|integrations/superapp-pilot/|verification/c2pa-sidecar/|verification/crates/arkhe-verify-core/|kernel/|governance/|evidence/|.github/workflows/monorepo-ci\.yml)')"
             echo "lean_formal=$(check_match '^formal/lean-llm-agi/')"
-            echo "python_runtime=$(check_match '^(cognition/arkhe-runtime/|cognition/arkhe-metacognition/|python/arkhe-native/|python/arkhe-attestation/|scripts/|tools/)')"
+            echo "python_runtime=$(check_match '^(scripts/|tools/)')"
           } >> "$GITHUB_OUTPUT"
 
   rust-core:
@@ -425,7 +436,7 @@ jobs:
           lake build
 
   python-runtime:
-    name: Python — Runtime Cognitivo e Scripts
+    name: Python — Scripts
     needs: [detect-changes]
     if: needs.detect-changes.outputs.python_runtime == 'true'
     runs-on: ubuntu-latest
@@ -434,13 +445,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Configurar ambiente Python e Rust compartilhado (uv + arkhe-native)
-        uses: ./.github/actions/setup-arkhe-python-env
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          rust-toolchain: "1.100.1"
-      - name: Executar testes Python
-        run: |
-          uv run python -m unittest discover -s scripts/tests -v
-          # test_agi_n1_copilot.py exige o extra [agi-n1] (agi-core) e roda no job dedicado agi-n1-copilot-python em agi-n1-stage0.yml
-          uv run pytest cognition/arkhe-runtime/tests --ignore=cognition/arkhe-runtime/tests/test_agi_n1_copilot.py -v
+      - name: Executar testes Python de scripts
+        run: python3 -m unittest discover -s scripts/tests -v

@@ -6,6 +6,7 @@ use crate::bundle::{
 };
 use crate::revocation::{embed_revocation_collateral_into_token, RevocationFetcher};
 use crate::store::CustodyStore;
+use crate::worker::AnchorJob;
 use crate::CustodyError;
 use arkhe_chain::{
     btc_op_return, BitcoinBroadcastPolicy, HttpBitcoinRpc, HttpRekorSubmitter, PsbtSigner,
@@ -25,10 +26,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, Mutex};
+use tracing::warn;
 
 /// Remote KMS/HSM signer for custody commitment checkpoints.
 #[async_trait]
@@ -325,6 +329,8 @@ impl BitcoinRail for LiveBitcoinRail {
     }
 }
 
+type AnchoringLockMap = Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>;
+
 /// Core multi-rail custody service.
 pub struct CustodyService {
     store: Arc<dyn CustodyStore>,
@@ -339,6 +345,10 @@ pub struct CustodyService {
     pub eager_external_anchoring: bool,
     /// When true (default), verifies the sealed RFC 3161 token + embedded CRLs before persisting.
     pub verify_tsa_on_commit: bool,
+    /// Canal opcional para enfileirar jobs de ancoragem externa em segundo plano.
+    anchor_sender: Option<mpsc::Sender<AnchorJob>>,
+    /// Mapa de travas por `(tenant_id, receipt_id)` para serializar ancoragem concorrente e evitar transmissões duplicadas.
+    anchoring_locks: AnchoringLockMap,
 }
 
 impl CustodyService {
@@ -364,6 +374,8 @@ impl CustodyService {
             bitcoin_rail,
             eager_external_anchoring: true,
             verify_tsa_on_commit: true,
+            anchor_sender: None,
+            anchoring_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -375,6 +387,48 @@ impl CustodyService {
     pub fn with_verify_tsa_on_commit(mut self, verify: bool) -> Self {
         self.verify_tsa_on_commit = verify;
         self
+    }
+
+    /// Conecta o canal limitado do worker assíncrono para enfileirar recibos em modo diferido.
+    pub fn with_anchor_sender(mut self, sender: mpsc::Sender<AnchorJob>) -> Self {
+        self.anchor_sender = Some(sender);
+        self
+    }
+
+    /// Indica se há ao menos um trilho de ancoragem externa (Rekor ou Bitcoin) configurado.
+    pub fn has_external_rails(&self) -> bool {
+        self.rekor_rail.is_some() || self.bitcoin_rail.is_some()
+    }
+
+    /// Lista jobs pendentes de ancoragem no `CustodyStore` considerando apenas trilhos configurados.
+    pub async fn list_unanchored(&self, limit: usize) -> Result<Vec<AnchorJob>, CustodyError> {
+        let rows = self
+            .store
+            .list_unanchored(
+                self.rekor_rail.is_some(),
+                self.bitcoin_rail.is_some(),
+                limit,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(tenant_id, receipt_id)| AnchorJob {
+                tenant_id,
+                receipt_id,
+            })
+            .collect())
+    }
+
+    async fn acquire_anchoring_lock(&self, tenant_id: &str, receipt_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.anchoring_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let key = (tenant_id.to_string(), receipt_id.to_string());
+        if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&fresh));
+        fresh
     }
 
     /// Commits a digest-only request across snapshot checkpoint validation, KMS signing,
@@ -513,6 +567,23 @@ impl CustodyService {
         };
 
         self.store.insert_bundle(&bundle).await?;
+
+        if !self.eager_external_anchoring && self.has_external_rails() {
+            if let Some(ref sender) = self.anchor_sender {
+                let job = AnchorJob {
+                    tenant_id: bundle.snapshot_checkpoint.tenant_id.clone(),
+                    receipt_id: bundle.receipt_id.clone(),
+                };
+                if let Err(err) = sender.try_send(job) {
+                    warn!(
+                        receipt_id = %bundle.receipt_id,
+                        error = %err,
+                        "canal de ancoragem em segundo plano indisponível; varredura periódica recuperará o recibo"
+                    );
+                }
+            }
+        }
+
         Ok(bundle)
     }
 
@@ -531,6 +602,9 @@ impl CustodyService {
         tenant_id: &str,
         receipt_id: &str,
     ) -> Result<MultiRailCustodyBundle, CustodyError> {
+        let receipt_lock = self.acquire_anchoring_lock(tenant_id, receipt_id).await;
+        let _lock_guard = receipt_lock.lock().await;
+
         let mut bundle = self
             .store
             .get_bundle(tenant_id, receipt_id)
@@ -540,56 +614,68 @@ impl CustodyService {
 
         let need_rekor = bundle.rekor_witness.is_none() && self.rekor_rail.is_some();
         let need_bitcoin = bundle.bitcoin_anchor.is_none() && self.bitcoin_rail.is_some();
-        let rekor_started = AtomicBool::new(false);
-        let bitcoin_started = AtomicBool::new(false);
+        if !need_rekor && !need_bitcoin {
+            return Ok(bundle);
+        }
 
         let rekor_fut = async {
-            if need_rekor {
-                if let Some(ref rail) = self.rekor_rail {
-                    rekor_started.store(true, Ordering::Relaxed);
-                    return rail.anchor_digest(&commitment).await.map(Some);
+            let outcome = if need_rekor {
+                match &self.rekor_rail {
+                    Some(rail) => rail.anchor_digest(&commitment).await.map(Some),
+                    None => Ok(None),
                 }
-            }
-            Ok::<_, CustodyError>(None)
+            } else {
+                Ok(None)
+            };
+            Ok::<_, CustodyError>(outcome)
         };
 
         let bitcoin_fut = async {
-            if need_bitcoin {
-                if let Some(ref rail) = self.bitcoin_rail {
-                    bitcoin_started.store(true, Ordering::Relaxed);
-                    return rail.anchor_digest(&commitment).await.map(Some);
+            let outcome = if need_bitcoin {
+                match &self.bitcoin_rail {
+                    Some(rail) => rail.anchor_digest(&commitment).await.map(Some),
+                    None => Ok(None),
                 }
-            }
-            Ok::<_, CustodyError>(None)
+            } else {
+                Ok(None)
+            };
+            Ok::<_, CustodyError>(outcome)
         };
 
-        let (new_rekor, new_bitcoin) = match tokio::try_join!(rekor_fut, bitcoin_fut) {
-            Ok(results) => results,
+        let (rekor_res, bitcoin_res) = tokio::try_join!(rekor_fut, bitcoin_fut)?;
+
+        let mut changed = false;
+        let mut first_err: Option<CustodyError> = None;
+
+        match rekor_res {
+            Ok(Some(witness)) => {
+                bundle.rekor_witness = Some(witness);
+                changed = true;
+            }
+            Ok(None) => {}
             Err(err) => {
-                let rekor_was_started = rekor_started.load(Ordering::Relaxed);
-                let bitcoin_was_started = bitcoin_started.load(Ordering::Relaxed);
-                if rekor_was_started || bitcoin_was_started {
-                    tracing::warn!(
-                        commitment_digest_hex = %bundle.commitment_digest_hex,
-                        receipt_id = %bundle.receipt_id,
-                        rekor_started = rekor_was_started,
-                        bitcoin_started = bitcoin_was_started,
-                        error = %err,
-                        "custody anchor_existing aborted during parallel fan-out after external anchoring started; audit for orphaned public ledger writes"
-                    );
-                }
-                return Err(err);
+                first_err = Some(err);
             }
-        };
-
-        if let Some(witness) = new_rekor {
-            bundle.rekor_witness = Some(witness);
         }
-        if let Some(anchor) = new_bitcoin {
-            bundle.bitcoin_anchor = Some(anchor);
+        match bitcoin_res {
+            Ok(Some(anchor)) => {
+                bundle.bitcoin_anchor = Some(anchor);
+                changed = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
 
-        self.store.update_bundle(&bundle).await?;
+        if changed {
+            self.store.update_bundle(&bundle).await?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(bundle)
     }
 
@@ -692,11 +778,8 @@ pub fn build_health_registry(
     )
 }
 
-/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
-pub fn build_router_with_health(
-    state: Arc<CustodyAppState>,
-    health_registry: Arc<HealthRegistry>,
-) -> Router {
+/// Constrói apenas as rotas de API autenticadas de `arkhe-custody` (sem `/healthz` e `/readyz`).
+pub fn build_api_router(state: Arc<CustodyAppState>) -> Router {
     Router::new()
         .route("/v1/custody/commit", post(commit_handler))
         .route("/v1/custody/proofs/{receipt_id}", get(get_proof_handler))
@@ -705,7 +788,14 @@ pub fn build_router_with_health(
             post(anchor_proof_handler),
         )
         .with_state(state)
-        .merge(arkhe_health::axum::router(health_registry))
+}
+
+/// Builds the authenticated Axum router for `arkhe-custody` with a custom `HealthRegistry`.
+pub fn build_router_with_health(
+    state: Arc<CustodyAppState>,
+    health_registry: Arc<HealthRegistry>,
+) -> Router {
+    build_api_router(state).merge(arkhe_health::axum::router(health_registry))
 }
 
 /// Builds the authenticated Axum router for `arkhe-custody`.

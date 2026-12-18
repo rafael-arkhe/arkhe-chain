@@ -76,3 +76,5 @@ jobs:
           bash -n formal/proof/detinfer/run_tlapm.sh
       - name: Verify release OIDC admission policy synchronization
         run: python3 scripts/generate_release_policies.py --check
+      - name: Run unified pre-merge governance preflight gate
+        run: python3 tools/scripts/guardrail_preflight.py
