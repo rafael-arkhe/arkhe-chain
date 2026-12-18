@@ -69,6 +69,16 @@ def collect_files(targets: list[Path]) -> list[Path]:
         elif target.is_dir():
             for ext in ("*.rs", "*.ts", "*.py"):
                 files.extend(sorted(target.rglob(ext)))
+        else:
+            raise FileNotFoundError(
+                f"alvo inválido para verificação pt-BR (nem arquivo nem diretório): {target}"
+            )
+
+    if not files:
+        target_list = ", ".join(str(path) for path in targets)
+        raise ValueError(
+            f"nenhum arquivo elegível (.rs, .ts, .py) encontrado nos alvos informados: {target_list}"
+        )
     return files
 
 
@@ -83,15 +93,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         files = collect_files(targets)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         print(f"ERRO: falha fechada na verificação pt-BR ({exc}).", file=sys.stderr)
-        return 1
-
-    if not files:
-        print(
-            "ERRO: nenhum arquivo elegível (.rs, .ts, .py) encontrado nos alvos informados.",
-            file=sys.stderr,
-        )
         return 1
 
     violations: list[str] = []

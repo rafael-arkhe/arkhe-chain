@@ -1,6 +1,6 @@
 #![cfg(feature = "evm-anchor")]
 
-use arkhe_core::{evidence::EvidenceEnvelope, Digest32};
+use arkhe_core::Digest32;
 use arkhe_mmr::PROFILE_DIGEST_HEX;
 use arkhe_wormgraph::{
     anchor::{

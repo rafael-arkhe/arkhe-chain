@@ -1550,4 +1550,118 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeTruthy();
     expect(el.querySelector('[data-testid="c2pa-manifest-json-B"]')).toBeTruthy();
   });
+
+  it('routes sequential single-file drops to Target A then Target B, rejects files above 25 MB, and preserves MIME type on download', async () => {
+    await TestBed.configureTestingModule({
+      imports: [App],
+    }).compileComponents();
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/c2pa/inspect') {
+        return new Response(
+          JSON.stringify({
+            available: true,
+            verifier: 'encypher-c2pa',
+            installedVersion: '1.0.0',
+            status: {integrity: 'missing_manifest', signature: 'missing_manifest', hard_binding: 'missing_manifest', trust: 'missing_manifest'},
+            manifestDetail: null,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        );
+      }
+      return new Response('{}', {status: 200});
+    });
+
+    const originalAudioContext = (window as unknown as {AudioContext?: unknown}).AudioContext;
+    const decodeAudioData = vi.fn(async () => {
+      const samples = new Float32Array(4800).fill(0.5);
+      return {
+        sampleRate: 48000,
+        duration: 4.0,
+        length: samples.length,
+        numberOfChannels: 2,
+        getChannelData: () => samples,
+      } as unknown as AudioBuffer;
+    });
+    (window as unknown as {AudioContext?: unknown}).AudioContext = function MockAudioContext() {
+      return {state: 'running', decodeAudioData};
+    };
+
+    try {
+      const fixture = TestBed.createComponent(App);
+      const app = fixture.componentInstance;
+      fixture.detectChanges();
+      await vi.waitFor(() => {
+        expect(app.isVerifying()).toBe(false);
+      });
+
+      // 1) First single-file drop loads Target A and advances intake routing to Target B
+      const mp3Bytes = new Uint8Array(128).fill(0xaa);
+      const mp3File = {
+        name: 'faixa_original.mp3',
+        type: 'audio/mpeg',
+        size: mp3Bytes.byteLength,
+        arrayBuffer: async () => mp3Bytes.buffer.slice(0),
+      } as unknown as File;
+
+      await app.handleIntakeFiles([mp3File]);
+      expect(app.audioAName()).toBe('faixa_original.mp3');
+      expect(app.audioAIsLocalUpload()).toBe(true);
+      expect(app.intakeAudioTarget()).toBe('B');
+
+      // 2) Second single-file drop loads Target B without overwriting Target A
+      const m4aBytes = new Uint8Array(128).fill(0xbb);
+      const m4aFile = {
+        name: 'faixa_comparada.m4a',
+        type: 'audio/mp4',
+        size: m4aBytes.byteLength,
+        arrayBuffer: async () => m4aBytes.buffer.slice(0),
+      } as unknown as File;
+
+      await app.handleIntakeFiles([m4aFile]);
+      expect(app.audioAName()).toBe('faixa_original.mp3');
+      expect(app.audioBName()).toBe('faixa_comparada.m4a');
+      expect(app.audioBIsLocalUpload()).toBe(true);
+
+      // 3) Oversized (> 25 MB) file is rejected client-side before reading bytes, decoding, or calling /api/c2pa/inspect
+      fetchSpy.mockClear();
+      decodeAudioData.mockClear();
+      const readSpy = vi.fn(async () => new ArrayBuffer(8));
+      const hugeFlac = {
+        name: 'enorme_30mb.flac',
+        type: 'audio/flac',
+        size: 30 * 1024 * 1024,
+        arrayBuffer: readSpy,
+      } as unknown as File;
+
+      await app.loadLocalAudioFile('A', hugeFlac);
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(decodeAudioData).not.toHaveBeenCalled();
+      expect(fetchSpy.mock.calls.filter(([u]) => String(u) === '/api/c2pa/inspect')).toHaveLength(0);
+      expect(app.dropzoneError()).toContain('25 MB');
+      expect(app.audioAName()).toBe('faixa_original.mp3');
+
+      // 4) Format-preserving download preserves MIME type and original filename
+      const createdBlobs: Blob[] = [];
+      vi.spyOn(URL, 'createObjectURL').mockImplementation(obj => {
+        createdBlobs.push(obj as Blob);
+        return 'blob:preserved-audio';
+      });
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+      let downloadedName = '';
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+        downloadedName = this.download;
+      });
+
+      app.downloadAudio('A');
+      expect(createdBlobs[0].type).toBe('audio/mpeg');
+      expect(downloadedName).toBe('faixa_original.mp3');
+
+      app.downloadAudio('B');
+      expect(createdBlobs[1].type).toBe('audio/mp4');
+      expect(downloadedName).toBe('faixa_comparada.m4a');
+    } finally {
+      (window as unknown as {AudioContext?: unknown}).AudioContext = originalAudioContext;
+    }
+  });
 });

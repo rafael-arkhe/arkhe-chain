@@ -26,7 +26,7 @@ pub use meter_worker::{
 };
 pub use supervisor::{ShutdownReport, WorkerSupervisor};
 
-use arkhe_core::evidence::{EvidenceCommitter, EvidenceEnvelope};
+use arkhe_core::evidence::EvidenceCommitter;
 use arkhe_core::Digest32;
 use arkhe_flow::{
     verify, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust, Verdict, VerifyInput,
@@ -170,48 +170,215 @@ pub struct PqcProofEnvelope {
     pub mmr_root_hex: Option<String>,
 }
 
-/// Verifica um [`PqcProofEnvelope`] em modo fail-closed usando `arkhe-verify-core`
-/// (`ML-DSA-65` sobre `fips204 =0.4.6`, `AKG-MMR-v2` e `AKG-CBOR-v1`).
-pub fn verify_pqc_envelope(envelope: &PqcProofEnvelope) -> Result<Digest32, String> {
-    let pk = hex::decode(&envelope.public_key_hex)
-        .map_err(|_| "chave pública ML-DSA-65 em hexadecimal inválido".to_string())?;
-    let sig = hex::decode(&envelope.signature_hex)
-        .map_err(|_| "assinatura ML-DSA-65 em hexadecimal inválido".to_string())?;
-    let msg = if let Some(msg_hex) = &envelope.message_hex {
-        hex::decode(msg_hex).map_err(|_| "mensagem em hexadecimal inválido".to_string())?
-    } else if let Some(payload) = &envelope.payload_json {
-        encode_canonical_cbor(payload)
-            .map_err(|e| format!("falha na serialização canônica AKG-CBOR-v1: {e}"))?
-    } else {
-        return Err("envelope PQC exige message_hex ou payload_json".to_string());
-    };
+/// Contexto de confiança, recibo e checkpoint obrigatório para validar um
+/// [`PqcProofEnvelope`] em modo fail-closed.
+#[derive(Debug, Clone, Copy)]
+pub struct PqcVerificationContext<'a> {
+    pub trust: &'a Trust,
+    pub receipt: &'a Receipt,
+    pub anchor_checkpoint: Option<&'a AnchorCheckpoint>,
+    pub locale: arkhe_l10n::Locale,
+}
 
-    verify_ml_dsa_65_with_context_bytes(&msg, &sig, &pk, envelope.context_ascii.as_bytes())
-        .map_err(|e| format!("falha na verificação ML-DSA-65 via arkhe-verify-core: {e}"))?;
-
-    if let Some(proof) = &envelope.mmr_proof {
-        let leaf_hex = envelope
-            .mmr_leaf_hex
-            .as_deref()
-            .ok_or_else(|| "prova AKG-MMR-v2 exige mmr_leaf_hex".to_string())?;
-        let root_hex = envelope
-            .mmr_root_hex
-            .as_deref()
-            .ok_or_else(|| "prova AKG-MMR-v2 exige mmr_root_hex".to_string())?;
-        let leaf: [u8; 32] = hex::decode(leaf_hex)
-            .map_err(|_| "mmr_leaf_hex inválido".to_string())?
-            .try_into()
-            .map_err(|_| "mmr_leaf_hex deve ter 32 bytes".to_string())?;
-        let root: [u8; 32] = hex::decode(root_hex)
-            .map_err(|_| "mmr_root_hex inválido".to_string())?
-            .try_into()
-            .map_err(|_| "mmr_root_hex deve ter 32 bytes".to_string())?;
-        if !verify_akg_mmr_v2_proof(&leaf, proof, &root) {
-            return Err("prova de inclusão AKG-MMR-v2 rejeitada".to_string());
+impl<'a> PqcVerificationContext<'a> {
+    pub fn new(
+        trust: &'a Trust,
+        receipt: &'a Receipt,
+        anchor_checkpoint: Option<&'a AnchorCheckpoint>,
+    ) -> Self {
+        Self {
+            trust,
+            receipt,
+            anchor_checkpoint,
+            locale: arkhe_l10n::Locale::PtBr,
         }
     }
 
-    Ok(Digest32::blake3(b"AKG:PROVENANCE:MCP:v1\0", &msg))
+    #[must_use]
+    pub fn with_locale(mut self, locale: arkhe_l10n::Locale) -> Self {
+        self.locale = locale;
+        self
+    }
+}
+
+/// Serializa um [`Receipt`] em `AKG-CBOR-v1` canônico.
+pub fn canonical_receipt_cbor(receipt: &Receipt) -> Result<Vec<u8>, String> {
+    let value = serde_json::to_value(receipt)
+        .map_err(|e| format!("falha ao converter recibo em JSON canônico: {e}"))?;
+    encode_canonical_cbor(&value)
+        .map_err(|e| format!("falha na serialização canônica AKG-CBOR-v1 do recibo: {e}"))
+}
+
+/// Calcula o digest canônico `Digest32` de um [`Receipt`] sobre sua codificação `AKG-CBOR-v1`.
+pub fn canonical_receipt_digest(receipt: &Receipt) -> Result<Digest32, String> {
+    let cbor = canonical_receipt_cbor(receipt)?;
+    Ok(Digest32::blake3(b"AKG:PROVENANCE:MCP:v1\0", &cbor))
+}
+
+fn recomputed_receipt_id_bytes(receipt: &Receipt) -> [u8; 32] {
+    let mut preimage = arkhe_flow::DOMAIN.to_vec();
+    preimage.extend_from_slice(arkhe_flow::canonical(&receipt.body).as_bytes());
+    Sha256::digest(&preimage).into()
+}
+
+fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    hex::decode(hex_str).ok()?.try_into().ok()
+}
+
+fn trusted_checkpoint_root(checkpoint: &AnchorCheckpoint, total_leaves: u64) -> Option<[u8; 32]> {
+    if checkpoint.schema != arkhe_flow::ANCHOR_CHECKPOINT_SCHEMA {
+        return None;
+    }
+    if checkpoint.tree_size == 0 || checkpoint.tree_size != total_leaves {
+        return None;
+    }
+    if let Some(sc) = &checkpoint.solana_checkpoint {
+        let solana_root = decode_hex_32(&sc.root_hex)?;
+        if !checkpoint.root_sha256.is_empty()
+            && !sc.root_hex.eq_ignore_ascii_case(&checkpoint.root_sha256)
+        {
+            return None;
+        }
+        Some(solana_root)
+    } else {
+        decode_hex_32(&checkpoint.root_sha256)
+    }
+}
+
+/// Verifica um [`PqcProofEnvelope`] em modo fail-closed usando `arkhe-verify-core`
+/// (`ML-DSA-65` sobre `fips204 =0.4.6`, `AKG-MMR-v2` e `AKG-CBOR-v1`),
+/// vinculado ao contexto de confiança, recibo e checkpoint.
+pub fn verify_pqc_envelope(
+    envelope: &PqcProofEnvelope,
+    ctx: &PqcVerificationContext<'_>,
+) -> Result<Digest32, String> {
+    if ctx.trust.schema != arkhe_flow::TRUST_SCHEMA {
+        return Err(
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_TRUST_SCHEMA_INVALID").to_string(),
+        );
+    }
+
+    let pk = hex::decode(&envelope.public_key_hex).map_err(|_| {
+        arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_INVALID_PUBLIC_KEY").to_string()
+    })?;
+
+    let key_authorized = ctx.trust.keys.values().any(|trusted_hex| {
+        hex::decode(trusted_hex)
+            .map(|trusted_bytes| !trusted_bytes.is_empty() && trusted_bytes == pk)
+            .unwrap_or(false)
+    });
+    if !key_authorized {
+        return Err(
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_UNTRUSTED_PUBLIC_KEY").to_string(),
+        );
+    }
+
+    let sig = hex::decode(&envelope.signature_hex).map_err(|_| {
+        arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_INVALID_SIGNATURE").to_string()
+    })?;
+
+    let msg = match (&envelope.message_hex, &envelope.payload_json) {
+        (Some(msg_hex), Some(payload)) => {
+            let decoded_msg = hex::decode(msg_hex).map_err(|_| {
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_INVALID_MESSAGE").to_string()
+            })?;
+            let encoded_payload = encode_canonical_cbor(payload).map_err(|e| {
+                arkhe_l10n::t_fmt_for(
+                    ctx.locale,
+                    "verify.note.PQC_CBOR_ERROR",
+                    &[("error", &e.to_string())],
+                )
+            })?;
+            if decoded_msg != encoded_payload {
+                return Err(
+                    arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_PAYLOAD_MISMATCH").to_string(),
+                );
+            }
+            decoded_msg
+        }
+        (Some(msg_hex), None) => hex::decode(msg_hex).map_err(|_| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_INVALID_MESSAGE").to_string()
+        })?,
+        (None, Some(payload)) => encode_canonical_cbor(payload).map_err(|e| {
+            arkhe_l10n::t_fmt_for(
+                ctx.locale,
+                "verify.note.PQC_CBOR_ERROR",
+                &[("error", &e.to_string())],
+            )
+        })?,
+        (None, None) => {
+            return Err(
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MESSAGE_REQUIRED").to_string(),
+            );
+        }
+    };
+
+    let receipt_cbor = canonical_receipt_cbor(ctx.receipt).map_err(|e| {
+        arkhe_l10n::t_fmt_for(ctx.locale, "verify.note.PQC_CBOR_ERROR", &[("error", &e)])
+    })?;
+    let receipt_cbor_digest = Digest32::blake3(b"AKG:PROVENANCE:MCP:v1\0", &receipt_cbor);
+    let receipt_id_bytes = recomputed_receipt_id_bytes(ctx.receipt);
+    let receipt_id_matches = ctx
+        .receipt
+        .id
+        .eq_ignore_ascii_case(&hex::encode(receipt_id_bytes));
+
+    let bound_digest: [u8; 32] = if msg == receipt_cbor || msg.as_slice() == receipt_cbor_digest.0 {
+        receipt_cbor_digest.0
+    } else if receipt_id_matches && msg.as_slice() == receipt_id_bytes {
+        receipt_id_bytes
+    } else {
+        return Err(arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_PAYLOAD_MISMATCH").to_string());
+    };
+
+    verify_ml_dsa_65_with_context_bytes(&msg, &sig, &pk, envelope.context_ascii.as_bytes())
+        .map_err(|e| {
+            arkhe_l10n::t_fmt_for(
+                ctx.locale,
+                "verify.note.PQC_SIGNATURE_VERIFICATION_FAILED",
+                &[("error", &e.to_string())],
+            )
+        })?;
+
+    if let Some(proof) = &envelope.mmr_proof {
+        let checkpoint = ctx.anchor_checkpoint.ok_or_else(|| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_CHECKPOINT_REQUIRED").to_string()
+        })?;
+        let trusted_root =
+            trusted_checkpoint_root(checkpoint, proof.total_leaves).ok_or_else(|| {
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_CHECKPOINT_INVALID").to_string()
+            })?;
+
+        let leaf_hex = envelope.mmr_leaf_hex.as_deref().ok_or_else(|| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_LEAF_REQUIRED").to_string()
+        })?;
+        let root_hex = envelope.mmr_root_hex.as_deref().ok_or_else(|| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_ROOT_REQUIRED").to_string()
+        })?;
+        let leaf = decode_hex_32(leaf_hex).ok_or_else(|| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_LEAF_INVALID").to_string()
+        })?;
+        if leaf != bound_digest {
+            return Err(
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_LEAF_MISMATCH").to_string(),
+            );
+        }
+        let root = decode_hex_32(root_hex).ok_or_else(|| {
+            arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_ROOT_INVALID").to_string()
+        })?;
+        if root != trusted_root {
+            return Err(
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_ROOT_MISMATCH").to_string(),
+            );
+        }
+        if !verify_akg_mmr_v2_proof(&leaf, proof, &root) {
+            return Err(
+                arkhe_l10n::t_for(ctx.locale, "verify.note.PQC_MMR_PROOF_REJECTED").to_string(),
+            );
+        }
+    }
+
+    Ok(Digest32(bound_digest))
 }
 
 #[derive(Clone, Default)]
@@ -649,11 +816,17 @@ pub fn judge_with_rosters_localized(
         }
     }
 
+    let mut trust_authorized = true;
+    let mut tenant_suite_policy: Option<(&str, SuitePolicy)> = None;
+
     if let Some(tenant_rosters) = rosters {
         let resolved_tenant = request.tenant.as_deref().or(receipt_tenant);
         match resolved_tenant {
-            Some(t) if tenant_rosters.contains_trust(t, &request.trust) => {}
+            Some(t) if tenant_rosters.contains_trust(t, &request.trust) => {
+                tenant_suite_policy = Some((t, tenant_rosters.suite_policy_for(t)));
+            }
             Some(t) => {
+                trust_authorized = false;
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict.notes.push(arkhe_l10n::t_fmt_for(
@@ -661,8 +834,10 @@ pub fn judge_with_rosters_localized(
                     "verify.note.TRUST_NOT_REGISTERED",
                     &[("tenant", t)],
                 ));
+                tenant_suite_policy = Some((t, tenant_rosters.suite_policy_for(t)));
             }
             None => {
+                trust_authorized = false;
                 verdict.components.insert("signer".into(), "FAIL".into());
                 verdict.overall = "FAIL".into();
                 verdict
@@ -673,19 +848,47 @@ pub fn judge_with_rosters_localized(
     }
 
     if let Some(pqc_env) = &request.pqc_envelope {
-        match verify_pqc_envelope(pqc_env) {
-            Ok(_) => {
-                verdict
-                    .components
-                    .insert("pqc_mldsa65".into(), "PASS".into());
+        if !trust_authorized {
+            verdict
+                .components
+                .insert("pqc_mldsa65".into(), "FAIL".into());
+            verdict.overall = "FAIL".into();
+            verdict.notes.push(
+                arkhe_l10n::t_for(locale, "verify.note.PQC_UNTRUSTED_PUBLIC_KEY").to_string(),
+            );
+        } else {
+            let pqc_ctx = PqcVerificationContext::new(
+                &request.trust,
+                &request.receipt,
+                request.anchor_checkpoint.as_ref(),
+            )
+            .with_locale(locale);
+            match verify_pqc_envelope(pqc_env, &pqc_ctx) {
+                Ok(_) => {
+                    verdict
+                        .components
+                        .insert("pqc_mldsa65".into(), "PASS".into());
+                }
+                Err(reason) => {
+                    verdict
+                        .components
+                        .insert("pqc_mldsa65".into(), "FAIL".into());
+                    verdict.overall = "FAIL".into();
+                    verdict.notes.push(reason);
+                }
             }
-            Err(reason) => {
-                verdict
-                    .components
-                    .insert("pqc_mldsa65".into(), "FAIL".into());
-                verdict.overall = "FAIL".into();
-                verdict.notes.push(reason);
-            }
+        }
+    } else if let Some((tenant, policy)) = tenant_suite_policy {
+        if !policy.allows(SuiteId::Ed25519) {
+            verdict
+                .components
+                .insert("pqc_mldsa65".into(), "FAIL".into());
+            verdict.overall = "FAIL".into();
+            verdict.notes.push(arkhe_l10n::t_fmt_for(
+                locale,
+                "verify.note.PQC_REQUIRED_FOR_TENANT",
+                &[("tenant", tenant)],
+            ));
         }
     }
 
@@ -1459,23 +1662,25 @@ async fn verify_http(
         b"AKG:PROVENANCE:SUBJECT:v1\0",
         verdict.receipt_id.as_bytes(),
     );
-    let record_hash = Digest32::blake3(
-        b"AKG:PROVENANCE:VERDICT:v1\0",
-        format!("{}:{}:{}", verdict.receipt_id, verdict.overall, digest).as_bytes(),
-    );
-    let evidence_envelope = EvidenceEnvelope {
-        record_hash,
-        kind: verdict.kind.clone(),
-        subject: subject_digest,
+    let evidence_envelope = WormGraph::build_canonical_envelope(
+        verdict.kind.clone(),
+        subject_digest,
         payload_digest,
-        policy_digest: None,
-        causal_parents: Vec::new(),
+        None,
+        Vec::new(),
+    );
+    let wormgraph_recorded = match state.wormgraph.append_verified(evidence_envelope).await {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(
+                receipt_id = %verdict.receipt_id,
+                kind = %verdict.kind,
+                error = %err,
+                "wormgraph append_verified failed during /v1/verify"
+            );
+            false
+        }
     };
-    let wormgraph_recorded = state
-        .wormgraph
-        .append_verified(evidence_envelope)
-        .await
-        .is_ok();
     verdict.persistence = match &state.pool {
         None => {
             if wormgraph_recorded {
@@ -2150,7 +2355,7 @@ mod tests {
         let rosters = TenantRosters {
             schema: TENANT_ROSTERS_SCHEMA.into(),
             tenants,
-            ed25519_legacy_tenants: BTreeSet::new(),
+            ed25519_legacy_tenants: BTreeSet::from(["tenant-a".to_string()]),
         };
 
         let subj = sha256_hex(b"doc-a");
