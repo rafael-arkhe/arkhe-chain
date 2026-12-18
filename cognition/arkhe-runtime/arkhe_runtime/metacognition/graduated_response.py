@@ -566,14 +566,53 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 "authority_token_invalid: capability_scope must be non-empty."
             )
-        if not isinstance(self.signature_hex, str) or not self.signature_hex.strip():
-            raise AuthorityTokenError("authority_token_invalid: signature_hex must be non-empty.")
-        if (
-            isinstance(self.epoch_id, bool)
-            or not isinstance(self.epoch_id, int)
-            or self.epoch_id < 0
-        ):
+        if self.capability_scope.strip() == "*":
+            raise AuthorityTokenError(
+                "authority_token_invalid: wildcard capability_scope '*' is forbidden."
+            )
+        if not _is_strict_non_neg_int(self.epoch_id):
             raise AuthorityTokenError("authority_token_invalid: epoch_id must be non-negative int.")
+        if not _is_strict_non_neg_int(expected_epoch_id):
+            raise AuthorityTokenError(
+                "authority_token_invalid: expected_epoch_id must be provided as non-negative int."
+            )
+        if self.epoch_id != expected_epoch_id:
+            raise AuthorityTokenError(
+                f"authority_token_epoch_mismatch: expected={expected_epoch_id}, got={self.epoch_id}."
+            )
+        if not isinstance(key_registry, AuthorityKeyRegistry) or not key_registry.trusted_pubkeys:
+            raise AuthorityTokenError(
+                "authority_token_invalid: trusted AuthorityKeyRegistry is required."
+            )
+        if not isinstance(self.issuer_pubkey_hex, str) or not _is_hex_len(
+            self.issuer_pubkey_hex.strip().lower(), 64
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid: issuer_pubkey_hex must be 64-char hex Ed25519 public key."
+            )
+        issuer_pubkey = self.issuer_pubkey_hex.strip().lower()
+        if key_registry.is_revoked(issuer_pubkey):
+            raise AuthorityTokenError(
+                f"authority_token_issuer_revoked: issuer key '{issuer_pubkey}' is revoked."
+            )
+        if not key_registry.is_trusted(issuer_pubkey):
+            raise AuthorityTokenError(
+                f"authority_token_issuer_untrusted: issuer key '{issuer_pubkey}' is not trusted."
+            )
+        if not isinstance(self.signature_hex, str) or not _is_hex_len(
+            self.signature_hex.strip().lower(), 128
+        ):
+            raise AuthorityTokenError(
+                "authority_token_invalid_signature: signature_hex must be 128-char hex Ed25519 signature."
+            )
+        sig_hex = self.signature_hex.strip().lower()
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(issuer_pubkey))
+            pub.verify(bytes.fromhex(sig_hex), self.signing_bytes())
+        except (InvalidSignature, ValueError) as exc:
+            raise AuthorityTokenError(
+                f"authority_token_invalid_signature: Ed25519 verification failed for token '{self.token_id}'."
+            ) from exc
         if revoked_token_ids is not None and self.token_id in revoked_token_ids:
             raise AuthorityTokenError(
                 f"authority_token_revoked: token '{self.token_id}' is revoked."
@@ -582,15 +621,16 @@ class AuthorityToken:
             raise AuthorityTokenError(
                 f"authority_token_expired: token '{self.token_id}' has expired."
             )
-        if (
-            required_scope is not None
-            and self.capability_scope != required_scope
-            and self.capability_scope != "*"
-        ):
-            raise AuthorityTokenError(
-                f"authority_token_scope_mismatch: required='{required_scope}', "
-                f"got='{self.capability_scope}'."
-            )
+        if required_scope is not None:
+            if not isinstance(required_scope, str) or not required_scope.strip():
+                raise AuthorityTokenError(
+                    "authority_token_invalid: required_scope must be non-empty string."
+                )
+            if self.capability_scope != required_scope:
+                raise AuthorityTokenError(
+                    f"authority_token_scope_mismatch: required='{required_scope}', "
+                    f"got='{self.capability_scope}'."
+                )
         if current_stage is not None:
             stage = _coerce_stage(current_stage)
             ceiling = _coerce_stage(self.stage_ceiling)
@@ -599,7 +639,6 @@ class AuthorityToken:
                     f"authority_token_stage_ceiling_exceeded: stage={stage.name}({int(stage)}), "
                     f"ceiling={ceiling.name}({int(ceiling)})."
                 )
-        _ = (key_registry, expected_epoch_id, InvalidSignature)
 
 
 class ProvisionalPermissionState(str, Enum):
@@ -640,7 +679,9 @@ class ProvisionalPermissionToken:
     def is_actuation_allowed(self, now_unix_secs: float | None = None) -> bool:
         if self.state is not ProvisionalPermissionState.APPROVED:
             return False
-        if not isinstance(self.ditl_approval_hash, str) or not self.ditl_approval_hash.strip():
+        if not isinstance(self.ditl_approval_hash, str) or not _is_hex_len(
+            self.ditl_approval_hash.strip().lower(), 64
+        ):
             return False
         return not self.is_expired(now_unix_secs=now_unix_secs)
 
@@ -652,17 +693,66 @@ class ProvisionalPermissionToken:
         expected_epoch_id: int | None = None,
         replay_registry: DitlReplayRegistry | None = None,
         now_unix_secs: float | None = None,
-    ) -> None:
-        _ = (key_registry, expected_epoch_id, replay_registry)
+    ) -> str:
         if self.state is ProvisionalPermissionState.REJECTED:
             raise ValueError("provisional_token_rejected: cannot approve a rejected token.")
+        if self.state is ProvisionalPermissionState.APPROVED:
+            raise ValueError("provisional_token_already_approved: token already approved.")
         if self.is_expired(now_unix_secs=now_unix_secs):
             self.state = ProvisionalPermissionState.EXPIRED
             raise ValueError("provisional_token_expired: DITL approval arrived after TTL expiry.")
-        if not isinstance(ditl_approval_hash, str) or not ditl_approval_hash.strip():
-            raise ValueError("invalid_ditl_approval_hash: non-empty approval hash required.")
-        self.ditl_approval_hash = ditl_approval_hash.strip()
+        if not isinstance(key_registry, AuthorityKeyRegistry) or not key_registry.trusted_pubkeys:
+            raise ValueError(
+                "invalid_ditl_approval: trusted AuthorityKeyRegistry is required for DITL approval."
+            )
+        if not _is_strict_non_neg_int(expected_epoch_id):
+            raise ValueError(
+                "invalid_ditl_approval: expected_epoch_id must be provided as non-negative int."
+            )
+        if not isinstance(replay_registry, DitlReplayRegistry):
+            raise ValueError(
+                "invalid_ditl_approval: DitlReplayRegistry is required to prevent replay."
+            )
+
+        envelope = DitlApprovalEnvelope.parse(ditl_approval_hash)
+        if key_registry.is_revoked(envelope.approver_pubkey_hex):
+            raise ValueError(
+                f"ditl_approver_revoked: approver key '{envelope.approver_pubkey_hex}' is revoked."
+            )
+        if not key_registry.is_trusted(envelope.approver_pubkey_hex):
+            raise ValueError(
+                f"ditl_approver_untrusted: approver key '{envelope.approver_pubkey_hex}' is not trusted."
+            )
+        if envelope.is_expired(now_unix_secs=now_unix_secs):
+            raise ValueError("ditl_approval_expired: signed DITL envelope has expired.")
+        if envelope.token_id != self.token_id:
+            raise ValueError(
+                f"ditl_token_id_mismatch: expected='{self.token_id}', got='{envelope.token_id}'."
+            )
+        if envelope.operation_id != self.operation_id:
+            raise ValueError(
+                f"ditl_operation_id_mismatch: expected='{self.operation_id}', "
+                f"got='{envelope.operation_id}'."
+            )
+        if envelope.epoch_id != expected_epoch_id or int(self.epoch_id) != expected_epoch_id:
+            raise ValueError(
+                f"ditl_epoch_mismatch: expected={expected_epoch_id}, "
+                f"token_epoch={self.epoch_id}, envelope_epoch={envelope.epoch_id}."
+            )
+
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(envelope.approver_pubkey_hex))
+            pub.verify(bytes.fromhex(envelope.signature_hex), envelope.signing_bytes())
+        except (InvalidSignature, ValueError) as exc:
+            raise ValueError(
+                "ditl_invalid_signature: Ed25519 verification failed for DITL approval envelope."
+            ) from exc
+
+        replay_registry.consume(envelope.replay_key())
+        approval_digest = envelope.approval_hash()
+        self.ditl_approval_hash = approval_digest
         self.state = ProvisionalPermissionState.APPROVED
+        return approval_digest
 
     def to_dict(self) -> dict[str, Any]:
         return {
