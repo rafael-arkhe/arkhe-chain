@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATASET = ROOT / "cognition/benchmarks/v1/suite.jsonl"
-DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v1/baseline.json"
+DEFAULT_DATASET = ROOT / "cognition/benchmarks/v2/suite.jsonl"
+DEFAULT_BASELINE = ROOT / "cognition/benchmarks/v2/baseline.json"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -74,6 +74,9 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
         )
 
     seen_ids = set()
+    for forbidden_token in ("IIT Φ", "phenomenal consciousness", "moral status"):
+        if forbidden_token.lower() in run_a.lower():
+            errors.append(f"prohibited claim token found in benchmark output: {forbidden_token!r}")
     for case in cases:
         cid = case.get("case_id", "")
         if not cid or cid in seen_ids:

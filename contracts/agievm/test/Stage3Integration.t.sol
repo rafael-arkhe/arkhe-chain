@@ -297,7 +297,7 @@ contract Stage3IntegrationTest {
     function test_m1_veto_circuit_breaker_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setCircuitBreaker(true);
+        safetyPlane.tripCircuitBreaker();
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_CIRCUIT_BREAKER
         );
@@ -307,20 +307,18 @@ contract Stage3IntegrationTest {
     function test_m1_veto_paused_model_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setModelPaused(MODEL_ID, true);
+        safetyPlane.pauseModel(MODEL_ID);
         _assertVetoBlocksM1(
             PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
         );
     }
 
-    /// 2.3 Ordem M1: proposta vetada por guardião bloqueia antes do verificador e de chat().
+    /// 2.3 Ordem M1: proposta em HOLD por guardião bloqueia antes do verificador e de chat().
     function test_m1_veto_proposal_blocks_before_verifier_and_chat() public {
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes memory sig = _signEcdsa(EOA_PK, digest);
-        safetyPlane.setProposalVeto(PROPOSAL_HASH, true);
-        _assertVetoBlocksM1(
-            PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.REJECTED_SAFETY_PLANE
-        );
+        safetyPlane.placeProposalHold(PROPOSAL_HASH, ReasonCodes.SAFETY_HOLD);
+        _assertVetoBlocksM1(PROPOSAL_HASH, MODEL_ID, 1, sig, abi.encodePacked(eoaSigner), ReasonCodes.SAFETY_HOLD);
     }
 
     /// 2.4 Ordem M1: modelo fora da allowlist bloqueia antes do verificador e de chat().
@@ -386,6 +384,85 @@ contract Stage3IntegrationTest {
         ActionGate.GateResult memory ok2 =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 2, PROMPT, sig2, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
         assert(ok2.approved);
+    }
+
+    /// 2.6c Rejeições não autenticadas (assinatura inválida, esquema não suportado e nonce repetido)
+    ///      não consomem orçamento de rate-limit nem bloqueiam chamada legítima subsequente.
+    function test_unauthenticated_rejections_do_not_consume_rate_limit_budget() public {
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+        safetyPlane.setModelWindowBudget(MODEL_ID, 1);
+        uint256 windowId = block.timestamp / safetyPlane.windowDuration();
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 1. Assinatura inválida (assinada por chave diferente do signatário declarado) não consome orçamento.
+        bytes32 digest1 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        bytes memory wrongSig = _signEcdsa(WALLET_OWNER_PK, digest1);
+        ActionGate.GateResult memory badSigRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, wrongSig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!badSigRes.approved);
+        assert(badSigRes.reasonCode == ReasonCodes.REJECTED_INVALID_SIGNATURE);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 2. Esquema não suportado não consome orçamento.
+        ActionGate.GateResult memory badSchemeRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", pubkey, keccak256("UNSUPPORTED_SIG_SCHEME")
+        );
+        assert(!badSchemeRes.approved);
+        assert(badSchemeRes.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 0);
+
+        // 3. Chamada legítima subsequente com orçamento 1 deve ser aprovada e consumir exatamente 1 unidade.
+        bytes memory validSig1 = _signEcdsa(EOA_PK, digest1);
+        ActionGate.GateResult memory ok1 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, validSig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok1.approved);
+        assert(ok1.reasonCode == ReasonCodes.APPROVED);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 1);
+
+        // 4. Amplia orçamento para 2 e valida que nonce repetido rejeita sem consumir a segunda unidade.
+        safetyPlane.setModelWindowBudget(MODEL_ID, 2);
+        ActionGate.GateResult memory replayRes = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, validSig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(!replayRes.approved);
+        assert(replayRes.reasonCode == ReasonCodes.REJECTED_REPLAY_NONCE);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 1);
+
+        // 5. Segunda chamada legítima (nonce 2) ainda dispõe da segunda unidade de orçamento.
+        bytes32 digest2 = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        ActionGate.GateResult memory ok2 = gate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 2, PROMPT, _signEcdsa(EOA_PK, digest2), pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assert(ok2.approved);
+        assert(ok2.reasonCode == ReasonCodes.APPROVED);
+        assert(safetyPlane.windowActionCount(MODEL_ID, windowId) == 2);
+    }
+
+    /// 2.6d Chamada direta a consumeActionBudget reverte com Unauthorized se authorizedGate for zero ou remetente terceiro.
+    function test_direct_consume_budget_reverts_when_authorized_gate_unset_or_foreign() public {
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(eoaSigner)));
+
+        // Caso A: SafetyPlane recém-implantado com authorizedGate == address(0) falha fechado.
+        SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
+        freshPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        freshPlane.setModelAllowed(MODEL_ID, true);
+        freshPlane.setWindowConfig(3600, 1);
+
+        vm.expectRevert(SafetyPlane.ZeroAddress.selector);
+        freshPlane.setAuthorizedGate(address(0));
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        freshPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
+
+        // Caso B: SafetyPlane com authorizedGate configurado rejeita remetente terceiro e admin.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
+
+        vm.prank(address(0xBEEF));
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.consumeActionBudget(PROPOSAL_HASH, MODEL_ID, signerKey);
     }
 
     /// 2.7 Ordem M1: política Aegis revogada bloqueia antes do verificador e de chat().
@@ -471,13 +548,13 @@ contract Stage3IntegrationTest {
         assert(!stubVeto.active && stubVeto.vetoHash == bytes32(0));
     }
 
-    /// 4. Roteador rejeita esquemas não suportados (ED25519 e desconhecidos) sem invocar chat().
+    /// 4. Roteador rejeita esquemas não suportados (ex.: FN-DSA adiado) sem invocar chat().
     function test_router_rejects_unsupported_schemes() public {
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
-        ActionGate.GateResult memory res = gate.executeAction(
-            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", ReasonCodes.SCHEME_ED25519
-        );
+        bytes32 unsupportedScheme = keccak256("SCHEME_FN_DSA_DEFERRED");
+        ActionGate.GateResult memory res =
+            gate.executeAction(PROPOSAL_HASH, MODEL_ID, 1, PROMPT, hex"deadbeef", hex"1234", unsupportedScheme);
 
         assert(!res.approved);
         assert(res.reasonCode == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME);
@@ -622,13 +699,13 @@ contract Stage3IntegrationTest {
         safetyPlane.setHeartbeatConfig(true, 60);
         // Sem heartbeat -> normalmente REJECTED_INDETERMINATE.
         safetyPlane.setModelAllowed(MODEL_ID, false);
-        safetyPlane.setModelPaused(MODEL_ID, true);
+        safetyPlane.pauseModel(MODEL_ID);
         (bool allowedStale, bytes32 reasonStale) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedStale);
         assert(reasonStale == ReasonCodes.REJECTED_INDETERMINATE);
 
         // Circuit breaker tem prioridade sobre heartbeat vencido.
-        safetyPlane.setCircuitBreaker(true);
+        safetyPlane.tripCircuitBreaker();
         (bool allowedCb, bytes32 reasonCb) = safetyPlane.isActionAllowed(PROPOSAL_HASH, MODEL_ID);
         assert(!allowedCb);
         assert(reasonCb == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
@@ -637,7 +714,7 @@ contract Stage3IntegrationTest {
         safetyPlane.setSignatureVerifier(ecdsaVerifier);
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
         bytes memory vetoSig = _signEcdsa(EOA_PK, vetoDigest);
-        safetyPlane.setGuardian(eoaSigner, true);
+        safetyPlane.configureWardenTriumvirate(eoaSigner, address(0x2002), address(0x2003));
         safetyPlane.recordSignedSafetyVeto(
             PROPOSAL_HASH,
             ReasonCodes.SAFETY_VETO,
@@ -672,7 +749,6 @@ contract Stage3IntegrationTest {
         assert(okValid);
         assert(okReason == ReasonCodes.APPROVED);
 
-        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
         vm.recordLogs();
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_HASH, MODEL_ID, 42, PROMPT, sig, ed25519Pubkey, ReasonCodes.SCHEME_ED25519);

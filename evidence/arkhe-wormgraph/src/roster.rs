@@ -649,35 +649,26 @@ mod kani_proofs {
     use super::*;
 
     fn concrete_roster() -> GovernanceRoster {
-        // concrete signing; see identity.rs kani_proofs for the pattern
-        let k1 = SigningKey::from_bytes(&[1u8; 32]);
-        let k2 = SigningKey::from_bytes(&[2u8; 32]);
         let entries = vec![
             RosterEntry {
-                verifier_public_key: k1.verifying_key().to_bytes(),
+                verifier_public_key: [1u8; 32],
                 role: VerifierRole::Operator,
                 valid_from: 100,
                 valid_until: None,
             },
             RosterEntry {
-                verifier_public_key: k2.verifying_key().to_bytes(),
+                verifier_public_key: [2u8; 32],
                 role: VerifierRole::Auditor,
                 valid_from: 200,
                 valid_until: Some(300),
             },
         ];
-        let mut draft = GovernanceRoster {
+        GovernanceRoster {
             version: 1,
             quorum_threshold: 2,
-            entries: entries.clone(),
+            entries,
             approvals: vec![],
-        };
-        let bytes = draft.canonical_bytes();
-        draft.approvals = vec![
-            sign_roster_approval(&bytes, &k1),
-            sign_roster_approval(&bytes, &k2),
-        ];
-        GovernanceRoster::genesis(entries, 2, &draft.approvals).expect("fixture admits")
+        }
     }
 
     /// Genuinely symbolic: for every i64 time, `resolve` answers membership
@@ -685,12 +676,8 @@ mod kani_proofs {
     #[kani::proof]
     fn resolve_is_exactly_the_membership_window() {
         let roster = concrete_roster();
-        let k1 = SigningKey::from_bytes(&[1u8; 32])
-            .verifying_key()
-            .to_bytes();
-        let k2 = SigningKey::from_bytes(&[2u8; 32])
-            .verifying_key()
-            .to_bytes();
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
         let at: i64 = kani::any();
         assert_eq!(roster.resolve(&k1, at).is_some(), at >= 100);
         assert_eq!(roster.resolve(&k2, at).is_some(), at >= 200 && at <= 300);

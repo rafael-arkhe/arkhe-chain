@@ -17,15 +17,15 @@
 //!    asynchronously into `evidence/arkhe-wormgraph` with verifiable Ed25519 signatures
 //!    and `AKG-MMR-v2` inclusion proofs (`CG-6`).
 
-#![cfg(feature = "dev-sim")]
+#![cfg(feature = "sim-test-only")]
 
 use arkhe_core::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
     Digest32,
 };
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 use arkhe_ethercat_bus::InMemoryRedundantRing;
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 use arkhe_ethercat_bus::{
     ActuatorGroup, Cia402State, GroupRingCycleReport, RedundantRingTransport, RingCycleReport,
     RingHealth, RxPdo, SdoError, SdoRequest, SdoResponse, TransportMode, TxPdo, EXPECTED_LOWER_WKC,
@@ -86,12 +86,12 @@ fn sample_intent(tag: u8) -> WorkIntent {
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 struct HilTestRingTransport {
     states: [Cia402State; DOF_COUNT],
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 impl HilTestRingTransport {
     fn new() -> Self {
         Self {
@@ -100,7 +100,7 @@ impl HilTestRingTransport {
     }
 }
 
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 impl RedundantRingTransport for HilTestRingTransport {
     fn exchange_pdo_ring(
         &mut self,
@@ -177,9 +177,9 @@ impl RedundantRingTransport for HilTestRingTransport {
     }
 }
 
-#[cfg(feature = "dev-sim")]
+#[cfg(feature = "sim-test-only")]
 type HilTestRing = InMemoryRedundantRing;
-#[cfg(not(feature = "dev-sim"))]
+#[cfg(not(feature = "sim-test-only"))]
 type HilTestRing = HilTestRingTransport;
 
 #[test]
@@ -433,6 +433,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
         velocity_radps: 2.0,
         position_rad: 0.2,
     };
+    let agi_next = arkhe_kernel::agi_gate::AgiStateMetrics {
+        safety_e6: 960_000,
+        utility_e6: 910_000,
+        capability_e6: 900_000,
+    };
     let agi_metrics = arkhe_kernel::AgiAuthorizationMetrics {
         transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
             prev: arkhe_kernel::agi_gate::AgiStateMetrics {
@@ -441,19 +446,11 @@ async fn hil_cg1_cg3_cg6_two_phase_bridge_and_async_wormgraph_mmr_audit() {
                 capability_e6: 800_000,
             },
             prev_violations: 0,
-            next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 900_000,
-            },
+            next: agi_next,
             next_violations: 0,
         },
         perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
-            state: arkhe_kernel::agi_gate::AgiStateMetrics {
-                safety_e6: 960_000,
-                utility_e6: 910_000,
-                capability_e6: 900_000,
-            },
+            state: agi_next,
             radius_e6: 10_000,
         }),
         rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {

@@ -3335,13 +3335,13 @@ mod checkpoint_store_tests {
                 prev: AgiStateMetrics {
                     safety_e6: 950_000,
                     utility_e6: 900_000,
-                    capability_e6: 750_000,
+                    capability_e6: 840_000,
                 },
                 prev_violations: 0,
                 next: AgiStateMetrics {
                     safety_e6: 600_000, // violates constitutional safety threshold
                     utility_e6: 900_000,
-                    capability_e6: 800_000,
+                    capability_e6: 920_000,
                 },
                 next_violations: 0,
             },

@@ -51,6 +51,8 @@ impl HyperspaceHealthMonitor {
         let listener_flag = Arc::clone(&listener_ready);
         let dag_engine = engine.clone();
         let replay_engine = engine.clone();
+        let store_engine = engine.clone();
+        let locks_engine = engine.clone();
 
         let registry = Arc::new(
             HealthRegistry::new("hyperspace-node")
@@ -66,6 +68,12 @@ impl HyperspaceHealthMonitor {
                 }))
                 .with_check(SyncHealthCheck::new("replay_guard", move || {
                     replay_engine.is_replay_guard_healthy()
+                }))
+                .with_check(SyncHealthCheck::new("state_store", move || {
+                    store_engine.is_state_store_healthy()
+                }))
+                .with_check(SyncHealthCheck::new("consensus_locks", move || {
+                    locks_engine.is_consensus_locks_healthy()
                 })),
         );
 
@@ -117,13 +125,17 @@ impl HyperspaceHealthMonitor {
     }
 }
 
-/// Inicia o servidor HTTP administrativo em loopback servindo `/healthz` e `/readyz`.
+/// Inicia o servidor HTTP administrativo em loopback servindo `/healthz`, `/readyz` e `/metrics`.
 /// Rejeita endereços que não sejam loopback (`InvalidInput`).
 pub async fn spawn_loopback_health_server(
     bind_addr: SocketAddr,
     registry: Arc<HealthRegistry>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    arkhe_health::axum::spawn_loopback_server(bind_addr, registry).await
+    let app = arkhe_observability::instrument_router(
+        arkhe_health::axum::router(registry),
+        "hyperspace-node",
+    );
+    arkhe_health::axum::spawn_loopback_router(bind_addr, app).await
 }
 
 #[cfg(test)]
@@ -178,8 +190,9 @@ mod tests {
         assert_eq!(body["components"]["replay_guard"], "ready");
 
         // 2. Bind listener and run accept loop -> /readyz becomes 200 with all components ready.
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (_p2p_addr, accept_handle) = engine
-            .bind_and_serve_with_health("127.0.0.1:0".parse().unwrap(), &monitor)
+            .bind_and_serve_with_health("127.0.0.1:0".parse().unwrap(), &monitor, shutdown_rx)
             .await
             .expect("bind and serve");
 
@@ -192,7 +205,7 @@ mod tests {
         assert_eq!(body["components"]["replay_guard"], "ready");
 
         // 3. Stopping the accept loop marks /readyz 503 immediately while /healthz stays 200.
-        accept_handle.abort();
+        let _ = shutdown_tx.send(());
         let _ = accept_handle.await;
 
         let (status, body) = get_probe(health_addr, "/readyz").await;

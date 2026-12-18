@@ -27,3 +27,6 @@ ed25519-dalek = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

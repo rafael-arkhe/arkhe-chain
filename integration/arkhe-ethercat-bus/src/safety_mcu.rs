@@ -127,9 +127,8 @@ impl<T: RedundantRingTransport> SafetyMcuEtherCatBridge<T> {
         self.master.set_watchdog_stage(self.mcu.stage());
     }
 
-    /// Executa um passo já decodificado `(CanFdIntentFrame, [JointCommand; DOF_COUNT])`
-    /// sem decodificação hexadecimal nem alocações no heap, preservando estritamente
-    /// `safety -> token -> execution`.
+    /// Executa um passo autorizado já decodificado (`CanFdIntentFrame` + 33 comandos)
+    /// seguindo estritamente `safety -> token -> execution` com zero alocações no heap.
     pub fn execute_decoded_step(
         &mut self,
         frame: &CanFdIntentFrame,

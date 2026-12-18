@@ -300,6 +300,7 @@ fn coverage_gaps_are_reported_separately_from_checkpoint_authenticity() {
 }
 
 #[test]
+#[allow(unexpected_cfgs)]
 fn rejects_legacy_profile_1_without_feature_flag_and_verifies_when_enabled() {
     let (mut e, k, a, v, t) = fixture();
     e.header.profile_id = PROFILE_ID_LEGACY_MLDSA44;
@@ -357,4 +358,27 @@ fn rejects_legacy_profile_1_without_feature_flag_and_verifies_when_enabled() {
             Err(Error::Signature)
         );
     }
+}
+
+#[test]
+fn rbb_mldsa65_enforces_registered_fips204_context_through_pqc_facade() {
+    let (key, _, sk) = material(42);
+    let msg = b"arkhe-rbb-pqc-facade-check";
+    let sig = sk
+        .try_sign_with_seed(&[43u8; 32], msg, MLDSA_CONTEXT)
+        .unwrap();
+
+    assert_eq!(verify_mldsa65(&key.mldsa, msg, &sig, MLDSA_CONTEXT), Ok(()));
+    assert_eq!(
+        verify_mldsa65(&key.mldsa, msg, &sig, b"unregistered-rbb-ctx"),
+        Err(Error::Signature)
+    );
+    assert_eq!(
+        verify_mldsa65(&key.mldsa, msg, &sig, b""),
+        Err(Error::Signature)
+    );
+    assert_eq!(
+        verify_mldsa65(&key.mldsa, msg, &sig, Fips204Context::AidV1.as_bytes()),
+        Err(Error::Signature)
+    );
 }

@@ -1,14 +1,56 @@
 import ast
+import re
+import sys
+import tempfile
+import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
 
-import tomllib
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import check_cargo_manifests  # noqa: E402
+
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
 CARGO_TOML = REPO_ROOT / "Cargo.toml"
 COGNITION_CONFORMANCE = REPO_ROOT / "scripts" / "cognition_conformance.py"
+
+MIN_HICKORY_VERSION = (0, 26, 2)
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$")
+
+
+def _is_version_below(version: str, minimum: tuple[int, int, int]) -> bool:
+    match = _SEMVER_RE.match(version)
+    if not match:
+        return True
+    core = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    prerelease = match.group(4)
+    if core != minimum:
+        return core < minimum
+    return prerelease is not None
+
+
+def find_forbidden_lockfile_packages(lockfile_data: dict) -> list[str]:
+    """Return human-readable errors for forbidden libp2p umbrella or vulnerable hickory entries."""
+    errors: list[str] = []
+    for pkg in lockfile_data.get("package", []):
+        name = pkg.get("name", "")
+        version = pkg.get("version", "")
+        if name == "libp2p":
+            errors.append(
+                f"forbidden umbrella crate {name} {version} "
+                "(use direct libp2p-* sub-crates instead)"
+            )
+        elif name in ("hickory-proto", "hickory-resolver") and _is_version_below(
+            version, MIN_HICKORY_VERSION
+        ):
+            min_str = ".".join(str(part) for part in MIN_HICKORY_VERSION)
+            errors.append(
+                f"vulnerable {name} {version} (< {min_str}) is forbidden in root Cargo.lock"
+            )
+    return errors
 
 
 def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
@@ -23,6 +65,9 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
     packages = lockfile_data.get("package", [])
     name_counts = Counter(pkg["name"] for pkg in packages)
     name_version_counts = Counter((pkg["name"], pkg["version"]) for pkg in packages)
+    name_version_local_counts = Counter(
+        (pkg["name"], pkg["version"]) for pkg in packages if "source" not in pkg
+    )
 
     errors: list[str] = []
     for pkg in packages:
@@ -43,10 +88,15 @@ def find_ambiguous_lockfile_dependencies(lockfile_data: dict) -> list[str]:
                     continue
 
                 dep_version = parts[1]
-                if name_version_counts[(dep_name, dep_version)] > 1 and len(parts) < 3:
+                key = (dep_name, dep_version)
+                if (
+                    name_version_counts[key] > 1
+                    and len(parts) < 3
+                    and name_version_local_counts[key] != 1
+                ):
                     errors.append(
                         f"{pkg_label}: dependency {dep!r} is missing a source "
-                        f"qualifier (appears {name_version_counts[(dep_name, dep_version)]} "
+                        f"qualifier (appears {name_version_counts[key]} "
                         f"times with the same version in Cargo.lock)"
                     )
 
@@ -63,6 +113,59 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [],
             "Found ambiguous Cargo.lock dependency entries:\n" + "\n".join(errors),
         )
+
+    def test_repository_cargo_lock_excludes_libp2p_umbrella_and_vulnerable_hickory(self):
+        lockfile_data = tomllib.loads(CARGO_LOCK.read_text(encoding="utf-8"))
+        self.assertGreater(len(lockfile_data.get("package", [])), 0)
+        errors = find_forbidden_lockfile_packages(lockfile_data)
+        self.assertEqual(
+            errors,
+            [],
+            "Found forbidden Cargo.lock package entries:\n" + "\n".join(errors),
+        )
+
+    def test_rejects_libp2p_umbrella_and_old_hickory_versions(self):
+        vulnerable_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "libp2p"
+            version = "0.56.0"
+
+            [[package]]
+            name = "hickory-proto"
+            version = "0.25.2"
+
+            [[package]]
+            name = "hickory-resolver"
+            version = "0.25.2"
+            """
+        )
+        errors = find_forbidden_lockfile_packages(vulnerable_sample)
+        self.assertEqual(len(errors), 3)
+        self.assertIn("libp2p 0.56.0", errors[0])
+        self.assertIn("hickory-proto 0.25.2", errors[1])
+        self.assertIn("hickory-resolver 0.25.2", errors[2])
+
+        clean_sample = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "libp2p-swarm"
+            version = "0.47.0"
+
+            [[package]]
+            name = "hickory-proto"
+            version = "0.26.4"
+
+            [[package]]
+            name = "hickory-resolver"
+            version = "0.26.4"
+            """
+        )
+        self.assertEqual(find_forbidden_lockfile_packages(clean_sample), [])
 
     def test_accepts_qualified_multi_version_and_unqualified_single_version_entries(
         self,
@@ -192,6 +295,7 @@ class CargoLockIntegrityTests(unittest.TestCase):
             [[package]]
             name = "shared-crate"
             version = "0.1.0"
+            source = "git+https://example.com/shared-crate.git#abc123"
 
             [[package]]
             name = "shared-crate"
@@ -202,6 +306,39 @@ class CargoLockIntegrityTests(unittest.TestCase):
         errors = find_ambiguous_lockfile_dependencies(same_version_multi_source_missing_source)
         self.assertEqual(len(errors), 1)
         self.assertIn("missing a source qualifier", errors[0])
+
+        same_version_local_and_external_qualified = tomllib.loads(
+            """
+            version = 4
+
+            [[package]]
+            name = "local-consumer"
+            version = "0.1.0"
+            dependencies = [
+             "shared-crate 0.1.0",
+            ]
+
+            [[package]]
+            name = "external-consumer"
+            version = "0.1.0"
+            dependencies = [
+             "shared-crate 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+            ]
+
+            [[package]]
+            name = "shared-crate"
+            version = "0.1.0"
+
+            [[package]]
+            name = "shared-crate"
+            version = "0.1.0"
+            source = "registry+https://github.com/rust-lang/crates.io-index"
+            """
+        )
+        self.assertEqual(
+            find_ambiguous_lockfile_dependencies(same_version_local_and_external_qualified),
+            [],
+        )
 
         same_version_multi_source_qualified = tomllib.loads(
             """
@@ -359,6 +496,54 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
             1,
             "Python cognition runtime pytest suite should run exactly once",
         )
+
+
+class WorkflowManifestPathGuardTests(unittest.TestCase):
+    def test_repository_workflows_have_valid_manifest_and_filter_paths(self):
+        errors = check_cargo_manifests.check_workflow_manifest_paths(REPO_ROOT)
+        self.assertEqual(
+            errors,
+            [],
+            "Found nonexistent --manifest-path or paths filter entries in workflows:\n"
+            + "\n".join(errors),
+        )
+
+    def test_rejects_missing_manifest_path_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "broken.yml").write_text(
+                "name: broken\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: maturin build --release --manifest-path missing/crate/Cargo.toml\n",
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("missing/crate/Cargo.toml", errors[0])
+
+    def test_rejects_missing_filter_dir_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (root / "python" / "arkhe-native").mkdir(parents=True)
+            (wf_dir / "filters.yml").write_text(
+                "name: filters\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    paths:\n"
+                '      - "python/arkhe-native/**"\n'
+                '      - "cognition/removed-crate/**"\n',
+                encoding="utf-8",
+            )
+            errors = check_cargo_manifests.check_workflow_manifest_paths(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("cognition/removed-crate/**", errors[0])
 
 
 if __name__ == "__main__":
