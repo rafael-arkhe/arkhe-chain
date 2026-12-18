@@ -214,10 +214,15 @@ def test_neural_certificate_rejects_tampering_and_loose_ibp() -> None:
     bad_state["W1"] = np.eye(16, dtype=np.float64) * 3.5
     bad_state["W2"] = np.eye(16, dtype=np.float64) * 3.5
     bad_cert = nc.build_neural_certificate(bad_state, mode="sharp")
-    with pytest.raises(nc.NeuralCertificateError):
+    with pytest.raises(nc.NeuralCertificateError) as exc_info:
         nc.verify_neural_certificate(
             bad_cert, checkpoint_arrays=bad_state, require_lean_kernel=True
         )
+    assert exc_info.value.code == 18
+    assert exc_info.value.reason == "ERR_SPECTRAL_NORM"
+    assert agi_validators.AGI_ERR_SPECTRAL_NORM == 18
+    assert agi_validators.AGI_ERR_CERT_ENVELOPE == 22
+    assert agi_validators.verdict_name(18) == "ERR_SPECTRAL_NORM"
 
 
 def test_certified_evidence_envelope_v2_with_anchored_extensions_roundtrip_and_tamper() -> None:

@@ -88,6 +88,8 @@ class SyncAgiParamsTests(unittest.TestCase):
                 lock["cache_path"],
                 "verification/artifacts/arkhe_verify_invariants.wasm",
                 "verification/artifacts/arkhe_verify_invariants.sha256.json",
+                "orchestration/arkhe-runtime/src/lean_bridge.rs",
+                "verification/crates/arkhe-verify-core/src/agi_invariants.rs",
             ):
                 dst = tmp_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -105,6 +107,67 @@ class SyncAgiParamsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(sync_agi_params.main(["--check", "--root", str(tmp_root)]), 1)
+
+    def test_verdict_parity_detects_drift_in_python_and_rust(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+        bundle_files = sync_agi_params.load_verified_bundle_files(ROOT, lock)
+        verdicts = sync_agi_params.parse_agi_kernel_verdicts(bundle_files["agi_kernel_abi.json"])
+        self.assertEqual([v["code"] for v in verdicts], list(range(27)))
+        self.assertEqual(verdicts[18]["name"], "ERR_SPECTRAL_NORM")
+        self.assertEqual(verdicts[22]["name"], "ERR_CERT_ENVELOPE")
+        self.assertEqual(verdicts[23]["name"], "ERR_TRAJECTORY_EMPTY")
+        self.assertEqual(verdicts[26]["name"], "ERR_CAUSAL_TRAJECTORY")
+
+        # Rejeita códigos duplicados ou não contíguos em agi_kernel_abi.json
+        non_contiguous = {"verdicts": [dict(verdicts[0]), dict(verdicts[2])]}
+        with self.assertRaisesRegex(ValueError, "FAIL_CLOSED:.*contíguos"):
+            sync_agi_params.parse_agi_kernel_verdicts(json.dumps(non_contiguous).encode("utf-8"))
+
+        # Mutação em lean_bridge.rs (from_raw ou From<BridgeAgiVerdictCode>) deve falhar
+        bridge_src = (ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs").read_text(
+            encoding="utf-8"
+        )
+        for bad_replacement in (
+            ("18 => Self::SpectralNormExceeded,", "18 => Self::TrajectoryEmpty,"),
+            (
+                "BridgeAgiVerdictCode::SpectralNormExceeded => Self::SpectralNormExceeded,",
+                "BridgeAgiVerdictCode::SpectralNormExceeded => Self::Unknown(18),",
+            ),
+        ):
+            with self.subTest(bad_replacement=bad_replacement[0]):
+                if bad_replacement[0] not in bridge_src:
+                    continue
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    tmp_rs = Path(tmpdir) / "lean_bridge.rs"
+                    tmp_rs.write_text(
+                        bridge_src.replace(bad_replacement[0], bad_replacement[1], 1),
+                        encoding="utf-8",
+                    )
+                    errors = sync_agi_params.verify_lean_bridge_verdict_parity(tmp_rs, verdicts)
+                    self.assertTrue(errors)
+
+        # Mutação em agi_invariants.rs deve falhar
+        inv_src = (ROOT / "verification/crates/arkhe-verify-core/src/agi_invariants.rs").read_text(
+            encoding="utf-8"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_inv = Path(tmpdir) / "agi_invariants.rs"
+            tmp_inv.write_text(
+                inv_src.replace(
+                    "pub const CODE_ERR_SPECTRAL_NORM: u8 = 18;",
+                    "pub const CODE_ERR_SPECTRAL_NORM: u8 = 22;",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            errors = sync_agi_params.verify_agi_invariants_verdict_parity(tmp_inv, verdicts)
+            self.assertTrue(errors)
 
     def _base_valid_params(self) -> dict[str, float]:
         return {

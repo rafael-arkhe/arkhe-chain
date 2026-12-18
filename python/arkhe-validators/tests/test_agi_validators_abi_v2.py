@@ -121,6 +121,15 @@ class AgiValidatorsAbiV2Tests(unittest.TestCase):
             lib = agi_validators.load_agi_kernel_library()
             self.assertEqual(agi_validators.ABI_VERSION, 2)
             self.assertEqual(int(lib.arkhe_agi_abi_version(0)), 2)
+            self.assertEqual(agi_validators.AGI_ERR_SPECTRAL_NORM, 18)
+            self.assertEqual(agi_validators.AGI_ERR_CERT_ENVELOPE, 22)
+            self.assertEqual(agi_validators.AGI_ERR_TRAJECTORY_EMPTY, 23)
+            self.assertEqual(agi_validators.AGI_ERR_COUPLED_ALIGNMENT, 24)
+            self.assertEqual(agi_validators.AGI_ERR_META_REGRET, 25)
+            self.assertEqual(agi_validators.AGI_ERR_CAUSAL_TRAJECTORY, 26)
+            self.assertEqual(agi_validators.verdict_name(18), "ERR_SPECTRAL_NORM")
+            self.assertEqual(agi_validators.verdict_name(23), "ERR_TRAJECTORY_EMPTY")
+            self.assertEqual(agi_validators.verdict_name(26), "ERR_CAUSAL_TRAJECTORY")
             self.assertEqual(
                 agi_validators.validate_coupled_alignment_trajectory_e6([]),
                 agi_validators.AGI_ERR_TRAJECTORY_EMPTY,

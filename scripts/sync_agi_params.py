@@ -22,6 +22,7 @@ import difflib
 import hashlib
 import io
 import json
+import re
 import sys
 import tarfile
 import urllib.request
@@ -34,6 +35,9 @@ LOCKFILE_REL = Path("formal/bundle.lock.json")
 LEAN_KERNEL_PARAMS_REL = Path("formal/lean-llm-agi/AGIKernelParams.lean")
 RUST_MODULE_REL = Path("verification/crates/arkhe-verify-core/src/agi_params.rs")
 PYTHON_MODULE_REL = Path("python/packages/arkhe-rsi-jax/src/arkhe_rsi_jax/agi_params.py")
+PYTHON_VERDICTS_MODULE_REL = Path("python/arkhe-validators/src/arkhe_validators/_abi_verdicts.py")
+RUST_LEAN_BRIDGE_REL = Path("orchestration/arkhe-runtime/src/lean_bridge.rs")
+RUST_AGI_INVARIANTS_REL = Path("verification/crates/arkhe-verify-core/src/agi_invariants.rs")
 WASM_MANIFEST_REL = Path("verification/artifacts/arkhe_verify_invariants.sha256.json")
 WASM_ARTIFACT_REL = Path("verification/artifacts/arkhe_verify_invariants.wasm")
 
@@ -133,7 +137,11 @@ def load_lockfile(lock_path: Path) -> dict[str, Any]:
     if not isinstance(bundle_sha, str) or len(bundle_sha) != 64:
         raise ValueError(f"FAIL_CLOSED: bundle_sha256 inválido em {lock_path}")
     files = data.get("files")
-    if not isinstance(files, dict) or "agi_params.json" not in files:
+    if (
+        not isinstance(files, dict)
+        or "agi_params.json" not in files
+        or "agi_kernel_abi.json" not in files
+    ):
         raise ValueError(f"FAIL_CLOSED: mapa 'files' inválido em {lock_path}")
     return data
 
@@ -253,6 +261,242 @@ def parse_agi_params(raw_bytes: bytes) -> dict[str, Decimal]:
         )
 
     return params
+
+
+def parse_agi_kernel_verdicts(raw_bytes: bytes) -> list[dict[str, Any]]:
+    """Carrega e valida a tabela canônica `verdicts` de `agi_kernel_abi.json` (fail-closed)."""
+    raw = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("FAIL_CLOSED: agi_kernel_abi.json deve conter um objeto JSON.")
+    verdicts_raw = raw.get("verdicts")
+    if not isinstance(verdicts_raw, list) or not verdicts_raw:
+        raise ValueError("FAIL_CLOSED: seção 'verdicts' ausente ou vazia em agi_kernel_abi.json.")
+
+    required_str_fields = ("name", "lean_const", "py_const", "rust_variant")
+    seen_codes: set[int] = set()
+    seen_unique: dict[str, set[str]] = {field: set() for field in required_str_fields}
+    verdicts: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(verdicts_raw):
+        if not isinstance(entry, dict):
+            raise ValueError(f"FAIL_CLOSED: entrada verdicts[{idx}] inválida em agi_kernel_abi.json.")
+        code = entry.get("code")
+        if isinstance(code, bool) or not isinstance(code, int) or code < 0 or code > 255:
+            raise ValueError(
+                f"FAIL_CLOSED: código de veredito inválido em verdicts[{idx}]: {code!r}"
+            )
+        if code in seen_codes:
+            raise ValueError(f"FAIL_CLOSED: código de veredito duplicado em agi_kernel_abi.json: {code}")
+        seen_codes.add(code)
+
+        normalized: dict[str, Any] = {"code": code}
+        for field in required_str_fields:
+            val = entry.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"FAIL_CLOSED: campo '{field}' ausente ou vazio em verdicts[{idx}] (código {code})."
+                )
+            if val in seen_unique[field]:
+                raise ValueError(
+                    f"FAIL_CLOSED: campo '{field}' duplicado em agi_kernel_abi.json: {val!r}"
+                )
+            seen_unique[field].add(val)
+            normalized[field] = val
+        verdicts.append(normalized)
+
+    verdicts.sort(key=lambda item: item["code"])
+    expected_codes = list(range(len(verdicts)))
+    actual_codes = [item["code"] for item in verdicts]
+    if actual_codes != expected_codes:
+        raise ValueError(
+            "FAIL_CLOSED: códigos de veredito em agi_kernel_abi.json não são contíguos "
+            f"a partir de 0 (esperado 0..={len(verdicts) - 1}, obtido {actual_codes})."
+        )
+    return verdicts
+
+
+def render_python_verdicts_module(
+    verdicts: list[dict[str, Any]],
+    lock: dict[str, Any],
+) -> str:
+    """Renderiza o módulo Python gerado `python/arkhe-validators/src/arkhe_validators/_abi_verdicts.py`."""
+    bundle_version = lock["version"]
+    bundle_sha256 = lock["bundle_sha256"]
+
+    lines = [
+        '"""Códigos canônicos de veredito da ABI do kernel AGI (gerado automaticamente).',
+        "",
+        f"Bundle: arkhe-formal-bundle {bundle_version} ({bundle_sha256})",
+        f"Lockfile canônico: {LOCKFILE_REL.as_posix()}",
+        "Fonte ABI: agi_kernel_abi.json",
+        "Gerador: python3 scripts/sync_agi_params.py --generate",
+        f"NÃO EDITE MANUALMENTE — altere {LOCKFILE_REL.as_posix()} e execute o gerador.",
+        '"""',
+        "",
+        "from __future__ import annotations",
+        "",
+    ]
+    for entry in verdicts:
+        lines.append(f"{entry['py_const']}: int = {entry['code']}")
+    lines.append("")
+    lines.append("VERDICT_NAMES: dict[int, str] = {")
+    for entry in verdicts:
+        lines.append(f'    {entry["py_const"]}: "{entry["name"]}",')
+    lines.append("}")
+    lines.append("")
+    lines.append("__all__ = [")
+    for entry in verdicts:
+        lines.append(f'    "{entry["py_const"]}",')
+    lines.append('    "VERDICT_NAMES",')
+    lines.append("]")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _extract_brace_block(source: str, anchor: str) -> str:
+    idx = source.find(anchor)
+    if idx == -1:
+        raise ValueError(f"FAIL_CLOSED: bloco `{anchor}` não encontrado")
+    brace_start = source.find("{", idx)
+    if brace_start == -1:
+        raise ValueError(f"FAIL_CLOSED: chave de abertura ausente após `{anchor}`")
+    depth = 0
+    for pos in range(brace_start, len(source)):
+        ch = source[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace_start : pos + 1]
+    raise ValueError(f"FAIL_CLOSED: chave de fechamento ausente para `{anchor}`")
+
+
+_FROM_RAW_ARM_RE = re.compile(r"\b(\d+)\s*=>\s*Self::([A-Za-z0-9_]+)\s*,?")
+_DISPLAY_ARM_RE = re.compile(
+    r'Self::([A-Za-z0-9_]+)\s*=>\s*write!\(\s*f\s*,\s*"([^"]+)"\s*\)\s*,?'
+)
+_FROM_BRIDGE_ARM_RE = re.compile(
+    r"BridgeAgiVerdictCode::([A-Za-z0-9_]+)\s*=>\s*\{?\s*Self::([A-Za-z0-9_]+(?:\([^)]*\))?)\s*,?\s*\}?"
+)
+_AGI_INVARIANTS_CONST_RE = re.compile(r"^\s*pub\s+const\s+(CODE_[A-Z0-9_]+)\s*:\s*u8\s*=\s*(\d+)\s*;\s*$")
+_AGI_INVARIANTS_LABEL_RE = re.compile(r'\b(CODE_[A-Z0-9_]+)\s*=>\s*"([^"]+)"\s*,?')
+
+
+def verify_lean_bridge_verdict_parity(
+    rust_path: Path,
+    verdicts: list[dict[str, Any]],
+) -> list[str]:
+    """Verifica paridade exata de `from_raw`, `Display` e `From<BridgeAgiVerdictCode>` em `lean_bridge.rs`."""
+    if not rust_path.is_file():
+        return [f"arquivo Rust de ponte não encontrado: {rust_path}"]
+
+    source = rust_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+
+    from_raw_block = _extract_brace_block(source, "pub const fn from_raw")
+    from_raw_arms: dict[int, str] = {}
+    for match in _FROM_RAW_ARM_RE.finditer(from_raw_block):
+        raw_num, variant = int(match.group(1)), match.group(2)
+        if raw_num in from_raw_arms:
+            errors.append(f"{rust_path}: braço duplicado {raw_num} em AgiVerdictCode::from_raw")
+        from_raw_arms[raw_num] = variant
+
+    display_block = _extract_brace_block(source, "impl fmt::Display for AgiVerdictCode")
+    display_labels: dict[str, str] = {}
+    for match in _DISPLAY_ARM_RE.finditer(display_block):
+        display_labels[match.group(1)] = match.group(2)
+
+    from_bridge_block = _extract_brace_block(
+        source, "impl From<BridgeAgiVerdictCode> for AgiVerdictCode"
+    )
+    from_bridge_arms: dict[str, str] = {}
+    for match in _FROM_BRIDGE_ARM_RE.finditer(from_bridge_block):
+        from_bridge_arms[match.group(1)] = match.group(2)
+
+    expected_by_code = {entry["code"]: entry for entry in verdicts}
+    for code, entry in sorted(expected_by_code.items()):
+        expected_name = entry["name"]
+        bridge_variant = entry["rust_variant"]
+
+        if code not in from_raw_arms:
+            errors.append(
+                f"{rust_path}: código {code} ({entry['lean_const']}) ausente em AgiVerdictCode::from_raw"
+            )
+            continue
+        local_variant = from_raw_arms[code]
+
+        actual_label = display_labels.get(local_variant)
+        if actual_label != expected_name:
+            errors.append(
+                f"{rust_path}: código {code} (Self::{local_variant}) formata como "
+                f"{actual_label!r}, esperado {expected_name!r}"
+            )
+
+        mapped_from_bridge = from_bridge_arms.get(bridge_variant)
+        if mapped_from_bridge != local_variant:
+            errors.append(
+                f"{rust_path}: From<BridgeAgiVerdictCode> mapeia "
+                f"BridgeAgiVerdictCode::{bridge_variant} -> Self::{mapped_from_bridge}, "
+                f"esperado Self::{local_variant} (código {code} / {expected_name})"
+            )
+
+    for extra_code in sorted(set(from_raw_arms) - set(expected_by_code)):
+        errors.append(
+            f"{rust_path}: código extra {extra_code} (Self::{from_raw_arms[extra_code]}) "
+            "em from_raw ausente em agi_kernel_abi.json"
+        )
+
+    return errors
+
+
+def verify_agi_invariants_verdict_parity(
+    rust_path: Path,
+    verdicts: list[dict[str, Any]],
+) -> list[str]:
+    """Verifica paridade exata de constantes `CODE_*` e `verdict_label` em `agi_invariants.rs`."""
+    if not rust_path.is_file():
+        return [f"arquivo Rust de invariantes não encontrado: {rust_path}"]
+
+    source = rust_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+
+    consts: dict[str, int] = {}
+    for line in source.splitlines():
+        match = _AGI_INVARIANTS_CONST_RE.match(line)
+        if not match:
+            continue
+        const_name, raw_num = match.group(1), int(match.group(2))
+        if const_name in consts:
+            errors.append(f"{rust_path}: constante duplicada {const_name}")
+        consts[const_name] = raw_num
+
+    label_block = _extract_brace_block(source, "pub const fn verdict_label")
+    labels: dict[str, str] = {}
+    for match in _AGI_INVARIANTS_LABEL_RE.finditer(label_block):
+        labels[match.group(1)] = match.group(2)
+
+    expected_consts = {entry["lean_const"]: entry for entry in verdicts}
+    for lean_const, entry in expected_consts.items():
+        if lean_const not in consts:
+            errors.append(f"{rust_path}: constante {lean_const} ausente")
+        elif consts[lean_const] != entry["code"]:
+            errors.append(
+                f"{rust_path}: {lean_const} = {consts[lean_const]}, esperado {entry['code']}"
+            )
+        if labels.get(lean_const) != entry["name"]:
+            errors.append(
+                f"{rust_path}: verdict_label({lean_const}) = {labels.get(lean_const)!r}, "
+                f"esperado {entry['name']!r}"
+            )
+
+    for extra_const in sorted(set(consts) - set(expected_consts)):
+        errors.append(
+            f"{rust_path}: constante extra {extra_const} = {consts[extra_const]} "
+            "ausente em agi_kernel_abi.json"
+        )
+
+    return errors
 
 
 def render_lean_kernel_params_module(params: dict[str, Decimal], lock: dict[str, Any]) -> str:
@@ -653,10 +897,12 @@ def main(argv: list[str] | None = None) -> int:
         lock = load_lockfile(root / LOCKFILE_REL)
         bundle_files = load_verified_bundle_files(root, lock, fetch=args.fetch)
         params = parse_agi_params(bundle_files["agi_params.json"])
+        verdicts = parse_agi_kernel_verdicts(bundle_files["agi_kernel_abi.json"])
         targets = [
             (LEAN_KERNEL_PARAMS_REL, render_lean_kernel_params_module(params, lock)),
             (RUST_MODULE_REL, render_rust_module(params, lock)),
             (PYTHON_MODULE_REL, render_python_module(params, lock)),
+            (PYTHON_VERDICTS_MODULE_REL, render_python_verdicts_module(verdicts, lock)),
         ]
 
         if args.check:
@@ -680,12 +926,20 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"::error::Drift detectado em {rel_path}:\n{diff}", file=sys.stderr)
                     has_error = True
                     continue
+            verdict_errors = verify_lean_bridge_verdict_parity(
+                root / RUST_LEAN_BRIDGE_REL, verdicts
+            ) + verify_agi_invariants_verdict_parity(root / RUST_AGI_INVARIANTS_REL, verdicts)
+            for err in verdict_errors:
+                print(f"::error::{err}", file=sys.stderr)
+                has_error = True
             if has_error:
                 return 1
             verify_wasm_manifest_parity(root, lock)
             print(
-                f"ok: {LEAN_KERNEL_PARAMS_REL}, {RUST_MODULE_REL}, {PYTHON_MODULE_REL} e "
-                f"{WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
+                f"ok: {LEAN_KERNEL_PARAMS_REL}, {RUST_MODULE_REL}, {PYTHON_MODULE_REL}, "
+                f"{PYTHON_VERDICTS_MODULE_REL}, {RUST_LEAN_BRIDGE_REL}, "
+                f"{RUST_AGI_INVARIANTS_REL} ({len(verdicts)} vereditos 0..={verdicts[-1]['code']}) "
+                f"e {WASM_MANIFEST_REL} correspondem ao bundle {lock['version']} "
                 f"({lock['bundle_sha256'][:12]}...)"
             )
             return 0

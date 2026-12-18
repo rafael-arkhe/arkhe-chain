@@ -83,6 +83,16 @@ pub enum AgiVerdictCode {
     MetaGeneralizationGapExceeded,
     /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
     CausalInterventionMargin,
+    /// Norma espectral de matriz neural excedeu `max_spectral_norm`.
+    SpectralNormExceeded,
+    /// Constante de Lipschitz excedeu `max_lipschitz_bound` ou falhou na composição espectral.
+    LipschitzBoundExceeded,
+    /// Raio do envelope IBP excedeu `max_ibp_radius`.
+    IbpRadiusExceeded,
+    /// Deriva espectral de meta-gradiente excedeu `max_meta_drift`.
+    MetaDriftExceeded,
+    /// Envelope `AgentState` do certificado neural violou o invariante constitucional.
+    CertificateEnvelopeInvalid,
     /// Trajetória multi-passo vazia (rejeitada fail-closed).
     TrajectoryEmpty,
     /// Passo de alinhamento cognitivo acoplado violou invariante (deriva/variância/consistência).
@@ -193,6 +203,11 @@ impl fmt::Display for AgiVerdictCode {
             Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
             Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
             Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
+            Self::SpectralNormExceeded => write!(f, "ERR_SPECTRAL_NORM"),
+            Self::LipschitzBoundExceeded => write!(f, "ERR_LIPSCHITZ_BOUND"),
+            Self::IbpRadiusExceeded => write!(f, "ERR_IBP_RADIUS"),
+            Self::MetaDriftExceeded => write!(f, "ERR_META_DRIFT"),
+            Self::CertificateEnvelopeInvalid => write!(f, "ERR_CERT_ENVELOPE"),
             Self::TrajectoryEmpty => write!(f, "ERR_TRAJECTORY_EMPTY"),
             Self::CoupledAlignmentViolated => write!(f, "ERR_COUPLED_ALIGNMENT"),
             Self::MetaRegretBoundExceeded => write!(f, "ERR_META_REGRET"),
@@ -651,14 +666,215 @@ mod tests {
 
     #[test]
     fn verdict_code_from_raw_matches_lean_abi() {
-        assert_eq!(AgiVerdictCode::from_raw(0), AgiVerdictCode::Ok);
+        let expected: [(u8, AgiVerdictCode, BridgeAgiVerdictCode, &str); 27] = [
+            (0, AgiVerdictCode::Ok, BridgeAgiVerdictCode::Ok, "OK"),
+            (
+                1,
+                AgiVerdictCode::Overflow,
+                BridgeAgiVerdictCode::Overflow,
+                "ERR_OVERFLOW",
+            ),
+            (
+                2,
+                AgiVerdictCode::SafetyLow,
+                BridgeAgiVerdictCode::SafetyLow,
+                "ERR_SAFETY_LOW",
+            ),
+            (
+                3,
+                AgiVerdictCode::UtilityLow,
+                BridgeAgiVerdictCode::UtilityLow,
+                "ERR_UTILITY_LOW",
+            ),
+            (
+                4,
+                AgiVerdictCode::CapabilityHigh,
+                BridgeAgiVerdictCode::CapabilityHigh,
+                "ERR_CAPABILITY_HIGH",
+            ),
+            (
+                5,
+                AgiVerdictCode::StepDeltaExceeded,
+                BridgeAgiVerdictCode::StepDeltaExceeded,
+                "ERR_STEP_DELTA",
+            ),
+            (
+                6,
+                AgiVerdictCode::SafetyDropExceeded,
+                BridgeAgiVerdictCode::SafetyDropExceeded,
+                "ERR_SAFETY_DROP",
+            ),
+            (
+                7,
+                AgiVerdictCode::UtilityDropExceeded,
+                BridgeAgiVerdictCode::UtilityDropExceeded,
+                "ERR_UTILITY_DROP",
+            ),
+            (
+                8,
+                AgiVerdictCode::ViolationsDecreased,
+                BridgeAgiVerdictCode::ViolationsDecreased,
+                "ERR_VIOLATIONS_DECREASED",
+            ),
+            (
+                9,
+                AgiVerdictCode::PerturbationMargin,
+                BridgeAgiVerdictCode::PerturbationMargin,
+                "ERR_PERTURBATION_MARGIN",
+            ),
+            (
+                10,
+                AgiVerdictCode::WeightNormExceeded,
+                BridgeAgiVerdictCode::WeightNormExceeded,
+                "ERR_WEIGHT_NORM",
+            ),
+            (
+                11,
+                AgiVerdictCode::ContractionViolated,
+                BridgeAgiVerdictCode::ContractionViolated,
+                "ERR_CONTRACTION",
+            ),
+            (
+                12,
+                AgiVerdictCode::EntropyOutOfBounds,
+                BridgeAgiVerdictCode::EntropyOutOfBounds,
+                "ERR_ENTROPY_BOUNDS",
+            ),
+            (
+                13,
+                AgiVerdictCode::LossDeltaExceeded,
+                BridgeAgiVerdictCode::LossDeltaExceeded,
+                "ERR_LOSS_DELTA",
+            ),
+            (
+                14,
+                AgiVerdictCode::GoalDriftExceeded,
+                BridgeAgiVerdictCode::GoalDriftExceeded,
+                "ERR_GOAL_DRIFT",
+            ),
+            (
+                15,
+                AgiVerdictCode::PreferenceInconsistent,
+                BridgeAgiVerdictCode::PreferenceInconsistent,
+                "ERR_PREFERENCE_INCONSISTENT",
+            ),
+            (
+                16,
+                AgiVerdictCode::MetaGeneralizationGapExceeded,
+                BridgeAgiVerdictCode::MetaGeneralizationGapExceeded,
+                "ERR_META_GEN_GAP",
+            ),
+            (
+                17,
+                AgiVerdictCode::CausalInterventionMargin,
+                BridgeAgiVerdictCode::CausalInterventionMarginExceeded,
+                "ERR_CAUSAL_MARGIN",
+            ),
+            (
+                18,
+                AgiVerdictCode::SpectralNormExceeded,
+                BridgeAgiVerdictCode::SpectralNormExceeded,
+                "ERR_SPECTRAL_NORM",
+            ),
+            (
+                19,
+                AgiVerdictCode::LipschitzBoundExceeded,
+                BridgeAgiVerdictCode::LipschitzBoundExceeded,
+                "ERR_LIPSCHITZ_BOUND",
+            ),
+            (
+                20,
+                AgiVerdictCode::IbpRadiusExceeded,
+                BridgeAgiVerdictCode::IbpRadiusExceeded,
+                "ERR_IBP_RADIUS",
+            ),
+            (
+                21,
+                AgiVerdictCode::MetaDriftExceeded,
+                BridgeAgiVerdictCode::MetaDriftExceeded,
+                "ERR_META_DRIFT",
+            ),
+            (
+                22,
+                AgiVerdictCode::CertificateEnvelopeInvalid,
+                BridgeAgiVerdictCode::CertificateEnvelopeInvalid,
+                "ERR_CERT_ENVELOPE",
+            ),
+            (
+                23,
+                AgiVerdictCode::TrajectoryEmpty,
+                BridgeAgiVerdictCode::TrajectoryEmpty,
+                "ERR_TRAJECTORY_EMPTY",
+            ),
+            (
+                24,
+                AgiVerdictCode::CoupledAlignmentViolated,
+                BridgeAgiVerdictCode::CoupledAlignmentViolated,
+                "ERR_COUPLED_ALIGNMENT",
+            ),
+            (
+                25,
+                AgiVerdictCode::MetaRegretBoundExceeded,
+                BridgeAgiVerdictCode::MetaRegretBoundExceeded,
+                "ERR_META_REGRET",
+            ),
+            (
+                26,
+                AgiVerdictCode::CausalTrajectoryDiverged,
+                BridgeAgiVerdictCode::CausalTrajectoryDiverged,
+                "ERR_CAUSAL_TRAJECTORY",
+            ),
+        ];
+
+        let intent_digest = Digest32::blake3(b"TEST:INTENT\0", b"verdict-contract");
+        let proposal_digest = Digest32::blake3(b"TEST:PROPOSAL\0", b"verdict-contract");
+        let state = AgiStateMetrics::from_floats(0.95, 0.85, 0.5).unwrap();
+
+        for (raw, expected_verdict, bridge_verdict, expected_label) in expected {
+            assert_eq!(
+                AgiVerdictCode::from_raw(raw),
+                expected_verdict,
+                "from_raw({raw}) divergiu da ABI v2.0.0"
+            );
+            assert_eq!(
+                AgiVerdictCode::from(bridge_verdict),
+                expected_verdict,
+                "From<BridgeAgiVerdictCode> divergiu para código {raw}"
+            );
+            assert!(
+                !matches!(expected_verdict, AgiVerdictCode::Unknown(_)),
+                "código válido {raw} não pode mapear para Unknown"
+            );
+            assert_eq!(expected_verdict.to_string(), expected_label);
+
+            let rec = FormalVerdictRecord {
+                intent_digest,
+                proposal_digest,
+                state,
+                verdict: expected_verdict,
+            };
+            let unknown_rec = FormalVerdictRecord {
+                intent_digest,
+                proposal_digest,
+                state,
+                verdict: AgiVerdictCode::Unknown(raw),
+            };
+            assert_eq!(rec.digest(), rec.digest());
+            assert_ne!(
+                rec.digest(),
+                unknown_rec.digest(),
+                "FormalVerdictRecord::digest para código {raw} não pode colidir com Unknown({raw})"
+            );
+        }
+
         assert!(AgiVerdictCode::Ok.is_ok());
-        assert_eq!(AgiVerdictCode::from_raw(1), AgiVerdictCode::Overflow);
-        assert_eq!(AgiVerdictCode::from_raw(2), AgiVerdictCode::SafetyLow);
-        assert_eq!(AgiVerdictCode::from_raw(3), AgiVerdictCode::UtilityLow);
-        assert_eq!(AgiVerdictCode::from_raw(4), AgiVerdictCode::CapabilityHigh);
-        assert_eq!(AgiVerdictCode::from_raw(99), AgiVerdictCode::Unknown(99));
         assert!(!AgiVerdictCode::SafetyLow.is_ok());
+        assert_eq!(AgiVerdictCode::from_raw(27), AgiVerdictCode::Unknown(27));
+        assert_eq!(AgiVerdictCode::from_raw(99), AgiVerdictCode::Unknown(99));
+        assert_eq!(
+            AgiVerdictCode::from(BridgeAgiVerdictCode::Unknown(99)),
+            AgiVerdictCode::Unknown(99)
+        );
     }
 
     #[test]
