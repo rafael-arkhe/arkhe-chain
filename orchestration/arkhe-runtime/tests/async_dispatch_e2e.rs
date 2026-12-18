@@ -363,6 +363,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
     });
     let app = build_router(state.clone());
     let telem_attestation = SignedHostTelemetryBundle::sign(

@@ -37,11 +37,23 @@ pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Validade padrão (em segundos) para tokens delegados HMAC-SHA256.
 pub const DEFAULT_DELEGATED_TOKEN_TTL_SECS: i64 = 60;
 
+/// Teto máximo de validade (em segundos) aceito para tokens delegados HMAC-SHA256.
+pub const MAX_DELEGATED_TOKEN_TTL_SECS: i64 = 300;
+
+/// Tolerância máxima de desvio futuro de `iat` (em segundos) para tokens delegados.
+pub const MAX_DELEGATED_TOKEN_IAT_SKEW_SECS: i64 = 30;
+
 /// Audiência canônica exigida pelo `arkhe-runtime` nos tokens delegados.
 pub const RUNTIME_TOKEN_AUDIENCE: &str = "arkhe-runtime";
 
 /// Emissor padrão para tokens delegados emitidos via SDK.
 pub const RUNTIME_DEFAULT_ISSUER: &str = "arkhe-runtime-client";
+
+/// Escopo exigido para submissão de trabalho e handoff cognitivo.
+pub const RUNTIME_SCOPE_WORK_SUBMIT: &str = "work:submit";
+
+/// Escopo exigido para leitura de evidências, objetos canônicos e status.
+pub const RUNTIME_SCOPE_EVIDENCE_READ: &str = "evidence:read";
 
 /// Escopo padrão para chamadas ao `arkhe-runtime`.
 pub const RUNTIME_DEFAULT_SCOPE: &str = "work:submit evidence:read";
@@ -80,6 +92,15 @@ pub struct DelegatedRuntimeTokenClaims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+}
+
+impl DelegatedRuntimeTokenClaims {
+    /// Verifica se o token delega explicitamente o escopo exigido.
+    #[must_use]
+    pub fn has_scope(&self, required_scope: &str) -> bool {
+        let required = required_scope.trim();
+        !required.is_empty() && self.scope.split_whitespace().any(|s| s == required)
+    }
 }
 
 /// Assina um token delegado `v1.<base64url>.<sig>` com HMAC-SHA256.
@@ -687,6 +708,8 @@ pub struct CognitionHandoffResponse {
     pub formal_verdict_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containment_decision: Option<String>,
 }
 
 /// Contrato canônico aceito por `POST /v1/federated/work` no `arkhe-runtime`.
@@ -1260,6 +1283,61 @@ mod tests {
         assert!(verify_delegated_runtime_token(&token, key, 1_700_000_060).is_err());
         assert!(verify_delegated_runtime_token(&token, b"wrong-key", 1_700_000_030).is_err());
         assert!(verify_delegated_runtime_token(&format!("{token}x"), key, 1_700_000_030).is_err());
+
+        // Claims obrigatórios: iss, jti e scope não podem ser vazios
+        let empty_iss = DelegatedRuntimeTokenClaims {
+            iss: "   ".into(),
+            ..claims.clone()
+        };
+        let empty_iss_tok = sign_delegated_runtime_token(&empty_iss, key).unwrap();
+        assert!(
+            verify_delegated_runtime_token(&empty_iss_tok, key, 1_700_000_030).is_err(),
+            "token sem iss deve ser rejeitado"
+        );
+
+        let empty_jti = DelegatedRuntimeTokenClaims {
+            jti: "".into(),
+            ..claims.clone()
+        };
+        let empty_jti_tok = sign_delegated_runtime_token(&empty_jti, key).unwrap();
+        assert!(
+            verify_delegated_runtime_token(&empty_jti_tok, key, 1_700_000_030).is_err(),
+            "token sem jti deve ser rejeitado"
+        );
+
+        let empty_scope = DelegatedRuntimeTokenClaims {
+            scope: "   ".into(),
+            ..claims.clone()
+        };
+        let empty_scope_tok = sign_delegated_runtime_token(&empty_scope, key).unwrap();
+        assert!(
+            verify_delegated_runtime_token(&empty_scope_tok, key, 1_700_000_030).is_err(),
+            "token sem scope deve ser rejeitado"
+        );
+
+        // TTL acima do teto máximo (300s) deve ser rejeitado
+        let long_ttl = DelegatedRuntimeTokenClaims {
+            iat: 1_700_000_000,
+            exp: 1_700_000_000 + MAX_DELEGATED_TOKEN_TTL_SECS + 1,
+            ..claims.clone()
+        };
+        let long_ttl_tok = sign_delegated_runtime_token(&long_ttl, key).unwrap();
+        assert!(
+            verify_delegated_runtime_token(&long_ttl_tok, key, 1_700_000_030).is_err(),
+            "token com TTL acima de MAX_DELEGATED_TOKEN_TTL_SECS deve ser rejeitado"
+        );
+
+        // iat no futuro além da tolerância de desvio de relógio deve ser rejeitado
+        let future_iat = DelegatedRuntimeTokenClaims {
+            iat: 1_700_000_030 + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 1,
+            exp: 1_700_000_030 + MAX_DELEGATED_TOKEN_IAT_SKEW_SECS + 60,
+            ..claims
+        };
+        let future_iat_tok = sign_delegated_runtime_token(&future_iat, key).unwrap();
+        assert!(
+            verify_delegated_runtime_token(&future_iat_tok, key, 1_700_000_030).is_err(),
+            "token com iat futuro além da tolerância deve ser rejeitado"
+        );
     }
 
     #[test]

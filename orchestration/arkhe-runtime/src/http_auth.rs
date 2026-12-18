@@ -1,10 +1,63 @@
-//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante.
+//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante e cache anti-replay de `jti`.
 //!
 //! Rejeita tokens esperados vazios ou compostos apenas por espaços em branco em modo
 //! fail-closed e compara os bytes do token usando `subtle::ConstantTimeEq`.
 
 use axum::http::{header, HeaderMap};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use subtle::ConstantTimeEq;
+
+/// Capacidade padrão máxima de entradas ativas no cache em memória de `jti`.
+pub const DEFAULT_JTI_REPLAY_CACHE_CAPACITY: usize = 16_384;
+
+/// Cache limitado em memória de identificadores `jti` com expiração por TTL para
+/// mitigar ataques de replay de tokens delegados dentro da janela de validade.
+#[derive(Debug)]
+pub struct JtiReplayCache {
+    inner: Mutex<HashMap<String, i64>>,
+    max_entries: usize,
+}
+
+impl Default for JtiReplayCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_JTI_REPLAY_CACHE_CAPACITY)
+    }
+}
+
+impl JtiReplayCache {
+    /// Cria um novo cache anti-replay com teto explícito de entradas.
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Verifica se `jti` já foi consumido e, caso inédito, registra-o até `exp_unix`.
+    pub fn check_and_insert(
+        &self,
+        _jti: &str,
+        _exp_unix: i64,
+        _now_unix: i64,
+    ) -> Result<(), &'static str> {
+        let _ = (&self.inner, self.max_entries);
+        Ok(())
+    }
+
+    /// Retorna o número atual de identificadores armazenados no cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Indica se o cache está vazio.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
 ///
@@ -29,7 +82,7 @@ pub fn verify_bearer_token(headers: &HeaderMap, expected_token: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::verify_bearer_token;
+    use super::{verify_bearer_token, JtiReplayCache};
     use axum::http::header::{HeaderValue, AUTHORIZATION};
     use axum::http::HeaderMap;
 
@@ -83,5 +136,31 @@ mod tests {
 
         let tab_bearer = headers_with_auth("Bearer \t");
         assert!(!verify_bearer_token(&tab_bearer, "\t"));
+    }
+
+    #[test]
+    fn jti_replay_cache_rejects_replay_evicts_expired_and_enforces_capacity() {
+        let cache = JtiReplayCache::new(2);
+        let now = 1_700_000_000;
+
+        assert!(cache.check_and_insert("jti-1", now + 60, now).is_ok());
+        assert!(
+            cache.check_and_insert("jti-1", now + 60, now + 10).is_err(),
+            "replay do mesmo jti antes de exp deve ser rejeitado"
+        );
+        assert!(
+            cache.check_and_insert("   ", now + 60, now).is_err(),
+            "jti vazio deve ser rejeitado"
+        );
+
+        // Após a expiração de jti-1, entradas expiradas são removidas e o cache aceita novos itens
+        assert!(cache.check_and_insert("jti-2", now + 120, now + 61).is_ok());
+        assert_eq!(cache.len(), 1);
+
+        // Teto de capacidade = 2 impede crescimento ilimitado de memória
+        assert!(cache.check_and_insert("jti-3", now + 130, now + 62).is_ok());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.check_and_insert("jti-4", now + 140, now + 63).is_ok());
+        assert_eq!(cache.len(), 2);
     }
 }

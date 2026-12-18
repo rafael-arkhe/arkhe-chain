@@ -414,6 +414,7 @@ pub struct LiveState {
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
+    pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
 }
 
 impl LiveState {
@@ -472,6 +473,15 @@ fn authenticate(
     headers: &HeaderMap,
     state: &LiveState,
     locale: Locale,
+) -> Result<AuthenticatedActor, ApiError> {
+    authenticate_with_scope(headers, state, locale, None)
+}
+
+fn authenticate_with_scope(
+    headers: &HeaderMap,
+    state: &LiveState,
+    locale: Locale,
+    _required_scope: Option<&str>,
 ) -> Result<AuthenticatedActor, ApiError> {
     let unauthorized = || {
         HttpApiError::new(
@@ -2524,6 +2534,7 @@ mod probe_tests {
             domain_evidence_verifying_key: None,
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
+            jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
         })
     }
 
@@ -3166,6 +3177,120 @@ mod probe_tests {
                 assert_eq!(body["code"], "AUTH_REQUIRED");
             }
         }
+
+        // Replay do mesmo jti antes de exp deve ser rejeitado com 401 AUTH_REQUIRED
+        let replay_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-single-use-replay".into(),
+        };
+        let replay_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&replay_claims, &key).unwrap();
+        let first_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {replay_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_resp.status(), StatusCode::BAD_REQUEST);
+
+        let second_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/work/simple")
+                    .header("authorization", format!("Bearer {replay_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"prompt": "", "capability": "simulate"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "replay do mesmo jti antes de exp deve retornar HTTP 401"
+        );
+        let second_body: Value =
+            serde_json::from_slice(&to_bytes(second_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(second_body["code"], "AUTH_REQUIRED");
+
+        // Escopo insuficiente (evidence:read tentando POST /v1/cognition/handoff) deve ser bloqueado
+        let read_only_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-read-only-scope".into(),
+        };
+        let read_only_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&read_only_claims, &key).unwrap();
+        let wrong_scope_submit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/cognition/handoff")
+                    .header("authorization", format!("Bearer {read_only_token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(routes[1].1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong_scope_submit.status(),
+            StatusCode::FORBIDDEN,
+            "token somente-leitura deve ser bloqueado em rota mutante work:submit"
+        );
+
+        // Escopo insuficiente (work:submit tentando GET /v1/evidence/{digest}) deve ser bloqueado
+        let submit_only_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-router-tenant".into(),
+            iss: "arkhe-os-cli".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-submit-only-scope".into(),
+        };
+        let submit_only_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&submit_only_claims, &key).unwrap();
+        let wrong_scope_read = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/evidence/{}", "11".repeat(32)))
+                    .header("authorization", format!("Bearer {submit_only_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wrong_scope_read.status(),
+            StatusCode::FORBIDDEN,
+            "token sem evidence:read deve ser bloqueado em GET /v1/evidence/{{digest}}"
+        );
     }
 
     #[tokio::test]

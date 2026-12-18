@@ -270,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         domain_evidence_verifying_key,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
     });
     let app = build_router(state).merge(control_plane_routes);
 
