@@ -205,6 +205,47 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     const tamperedRev = structuredClone(bundleV2);
     tamperedRev.document.revisionHistory[1].revision = 99;
     assert.equal((await verifyBundle(tamperedRev, trust, web)).verdict, 'FAIL');
+
+    // Archived cycles preserve full revision snapshots matching prior content
+    assert.deepEqual(bundleV2.document.revisionHistory[0].snapshot, {
+      title: base.title,
+      department: base.department,
+      body: base.body,
+    });
+    assert.deepEqual(bundleV2.document.revisionHistory[1].snapshot, {
+      title: base.title,
+      department: base.department,
+      body: base.body + '\nCláusula 4.2 atualizada.',
+    });
+    assert.equal(passV2.revisionHistory[0].snapshotVerified, true);
+    assert.equal(passV2.revisionHistory[1].snapshotVerified, true);
+
+    // Tampering with archived snapshot body causes FAIL in real WASM verifyBundle
+    const tamperedSnapshotBody = structuredClone(bundleV2);
+    tamperedSnapshotBody.document.revisionHistory[0].snapshot.body += ' adulterado';
+    const tamperedSnapshotResult = await verifyBundle(tamperedSnapshotBody, trust, web);
+    assert.equal(tamperedSnapshotResult.verdict, 'FAIL');
+    assert.equal(tamperedSnapshotResult.revisionHistory[0].snapshotVerified, false);
+
+    // Tampering with archived snapshot title or department causes FAIL
+    const tamperedSnapshotTitle = structuredClone(bundleV2);
+    tamperedSnapshotTitle.document.revisionHistory[1].snapshot.title = 'Título adulterado';
+    assert.equal((await verifyBundle(tamperedSnapshotTitle, trust, web)).verdict, 'FAIL');
+
+    const tamperedSnapshotNull = structuredClone(bundleV2);
+    tamperedSnapshotNull.document.revisionHistory[0].snapshot = null;
+    assert.equal((await verifyBundle(tamperedSnapshotNull, trust, web)).verdict, 'FAIL');
+
+    // Legacy v2 bundle without snapshot fields continues to pass verification
+    const legacyV2NoSnapshot = structuredClone(bundleV2);
+    for (const cycle of legacyV2NoSnapshot.document.revisionHistory) {
+      delete cycle.snapshot;
+    }
+    const legacyV2Result = await verifyBundle(legacyV2NoSnapshot, trust, web);
+    assert.equal(legacyV2Result.integrity, 'PASS');
+    assert.equal(legacyV2Result.state, 'PASS');
+    assert.equal(legacyV2Result.signatures, 'PASS');
+    assert.equal(legacyV2Result.revisionHistory[0].snapshotVerified, null);
   });
   await t.test('missing Rekor config blocks publication and preserves approved state', async () => {
     assert.equal((await request(`documents/${id}/publish`, { method: 'POST', user: 'owner' })).status, 503);

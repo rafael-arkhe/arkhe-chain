@@ -442,6 +442,8 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         domain_evidence_verifying_key: None,
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
+        calibration: None,
+        cognition_orchestrator: None,
         acal_monitor: Arc::clone(&monitor),
     });
 
