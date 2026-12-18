@@ -80,7 +80,6 @@ contract AegisSafetyPlaneTest is Test {
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
-        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         safetyPlane.setWindowConfig(60, 3);
         safetyPlane.setModelWindowBudget(MODEL_ID, 2);
         safetyPlane.setRequireRegisteredClaim(true);
@@ -97,6 +96,15 @@ contract AegisSafetyPlaneTest is Test {
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
         gate.setSeamS7(new SeamS7Stub());
         safetyPlane.setAuthorizedGate(address(gate));
+        safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
+    }
+
+    function _approveGovernance(bytes32 actionType, bytes32 targetId) internal returns (bytes32 actionHash) {
+        actionHash = safetyPlane.computeRecoveryActionHash(actionType, targetId, safetyPlane.recoveryNonce());
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(actionHash);
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(actionHash);
     }
 
     function _sign(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory sig) {
@@ -186,6 +194,8 @@ contract AegisSafetyPlaneTest is Test {
     }
 
     function test_heartbeat_ttl_enforced_solely_by_safety_plane_fail_closed() public {
+        _approveGovernance(safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(30))));
+        vm.prank(warden1);
         safetyPlane.setHeartbeatConfig(true, 30);
         safetyPlane.setHeartbeatRelayer(GUARDIAN_ALPHA);
         vm.prank(GUARDIAN_ALPHA);
@@ -361,5 +371,80 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_HASH));
         safetyPlane.releaseProposalHold(PROPOSAL_HASH);
+    }
+
+    function test_admin_mutations_require_triumvirate_quorum_after_bootstrap() public {
+        assertTrue(safetyPlane.triumvirateConfigured(), "triunvirato deve estar configurado apos bootstrap");
+
+        address newGuardianAlpha = address(0x60A2D1F1);
+        address newGate = address(0x6A7E0002);
+        ECDSAVerifier newVerifier = new ECDSAVerifier();
+        uint256 policyV2 = policyRegistry.registerPolicy(
+            POLICY_ID,
+            bytes32(0),
+            AegisPolicyRegistry.RiskLevel.LOW,
+            keccak256("scope-aegis-v2"),
+            uint64(block.timestamp + 86400),
+            keccak256("aegis-policy-document-v2")
+        );
+
+        // 1. Admin unilateral não pode executar nenhuma das 5 mutações sensíveis após bootstrap.
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newGuardianAlpha);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setAuthorizedGate(newGate);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setSignatureVerifier(newVerifier);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setActivePolicy(POLICY_ID, policyV2);
+
+        vm.expectRevert(SafetyPlane.Unauthorized.selector);
+        safetyPlane.setHeartbeatConfig(true, 45);
+
+        // 2. Um único Warden sem quórum 2-de-3 (0 ou 1 aprovação) reverte com QuorumNotReached.
+        bytes32 guardianTarget = keccak256(abi.encode(IGuardianHierarchy.GuardianRole.ALPHA, newGuardianAlpha));
+        bytes32 guardianHash = safetyPlane.computeRecoveryActionHash(
+            safetyPlane.RECOVERY_SET_GUARDIAN_AI(), guardianTarget, safetyPlane.recoveryNonce()
+        );
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, guardianHash, uint8(0), uint8(2)));
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newGuardianAlpha);
+
+        vm.prank(warden1);
+        safetyPlane.approveRecoveryAction(guardianHash);
+        vm.prank(warden1);
+        vm.expectRevert(abi.encodeWithSelector(SafetyPlane.QuorumNotReached.selector, guardianHash, uint8(1), uint8(2)));
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newGuardianAlpha);
+
+        // 3. Quórum 2-de-3 do Warden Triumvirate aprova e executa cada uma das 5 mutações críticas.
+        vm.prank(warden2);
+        safetyPlane.approveRecoveryAction(guardianHash);
+        vm.prank(warden2);
+        safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, newGuardianAlpha);
+        assertEq(safetyPlane.guardianAlpha(), newGuardianAlpha);
+
+        _approveGovernance(safetyPlane.RECOVERY_SET_AUTHORIZED_GATE(), keccak256(abi.encode(newGate)));
+        vm.prank(warden1);
+        safetyPlane.setAuthorizedGate(newGate);
+        assertEq(safetyPlane.authorizedGate(), newGate);
+
+        _approveGovernance(safetyPlane.RECOVERY_SET_SIGNATURE_VERIFIER(), keccak256(abi.encode(address(newVerifier))));
+        vm.prank(warden2);
+        safetyPlane.setSignatureVerifier(newVerifier);
+        assertEq(address(safetyPlane.signatureVerifier()), address(newVerifier));
+
+        _approveGovernance(safetyPlane.RECOVERY_SET_ACTIVE_POLICY(), keccak256(abi.encode(POLICY_ID, policyV2)));
+        vm.prank(warden3);
+        safetyPlane.setActivePolicy(POLICY_ID, policyV2);
+        assertEq(safetyPlane.activePolicyVersion(), policyV2);
+
+        _approveGovernance(safetyPlane.RECOVERY_SET_HEARTBEAT_CONFIG(), keccak256(abi.encode(true, uint64(45))));
+        vm.prank(warden1);
+        safetyPlane.setHeartbeatConfig(true, 45);
+        assertTrue(safetyPlane.heartbeatEnforced());
+        assertEq(safetyPlane.heartbeatTtlSeconds(), 45);
     }
 }

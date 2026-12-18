@@ -291,7 +291,11 @@ impl EvmJsonRpcSafetyPlaneClient {
         Ok(u64::from_be_bytes(arr))
     }
 
-    async fn send_tx(&self, method_label: &str, calldata: Vec<u8>) -> Result<String, DistributorError> {
+    async fn send_tx(
+        &self,
+        method_label: &str,
+        calldata: Vec<u8>,
+    ) -> Result<String, DistributorError> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -747,6 +751,69 @@ mod tests {
             self.state.lock().unwrap().last_heartbeat_block_height = juno_height;
             Ok("0xdeadbeef".into())
         }
+
+        async fn place_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+            _reason_code: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xhold".into())
+        }
+
+        async fn approve_recovery_action(
+            &self,
+            _action_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xapprove".into())
+        }
+
+        async fn release_proposal_hold(
+            &self,
+            _proposal_hash: [u8; 32],
+        ) -> Result<String, DistributorError> {
+            Ok("0xrelease".into())
+        }
+
+        async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+            self.state.lock().unwrap().circuit_breaker_tripped = false;
+            Ok("0xdisarm".into())
+        }
+    }
+
+    #[test]
+    fn encodes_l7_hold_and_recovery_abi_calldata_deterministically() {
+        let proposal = [0x11u8; 32];
+        let reason = [0x22u8; 32];
+        let action = [0x33u8; 32];
+
+        let hold = encode_place_proposal_hold_calldata(proposal, reason);
+        assert_eq!(hold.len(), 4 + 64);
+        assert_eq!(
+            &hold[0..4],
+            &solidity_selector("placeProposalHold(bytes32,bytes32)")
+        );
+        assert_eq!(&hold[4..36], &proposal);
+        assert_eq!(&hold[36..68], &reason);
+
+        let approve = encode_approve_recovery_action_calldata(action);
+        assert_eq!(approve.len(), 4 + 32);
+        assert_eq!(
+            &approve[0..4],
+            &solidity_selector("approveRecoveryAction(bytes32)")
+        );
+        assert_eq!(&approve[4..36], &action);
+
+        let release = encode_release_proposal_hold_calldata(proposal);
+        assert_eq!(release.len(), 4 + 32);
+        assert_eq!(
+            &release[0..4],
+            &solidity_selector("releaseProposalHold(bytes32)")
+        );
+        assert_eq!(&release[4..36], &proposal);
+
+        let disarm = encode_disarm_circuit_breaker_calldata();
+        assert_eq!(disarm.len(), 4);
+        assert_eq!(&disarm[0..4], &solidity_selector("disarmCircuitBreaker()"));
     }
 
     #[test]

@@ -254,13 +254,9 @@ impl AdminEndpoint {
                     .place_proposal_hold(proposal_hash, reason_code)
                     .await
                 {
-                    Ok(tx) => Self::l7_response(
-                        peer_uid,
-                        true,
-                        "OK_PROPOSAL_HOLD_PLACED",
-                        Some(tx),
-                        None,
-                    ),
+                    Ok(tx) => {
+                        Self::l7_response(peer_uid, true, "OK_PROPOSAL_HOLD_PLACED", Some(tx), None)
+                    }
                     Err(err) => Self::l7_response(
                         peer_uid,
                         false,

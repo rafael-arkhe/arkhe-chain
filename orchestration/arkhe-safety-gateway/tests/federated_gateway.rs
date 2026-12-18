@@ -176,6 +176,23 @@ impl XClockObserver for MockXClockSupervisor {
 struct MockSafetyPlaneOnChain {
     status: Mutex<EvmSafetyPlaneState>,
     recorded: Mutex<Vec<(u64, u64, [u8; 32])>>,
+    holds: Mutex<Vec<([u8; 32], [u8; 32])>>,
+    approvals: Mutex<Vec<[u8; 32]>>,
+    releases: Mutex<Vec<[u8; 32]>>,
+    disarms: AtomicUsize,
+}
+
+impl MockSafetyPlaneOnChain {
+    fn new(status: EvmSafetyPlaneState) -> Self {
+        Self {
+            status: Mutex::new(status),
+            recorded: Mutex::new(Vec::new()),
+            holds: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Vec::new()),
+            releases: Mutex::new(Vec::new()),
+            disarms: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -198,6 +215,40 @@ impl SafetyPlaneEvmClient for MockSafetyPlaneOnChain {
         st.last_heartbeat_block_height = juno_height;
         st.is_heartbeat_fresh = true;
         Ok(format!("0xtx-{juno_height}"))
+    }
+
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.holds
+            .lock()
+            .unwrap()
+            .push((proposal_hash, reason_code));
+        Ok(format!("0xhold-{}", hex::encode(&proposal_hash[..4])))
+    }
+
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.approvals.lock().unwrap().push(action_hash);
+        Ok(format!("0xapprove-{}", hex::encode(&action_hash[..4])))
+    }
+
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError> {
+        self.releases.lock().unwrap().push(proposal_hash);
+        Ok(format!("0xrelease-{}", hex::encode(&proposal_hash[..4])))
+    }
+
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError> {
+        let count = self.disarms.fetch_add(1, Ordering::SeqCst) + 1;
+        self.status.lock().unwrap().circuit_breaker_tripped = false;
+        Ok(format!("0xdisarm-{count}"))
     }
 }
 
@@ -449,17 +500,14 @@ async fn relayer_syncs_heartbeat_and_triggers_global_estop_on_ttl_expiry() {
             last_unjail_time: 0,
         })),
     });
-    let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(EvmSafetyPlaneState {
-            circuit_breaker_tripped: false,
-            safety_veto_active: false,
-            heartbeat_enforced: true,
-            heartbeat_ttl_seconds: 30,
-            last_heartbeat_block_height: 99,
-            is_heartbeat_fresh: true,
-        }),
-        recorded: Mutex::new(Vec::new()),
-    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: false,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
 
     let relayer = HeartbeatRelayer::new(
         supervisor.clone(),
@@ -715,17 +763,14 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
             last_unjail_time: 0,
         })),
     });
-    let onchain = Arc::new(MockSafetyPlaneOnChain {
-        status: Mutex::new(EvmSafetyPlaneState {
-            circuit_breaker_tripped: false,
-            safety_veto_active: false,
-            heartbeat_enforced: true,
-            heartbeat_ttl_seconds: 30,
-            last_heartbeat_block_height: 99,
-            is_heartbeat_fresh: true,
-        }),
-        recorded: Mutex::new(Vec::new()),
-    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: false,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
     let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
     let relayer = HeartbeatRelayer::new(
         supervisor,
@@ -957,5 +1002,135 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
     );
 
     let _ = mock_daemon_handle.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_gateway_dispatches_l7_hold_and_recovery_via_safety_plane_client() {
+    let dir = unique_dir("l7-dispatch");
+    let daemon_sock = dir.join("daemon.sock");
+    let admin_sock = dir.join("admin.sock");
+    let uid = current_uid();
+
+    let supervisor = Arc::new(MockXClockSupervisor {
+        state: Mutex::new(Ok(XClockHeartbeatState {
+            tick_count: 1,
+            last_block_height: 100,
+            last_block_time: 1_700_000_000,
+            last_hash: "block-hash-100".into(),
+            unjail_count: 0,
+            last_unjail_height: 0,
+            last_unjail_time: 0,
+        })),
+    });
+    let onchain = Arc::new(MockSafetyPlaneOnChain::new(EvmSafetyPlaneState {
+        circuit_breaker_tripped: true,
+        safety_veto_active: false,
+        heartbeat_enforced: true,
+        heartbeat_ttl_seconds: 30,
+        last_heartbeat_block_height: 99,
+        is_heartbeat_fresh: true,
+    }));
+
+    let daemon_client = SafetyDaemonClient::new(&daemon_sock, Duration::from_millis(300));
+    let relayer = HeartbeatRelayer::new(
+        supervisor,
+        onchain.clone(),
+        daemon_client.clone(),
+        RelayerConfig::default(),
+    );
+
+    let proposal_hash = [0xAAu8; 32];
+    let reason_code = [0xBBu8; 32];
+    let action_hash = [0xCCu8; 32];
+
+    // 1. Despacho direto via HeartbeatRelayer -> SafetyPlaneEvmClient
+    let hold_tx = relayer
+        .place_proposal_hold(proposal_hash, reason_code)
+        .await
+        .expect("relayer deve despachar place_proposal_hold");
+    assert!(hold_tx.starts_with("0xhold-"));
+
+    let approve_tx = relayer
+        .approve_recovery_action(action_hash)
+        .await
+        .expect("relayer deve despachar approve_recovery_action");
+    assert!(approve_tx.starts_with("0xapprove-"));
+
+    let release_tx = relayer
+        .release_proposal_hold(proposal_hash)
+        .await
+        .expect("relayer deve despachar release_proposal_hold");
+    assert!(release_tx.starts_with("0xrelease-"));
+
+    let disarm_tx = relayer
+        .disarm_circuit_breaker()
+        .await
+        .expect("relayer deve despachar disarm_circuit_breaker");
+    assert_eq!(disarm_tx, "0xdisarm-1");
+    assert!(!onchain.status.lock().unwrap().circuit_breaker_tripped);
+
+    // 2. Despacho via AdminEndpoint (socket Unix autenticado por SO_PEERCRED)
+    let admin_ep =
+        Arc::new(AdminEndpoint::new(daemon_client, vec![uid]).with_safety_plane(onchain.clone()));
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let admin_handle = serve_admin_socket(
+        &admin_sock,
+        admin_ep,
+        shutdown_rx,
+        DEFAULT_ADMIN_READ_TIMEOUT,
+        DEFAULT_ADMIN_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let resp_hold = send_admin_command(
+        &admin_sock,
+        &GatewayAdminCommand::PlaceProposalHold {
+            proposal_hash_hex: format!("0x{}", hex::encode(proposal_hash)),
+            reason_code_hex: format!("0x{}", hex::encode(reason_code)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(resp_hold.ok);
+    assert_eq!(resp_hold.code, "OK_PROPOSAL_HOLD_PLACED");
+    assert!(resp_hold.tx_hash.as_deref().unwrap().starts_with("0xhold-"));
+
+    let resp_approve = send_admin_command(
+        &admin_sock,
+        &GatewayAdminCommand::ApproveRecoveryAction {
+            action_hash_hex: format!("0x{}", hex::encode(action_hash)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(resp_approve.ok);
+    assert_eq!(resp_approve.code, "OK_RECOVERY_ACTION_APPROVED");
+
+    let resp_release = send_admin_command(
+        &admin_sock,
+        &GatewayAdminCommand::ReleaseProposalHold {
+            proposal_hash_hex: format!("0x{}", hex::encode(proposal_hash)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(resp_release.ok);
+    assert_eq!(resp_release.code, "OK_PROPOSAL_HOLD_RELEASED");
+
+    let resp_disarm = send_admin_command(&admin_sock, &GatewayAdminCommand::DisarmCircuitBreaker)
+        .await
+        .unwrap();
+    assert!(resp_disarm.ok);
+    assert_eq!(resp_disarm.code, "OK_CIRCUIT_BREAKER_DISARMED");
+    assert_eq!(resp_disarm.tx_hash.as_deref(), Some("0xdisarm-2"));
+
+    assert_eq!(onchain.holds.lock().unwrap().len(), 2);
+    assert_eq!(onchain.approvals.lock().unwrap().len(), 2);
+    assert_eq!(onchain.releases.lock().unwrap().len(), 2);
+    assert_eq!(onchain.disarms.load(Ordering::SeqCst), 2);
+
+    admin_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
