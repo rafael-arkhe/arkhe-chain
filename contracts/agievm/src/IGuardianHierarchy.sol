@@ -15,6 +15,13 @@ interface IGuardianHierarchy {
         WARDEN
     }
 
+    /// @notice Domínios explícitos de contenção L7 atribuídos aos Guardian AIs (`ALPHA`, `BETA`, `GAMMA`) e `WARDEN`.
+    enum ContainmentDomain {
+        EXECUTION_AND_MODEL,
+        PROPOSAL_AND_ATTENDANT,
+        CONSENT_COMPLIANCE
+    }
+
     /// @notice Estados do ciclo de vida `HOLD` de uma proposta no plano de segurança.
     enum ProposalHoldState {
         NONE,
@@ -64,6 +71,9 @@ interface IGuardianHierarchy {
 
     /// @notice Retorna verdadeiro se o endereço é um Guardian AI tipado ou membro do `Warden Triumvirate`.
     function isGuardianOrWarden(address account) external view returns (bool);
+
+    /// @notice Retorna verdadeiro se o endereço possui autoridade de contenção L7 no `domain` informado.
+    function canPerformContainment(address account, ContainmentDomain domain) external view returns (bool);
 
     /// @notice Retorna o estado `HOLD` atual da proposta consultada.
     function getProposalHoldState(bytes32 proposalHash) external view returns (ProposalHoldState);

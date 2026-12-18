@@ -77,6 +77,28 @@ pub trait SafetyPlaneEvmClient: Send + Sync {
         juno_timestamp: u64,
         proof_hash: [u8; 32],
     ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::placeProposalHold(bytes32 proposalHash, bytes32 reasonCode)`.
+    async fn place_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+        reason_code: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::approveRecoveryAction(bytes32 actionHash)`.
+    async fn approve_recovery_action(
+        &self,
+        action_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::releaseProposalHold(bytes32 proposalHash)`.
+    async fn release_proposal_hold(
+        &self,
+        proposal_hash: [u8; 32],
+    ) -> Result<String, DistributorError>;
+
+    /// Invokes `SafetyPlane.sol::disarmCircuitBreaker()`.
+    async fn disarm_circuit_breaker(&self) -> Result<String, DistributorError>;
 }
 
 /// Computes the 4-byte Solidity function selector `keccak256(signature)[0..4]`.
