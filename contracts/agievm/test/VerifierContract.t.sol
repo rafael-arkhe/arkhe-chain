@@ -245,10 +245,25 @@ contract VerifierContractTest is Test {
         assertFalse(mockVerifier.isProductionVerifier(), "mock Fase 0 nunca pode declarar isProductionVerifier=true");
         _assertOpenACContractInvariants(mockVerifier, issuerId, leaf, mockRoot, nowTs);
 
-        // Verificador real LeanIMTPlus.
+        bytes32 contractPolicy = keccak256("policy.openac.contract.v1");
+        bytes32 contractAction = keccak256("action.openac.contract.v1");
+        IOpenACVerifier.IdentityProof memory mockPhase0Proof = mockVerifier.buildPhase0IdentityProof(
+            keccak256("null-mock-ok"), contractPolicy, contractAction, issuerId, leaf, mockRoot, nowTs, nowTs + 300
+        );
+        (bool mockOk, bytes32 mockReason) = mockVerifier.verifyIdentity(mockPhase0Proof, contractPolicy, contractAction);
+        assertTrue(mockOk);
+        assertEq(mockReason, ReasonCodes.APPROVED);
+
+        // Verificador real LeanIMTPlus (produção): declara isProductionVerifier=true e rejeita compromisso Fase 0.
         LeanIMTPlus realVerifier = new LeanIMTPlus(address(this), 3600, 16);
         realVerifier.setIssuer(issuerId, true);
         (, bytes32 realRoot) = realVerifier.registerCredentialLeaf(issuerId, leaf);
+        assertTrue(realVerifier.isProductionVerifier(), "LeanIMTPlus de producao deve retornar true");
         _assertOpenACContractInvariants(realVerifier, issuerId, leaf, realRoot, nowTs);
+
+        (bool realPhase0Ok, bytes32 realPhase0Reason) =
+            realVerifier.verifyIdentity(mockPhase0Proof, contractPolicy, contractAction);
+        assertFalse(realPhase0Ok, "LeanIMTPlus deve rejeitar compromisso Fase 0");
+        assertEq(realPhase0Reason, ReasonCodes.REJECTED_INVALID_IDENTITY_PROOF);
     }
 }

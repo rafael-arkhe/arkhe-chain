@@ -1745,4 +1745,117 @@ contract ActionGateTest is Test {
         vm.expectRevert(ActionGate.NonProductionOpenACVerifier.selector);
         gate.setOpenACVerifier(revertingCheck);
     }
+
+    /// @notice Defesa em profundidade BN254 + rotação multi-esquema em G0:
+    ///         - BN254 sem `teeAttestation` -> `REJECTED_MISSING_TEE_ATTESTATION` (sem acionar SafetyPlane/chat);
+    ///         - BN254 com `teeAttestation` inválida -> `REJECTED_INVALID_TEE_ATTESTATION` (sem acionar SafetyPlane/chat);
+    ///         - `BLS12-381` e `PQ STARK` funcionam sob o mesmo envelope tipado no `ProofSchemeRouter`.
+    function test_openac_g0_bn254_requires_valid_tee_and_supports_bls_pq_rotation() public {
+        vm.warp(1_800_000_000);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+
+        LeanIMTPlus leanImt = new LeanIMTPlus(address(this), 3600, 16);
+        (ProofSchemeRouter router,) = _configureLeanImtZkTee(leanImt);
+
+        // Controle de acesso onlyGovernance nos setters ZK/TEE.
+        vm.prank(address(0xBAD1));
+        vm.expectRevert(LeanIMTPlus.Unauthorized.selector);
+        leanImt.setProofSchemeRouter(router);
+
+        bytes32 issuerId = keccak256("issuer.arkhe.rotation.v1");
+        bytes32 leaf0 = keccak256("cred.rotation.0");
+        leanImt.setIssuer(issuerId, true);
+        (, bytes32 root1) = leanImt.registerCredentialLeaf(issuerId, leaf0);
+
+        gate.setOpenACVerifier(leanImt);
+        gate.setOpenACRequired(true);
+
+        (ActionGate.ActionRequestV2 memory req1, bytes32 actionHash1) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+
+        bytes32[] memory emptySiblings = new bytes32[](0);
+        bytes memory dummyEnvelope = abi.encode(bytes32(uint256(1)), bytes32(uint256(2)));
+
+        // 0 chamadas nos 2 casos BN254 rejeitados + exatamente 2 chamadas nos casos válidos BLS12-381 e PQ STARK.
+        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 2);
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 2);
+
+        // 1. BN254 sem teeAttestation -> REJECTED_MISSING_TEE_ATTESTATION (0 chamadas a SafetyPlane/chat).
+        IOpenACVerifier.IdentityProof memory missingTeeProof = IOpenACVerifier.IdentityProof({
+            nullifier: keccak256("null-bn254-missing-tee"),
+            policyId: POLICY_ID,
+            actionHash: actionHash1,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: emptySiblings,
+            issuedAt: nowTs,
+            expiresAt: nowTs + 600,
+            proof: abi.encode(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, dummyEnvelope, bytes(""))
+        });
+        ActionGate.GateResult memory resMissingTee = gate.executeRequestV2WithIdentity(req1, missingTeeProof);
+        assertFalse(resMissingTee.approved);
+        assertEq(resMissingTee.reasonCode, ReasonCodes.REJECTED_MISSING_TEE_ATTESTATION);
+
+        // 2. BN254 com teeAttestation inválida -> REJECTED_INVALID_TEE_ATTESTATION (0 chamadas a SafetyPlane/chat).
+        IOpenACVerifier.IdentityProof memory invalidTeeProof = IOpenACVerifier.IdentityProof({
+            nullifier: keccak256("null-bn254-invalid-tee"),
+            policyId: POLICY_ID,
+            actionHash: actionHash1,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: emptySiblings,
+            issuedAt: nowTs,
+            expiresAt: nowTs + 600,
+            proof: abi.encode(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, dummyEnvelope, hex"deadbeef")
+        });
+        ActionGate.GateResult memory resInvalidTee = gate.executeRequestV2WithIdentity(req1, invalidTeeProof);
+        assertFalse(resInvalidTee.approved);
+        assertEq(resInvalidTee.reasonCode, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION);
+
+        // 3. Rotação para BLS12-381 sob o mesmo envelope tipado (sem TEE obrigatório quando política desativa).
+        bytes32 blsNullifier = keccak256("null-bls12-381");
+        IOpenACVerifier.IdentityProof memory blsProof = IOpenACVerifier.IdentityProof({
+            nullifier: blsNullifier,
+            policyId: POLICY_ID,
+            actionHash: actionHash1,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: emptySiblings,
+            issuedAt: nowTs,
+            expiresAt: nowTs + 600,
+            proof: abi.encode(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, dummyEnvelope, bytes(""))
+        });
+        ActionGate.GateResult memory resBls = gate.executeRequestV2WithIdentity(req1, blsProof);
+        assertTrue(resBls.approved);
+        assertEq(resBls.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, blsNullifier));
+
+        // 4. Rotação para PQ STARK sob o mesmo envelope tipado.
+        (ActionGate.ActionRequestV2 memory req2, bytes32 actionHash2) =
+            _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 2, PROMPT);
+        bytes32 pqNullifier = keccak256("null-pq-stark");
+        IOpenACVerifier.IdentityProof memory pqProof = IOpenACVerifier.IdentityProof({
+            nullifier: pqNullifier,
+            policyId: POLICY_ID,
+            actionHash: actionHash2,
+            issuerId: issuerId,
+            credentialLeaf: leaf0,
+            merkleRoot: root1,
+            leafIndex: 0,
+            merkleSiblings: emptySiblings,
+            issuedAt: nowTs,
+            expiresAt: nowTs + 600,
+            proof: abi.encode(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, dummyEnvelope, bytes(""))
+        });
+        ActionGate.GateResult memory resPq = gate.executeRequestV2WithIdentity(req2, pqProof);
+        assertTrue(resPq.approved);
+        assertEq(resPq.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, pqNullifier));
+    }
 }

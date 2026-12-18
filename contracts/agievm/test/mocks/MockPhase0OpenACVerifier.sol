@@ -81,6 +81,35 @@ contract MockPhase0OpenACVerifier is IOpenACVerifier {
         );
     }
 
+    /// @notice Constrói uma `IdentityProof` Fase 0 exclusiva para testes de contrato sobre este simulador.
+    function buildPhase0IdentityProof(
+        bytes32 nullifier,
+        bytes32 policyId,
+        bytes32 actionHash,
+        bytes32 issuerId,
+        bytes32 credentialLeaf,
+        bytes32 merkleRoot,
+        uint64 issuedAt,
+        uint64 expiresAt
+    ) external view returns (IdentityProof memory) {
+        bytes32 commitment = computePhase0ProofCommitment(
+            nullifier, policyId, actionHash, issuerId, credentialLeaf, merkleRoot, issuedAt, expiresAt
+        );
+        return IdentityProof({
+            nullifier: nullifier,
+            policyId: policyId,
+            actionHash: actionHash,
+            issuerId: issuerId,
+            credentialLeaf: credentialLeaf,
+            merkleRoot: merkleRoot,
+            leafIndex: 0,
+            merkleSiblings: new bytes32[](0),
+            issuedAt: issuedAt,
+            expiresAt: expiresAt,
+            proof: abi.encode(commitment)
+        });
+    }
+
     /// @inheritdoc IOpenACVerifier
     function currentRoot() external view override returns (bytes32) {
         return _currentRoot;
