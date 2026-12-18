@@ -25,6 +25,7 @@ use arkhe_kernel::{classify, AuthorizationDecision, Classification, ContainmentG
 use arkhe_l10n::Locale;
 use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTraceEntry};
 use arkhe_metacognition::{
+    assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
     CalibrationSnapshotContext,
 };
@@ -35,8 +36,10 @@ use arkhe_rag::{
 };
 use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
 use axum::{
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::post,
     Json, Router,
 };
@@ -628,7 +631,14 @@ where
         let scenario_bytes = serde_json::to_vec(&request.scenario).map_err(|e| {
             CognitiveOrchestrationError::InvalidInput(format!("cenário causal inválido: {e}"))
         })?;
-        let _ = &scenario_bytes;
+        let (perception_obs, perception_record) = arkhe_perception::observe(&scenario_bytes, None);
+        let perception = PerceptionObservationSummary {
+            input_digest: perception_obs.input_digest,
+            representation_digest: perception_obs.representation_digest,
+            rejected: perception_obs.rejected,
+            feature_count: perception_obs.feature_count,
+            observation_record_digest: perception_record.digest(),
+        };
 
         let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
         let calibration_bundle = match (&request.cohort_id, &self.calibration) {
@@ -636,24 +646,31 @@ where
             _ => None,
         };
 
-        let (outcome, record) = if let Some((ref report, ref cal_envelopes)) = calibration_bundle {
-            let reader = hydrated.to_evidence_reader(cal_envelopes)?;
-            let predicted_bps = request.predicted_bps.unwrap_or(8_000);
-            self.simulator
-                .simulate_causal_calibrated(
-                    &request.scenario,
-                    Some(CalibrationSnapshotContext {
-                        report: Some(report),
-                        predicted_bps,
-                        evidence: &reader,
-                    }),
-                )
-                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
-        } else {
-            self.simulator
-                .simulate_causal_calibrated(&request.scenario, None)
-                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
-        };
+        let (outcome, mut record) =
+            if let Some((ref report, ref cal_envelopes)) = calibration_bundle {
+                let reader = hydrated.to_evidence_reader(cal_envelopes)?;
+                let predicted_bps = request.predicted_bps.unwrap_or(8_000);
+                self.simulator
+                    .simulate_causal_calibrated(
+                        &request.scenario,
+                        Some(CalibrationSnapshotContext {
+                            report: Some(report),
+                            predicted_bps,
+                            evidence: &reader,
+                        }),
+                    )
+                    .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+            } else {
+                self.simulator
+                    .simulate_causal_calibrated(&request.scenario, None)
+                    .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?
+            };
+        if !record
+            .evidence_refs
+            .contains(&perception.representation_digest)
+        {
+            record.evidence_refs.push(perception.representation_digest);
+        }
 
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
         let persisted_record_hash = self
@@ -683,13 +700,7 @@ where
             capability_tier: outcome.capability_tier,
             scenario_digest: outcome.scenario_digest,
             forecast_digest: outcome.forecast_digest,
-            perception: PerceptionObservationSummary {
-                input_digest: Digest32::ZERO,
-                representation_digest: Digest32::ZERO,
-                rejected: false,
-                feature_count: 0,
-                observation_record_digest: Digest32::ZERO,
-            },
+            perception,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -798,7 +809,15 @@ where
         }
 
         let hydrated = self.store.hydrate_snapshot(&all_refs).await?;
-        let reader = hydrated.to_evidence_reader(&[])?;
+        let calibration_bundle = match (&request.cohort_id, &self.calibration) {
+            (Some(cohort_id), Some(provider)) => provider.latest_cohort_snapshot(cohort_id).await?,
+            _ => None,
+        };
+        let cal_envelopes = calibration_bundle
+            .as_ref()
+            .map(|(_, envs)| envs.as_slice())
+            .unwrap_or(&[]);
+        let reader = hydrated.to_evidence_reader(cal_envelopes)?;
 
         let shadow_input = ShadowRunInput {
             baseline_ref: request.baseline_ref,
@@ -810,8 +829,37 @@ where
             max_ece_regression_bps: request.max_ece_regression_bps,
         };
 
-        let (comparison, record) = evaluate_shadow_traces(&shadow_input, &evaluator_pk, &reader)
-            .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
+        let (comparison, mut record) =
+            evaluate_shadow_traces(&shadow_input, &evaluator_pk, &reader)
+                .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
+
+        let (assessment, meta_record) = assess_with_snapshot(
+            record.input_digest,
+            record.output_digest,
+            record.evidence_refs.clone(),
+            Some(CalibrationSnapshotContext {
+                report: calibration_bundle.as_ref().map(|(report, _)| report),
+                predicted_bps: request.predicted_bps.unwrap_or(8_000),
+                evidence: &reader,
+            }),
+        );
+        for evidence_ref in &meta_record.evidence_refs {
+            if !record.evidence_refs.contains(evidence_ref) {
+                record.evidence_refs.push(*evidence_ref);
+            }
+        }
+        record.confidence_bps = assessment.confidence_bps;
+        record.uncertainty_note = Some(assessment.uncertainty.clone());
+        let metacognitive_assessment = MetacognitiveAssessmentSummary {
+            confidence_bps: assessment.confidence_bps,
+            evidence_coverage_bps: assessment.evidence_coverage_bps,
+            brier_score_ppm: assessment.brier_score_ppm,
+            expected_calibration_error_bps: assessment.expected_calibration_error_bps,
+            calibration_status: assessment.calibration_status,
+            sample_count: assessment.sample_count,
+            uncertainty: assessment.uncertainty,
+            assessment_record_digest: meta_record.digest(),
+        };
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
@@ -838,16 +886,7 @@ where
             candidate_recommended: comparison.recommended_for_review,
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
-            metacognitive_assessment: MetacognitiveAssessmentSummary {
-                confidence_bps: None,
-                evidence_coverage_bps: None,
-                brier_score_ppm: None,
-                expected_calibration_error_bps: None,
-                calibration_status: HistoryStatus::InsufficientHistory,
-                sample_count: 0,
-                uncertainty: String::new(),
-                assessment_record_digest: Digest32::ZERO,
-            },
+            metacognitive_assessment,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -884,6 +923,18 @@ where
             }
         }
 
+        let hydrated = self.store.hydrate_snapshot(&request.evidence_refs).await?;
+        let hydrated_evidence_refs: Vec<Digest32> = hydrated.envelopes.keys().copied().collect();
+        let (perception_obs, perception_record) =
+            arkhe_perception::observe(request.query.as_bytes(), None);
+        let perception = PerceptionObservationSummary {
+            input_digest: perception_obs.input_digest,
+            representation_digest: perception_obs.representation_digest,
+            rejected: perception_obs.rejected,
+            feature_count: perception_obs.feature_count,
+            observation_record_digest: perception_record.digest(),
+        };
+
         let docs: Vec<Document> = request
             .documents
             .iter()
@@ -918,7 +969,7 @@ where
             }
         }
 
-        let (rag_response, record) = ground_retrieved(
+        let (rag_response, mut record) = ground_retrieved(
             request.query.as_bytes(),
             request.answer.as_bytes(),
             citations,
@@ -928,6 +979,17 @@ where
             &request.subject,
         )
         .map_err(|e| CognitiveOrchestrationError::EngineRejected(e.to_string()))?;
+        for &hydrated_ref in &hydrated_evidence_refs {
+            if !record.evidence_refs.contains(&hydrated_ref) {
+                record.evidence_refs.push(hydrated_ref);
+            }
+        }
+        if !record
+            .evidence_refs
+            .contains(&perception.representation_digest)
+        {
+            record.evidence_refs.push(perception.representation_digest);
+        }
 
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
         let persisted_record_hash = self
@@ -952,14 +1014,8 @@ where
             tenant: request.tenant,
             citations: citation_summaries,
             retrieved_doc_ids,
-            perception: PerceptionObservationSummary {
-                input_digest: Digest32::ZERO,
-                representation_digest: Digest32::ZERO,
-                rejected: false,
-                feature_count: 0,
-                observation_record_digest: Digest32::ZERO,
-            },
-            hydrated_evidence_refs: Vec::new(),
+            perception,
+            hydrated_evidence_refs,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -1028,14 +1084,14 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
     }
 }
 
-async fn simulate_handler(
+async fn require_cognition_auth(
     State(ep): State<Arc<CognitiveEndpoint>>,
-    headers: HeaderMap,
-    Json(req): Json<CausalSimulationRequest>,
-) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
-    let locale = resolve_locale(&headers);
+    request: Request,
+    next: Next,
+) -> Result<Response, HttpApiError> {
+    let locale = resolve_locale(request.headers());
     authenticate_delegated_bearer(
-        &headers,
+        request.headers(),
         DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
             allow_static_dev_token: ep.allow_static_dev_token,
@@ -1044,6 +1100,15 @@ async fn simulate_handler(
         },
         locale,
     )?;
+    Ok(next.run(request).await)
+}
+
+async fn simulate_handler(
+    State(ep): State<Arc<CognitiveEndpoint>>,
+    headers: HeaderMap,
+    Json(req): Json<CausalSimulationRequest>,
+) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
+    let locale = resolve_locale(&headers);
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1058,16 +1123,6 @@ async fn plan_handler(
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_delegated_bearer(
-        &headers,
-        DelegatedAuthPolicy {
-            delegation_key: ep.delegation_key.as_deref(),
-            allow_static_dev_token: ep.allow_static_dev_token,
-            static_token: &ep.token,
-            static_actor: "cognition-static-dev",
-        },
-        locale,
-    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1082,16 +1137,6 @@ async fn shadow_rsi_handler(
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_delegated_bearer(
-        &headers,
-        DelegatedAuthPolicy {
-            delegation_key: ep.delegation_key.as_deref(),
-            allow_static_dev_token: ep.allow_static_dev_token,
-            static_token: &ep.token,
-            static_actor: "cognition-static-dev",
-        },
-        locale,
-    )?;
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1106,22 +1151,26 @@ async fn rag_ground_handler(
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    authenticate_delegated_bearer(
-        &headers,
-        DelegatedAuthPolicy {
-            delegation_key: ep.delegation_key.as_deref(),
-            allow_static_dev_token: ep.allow_static_dev_token,
-            static_token: &ep.token,
-            static_actor: "cognition-static-dev",
-        },
-        locale,
-    )?;
     let resp = ep
         .engine
         .ground_rag(req)
         .await
         .map_err(|e| map_http_error(e, locale))?;
     Ok(Json(resp))
+}
+
+pub(crate) fn router_raw(endpoint: Arc<CognitiveEndpoint>) -> Router {
+    http_routes::cognition_routes_raw(
+        post(simulate_handler),
+        post(plan_handler),
+        post(shadow_rsi_handler),
+        post(rag_ground_handler),
+    )
+    .route_layer(middleware::from_fn_with_state(
+        endpoint.clone(),
+        require_cognition_auth,
+    ))
+    .with_state(endpoint)
 }
 
 /// Monta o roteador Axum autenticado das rotas `/v1/cognition/*`.
@@ -1132,5 +1181,9 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
         post(shadow_rsi_handler),
         post(rag_ground_handler),
     )
+    .route_layer(middleware::from_fn_with_state(
+        endpoint.clone(),
+        require_cognition_auth,
+    ))
     .with_state(endpoint)
 }

@@ -897,7 +897,9 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         server::{build_router, LiveState},
     };
     use arkhe_runtime_client::{sign_delegated_runtime_token, DelegatedRuntimeTokenClaims};
-    use arkhe_world_model::{CausalEdge, CausalGraph, CausalScenario, Intervention};
+    use arkhe_world_model::{
+        CausalEdge, CausalGraph, CausalScenario, Intervention, DEFAULT_MINIMUM_SAMPLES,
+    };
     use arkhe_wormgraph::retention::RetentionPolicy;
     use axum::{
         body::{to_bytes, Body},
@@ -946,8 +948,9 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
     let (resolver, policy_binding) =
         RuntimePolicyResolver::from_signed_bundle(bundle, trust_store, 1, None, now).unwrap();
 
-    let calibration_service =
-        Arc::new(CalibrationProjectionService::new(store.clone(), 4).unwrap());
+    let calibration_service = Arc::new(
+        CalibrationProjectionService::new(store.clone(), DEFAULT_MINIMUM_SAMPLES).unwrap(),
+    );
     let delegation_key = b"cognition-calibration-hmac-secret-32bytes".to_vec();
     let static_token = "static-dev-token-must-be-rejected-when-disabled".to_string();
 
@@ -1078,7 +1081,6 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
             Method::POST,
             "/v1/calibration/outcomes",
             json!({
-                "cohort_id": cohort_id,
                 "prediction_ref": pred_ref,
                 "observed": true,
                 "resolved_at": now - 35,
@@ -1088,7 +1090,8 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         .unwrap();
     assert_eq!(out_resp.status(), StatusCode::OK);
 
-    for (idx, observed) in [(2u32, true), (3u32, true), (4u32, false)] {
+    for idx in 2..=DEFAULT_MINIMUM_SAMPLES {
+        let observed = idx <= 15;
         let pair_resp = app
             .clone()
             .oneshot(send_json(
@@ -1105,7 +1108,14 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
             ))
             .await
             .unwrap();
-        assert_eq!(pair_resp.status(), StatusCode::OK);
+        let status = pair_resp.status();
+        let body = to_bytes(pair_resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "pair {idx} falhou com body: {}",
+            String::from_utf8_lossy(&body)
+        );
     }
     calibration_service.flush_all().await.unwrap();
 
@@ -1125,7 +1135,10 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
     let snap_json: Value =
         serde_json::from_slice(&to_bytes(snap_resp.into_body(), usize::MAX).await.unwrap())
             .unwrap();
-    assert_eq!(snap_json["sample_count"].as_u64(), Some(4));
+    assert_eq!(
+        snap_json["sample_count"].as_u64(),
+        Some(u64::from(DEFAULT_MINIMUM_SAMPLES))
+    );
 
     let assess_resp = app
         .clone()

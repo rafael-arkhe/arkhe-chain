@@ -5,6 +5,7 @@ use arkhe_kernel::{
 };
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
+    calibration::CalibrationProjectionService,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
@@ -254,7 +255,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mTLS gRPC federation coordinator initialized fail-closed from environment"
         );
     }
-    let state = Arc::new(LiveState {
+    let calibration_service = Arc::new(
+        CalibrationProjectionService::new(
+            store.clone(),
+            arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
+        )
+        .map_err(std::io::Error::other)?,
+    );
+    let state = LiveState {
         runtime: Runtime { gate },
         store,
         policy,
@@ -272,7 +280,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         federation,
         calibration: None,
         cognition_orchestrator: None,
-    });
+    }
+    .into_shared_with_cognition(calibration_service);
     let app = build_router(state).merge(control_plane_routes);
 
     let app = match build_ap2_role_router_from_env(&api_token_for_mount)
