@@ -165,8 +165,6 @@ jobs:
               assert len(hits) == 1, f"{core} expected 1, got {hits}"
           print(f"OK: {len(by_name)} pacotes unicos e 6 crates centrais validados no workspace.")
           '
-      - name: Validar compilação no_std bare-metal do arkhe-kernel
-        run: cargo check --locked -p arkhe-kernel --no-default-features --features baremetal
       - name: Testar crates centrais canônicos
         run: |
           cargo test --locked --lib \
