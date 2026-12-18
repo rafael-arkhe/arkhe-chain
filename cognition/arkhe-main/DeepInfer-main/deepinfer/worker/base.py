@@ -38,6 +38,29 @@ logger = init_logger(__name__)
 
 _PR_SET_PDEATHSIG = 1
 
+ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = frozenset(
+    {
+        "clone_and_zero_states_and_blocks_on_default_stream",
+        "execute_model_step",
+        "flush_inflight_reqs",
+        "init_cache_engine",
+        "load_model",
+        "profile_num_available_blocks",
+        "stop",
+        "warm_up_model",
+    }
+)
+
+
+def validate_worker_method(
+    method: str,
+    allowed_methods: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS,
+) -> str:
+    """Validate that a slave worker RPC method name is explicitly allowlisted."""
+    if not isinstance(method, str) or not method or method.startswith("_") or method not in allowed_methods:
+        raise ValueError(f"Disallowed worker RPC method: {method!r}")
+    return method
+
 
 def set_pdeathsig(sig: int = signal.SIGKILL) -> None:
     """Ask the kernel to send `sig` to this process when its parent dies (libc prctl)."""
@@ -54,6 +77,8 @@ class WorkerBase:
     inference, each worker is assigned a partition of the model. Per-step
     model execution lives in the concrete Worker (deepinfer/worker/worker.py).
     """
+
+    ALLOWED_SLAVE_WORKER_METHODS: frozenset[str] = ALLOWED_SLAVE_WORKER_METHODS
 
     def __init__(
         self,
@@ -129,8 +154,14 @@ class WorkerBase:
     def start_slave_worker_loop(self) -> None:
         set_pdeathsig(signal.SIGKILL)
         while True:
-            method, kwargs = cp_broadcast_object(None)
-            getattr(self, method)(**kwargs)
+            payload = cp_broadcast_object(None)
+            if not isinstance(payload, tuple) or len(payload) != 2:
+                raise ValueError(f"Invalid worker RPC payload: expected (method, kwargs) tuple, got {type(payload).__name__}")
+            method, kwargs = payload
+            validated_method = validate_worker_method(method, self.ALLOWED_SLAVE_WORKER_METHODS)
+            if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
+                raise ValueError("Invalid worker RPC kwargs: expected dict[str, Any]")
+            getattr(self, validated_method)(**kwargs)
 
     def stop(self) -> None:
         # `os._exit(0)` below skips destructors, which would leave the driver worker's UB
