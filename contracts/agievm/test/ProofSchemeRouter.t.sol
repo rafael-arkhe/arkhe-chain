@@ -3,12 +3,38 @@ pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
 import {stdJson} from "forge-std/StdJson.sol";
+import {DeployProofSchemeAdapters} from "../script/DeployProofSchemeAdapters.s.sol";
 import {IProofSchemeVerifier} from "../src/IProofSchemeVerifier.sol";
 import {IWinterfellStarkVerifier} from "../src/IWinterfellStarkVerifier.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {Bls12381GoldenVectors} from "./mocks/Bls12381GoldenVectors.sol";
 import {MockWinterfellStarkVerifier} from "./mocks/MockWinterfellStarkVerifier.sol";
+
+/// @notice Stub compatível com `IWinterfellStarkVerifier` sem `IS_TEST_ONLY_MOCK` para validar
+///         o fluxo de registro em redes não-locais no script `DeployProofSchemeAdapters`.
+contract ProductionStylusWinterfellStub is IWinterfellStarkVerifier {
+    bytes32 public immutable override pinnedImageId;
+    uint32 public immutable override minSecurityBits;
+
+    constructor(bytes32 pinnedImageId_, uint32 minSecurityBits_) {
+        pinnedImageId = pinnedImageId_;
+        minSecurityBits = minSecurityBits_;
+    }
+
+    function verifyProofEnvelope(bytes32 proofSchemeId, bytes calldata, bytes32[] calldata)
+        external
+        pure
+        override
+        returns (bool valid, bytes32 reasonCode)
+    {
+        if (proofSchemeId != ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
+        return (false, ReasonCodes.REJECTED_INVALID_PROOF);
+    }
+}
 
 /// @title ProofSchemeRouterTest
 /// @notice Suíte consumidora Foundry que fixa o contrato ABI entre `IWinterfellStarkVerifier`,
@@ -143,5 +169,82 @@ contract ProofSchemeRouterTest is Test {
             unconfigured.verifyProofEnvelope(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, envelope, inputs);
         assertFalse(okUnconf);
         assertEq(reasonUnconf, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+    }
+
+    function _buildBlsDeployConfig() internal pure returns (DeployProofSchemeAdapters.Bls12381VkConfig memory) {
+        Bls12381GoldenVectors.GoldenVk memory v = Bls12381GoldenVectors.vk();
+        uint256[4][] memory icRaw = Bls12381GoldenVectors.icArray();
+        bytes[] memory icBytes = new bytes[](icRaw.length);
+        for (uint256 i = 0; i < icRaw.length; i++) {
+            icBytes[i] = abi.encodePacked(icRaw[i]);
+        }
+        return DeployProofSchemeAdapters.Bls12381VkConfig({
+            pinnedImageId: Bls12381GoldenVectors.BLS_IMAGE_ID,
+            alpha1: abi.encodePacked(v.alpha1),
+            beta2: abi.encodePacked(v.beta2),
+            gamma2: abi.encodePacked(v.gamma2),
+            delta2: abi.encodePacked(v.delta2),
+            ic: icBytes
+        });
+    }
+
+    /// @notice Em redes não-locais (ex.: Arbitrum Sepolia 421614), `DeployProofSchemeAdapters`
+    ///         rejeita `externalVerifier == address(0)` e `MockWinterfellStarkVerifier`
+    ///         (`IS_TEST_ONLY_MOCK == true`), aceitando apenas um verificador de produção Stylus.
+    function test_deployProofSchemeAdapters_rejectsMockAndZeroVerifierOnNonLocalNetwork() public {
+        uint256 arbitrumSepolia = 421614;
+        vm.chainId(arbitrumSepolia);
+
+        ProofSchemeRouter deployRouter = new ProofSchemeRouter(DEFAULT_SENDER);
+        DeployProofSchemeAdapters deployScript = new DeployProofSchemeAdapters();
+        DeployProofSchemeAdapters.Bls12381VkConfig memory blsCfg = _buildBlsDeployConfig();
+
+        // 1. externalVerifier == address(0) deve reverter em rede não-local.
+        DeployProofSchemeAdapters.PqStarkConfig memory zeroCfg = DeployProofSchemeAdapters.PqStarkConfig({
+            governance: address(this), pinnedImageId: PQ_IMAGE_ID, minSecurityBits: 96, externalVerifier: address(0)
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployProofSchemeAdapters.MissingExternalWinterfellVerifier.selector, arbitrumSepolia
+            )
+        );
+        deployScript.run(deployRouter, blsCfg, zeroCfg);
+
+        // 2. MockWinterfellStarkVerifier (IS_TEST_ONLY_MOCK == true) deve reverter em rede não-local.
+        DeployProofSchemeAdapters.PqStarkConfig memory mockCfg = DeployProofSchemeAdapters.PqStarkConfig({
+            governance: address(this),
+            pinnedImageId: PQ_IMAGE_ID,
+            minSecurityBits: 96,
+            externalVerifier: address(mockWinterfell)
+        });
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployProofSchemeAdapters.MockVerifierForbiddenOnNonLocalNetwork.selector,
+                address(mockWinterfell),
+                arbitrumSepolia
+            )
+        );
+        deployScript.run(deployRouter, blsCfg, mockCfg);
+
+        // 3. Verificador compatível com IWinterfellStarkVerifier de produção (sem IS_TEST_ONLY_MOCK)
+        //    é aceito e registra PROOF_SCHEME_PQ_STARK_HASH no ProofSchemeRouter.
+        ProductionStylusWinterfellStub prodVerifier = new ProductionStylusWinterfellStub(PQ_IMAGE_ID, 127);
+        DeployProofSchemeAdapters.PqStarkConfig memory prodCfg = DeployProofSchemeAdapters.PqStarkConfig({
+            governance: address(this),
+            pinnedImageId: PQ_IMAGE_ID,
+            minSecurityBits: 96,
+            externalVerifier: address(prodVerifier)
+        });
+        (, PqStarkVerifierAdapter deployedPqAdapter) = deployScript.run(deployRouter, blsCfg, prodCfg);
+        assertEq(
+            deployRouter.resolveSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH),
+            address(deployedPqAdapter),
+            "DeployProofSchemeAdapters deve registrar PqStarkVerifierAdapter em rede nao-local"
+        );
+        assertEq(
+            deployedPqAdapter.externalVerifier(),
+            address(prodVerifier),
+            "PqStarkVerifierAdapter deve apontar para o verificador Stylus de producao"
+        );
     }
 }

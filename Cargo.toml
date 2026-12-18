@@ -169,6 +169,7 @@ exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
+  "contracts/agievm/stylus-winterfell",
 ]
 
 [workspace.package]
