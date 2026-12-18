@@ -11,7 +11,7 @@ use arkhe_runtime::portable_wer::{
 };
 use arkhe_wormgraph::{
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
-    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
+    regenerate::{advance_peaks, CheckpointBinding, PROFILE_DIGEST_HEX},
     WormGraph,
 };
 use async_trait::async_trait;
@@ -441,6 +441,46 @@ pub struct AskAnchorCustodyProof {
     pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
 }
 
+/// Cached incremental MMR peak frontier for the linear `ask_proof_anchors` chain.
+///
+/// Tracks the latest committed leaf count, MMR peak digests, and head row identity
+/// (`last_event_id`, `last_anchored_at`) so subsequent events advance in `O(log N)`
+/// via `arkhe_wormgraph::regenerate::advance_peaks` without scanning historical rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnchorFrontier {
+    pub leaf_count: u64,
+    pub peaks: Vec<Digest32>,
+    pub last_event_id: Option<String>,
+    pub last_anchored_at: Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>>,
+}
+
+impl AnchorFrontier {
+    /// Construct a validated frontier from a committed head anchor row's signed checkpoint.
+    pub fn from_checkpoint(
+        event_id: String,
+        anchored_at: sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+        checkpoint: &SignedCheckpoint,
+    ) -> Result<Self, String> {
+        if checkpoint.leaf_count == 0 {
+            return Err("checkpoint leaf_count must be positive".into());
+        }
+        if checkpoint.peaks.len() != checkpoint.leaf_count.count_ones() as usize {
+            return Err(format!(
+                "checkpoint peak count {} does not match leaf_count {} popcount {}",
+                checkpoint.peaks.len(),
+                checkpoint.leaf_count,
+                checkpoint.leaf_count.count_ones()
+            ));
+        }
+        Ok(Self {
+            leaf_count: checkpoint.leaf_count,
+            peaks: checkpoint.peaks.iter().copied().map(Digest32).collect(),
+            last_event_id: Some(event_id),
+            last_anchored_at: Some(anchored_at),
+        })
+    }
+}
+
 /// Production custody configuration for `arkhe-ask` proof anchoring.
 ///
 /// Signs retrieval checkpoints through an external KMS/HSM (`KmsHsmSigner` / `HttpKmsBackend`),
@@ -604,12 +644,31 @@ impl AskCustodyConfig {
         issued_at: u64,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
-        let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
-        let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
-        hashes.extend_from_slice(existing_hashes);
-        hashes.push(envelope.record_hash);
+        let mut prev_leaf_count = 0u64;
+        let mut prev_peaks: Vec<Digest32> = Vec::new();
+        for &hash in existing_hashes {
+            let snap = advance_peaks(prev_leaf_count, &prev_peaks, hash)
+                .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
+            prev_leaf_count = snap.leaf_count;
+            prev_peaks = snap.peaks;
+        }
+        self.seal_event_from_peaks(event, prev_leaf_count, &prev_peaks, issued_at, timeout)
+    }
 
-        let mmr = rebuild(&hashes).map_err(|e| format!("MMR rebuild failed: {e:?}"))?;
+    /// Build a policy-bound `EvidenceEnvelope` and seal a KMS-signed, RFC 3161 CMS-timestamped
+    /// retrieval checkpoint by advancing `(prev_leaf_count, prev_peaks)` in `O(log N)` via
+    /// [`arkhe_wormgraph::regenerate::advance_peaks`].
+    pub fn seal_event_from_peaks(
+        &self,
+        event: &VerifiedEvent,
+        prev_leaf_count: u64,
+        prev_peaks: &[Digest32],
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
+        let mmr = advance_peaks(prev_leaf_count, prev_peaks, envelope.record_hash)
+            .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
         let profile_digest = Digest32(
             hex::decode(PROFILE_DIGEST_HEX)
                 .map_err(|e| e.to_string())?
@@ -756,7 +815,7 @@ pub trait ProofJournal: Send + Sync {
 pub struct InMemoryCustodyJournal {
     custody: Arc<AskCustodyConfig>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
-    hashes: tokio::sync::Mutex<Vec<Digest32>>,
+    frontier: tokio::sync::Mutex<AnchorFrontier>,
 }
 
 impl InMemoryCustodyJournal {
@@ -764,7 +823,7 @@ impl InMemoryCustodyJournal {
         Self {
             custody,
             rekor: None,
-            hashes: tokio::sync::Mutex::new(Vec::new()),
+            frontier: tokio::sync::Mutex::new(AnchorFrontier::default()),
         }
     }
 
@@ -779,12 +838,19 @@ impl InMemoryCustodyJournal {
     ) -> Result<(String, AskAnchorCustodyProof), String> {
         let event = VerifiedEvent::new(proof.clone());
         let event_id = event.event_id.clone();
-        let mut hashes = self.hashes.lock().await;
+        let mut frontier = self.frontier.lock().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let (envelope, mut custody_proof) = self.custody.seal_event(&event, &hashes, now)?;
+        let timeout = external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS");
+        let (_envelope, mut custody_proof) = self.custody.seal_event_from_peaks(
+            &event,
+            frontier.leaf_count,
+            &frontier.peaks,
+            now,
+            timeout,
+        )?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
             let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
@@ -794,7 +860,15 @@ impl InMemoryCustodyJournal {
                 .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
             custody_proof.rekor_witness = Some(witness);
         }
-        hashes.push(envelope.record_hash);
+        frontier.leaf_count = custody_proof.checkpoint.leaf_count;
+        frontier.peaks = custody_proof
+            .checkpoint
+            .peaks
+            .iter()
+            .copied()
+            .map(Digest32)
+            .collect();
+        frontier.last_event_id = Some(event_id.clone());
         Ok((event_id, custody_proof))
     }
 }
