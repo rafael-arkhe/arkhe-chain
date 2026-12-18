@@ -3,12 +3,16 @@ from .gate import GateDecision, MetacognitiveGate
 from .graduated_response import (
     AuthorityToken,
     AuthorityTokenError,
+    DitlApprovalError,
     GraduatedResponse,
     GraduatedStage,
     ProvisionalPermissionState,
     ProvisionalPermissionToken,
+    SafetyLeaseVerificationError,
+    SafetyLeaseVerifierProtocol,
     StageJumpError,
     StageTransition,
+    require_native_safety_lease_module,
 )
 from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
 from .rollback import (
@@ -26,6 +30,7 @@ __all__ = [
     "Checkpoint",
     "CheckpointHandle",
     "ContainmentStatus",
+    "DitlApprovalError",
     "GateDecision",
     "GraduatedResponse",
     "GraduatedStage",
@@ -38,7 +43,10 @@ __all__ = [
     "ProvisionalPermissionToken",
     "RollbackManager",
     "RollbackVerificationError",
+    "SafetyLeaseVerificationError",
+    "SafetyLeaseVerifierProtocol",
     "StageJumpError",
     "StageTransition",
     "VerificationOutcome",
+    "require_native_safety_lease_module",
 ]

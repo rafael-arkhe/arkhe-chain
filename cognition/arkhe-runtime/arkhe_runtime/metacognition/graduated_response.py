@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
+
+try:
+    import arkhe_native as _arkhe_native
+except ImportError:  # pragma: no cover - falhar fechado se o binding nativo não estiver instalado
+    _arkhe_native = None
 
 
 class GraduatedStage(IntEnum):
@@ -34,6 +40,63 @@ class StageJumpError(ValueError):
 
 class AuthorityTokenError(ValueError):
     """Raised fail-closed when an AuthorityToken is missing, expired, revoked, or out of scope."""
+
+
+class SafetyLeaseVerificationError(AuthorityTokenError):
+    """Erro tipado fail-closed para falhas do verificador nativo arkhe-safety-lease-core."""
+
+
+class DitlApprovalError(ValueError):
+    """Erro tipado fail-closed para envelopes de aprovação DITL inválidos, expirados ou replayed."""
+
+
+@runtime_checkable
+class SafetyLeaseVerifierProtocol(Protocol):
+    """Protocolo canônico de verificação L8 delegado ao binding nativo `arkhe_native`."""
+
+    @property
+    def bus_path(self) -> str | None: ...
+
+    def verify_lease_at(
+        self,
+        lease_json: str,
+        now_unix_secs: int | None = None,
+    ) -> Mapping[str, Any]: ...
+
+    def verify_from_bus(self) -> Mapping[str, Any]: ...
+
+    def verify_authority_token(
+        self,
+        token_id: str,
+        subject_did: str,
+        capability_scope: str,
+        epoch_id: int,
+        issued_at_unix_secs: int,
+        ttl_secs: int,
+        stage_ceiling: int,
+        key_id: str,
+        signature_hex: str,
+        required_scope: str,
+        now_unix_secs: int | None = None,
+    ) -> None: ...
+
+    def verify_ditl_approval(
+        self,
+        envelope_json: str,
+        expected_token_id: str,
+        expected_operation_id: str,
+        expected_epoch_id: int,
+        now_unix_secs: int | None = None,
+    ) -> str: ...
+
+
+def require_native_safety_lease_module() -> Any:
+    """Retorna o módulo `arkhe_native` com `SafetyLeaseVerifier` ou falha fechado."""
+    if _arkhe_native is None or not hasattr(_arkhe_native, "SafetyLeaseVerifier"):
+        raise SafetyLeaseVerificationError(
+            "arkhe_native_unavailable: extensão nativa arkhe_native com SafetyLeaseVerifier é obrigatória."
+        )
+    return _arkhe_native
 
 
 def _coerce_stage(stage: GraduatedStage | int) -> GraduatedStage:
@@ -107,6 +170,8 @@ class AuthorityToken:
     ttl_secs: float
     stage_ceiling: GraduatedStage = GraduatedStage.SANDBOX_HOLD
     signature_hex: str = ""
+    key_id: str = ""
+    lease_json: str | None = None
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
         now = time.time() if now_unix_secs is None else float(now_unix_secs)
@@ -191,6 +256,7 @@ class ProvisionalPermissionToken:
     uncertainty_reason: str = ""
     ditl_approval_hash: str | None = None
     stage: GraduatedStage = GraduatedStage.SANDBOX_HOLD
+    epoch_id: int = 0
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:

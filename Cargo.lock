@@ -2106,9 +2106,11 @@ version = "0.1.0"
 dependencies = [
  "arkhe-core",
  "arkhe-metacognition",
+ "arkhe-safety-lease-core",
  "arkhe-tee",
  "arkhe-verify-core",
  "blake3",
+ "ed25519-dalek",
  "hex",
  "pyo3",
  "serde",

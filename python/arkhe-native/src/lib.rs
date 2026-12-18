@@ -6,8 +6,10 @@
 //!   atestação RFC-0002 com CBOR canônico, Ed25519 e FIPS 204 ML-DSA-65;
 //! - `arkhe-metacognition`: gate metacognitivo MG-1..MG-7 e hash canônico de pesos.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arkhe_core::{Digest32, CONSTITUTIONAL_MANIFEST_SHA256, CONSTITUTIONAL_MANIFEST_VERSION};
 use arkhe_metacognition::{
@@ -16,6 +18,15 @@ use arkhe_metacognition::{
     LedgerEntry as RustLedgerEntry, MetacognitiveGate as RustMetacognitiveGate, WeightPayload,
     WeightTensor, DEFAULT_ALLOWED_SCOPES, FORBIDDEN_AUTHORITY_TOKENS, REJECTED_AUTHORITY_VIOLATION,
     REJECTED_UNVERIFIED_FORGETTING,
+};
+use arkhe_safety_lease_core::{
+    derive_evm_proof_hash as rust_derive_evm_proof_hash,
+    encode_canonical_signing_bytes_v2 as rust_encode_canonical_signing_bytes_v2, SafetyEpochLease,
+    SafetyEpochLeaseVerifier as RustSafetyEpochLeaseVerifier,
+    SafetyLeaseError as RustSafetyLeaseError, SharedMemoryLeaseBus as RustSharedMemoryLeaseBus,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DEFAULT_SAFETY_LEASE_BUS_PATH, EVM_HEARTBEAT_PROOF_DOMAIN,
+    GOLDEN_VECTORS_V2_JSON, SAFETY_EPOCH_LEASE_DOMAIN, SAFETY_EPOCH_LEASE_VERSION,
+    SAFETY_LEASE_BUS_PATH_ENV,
 };
 use arkhe_tee::co_attestation::{
     derive_co_attestation_report_data_v1 as rust_derive_co_attestation_report_data,
@@ -31,6 +42,7 @@ use arkhe_verify_core::mmr::{
     verify_inclusion_proof_bytes_checked, InclusionProof, Mmr as RustMmrV2,
     AKG_MMR_V2_PROFILE_DIGEST_HEX, AKG_MMR_V2_PROFILE_ID, AKG_MMR_V2_PROFILE_VERSION,
 };
+use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, VerifyingKey};
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyString, PyTuple};
@@ -1424,6 +1436,782 @@ fn evaluate_proof_scheme_policy(
     Ok(policy.evaluate(now_secs))
 }
 
+// ---------------------------------------------------------------------------
+// arkhe-safety-lease-core: SafetyEpochLease v2, SharedMemoryLeaseBus & DITL
+// ---------------------------------------------------------------------------
+
+pub const AUTHORITY_TOKEN_DOMAIN: &[u8] = b"ARKHE:SAFETY:AUTHORITY_TOKEN:v1\0";
+pub const DITL_APPROVAL_DOMAIN: &[u8] = b"ARKHE:SAFETY:DITL_APPROVAL:v1\0";
+
+pyo3::create_exception!(_native, PySafetyLeaseError, PyValueError);
+
+fn safety_lease_err_to_py(err: RustSafetyLeaseError) -> PyErr {
+    PySafetyLeaseError::new_err(err.to_string())
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_ed25519_verifying_key_hex(raw_hex: &str, field: &str) -> PyResult<VerifyingKey> {
+    let trimmed = raw_hex.trim().strip_prefix("0x").unwrap_or(raw_hex.trim());
+    let bytes = hex::decode(trimmed)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("{field}: hex inválido ({e})")))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        PySafetyLeaseError::new_err(format!("{field}: chave pública Ed25519 deve ter 32 bytes"))
+    })?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("{field}: chave Ed25519 inválida ({e})")))
+}
+
+fn parse_ed25519_signing_key_hex(raw_hex: &str, field: &str) -> PyResult<SigningKey> {
+    let trimmed = raw_hex.trim().strip_prefix("0x").unwrap_or(raw_hex.trim());
+    let bytes = hex::decode(trimmed)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("{field}: hex inválido ({e})")))?;
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        PySafetyLeaseError::new_err(format!("{field}: chave secreta Ed25519 deve ter 32 bytes"))
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+fn parse_ed25519_signature_hex(raw_hex: &str, field: &str) -> PyResult<Ed25519Signature> {
+    let trimmed = raw_hex.trim().strip_prefix("0x").unwrap_or(raw_hex.trim());
+    let bytes = hex::decode(trimmed)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("{field}: hex inválido ({e})")))?;
+    let arr: [u8; 64] = bytes.try_into().map_err(|_| {
+        PySafetyLeaseError::new_err(format!("{field}: assinatura Ed25519 deve ter 64 bytes"))
+    })?;
+    Ok(Ed25519Signature::from_bytes(&arr))
+}
+
+fn encode_authority_token_signing_bytes_internal(
+    token_id: &str,
+    subject_did: &str,
+    capability_scope: &str,
+    epoch_id: u64,
+    issued_at_unix_secs: u64,
+    ttl_secs: u64,
+    stage_ceiling: u8,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        AUTHORITY_TOKEN_DOMAIN.len()
+            + 4 * 3
+            + token_id.len()
+            + subject_did.len()
+            + capability_scope.len()
+            + 8 * 3
+            + 1,
+    );
+    buf.extend_from_slice(AUTHORITY_TOKEN_DOMAIN);
+    buf.extend_from_slice(&(token_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(token_id.as_bytes());
+    buf.extend_from_slice(&(subject_did.len() as u32).to_le_bytes());
+    buf.extend_from_slice(subject_did.as_bytes());
+    buf.extend_from_slice(&(capability_scope.len() as u32).to_le_bytes());
+    buf.extend_from_slice(capability_scope.as_bytes());
+    buf.extend_from_slice(&epoch_id.to_le_bytes());
+    buf.extend_from_slice(&issued_at_unix_secs.to_le_bytes());
+    buf.extend_from_slice(&ttl_secs.to_le_bytes());
+    buf.push(stage_ceiling);
+    buf
+}
+
+fn encode_ditl_approval_signing_bytes_internal(
+    token_id: &str,
+    operation_id: &str,
+    epoch_id: u64,
+    key_id: &str,
+    approved_at_unix_secs: u64,
+    ttl_secs: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        DITL_APPROVAL_DOMAIN.len()
+            + 4 * 3
+            + token_id.len()
+            + operation_id.len()
+            + key_id.len()
+            + 8 * 3,
+    );
+    buf.extend_from_slice(DITL_APPROVAL_DOMAIN);
+    buf.extend_from_slice(&(token_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(token_id.as_bytes());
+    buf.extend_from_slice(&(operation_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(operation_id.as_bytes());
+    buf.extend_from_slice(&epoch_id.to_le_bytes());
+    buf.extend_from_slice(&(key_id.len() as u32).to_le_bytes());
+    buf.extend_from_slice(key_id.as_bytes());
+    buf.extend_from_slice(&approved_at_unix_secs.to_le_bytes());
+    buf.extend_from_slice(&ttl_secs.to_le_bytes());
+    buf
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DitlApprovalEnvelope {
+    token_id: String,
+    operation_id: String,
+    epoch_id: u64,
+    key_id: String,
+    verifying_key_hex: String,
+    approved_at_unix_secs: u64,
+    ttl_secs: u64,
+    signature_hex: String,
+}
+
+fn lease_to_py_dict<'py>(
+    py: Python<'py>,
+    lease: &SafetyEpochLease,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("version", lease.version)?;
+    d.set_item("epoch_id", lease.epoch_id)?;
+    d.set_item("juno_block_height", lease.juno_block_height)?;
+    d.set_item("juno_block_time_secs", lease.juno_block_time_secs)?;
+    d.set_item("juno_block_hash", &lease.juno_block_hash)?;
+    d.set_item("evm_proof_hash", &lease.evm_proof_hash)?;
+    d.set_item("global_estop", lease.global_estop)?;
+    d.set_item("safety_veto_active", lease.safety_veto_active)?;
+    d.set_item("local_estop_revoked", lease.local_estop_revoked)?;
+    d.set_item("revocation_reason", lease.revocation_reason.as_deref())?;
+    d.set_item("issued_at_unix_secs", lease.issued_at_unix_secs)?;
+    d.set_item("ttl_secs", lease.ttl_secs)?;
+    d.set_item("max_clock_skew_secs", lease.max_clock_skew_secs)?;
+    d.set_item("threshold", lease.threshold)?;
+    Ok(d)
+}
+
+#[pyfunction]
+fn derive_evm_proof_hash(
+    juno_block_height: u64,
+    juno_block_time_secs: u64,
+    juno_block_hash: &str,
+) -> String {
+    hex::encode(rust_derive_evm_proof_hash(
+        juno_block_height,
+        juno_block_time_secs,
+        juno_block_hash,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    version,
+    epoch_id,
+    juno_block_height,
+    juno_block_time_secs,
+    juno_block_hash,
+    evm_proof_hash,
+    global_estop,
+    safety_veto_active,
+    local_estop_revoked,
+    revocation_reason,
+    issued_at_unix_secs,
+    ttl_secs,
+    max_clock_skew_secs,
+    threshold
+))]
+#[allow(clippy::too_many_arguments)]
+fn encode_canonical_signing_bytes_v2<'py>(
+    py: Python<'py>,
+    version: u32,
+    epoch_id: u64,
+    juno_block_height: u64,
+    juno_block_time_secs: u64,
+    juno_block_hash: &str,
+    evm_proof_hash: &str,
+    global_estop: bool,
+    safety_veto_active: bool,
+    local_estop_revoked: bool,
+    revocation_reason: Option<&str>,
+    issued_at_unix_secs: u64,
+    ttl_secs: u64,
+    max_clock_skew_secs: u64,
+    threshold: u32,
+) -> Bound<'py, PyBytes> {
+    let bytes = rust_encode_canonical_signing_bytes_v2(
+        version,
+        epoch_id,
+        juno_block_height,
+        juno_block_time_secs,
+        juno_block_hash,
+        evm_proof_hash,
+        global_estop,
+        safety_veto_active,
+        local_estop_revoked,
+        revocation_reason,
+        issued_at_unix_secs,
+        ttl_secs,
+        max_clock_skew_secs,
+        threshold,
+    );
+    PyBytes::new(py, &bytes)
+}
+
+#[pyfunction]
+fn sign_safety_lease_v2(lease_json: &str, key_id: &str, secret_key_hex: &str) -> PyResult<String> {
+    if key_id.trim().is_empty() {
+        return Err(PySafetyLeaseError::new_err("key_id deve ser não vazio"));
+    }
+    let sk = parse_ed25519_signing_key_hex(secret_key_hex, "secret_key_hex")?;
+    let mut lease: SafetyEpochLease = serde_json::from_str(lease_json)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("lease_json inválido: {e}")))?;
+    lease.sign_with(key_id, &sk);
+    serde_json::to_string(&lease)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("falha ao serializar lease: {e}")))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn encode_authority_token_signing_bytes<'py>(
+    py: Python<'py>,
+    token_id: &str,
+    subject_did: &str,
+    capability_scope: &str,
+    epoch_id: u64,
+    issued_at_unix_secs: u64,
+    ttl_secs: u64,
+    stage_ceiling: u8,
+) -> Bound<'py, PyBytes> {
+    let bytes = encode_authority_token_signing_bytes_internal(
+        token_id,
+        subject_did,
+        capability_scope,
+        epoch_id,
+        issued_at_unix_secs,
+        ttl_secs,
+        stage_ceiling,
+    );
+    PyBytes::new(py, &bytes)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn sign_authority_token(
+    token_id: &str,
+    subject_did: &str,
+    capability_scope: &str,
+    epoch_id: u64,
+    issued_at_unix_secs: u64,
+    ttl_secs: u64,
+    stage_ceiling: u8,
+    secret_key_hex: &str,
+) -> PyResult<String> {
+    if token_id.trim().is_empty()
+        || subject_did.trim().is_empty()
+        || capability_scope.trim().is_empty()
+        || capability_scope.trim() == "*"
+    {
+        return Err(PySafetyLeaseError::new_err(
+            "campos de AuthorityToken inválidos ou escopo curinga proibido",
+        ));
+    }
+    if ttl_secs == 0 {
+        return Err(PySafetyLeaseError::new_err("ttl_secs deve ser > 0"));
+    }
+    let sk = parse_ed25519_signing_key_hex(secret_key_hex, "secret_key_hex")?;
+    let payload = encode_authority_token_signing_bytes_internal(
+        token_id,
+        subject_did,
+        capability_scope,
+        epoch_id,
+        issued_at_unix_secs,
+        ttl_secs,
+        stage_ceiling,
+    );
+    let sig = sk.sign(&payload);
+    Ok(hex::encode(sig.to_bytes()))
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn encode_ditl_approval_signing_bytes<'py>(
+    py: Python<'py>,
+    token_id: &str,
+    operation_id: &str,
+    epoch_id: u64,
+    key_id: &str,
+    approved_at_unix_secs: u64,
+    ttl_secs: u64,
+) -> Bound<'py, PyBytes> {
+    let bytes = encode_ditl_approval_signing_bytes_internal(
+        token_id,
+        operation_id,
+        epoch_id,
+        key_id,
+        approved_at_unix_secs,
+        ttl_secs,
+    );
+    PyBytes::new(py, &bytes)
+}
+
+#[pyfunction]
+#[pyo3(signature = (token_id, operation_id, epoch_id, key_id, secret_key_hex, approved_at_unix_secs, ttl_secs=30))]
+#[allow(clippy::too_many_arguments)]
+fn sign_ditl_approval(
+    token_id: &str,
+    operation_id: &str,
+    epoch_id: u64,
+    key_id: &str,
+    secret_key_hex: &str,
+    approved_at_unix_secs: u64,
+    ttl_secs: u64,
+) -> PyResult<String> {
+    if token_id.trim().is_empty() || operation_id.trim().is_empty() || key_id.trim().is_empty() {
+        return Err(PySafetyLeaseError::new_err(
+            "token_id, operation_id e key_id devem ser não vazios",
+        ));
+    }
+    if ttl_secs == 0 {
+        return Err(PySafetyLeaseError::new_err("ttl_secs deve ser > 0"));
+    }
+    let sk = parse_ed25519_signing_key_hex(secret_key_hex, "secret_key_hex")?;
+    let payload = encode_ditl_approval_signing_bytes_internal(
+        token_id,
+        operation_id,
+        epoch_id,
+        key_id,
+        approved_at_unix_secs,
+        ttl_secs,
+    );
+    let sig = sk.sign(&payload);
+    let envelope = DitlApprovalEnvelope {
+        token_id: token_id.to_string(),
+        operation_id: operation_id.to_string(),
+        epoch_id,
+        key_id: key_id.to_string(),
+        verifying_key_hex: hex::encode(sk.verifying_key().as_bytes()),
+        approved_at_unix_secs,
+        ttl_secs,
+        signature_hex: hex::encode(sig.to_bytes()),
+    };
+    serde_json::to_string(&envelope)
+        .map_err(|e| PySafetyLeaseError::new_err(format!("falha ao serializar envelope DITL: {e}")))
+}
+
+#[pyclass(name = "SharedMemoryLeaseBus")]
+#[derive(Clone)]
+pub struct PySharedMemoryLeaseBus {
+    inner: RustSharedMemoryLeaseBus,
+}
+
+#[pymethods]
+impl PySharedMemoryLeaseBus {
+    #[new]
+    fn new(path: &str) -> PyResult<Self> {
+        if path.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "caminho de SharedMemoryLeaseBus deve ser não vazio",
+            ));
+        }
+        Ok(Self {
+            inner: RustSharedMemoryLeaseBus::new(path),
+        })
+    }
+
+    #[staticmethod]
+    fn from_env() -> Option<Self> {
+        RustSharedMemoryLeaseBus::from_env().map(|inner| Self { inner })
+    }
+
+    #[getter]
+    fn path(&self) -> String {
+        self.inner.path().to_string_lossy().into_owned()
+    }
+
+    fn write_lease_json(&self, lease_json: &str) -> PyResult<()> {
+        let lease: SafetyEpochLease = serde_json::from_str(lease_json)
+            .map_err(|e| PySafetyLeaseError::new_err(format!("lease_json inválido: {e}")))?;
+        self.inner
+            .write_lease(&lease)
+            .map_err(safety_lease_err_to_py)
+    }
+
+    fn read_lease_json(&self) -> PyResult<String> {
+        let lease = self.inner.read_lease().map_err(safety_lease_err_to_py)?;
+        serde_json::to_string(&lease)
+            .map_err(|e| PySafetyLeaseError::new_err(format!("falha ao serializar lease: {e}")))
+    }
+
+    fn invalidate_local(&self, reason: &str) -> PyResult<()> {
+        let trimmed = reason.trim();
+        let effective = if trimmed.is_empty() {
+            "local_estop"
+        } else {
+            trimmed
+        };
+        self.inner
+            .invalidate_local(effective)
+            .map_err(safety_lease_err_to_py)
+    }
+}
+
+#[pyclass(name = "SafetyLeaseVerifier")]
+pub struct PySafetyLeaseVerifier {
+    inner: RustSafetyEpochLeaseVerifier,
+    trusted_keys: HashMap<String, VerifyingKey>,
+    consumed_ditl_approvals: Mutex<HashSet<(String, String, u64)>>,
+}
+
+impl PySafetyLeaseVerifier {
+    fn from_trusted_map(
+        trusted_keys: HashMap<String, VerifyingKey>,
+        min_threshold: u32,
+        bus_path: Option<String>,
+    ) -> PyResult<Self> {
+        if trusted_keys.is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "SafetyLeaseVerifier exige ao menos uma chave confiável",
+            ));
+        }
+        let mut inner =
+            RustSafetyEpochLeaseVerifier::new(trusted_keys.clone(), min_threshold.max(1));
+        if let Some(path) = bus_path {
+            if path.trim().is_empty() {
+                return Err(PySafetyLeaseError::new_err(
+                    "bus_path não pode ser string vazia",
+                ));
+            }
+            inner = inner.with_bus(RustSharedMemoryLeaseBus::new(path));
+        }
+        Ok(Self {
+            inner,
+            trusted_keys,
+            consumed_ditl_approvals: Mutex::new(HashSet::new()),
+        })
+    }
+
+    fn verify_lease_json_at_internal(
+        &self,
+        lease_json: &str,
+        now_unix_secs: Option<u64>,
+    ) -> Result<SafetyEpochLease, RustSafetyLeaseError> {
+        let lease: SafetyEpochLease = serde_json::from_str(lease_json)
+            .map_err(|e| RustSafetyLeaseError::Corrupted(e.to_string()))?;
+        let now = now_unix_secs.unwrap_or_else(current_unix_secs);
+        self.inner.verify_lease_at(&lease, now, Instant::now())?;
+        Ok(lease)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_authority_token_internal(
+        &self,
+        token_id: &str,
+        subject_did: &str,
+        capability_scope: &str,
+        epoch_id: u64,
+        issued_at_unix_secs: u64,
+        ttl_secs: u64,
+        stage_ceiling: u8,
+        key_id: &str,
+        signature_hex: &str,
+        required_scope: &str,
+        now_unix_secs: Option<u64>,
+    ) -> PyResult<()> {
+        if token_id.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: token_id vazio",
+            ));
+        }
+        if subject_did.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: subject_did vazio",
+            ));
+        }
+        if capability_scope.trim().is_empty() || capability_scope.trim() == "*" {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: capability_scope vazio ou curinga proibido",
+            ));
+        }
+        if required_scope.trim().is_empty() || required_scope.trim() == "*" {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: required_scope vazio ou curinga proibido",
+            ));
+        }
+        if capability_scope != required_scope {
+            return Err(PySafetyLeaseError::new_err(format!(
+                "authority_token_scope_mismatch: required='{required_scope}', got='{capability_scope}'"
+            )));
+        }
+        if ttl_secs == 0 {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_expired: ttl_secs deve ser > 0",
+            ));
+        }
+        let now = now_unix_secs.unwrap_or_else(current_unix_secs);
+        if now.saturating_add(DEFAULT_MAX_CLOCK_SKEW_SECS) < issued_at_unix_secs {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: emitido no futuro além da tolerância de relógio",
+            ));
+        }
+        if now >= issued_at_unix_secs.saturating_add(ttl_secs) {
+            return Err(PySafetyLeaseError::new_err(format!(
+                "authority_token_expired: token '{token_id}' expirado"
+            )));
+        }
+        if key_id.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "authority_token_invalid: key_id ausente",
+            ));
+        }
+        let trusted_vk = self.trusted_keys.get(key_id).ok_or_else(|| {
+            PySafetyLeaseError::new_err(format!(
+                "authority_token_unknown_key: key_id desconhecido '{key_id}'"
+            ))
+        })?;
+        let signature = parse_ed25519_signature_hex(signature_hex, "signature_hex")?;
+        let payload = encode_authority_token_signing_bytes_internal(
+            token_id,
+            subject_did,
+            capability_scope,
+            epoch_id,
+            issued_at_unix_secs,
+            ttl_secs,
+            stage_ceiling,
+        );
+        trusted_vk.verify_strict(&payload, &signature).map_err(|e| {
+            PySafetyLeaseError::new_err(format!(
+                "authority_token_invalid_signature: assinatura Ed25519 inválida ({e})"
+            ))
+        })
+    }
+
+    fn verify_ditl_approval_internal(
+        &self,
+        envelope_json: &str,
+        expected_token_id: &str,
+        expected_operation_id: &str,
+        expected_epoch_id: u64,
+        now_unix_secs: Option<u64>,
+    ) -> PyResult<String> {
+        if expected_token_id.trim().is_empty() || expected_operation_id.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_invalid: expected_token_id e expected_operation_id devem ser não vazios",
+            ));
+        }
+        let envelope: DitlApprovalEnvelope = serde_json::from_str(envelope_json).map_err(|e| {
+            PySafetyLeaseError::new_err(format!(
+                "ditl_approval_invalid: envelope JSON malformado ({e})"
+            ))
+        })?;
+        if envelope.token_id != expected_token_id {
+            return Err(PySafetyLeaseError::new_err(format!(
+                "ditl_approval_binding_mismatch: token_id esperado='{}', recebido='{}'",
+                expected_token_id, envelope.token_id
+            )));
+        }
+        if envelope.operation_id != expected_operation_id {
+            return Err(PySafetyLeaseError::new_err(format!(
+                "ditl_approval_binding_mismatch: operation_id esperado='{}', recebido='{}'",
+                expected_operation_id, envelope.operation_id
+            )));
+        }
+        if envelope.epoch_id != expected_epoch_id {
+            return Err(PySafetyLeaseError::new_err(format!(
+                "ditl_approval_binding_mismatch: epoch_id esperado={}, recebido={}",
+                expected_epoch_id, envelope.epoch_id
+            )));
+        }
+        if envelope.ttl_secs == 0 {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_expired: ttl_secs deve ser > 0",
+            ));
+        }
+        let now = now_unix_secs.unwrap_or_else(current_unix_secs);
+        if now.saturating_add(DEFAULT_MAX_CLOCK_SKEW_SECS) < envelope.approved_at_unix_secs {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_invalid: aprovação DITL emitida no futuro",
+            ));
+        }
+        if now
+            >= envelope
+                .approved_at_unix_secs
+                .saturating_add(envelope.ttl_secs)
+        {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_expired: envelope DITL expirado",
+            ));
+        }
+        let trusted_vk = self.trusted_keys.get(&envelope.key_id).ok_or_else(|| {
+            PySafetyLeaseError::new_err(format!(
+                "ditl_approval_unknown_key: key_id desconhecido '{}'",
+                envelope.key_id
+            ))
+        })?;
+        let expected_vk_hex = hex::encode(trusted_vk.as_bytes());
+        if envelope.verifying_key_hex != expected_vk_hex {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_invalid_signature: verifying_key_hex divergente da chave confiável",
+            ));
+        }
+        let signature = parse_ed25519_signature_hex(&envelope.signature_hex, "signature_hex")?;
+        let payload = encode_ditl_approval_signing_bytes_internal(
+            &envelope.token_id,
+            &envelope.operation_id,
+            envelope.epoch_id,
+            &envelope.key_id,
+            envelope.approved_at_unix_secs,
+            envelope.ttl_secs,
+        );
+        trusted_vk
+            .verify_strict(&payload, &signature)
+            .map_err(|e| {
+                PySafetyLeaseError::new_err(format!(
+                    "ditl_approval_invalid_signature: assinatura Ed25519 inválida ({e})"
+                ))
+            })?;
+
+        let replay_key = (
+            envelope.token_id.clone(),
+            envelope.operation_id.clone(),
+            envelope.epoch_id,
+        );
+        let mut consumed = self.consumed_ditl_approvals.lock().map_err(|_| {
+            PySafetyLeaseError::new_err(
+                "ditl_approval_unavailable: trava de estado anti-replay envenenada",
+            )
+        })?;
+        if !consumed.insert(replay_key) {
+            return Err(PySafetyLeaseError::new_err(
+                "ditl_approval_replay: envelope DITL já consumido para (token_id, operation_id, epoch_id)",
+            ));
+        }
+
+        let mut digest_input = payload;
+        digest_input.extend_from_slice(&signature.to_bytes());
+        Ok(hex::encode(
+            Digest32::blake3(DITL_APPROVAL_DOMAIN, &digest_input).0,
+        ))
+    }
+}
+
+#[pymethods]
+impl PySafetyLeaseVerifier {
+    #[new]
+    #[pyo3(signature = (trusted_keys, min_threshold=1, bus_path=None))]
+    fn new(
+        trusted_keys: HashMap<String, String>,
+        min_threshold: u32,
+        bus_path: Option<String>,
+    ) -> PyResult<Self> {
+        let mut parsed = HashMap::with_capacity(trusted_keys.len());
+        for (key_id, vk_hex) in trusted_keys {
+            if key_id.trim().is_empty() {
+                return Err(PySafetyLeaseError::new_err("key_id deve ser não vazio"));
+            }
+            let vk = parse_ed25519_verifying_key_hex(&vk_hex, &key_id)?;
+            parsed.insert(key_id, vk);
+        }
+        Self::from_trusted_map(parsed, min_threshold, bus_path)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (key_id, verifying_key_hex, bus_path=None))]
+    fn with_single_key(
+        key_id: &str,
+        verifying_key_hex: &str,
+        bus_path: Option<String>,
+    ) -> PyResult<Self> {
+        if key_id.trim().is_empty() {
+            return Err(PySafetyLeaseError::new_err("key_id deve ser não vazio"));
+        }
+        let vk = parse_ed25519_verifying_key_hex(verifying_key_hex, key_id)?;
+        let mut keys = HashMap::with_capacity(1);
+        keys.insert(key_id.to_string(), vk);
+        Self::from_trusted_map(keys, 1, bus_path)
+    }
+
+    #[getter]
+    fn bus_path(&self) -> Option<String> {
+        self.inner
+            .bus()
+            .map(|b| b.path().to_string_lossy().into_owned())
+    }
+
+    #[pyo3(signature = (lease_json, now_unix_secs=None))]
+    fn verify_lease_at<'py>(
+        &self,
+        py: Python<'py>,
+        lease_json: &str,
+        now_unix_secs: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let lease = self
+            .verify_lease_json_at_internal(lease_json, now_unix_secs)
+            .map_err(safety_lease_err_to_py)?;
+        lease_to_py_dict(py, &lease)
+    }
+
+    fn verify_from_bus<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let lease = self
+            .inner
+            .verify_from_bus()
+            .map_err(safety_lease_err_to_py)?;
+        lease_to_py_dict(py, &lease)
+    }
+
+    #[pyo3(signature = (
+        token_id,
+        subject_did,
+        capability_scope,
+        epoch_id,
+        issued_at_unix_secs,
+        ttl_secs,
+        stage_ceiling,
+        key_id,
+        signature_hex,
+        required_scope,
+        now_unix_secs=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_authority_token(
+        &self,
+        token_id: &str,
+        subject_did: &str,
+        capability_scope: &str,
+        epoch_id: u64,
+        issued_at_unix_secs: u64,
+        ttl_secs: u64,
+        stage_ceiling: u8,
+        key_id: &str,
+        signature_hex: &str,
+        required_scope: &str,
+        now_unix_secs: Option<u64>,
+    ) -> PyResult<()> {
+        self.verify_authority_token_internal(
+            token_id,
+            subject_did,
+            capability_scope,
+            epoch_id,
+            issued_at_unix_secs,
+            ttl_secs,
+            stage_ceiling,
+            key_id,
+            signature_hex,
+            required_scope,
+            now_unix_secs,
+        )
+    }
+
+    #[pyo3(signature = (envelope_json, expected_token_id, expected_operation_id, expected_epoch_id, now_unix_secs=None))]
+    fn verify_ditl_approval(
+        &self,
+        envelope_json: &str,
+        expected_token_id: &str,
+        expected_operation_id: &str,
+        expected_epoch_id: u64,
+        now_unix_secs: Option<u64>,
+    ) -> PyResult<String> {
+        self.verify_ditl_approval_internal(
+            envelope_json,
+            expected_token_id,
+            expected_operation_id,
+            expected_epoch_id,
+            now_unix_secs,
+        )
+    }
+}
+
 #[pymodule]
 fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     // arkhe-core constants & hashing
@@ -1523,6 +2311,42 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(validate_proof_scheme_policy, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_proof_scheme_policy, m)?)?;
+
+    // arkhe-safety-lease-core: SafetyEpochLease v2, SharedMemoryLeaseBus & DITL
+    m.add(
+        "SAFETY_EPOCH_LEASE_DOMAIN",
+        PyBytes::new(py, SAFETY_EPOCH_LEASE_DOMAIN),
+    )?;
+    m.add("SAFETY_EPOCH_LEASE_VERSION", SAFETY_EPOCH_LEASE_VERSION)?;
+    m.add(
+        "EVM_HEARTBEAT_PROOF_DOMAIN",
+        PyBytes::new(py, EVM_HEARTBEAT_PROOF_DOMAIN),
+    )?;
+    m.add("DEFAULT_MAX_CLOCK_SKEW_SECS", DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    m.add(
+        "DEFAULT_SAFETY_LEASE_BUS_PATH",
+        DEFAULT_SAFETY_LEASE_BUS_PATH,
+    )?;
+    m.add("SAFETY_LEASE_BUS_PATH_ENV", SAFETY_LEASE_BUS_PATH_ENV)?;
+    m.add("GOLDEN_VECTORS_V2_JSON", GOLDEN_VECTORS_V2_JSON)?;
+    m.add(
+        "AUTHORITY_TOKEN_DOMAIN",
+        PyBytes::new(py, AUTHORITY_TOKEN_DOMAIN),
+    )?;
+    m.add(
+        "DITL_APPROVAL_DOMAIN",
+        PyBytes::new(py, DITL_APPROVAL_DOMAIN),
+    )?;
+    m.add("SafetyLeaseError", py.get_type::<PySafetyLeaseError>())?;
+    m.add_class::<PySharedMemoryLeaseBus>()?;
+    m.add_class::<PySafetyLeaseVerifier>()?;
+    m.add_function(wrap_pyfunction!(derive_evm_proof_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_canonical_signing_bytes_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_safety_lease_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_authority_token_signing_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_authority_token, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_ditl_approval_signing_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sign_ditl_approval, m)?)?;
 
     Ok(())
 }
