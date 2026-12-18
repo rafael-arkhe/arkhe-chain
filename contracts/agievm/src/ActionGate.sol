@@ -158,6 +158,8 @@ contract ActionGate {
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
     uint256 internal constant BN254_SCALAR_FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 internal constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 internal constant STARK_P = 0x0800000000000011000000000000000000000000000000000000000000000001;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
@@ -476,6 +478,35 @@ contract ActionGate {
                 req.proofSchemeId
             )
         );
+    }
+
+    /// @notice Calcula os inputs públicos canônicos esperados (`[messageHash % modulus, modelId % modulus]`)
+    ///         para o esquema de prova informado no corpo escalar correspondente.
+    function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
+        public
+        pure
+        returns (bytes32[] memory expected)
+    {
+        uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
+        if (modulus == 0) {
+            revert InvalidScheme();
+        }
+        expected = new bytes32[](2);
+        expected[0] = bytes32(uint256(messageHash) % modulus);
+        expected[1] = bytes32(uint256(modelId) % modulus);
+    }
+
+    function _proofSchemeScalarModulus(bytes32 proofSchemeId) internal pure returns (uint256) {
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16) {
+            return BN254_SCALAR_FIELD;
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
+            return BLS12_381_R;
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            return STARK_P;
+        }
+        return 0;
     }
 
     function _computeReceiptHashV2(ActionRequestV2 memory req, bytes32 chatSeed, bytes32 replyHash, bytes32 proofDigest)

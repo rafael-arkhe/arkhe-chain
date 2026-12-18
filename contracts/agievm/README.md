@@ -115,7 +115,7 @@ Os hashes abaixo correspondem aos 16 contratos exportados em `contracts/agievm/a
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `2115a7ba263dca228f325f06e20d5282b1537c31a0832d2d631552bf61d36306` | `1e95cb88dd53527a3e4b9c3bcfe06127366bc36558f2832faf96864a64abc387` |
+| `ActionGate` | `ActionGate.json` | `c66599569cd10a473fe7cd240d50fdb32d8226cb845639cc7faf8ab936374e20` | `c58d8f672bf235bbb852f1c1c73236dac22bdc0642a3609cd0b3d05cebc5e9b0` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `175657c0604332de5adac612ac5eba82f2a4bfbb7e5021d63d4c81e39826ba8c` | `73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc` |
 | `AutomataDcapQuoteAdapter` | `AutomataDcapQuoteAdapter.json` | `054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba` | `36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c` |
