@@ -146,3 +146,23 @@ test('api-keys-tab guards revoke and rotate with native modal <dialog>, selectab
     'api-keys-tab must mount a visually-hidden role="status" span for copy feedback',
   );
 });
+
+test('api-keys-tab renders error notice inside native dialog when pendingAction is open', () => {
+  const apiKeysTab = readFileSync(join(root, 'components/api-keys-tab.tsx'), 'utf8');
+
+  // Suppress duplicate page-level error banner while the native modal <dialog> is active
+  assert.ok(
+    apiKeysTab.includes('{error && !pendingAction ? <Notice error>{error}</Notice> : null}'),
+    'api-keys-tab must suppress page-level error Notice while pendingAction dialog is open',
+  );
+
+  // Render error Notice inside the native <dialog> body above the backdrop
+  const dialogStart = apiKeysTab.indexOf('<dialog');
+  assert.notEqual(dialogStart, -1, 'api-keys-tab must render a native <dialog>');
+  const dialogEnd = apiKeysTab.indexOf('</dialog>', dialogStart);
+  const dialogSlice = apiKeysTab.slice(dialogStart, dialogEnd);
+  assert.ok(
+    dialogSlice.includes('{error ? <Notice error>{error}</Notice> : null}'),
+    'api-keys-tab must render {error ? <Notice error>{error}</Notice> : null} inside the native <dialog>',
+  );
+});

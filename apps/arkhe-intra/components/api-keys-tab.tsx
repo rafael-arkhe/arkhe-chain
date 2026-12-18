@@ -123,6 +123,7 @@ export function ApiKeysTab() {
   function closeActionDialog() {
     setPendingAction(null);
     setRotateGraceSeconds(DEFAULT_ROTATE_GRACE_SECONDS);
+    setError('');
   }
 
   useEffect(() => {
@@ -282,7 +283,7 @@ export function ApiKeysTab() {
       >
         {copyAnnouncement}
       </span>
-      {error ? <Notice error>{error}</Notice> : null}
+      {error && !pendingAction ? <Notice error>{error}</Notice> : null}
 
       {reveal ? (
         <section className="api-key-reveal-banner" role="status" aria-live="polite">
@@ -611,6 +612,8 @@ export function ApiKeysTab() {
               <X size={16} />
             </button>
           </div>
+
+          {error ? <Notice error>{error}</Notice> : null}
 
           <dl style={{ margin: '0 0 16px', fontSize: '13px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', padding: '6px 0', borderBottom: '1px solid var(--arkhe-border)' }}>
