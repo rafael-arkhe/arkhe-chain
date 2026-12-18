@@ -1167,15 +1167,22 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
  "reqwest 0.12.28",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tower 0.5.3",
  "tracing",
+ "x509-parser 0.16.0",
 ]
 
 [[package]]
