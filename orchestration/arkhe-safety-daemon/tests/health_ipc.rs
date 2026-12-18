@@ -40,6 +40,18 @@ async fn safety_daemon_ipc_health_and_check_health_cli() {
     )
     .unwrap();
 
+    let plc_key = [0x42u8; 32];
+    let sim_driver = Arc::new(
+        arkhe_safety_daemon::hardware::EtherCatHardwareEStopAdapter::with_fsoe_bridge(
+            Arc::new(arkhe_ethercat_types::barrier::SimulatedFsoePlcBridge::new(
+                plc_key, 0,
+            )),
+            arkhe_safety_core::SafetyLayer::with_uniform_limits(
+                arkhe_safety_core::SafetyLimits::default(),
+                plc_key,
+            ),
+        ),
+    );
     let engine = Arc::new(
         SafetyPlaneEngine::new(
             SafetyPlaneConfig {
@@ -57,7 +69,8 @@ async fn safety_daemon_ipc_health_and_check_health_cli() {
             key,
             journal,
         )
-        .unwrap(),
+        .unwrap()
+        .with_hardware_driver(sim_driver),
     );
     let server = serve_unix_socket(&socket_path, engine.clone())
         .await
