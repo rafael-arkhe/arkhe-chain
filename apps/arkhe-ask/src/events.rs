@@ -10,8 +10,9 @@ use arkhe_runtime::portable_wer::{
     HttpKmsBackend, KmsHsmSigner, Rfc3161TsaProvider, TimestampProvider, WerSigner,
 };
 use arkhe_wormgraph::{
+    akg_mmr::{verify_inclusion_proof_checked, InclusionProof, PROFILE_ID},
     anchor::{CheckpointTrust, SignedCheckpoint, TimestampAuthorityTrust},
-    regenerate::{rebuild, CheckpointBinding, PROFILE_DIGEST_HEX},
+    regenerate::{advance_peaks, CheckpointBinding, MmrSnapshot, PROFILE_DIGEST_HEX},
     WormGraph,
 };
 use async_trait::async_trait;
@@ -51,6 +52,8 @@ pub const DEFAULT_KAFKA_OFFSET_LAG_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Default maximum concurrency for per-partition `OffsetAt::Latest` RPC fan-out.
 pub const DEFAULT_LAG_SAMPLE_CONCURRENCY: usize = 8;
+/// Default maximum number of contiguous Kafka records batched into one epoch MMR checkpoint per tick.
+pub const DEFAULT_OUTBOX_MAX_BATCH_SIZE: usize = 64;
 
 const MAX_ANCHOR_COMMIT_RETRIES: usize = 5;
 
@@ -211,6 +214,18 @@ impl PoisonPillReason {
             Self::AnchorCollision => "anchor_collision",
         }
     }
+
+    /// Diagnostic reason token emitted in `<topic>.dlq` headers and `arkhe_kafka_dlq_published_total`.
+    pub const fn dlq_reason(self) -> &'static str {
+        match self {
+            Self::Tombstone => "tombstone",
+            Self::InvalidJson => "malformed_json",
+            Self::KeyMismatch => "key_mismatch",
+            Self::InvalidEvent => "invalid_event",
+            Self::UnadmittedEvent => "unadmitted_outbox",
+            Self::AnchorCollision => "anchor_collision",
+        }
+    }
 }
 
 /// Classification of errors produced during outbox consumption and anchoring.
@@ -343,18 +358,19 @@ fn serialize_kafka_headers(headers: &BTreeMap<String, Vec<u8>>) -> serde_json::V
     serde_json::Value::Object(map)
 }
 
-enum PreparedAnchor {
-    AlreadyAnchored(EvidenceEnvelope),
-    NewPlain {
+enum BatchCandidate {
+    AlreadyAnchored {
         envelope: EvidenceEnvelope,
+    },
+    New {
+        event: VerifiedEvent,
         payload_json: serde_json::Value,
     },
-    NewCustody {
-        envelope: EvidenceEnvelope,
-        custody_proof: Box<AskAnchorCustodyProof>,
-        payload_json: serde_json::Value,
-        expected_prior_hashes: Vec<Digest32>,
-    },
+}
+
+struct PendingBatchEntry {
+    candidate: BatchCandidate,
+    next_offset: i64,
 }
 
 struct QuarantineRecord<'a> {
@@ -459,6 +475,142 @@ pub struct AskAnchorCustodyProof {
     pub rekor_witness: Option<arkhe_chain::RekorInclusionWitness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch_proof: Option<EpochCustodyProof>,
+}
+
+fn akg_leaf_hash(leaf: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[0x00]);
+    hasher.update(leaf);
+    *hasher.finalize().as_bytes()
+}
+
+fn akg_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[0x01]);
+    hasher.update(left);
+    hasher.update(right);
+    *hasher.finalize().as_bytes()
+}
+
+fn akg_mountain_layout(total_leaves: u64) -> Vec<(u64, u64, u32)> {
+    let mut layout = Vec::new();
+    let mut current_idx = 0u64;
+    let mut remaining = total_leaves;
+    while remaining > 0 {
+        let height = 63 - remaining.leading_zeros();
+        let size = 1u64 << height;
+        layout.push((current_idx, size, height));
+        current_idx = current_idx.wrapping_add(size);
+        remaining -= size;
+    }
+    layout
+}
+
+/// Advance a persisted MMR frontier `(leaf_count, peaks)` across a non-empty batch
+/// of `new_leaves` using `arkhe_wormgraph::regenerate::advance_peaks`, and derive
+/// O(log N) `AKG-MMR-v2` inclusion proofs for every leaf in the batch without
+/// reading historical leaves.
+pub fn advance_batch_with_proofs(
+    head: &MmrHead,
+    new_leaves: &[Digest32],
+) -> Result<(MmrSnapshot, Vec<InclusionProof>), String> {
+    if new_leaves.is_empty() {
+        return Err("cannot advance MMR peaks with an empty batch".into());
+    }
+    if head.peaks.len() != head.leaf_count.count_ones() as usize {
+        return Err(format!(
+            "MMR head peak count mismatch: leaf_count={} expects {} peaks, got {}",
+            head.leaf_count,
+            head.leaf_count.count_ones(),
+            head.peaks.len()
+        ));
+    }
+
+    let mut nodes: HashMap<(u32, u64), [u8; 32]> =
+        HashMap::with_capacity(head.peaks.len() + new_leaves.len().saturating_mul(2));
+    let prev_layout = akg_mountain_layout(head.leaf_count);
+    for (peak, &(start, _size, height)) in head.peaks.iter().zip(prev_layout.iter()) {
+        nodes.insert((height, start >> height), peak.0);
+    }
+
+    let mut cur_leaf_count = head.leaf_count;
+    let mut cur_peaks = head.peaks.clone();
+    let mut final_snapshot: Option<MmrSnapshot> = None;
+
+    for leaf in new_leaves {
+        let leaf_idx = cur_leaf_count;
+        let snap = advance_peaks(cur_leaf_count, &cur_peaks, *leaf)
+            .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
+
+        let mut cur = akg_leaf_hash(&leaf.0);
+        nodes.insert((0, leaf_idx), cur);
+        let mut h = 0u32;
+        let mut idx = leaf_idx;
+        for _ in 0..leaf_idx.trailing_ones() {
+            let left = *nodes.get(&(h, idx - 1)).ok_or_else(|| {
+                format!("missing left sibling node at height={h} idx={}", idx - 1)
+            })?;
+            cur = akg_node_hash(&left, &cur);
+            h += 1;
+            idx >>= 1;
+            nodes.insert((h, idx), cur);
+        }
+
+        cur_leaf_count = snap.leaf_count;
+        cur_peaks = snap.peaks.clone();
+        final_snapshot = Some(snap);
+    }
+
+    let snapshot = final_snapshot.expect("new_leaves is non-empty");
+    let final_layout = akg_mountain_layout(snapshot.leaf_count);
+    let mut proofs = Vec::with_capacity(new_leaves.len());
+
+    for offset in 0..new_leaves.len() {
+        let leaf_index = head.leaf_count + offset as u64;
+        let (target_peak_idx, &(_start, _size, target_height)) = final_layout
+            .iter()
+            .enumerate()
+            .find(|(_, &(start, size, _))| leaf_index >= start && leaf_index - start < size)
+            .ok_or_else(|| format!("leaf_index {leaf_index} out of bounds for final layout"))?;
+
+        let cap = (target_height as usize) + final_layout.len().saturating_sub(1);
+        let mut hashes = Vec::with_capacity(cap);
+        let mut directions = Vec::with_capacity(cap);
+
+        for h in 0..target_height {
+            let idx = leaf_index >> h;
+            if (idx & 1) == 0 {
+                let sib = *nodes.get(&(h, idx + 1)).ok_or_else(|| {
+                    format!("missing right sibling node at height={h} idx={}", idx + 1)
+                })?;
+                hashes.push(sib);
+                directions.push("right".to_string());
+            } else {
+                let sib = *nodes.get(&(h, idx - 1)).ok_or_else(|| {
+                    format!("missing left sibling node at height={h} idx={}", idx - 1)
+                })?;
+                hashes.push(sib);
+                directions.push("left".to_string());
+            }
+        }
+
+        for (peak_idx, peak) in snapshot.peaks.iter().enumerate() {
+            if peak_idx != target_peak_idx {
+                hashes.push(peak.0);
+                directions.push(format!("bag_peak_{peak_idx}"));
+            }
+        }
+
+        proofs.push(InclusionProof {
+            profile: PROFILE_ID.to_string(),
+            leaf_index,
+            total_leaves: snapshot.leaf_count,
+            hashes,
+            directions,
+        });
+    }
+
+    Ok((snapshot, proofs))
 }
 
 /// Production custody configuration for `arkhe-ask` proof anchoring.
@@ -624,18 +776,69 @@ impl AskCustodyConfig {
         issued_at: u64,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
-        let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
-        let mut hashes = Vec::with_capacity(existing_hashes.len() + 1);
-        hashes.extend_from_slice(existing_hashes);
-        hashes.push(envelope.record_hash);
+        let mut head = MmrHead::default();
+        for &hash in existing_hashes {
+            let snap = advance_peaks(head.leaf_count, &head.peaks, hash)
+                .map_err(|e| format!("MMR advance_peaks failed: {e:?}"))?;
+            head.leaf_count = snap.leaf_count;
+            head.peaks = snap.peaks;
+        }
+        self.seal_event_from_head_with_timeout(event, &head, issued_at, timeout)
+    }
 
-        let mmr = rebuild(&hashes).map_err(|e| format!("MMR rebuild failed: {e:?}"))?;
+    /// Incrementally seal a single event against a persisted [`MmrHead`] using
+    /// `advance_peaks` without scanning historical leaves.
+    pub fn seal_event_from_head_with_timeout(
+        &self,
+        event: &VerifiedEvent,
+        head: &MmrHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
+        let mut sealed = self.seal_batch_from_head_with_timeout(
+            std::slice::from_ref(event),
+            head,
+            issued_at,
+            timeout,
+        )?;
+        sealed
+            .pop()
+            .ok_or_else(|| "single-event epoch sealing returned no proof".to_string())
+    }
+
+    /// Seal a non-empty batch of verified events against a persisted [`MmrHead`]
+    /// into a single KMS-signed, RFC 3161 CMS-timestamped epoch `SignedCheckpoint`,
+    /// attaching a per-event `AKG-MMR-v2` inclusion proof (`EpochCustodyProof`).
+    ///
+    /// Fails closed if KMS signing, RFC 3161 TSA timestamping, or offline verification fails.
+    /// Never transmits raw query, answer, or claim text outside `arkhe-ask`.
+    pub fn seal_batch_from_head_with_timeout(
+        &self,
+        events: &[VerifiedEvent],
+        head: &MmrHead,
+        issued_at: u64,
+        timeout: Duration,
+    ) -> Result<Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>, String> {
+        if events.is_empty() {
+            return Err("cannot seal an empty event batch".into());
+        }
+
+        let mut envelopes = Vec::with_capacity(events.len());
+        let mut new_leaves = Vec::with_capacity(events.len());
+        for event in events {
+            let envelope = event.envelope_with_policy(Some(self.policy_digest))?;
+            new_leaves.push(envelope.record_hash);
+            envelopes.push(envelope);
+        }
+
+        let (mmr, inclusion_proofs) = advance_batch_with_proofs(head, &new_leaves)?;
         let profile_digest = Digest32(
             hex::decode(PROFILE_DIGEST_HEX)
                 .map_err(|e| e.to_string())?
                 .try_into()
                 .map_err(|_| "invalid MMR profile digest length".to_string())?,
         );
+        let covered_up_to = *new_leaves.last().expect("non-empty batch");
         let binding = CheckpointBinding {
             tenant_id: self.trust.tenant_id.clone(),
             stream_id: self.trust.stream_id.clone(),
@@ -644,7 +847,7 @@ impl AskCustodyConfig {
             root: mmr.root,
             peaks: mmr.peaks,
             profile_digest,
-            covered_up_to: envelope.record_hash,
+            covered_up_to,
         };
         let mut checkpoint =
             SignedCheckpoint::from_binding(&binding, self.trust.log_id, issued_at, String::new());
@@ -681,14 +884,34 @@ impl AskCustodyConfig {
                 )
             })?;
 
-        let custody_proof = AskAnchorCustodyProof {
-            policy_digest_hex: self.policy_digest.to_hex(),
-            envelope_hash_hex: envelope.record_hash.to_hex(),
-            checkpoint,
-            rekor_witness: None,
-            epoch_proof: None,
-        };
-        Ok((envelope, custody_proof))
+        let batch_checkpoint_id = uuid::Uuid::new_v4().to_string();
+        let policy_digest_hex = self.policy_digest.to_hex();
+        let mut results = Vec::with_capacity(envelopes.len());
+        for (envelope, mmr_inclusion_proof) in envelopes.into_iter().zip(inclusion_proofs) {
+            verify_inclusion_proof_checked(
+                &envelope.record_hash.0,
+                &mmr_inclusion_proof,
+                &checkpoint.root,
+            )
+            .map_err(|e| {
+                format!("sealed epoch inclusion proof failed offline verification: {e}")
+            })?;
+            let epoch_proof = EpochCustodyProof {
+                batch_checkpoint_id: batch_checkpoint_id.clone(),
+                leaf_index: mmr_inclusion_proof.leaf_index,
+                leaf_count: checkpoint.leaf_count,
+                mmr_inclusion_proof,
+            };
+            let custody_proof = AskAnchorCustodyProof {
+                policy_digest_hex: policy_digest_hex.clone(),
+                envelope_hash_hex: envelope.record_hash.to_hex(),
+                checkpoint: checkpoint.clone(),
+                rekor_witness: None,
+                epoch_proof: Some(epoch_proof),
+            };
+            results.push((envelope, custody_proof));
+        }
+        Ok(results)
     }
 
     /// Compute the 32-byte SHA-256 digest of a signed checkpoint's canonical signing bytes.
@@ -702,7 +925,8 @@ impl AskCustodyConfig {
     /// Verify a replayed `ask_proof_anchors` row offline.
     ///
     /// Rejects null `policy_digest`, missing/unsigned `custody_proof`, mismatched hashes,
-    /// invalid KMS signatures, invalid/non-CMS RFC 3161 timestamps, or invalid Rekor witnesses.
+    /// invalid KMS signatures, invalid/non-CMS RFC 3161 timestamps, invalid epoch MMR
+    /// inclusion proofs, or invalid Rekor witnesses.
     pub fn verify_replayed_anchor(
         &self,
         envelope: &EvidenceEnvelope,
@@ -728,15 +952,43 @@ impl AskCustodyConfig {
         if proof.policy_digest_hex != env_policy_hex {
             return Err("replayed anchor rejected: custody_proof policy_digest mismatch".into());
         }
-        if proof.envelope_hash_hex != envelope.record_hash.to_hex()
-            || proof.checkpoint.covered_up_to != envelope.record_hash.0
-        {
+        if proof.envelope_hash_hex != envelope.record_hash.to_hex() {
             return Err("replayed anchor rejected: custody_proof envelope hash mismatch".into());
         }
         proof
             .checkpoint
             .verify(&proof.checkpoint.binding(), &self.trust)
             .map_err(|e| format!("replayed anchor custody verification failed: {}", e.0))?;
+        if let Some(ref epoch) = proof.epoch_proof {
+            if epoch.batch_checkpoint_id.trim().is_empty() {
+                return Err("replayed anchor rejected: empty epoch batch_checkpoint_id".into());
+            }
+            if epoch.leaf_count != proof.checkpoint.leaf_count
+                || epoch.leaf_index >= epoch.leaf_count
+            {
+                return Err(
+                    "replayed anchor rejected: epoch leaf coordinates inconsistent with checkpoint"
+                        .into(),
+                );
+            }
+            if epoch.mmr_inclusion_proof.leaf_index != epoch.leaf_index
+                || epoch.mmr_inclusion_proof.total_leaves != epoch.leaf_count
+            {
+                return Err(
+                    "replayed anchor rejected: MMR inclusion proof metadata mismatch".into(),
+                );
+            }
+            verify_inclusion_proof_checked(
+                &envelope.record_hash.0,
+                &epoch.mmr_inclusion_proof,
+                &proof.checkpoint.root,
+            )
+            .map_err(|e| {
+                format!("replayed anchor rejected: epoch MMR inclusion verification failed: {e}")
+            })?;
+        } else if proof.checkpoint.covered_up_to != envelope.record_hash.0 {
+            return Err("replayed anchor rejected: custody_proof envelope hash mismatch".into());
+        }
         if let Some(ref witness) = proof.rekor_witness {
             let digest = Self::checkpoint_sha256(&proof.checkpoint);
             arkhe_chain::verify_live_witness_rekor_log(&digest, witness)
@@ -777,7 +1029,7 @@ pub trait ProofJournal: Send + Sync {
 pub struct InMemoryCustodyJournal {
     custody: Arc<AskCustodyConfig>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
-    hashes: tokio::sync::Mutex<Vec<Digest32>>,
+    head: tokio::sync::Mutex<MmrHead>,
 }
 
 impl InMemoryCustodyJournal {
@@ -785,7 +1037,7 @@ impl InMemoryCustodyJournal {
         Self {
             custody,
             rekor: None,
-            hashes: tokio::sync::Mutex::new(Vec::new()),
+            head: tokio::sync::Mutex::new(MmrHead::default()),
         }
     }
 
@@ -800,12 +1052,15 @@ impl InMemoryCustodyJournal {
     ) -> Result<(String, AskAnchorCustodyProof), String> {
         let event = VerifiedEvent::new(proof.clone());
         let event_id = event.event_id.clone();
-        let mut hashes = self.hashes.lock().await;
+        let mut head = self.head.lock().await;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "system clock before unix epoch".to_string())?
             .as_secs();
-        let (envelope, mut custody_proof) = self.custody.seal_event(&event, &hashes, now)?;
+        let timeout = external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS");
+        let (_envelope, mut custody_proof) = self
+            .custody
+            .seal_event_from_head_with_timeout(&event, &head, now, timeout)?;
         if let Some(ref rekor) = self.rekor {
             let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
             let rekor_timeout = external_client_timeout("ARKHE_ASK_REKOR_TIMEOUT_MS");
@@ -815,7 +1070,14 @@ impl InMemoryCustodyJournal {
                 .map_err(|e| format!("Rekor checkpoint submission failed: {e}"))?;
             custody_proof.rekor_witness = Some(witness);
         }
-        hashes.push(envelope.record_hash);
+        head.leaf_count = custody_proof.checkpoint.leaf_count;
+        head.peaks = custody_proof
+            .checkpoint
+            .peaks
+            .iter()
+            .copied()
+            .map(Digest32)
+            .collect();
         Ok((event_id, custody_proof))
     }
 }
@@ -854,6 +1116,7 @@ pub struct PgProofJournal {
     custody: Option<Arc<AskCustodyConfig>>,
     rekor: Option<Arc<dyn arkhe_chain::RekorSubmitter>>,
     external_timeout: Duration,
+    max_batch_size: usize,
 }
 impl PgProofJournal {
     pub async fn connect(pool: impl Into<RlsPool>) -> Result<Self, String> {
@@ -868,17 +1131,23 @@ impl PgProofJournal {
         pool.migrate_if_privileged().await?;
         let graph = Arc::new(WormGraph::new());
         let mut tx = pool.begin_system().await?;
-        let rows: Vec<(serde_json::Value, Option<String>, Option<serde_json::Value>)> =
-            sqlx::query_as(
-                "SELECT envelope, policy_digest, custody_proof \
-                 FROM ask_proof_anchors \
-                 ORDER BY anchored_at ASC, event_id ASC",
-            )
-            .fetch_all(tx.conn())
-            .await
-            .map_err(|e| e.to_string())?;
+        type ReplayRow = (
+            serde_json::Value,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<i64>,
+            Option<String>,
+        );
+        let rows: Vec<ReplayRow> = sqlx::query_as(
+            "SELECT envelope, policy_digest, custody_proof, leaf_count, batch_checkpoint_id \
+             FROM ask_proof_anchors \
+             ORDER BY leaf_count ASC NULLS LAST, anchored_at ASC, event_id ASC",
+        )
+        .fetch_all(tx.conn())
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await?;
-        for (value, policy_col, proof_val) in rows {
+        for (value, policy_col, proof_val, leaf_count_col, batch_checkpoint_id_col) in rows {
             let envelope: EvidenceEnvelope =
                 serde_json::from_value(value).map_err(|e| e.to_string())?;
             if let Some(ref cfg) = custody {
@@ -891,6 +1160,35 @@ impl PgProofJournal {
                     policy_col.as_deref(),
                     parsed_proof.as_ref(),
                 )?;
+                if let Some(ref proof) = parsed_proof {
+                    if let Some(ref epoch) = proof.epoch_proof {
+                        if let Some(col_batch_id) = batch_checkpoint_id_col.as_deref() {
+                            if col_batch_id != epoch.batch_checkpoint_id {
+                                return Err(
+                                    "replayed anchor rejected: batch_checkpoint_id column mismatch"
+                                        .into(),
+                                );
+                            }
+                        }
+                        if let Some(col_leaf_count) = leaf_count_col {
+                            let expected_pos = epoch
+                                .leaf_index
+                                .checked_add(1)
+                                .ok_or_else(|| "leaf_index overflow on replay".to_string())?;
+                            if col_leaf_count <= 0 || col_leaf_count as u64 != expected_pos {
+                                return Err(
+                                    "replayed anchor rejected: leaf_count column does not match epoch leaf_index"
+                                        .into(),
+                                );
+                            }
+                        }
+                    } else if batch_checkpoint_id_col.is_some() {
+                        return Err(
+                            "replayed anchor rejected: batch_checkpoint_id column present without epoch_proof"
+                                .into(),
+                        );
+                    }
+                }
             }
             graph.append_verified(envelope).await?;
         }
@@ -900,6 +1198,7 @@ impl PgProofJournal {
             custody,
             rekor: None,
             external_timeout: external_client_timeout("ARKHE_ASK_EXTERNAL_TIMEOUT_MS"),
+            max_batch_size: DEFAULT_OUTBOX_MAX_BATCH_SIZE,
         })
     }
 
@@ -922,6 +1221,17 @@ impl PgProofJournal {
         self
     }
 
+    /// Override the maximum number of contiguous Kafka records batched into one
+    /// epoch MMR checkpoint per worker tick.
+    pub fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
+        self.max_batch_size = max_batch_size.max(1);
+        self
+    }
+
+    pub fn max_batch_size(&self) -> usize {
+        self.max_batch_size
+    }
+
     /// Create a sibling journal view sharing the rehydrated graph, custody config,
     /// and Rekor submitter, but backed by an isolated PostgreSQL connection pool.
     pub fn with_pool(&self, pool: PgPool) -> Self {
@@ -931,6 +1241,7 @@ impl PgProofJournal {
             custody: self.custody.clone(),
             rekor: self.rekor.clone(),
             external_timeout: self.external_timeout,
+            max_batch_size: self.max_batch_size,
         }
     }
 
@@ -958,32 +1269,58 @@ impl PgProofJournal {
         Ok(count.max(0) as u64)
     }
 
-    async fn load_prior_anchor_hashes(
-        conn: &mut PgConnection,
-        exclude_event_id: &str,
-    ) -> Result<Vec<Digest32>, String> {
-        let existing: Vec<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT envelope FROM ask_proof_anchors \
-             WHERE event_id <> $1 \
-             ORDER BY anchored_at ASC, event_id ASC",
+    /// Load the latest persisted MMR head `(leaf_count, peaks)` in O(1) using
+    /// the descending index on `ask_proof_anchors(leaf_count DESC)`.
+    async fn load_latest_mmr_head(conn: &mut PgConnection) -> Result<MmrHead, String> {
+        let row: Option<(i64, Option<serde_json::Value>)> = sqlx::query_as(
+            "SELECT leaf_count, custody_proof \
+             FROM ask_proof_anchors \
+             WHERE leaf_count IS NOT NULL \
+             ORDER BY leaf_count DESC \
+             LIMIT 1",
         )
-        .bind(exclude_event_id)
-        .fetch_all(conn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| e.to_string())?;
-        let mut hashes = Vec::with_capacity(existing.len());
-        for (env_val,) in existing {
-            let env: EvidenceEnvelope =
-                serde_json::from_value(env_val).map_err(|e| e.to_string())?;
-            hashes.push(env.record_hash);
+
+        let Some((leaf_count_i64, proof_val)) = row else {
+            return Ok(MmrHead::default());
+        };
+        if leaf_count_i64 <= 0 {
+            return Err(format!("invalid persisted leaf_count: {leaf_count_i64}"));
         }
-        Ok(hashes)
+        let leaf_count = leaf_count_i64 as u64;
+        let proof_json = proof_val
+            .ok_or_else(|| "latest ask_proof_anchors head is missing custody_proof".to_string())?;
+        let custody_proof: AskAnchorCustodyProof = serde_json::from_value(proof_json)
+            .map_err(|e| format!("malformed custody_proof JSON at MMR head: {e}"))?;
+        if custody_proof.checkpoint.leaf_count != leaf_count {
+            return Err(format!(
+                "latest MMR head leaf_count mismatch: column={leaf_count} checkpoint={}",
+                custody_proof.checkpoint.leaf_count
+            ));
+        }
+        let peaks: Vec<Digest32> = custody_proof
+            .checkpoint
+            .peaks
+            .iter()
+            .copied()
+            .map(Digest32)
+            .collect();
+        if peaks.len() != leaf_count.count_ones() as usize {
+            return Err(format!(
+                "latest MMR head peak count mismatch: leaf_count={leaf_count} expects {} peaks, got {}",
+                leaf_count.count_ones(),
+                peaks.len()
+            ));
+        }
+        Ok(MmrHead { leaf_count, peaks })
     }
 
-    async fn seal_event_off_tx(
+    async fn seal_event_from_head_off_tx(
         cfg: &Arc<AskCustodyConfig>,
         event: &VerifiedEvent,
-        existing_hashes: &[Digest32],
+        head: &MmrHead,
         timeout: Duration,
     ) -> Result<(EvidenceEnvelope, AskAnchorCustodyProof), String> {
         let now = SystemTime::now()
@@ -992,11 +1329,11 @@ impl PgProofJournal {
             .as_secs();
         let cfg = Arc::clone(cfg);
         let event = event.clone();
-        let hashes = existing_hashes.to_vec();
+        let head = head.clone();
         tokio::time::timeout(
             timeout,
             tokio::task::spawn_blocking(move || {
-                cfg.seal_event_with_timeout(&event, &hashes, now, timeout)
+                cfg.seal_event_from_head_with_timeout(&event, &head, now, timeout)
             }),
         )
         .await
@@ -1004,9 +1341,34 @@ impl PgProofJournal {
         .map_err(|e| format!("custody sealing task failed: {e}"))?
     }
 
+    async fn seal_batch_from_head_off_tx(
+        cfg: &Arc<AskCustodyConfig>,
+        events: &[VerifiedEvent],
+        head: &MmrHead,
+        timeout: Duration,
+    ) -> Result<Vec<(EvidenceEnvelope, AskAnchorCustodyProof)>, String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "system clock before unix epoch".to_string())?
+            .as_secs();
+        let cfg = Arc::clone(cfg);
+        let events = events.to_vec();
+        let head = head.clone();
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                cfg.seal_batch_from_head_with_timeout(&events, &head, now, timeout)
+            }),
+        )
+        .await
+        .map_err(|_| "custody batch sealing timed out".to_string())?
+        .map_err(|e| format!("custody batch sealing task failed: {e}"))?
+    }
+
     /// Persist `proof` into `ask_verified_outbox` and, when custody is configured,
     /// synchronously seal and persist the custody proof into `ask_proof_anchors`
-    /// without holding any PostgreSQL transaction across KMS, TSA, or Rekor calls.
+    /// using incremental O(1) head lookup + `advance_peaks`, without holding any
+    /// PostgreSQL transaction across KMS, TSA, or Rekor calls.
     pub async fn record_and_seal(
         &self,
         proof: &CitationProof,
@@ -1020,8 +1382,8 @@ impl PgProofJournal {
         let trace_ctx =
             serde_json::to_value(crate::telemetry::capture_context()).map_err(|e| e.to_string())?;
 
-        // Step 1: Short transaction to persist outbox row and snapshot prior anchor hashes.
-        let mut existing_hashes = {
+        // Step 1: Short transaction to persist outbox row and snapshot the O(1) MMR head.
+        let (existing_anchor, mut head) = {
             let mut tx = self.pool.begin_tenant(&event.proof.tenant_id).await?;
             let outbox_res = sqlx::query(
                 "INSERT INTO ask_verified_outbox(event_id,tenant_id,payload,trace_context)
@@ -1039,14 +1401,43 @@ impl PgProofJournal {
             if outbox_res.rows_affected() != 1 {
                 return Err("event id bound to different payload".into());
             }
-            let hashes = if self.custody.is_some() {
-                Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?
+            let (existing, head) = if let Some(ref cfg) = self.custody {
+                type ExistingAnchorRow =
+                    (serde_json::Value, Option<String>, Option<serde_json::Value>);
+                let existing: Option<ExistingAnchorRow> = sqlx::query_as(
+                    "SELECT payload, policy_digest, custody_proof \
+                     FROM ask_proof_anchors WHERE event_id = $1",
+                )
+                .bind(&event.event_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+                if let Some((stored_payload, stored_policy, stored_proof)) = existing {
+                    let policy_hex = cfg.policy_digest.to_hex();
+                    if stored_payload != payload
+                        || stored_policy.as_deref() != Some(policy_hex.as_str())
+                    {
+                        return Err("anchor id collision".into());
+                    }
+                    let parsed: AskAnchorCustodyProof = serde_json::from_value(
+                        stored_proof
+                            .ok_or_else(|| "stored anchor missing custody_proof".to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (Some(parsed), MmrHead::default())
+                } else {
+                    (None, Self::load_latest_mmr_head(tx.conn()).await?)
+                }
             } else {
-                Vec::new()
+                (None, MmrHead::default())
             };
             tx.commit().await?;
-            hashes
+            (existing, head)
         };
+
+        if let Some(already_sealed) = existing_anchor {
+            return Ok(Some(already_sealed));
+        }
 
         let Some(ref cfg) = self.custody else {
             return Ok(None);
@@ -1057,7 +1448,7 @@ impl PgProofJournal {
         // and commit the anchor chain in a short serialized transaction.
         for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
             let (envelope, mut custody_proof) =
-                Self::seal_event_off_tx(cfg, &event, &existing_hashes, timeout).await?;
+                Self::seal_event_from_head_off_tx(cfg, &event, &head, timeout).await?;
             if let Some(ref rekor) = self.rekor {
                 let digest = AskCustodyConfig::checkpoint_sha256(&custody_proof.checkpoint);
                 let witness = tokio::time::timeout(timeout, rekor.submit_digest(&digest))
@@ -1070,22 +1461,35 @@ impl PgProofJournal {
             let policy_hex = cfg.policy_digest.to_hex();
             let env_json = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
             let proof_json = serde_json::to_value(&custody_proof).map_err(|e| e.to_string())?;
+            let epoch = custody_proof
+                .epoch_proof
+                .as_ref()
+                .ok_or_else(|| "single-event seal missing epoch_proof".to_string())?;
+            let leaf_pos = i64::try_from(
+                epoch
+                    .leaf_index
+                    .checked_add(1)
+                    .ok_or_else(|| "leaf_index overflow".to_string())?,
+            )
+            .map_err(|_| "leaf_count exceeds i64::MAX".to_string())?;
+            let batch_checkpoint_id = epoch.batch_checkpoint_id.clone();
 
             let mut tx = self.pool.begin_system().await?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))")
                 .execute(tx.conn())
                 .await
                 .map_err(|e| e.to_string())?;
-            let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id).await?;
-            if current_hashes != existing_hashes {
+            let current_head = Self::load_latest_mmr_head(tx.conn()).await?;
+            if current_head != head {
                 // Anchor chain advanced concurrently while sealing; close tx before retrying I/O.
                 drop(tx);
-                existing_hashes = current_hashes;
+                head = current_head;
                 continue;
             }
             let anchor_res = sqlx::query(
-                "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                 VALUES($1,$2,$3,$4,$5) \
+                "INSERT INTO ask_proof_anchors(\
+                    event_id,payload,envelope,policy_digest,custody_proof,leaf_count,batch_checkpoint_id\
+                 ) VALUES($1,$2,$3,$4,$5,$6,$7) \
                  ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
                  WHERE ask_proof_anchors.payload=EXCLUDED.payload \
                    AND ask_proof_anchors.envelope=EXCLUDED.envelope \
@@ -1096,6 +1500,8 @@ impl PgProofJournal {
             .bind(&env_json)
             .bind(&policy_hex)
             .bind(&proof_json)
+            .bind(leaf_pos)
+            .bind(&batch_checkpoint_id)
             .execute(tx.conn())
             .await
             .map_err(|e| e.to_string())?;
@@ -1302,95 +1708,69 @@ impl PgProofJournal {
         Ok(true)
     }
 
-    async fn prepare_event_anchor(
+    async fn prepare_batch_candidate(
         &self,
-        event: &VerifiedEvent,
-    ) -> Result<PreparedAnchor, ConsumeRecordError> {
-        let value = serde_json::to_value(event)
+        event: VerifiedEvent,
+    ) -> Result<BatchCandidate, ConsumeRecordError> {
+        let value = serde_json::to_value(&event)
             .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
 
-        // Short read transaction: verify outbox admission and inspect existing anchors.
-        let prior_hashes = {
-            let mut tx = self
-                .pool
-                .begin_tenant(&event.proof.tenant_id)
-                .await
-                .map_err(ConsumeRecordError::Transient)?;
-            let expected: Option<(String, serde_json::Value)> = sqlx::query_as(
-                "SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1",
-            )
-            .bind(&event.event_id)
-            .fetch_optional(tx.conn())
+        // Short read transaction: verify outbox admission and check existing anchor.
+        let mut tx = self
+            .pool
+            .begin_tenant(&event.proof.tenant_id)
             .await
-            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-            if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
-                return Err(ConsumeRecordError::Permanent {
-                    reason: PoisonPillReason::UnadmittedEvent,
-                    detail: "Kafka event is not admitted by the verified outbox".into(),
-                });
-            }
+            .map_err(ConsumeRecordError::Transient)?;
+        let expected: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT tenant_id,payload FROM ask_verified_outbox WHERE event_id=$1")
+                .bind(&event.event_id)
+                .fetch_optional(tx.conn())
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+        if expected != Some((event.proof.tenant_id.clone(), value.clone())) {
+            return Err(ConsumeRecordError::Permanent {
+                reason: PoisonPillReason::UnadmittedEvent,
+                detail: "Kafka event is not admitted by the verified outbox".into(),
+            });
+        }
 
-            if let Some(ref cfg) = self.custody {
-                let already_anchored: Option<(
-                    serde_json::Value,
-                    serde_json::Value,
-                    Option<String>,
-                )> = sqlx::query_as(
+        if let Some(ref cfg) = self.custody {
+            let already_anchored: Option<(serde_json::Value, serde_json::Value, Option<String>)> =
+                sqlx::query_as(
                     "SELECT payload, envelope, policy_digest \
-                         FROM ask_proof_anchors WHERE event_id=$1",
+                 FROM ask_proof_anchors WHERE event_id=$1",
                 )
                 .bind(&event.event_id)
                 .fetch_optional(tx.conn())
                 .await
                 .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
-                    let policy_hex = cfg.policy_digest.to_hex();
-                    if stored_payload != value
-                        || stored_policy.as_deref() != Some(policy_hex.as_str())
-                    {
-                        return Err(ConsumeRecordError::Permanent {
-                            reason: PoisonPillReason::AnchorCollision,
-                            detail: "anchor id collision".into(),
-                        });
-                    }
-                    let envelope: EvidenceEnvelope = serde_json::from_value(stored_env)
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                    return Ok(PreparedAnchor::AlreadyAnchored(envelope));
+            if let Some((stored_payload, stored_env, stored_policy)) = already_anchored {
+                let policy_hex = cfg.policy_digest.to_hex();
+                if stored_payload != value || stored_policy.as_deref() != Some(policy_hex.as_str())
+                {
+                    return Err(ConsumeRecordError::Permanent {
+                        reason: PoisonPillReason::AnchorCollision,
+                        detail: "anchor id collision".into(),
+                    });
                 }
-                let hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
-                    .await
-                    .map_err(ConsumeRecordError::Transient)?;
+                let envelope: EvidenceEnvelope = serde_json::from_value(stored_env)
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
                 tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                Some(hashes)
-            } else {
-                tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-                None
+                return Ok(BatchCandidate::AlreadyAnchored { envelope });
             }
-        };
-
-        // External KMS/TSA sealing runs completely outside any database transaction.
-        if let (Some(cfg), Some(expected_prior_hashes)) = (&self.custody, prior_hashes) {
-            let (envelope, custody_proof) =
-                Self::seal_event_off_tx(cfg, event, &expected_prior_hashes, self.external_timeout)
-                    .await
-                    .map_err(ConsumeRecordError::Transient)?;
-            return Ok(PreparedAnchor::NewCustody {
-                envelope,
-                custody_proof: Box::new(custody_proof),
-                payload_json: value,
-                expected_prior_hashes,
-            });
         }
+        tx.commit().await.map_err(ConsumeRecordError::Transient)?;
 
-        let envelope = event
-            .envelope()
+        // Validate envelope construction early so invalid events quarantine cleanly.
+        event
+            .envelope_with_policy(self.custody.as_ref().map(|c| c.policy_digest))
             .map_err(|e| ConsumeRecordError::Permanent {
                 reason: PoisonPillReason::InvalidEvent,
                 detail: e,
             })?;
-        Ok(PreparedAnchor::NewPlain {
-            envelope,
+
+        Ok(BatchCandidate::New {
+            event,
             payload_json: value,
         })
     }
@@ -1415,11 +1795,12 @@ impl PgProofJournal {
             .map_err(|e| e.to_string())?;
         let cursor_res = sqlx::query(
             "UPDATE ask_kafka_cursors SET next_offset = $2 \
-             WHERE topic = $1 AND next_offset = $3",
+             WHERE topic = $1 AND partition = $4 AND next_offset = $3",
         )
         .bind(entry.topic)
         .bind(entry.next_cursor)
         .bind(entry.expected_cursor)
+        .bind(entry.partition)
         .execute(tx.conn())
         .await
         .map_err(|e| e.to_string())?;
@@ -1440,132 +1821,53 @@ impl PgProofJournal {
         Ok(true)
     }
 
-    async fn commit_anchor_and_cursor(
+    /// Seal a contiguous batch of valid outbox records into one epoch MMR checkpoint
+    /// (when custody is configured) and commit all anchor rows plus the Kafka cursor
+    /// atomically under a single `pg_advisory_xact_lock` transaction.
+    async fn commit_batch_and_cursor(
         &self,
         topic: &str,
-        event: &VerifiedEvent,
-        mut prepared: PreparedAnchor,
+        partition: i32,
+        entries: &[PendingBatchEntry],
         expected_cursor: i64,
         next_cursor: i64,
-    ) -> Result<Option<EvidenceEnvelope>, ConsumeRecordError> {
-        for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
+    ) -> Result<Option<Vec<EvidenceEnvelope>>, ConsumeRecordError> {
+        if entries.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut already_envelopes = Vec::new();
+        let mut new_events = Vec::new();
+        let mut new_payloads = Vec::new();
+        for entry in entries {
+            match &entry.candidate {
+                BatchCandidate::AlreadyAnchored { envelope } => {
+                    already_envelopes.push(envelope.clone());
+                }
+                BatchCandidate::New {
+                    event,
+                    payload_json,
+                } => {
+                    new_events.push(event.clone());
+                    new_payloads.push(payload_json.clone());
+                }
+            }
+        }
+
+        // Fast path: all records in this batch were already anchored; advance cursor only.
+        if new_events.is_empty() {
             let mut tx = self
                 .pool
                 .begin_system()
                 .await
                 .map_err(ConsumeRecordError::Transient)?;
-
-            let envelope = match &prepared {
-                PreparedAnchor::AlreadyAnchored(env) => env.clone(),
-                PreparedAnchor::NewPlain {
-                    envelope,
-                    payload_json,
-                } => {
-                    let env_json = serde_json::to_value(envelope)
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let result = sqlx::query(
-                        "INSERT INTO ask_proof_anchors(event_id,payload,envelope) \
-                         VALUES($1,$2,$3) \
-                         ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                         WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                           AND ask_proof_anchors.envelope=EXCLUDED.envelope",
-                    )
-                    .bind(&event.event_id)
-                    .bind(payload_json)
-                    .bind(env_json)
-                    .execute(tx.conn())
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    if result.rows_affected() != 1 {
-                        return Err(ConsumeRecordError::Permanent {
-                            reason: PoisonPillReason::AnchorCollision,
-                            detail: "anchor id collision".into(),
-                        });
-                    }
-                    envelope.clone()
-                }
-                PreparedAnchor::NewCustody {
-                    envelope,
-                    custody_proof,
-                    payload_json,
-                    expected_prior_hashes,
-                } => {
-                    sqlx::query(
-                        "SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))",
-                    )
-                    .execute(tx.conn())
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let current_hashes = Self::load_prior_anchor_hashes(tx.conn(), &event.event_id)
-                        .await
-                        .map_err(ConsumeRecordError::Transient)?;
-                    if &current_hashes != expected_prior_hashes {
-                        // Drop tx before re-sealing outside any transaction.
-                        drop(tx);
-                        let Some(ref cfg) = self.custody else {
-                            return Err(ConsumeRecordError::Transient(
-                                "custody config missing during retry".into(),
-                            ));
-                        };
-                        let (new_env, new_proof) = Self::seal_event_off_tx(
-                            cfg,
-                            event,
-                            &current_hashes,
-                            self.external_timeout,
-                        )
-                        .await
-                        .map_err(ConsumeRecordError::Transient)?;
-                        prepared = PreparedAnchor::NewCustody {
-                            envelope: new_env,
-                            custody_proof: Box::new(new_proof),
-                            payload_json: payload_json.clone(),
-                            expected_prior_hashes: current_hashes,
-                        };
-                        continue;
-                    }
-                    let policy_hex = self
-                        .custody
-                        .as_ref()
-                        .map(|c| c.policy_digest.to_hex())
-                        .ok_or_else(|| {
-                            ConsumeRecordError::Transient("custody config missing".into())
-                        })?;
-                    let env_json = serde_json::to_value(envelope)
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let proof_json = serde_json::to_value(custody_proof)
-                        .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    let result = sqlx::query(
-                        "INSERT INTO ask_proof_anchors(event_id,payload,envelope,policy_digest,custody_proof) \
-                         VALUES($1,$2,$3,$4,$5) \
-                         ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
-                         WHERE ask_proof_anchors.payload=EXCLUDED.payload \
-                           AND ask_proof_anchors.envelope=EXCLUDED.envelope \
-                           AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
-                    )
-                    .bind(&event.event_id)
-                    .bind(payload_json)
-                    .bind(env_json)
-                    .bind(policy_hex)
-                    .bind(proof_json)
-                    .execute(tx.conn())
-                    .await
-                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
-                    if result.rows_affected() != 1 {
-                        return Err(ConsumeRecordError::Permanent {
-                            reason: PoisonPillReason::AnchorCollision,
-                            detail: "anchor id collision".into(),
-                        });
-                    }
-                    envelope.clone()
-                }
-            };
-
             let cursor_res = sqlx::query(
                 "UPDATE ask_kafka_cursors SET next_offset = $2 \
-                 WHERE topic = $1 AND next_offset = $3",
+                 WHERE topic = $1 AND partition = $3 AND next_offset = $4",
             )
             .bind(topic)
             .bind(next_cursor)
+            .bind(partition)
             .bind(expected_cursor)
             .execute(tx.conn())
             .await
@@ -1575,7 +1877,198 @@ impl PgProofJournal {
                 return Ok(None);
             }
             tx.commit().await.map_err(ConsumeRecordError::Transient)?;
-            return Ok(Some(envelope));
+            return Ok(Some(already_envelopes));
+        }
+
+        // Plain mode (no production custody configured): batch-insert envelopes and advance cursor.
+        let Some(ref cfg) = self.custody else {
+            let mut tx = self
+                .pool
+                .begin_system()
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            let mut all_envelopes = already_envelopes;
+            for (event, payload_json) in new_events.iter().zip(new_payloads.iter()) {
+                let envelope = event
+                    .envelope()
+                    .map_err(|e| ConsumeRecordError::Permanent {
+                        reason: PoisonPillReason::InvalidEvent,
+                        detail: e,
+                    })?;
+                let env_json = serde_json::to_value(&envelope)
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                let result = sqlx::query(
+                    "INSERT INTO ask_proof_anchors(event_id,payload,envelope) \
+                     VALUES($1,$2,$3) \
+                     ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                     WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                       AND ask_proof_anchors.envelope=EXCLUDED.envelope",
+                )
+                .bind(&event.event_id)
+                .bind(payload_json)
+                .bind(env_json)
+                .execute(tx.conn())
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                if result.rows_affected() != 1 {
+                    return Err(ConsumeRecordError::Permanent {
+                        reason: PoisonPillReason::AnchorCollision,
+                        detail: "anchor id collision".into(),
+                    });
+                }
+                all_envelopes.push(envelope);
+            }
+            let cursor_res = sqlx::query(
+                "UPDATE ask_kafka_cursors SET next_offset = $2 \
+                 WHERE topic = $1 AND partition = $3 AND next_offset = $4",
+            )
+            .bind(topic)
+            .bind(next_cursor)
+            .bind(partition)
+            .bind(expected_cursor)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            if cursor_res.rows_affected() == 0 {
+                tx.rollback().await.map_err(ConsumeRecordError::Transient)?;
+                return Ok(None);
+            }
+            tx.commit().await.map_err(ConsumeRecordError::Transient)?;
+            return Ok(Some(all_envelopes));
+        };
+
+        // Custody mode: snapshot the O(1) latest MMR head, seal ONE epoch checkpoint off-tx,
+        // and commit all batch rows + cursor under a single pg_advisory_xact_lock.
+        let mut expected_head = {
+            let mut tx = self
+                .pool
+                .begin_system()
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            let head = Self::load_latest_mmr_head(tx.conn())
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            tx.commit().await.map_err(ConsumeRecordError::Transient)?;
+            head
+        };
+
+        let policy_hex = cfg.policy_digest.to_hex();
+        for _ in 0..MAX_ANCHOR_COMMIT_RETRIES {
+            let mut sealed_batch = Self::seal_batch_from_head_off_tx(
+                cfg,
+                &new_events,
+                &expected_head,
+                self.external_timeout,
+            )
+            .await
+            .map_err(ConsumeRecordError::Transient)?;
+
+            if let Some(ref rekor) = self.rekor {
+                if let Some((_, first_proof)) = sealed_batch.first() {
+                    let digest = AskCustodyConfig::checkpoint_sha256(&first_proof.checkpoint);
+                    let witness =
+                        tokio::time::timeout(self.external_timeout, rekor.submit_digest(&digest))
+                            .await
+                            .map_err(|_| {
+                                ConsumeRecordError::Transient(
+                                    "Rekor checkpoint submission timed out".into(),
+                                )
+                            })?
+                            .map_err(|e| {
+                                ConsumeRecordError::Transient(format!(
+                                    "Rekor checkpoint submission failed: {e}"
+                                ))
+                            })?;
+                    for (_, proof) in &mut sealed_batch {
+                        proof.rekor_witness = Some(witness.clone());
+                    }
+                }
+            }
+
+            let mut tx = self
+                .pool
+                .begin_system()
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ask_proof_anchors_chain'))")
+                .execute(tx.conn())
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            let current_head = Self::load_latest_mmr_head(tx.conn())
+                .await
+                .map_err(ConsumeRecordError::Transient)?;
+            if current_head != expected_head {
+                // Anchor chain advanced concurrently while sealing; drop tx before re-sealing off-tx.
+                drop(tx);
+                expected_head = current_head;
+                continue;
+            }
+
+            let mut all_envelopes = already_envelopes.clone();
+            for ((event, payload_json), (envelope, custody_proof)) in new_events
+                .iter()
+                .zip(new_payloads.iter())
+                .zip(sealed_batch)
+            {
+                let epoch = custody_proof.epoch_proof.as_ref().ok_or_else(|| {
+                    ConsumeRecordError::Transient("batch seal missing epoch_proof".into())
+                })?;
+                let leaf_pos =
+                    i64::try_from(epoch.leaf_index.checked_add(1).ok_or_else(|| {
+                        ConsumeRecordError::Transient("leaf_index overflow".into())
+                    })?)
+                    .map_err(|_| {
+                        ConsumeRecordError::Transient("leaf_count exceeds i64::MAX".into())
+                    })?;
+                let env_json = serde_json::to_value(&envelope)
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                let proof_json = serde_json::to_value(&custody_proof)
+                    .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                let result = sqlx::query(
+                    "INSERT INTO ask_proof_anchors(\
+                        event_id,payload,envelope,policy_digest,custody_proof,leaf_count,batch_checkpoint_id\
+                     ) VALUES($1,$2,$3,$4,$5,$6,$7) \
+                     ON CONFLICT(event_id) DO UPDATE SET event_id=EXCLUDED.event_id \
+                     WHERE ask_proof_anchors.payload=EXCLUDED.payload \
+                       AND ask_proof_anchors.envelope=EXCLUDED.envelope \
+                       AND ask_proof_anchors.policy_digest=EXCLUDED.policy_digest",
+                )
+                .bind(&event.event_id)
+                .bind(payload_json)
+                .bind(env_json)
+                .bind(&policy_hex)
+                .bind(proof_json)
+                .bind(leaf_pos)
+                .bind(&epoch.batch_checkpoint_id)
+                .execute(tx.conn())
+                .await
+                .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+                if result.rows_affected() != 1 {
+                    return Err(ConsumeRecordError::Permanent {
+                        reason: PoisonPillReason::AnchorCollision,
+                        detail: "anchor id collision".into(),
+                    });
+                }
+                all_envelopes.push(envelope);
+            }
+
+            let cursor_res = sqlx::query(
+                "UPDATE ask_kafka_cursors SET next_offset = $2 \
+                 WHERE topic = $1 AND partition = $3 AND next_offset = $4",
+            )
+            .bind(topic)
+            .bind(next_cursor)
+            .bind(partition)
+            .bind(expected_cursor)
+            .execute(tx.conn())
+            .await
+            .map_err(|e| ConsumeRecordError::Transient(e.to_string()))?;
+            if cursor_res.rows_affected() == 0 {
+                tx.rollback().await.map_err(ConsumeRecordError::Transient)?;
+                return Ok(None);
+            }
+            tx.commit().await.map_err(ConsumeRecordError::Transient)?;
+            return Ok(Some(all_envelopes));
         }
 
         Err(ConsumeRecordError::Transient(
@@ -1583,167 +2076,329 @@ impl PgProofJournal {
         ))
     }
 
-    /// Consume available Kafka records without holding database locks across
-    /// broker RPCs or external custody sealing.
+    async fn flush_pending_batch(
+        &self,
+        topic: &str,
+        partition: i32,
+        pending_batch: &mut Vec<PendingBatchEntry>,
+        seen_in_batch: &mut HashMap<String, serde_json::Value>,
+        current_offset: &mut i64,
+        processed: &mut usize,
+    ) -> Result<bool, ConsumeRecordError> {
+        if pending_batch.is_empty() {
+            return Ok(true);
+        }
+        let next_cursor = pending_batch
+            .last()
+            .expect("non-empty pending_batch")
+            .next_offset;
+        let batch_len = pending_batch.len();
+        let committed = self
+            .commit_batch_and_cursor(
+                topic,
+                partition,
+                pending_batch,
+                *current_offset,
+                next_cursor,
+            )
+            .await?;
+        pending_batch.clear();
+        seen_in_batch.clear();
+        match committed {
+            Some(envelopes) => {
+                for envelope in envelopes {
+                    self.graph
+                        .append_verified(envelope)
+                        .await
+                        .map_err(ConsumeRecordError::Transient)?;
+                }
+                *current_offset = next_cursor;
+                *processed += batch_len;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Consume up to `self.max_batch_size` contiguous Kafka records per partition
+    /// without holding database locks across broker RPCs, DLQ publication, or
+    /// external custody sealing.
     ///
     /// Retention gaps (`offset < earliest`) fail closed and halt consumption.
-    /// Permanent poison-pill records are persisted atomically to
+    /// Permanent poison-pill records flush any preceding valid batch, publish to
+    /// `<topic>.dlq` off-transaction, and quarantine atomically in
     /// `ask_kafka_quarantine` alongside the cursor advance so valid records
-    /// behind them continue anchoring.
+    /// behind them resume batching on the next offset.
     #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
     pub async fn consume_once(&self, bus: &KafkaBus) -> Result<usize, String> {
-        // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
-        let mut current_offset: i64 = {
-            let mut tx = self.pool.begin_system().await?;
-            sqlx::query(
-                "INSERT INTO ask_kafka_cursors(topic,next_offset) VALUES($1,0) ON CONFLICT DO NOTHING",
-            )
-            .bind(&bus.topic)
-            .execute(tx.conn())
+        self.consume_once_batch_with_dlq(bus, bus, self.max_batch_size)
             .await
-            .map_err(|e| e.to_string())?;
-            let (offset,): (i64,) =
-                sqlx::query_as("SELECT next_offset FROM ask_kafka_cursors WHERE topic=$1")
-                    .bind(&bus.topic)
-                    .fetch_one(tx.conn())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            tx.commit().await?;
-            offset
-        };
+    }
 
-        // Step 2: Kafka broker RPCs completely outside any database transaction.
-        let earliest = tokio::time::timeout(
-            Duration::from_secs(10),
-            bus.partition.get_offset(OffsetAt::Earliest),
-        )
-        .await
-        .map_err(|_| "Kafka earliest offset timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-        if current_offset < earliest {
-            tracing::error!(
-                topic = %bus.topic,
-                cursor_offset = current_offset,
-                earliest_offset = earliest,
-                "Kafka retention gap detected; halting consumption until manual replay"
-            );
-            return Err("Kafka retention gap; manual replay required".into());
-        }
-        let (records, high_watermark) = tokio::time::timeout(
-            Duration::from_secs(10),
-            bus.partition
-                .fetch_records(current_offset, 1..1_048_576, 100),
-        )
-        .await
-        .map_err(|_| "Kafka fetch timed out".to_string())?
-        .map_err(|e| e.to_string())?;
+    /// Consume up to `max_batch_size` contiguous Kafka records per partition,
+    /// routing poison pills to `bus` as `<topic>.dlq`.
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
+    pub async fn consume_once_batch(
+        &self,
+        bus: &KafkaBus,
+        max_batch_size: usize,
+    ) -> Result<usize, String> {
+        self.consume_once_batch_with_dlq(bus, bus, max_batch_size)
+            .await
+    }
 
-        let mut processed = 0usize;
+    /// Consume up to `self.max_batch_size` contiguous Kafka records per partition
+    /// with a caller-supplied [`DlqPublisher`].
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
+    pub async fn consume_once_with_dlq(
+        &self,
+        bus: &KafkaBus,
+        dlq: &dyn DlqPublisher,
+    ) -> Result<usize, String> {
+        self.consume_once_batch_with_dlq(bus, dlq, self.max_batch_size)
+            .await
+    }
+
+    /// Multi-partition batched Kafka consumer with explicit `max_batch_size` and
+    /// injectable [`DlqPublisher`].
+    #[tracing::instrument(skip_all, name = "arkhe.ask.proof.poll")]
+    pub async fn consume_once_batch_with_dlq(
+        &self,
+        bus: &KafkaBus,
+        dlq: &dyn DlqPublisher,
+        max_batch_size: usize,
+    ) -> Result<usize, String> {
+        let batch_cap = max_batch_size.max(1);
+        let mut total_processed = 0usize;
+        let mut total_lag = 0u64;
         let mut quarantined_any = false;
-        for record in &records {
-            let next_offset = record
-                .offset
-                .checked_add(1)
-                .ok_or("Kafka offset overflow")?;
 
-            let event = match parse_kafka_record(record) {
-                Ok(event) => event,
-                Err(ConsumeRecordError::Permanent { reason, detail }) => {
-                    let advanced = self
-                        .quarantine_and_advance_cursor(QuarantineRecord {
-                            topic: &bus.topic,
-                            partition: 0,
-                            record,
-                            expected_cursor: current_offset,
-                            next_cursor: next_offset,
-                            reason,
-                            detail: &detail,
-                        })
-                        .await?;
-                    if !advanced {
-                        break;
-                    }
-                    quarantined_any = true;
-                    current_offset = next_offset;
-                    processed += 1;
-                    continue;
-                }
-                Err(ConsumeRecordError::Transient(err)) => return Err(err),
+        for (&partition_id, partition_client) in &bus.partitions {
+            // Step 1: Short query to initialize and read durable cursor (no FOR UPDATE across I/O).
+            let mut current_offset: i64 = {
+                let mut tx = self.pool.begin_system().await?;
+                sqlx::query(
+                    "INSERT INTO ask_kafka_cursors(topic, partition, next_offset) \
+                     VALUES($1, $2, 0) ON CONFLICT DO NOTHING",
+                )
+                .bind(&bus.topic)
+                .bind(partition_id)
+                .execute(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+                let (offset,): (i64,) = sqlx::query_as(
+                    "SELECT next_offset FROM ask_kafka_cursors \
+                     WHERE topic = $1 AND partition = $2",
+                )
+                .bind(&bus.topic)
+                .bind(partition_id)
+                .fetch_one(tx.conn())
+                .await
+                .map_err(|e| e.to_string())?;
+                tx.commit().await?;
+                offset
             };
 
-            let context: HashMap<String, String> = record
-                .record
-                .headers
-                .iter()
-                .filter(|(k, v)| {
-                    matches!(k.as_str(), "traceparent" | "tracestate") && v.len() <= 512
-                })
-                .filter_map(|(k, v)| String::from_utf8(v.clone()).ok().map(|v| (k.clone(), v)))
-                .collect();
-            let consumer = tracing::info_span!(
-                "arkhe.ask.proof.consume",
-                otel.kind = "consumer",
-                messaging.system = "kafka"
-            );
-            crate::telemetry::restore_parent(&consumer, &context);
-            let anchor = tracing::info_span!(parent:&consumer,"arkhe.ask.proof.anchor");
-
-            let commit_res = async {
-                let prepared = self.prepare_event_anchor(&event).await?;
-                self.commit_anchor_and_cursor(
-                    &bus.topic,
-                    &event,
-                    prepared,
-                    current_offset,
-                    next_offset,
-                )
-                .await
+            // Step 2: Kafka broker RPCs completely outside any database transaction.
+            let earliest = tokio::time::timeout(
+                Duration::from_secs(10),
+                partition_client.get_offset(OffsetAt::Earliest),
+            )
+            .await
+            .map_err(|_| "Kafka earliest offset timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+            if current_offset < earliest {
+                tracing::error!(
+                    topic = %bus.topic,
+                    partition = partition_id,
+                    cursor_offset = current_offset,
+                    earliest_offset = earliest,
+                    "Kafka retention gap detected; halting consumption until manual replay"
+                );
+                return Err("Kafka retention gap; manual replay required".into());
             }
-            .instrument(anchor)
-            .await;
+            let (records, high_watermark) = tokio::time::timeout(
+                Duration::from_secs(10),
+                partition_client.fetch_records(current_offset, 1..1_048_576, 100),
+            )
+            .await
+            .map_err(|_| "Kafka fetch timed out".to_string())?
+            .map_err(|e| e.to_string())?;
 
-            match commit_res {
-                Ok(Some(envelope)) => {
-                    self.graph.append_verified(envelope).await?;
-                    current_offset = next_offset;
-                    processed += 1;
-                }
-                Ok(None) => {
-                    // Another consumer concurrently advanced the cursor.
-                    break;
-                }
-                Err(ConsumeRecordError::Permanent { reason, detail }) => {
-                    let advanced = self
-                        .quarantine_and_advance_cursor(QuarantineRecord {
-                            topic: &bus.topic,
-                            partition: 0,
-                            record,
-                            expected_cursor: current_offset,
-                            next_cursor: next_offset,
-                            reason,
-                            detail: &detail,
-                        })
-                        .await?;
-                    if !advanced {
-                        break;
+            let mut pending_batch: Vec<PendingBatchEntry> =
+                Vec::with_capacity(records.len().min(batch_cap));
+            let mut seen_in_batch: HashMap<String, serde_json::Value> = HashMap::new();
+            let mut cursor_contested = false;
+
+            for record in records.iter().take(batch_cap) {
+                let next_offset = record
+                    .offset
+                    .checked_add(1)
+                    .ok_or("Kafka offset overflow")?;
+
+                let candidate_res: Result<BatchCandidate, ConsumeRecordError> =
+                    match parse_kafka_record(record) {
+                        Ok(event) => {
+                            let context: HashMap<String, String> = record
+                                .record
+                                .headers
+                                .iter()
+                                .filter(|(k, v)| {
+                                    matches!(k.as_str(), "traceparent" | "tracestate")
+                                        && v.len() <= 512
+                                })
+                                .filter_map(|(k, v)| {
+                                    String::from_utf8(v.clone()).ok().map(|v| (k.clone(), v))
+                                })
+                                .collect();
+                            let consumer = tracing::info_span!(
+                                "arkhe.ask.proof.consume",
+                                otel.kind = "consumer",
+                                messaging.system = "kafka"
+                            );
+                            crate::telemetry::restore_parent(&consumer, &context);
+                            let anchor =
+                                tracing::info_span!(parent: &consumer, "arkhe.ask.proof.anchor");
+                            let candidate =
+                                self.prepare_batch_candidate(event).instrument(anchor).await;
+                            match candidate {
+                                Ok(BatchCandidate::New {
+                                    event,
+                                    payload_json,
+                                }) => {
+                                    if let Some(prev_payload) = seen_in_batch.get(&event.event_id) {
+                                        if prev_payload != &payload_json {
+                                            Err(ConsumeRecordError::Permanent {
+                                                reason: PoisonPillReason::AnchorCollision,
+                                                detail: "anchor id collision".into(),
+                                            })
+                                        } else {
+                                            event
+                                                .envelope_with_policy(
+                                                    self.custody.as_ref().map(|c| c.policy_digest),
+                                                )
+                                                .map(|envelope| BatchCandidate::AlreadyAnchored {
+                                                    envelope,
+                                                })
+                                                .map_err(|e| ConsumeRecordError::Permanent {
+                                                    reason: PoisonPillReason::InvalidEvent,
+                                                    detail: e,
+                                                })
+                                        }
+                                    } else {
+                                        seen_in_batch
+                                            .insert(event.event_id.clone(), payload_json.clone());
+                                        Ok(BatchCandidate::New {
+                                            event,
+                                            payload_json,
+                                        })
+                                    }
+                                }
+                                other => other,
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+
+                match candidate_res {
+                    Ok(candidate) => {
+                        pending_batch.push(PendingBatchEntry {
+                            candidate,
+                            next_offset,
+                        });
                     }
-                    quarantined_any = true;
-                    current_offset = next_offset;
-                    processed += 1;
-                }
-                Err(ConsumeRecordError::Transient(err)) => {
-                    return Err(err);
+                    Err(ConsumeRecordError::Permanent { reason, detail }) => {
+                        // Commit valid events preceding the poison pill before quarantining it.
+                        let flushed = match self
+                            .flush_pending_batch(
+                                &bus.topic,
+                                partition_id,
+                                &mut pending_batch,
+                                &mut seen_in_batch,
+                                &mut current_offset,
+                                &mut total_processed,
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(ConsumeRecordError::Transient(err)) => return Err(err),
+                            Err(ConsumeRecordError::Permanent { detail, .. }) => {
+                                return Err(detail)
+                            }
+                        };
+                        if !flushed {
+                            cursor_contested = true;
+                            break;
+                        }
+
+                        // Publish poison pill to DLQ completely outside any DB transaction.
+                        // If DLQ publication fails, return Err without advancing the cursor.
+                        let dlq_reason = reason.dlq_reason();
+                        dlq.publish_dlq(
+                            partition_id,
+                            record.offset,
+                            dlq_reason,
+                            record.record.key.clone(),
+                            record.record.value.clone(),
+                        )
+                        .await?;
+                        crate::telemetry::record_kafka_dlq_published(dlq_reason);
+
+                        let advanced = self
+                            .quarantine_and_advance_cursor(QuarantineRecord {
+                                topic: &bus.topic,
+                                partition: partition_id,
+                                record,
+                                expected_cursor: current_offset,
+                                next_cursor: next_offset,
+                                reason,
+                                detail: &detail,
+                            })
+                            .await?;
+                        if !advanced {
+                            cursor_contested = true;
+                            break;
+                        }
+                        quarantined_any = true;
+                        current_offset = next_offset;
+                        total_processed += 1;
+                    }
+                    Err(ConsumeRecordError::Transient(err)) => {
+                        return Err(err);
+                    }
                 }
             }
+
+            if !cursor_contested {
+                match self
+                    .flush_pending_batch(
+                        &bus.topic,
+                        partition_id,
+                        &mut pending_batch,
+                        &mut seen_in_batch,
+                        &mut current_offset,
+                        &mut total_processed,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ConsumeRecordError::Transient(err)) => return Err(err),
+                    Err(ConsumeRecordError::Permanent { detail, .. }) => return Err(detail),
+                }
+            }
+
+            let part_lag = high_watermark.saturating_sub(current_offset).max(0) as u64;
+            crate::telemetry::record_kafka_partition_offset_lag(partition_id, part_lag);
+            total_lag = total_lag.saturating_add(part_lag);
         }
-        let lag = high_watermark.saturating_sub(current_offset).max(0) as u64;
-        crate::telemetry::record_kafka_consumer_offset_lag(lag);
+
+        crate::telemetry::record_kafka_consumer_offset_lag(total_lag);
         if quarantined_any {
             if let Ok(q_rows) = self.quarantine_row_count().await {
                 crate::telemetry::record_kafka_quarantine_rows(q_rows);
             }
         }
-        Ok(processed)
+        Ok(total_processed)
     }
 
     /// Compute aggregate and per-partition non-negative offset lag across all partitions.
@@ -2050,10 +2705,12 @@ pub struct PgKafkaOutboxDriver {
     readiness_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     lag_snapshot: LagSnapshot,
     lag_sample_interval: Duration,
+    max_batch_size: usize,
 }
 
 impl PgKafkaOutboxDriver {
     pub fn new(journal: Arc<PgProofJournal>, brokers: Vec<String>, topic: String) -> Self {
+        let max_batch_size = journal.max_batch_size();
         Self {
             journal,
             brokers,
@@ -2061,6 +2718,7 @@ impl PgKafkaOutboxDriver {
             readiness_flag: None,
             lag_snapshot: LagSnapshot::default(),
             lag_sample_interval: DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL,
+            max_batch_size,
         }
     }
 
@@ -2076,6 +2734,11 @@ impl PgKafkaOutboxDriver {
 
     pub fn with_lag_snapshot(mut self, snapshot: LagSnapshot) -> Self {
         self.lag_snapshot = snapshot;
+        self
+    }
+
+    pub fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
+        self.max_batch_size = max_batch_size.max(1);
         self
     }
 
@@ -2116,12 +2779,18 @@ impl OutboxWorkerDriver for PgKafkaOutboxDriver {
         bus: &Self::Session,
     ) -> Result<OutboxTickMetrics, OutboxCycleError> {
         let res: Result<OutboxTickMetrics, OutboxCycleError> = async {
+            for _ in 0..self.max_batch_size {
+                if !self
+                    .journal
+                    .relay_once(bus.as_ref())
+                    .await
+                    .map_err(OutboxCycleError::transient)?
+                {
+                    break;
+                }
+            }
             self.journal
-                .relay_once(bus.as_ref())
-                .await
-                .map_err(OutboxCycleError::transient)?;
-            self.journal
-                .consume_once(bus)
+                .consume_once_batch(bus, self.max_batch_size)
                 .await
                 .map_err(OutboxCycleError::from_message)?;
             let pending_outbox_rows = self
@@ -2857,6 +3526,7 @@ pub struct OutboxWorkerConfig {
     pub idle_poll: Duration,
     pub drain_timeout: Duration,
     pub lag_sample_interval: Duration,
+    pub max_batch_size: usize,
 }
 
 impl Default for OutboxWorkerConfig {
@@ -2867,6 +3537,7 @@ impl Default for OutboxWorkerConfig {
             idle_poll: Duration::from_millis(250),
             drain_timeout: Duration::from_secs(10),
             lag_sample_interval: DEFAULT_OUTBOX_LAG_SAMPLE_INTERVAL,
+            max_batch_size: DEFAULT_OUTBOX_MAX_BATCH_SIZE,
         }
     }
 }
@@ -2889,6 +3560,13 @@ impl OutboxWorkerConfig {
             if let Ok(parsed) = ms.trim().parse::<u64>() {
                 if parsed > 0 {
                     cfg.lag_sample_interval = Duration::from_millis(parsed);
+                }
+            }
+        }
+        if let Some(sz) = lookup("ARKHE_OUTBOX_MAX_BATCH_SIZE") {
+            if let Ok(parsed) = sz.trim().parse::<usize>() {
+                if parsed > 0 {
+                    cfg.max_batch_size = parsed;
                 }
             }
         }
@@ -3632,5 +4310,259 @@ mod unit_tests {
         let roundtrip: AskAnchorCustodyProof =
             serde_json::from_value(serde_json::to_value(&with_epoch).unwrap()).unwrap();
         assert_eq!(roundtrip.epoch_proof, Some(epoch));
+    }
+
+    #[test]
+    fn advance_batch_with_proofs_matches_full_mmr_across_multiple_epochs() {
+        let mut full_mmr = arkhe_wormgraph::akg_mmr::Mmr::new();
+        let mut head = MmrHead::default();
+        let batch_sizes = [1usize, 3, 5, 8, 7, 13];
+        let mut next_leaf_id = 0u64;
+
+        for &batch_size in &batch_sizes {
+            let mut leaves = Vec::with_capacity(batch_size);
+            for _ in 0..batch_size {
+                let leaf =
+                    Digest32::blake3(b"AKG:TEST:EPOCH-BATCH:v1\0", &next_leaf_id.to_le_bytes());
+                full_mmr.append(leaf.0);
+                leaves.push(leaf);
+                next_leaf_id += 1;
+            }
+
+            let (snap, proofs) =
+                advance_batch_with_proofs(&head, &leaves).expect("advance_batch_with_proofs");
+            assert_eq!(snap.leaf_count, next_leaf_id);
+            assert_eq!(snap.mmr_size, full_mmr.node_count() as u64);
+            assert_eq!(snap.root, Digest32(full_mmr.root()));
+            let expected_peaks: Vec<Digest32> =
+                full_mmr.peaks().into_iter().map(Digest32).collect();
+            assert_eq!(snap.peaks, expected_peaks);
+            assert_eq!(proofs.len(), batch_size);
+
+            for (idx, (leaf, proof)) in leaves.iter().zip(proofs.iter()).enumerate() {
+                assert_eq!(proof.leaf_index, head.leaf_count + idx as u64);
+                assert_eq!(proof.total_leaves, snap.leaf_count);
+                verify_inclusion_proof_checked(&leaf.0, proof, &snap.root.0)
+                    .expect("incremental inclusion proof must verify against epoch root");
+
+                let mut tampered = leaf.0;
+                tampered[0] ^= 0xff;
+                assert!(
+                    verify_inclusion_proof_checked(&tampered, proof, &snap.root.0).is_err(),
+                    "tampered leaf must fail inclusion verification"
+                );
+            }
+
+            head = MmrHead {
+                leaf_count: snap.leaf_count,
+                peaks: snap.peaks,
+            };
+        }
+    }
+
+    #[test]
+    fn seal_batch_from_head_seals_once_and_verifies_every_event_offline() {
+        use arkhe_verify_core::rfc3161::{
+            build_p256_tsa_chain_from_seeds, build_rfc3161_cms_token_from_seed,
+        };
+        use arkhe_wormgraph::anchor::TimestampProof;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSigner {
+            key: SigningKey,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl WerSigner for CountingSigner {
+            async fn sign(&self, payload: &[u8]) -> Result<[u8; 64], String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.key.sign(payload).to_bytes())
+            }
+            fn public_key(&self) -> [u8; 32] {
+                self.key.verifying_key().to_bytes()
+            }
+            fn key_id(&self) -> Option<&str> {
+                Some("kms/unit-epoch-batch@v1")
+            }
+        }
+
+        struct CountingTsa {
+            tsa_der: Vec<u8>,
+            tsa_seed: [u8; 32],
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl TimestampProvider for CountingTsa {
+            async fn timestamp_checkpoint(
+                &self,
+                checkpoint: &SignedCheckpoint,
+            ) -> Result<TimestampProof, String> {
+                let serial = self.calls.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                let imprint = checkpoint.timestamp_imprint();
+                let token_der = build_rfc3161_cms_token_from_seed(
+                    &imprint,
+                    serial,
+                    checkpoint.issued_at,
+                    &self.tsa_seed,
+                    std::slice::from_ref(&self.tsa_der),
+                )?;
+                Ok(TimestampProof::Rfc3161CmsToken {
+                    tsa_id: "unit-tsa@1".into(),
+                    token_der_hex: hex::encode(token_der),
+                    gen_time: checkpoint.issued_at,
+                    message_imprint_hex: hex::encode(imprint),
+                })
+            }
+        }
+
+        let now = 1_750_000_000u64;
+        let root_seed = [0x11u8; 32];
+        let tsa_seed = [0x22u8; 32];
+        let (root_der, tsa_der) =
+            build_p256_tsa_chain_from_seeds(&root_seed, &tsa_seed, now - 3_600, now + 86_400 * 365)
+                .unwrap();
+
+        let kms_calls = Arc::new(AtomicUsize::new(0));
+        let tsa_calls = Arc::new(AtomicUsize::new(0));
+        let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let policy_digest = Digest32::blake3(b"AKG:TEST:POLICY:v1\0", b"epoch-unit");
+
+        let cfg = AskCustodyConfig {
+            policy_digest,
+            signer: Arc::new(CountingSigner {
+                key: signing_key,
+                calls: Arc::clone(&kms_calls),
+            }),
+            tsa_provider: Arc::new(CountingTsa {
+                tsa_der,
+                tsa_seed,
+                calls: Arc::clone(&tsa_calls),
+            }),
+            trust: CheckpointTrust {
+                log_id: [0x33u8; 32],
+                public_key: pk,
+                tenant_id: "arkhe-ask".into(),
+                stream_id: "citation-proofs".into(),
+                minimum_leaf_count: 1,
+                maximum_leaf_count: 100_000,
+                earliest_issued_at: 1,
+                latest_issued_at: u64::MAX / 2,
+                rotated_keys: vec![],
+                witness_quorum: None,
+                timestamp_trust: None,
+                timestamp_authority: Some(TimestampAuthorityTrust {
+                    trusted_authorities: BTreeMap::new(),
+                    pinned_tsa_root_certs_der_hex: vec![hex::encode(&root_der)],
+                    max_skew_secs: 60,
+                    required: true,
+                    require_rfc3161_cms: true,
+                }),
+            },
+            require_production_custody: true,
+        };
+
+        let batch1: Vec<VerifiedEvent> = (0..5)
+            .map(|i| {
+                VerifiedEvent::new(CitationProof {
+                    tenant_id: "tenant-a".into(),
+                    evidence_ids: vec![format!("e-{i}")],
+                    record_digest: Digest32::blake3(b"unit-batch-1", &[i as u8]),
+                })
+            })
+            .collect();
+
+        let sealed1 = cfg
+            .seal_batch_from_head_with_timeout(
+                &batch1,
+                &MmrHead::default(),
+                now,
+                Duration::from_secs(5),
+            )
+            .expect("seal batch 1");
+        assert_eq!(sealed1.len(), 5);
+        assert_eq!(kms_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tsa_calls.load(Ordering::SeqCst), 1);
+
+        let batch1_id = sealed1[0]
+            .1
+            .epoch_proof
+            .as_ref()
+            .unwrap()
+            .batch_checkpoint_id
+            .clone();
+        for (idx, (env, proof)) in sealed1.iter().enumerate() {
+            let epoch = proof.epoch_proof.as_ref().unwrap();
+            assert_eq!(epoch.batch_checkpoint_id, batch1_id);
+            assert_eq!(epoch.leaf_index, idx as u64);
+            assert_eq!(epoch.leaf_count, 5);
+            cfg.verify_replayed_anchor(env, Some(&policy_digest.to_hex()), Some(proof))
+                .expect("batch 1 event must verify offline");
+        }
+
+        // Advance into a second epoch batch from batch 1's head.
+        let head1 = MmrHead {
+            leaf_count: sealed1[4].1.checkpoint.leaf_count,
+            peaks: sealed1[4]
+                .1
+                .checkpoint
+                .peaks
+                .iter()
+                .copied()
+                .map(Digest32)
+                .collect(),
+        };
+        let batch2: Vec<VerifiedEvent> = (5..9)
+            .map(|i| {
+                VerifiedEvent::new(CitationProof {
+                    tenant_id: "tenant-b".into(),
+                    evidence_ids: vec![format!("e-{i}")],
+                    record_digest: Digest32::blake3(b"unit-batch-2", &[i as u8]),
+                })
+            })
+            .collect();
+
+        let sealed2 = cfg
+            .seal_batch_from_head_with_timeout(&batch2, &head1, now + 1, Duration::from_secs(5))
+            .expect("seal batch 2");
+        assert_eq!(sealed2.len(), 4);
+        assert_eq!(kms_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tsa_calls.load(Ordering::SeqCst), 2);
+
+        for (idx, (env, proof)) in sealed2.iter().enumerate() {
+            let epoch = proof.epoch_proof.as_ref().unwrap();
+            assert_eq!(epoch.leaf_index, 5 + idx as u64);
+            assert_eq!(epoch.leaf_count, 9);
+            cfg.verify_replayed_anchor(env, Some(&policy_digest.to_hex()), Some(proof))
+                .expect("batch 2 event must verify offline");
+        }
+
+        // Tampering with an inclusion proof hash must fail replay verification.
+        let (env0, mut tampered_proof) = sealed2[0].clone();
+        tampered_proof
+            .epoch_proof
+            .as_mut()
+            .unwrap()
+            .mmr_inclusion_proof
+            .hashes[0][0] ^= 0x01;
+        assert!(
+            cfg.verify_replayed_anchor(&env0, Some(&policy_digest.to_hex()), Some(&tampered_proof))
+                .is_err(),
+            "tampered MMR inclusion proof must be rejected on replay"
+        );
+    }
+
+    #[test]
+    fn outbox_worker_config_parses_max_batch_size() {
+        assert_eq!(
+            OutboxWorkerConfig::default().max_batch_size,
+            DEFAULT_OUTBOX_MAX_BATCH_SIZE
+        );
+        let cfg = OutboxWorkerConfig::from_env_lookup(|name| match name {
+            "ARKHE_OUTBOX_MAX_BATCH_SIZE" => Some("128".into()),
+            _ => None,
+        });
+        assert_eq!(cfg.max_batch_size, 128);
     }
 }
