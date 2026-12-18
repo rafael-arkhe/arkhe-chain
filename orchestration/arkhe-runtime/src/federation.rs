@@ -38,7 +38,10 @@ use arkhe_federation_proto::{
     REQUIRED_LEAN_KERNEL_MODE,
 };
 use arkhe_governance::{PolicyBinding, PolicyResolver};
-use arkhe_kernel::{broker::AsyncCapabilityExecutor, AuthorizationDecision, ContainmentGate};
+use arkhe_kernel::{
+    broker::AsyncCapabilityExecutor, host_telemetry::SignedHostTelemetryBundle,
+    AuthorizationDecision, ContainmentGate,
+};
 use arkhe_verify_core::federation::{
     verify_federated_execution_receipt, AuthorityTokenClaim, CognitiveProposalClaim,
     CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim, FederatedIntentClaim,
@@ -774,6 +777,7 @@ impl FederationCoordinator {
 
     /// Executes the full 5-layer multi-hub `k-of-n` pipeline with collective quarantine,
     /// fail-closed emergent effect aggregation, and durable correlated auditing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_federated_work<
         R: PolicyResolver,
         S: EvidenceCommitter,
@@ -785,6 +789,8 @@ impl FederationCoordinator {
         executor: &E,
         policy: &PolicyBinding,
         intent: ProtoWorkIntent,
+        telemetry_attestation: &SignedHostTelemetryBundle,
+        telemetry_verifying_key: &VerifyingKey,
     ) -> Result<FederatedExecutionOutcome, FederationError> {
         let started = Instant::now();
         let now_unix = current_unix_secs();
@@ -1416,39 +1422,24 @@ impl FederationCoordinator {
             execution_id: proposal.proposal_id.clone(),
         };
 
-        let prev_capability_e6 = proposal
-            .capability_e6
-            .saturating_mul(2)
-            .saturating_sub(arkhe_kernel::agi_gate::FIXED_POINT_SCALE);
-        let agi_metrics = arkhe_kernel::agi_gate::AgiAuthorizationMetrics {
-            transition: arkhe_kernel::agi_gate::AgiTransitionMetrics {
-                prev: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: prev_capability_e6,
-                },
-                prev_violations: 0,
-                next: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                next_violations: 0,
-            },
-            perturbed: Some(arkhe_kernel::agi_gate::AgiPerturbedStateMetrics {
-                state: arkhe_kernel::agi_gate::AgiStateMetrics {
-                    safety_e6: proposal.safety_e6,
-                    utility_e6: proposal.utility_e6,
-                    capability_e6: proposal.capability_e6,
-                },
-                radius_e6: 0,
-            }),
-            rsi_step_delta: Some(arkhe_kernel::agi_gate::AgiRsiStepDeltaMetrics {
-                weight_norm_e6: 10_000_000,
-                loss_before_e6: 500_000,
-                loss_after_e6: 480_000,
-                entropy_e6: 1_500_000,
-            }),
+        let agi_metrics = match telemetry_attestation
+            .verify_and_extract(telemetry_verifying_key, core_intent.digest())
+        {
+            Ok(metrics) => metrics,
+            Err(reason) => {
+                let err = FederationError::ContainmentRejected(reason.to_string());
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "containment",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
         };
 
         let authorization_ref = match gate.authorize_with_metrics(
