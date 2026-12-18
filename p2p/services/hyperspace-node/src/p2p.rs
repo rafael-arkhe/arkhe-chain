@@ -1,5 +1,6 @@
 use arkhe_afir::AfirReceipt;
 use arkhe_core::Digest32;
+use arkhe_crypto::{CryptoError, DistributedHybridSignature, MlDsa65KeyPair, MlDsa65PublicKey};
 use arkhe_hyperspace_sdk::DagBlock;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::de::DeserializeOwned;
@@ -22,6 +23,7 @@ pub struct AfirReplaySnapshot {
 pub const MAX_P2P_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 const FRAME_DOMAIN_SEPARATOR: &[u8] = b"ARKHE-P2P-FRAME-V1:";
+const MMR_ANCHOR_DOMAIN: &[u8] = b"ARKHE:MMR_ANCHOR_COMMITMENT:v1:";
 
 /// Tempos limite de transporte P2P para conexão, escrita, leitura e ociosidade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,13 +464,71 @@ impl PeerConnectionPool {
     }
 }
 
-/// L3 mobile MMR root commitment anchored on the Mysticeti DAG.
+/// Compromisso de raiz MMR móvel L3 ancorado no DAG Mysticeti com assinatura híbrida verificável.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmrAnchorCommitment {
     pub device_id: String,
     pub checkpoint_seq: u64,
     pub bagged_peak_hash: Digest32,
     pub total_leaves: u64,
+    pub signature: DistributedHybridSignature,
+}
+
+impl MmrAnchorCommitment {
+    /// Serialização canônica com separação de domínio assinada pelo dispositivo L3.
+    pub fn signing_payload(
+        device_id: &str,
+        checkpoint_seq: u64,
+        bagged_peak_hash: &Digest32,
+        total_leaves: u64,
+    ) -> Vec<u8> {
+        let mut data =
+            Vec::with_capacity(MMR_ANCHOR_DOMAIN.len() + 4 + device_id.len() + 8 + 32 + 8);
+        data.extend_from_slice(MMR_ANCHOR_DOMAIN);
+        data.extend_from_slice(&(device_id.len() as u32).to_be_bytes());
+        data.extend_from_slice(device_id.as_bytes());
+        data.extend_from_slice(&checkpoint_seq.to_be_bytes());
+        data.extend_from_slice(bagged_peak_hash.as_bytes());
+        data.extend_from_slice(&total_leaves.to_be_bytes());
+        data
+    }
+
+    /// Cria e assina um compromisso MMR com chaves híbridas ML-DSA-65 (StrongBox) e Ed25519 (TEE).
+    pub fn new_signed(
+        device_id: String,
+        checkpoint_seq: u64,
+        bagged_peak_hash: Digest32,
+        total_leaves: u64,
+        pqc_key: &MlDsa65KeyPair,
+        ed_key: &SigningKey,
+    ) -> Self {
+        let payload =
+            Self::signing_payload(&device_id, checkpoint_seq, &bagged_peak_hash, total_leaves);
+        let signature = DistributedHybridSignature::sign(pqc_key, ed_key, &payload);
+        Self {
+            device_id,
+            checkpoint_seq,
+            bagged_peak_hash,
+            total_leaves,
+            signature,
+        }
+    }
+
+    /// Verifica a assinatura híbrida contra as chaves confiáveis fixadas (comportamento fail-closed).
+    pub fn verify(
+        &self,
+        trusted_pqc_keys: &[MlDsa65PublicKey],
+        trusted_ed25519_keys: &[[u8; 32]],
+    ) -> Result<(), CryptoError> {
+        let payload = Self::signing_payload(
+            &self.device_id,
+            self.checkpoint_seq,
+            &self.bagged_peak_hash,
+            self.total_leaves,
+        );
+        self.signature
+            .verify_against(&payload, trusted_pqc_keys, trusted_ed25519_keys)
+    }
 }
 
 /// Payload committed inside a Mysticeti [`DagBlock`].

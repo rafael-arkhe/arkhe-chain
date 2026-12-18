@@ -12,7 +12,7 @@ import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title SafetyPlaneDeployContractTest
 /// @notice Teste de contrato parametrizado do ciclo de vida completo de `ISafetyPlane` utilizado por `DeployLocal`.
@@ -277,8 +277,35 @@ contract SafetyPlaneDeployContractTest is Test {
 
         // 6. Portão de segurança integrado via ActionGate.
         ActionGate gate = new ActionGate(plane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
+        uint256 windowId;
         if (!isStub) {
-            SafetyPlane(address(plane)).setAuthorizedGate(address(gate));
+            SafetyPlane prod = SafetyPlane(address(plane));
+            prod.setAuthorizedGate(address(gate));
+            prod.setWindowConfig(3600, 10);
+            windowId = block.timestamp / prod.windowDuration();
+        }
+
+        // Rejeição por assinatura inválida não deve consumir windowActionCount nem chamar chat().
+        bytes memory invalidSig = _signVetoDigest(address(plane), PROPOSAL_GATE_APPROVED, bytes32(0));
+        uint256 countBeforeInvalid = isStub ? 0 : SafetyPlane(address(plane)).windowActionCount(MODEL_ID, windowId);
+        ActionGate.GateResult memory invalidSigRes = gate.executeAction(
+            PROPOSAL_GATE_APPROVED, MODEL_ID, 1, PROMPT, invalidSig, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(invalidSigRes.approved, "ActionGate deve rejeitar assinatura invalida");
+        assertEq(
+            invalidSigRes.reasonCode,
+            ReasonCodes.REJECTED_INVALID_SIGNATURE,
+            "assinatura invalida deve retornar REJECTED_INVALID_SIGNATURE"
+        );
+        assertEq(invalidSigRes.receiptHash, bytes32(0), "assinatura invalida nao deve ancorar recibo");
+        assertEq(invalidSigRes.reply.length, 0, "assinatura invalida nao deve invocar chat()");
+        if (!isStub) {
+            assertEq(
+                SafetyPlane(address(plane)).windowActionCount(MODEL_ID, windowId),
+                countBeforeInvalid,
+                "rejeicao por assinatura invalida nao deve alterar windowActionCount"
+            );
         }
 
         bytes memory okSig = _signAction(gate, PROPOSAL_GATE_APPROVED, 1);
@@ -288,6 +315,13 @@ contract SafetyPlaneDeployContractTest is Test {
         );
         assertTrue(okRes.approved, "ActionGate deve aprovar proposta liberada pelo ISafetyPlane");
         assertEq(okRes.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
+        if (!isStub) {
+            assertEq(
+                SafetyPlane(address(plane)).windowActionCount(MODEL_ID, windowId),
+                countBeforeInvalid + 1,
+                "chamada aprovada deve consumir exatamente 1 unidade de windowActionCount"
+            );
+        }
 
         bytes memory gateVetoSig = _signVetoDigest(address(plane), PROPOSAL_GATE_BLOCKED, bytes32(0));
         vm.prank(guardian);
@@ -317,6 +351,7 @@ contract SafetyPlaneDeployContractTest is Test {
     /// @notice Valida que quórum 2-de-3 do Warden Triumvirate libera HOLD e restaura execução no consumidor ActionGate.
     function test_triumvirate_quorum_releases_hold_and_restores_execution() public {
         ActionGate gate = new ActionGate(prodPlane, verifier, modelRegistry, GATE_VERSION, POLICY_ID);
+        gate.setSeamS7(new SeamS7Stub());
         prodPlane.setAuthorizedGate(address(gate));
 
         // Guardian AI GAMMA suspende proposta em HOLD imediatamente (fail-closed).

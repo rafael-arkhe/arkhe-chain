@@ -19,7 +19,7 @@ import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {MockDcapQuoteVerifier} from "./mocks/MockDcapQuoteVerifier.sol";
-import {SafetyPlaneStub} from "./mocks/SafetyPlaneStub.sol";
+import {SafetyPlaneStub, SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 contract RevertingAegisPolicyRegistry {
     function verifySkill(bytes32, bytes32) external pure returns (bool, bytes32) {
@@ -96,6 +96,7 @@ contract ActionGateTest is Test {
     ModelRegistry private registry;
     MockChatModel private mockModel;
     ActionGate private gate;
+    SeamS7Stub private seamS7;
     address private signer;
 
     event ReceiptAnchored(
@@ -131,6 +132,8 @@ contract ActionGateTest is Test {
         mockModel.setFixedSeed(true, FIXED_SEED);
         registry.setModel(MODEL_ID, address(mockModel));
         gate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        seamS7 = new SeamS7Stub();
+        gate.setSeamS7(seamS7);
     }
 
     function _signAction(uint256 pk, bytes32 proposalHash, bytes32 modelId, uint256 nonce, bytes memory prompt)
@@ -597,6 +600,7 @@ contract ActionGateTest is Test {
         prodSafetyPlane.setModelAllowed(MODEL_ID, true);
 
         ActionGate skillGate = new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        skillGate.setSeamS7(seamS7);
         prodSafetyPlane.setAuthorizedGate(address(skillGate));
 
         assertEq(address(skillGate.resolvePolicyRegistry()), address(policyReg));
@@ -1495,6 +1499,56 @@ contract ActionGateTest is Test {
         assertTrue(resOk.approved);
         assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
         assertTrue(leanImt.isNullifierConsumed(address(gate), POLICY_ID, nullifierWin));
+    }
+
+    /// @notice Guardrail 1 (teste de consumidor): `_preflightAndExecute` exige conjunção `S3 && S7 -> E_EXEC`
+    ///         e faz curto-circuito para `G_FAIL` com `chat_calls = 0` quando S7 está ausente ou falha.
+    function test_preflightAndExecute_requiresS3AndS7Conjunction() public {
+        ActionGate strictGate = new ActionGate(safetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);
+        bytes memory pubkey = abi.encodePacked(signer);
+        bytes32 digest = strictGate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        // Expect exactly 1 call to IChatModel.chat across the entire test (0 on missing S7, 0 on failed S7, 1 on S3 && S7).
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        // 1. Sem ISeamS7 configurado: S3 válido, S7 ausente -> G_FAIL (REJECTED_SEAM_S7_MISSING), chat_calls = 0.
+        ActionGate.GateResult memory resMissing = strictGate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resMissing.approved);
+        assertEq(resMissing.reasonCode, ReasonCodes.REJECTED_SEAM_S7_MISSING);
+        assertEq(resMissing.reply.length, 0);
+        assertEq(resMissing.chatSeed, bytes32(0));
+        assertEq(strictGate.lastTerminalState(), ReasonCodes.G_FAIL);
+        assertEq(strictGate.proposalTerminalState(PROPOSAL_HASH), ReasonCodes.G_FAIL);
+        assertEq(strictGate.proposalFailureCause(PROPOSAL_HASH), ReasonCodes.REJECTED_SEAM_S7_MISSING);
+
+        // 2. Com ISeamS7 configurado porém rejeitando -> G_FAIL (REJECTED_SEAM_S7_FAILED), chat_calls = 0.
+        SeamS7Stub localS7 = new SeamS7Stub();
+        localS7.setApproved(false);
+        strictGate.setSeamS7(localS7);
+
+        ActionGate.GateResult memory resFailed = strictGate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resFailed.approved);
+        assertEq(resFailed.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertEq(resFailed.reply.length, 0);
+        assertEq(resFailed.chatSeed, bytes32(0));
+        assertEq(strictGate.lastTerminalState(), ReasonCodes.G_FAIL);
+        assertEq(strictGate.proposalTerminalState(PROPOSAL_HASH), ReasonCodes.G_FAIL);
+
+        // 3. Conjunção válida S3 && S7 -> E_EXEC com 1 chamada a IChatModel.chat e digest S7 vinculado ao recibo.
+        localS7.setApproved(true);
+        ActionGate.GateResult memory resOk = strictGate.executeAction(
+            PROPOSAL_HASH, MODEL_ID, 1, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(strictGate.lastTerminalState(), ReasonCodes.APPROVED);
+        assertTrue(strictGate.receiptSeamS7Digest(resOk.receiptHash) != bytes32(0));
     }
 
     function test_execute_action_short_circuits_on_safety_hold() public {

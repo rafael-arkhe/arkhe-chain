@@ -1467,7 +1467,7 @@ impl SafetyPlaneEngine {
                 let _ = self
                     .hardware_driver
                     .command_stop(HardwareStopCommand::QuickStop, &reason);
-                let fallback_bridge = arkhe_ethercat_bus::barrier::FailClosedFsoePlcBridge;
+                let fallback_bridge = arkhe_ethercat_types::barrier::FailClosedFsoePlcBridge;
                 let bridge_holder = self.hardware_driver.fsoe_bridge();
                 let fsoe_ref: &dyn arkhe_safety_core::FsoePlcBridge = match bridge_holder.as_deref()
                 {
