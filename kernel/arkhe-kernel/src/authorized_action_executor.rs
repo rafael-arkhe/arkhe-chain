@@ -2447,6 +2447,23 @@ impl EtherCatMailboxDispatcher {
 }
 
 #[cfg(feature = "ethercat-dispatch")]
+fn validate_ethercat_joint_identity(joint_index: u8, actuator_id: &str) -> Result<JointId, String> {
+    let joint = JointId::from_index(joint_index as usize).ok_or_else(|| {
+        format!(
+            "índice de junta EtherCAT fora dos limites de {DOF_COUNT} DOF: {joint_index} (máximo {})",
+            DOF_COUNT - 1
+        )
+    })?;
+    if joint.name() != actuator_id {
+        return Err(format!(
+            "divergência entre joint_index={joint_index} (esperado '{}') e actuator_id='{actuator_id}'",
+            joint.name()
+        ));
+    }
+    Ok(joint)
+}
+
+#[cfg(feature = "ethercat-dispatch")]
 impl ActuatorDispatcher for EtherCatMailboxDispatcher {
     fn dispatch(&self, command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
         let joint = Self::resolve_joint(command)?;
