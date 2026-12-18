@@ -30,11 +30,11 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
-          <button type="button" (click)="store.copyJson()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer">
+          <button type="button" (click)="store.copyJson()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono transition cursor-pointer">
             <mat-icon class="text-sm" aria-hidden="true" [svgIcon]="store.copied() ? 'check' : 'content_copy'"></mat-icon>
             <span>{{ store.copied() ? 'Copiado!' : 'Copiar JSON' }}</span>
           </button>
-          <button type="button" (click)="store.downloadJson()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-mono font-bold transition cursor-pointer">
+          <button type="button" (click)="store.downloadJson()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-xs font-mono font-bold transition cursor-pointer">
             <mat-icon class="text-sm" aria-hidden="true" svgIcon="download"></mat-icon>
             <span>Baixar arkhe_report.json</span>
           </button>
@@ -43,11 +43,11 @@ import { PreflightVerificationCard, buildAudioPath, sanitizeForFilename } from '
 
       <div class="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-sm">
         <div class="flex flex-wrap items-center gap-2">
-          <button type="button" (click)="store.saveReport()" [disabled]="store.busy()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer">
+          <button type="button" (click)="store.saveReport()" [disabled]="store.busy()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer">
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="cloud_upload"></mat-icon>
             <span>{{ store.busy() ? 'Salvando…' : 'Salvar análise no servidor' }}</span>
           </button>
-          <button type="button" (click)="store.loadHistory()" [disabled]="store.busy() || store.loadingHistory()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer">
+          <button type="button" (click)="store.loadHistory()" [disabled]="store.busy() || store.loadingHistory()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border melodic-control-border bg-slate-800 hover:bg-slate-700 text-white text-xs font-mono transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer">
             <mat-icon class="text-sm text-slate-300" aria-hidden="true" svgIcon="refresh"></mat-icon>
             <span>{{ store.loadingHistory() ? 'Atualizando…' : 'Atualizar histórico' }}</span>
           </button>
