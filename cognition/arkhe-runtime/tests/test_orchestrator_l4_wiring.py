@@ -171,8 +171,6 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
     import sys
     import types
 
-    import pytest
-
     valid_pubkey = "a" * 64
 
     class _FakeState:
@@ -260,12 +258,14 @@ def test_bridge_worker_verify_rsi_evidence_delegates_to_arkhe_ann_py(monkeypatch
 
 
 def test_bridge_worker_verify_rsi_evidence_real_arkhe_ann_py_fixture():
-    import json
     from pathlib import Path
 
-    import pytest
+    import arkhe_ann_py
 
-    arkhe_ann_py = pytest.importorskip("arkhe_ann_py")
+    # As APIs legadas sem allowlist foram removidas do módulo canônico arkhe_ann_py.
+    assert not hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle")
+    assert not hasattr(arkhe_ann_py, "verify_rsi_evidence_bundle_with_bounds")
+
     fixture_path = (
         Path(__file__).resolve().parents[3]
         / "p2p"
@@ -288,6 +288,19 @@ def test_bridge_worker_verify_rsi_evidence_real_arkhe_ann_py_fixture():
     assert resp["winding_index"] == 6
     assert resp["invariant_roots_count"] == 6
 
+    # Sem trusted_pubkeys ou com lista vazia deve falhar fechado.
+    with pytest.raises(ValueError, match="trusted_pubkeys"):
+        handle_request({"op": "verify_rsi_evidence", "bundle": bundle})
+    with pytest.raises(ValueError, match="trusted_pubkeys"):
+        handle_request(
+            {
+                "op": "verify_rsi_evidence",
+                "bundle": bundle,
+                "trusted_pubkeys": [],
+            }
+        )
+
+    # Chave não confiável deve falhar fechado no verificador Rust real.
     with pytest.raises(arkhe_ann_py.AnnVerificationError, match="untrusted_nostr_pubkey"):
         handle_request(
             {
@@ -297,6 +310,7 @@ def test_bridge_worker_verify_rsi_evidence_real_arkhe_ann_py_fixture():
             }
         )
 
+    # policy_ceiling mais estrito deve ser encaminhado e rejeitar o fixture.
     with pytest.raises(arkhe_ann_py.ConvergenceViolationError):
         handle_request(
             {
@@ -316,10 +330,11 @@ def test_bridge_worker_verify_rsi_evidence_real_arkhe_ann_py_fixture():
 def test_bridge_worker_verify_rsi_evidence_fails_closed_without_wheel(monkeypatch):
     import sys
 
-    import pytest
-
     monkeypatch.setitem(sys.modules, "arkhe_ann_py", None)
-    with pytest.raises(RuntimeError, match="p2p/crates/l4-governance/arkhe-ann-py"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"arkhe-chain/p2p/crates/l4-governance/arkhe-ann-py",
+    ):
         handle_request(
             {
                 "op": "verify_rsi_evidence",

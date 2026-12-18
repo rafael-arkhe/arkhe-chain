@@ -128,6 +128,7 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     assert.equal(rev2.data.revision, 2);
     assert.equal(rev2.data.signatures.length, 0);
     assert.equal(rev2.data.revisionHistory.length, 1);
+    assert.deepEqual(rev2.data.revisionHistory[0].snapshot, base);
 
     // Cycle 2: author submits -> reviewer reviews -> owner requests changes from reviewed
     assert.equal((await signedTransition(loopId, 'author', 'submit')).data.state, 'review');
@@ -143,13 +144,36 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     assert.equal(rev3.data.state, 'draft');
     assert.equal(rev3.data.revision, 3);
     assert.equal(rev3.data.revisionHistory.length, 2);
+    assert.deepEqual(rev3.data.revisionHistory[1].snapshot, {
+      ...base,
+      body: base.body + '\nCláusula 4.2 atualizada.',
+    });
     assert.equal((await signedTransition(loopId, 'author', 'submit')).data.state, 'review');
     assert.equal((await signedTransition(loopId, 'reviewer', 'review')).data.state, 'reviewed');
     assert.equal((await signedTransition(loopId, 'owner', 'approve')).data.state, 'approved');
 
-    // Export v2 bundle and verify with real browser WASM
+    // Export v2 bundle includes archived snapshots and verifies with both JS and real browser WASM
     const bundleV2 = (await request(`documents/${loopId}/export`, { user: 'owner' })).data;
     assert.equal(bundleV2.format, 'arkhe-intra/evidence/v2');
+    assert.deepEqual(bundleV2.document.revisionHistory[0].snapshot, base);
+    assert.deepEqual(bundleV2.document.revisionHistory[1].snapshot, {
+      ...base,
+      body: base.body + '\nCláusula 4.2 atualizada.',
+    });
+    const jsWasm = { blake3_hex: digest };
+    const passV2Js = await verifyBundle(bundleV2, trust, jsWasm);
+    assert.equal(passV2Js.integrity, 'PASS');
+    assert.equal(passV2Js.state, 'PASS');
+    assert.equal(passV2Js.signatures, 'PASS');
+
+    // Legacy v2 bundle without snapshot fields continues to pass verifyBundle
+    const legacyV2 = structuredClone(bundleV2);
+    for (const cycle of legacyV2.document.revisionHistory) delete cycle.snapshot;
+    const passLegacyV2Js = await verifyBundle(legacyV2, trust, jsWasm);
+    assert.equal(passLegacyV2Js.integrity, 'PASS');
+    assert.equal(passLegacyV2Js.state, 'PASS');
+    assert.equal(passLegacyV2Js.signatures, 'PASS');
+
     const web = await import('../public/verifier/arkhe_verify_wasm.js');
     await web.default({ module_or_path: readFileSync(resolve(cwd, 'public/verifier/arkhe_verify_wasm_bg.wasm')) });
     const passV2 = await verifyBundle(bundleV2, trust, web);
@@ -157,6 +181,10 @@ test('fullstack: authenticated three-party workflow, cryptography, evidence and 
     assert.equal(passV2.state, 'PASS');
     assert.equal(passV2.signatures, 'PASS');
     assert.equal(passV2.revisionHistory.length, 2);
+    const passLegacyV2 = await verifyBundle(legacyV2, trust, web);
+    assert.equal(passLegacyV2.integrity, 'PASS');
+    assert.equal(passLegacyV2.state, 'PASS');
+    assert.equal(passLegacyV2.signatures, 'PASS');
 
     // Tampering with rejection reason causes FAIL
     const tamperedReason = structuredClone(bundleV2);
