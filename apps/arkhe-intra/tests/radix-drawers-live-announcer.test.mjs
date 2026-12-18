@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveDefaultAccountAction } from '../lib/governance-action.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -91,4 +92,26 @@ test('.nav-section uses --arkhe-sidebar-muted for >= 4.5:1 contrast against .sid
     false,
     '.nav-section must not use --arkhe-text-muted',
   );
+});
+
+test('SlideOverDialog feedback props, ConfirmDialog contract, and resolveDefaultAccountAction', () => {
+  const slideOver = readFileSync(join(root, 'components/slide-over-dialog.tsx'), 'utf8');
+  assert.match(slideOver, /error\?:\s*ReactNode;/, 'SlideOverDialogProps must accept optional error');
+  assert.match(slideOver, /success\?:\s*ReactNode;/, 'SlideOverDialogProps must accept optional success');
+  assert.ok(slideOver.includes('{error ? <Notice error>{error}</Notice> : null}'));
+  assert.ok(slideOver.includes('{success ? <Notice>{success}</Notice> : null}'));
+
+  const confirmDialog = readFileSync(join(root, 'components/confirm-dialog.tsx'), 'utf8');
+  assert.ok(confirmDialog.includes("import * as Dialog from '@radix-ui/react-dialog'"));
+  assert.match(confirmDialog, /export type ConfirmDialogProps\b/);
+  assert.match(confirmDialog, /export function ConfirmDialog\b/);
+  assert.ok(confirmDialog.includes('{error ? <Notice error>{error}</Notice> : null}'));
+  assert.ok(confirmDialog.includes('onCloseAutoFocus'));
+
+  assert.equal(resolveDefaultAccountAction('active', 0), 'revoke');
+  assert.equal(resolveDefaultAccountAction('active', 2), 'revoke');
+  assert.equal(resolveDefaultAccountAction('revoked', 0), 'issue-recovery');
+  assert.equal(resolveDefaultAccountAction('revoked', 1), 'approve-recovery');
+  assert.equal(resolveDefaultAccountAction('revoked', 3), 'approve-recovery');
+  assert.equal(resolveDefaultAccountAction(undefined, 0), 'revoke');
 });

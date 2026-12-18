@@ -3,6 +3,7 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import type { ReactNode, RefObject } from 'react';
 import { X } from 'lucide-react';
+import { Notice } from '@arkhe/ui';
 
 export type SlideOverDialogProps = {
   open: boolean;
@@ -14,6 +15,8 @@ export type SlideOverDialogProps = {
   closeLabel?: string;
   id?: string;
   className?: string;
+  error?: ReactNode;
+  success?: ReactNode;
   returnFocusTo?: RefObject<HTMLElement | null>;
   onCloseAutoFocus?: (event: Event) => void;
   children: ReactNode;
@@ -29,6 +32,8 @@ export function SlideOverDialog({
   closeLabel = 'Fechar painel',
   id,
   className,
+  error,
+  success,
   returnFocusTo,
   onCloseAutoFocus,
   children,
@@ -78,7 +83,11 @@ export function SlideOverDialog({
               </button>
             </Dialog.Close>
           </div>
-          <div className="slide-over-body">{children}</div>
+          <div className="slide-over-body">
+            {error ? <Notice error>{error}</Notice> : null}
+            {success ? <Notice>{success}</Notice> : null}
+            {children}
+          </div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
