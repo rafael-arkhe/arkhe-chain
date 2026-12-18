@@ -118,6 +118,7 @@ contract SafetyPlane is ISafetyPlane {
     mapping(bytes32 => mapping(uint64 => mapping(address => bool))) private _wardenApprovedRound;
 
     address public authorizedGate;
+    mapping(address => bool) public override authorizedGates;
     ISignatureVerifier public signatureVerifier;
 
     bytes32 public activePolicyId;
@@ -285,6 +286,18 @@ contract SafetyPlane is ISafetyPlane {
         if (gate == address(0)) revert ZeroAddress();
         authorizedGate = gate;
         emit AuthorizedGateUpdated(gate);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    /// @notice Autoriza ou revoga um gate específico na lista de permissão `authorizedGates`.
+    /// @dev Mantém `setAuthorizedGate` retrocompatível; revogar o endereço atualmente em `authorizedGate` limpa também o slot legado.
+    function setAuthorizedGateStatus(address gate, bool allowed) external override onlyAdmin {
+        if (gate == address(0)) revert ZeroAddress();
+        authorizedGates[gate] = allowed;
+        if (!allowed && authorizedGate == gate) {
+            authorizedGate = address(0);
+        }
+        emit AuthorizedGateStatusUpdated(gate, allowed);
     }
 
     /// @notice Configura o contrato ISignatureVerifier usado para validar vetos assinados irreversíveis.
@@ -682,13 +695,13 @@ contract SafetyPlane is ISafetyPlane {
     }
 
     /// @inheritdoc ISafetyPlane
-    /// @dev Consome orçamento de ações por janela pós-autenticação exclusivamente via `authorizedGate`.
+    /// @dev Consome orçamento de ações por janela pós-autenticação exclusivamente via `authorizedGate` ou `authorizedGates`.
     function consumeActionBudget(bytes32 proposalHash, bytes32 modelId, bytes32)
         external
         override
         returns (bool allowed, bytes32 reasonCode)
     {
-        if (authorizedGate == address(0) || msg.sender != authorizedGate) {
+        if (msg.sender == address(0) || (msg.sender != authorizedGate && !authorizedGates[msg.sender])) {
             revert Unauthorized();
         }
 

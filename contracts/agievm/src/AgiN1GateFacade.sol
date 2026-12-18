@@ -452,7 +452,33 @@ contract AgiN1GateFacade {
         }
 
         // ---------------------------------------------------------------------
-        // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4 && S7
+        // Consumo pós-autenticação do orçamento de ações no SafetyPlane (fail-closed)
+        // ---------------------------------------------------------------------
+        try safetyPlane.consumeActionBudget(proposal.proposalHash, pinnedModelId, signerKey) returns (
+            bool budgetAllowed, bytes32 budgetReason
+        ) {
+            if (!budgetAllowed) {
+                bytes32 budgetCode = budgetReason == bytes32(0) ? ReasonCodes.REJECTED_RATE_LIMIT : budgetReason;
+                return
+                    _finalize(
+                        proposal, compliance, false, budgetCode, bytes32(0), budgetCode, exactVersion, pinnedModelId
+                    );
+            }
+        } catch {
+            return _finalize(
+                proposal,
+                compliance,
+                false,
+                bytes32(0),
+                bytes32(0),
+                ReasonCodes.REJECTED_INDETERMINATE,
+                exactVersion,
+                pinnedModelId
+            );
+        }
+
+        // ---------------------------------------------------------------------
+        // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4 && S7 + orçamento
         // ---------------------------------------------------------------------
         decision = _finalize(
             proposal, compliance, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion, pinnedModelId

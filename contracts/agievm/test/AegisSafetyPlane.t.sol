@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
+import {AgiN1GateFacade} from "../src/AgiN1GateFacade.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
@@ -361,5 +362,111 @@ contract AegisSafetyPlaneTest is Test {
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_HASH));
         safetyPlane.releaseProposalHold(PROPOSAL_HASH);
+    }
+
+    function test_multi_gate_action_gate_and_facade_share_budget_and_revoke_selectively() public {
+        string memory modelName = "chatevm-shared-n1";
+        string memory modelVersion = "1.0.0";
+        bytes32 sharedModelId = registry.registerModelVersion(modelName, modelVersion, address(mockModel));
+        registry.pinModelVersion(modelName, modelVersion);
+        safetyPlane.setModelAllowed(sharedModelId, true);
+        safetyPlane.setModelWindowBudget(sharedModelId, 2);
+
+        AgiN1GateFacade facade =
+            new AgiN1GateFacade(verifier, registry, safetyPlane, POLICY_ID, "1.0.0", 5_000, 8_000, 1);
+        facade.setSeamS7(new SeamS7Stub());
+        facade.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
+        safetyPlane.setAuthorizedGateStatus(address(facade), true);
+        assertTrue(safetyPlane.authorizedGates(address(facade)));
+
+        uint256 windowId = block.timestamp / 60;
+
+        // 1ª ação via ActionGate (authorizedGate) -> consome 1 de 2 do orçamento compartilhado.
+        ActionGate.GateResult memory gateRes = gate.executeAction(
+            PROPOSAL_HASH,
+            sharedModelId,
+            1,
+            PROMPT,
+            _sign(PROPOSAL_HASH, sharedModelId, 1),
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(gateRes.approved);
+        assertEq(safetyPlane.windowActionCount(sharedModelId, windowId), 1);
+
+        // 2ª ação via AgiN1GateFacade (authorizedGates) -> consome 2 de 2 do mesmo contador.
+        bytes32[] memory refs = new bytes32[](1);
+        refs[0] = keccak256("evidence-shared-001");
+        AgiN1GateFacade.Proposal memory p1 = AgiN1GateFacade.Proposal({
+            proposalHash: PROPOSAL_HASH,
+            modelId: sharedModelId,
+            modelName: modelName,
+            modelVersion: modelVersion,
+            contextHash: keccak256("ctx-shared-1"),
+            payload: bytes("consulta-compartilhada-1"),
+            actionType: keccak256("READ_QUERY"),
+            riskScore: 1_000,
+            isWriteAction: false,
+            evidenceRefs: refs,
+            evidenceCoverage: 9_000,
+            pubkey: abi.encodePacked(signer),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1,
+            nonce: 1
+        });
+        AgiN1GateFacade.ComplianceContext memory ctx = AgiN1GateFacade.ComplianceContext({
+            consentScope: bytes32(0),
+            piiCommitment: bytes32(0),
+            regulatoryTrailHash: keccak256("DECRETO_13135_2026_SHARED"),
+            piiExposed: false,
+            piiSanitized: true,
+            decree13135HumanOversight: true,
+            lgpdAnonymizationOpinion: false
+        });
+        bytes32 digest1 = facade.computeSigningDigest(p1, ctx);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(SIGNER_PK, digest1);
+        AgiN1GateFacade.FacadeDecision memory facadeRes1 =
+            facade.evaluateProposalWithCompliance(p1, ctx, abi.encodePacked(r1, s1, v1));
+        assertTrue(facadeRes1.approved);
+        assertEq(facadeRes1.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(sharedModelId, windowId), 2);
+
+        // 3ª ação na mesma janela via ActionGate -> bloqueada com REJECTED_RATE_LIMIT.
+        ActionGate.GateResult memory gateLimited = gate.executeAction(
+            PROPOSAL_HASH,
+            sharedModelId,
+            2,
+            PROMPT,
+            _sign(PROPOSAL_HASH, sharedModelId, 2),
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(gateLimited.approved);
+        assertEq(gateLimited.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+
+        // Próxima janela: revogar a fachada faz apenas a fachada falhar fechado com REJECTED_INDETERMINATE.
+        vm.warp(1_700_000_060);
+        safetyPlane.setAuthorizedGateStatus(address(facade), false);
+        assertFalse(safetyPlane.authorizedGates(address(facade)));
+
+        AgiN1GateFacade.Proposal memory p2 = p1;
+        p2.nonce = 2;
+        bytes32 digest2 = facade.computeSigningDigest(p2, ctx);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(SIGNER_PK, digest2);
+        AgiN1GateFacade.FacadeDecision memory facadeRevoked =
+            facade.evaluateProposalWithCompliance(p2, ctx, abi.encodePacked(r2, s2, v2));
+        assertFalse(facadeRevoked.approved);
+        assertEq(facadeRevoked.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+
+        // ActionGate permanece operacional na nova janela.
+        ActionGate.GateResult memory gateNextWindow = gate.executeAction(
+            PROPOSAL_HASH,
+            sharedModelId,
+            2,
+            PROMPT,
+            _sign(PROPOSAL_HASH, sharedModelId, 2),
+            abi.encodePacked(signer),
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(gateNextWindow.approved);
     }
 }
