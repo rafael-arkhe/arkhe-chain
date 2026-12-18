@@ -110,6 +110,7 @@
                     [c2paBackendRemediation]="c2paBackendRemediation()"
                     [audioAName]="audioAName()" [audioBName]="audioBName()"
                     [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
+                    [audioAMeta]="audioAMeta()" [audioBMeta]="audioBMeta()"
                     (intakeFilesSelected)="handleIntakeFiles($event)" (unsupportedIntakeFiles)="handleUnsupportedIntakeFiles($event)"
                     (downloadPythonScript)="downloadPythonScript()"
                     (copyCli)="copyCliText()" (downloadLedger)="downloadLedgerJson()"
@@ -124,11 +125,14 @@
                 @case ('audio') {
                   <app-audio-tab
                     [currentlyPlaying]="currentlyPlaying()" [audioPlayProgress]="audioPlayProgress()" [currentLedger]="currentLedger()"
+                    [audioAName]="audioAName()" [audioBName]="audioBName()"
+                    [audioAIsLocalUpload]="audioAIsLocalUpload()" [audioBIsLocalUpload]="audioBIsLocalUpload()"
+                    [audioAMeta]="audioAMeta()" [audioBMeta]="audioBMeta()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()"
                     [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAWaveformPoints]="audioAWaveformPoints()" [audioBWaveformPoints]="audioBWaveformPoints()"
                     [audioMetrics]="audioComparativeMetrics()"
-                    (playAudio)="playAudio($event)" (downloadWav)="downloadWav($event)"
+                    (playAudio)="playAudio($event)" (downloadAudio)="downloadAudio($event)"
                     (audioFileSelected)="handleAudioFileUpload($event.target, $event.event)"
                     (audioFilesDropped)="handleAudioFilesDrop($event.target, $event.files)"
                     (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
