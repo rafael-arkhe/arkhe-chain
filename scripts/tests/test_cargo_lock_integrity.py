@@ -416,6 +416,36 @@ class WorkspaceManifestAndConformanceTests(unittest.TestCase):
             "Found invalid workspace Cargo.toml manifests:\n" + "\n".join(parse_errors),
         )
 
+    def test_all_workspace_member_manifests_declare_valid_license(self):
+        root_manifest = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
+        members = root_manifest.get("workspace", {}).get("members", [])
+        self.assertGreater(len(members), 0)
+
+        missing_license: list[str] = []
+        for member in members:
+            manifest_path = REPO_ROOT / member / "Cargo.toml"
+            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+            package = manifest.get("package", {})
+            license_val = package.get("license")
+            license_file_val = package.get("license-file")
+
+            has_valid_license = (
+                isinstance(license_val, dict) and license_val.get("workspace") is True
+            ) or (isinstance(license_val, str) and bool(license_val.strip()))
+            has_valid_license_file = (
+                isinstance(license_file_val, dict) and license_file_val.get("workspace") is True
+            ) or (isinstance(license_file_val, str) and bool(license_file_val.strip()))
+
+            if not (has_valid_license or has_valid_license_file):
+                missing_license.append(f"{member}/Cargo.toml")
+
+        self.assertEqual(
+            missing_license,
+            [],
+            "Workspace member manifests must declare `license.workspace = true`, `license`, "
+            "or `license-file`:\n" + "\n".join(missing_license),
+        )
+
     def test_cognition_conformance_covers_all_cognition_crates_without_duplicates(self):
         root_manifest = tomllib.loads(CARGO_TOML.read_text(encoding="utf-8"))
         members = root_manifest.get("workspace", {}).get("members", [])
