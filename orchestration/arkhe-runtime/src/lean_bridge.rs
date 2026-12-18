@@ -760,6 +760,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
             acal_telemetry: None,
         };
@@ -881,6 +882,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([3; 32]),
             acal_telemetry: None,
         };
@@ -920,6 +922,7 @@ mod tests {
             fallback_used: false,
             fallback_reason: None,
             env_keys_seen: vec![],
+            acal_telemetry: None,
             proposal_digest: Digest32([4; 32]),
             acal_telemetry: None,
         };
