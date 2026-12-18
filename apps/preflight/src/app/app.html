@@ -102,6 +102,7 @@
                     [verificationReport]="verificationReport()" [scenarios]="scenarios()" [selectedScenarioId]="selectedScenarioId()"
                     [appVersion]="appVersion()" [totalChecksCount]="verificationSummary().total" [passCount]="verificationSummary().pass"
                     [failCount]="verificationSummary().fail" [warnCount]="verificationSummary().warn" [currentLedger]="currentLedger()"
+                    [deckA]="audioDeckA()" [deckB]="audioDeckB()"
                     [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()" [currentlyPlaying]="currentlyPlaying()"
                     [localJumbfNotices]="localJumbfNotices()"
@@ -124,11 +125,12 @@
                 @case ('audio') {
                   <app-audio-tab
                     [currentlyPlaying]="currentlyPlaying()" [audioPlayProgress]="audioPlayProgress()" [currentLedger]="currentLedger()"
+                    [deckA]="audioDeckA()" [deckB]="audioDeckB()"
                     [audioAComputedSha]="audioAComputedSha()" [audioBComputedSha]="audioBComputedSha()"
                     [audioASizeKb]="audioASizeKb()" [audioBSizeKb]="audioBSizeKb()"
                     [audioAWaveformPoints]="audioAWaveformPoints()" [audioBWaveformPoints]="audioBWaveformPoints()"
                     [audioMetrics]="audioComparativeMetrics()"
-                    (playAudio)="playAudio($event)" (downloadWav)="downloadWav($event)"
+                    (playAudio)="playAudio($event)" (downloadAudio)="downloadAudio($event)"
                     (audioFileSelected)="handleAudioFileUpload($event.target, $event.event)"
                     (audioFilesDropped)="handleAudioFilesDrop($event.target, $event.files)"
                     (tamperAudio)="tamperAudio($event)" (restoreAudio)="setAudioToMatchTarget($event)" />
