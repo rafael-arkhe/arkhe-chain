@@ -1597,6 +1597,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-barrier",
  "arkhe-core",
+ "arkhe-ethercat-types",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-mcu-audit-adapter",
@@ -1607,7 +1608,6 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "ethercrab",
- "ethercrab-wire",
  "hex",
  "libc",
  "serde",
@@ -1615,6 +1615,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "arkhe-ethercat-types"
+version = "0.1.0"
+dependencies = [
+ "arkhe-barrier",
+ "arkhe-safety-core",
+ "arkhe-safety-mcu",
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1857,6 +1871,7 @@ dependencies = [
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-ethercat-bus",
+ "arkhe-ethercat-types",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-safety-core",
@@ -2564,6 +2579,7 @@ dependencies = [
  "arkhe-barrier",
  "arkhe-core",
  "arkhe-ethercat-bus",
+ "arkhe-ethercat-types",
  "arkhe-governance",
  "arkhe-kernel",
  "arkhe-perception",
@@ -2724,6 +2740,7 @@ dependencies = [
  "arkhe-barrier",
  "arkhe-core",
  "arkhe-ethercat-bus",
+ "arkhe-ethercat-types",
  "arkhe-gate",
  "arkhe-governance",
  "arkhe-health",

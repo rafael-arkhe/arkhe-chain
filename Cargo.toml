@@ -100,6 +100,7 @@ members = [
   "integration/arkhe-ollama",
   "integration/arkhe-bugbounty",
   "integration/arkhe-exec-adapter",
+  "integration/arkhe-ethercat-types",
   "integration/arkhe-ethercat-bus",
   "integration/arkhe-mcu-audit-adapter",
   "integration/arkhe-federation-proto",

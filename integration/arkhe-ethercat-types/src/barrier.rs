@@ -703,25 +703,6 @@ impl BarrierSupervisor {
         }
     }
 
-    /// Retorna o estágio atual do watchdog hierárquico.
-    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
-        self.watchdog_stage
-    }
-
-    /// Atualiza o estágio do watchdog hierárquico (monotonicamente até reset explícito de heartbeat).
-    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
-        if stage > self.watchdog_stage {
-            self.watchdog_stage = stage;
-        }
-    }
-
-    /// Restaura o watchdog para `Nominal` quando um heartbeat válido é recebido antes de `DeEnergized`.
-    pub fn reset_watchdog_stage(&mut self) {
-        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
-            self.watchdog_stage = WatchdogEscalationStage::Nominal;
-        }
-    }
-
     /// Valida o último quadro FSoE do Safety PLC via `SafetyLayer::verify` antes de liberar atuação.
     pub fn verify_fsoe_actuation(&self, now_us: u64) -> Result<SafetyAdmitReceipt, BarrierError> {
         let frame = self
@@ -738,6 +719,25 @@ impl BarrierSupervisor {
     /// Referência compartilhada à ponte FSoE do Safety PLC.
     pub fn fsoe_bridge(&self) -> Arc<dyn FsoePlcBridge + Send + Sync> {
         Arc::clone(&self.fsoe_bridge)
+    }
+
+    /// Retorna o estágio atual do watchdog hierárquico supervisionado pela barreira.
+    pub fn watchdog_stage(&self) -> WatchdogEscalationStage {
+        self.watchdog_stage
+    }
+
+    /// Atualiza monotonicamente o estágio do watchdog hierárquico.
+    pub fn update_watchdog_stage(&mut self, stage: WatchdogEscalationStage) {
+        if stage > self.watchdog_stage {
+            self.watchdog_stage = stage;
+        }
+    }
+
+    /// Restaura o watchdog para `Nominal` quando ainda não atingiu `DeEnergized`.
+    pub fn reset_watchdog_stage(&mut self) {
+        if self.watchdog_stage != WatchdogEscalationStage::DeEnergized {
+            self.watchdog_stage = WatchdogEscalationStage::Nominal;
+        }
     }
 
     /// Retorna `true` somente quando há concessão mediada válida e nenhuma parada FSoE ativa.
@@ -887,6 +887,30 @@ mod tests {
     use arkhe_safety_core::TorqueChannelKind;
 
     #[test]
+    fn watchdog_escalation_uses_canonical_safety_core_thresholds() {
+        assert_eq!(
+            WatchdogEscalationStage::from_elapsed_ms(0, false),
+            WatchdogEscalationStage::Nominal
+        );
+        assert_eq!(
+            WatchdogEscalationStage::from_elapsed_ms(WATCHDOG_ACTIVE_STOP_MS, false),
+            WatchdogEscalationStage::ActiveStop
+        );
+        assert_eq!(
+            WatchdogEscalationStage::from_elapsed_ms(WATCHDOG_GUIDED_FALLING_MS, false),
+            WatchdogEscalationStage::GuidedFalling
+        );
+        assert_eq!(
+            WatchdogEscalationStage::from_elapsed_ms(WATCHDOG_DE_ENERGIZED_MS, false),
+            WatchdogEscalationStage::DeEnergized
+        );
+        assert_eq!(
+            WatchdogEscalationStage::from_elapsed_ms(WATCHDOG_ACTIVE_STOP_MS, true),
+            WatchdogEscalationStage::DeEnergized
+        );
+    }
+
+    #[test]
     fn barrier_supervisor_requires_fsoe_ack_and_safety_layer_verify() {
         let key = [0x31u8; 32];
         let now_us = 100_000;
@@ -894,19 +918,16 @@ mod tests {
         let layer = SafetyLayer::with_uniform_limits(SafetyLimits::default(), key);
         let mut supervisor = BarrierSupervisor::with_fsoe_bridge(bridge.clone(), layer);
 
-        // Valid FSoE frame passes SafetyLayer::verify and returns a bound receipt_hash.
         let receipt = supervisor
             .verify_fsoe_actuation(now_us + 100)
             .expect("valid FSoE frame must verify");
         assert_eq!(receipt.verified_joints, DOF_COUNT);
 
-        // Removing independent secondary torque channel (encoder only) MUST fail closed.
         bridge.update_frame_with(true, |frame| {
             frame.joints[4].secondary.kind = TorqueChannelKind::PositionEncoder;
         });
         assert!(supervisor.verify_fsoe_actuation(now_us + 100).is_err());
 
-        // Preemption MUST dispatch FSoE QuickStop (0x0002) and confirm ACK with PLC.
         let _ = supervisor.preempt_in_flight(1, "arm-0", SafeStopMode::QuickStop, "seam_test");
         let ack = bridge
             .last_plc_ack()
@@ -916,19 +937,31 @@ mod tests {
         assert!(ack.confirmed);
         assert!(bridge.is_quick_stop_confirmed());
 
-        // Preemption with STO MUST dispatch FSoE SafeTorqueOff (0x0000).
         let _ = supervisor.preempt_in_flight(2, "arm-0", SafeStopMode::SafeTorqueOff, "seam_sto");
         let sto_ack = bridge.last_plc_ack().expect("PLC must record STO ACK");
         assert_eq!(sto_ack.command, FsoeCommand::SafeTorqueOff);
         assert_eq!(sto_ack.command.controlword(), 0x0000);
         assert!(bridge.is_sto_confirmed());
 
-        // Link loss MUST fail closed on verify_fsoe_actuation.
         bridge.set_link_alive(false);
         assert!(matches!(
             supervisor.verify_fsoe_actuation(now_us + 100),
             Err(BarrierError::FsoeLinkFault(_))
         ));
+    }
+
+    #[test]
+    fn fail_closed_fsoe_bridge_never_permits_actuation() {
+        let bridge = FailClosedFsoePlcBridge;
+        assert!(bridge.is_sto_confirmed());
+        assert!(bridge.is_quick_stop_confirmed());
+        assert_eq!(bridge.hardware_estop_state(), HardwareEStopState::Tripped);
+        assert_eq!(bridge.sbc_brake_state(), SbcBrakeState::Engaged);
+        assert!(bridge
+            .send_safety_command(FsoeCommand::NominalEnable, 0)
+            .is_err());
+        assert!(bridge.poll_fsoe_frame().is_err());
+        assert!(bridge.request_operator_reset().is_err());
     }
 
     #[test]

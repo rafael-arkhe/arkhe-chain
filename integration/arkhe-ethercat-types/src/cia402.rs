@@ -1,7 +1,7 @@
 //! Máquina de estados CiA 402 (IEC 61800-7-201) e layouts PDO compactos
-//! compatíveis com `ethercrab-wire` para transmissão sem alocação no laço de tempo real.
+//! little-endian para transmissão sem alocação no laço de tempo real, sem
+//! dependência de `ethercrab` ou `tokio`.
 
-use ethercrab_wire::{EtherCrabWireRead, EtherCrabWireSized, EtherCrabWireWrite, WireError};
 use serde::{Deserialize, Serialize};
 
 /// Tamanho fixo em bytes de um quadro `RxPdo` (mestre -> escravo).
@@ -175,10 +175,8 @@ impl Cia402State {
             }
             Self::OperationEnabled => {
                 if !enable_voltage {
-                    // STO / Disable Voltage
                     Self::SwitchOnDisabled
                 } else if !quick_stop_n {
-                    // Quick Stop
                     Self::QuickStopActive
                 } else if !switch_on {
                     Self::ReadyToSwitchOn
@@ -255,17 +253,14 @@ impl Default for RxPdo {
     }
 }
 
-impl EtherCrabWireSized for RxPdo {
-    const PACKED_LEN: usize = RX_PDO_BYTES;
-    type Buffer = [u8; RX_PDO_BYTES];
-
-    fn buffer() -> Self::Buffer {
+impl RxPdo {
+    /// Retorna um buffer estático zerado do tamanho exato de `RxPdo`.
+    pub const fn buffer() -> [u8; RX_PDO_BYTES] {
         [0u8; RX_PDO_BYTES]
     }
-}
 
-impl EtherCrabWireWrite for RxPdo {
-    fn pack_to_slice_unchecked<'buf>(&self, buf: &'buf mut [u8]) -> &'buf [u8] {
+    /// Empacota o quadro em little-endian no slice de destino (`len >= RX_PDO_BYTES`).
+    pub fn pack_to_slice_unchecked<'buf>(&self, buf: &'buf mut [u8]) -> &'buf [u8] {
         buf[0..2].copy_from_slice(&self.controlword.to_le_bytes());
         buf[2..6].copy_from_slice(&self.target_position_rad.to_le_bytes());
         buf[6..10].copy_from_slice(&self.target_velocity_rad_s.to_le_bytes());
@@ -274,15 +269,10 @@ impl EtherCrabWireWrite for RxPdo {
         &buf[..RX_PDO_BYTES]
     }
 
-    fn packed_len(&self) -> usize {
-        RX_PDO_BYTES
-    }
-}
-
-impl EtherCrabWireRead for RxPdo {
-    fn unpack_from_slice(buf: &[u8]) -> Result<Self, WireError> {
+    /// Decodifica um `RxPdo` a partir de um slice little-endian.
+    pub fn unpack_from_slice(buf: &[u8]) -> Result<Self, &'static str> {
         if buf.len() < RX_PDO_BYTES {
-            return Err(WireError::ReadBufferTooShort);
+            return Err("buffer RxPdo menor que 15 bytes");
         }
         Ok(Self {
             controlword: u16::from_le_bytes([buf[0], buf[1]]),
@@ -323,19 +313,14 @@ impl TxPdo {
     pub const fn state(&self) -> Cia402State {
         Cia402State::from_statusword(self.statusword)
     }
-}
 
-impl EtherCrabWireSized for TxPdo {
-    const PACKED_LEN: usize = TX_PDO_BYTES;
-    type Buffer = [u8; TX_PDO_BYTES];
-
-    fn buffer() -> Self::Buffer {
+    /// Retorna um buffer estático zerado do tamanho exato de `TxPdo`.
+    pub const fn buffer() -> [u8; TX_PDO_BYTES] {
         [0u8; TX_PDO_BYTES]
     }
-}
 
-impl EtherCrabWireWrite for TxPdo {
-    fn pack_to_slice_unchecked<'buf>(&self, buf: &'buf mut [u8]) -> &'buf [u8] {
+    /// Empacota o quadro em little-endian no slice de destino (`len >= TX_PDO_BYTES`).
+    pub fn pack_to_slice_unchecked<'buf>(&self, buf: &'buf mut [u8]) -> &'buf [u8] {
         buf[0..2].copy_from_slice(&self.statusword.to_le_bytes());
         buf[2..4].copy_from_slice(&self.error_code.to_le_bytes());
         buf[4..8].copy_from_slice(&self.actual_position_rad.to_le_bytes());
@@ -345,15 +330,10 @@ impl EtherCrabWireWrite for TxPdo {
         &buf[..TX_PDO_BYTES]
     }
 
-    fn packed_len(&self) -> usize {
-        TX_PDO_BYTES
-    }
-}
-
-impl EtherCrabWireRead for TxPdo {
-    fn unpack_from_slice(buf: &[u8]) -> Result<Self, WireError> {
+    /// Decodifica um `TxPdo` a partir de um slice little-endian.
+    pub fn unpack_from_slice(buf: &[u8]) -> Result<Self, &'static str> {
         if buf.len() < TX_PDO_BYTES {
-            return Err(WireError::ReadBufferTooShort);
+            return Err("buffer TxPdo menor que 20 bytes");
         }
         Ok(Self {
             statusword: u16::from_le_bytes([buf[0], buf[1]]),
