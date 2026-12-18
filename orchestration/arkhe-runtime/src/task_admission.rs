@@ -127,6 +127,10 @@ pub struct TaskRouterConfig {
     pub telemetry_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub domain_evidence_verifying_key: Option<ed25519_dalek::VerifyingKey>,
     pub safety_plane_client: Option<Arc<dyn arkhe_kernel::SafetyPlaneClient>>,
+    /// Permite token estático de desenvolvimento (em produção `server.rs:build_router` propaga `LiveState.allow_static_dev_token`).
+    pub allow_static_dev_token: bool,
+    /// Chave HMAC-SHA256 opcional para validação de tokens delegados `v1.`.
+    pub delegation_key: Option<Vec<u8>>,
 }
 
 impl Default for TaskRouterConfig {
@@ -137,6 +141,8 @@ impl Default for TaskRouterConfig {
             telemetry_verifying_key: None,
             domain_evidence_verifying_key: None,
             safety_plane_client: None,
+            allow_static_dev_token: true,
+            delegation_key: None,
         }
     }
 }

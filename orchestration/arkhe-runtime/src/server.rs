@@ -2074,6 +2074,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             telemetry_verifying_key: state.telemetry_verifying_key,
             domain_evidence_verifying_key: state.domain_evidence_verifying_key,
             safety_plane_client: None,
+            allow_static_dev_token: state.allow_static_dev_token,
+            delegation_key: state.delegation_key.clone(),
         },
     );
     let health_store = state.store.clone();

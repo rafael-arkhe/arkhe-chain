@@ -1,10 +1,106 @@
-//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante.
+//! Auxiliar compartilhado de verificação de token `Bearer` em tempo constante e
+//! política unificada de autenticação HTTP (token estático de desenvolvimento e
+//! tokens delegados `v1.` HMAC-SHA256).
 //!
 //! Rejeita tokens esperados vazios ou compostos apenas por espaços em branco em modo
 //! fail-closed e compara os bytes do token usando `subtle::ConstantTimeEq`.
 
-use axum::http::{header, HeaderMap};
+use crate::http_error::HttpApiError;
+use arkhe_l10n::Locale;
+use axum::http::{header, HeaderMap, StatusCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+
+/// Ator autenticado extraído de uma requisição HTTP `Bearer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedActor {
+    pub actor: String,
+}
+
+/// Política unificada de autenticação HTTP do `arkhe-runtime`.
+///
+/// Quando `allow_static_dev_token` é `false` (modo produção), tokens estáticos são
+/// sempre rejeitados em modo fail-closed e apenas tokens delegados `v1.` assinados
+/// com HMAC-SHA256 por `delegation_key` são aceitos.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeAuthPolicy<'a> {
+    pub static_token: &'a str,
+    pub default_actor: &'a str,
+    pub allow_static_dev_token: bool,
+    pub delegation_key: Option<&'a [u8]>,
+}
+
+fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| {
+            HttpApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                locale,
+                "CLOCK_UNAVAILABLE",
+                "http.error.CLOCK_UNAVAILABLE",
+            )
+        })?
+        .as_secs();
+    i64::try_from(secs).map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_OVERFLOW",
+            "http.error.CLOCK_OVERFLOW",
+        )
+    })
+}
+
+/// Autentica uma requisição HTTP `Authorization: Bearer <token>` seguindo [`RuntimeAuthPolicy`].
+///
+/// - Tokens com prefixo `v1.` são validados via HMAC-SHA256 usando `policy.delegation_key`
+///   e retornam `claims.tenant_id` como ator autenticado.
+/// - Demais tokens só são aceitos quando `policy.allow_static_dev_token` é `true` e
+///   correspondem em tempo constante a `policy.static_token`.
+pub fn authenticate_bearer_request(
+    headers: &HeaderMap,
+    policy: &RuntimeAuthPolicy<'_>,
+    locale: Locale,
+) -> Result<AuthenticatedActor, HttpApiError> {
+    let unauthorized = || {
+        HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+    };
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return Err(unauthorized());
+    };
+
+    if token.starts_with("v1.") {
+        let Some(key) = policy.delegation_key.filter(|k| !k.is_empty()) else {
+            return Err(unauthorized());
+        };
+        let now = current_unix_secs(locale)?;
+        let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
+            .map_err(|_| unauthorized())?;
+        return Ok(AuthenticatedActor {
+            actor: claims.tenant_id,
+        });
+    }
+
+    if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
+        return Ok(AuthenticatedActor {
+            actor: policy.default_actor.to_owned(),
+        });
+    }
+
+    Err(unauthorized())
+}
 
 /// Verifica o cabeçalho HTTP `Authorization: Bearer <token>` em tempo constante.
 ///
