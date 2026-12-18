@@ -1,14 +1,18 @@
 use arkhe_anchor_gateway::{
-    router, AnchorChainRequest, AnchorGateway, AnchorRequest, BitcoinAnchorInput, BitcoinRpcQuorum,
-    CheckpointCosignRequest, CheckpointCosignResponse, EthereumAnchorInput, EthereumRpcQuorum,
-    GatewayAuth, LocalEd25519WitnessSigner, LocalRfc3161TsaProvider, RpcQuorumConfig,
-    SolanaAnchorInput, SolanaRpcQuorum, WitnessQuorumCollector, WitnessSigner,
+    compute_proxy_hmac_hex, router, AnchorChainRequest, AnchorGateway, AnchorRequest,
+    BitcoinAnchorInput, BitcoinRpcQuorum, CheckpointCosignRequest, CheckpointCosignResponse,
+    EthereumAnchorInput, EthereumRpcQuorum, GatewayAuth, LocalEd25519WitnessSigner,
+    LocalRfc3161TsaProvider, RpcQuorumConfig, SolanaAnchorInput, SolanaRpcQuorum,
+    WitnessQuorumCollector, WitnessSigner, PROXY_HMAC_MAX_SKEW_SECS, PROXY_HMAC_SIG_HEADER,
+    PROXY_HMAC_TS_HEADER,
 };
 use arkhe_verify_core::anchor_attestation::{AnchorAttestation, AnchorChain, AnchorTrustPolicy};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 
 async fn spawn_mock_rpc<F>(handler: F) -> String
@@ -289,6 +293,8 @@ async fn solana_quorum_enforces_finalized_status_and_http_auth() {
         GatewayAuth {
             bearer_tokens: vec!["secret-gateway-token".into()],
             allowed_mtls_subjects: vec![],
+            trusted_proxy_ips: vec![],
+            proxy_hmac_secret: None,
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -345,4 +351,204 @@ async fn solana_quorum_enforces_finalized_status_and_http_auth() {
     assert_eq!(cosign_resp.status(), reqwest::StatusCode::OK);
     let cosign: CheckpointCosignResponse = cosign_resp.json().await.unwrap();
     assert_eq!(cosign.witness_signatures.len(), 2);
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("relógio do sistema após UNIX_EPOCH")
+        .as_secs()
+}
+
+#[tokio::test]
+async fn mtls_rejects_untrusted_peer_and_missing_proxy_hmac() {
+    let (gateway, _policy) = build_gateway(vec![], vec![], vec![]);
+    let secret = b"super-secret-proxy-hmac-key".to_vec();
+
+    // 1. Proxy confiável configurado para 127.0.0.1, mas requisição envia apenas cabeçalhos mTLS brutos sem HMAC.
+    let app_missing_hmac = router(
+        Arc::clone(&gateway),
+        GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec!["CN=arkhe-test-client".into()],
+            trusted_proxy_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            proxy_hmac_secret: Some(secret.clone()),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app_missing_hmac.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        let resp = client
+            .post(format!("http://{addr}{path}"))
+            .header("x-ssl-client-verify", "SUCCESS")
+            .header("x-ssl-client-dn", "CN=arkhe-test-client")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "cabeçalhos mTLS sem HMAC em {path} devem retornar 401"
+        );
+    }
+
+    // 2. Peer não confiável (allowlist aponta para 10.20.30.40, conexão chega de 127.0.0.1) mesmo com HMAC válido.
+    let app_untrusted_peer = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec!["CN=arkhe-test-client".into()],
+            trusted_proxy_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))],
+            proxy_hmac_secret: Some(secret.clone()),
+        },
+    );
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener2,
+            app_untrusted_peer.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let ts = current_unix_secs().to_string();
+    let sig = compute_proxy_hmac_hex(&secret, &ts, "SUCCESS", "CN=arkhe-test-client");
+    for path in ["/v1/anchor", "/v1/timestamp-and-cosign"] {
+        let resp = client
+            .post(format!("http://{addr2}{path}"))
+            .header("x-ssl-client-verify", "SUCCESS")
+            .header("x-ssl-client-dn", "CN=arkhe-test-client")
+            .header(PROXY_HMAC_TS_HEADER, &ts)
+            .header(PROXY_HMAC_SIG_HEADER, &sig)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "peer fora da allowlist em {path} deve retornar 401 mesmo com HMAC válido"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mtls_accepts_trusted_proxy_with_valid_hmac_and_rejects_expired_or_tampered() {
+    let (gateway, _policy) = build_gateway(vec![], vec![], vec![]);
+    let secret = b"trusted-proxy-hmac-secret-32bytes".to_vec();
+    let subject = "CN=arkhe-test-client";
+
+    let app = router(
+        gateway,
+        GatewayAuth {
+            bearer_tokens: vec![],
+            allowed_mtls_subjects: vec![subject.into()],
+            trusted_proxy_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            proxy_hmac_secret: Some(secret.clone()),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let cosign_body = CheckpointCosignRequest {
+        checkpoint_digest_hex: "12".repeat(32),
+        timestamp_imprint_hex: "34".repeat(32),
+        witness_domain_hex: hex::encode(b"AKG:WORMGRAPH:WITNESS:v1\0"),
+    };
+
+    // 1. Peer confiável + HMAC válido + timestamp fresco -> 200 OK.
+    let now = current_unix_secs();
+    let fresh_ts = now.to_string();
+    let valid_sig = compute_proxy_hmac_hex(&secret, &fresh_ts, "SUCCESS", subject);
+    let ok = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", subject)
+        .header(PROXY_HMAC_TS_HEADER, &fresh_ts)
+        .header(PROXY_HMAC_SIG_HEADER, &valid_sig)
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let cosign: CheckpointCosignResponse = ok.json().await.unwrap();
+    assert_eq!(cosign.witness_signatures.len(), 2);
+
+    // 2. Timestamp expirado -> 401 Unauthorized.
+    let expired_ts = now
+        .saturating_sub(PROXY_HMAC_MAX_SKEW_SECS + 15)
+        .to_string();
+    let expired_sig = compute_proxy_hmac_hex(&secret, &expired_ts, "SUCCESS", subject);
+    let expired_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", subject)
+        .header(PROXY_HMAC_TS_HEADER, &expired_ts)
+        .header(PROXY_HMAC_SIG_HEADER, &expired_sig)
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Timestamp futuro fora da janela -> 401 Unauthorized.
+    let future_ts = (now + PROXY_HMAC_MAX_SKEW_SECS + 15).to_string();
+    let future_sig = compute_proxy_hmac_hex(&secret, &future_ts, "SUCCESS", subject);
+    let future_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", subject)
+        .header(PROXY_HMAC_TS_HEADER, &future_ts)
+        .header(PROXY_HMAC_SIG_HEADER, &future_sig)
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(future_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. DN adulterado mantendo assinatura original -> 401 Unauthorized.
+    let tampered_dn_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", "CN=attacker")
+        .header(PROXY_HMAC_TS_HEADER, &fresh_ts)
+        .header(PROXY_HMAC_SIG_HEADER, &valid_sig)
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tampered_dn_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Assinatura HMAC adulterada -> 401 Unauthorized.
+    let bad_sig = compute_proxy_hmac_hex(b"wrong-secret", &fresh_ts, "SUCCESS", subject);
+    let bad_sig_resp = client
+        .post(format!("http://{addr}/v1/timestamp-and-cosign"))
+        .header("x-ssl-client-verify", "SUCCESS")
+        .header("x-ssl-client-dn", subject)
+        .header(PROXY_HMAC_TS_HEADER, &fresh_ts)
+        .header(PROXY_HMAC_SIG_HEADER, &bad_sig)
+        .json(&cosign_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sig_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 }
