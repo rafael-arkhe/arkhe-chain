@@ -1770,4 +1770,68 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn work_responses_preserve_acal_summary_and_snapshot_with_serde_default() {
+        let payload = serde_json::json!({
+            "record_hash": "aa".repeat(32),
+            "output": "ok",
+            "acal_summary": {
+                "proposal_digest": "bb".repeat(32),
+                "authority": "observational_only",
+                "acal_monitoring": {
+                    "step_index": 7,
+                    "tau_label": "HIPÓTESE",
+                    "schema_active": true,
+                    "process_model_active": true,
+                    "broadcast_attended": true
+                }
+            },
+            "acal_snapshot": {
+                "step_index": 7,
+                "monitored_evaluations": 1,
+                "last_tau_label": "HIPÓTESE",
+                "schema_active": true,
+                "process_model_active": true,
+                "broadcast_active": true,
+                "metacognition_active": false,
+                "monitoring_authority": "observational_only"
+            }
+        });
+
+        let simple: SimpleWorkResponse = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            simple
+                .acal_summary
+                .as_ref()
+                .and_then(AcalSummary::resolved_tau_label),
+            Some("HIPÓTESE")
+        );
+        assert_eq!(
+            simple
+                .acal_snapshot
+                .as_ref()
+                .and_then(|s| s.metacognition_active),
+            Some(false)
+        );
+
+        let work: WorkExecutionResponse = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            work.acal_summary
+                .as_ref()
+                .and_then(AcalSummary::resolved_tau_label),
+            Some("HIPÓTESE")
+        );
+        assert_eq!(
+            work.acal_snapshot
+                .as_ref()
+                .and_then(|s| s.metacognition_active),
+            Some(false)
+        );
+
+        let minimal: SimpleWorkResponse =
+            serde_json::from_value(serde_json::json!({ "record_hash": "cc".repeat(32) })).unwrap();
+        assert!(minimal.acal_summary.is_none());
+        assert!(minimal.acal_snapshot.is_none());
+    }
 }
