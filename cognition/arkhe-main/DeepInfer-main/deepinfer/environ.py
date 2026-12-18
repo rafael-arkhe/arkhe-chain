@@ -109,6 +109,8 @@ class envs:
     DEEPINFER_USERBUFFER_COMM_SMS = EnvVar.int()
     DEEPINFER_GLOO_TIMEOUT = EnvVar(lambda v: timedelta(seconds=_float(v, 14400)))
     DEEPINFER_REARRANGE_P2P_GROUPS = EnvVar.int(default=1)
+    DEEPINFER_MQ_BIND_HOST = EnvVar.str_or_none()
+    DEEPINFER_MQ_AUTH_KEY = EnvVar.str_or_none()
 
     # -- MoE & Expert Parallelism --
     DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS = EnvVar.int()

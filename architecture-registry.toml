@@ -182,6 +182,14 @@ license = "MIT OR Apache-2.0"
 layer = "evidence"
 description = "Implementação normativa no_std AKG-MMR-v2 com provas O(log N) e verificador WASM"
 
+[reserved_crates.arkhe-observability]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "probes/arkhe-observability"
+min_rev = "9bec1318f54ec7c3583da385bb09c257c3e6e184"
+license = "Apache-2.0 OR MIT"
+layer = "probes"
+description = "Exposição compartilhada de métricas Prometheus, middleware HTTP Axum de baixa cardinalidade e listeners internos de métricas"
+
 [domain_crates.arkhe-kernel-baremetal]
 owner_repo = "rafael-arkhe/arkhe"
 canonical_path = "kernel"
@@ -408,20 +416,6 @@ consolidation_status = "renomeio-em-andamento-em-arkhe"
 tracking_prs = ["rafael-arkhe/arkhe#502"]
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-network", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-observability]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "probes/arkhe-observability"
-wave = 2
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-03-31"
-sunset_owner = "rafael-arkhe/arkhe-chain"
-consolidation_status = "pendente-consolidacao-arkhe-os-e-quadratic-agi"
-tracking_prs = ["rafael-arkhe/arkhe-os#228", "rafael-arkhe/quadratic-agi#449"]
-legacy_paths = [
-    { repo = "rafael-arkhe/quadratic-agi", path = "arkhe/crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
-    { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-observability", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-p2p]
