@@ -397,8 +397,12 @@ pub async fn append_receipt<G: RitualAnchorGateway>(
     audit_key: &VerifyingKey,
     gateway: &G,
 ) -> Result<InclusionPackage> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT singleton FROM ritual_control WHERE singleton FOR UPDATE")
+    let mut tx = crate::store::begin_tenant_tx(pool, tenant).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::store::RITUAL_CONTROL_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT singleton FROM ritual_control WHERE singleton")
         .fetch_one(&mut *tx)
         .await?;
     let row = sqlx::query(
@@ -501,12 +505,8 @@ pub fn verify(
         receipt.commitment()? == package.record,
         "receipt record mismatch",
     )?;
-    verify_inclusion_proof_bytes_checked(
-        &package.record,
-        &package.proof,
-        &package.checkpoint.root,
-    )
-    .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
+    verify_inclusion_proof_bytes_checked(&package.record, &package.proof, &package.checkpoint.root)
+        .map_err(|_| Error::Rejected("inclusion root mismatch"))?;
     Ok(())
 }
 /// Verify signed gate authorization separately from membership. Policy revocation
