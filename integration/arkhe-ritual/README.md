@@ -160,5 +160,5 @@ transformam toda a especificação em garantia comprovada.
 
 `src/crypto.rs`: bytes autoritativos e assinaturas; `protocol.rs`: tipos e análise;
 `store.rs`: transações; `destination.rs`: destino durável; `arkhe.rs`: gate real;
-`anchor.rs`: checkpoint e prova; `migrations/001_ritual.sql`: schema completo;
+`anchor.rs`: checkpoint e prova; `migrations/20261201000001_ritual.sql`: schema completo;
 `tests/`: cenários de segurança; `docs/`: protocolo, fontes e validação.

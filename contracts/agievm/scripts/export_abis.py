@@ -27,6 +27,7 @@ CONTRACTS = (
     "AegisPolicyRegistry",
     "ModelRegistry",
     "WavsSgxTeeVerifier",
+    "AutomataDcapQuoteAdapter",
     "Uni7BridgeReceiver",
     "MetacognitiveGate",
     "ProofSchemeRouter",

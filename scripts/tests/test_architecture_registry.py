@@ -586,11 +586,23 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                 "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                 encoding="utf-8",
             )
+            (wrong_dir / "SafetyPlane.sol").write_text(
+                "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                encoding="utf-8",
+            )
             errors = guard.validate_solidity_boundaries(root, "rafael-arkhe/arkhe-chain", registry)
             self.assertTrue(
                 any(
                     "AgiN1GateFacade" in e
                     and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
+                    for e in errors
+                ),
+                errors,
+            )
+            self.assertTrue(
+                any(
+                    "SafetyPlane" in e
+                    and "rafael-arkhe/arkhe-chain:contracts/agievm/src/SafetyPlane.sol" in e
                     for e in errors
                 ),
                 errors,
@@ -611,11 +623,23 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     "pragma solidity 0.8.28;\ncontract AgiN1GateFacade {}\n",
                     encoding="utf-8",
                 )
+                (sol_dir / "SafetyPlane.sol").write_text(
+                    "pragma solidity 0.8.28;\ncontract SafetyPlane {}\n",
+                    encoding="utf-8",
+                )
                 errors = guard.validate_solidity_boundaries(root, repo_name, registry)
                 self.assertTrue(
                     any(
                         "AgiN1GateFacade" in e
                         and "rafael-arkhe/arkhe-chain:contracts/agievm/src/AgiN1GateFacade.sol" in e
+                        for e in errors
+                    ),
+                    (repo_name, errors),
+                )
+                self.assertTrue(
+                    any(
+                        "SafetyPlane" in e
+                        and "rafael-arkhe/arkhe-chain:contracts/agievm/src/SafetyPlane.sol" in e
                         for e in errors
                     ),
                     (repo_name, errors),
@@ -993,6 +1017,34 @@ class ArchitectureRegistryFailClosedTests(unittest.TestCase):
                     for err in blocked_errors
                 ),
                 blocked_errors,
+            )
+
+    def test_blocks_arkhe_agi_p2p_workspace_in_quadratic_agi_fail_closed(self) -> None:
+        registry = guard.load_registry(self.registry_path)
+        self.assertEqual(
+            registry["workspaces"]["rafael-arkhe/quadratic-agi"].get("exceptions", []),
+            [],
+            "Exceção contraditória de workspace arkhe-agi-p2p deve permanecer removida",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n',
+                encoding="utf-8",
+            )
+            p2p_dir = root / "arkhe-agi-p2p"
+            p2p_dir.mkdir(parents=True)
+            (p2p_dir / "Cargo.toml").write_text(
+                '[workspace]\nmembers = []\n',
+                encoding="utf-8",
+            )
+            errors = guard.validate_repository(
+                root, "rafael-arkhe/quadratic-agi", self.registry_path
+            )
+            self.assertTrue(
+                any("arkhe-agi-p2p" in err for err in errors),
+                errors,
             )
 
     def test_compare_repo_nested_inside_repo_root_fails_closed(self) -> None:

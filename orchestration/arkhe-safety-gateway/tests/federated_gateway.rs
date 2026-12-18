@@ -27,8 +27,8 @@ use arkhe_safety_gateway::{
     daemon_client::SafetyDaemonClient,
     jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_BRIDGE_DRAIN_TIMEOUT},
     jules_wire::{
-        read_frame, write_frame, ContentHash, Did, RequestIdentity, SafetyClearance,
-        SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntent, WorkIntentType,
+        read_frame, write_frame, ContentHash, Did, JulesWorkIntent, RequestIdentity,
+        SafetyClearance, SidecarEvalRequest, SidecarEvalResponse, Timestamp, WorkIntentType,
         MAX_IPC_FRAME_BYTES,
     },
     relayer::{
@@ -67,7 +67,7 @@ fn current_uid() -> u32 {
 
 fn sample_jules_request(prompt: &str) -> SidecarEvalRequest {
     SidecarEvalRequest {
-        intent: WorkIntent {
+        intent: JulesWorkIntent {
             requested_by: Did("did:arkhe:jules-agent".into()),
             intent_type: WorkIntentType::RunJulesSession,
             target: ContentHash::hash(b"rafael-arkhe/quadratic-agi"),
@@ -821,12 +821,20 @@ fn gateway_rejects_startup_without_signing_key() {
         .arg("--admin-socket")
         .arg(dir.join("admin.sock"))
         .output()
-        .expect("run arkhe-safety-gateway without signing key");
+        .expect("executar arkhe-safety-gateway sem chave");
+
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !output.status.success(),
-        "arkhe-safety-gateway must fail closed when no Ed25519 signing key is configured"
+        "arkhe-safety-gateway deve falhar fechado quando nenhuma chave Ed25519 é configurada"
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX")
+            || stderr.contains("chave")
+            || stderr.contains("signing"),
+        "mensagem de erro deve orientar sobre chave obrigatória, obtido: {stderr}"
+    );
 }
 
 #[tokio::test]
@@ -943,6 +951,10 @@ async fn gateway_drains_inflight_estop_and_times_out_stalled_admin_peer() {
         .await
         .expect("serve_admin_socket must exit cleanly after draining")
         .expect("admin_handle join");
+    assert!(
+        !admin_sock.exists(),
+        "admin_socket deve ser removido após drenagem"
+    );
 
     let _ = mock_daemon_handle.await;
     let _ = std::fs::remove_dir_all(&dir);

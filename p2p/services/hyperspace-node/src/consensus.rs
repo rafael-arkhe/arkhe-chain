@@ -1,7 +1,8 @@
 use crate::health::HyperspaceHealthMonitor;
 use crate::p2p::{
     read_frame, send_authenticated_request, sign_frame, write_frame, AfirReplaySnapshot,
-    AnchorPayload, HyperspaceMessage, HyperspaceResponse, P2pError, SignedP2pFrame,
+    AnchorPayload, HyperspaceMessage, HyperspaceResponse, P2pError, P2pTimeouts,
+    PeerConnectionPool, PeerPoolKey, SignedP2pFrame,
 };
 use arkhe_afir::AfirVerifier;
 use arkhe_core::Digest32;
@@ -472,6 +473,7 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
 }
 
 const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
+const MAX_BROADCAST_CONCURRENCY: usize = 16;
 
 /// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -602,6 +604,8 @@ pub struct MysticetiConsensusEngine {
     gateway_policy: GatewayTrustPolicy,
     admitted_proposals: Arc<Mutex<HashMap<Digest32, SelfImprovementProposal>>>,
     state_store: Arc<dyn ConsensusStateStore>,
+    p2p_timeouts: P2pTimeouts,
+    peer_pool: PeerConnectionPool,
 }
 
 impl MysticetiConsensusEngine {
@@ -703,6 +707,8 @@ impl MysticetiConsensusEngine {
             },
             admitted_proposals: Arc::new(Mutex::new(snapshot.admitted_proposals)),
             state_store,
+            p2p_timeouts: P2pTimeouts::default(),
+            peer_pool: PeerConnectionPool::new(P2pTimeouts::default()),
         })
     }
 
@@ -717,6 +723,18 @@ impl MysticetiConsensusEngine {
         );
         Self::with_state_store(node_id, signing_key, replay_policy, None, store)
             .expect("falha ao inicializar MysticetiConsensusEngine em memória")
+    }
+
+    /// Configura os tempos limite P2P do servidor e do pool persistente de peers.
+    pub fn with_p2p_timeouts(mut self, timeouts: P2pTimeouts) -> Self {
+        self.p2p_timeouts = timeouts;
+        self.peer_pool = PeerConnectionPool::new(timeouts);
+        self
+    }
+
+    /// Retorna referência ao pool persistente de conexões com peers.
+    pub fn peer_pool(&self) -> &PeerConnectionPool {
+        &self.peer_pool
     }
 
     /// Inicializa o motor de consenso com validadores L1 fixados e par de chaves ML-DSA-65 do nó.
@@ -1142,17 +1160,159 @@ impl MysticetiConsensusEngine {
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
-        let frame = read_frame(&mut stream).await?;
-        let now = Self::now_unix_secs();
-        let response = self.process_authenticated_frame(&frame, now).await;
-        let payload = serde_json::to_vec(&response)?;
-        let resp_frame = sign_frame(
+        let _ = stream.set_nodelay(true);
+        let timeouts = self.p2p_timeouts;
+
+        loop {
+            let frame = match tokio::time::timeout(timeouts.idle, read_frame(&mut stream)).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(P2pError::Io(io_err)))
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Ok(Err(err)) => {
+                    let now = Self::now_unix_secs();
+                    let resp = HyperspaceResponse::Rejected {
+                        reason: format!("Autenticação P2P falhou: {err}"),
+                    };
+                    let payload = serde_json::to_vec(&resp)?;
+                    let signed = sign_frame(&self.node_id, &self.signing_key, payload, now);
+                    let _ = tokio::time::timeout(timeouts.write, write_frame(&mut stream, &signed))
+                        .await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    return Ok(());
+                }
+            };
+
+            let now = Self::now_unix_secs();
+            let response = self.process_authenticated_frame(&frame, now).await;
+            let payload = serde_json::to_vec(&response)?;
+            let resp_frame = sign_frame(&self.node_id, &self.signing_key, payload, now);
+            tokio::time::timeout(timeouts.write, write_frame(&mut stream, &resp_frame))
+                .await
+                .map_err(|_| P2pError::Timeout {
+                    operation: "write",
+                    elapsed: timeouts.write,
+                })??;
+        }
+    }
+
+    /// Envia um [`DagBlock`] assinado em paralelo aos peers registrados reutilizando o
+    /// [`PeerConnectionPool`], retornando assim que o quórum é atingido e drenando a cauda
+    /// dentro do orçamento [`P2pTimeouts::tail_budget`].
+    pub async fn broadcast_to_peers(
+        &self,
+        block: &DagBlock,
+        anchor: &AnchorPayload,
+        replay_snapshot: &AfirReplaySnapshot,
+    ) -> Result<usize, String> {
+        let peers = self
+            .peers
+            .lock()
+            .map_err(|_| ConsensusAdmissionError::LockPoisoned("peers").to_string())?
+            .clone();
+        if peers.is_empty() {
+            return Ok(0);
+        }
+
+        let total_peers = peers.len();
+        let required_acks = total_peers.div_ceil(2);
+        let msg = HyperspaceMessage::DagBlockBroadcast {
+            block: block.clone(),
+            anchor: anchor.clone(),
+            replay_snapshot: replay_snapshot.clone(),
+        };
+        let payload = serde_json::to_vec(&msg)
+            .map_err(|err| format!("Falha ao serializar broadcast DAG: {err}"))?;
+        let signed_frame = Arc::new(sign_frame(
             &self.node_id,
             &self.signing_key,
             payload,
             Self::now_unix_secs(),
-        );
-        write_frame(&mut stream, &resp_frame).await
+        ));
+        let expected_block_hash = block.block_hash;
+
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(MAX_BROADCAST_CONCURRENCY));
+        let mut join_set = tokio::task::JoinSet::new();
+
+        for peer in peers {
+            let pool = self.peer_pool.clone();
+            let frame = Arc::clone(&signed_frame);
+            let sem = Arc::clone(&concurrency);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let key = PeerPoolKey {
+                    pubkey: peer.pubkey,
+                    addr: peer.addr,
+                };
+                let result = pool
+                    .send_signed_frame::<HyperspaceResponse>(key, &frame)
+                    .await;
+                (peer.node_id, result)
+            });
+        }
+
+        let mut acks = 0usize;
+        let mut failures = 0usize;
+        let mut last_error = String::new();
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_peer_id, Ok(HyperspaceResponse::Ack { block_hash, .. })))
+                    if block_hash == expected_block_hash =>
+                {
+                    acks += 1;
+                    if acks >= required_acks {
+                        if !join_set.is_empty() {
+                            let tail_timeout = self.p2p_timeouts.tail_budget();
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(tail_timeout, async move {
+                                    while join_set.join_next().await.is_some() {}
+                                })
+                                .await;
+                            });
+                        }
+                        return Ok(acks);
+                    }
+                }
+                Ok((peer_id, Ok(HyperspaceResponse::Rejected { reason }))) => {
+                    failures += 1;
+                    last_error = format!("peer {peer_id} rejeitou bloco: {reason}");
+                }
+                Ok((peer_id, Ok(other))) => {
+                    failures += 1;
+                    last_error = format!("resposta inesperada de {peer_id}: {other:?}");
+                }
+                Ok((peer_id, Err(err))) => {
+                    failures += 1;
+                    last_error = format!("falha P2P com {peer_id}: {err}");
+                }
+                Err(join_err) => {
+                    failures += 1;
+                    last_error = format!("tarefa de broadcast P2P interrompida: {join_err}");
+                }
+            }
+
+            let remaining = total_peers.saturating_sub(acks + failures);
+            if acks + remaining < required_acks {
+                join_set.abort_all();
+                return Err(format!(
+                    "Quórum Mysticeti inatingível ({acks}/{required_acks} acks, {failures} falhas): {last_error}"
+                ));
+            }
+        }
+
+        Err(format!(
+            "Quórum Mysticeti não atingido ({acks}/{required_acks} acks): {last_error}"
+        ))
     }
 
     pub async fn process_authenticated_frame(
@@ -1965,6 +2125,505 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    async fn wait_until(timeout: std::time::Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        cond()
+    }
+
+    async fn serve_engine_with_accept_counter_and_reset(
+        engine: MysticetiConsensusEngine,
+        delay: std::time::Duration,
+    ) -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let reset_notify = Arc::new(tokio::sync::Notify::new());
+
+        let accepts_bg = Arc::clone(&accepts);
+        let reset_bg = Arc::clone(&reset_notify);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let conn_engine = engine.clone();
+                let conn_reset = Arc::clone(&reset_bg);
+                tokio::spawn(async move {
+                    if delay.is_zero() {
+                        tokio::select! {
+                            _ = conn_engine.handle_connection(stream) => {}
+                            _ = conn_reset.notified() => {}
+                        }
+                    } else {
+                        let _ = stream.set_nodelay(true);
+                        let timeouts = conn_engine.p2p_timeouts;
+                        loop {
+                            let read_res = tokio::select! {
+                                res = tokio::time::timeout(timeouts.idle, read_frame(&mut stream)) => res,
+                                _ = conn_reset.notified() => return,
+                            };
+                            let frame = match read_res {
+                                Ok(Ok(f)) => f,
+                                _ => return,
+                            };
+                            tokio::time::sleep(delay).await;
+                            let now = MysticetiConsensusEngine::now_unix_secs();
+                            let resp = conn_engine.process_authenticated_frame(&frame, now).await;
+                            let payload = match serde_json::to_vec(&resp) {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            };
+                            let signed = sign_frame(
+                                &conn_engine.node_id,
+                                &conn_engine.signing_key,
+                                payload,
+                                now,
+                            );
+                            if write_frame(&mut stream, &signed).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, accepts, reset_notify, handle)
+    }
+
+    async fn spawn_blackhole_peer() -> (
+        SocketAddr,
+        [u8; 32],
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key = SigningKey::generate(&mut OsRng);
+        let pubkey = key.verifying_key().to_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let handle = tokio::spawn(async move {
+            let mut held_streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                // Mantém o socket aberto sem nunca responder, simulando peer em blackhole.
+                held_streams.push(stream);
+            }
+        });
+
+        (addr, pubkey, accepts, handle)
+    }
+
+    #[tokio::test]
+    async fn quorum_anchor_completes_under_blackholed_peer_and_parallel_rtt() {
+        use std::time::Duration;
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let kp3 = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("coord-1".to_string(), kp1.public.clone());
+        validators.insert("healthy-2".to_string(), kp2.public.clone());
+        validators.insert("healthy-3".to_string(), kp3.public.clone());
+
+        let timeouts = P2pTimeouts {
+            connect: Duration::from_millis(250),
+            write: Duration::from_millis(250),
+            read: Duration::from_millis(250),
+            idle: Duration::from_secs(5),
+        };
+
+        let n1 =
+            MysticetiConsensusEngine::with_validators("coord-1".into(), kp1, validators.clone())
+                .unwrap()
+                .with_p2p_timeouts(timeouts);
+        let n2 =
+            MysticetiConsensusEngine::with_validators("healthy-2".into(), kp2, validators.clone())
+                .unwrap()
+                .with_p2p_timeouts(timeouts);
+        let n3 = MysticetiConsensusEngine::with_validators("healthy-3".into(), kp3, validators)
+            .unwrap()
+            .with_p2p_timeouts(timeouts);
+
+        for node in [&n1, &n2, &n3] {
+            node.add_trusted_afir_key(afir_pk.clone()).unwrap();
+        }
+
+        let (bh_addr, bh_pubkey, _bh_accepts, bh_handle) = spawn_blackhole_peer().await;
+        let (addr2, _acc2, _rst2, h2) =
+            serve_engine_with_accept_counter_and_reset(n2.clone(), Duration::from_millis(60)).await;
+        let (addr3, _acc3, _rst3, h3) =
+            serve_engine_with_accept_counter_and_reset(n3.clone(), Duration::from_millis(60)).await;
+
+        let ep1 = PeerEndpoint {
+            node_id: "coord-1".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            pubkey: n1.public_key_bytes(),
+        };
+        n2.add_peer(ep1.clone()).unwrap();
+        n3.add_peer(ep1).unwrap();
+
+        // Registra o peer em blackhole PRIMEIRO para garantir que uma implementação sequencial falharia.
+        n1.add_peer(PeerEndpoint {
+            node_id: "blackhole-peer".into(),
+            addr: bh_addr,
+            pubkey: bh_pubkey,
+        })
+        .unwrap();
+        n1.add_peer(PeerEndpoint {
+            node_id: "healthy-2".into(),
+            addr: addr2,
+            pubkey: n2.public_key_bytes(),
+        })
+        .unwrap();
+        n1.add_peer(PeerEndpoint {
+            node_id: "healthy-3".into(),
+            addr: addr3,
+            pubkey: n3.public_key_bytes(),
+        })
+        .unwrap();
+
+        let receipt = afir_signer
+            .issue_receipt(
+                "sess-bh",
+                1,
+                MysticetiConsensusEngine::now_unix_secs(),
+                [0x51; 16],
+                "bafk2-blake3-model-weights",
+                arkhe_core::hash_blake3(b"input"),
+                arkhe_core::hash_blake3(b"output"),
+                arkhe_core::hash_blake3(b"bh-afir-root-1"),
+            )
+            .expect("recibo AFiR válido");
+        let afir_root = receipt.inference_root;
+        let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+        let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+        let block = DagBlock::new_signed(
+            1,
+            "coord-1".into(),
+            vec![],
+            &anchor_bytes,
+            &n1.block_keypair,
+        );
+
+        let start = Instant::now();
+        let peer_acks = n1
+            .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+            .await
+            .expect("broadcast em quórum paralelo deve concluir mesmo com peer em blackhole");
+        let elapsed = start.elapsed();
+
+        assert_eq!(peer_acks, 2, "quórum de 3 peers exige 2 acks");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "ancoragem em quórum com 1 blackhole e 2 peers de 60ms deveria completar em <250ms, levou {elapsed:?}"
+        );
+        assert!(n2.is_afir_root_anchored(&afir_root).unwrap());
+        assert!(n3.is_afir_root_anchored(&afir_root).unwrap());
+
+        // Aguarda o timeout de leitura da cauda destacada e verifica que a conexão travada foi removida do pool.
+        let bh_key = PeerPoolKey {
+            pubkey: bh_pubkey,
+            addr: bh_addr,
+        };
+        let healthy2_key = PeerPoolKey {
+            pubkey: n2.public_key_bytes(),
+            addr: addr2,
+        };
+        tokio::time::sleep(Duration::from_millis(310)).await;
+        assert!(
+            !n1.peer_pool().has_cached_stream(&bh_key).await,
+            "conexão travada do peer em blackhole deve ser removida do pool após timeout"
+        );
+        assert!(
+            n1.peer_pool().has_cached_stream(&healthy2_key).await,
+            "conexão saudável deve permanecer no pool após o quórum"
+        );
+
+        bh_handle.abort();
+        h2.abort();
+        h3.abort();
+    }
+
+    #[tokio::test]
+    async fn persistent_peer_pool_reuses_connections_across_anchors_and_recovers_on_drop() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+
+        let kp1 = MlDsa65KeyPair::generate();
+        let kp2 = MlDsa65KeyPair::generate();
+        let kp3 = MlDsa65KeyPair::generate();
+        let mut validators = BTreeMap::new();
+        validators.insert("pool-1".to_string(), kp1.public.clone());
+        validators.insert("pool-2".to_string(), kp2.public.clone());
+        validators.insert("pool-3".to_string(), kp3.public.clone());
+
+        let n1 =
+            MysticetiConsensusEngine::with_validators("pool-1".into(), kp1, validators.clone())
+                .unwrap();
+        let n2 =
+            MysticetiConsensusEngine::with_validators("pool-2".into(), kp2, validators.clone())
+                .unwrap();
+        let n3 =
+            MysticetiConsensusEngine::with_validators("pool-3".into(), kp3, validators).unwrap();
+
+        for node in [&n1, &n2, &n3] {
+            node.add_trusted_afir_key(afir_pk.clone()).unwrap();
+        }
+
+        let (addr2, acc2, reset2, h2) =
+            serve_engine_with_accept_counter_and_reset(n2.clone(), Duration::ZERO).await;
+        let (addr3, acc3, _reset3, h3) =
+            serve_engine_with_accept_counter_and_reset(n3.clone(), Duration::ZERO).await;
+
+        let ep1 = PeerEndpoint {
+            node_id: "pool-1".into(),
+            addr: "127.0.0.1:0".parse().unwrap(),
+            pubkey: n1.public_key_bytes(),
+        };
+        n2.add_peer(ep1.clone()).unwrap();
+        n3.add_peer(ep1).unwrap();
+
+        n1.add_peer(PeerEndpoint {
+            node_id: "pool-2".into(),
+            addr: addr2,
+            pubkey: n2.public_key_bytes(),
+        })
+        .unwrap();
+        n1.add_peer(PeerEndpoint {
+            node_id: "pool-3".into(),
+            addr: addr3,
+            pubkey: n3.public_key_bytes(),
+        })
+        .unwrap();
+
+        // 10 broadcasts consecutivos devem reutilizar apenas 1 conexão TCP por peer.
+        let mut last_root = Digest32::ZERO;
+        let mut prev_block_hash: Option<Digest32> = None;
+        for i in 1u64..=10 {
+            let receipt = afir_signer
+                .issue_receipt(
+                    "sess-pool",
+                    i,
+                    MysticetiConsensusEngine::now_unix_secs(),
+                    [i as u8; 16],
+                    "bafk2-blake3-model-weights",
+                    arkhe_core::hash_blake3(b"input"),
+                    arkhe_core::hash_blake3(b"output"),
+                    arkhe_core::hash_blake3(format!("pool-afir-{i}").as_bytes()),
+                )
+                .expect("recibo AFiR válido");
+            last_root = receipt.inference_root;
+            let anchor = AnchorPayload::AfirReceipt(Box::new(receipt));
+            let anchor_bytes = serde_json::to_vec(&anchor).unwrap();
+            let parents: Vec<Digest32> = prev_block_hash.into_iter().collect();
+            let block = DagBlock::new_signed(
+                i,
+                "pool-1".into(),
+                parents,
+                &anchor_bytes,
+                &n1.block_keypair,
+            );
+            prev_block_hash = Some(block.block_hash);
+
+            let acks = n1
+                .broadcast_to_peers(&block, &anchor, &AfirReplaySnapshot::default())
+                .await
+                .unwrap_or_else(|e| panic!("âncora AFiR #{i} falhou: {e}"));
+            assert!(
+                (1..=2).contains(&acks),
+                "quórum early-return deve retornar entre 1 e 2 acks, obtido {acks}"
+            );
+            assert!(
+                wait_until(Duration::from_millis(500), || {
+                    n2.is_afir_root_anchored(&last_root).unwrap()
+                        && n3.is_afir_root_anchored(&last_root).unwrap()
+                })
+                .await,
+                "ambos os peers devem replicar AFiR #{i}"
+            );
+        }
+
+        assert!(n2.is_afir_root_anchored(&last_root).unwrap());
+        assert!(n3.is_afir_root_anchored(&last_root).unwrap());
+        assert_eq!(
+            acc2.load(Ordering::SeqCst),
+            1,
+            "10 âncoras consecutivas devem abrir apenas 1 conexão TCP em pool-2"
+        );
+        assert_eq!(
+            acc3.load(Ordering::SeqCst),
+            1,
+            "10 âncoras consecutivas devem abrir apenas 1 conexão TCP em pool-3"
+        );
+
+        // Simula reset/queda abrupta do socket no peer 2 e valida recuperação automática na próxima âncora.
+        reset2.notify_one();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let recovery_receipt = afir_signer
+            .issue_receipt(
+                "sess-pool",
+                11,
+                MysticetiConsensusEngine::now_unix_secs(),
+                [0x66; 16],
+                "bafk2-blake3-model-weights",
+                arkhe_core::hash_blake3(b"input"),
+                arkhe_core::hash_blake3(b"output"),
+                arkhe_core::hash_blake3(b"pool-afir-11"),
+            )
+            .expect("recibo AFiR válido");
+        let recovery_root = recovery_receipt.inference_root;
+        let recovery_anchor = AnchorPayload::AfirReceipt(Box::new(recovery_receipt));
+        let recovery_bytes = serde_json::to_vec(&recovery_anchor).unwrap();
+        let recovery_parents: Vec<Digest32> = prev_block_hash.into_iter().collect();
+        let recovery_block = DagBlock::new_signed(
+            11,
+            "pool-1".into(),
+            recovery_parents,
+            &recovery_bytes,
+            &n1.block_keypair,
+        );
+
+        let recovery_acks = n1
+            .broadcast_to_peers(
+                &recovery_block,
+                &recovery_anchor,
+                &AfirReplaySnapshot::default(),
+            )
+            .await
+            .expect("âncora após queda de socket deve ter sucesso");
+        assert!((1..=2).contains(&recovery_acks));
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                n2.is_afir_root_anchored(&recovery_root).unwrap()
+                    && n3.is_afir_root_anchored(&recovery_root).unwrap()
+            })
+            .await,
+            "peer reconectado (pool-2) e peer saudável (pool-3) devem ancorar após reset"
+        );
+
+        assert_eq!(
+            acc2.load(Ordering::SeqCst),
+            2,
+            "pool-2 deve ter aberto exatamente 1 nova conexão TCP após o reset"
+        );
+        assert_eq!(
+            acc3.load(Ordering::SeqCst),
+            1,
+            "pool-3 não afetado deve continuar reutilizando sua conexão TCP original"
+        );
+
+        h2.abort();
+        h3.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_pool_does_not_retry_after_read_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let server_key = SigningKey::generate(&mut OsRng);
+        let server_pubkey = server_key.verifying_key().to_bytes();
+        let client_key = SigningKey::generate(&mut OsRng);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frames_received = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let frames_bg = Arc::clone(&frames_received);
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let frames_conn = Arc::clone(&frames_bg);
+                let handle = tokio::spawn(async move {
+                    if read_frame(&mut stream).await.is_ok() {
+                        frames_conn.fetch_add(1, Ordering::SeqCst);
+                        // Mantém o socket aberto sem responder para provocar read timeout no cliente.
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                });
+                held.push(handle);
+            }
+        });
+
+        let pool = PeerConnectionPool::new(P2pTimeouts {
+            connect: Duration::from_millis(150),
+            write: Duration::from_millis(150),
+            read: Duration::from_millis(120),
+            idle: Duration::from_secs(5),
+        });
+        let key = PeerPoolKey {
+            pubkey: server_pubkey,
+            addr,
+        };
+        let payload = serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap();
+        let frame = sign_frame(
+            "client-1",
+            &client_key,
+            payload,
+            MysticetiConsensusEngine::now_unix_secs(),
+        );
+
+        let err = pool
+            .send_signed_frame::<HyperspaceResponse>(key, &frame)
+            .await
+            .expect_err("timeout de leitura deve retornar P2pError::Timeout");
+        assert!(
+            matches!(
+                err,
+                P2pError::Timeout {
+                    operation: "read",
+                    ..
+                }
+            ),
+            "esperado P2pError::Timeout(read), obtido {err:?}"
+        );
+        assert!(
+            !pool.has_cached_stream(&key).await,
+            "socket após read timeout deve ser descartado do pool"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "não deve reconectar automaticamente após read timeout"
+        );
+        assert_eq!(
+            frames_received.load(Ordering::SeqCst),
+            1,
+            "não deve reenviar o frame após read timeout para evitar replays"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]

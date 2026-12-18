@@ -595,6 +595,10 @@ async fn evidential_daemon_drains_inflight_append_and_times_out_idle_peer() {
         .await
         .expect("serve_unix_socket must exit cleanly after draining")
         .expect("server_handle join");
+    assert!(
+        !sock.exists(),
+        "socket evidencial deve ser removido após drenagem"
+    );
 }
 
 #[tokio::test]

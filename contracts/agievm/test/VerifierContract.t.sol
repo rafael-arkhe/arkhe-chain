@@ -76,7 +76,7 @@ contract VerifierContractTest is Test {
     }
 
     function test_pq_stark_adapter_contract_invariants() public {
-        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 8, 4, 4);
+        PqStarkVerifierAdapter adapter = new PqStarkVerifierAdapter(address(this), PQ_IMAGE_ID, 16, 16, 4, 32);
         bytes32[] memory inputs = new bytes32[](2);
         inputs[0] = bytes32(uint256(33));
         inputs[1] = bytes32(uint256(44));

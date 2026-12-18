@@ -1652,6 +1652,7 @@ name = "arkhe-evidential-daemon"
 version = "0.1.0"
 dependencies = [
  "arkhe-core",
+ "arkhe-health",
  "arkhe-mmr",
  "arkhe-observability",
  "arkhe-safety-transport",
@@ -1779,6 +1780,8 @@ dependencies = [
 name = "arkhe-health"
 version = "0.1.0"
 dependencies = [
+ "arkhe-observability",
+ "arkhe-telemetry",
  "async-trait",
  "axum 0.8.9",
  "http-body-util",
@@ -1812,6 +1815,7 @@ dependencies = [
 name = "arkhe-heartbeat-bridge"
 version = "0.1.0"
 dependencies = [
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
  "arkhe-safety-daemon",
@@ -1977,6 +1981,7 @@ name = "arkhe-lease-distributor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-observability",
  "arkhe-telemetry",
@@ -2791,6 +2796,7 @@ dependencies = [
  "arkhe-federation-proto",
  "arkhe-gate",
  "arkhe-governance",
+ "arkhe-health",
  "arkhe-kernel",
  "arkhe-lease-distributor",
  "arkhe-observability",

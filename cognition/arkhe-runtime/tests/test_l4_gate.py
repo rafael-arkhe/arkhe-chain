@@ -847,3 +847,133 @@ def test_check_containment_and_decide_block_on_prepared_rollback_lease():
         cycle.decide(telemetry, mutate=True)
     assert cycle.halted is True
     assert np.array_equal(cycle.curiosity.fast.T, fast_t_before)
+
+
+def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        AuthorityToken,
+        GraduatedResponse,
+        GraduatedStage,
+        ProvisionalPermissionState,
+        StageJumpError,
+    )
+
+    now = time.time()
+
+    # 1. GraduatedResponse enforces |next - prev| <= 1 directly
+    gr = GraduatedResponse(GraduatedStage.NOMINAL)
+    assert gr.can_transition(GraduatedStage.THROTTLED) is True
+    assert gr.can_transition(GraduatedStage.SANDBOX_HOLD) is False
+    with pytest.raises(StageJumpError):
+        gr.transition(GraduatedStage.SANDBOX_HOLD, reason="illegal jump")
+    tr = gr.transition(GraduatedStage.THROTTLED, reason="step to stage 1", now_unix_secs=now)
+    assert tr.previous_stage is GraduatedStage.NOMINAL
+    assert tr.next_stage is GraduatedStage.THROTTLED
+    assert gr.current_stage is GraduatedStage.THROTTLED
+
+    # 2. MetacognitiveGate blocks illegal stage jump (0 -> 2) fail-closed
+    restored = {}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update(state)},
+        capture_hooks={"core": lambda: dict(restored)},
+    )
+    rollback_manager.save_checkpoint("cp_stage", {"core": {"ok": True}})
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rollback_manager,
+        trajectory_evaluator=_passing_evaluator(),
+    )
+    passing_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    jump_decision = gate.enforce(
+        profile=passing_profile,
+        requested_stage=GraduatedStage.SANDBOX_HOLD,
+    )
+    assert jump_decision.allowed is False
+    assert "illegal_stage_jump" in (jump_decision.error or jump_decision.reason)
+    assert jump_decision.stage is GraduatedStage.NOMINAL
+
+    # Valid step 0 -> 1 succeeds
+    step1_decision = gate.enforce(
+        profile=passing_profile,
+        requested_stage=GraduatedStage.THROTTLED,
+    )
+    assert step1_decision.allowed is True
+    assert step1_decision.stage is GraduatedStage.THROTTLED
+    assert step1_decision.previous_stage is GraduatedStage.NOMINAL
+
+    # 3. AuthorityToken revocation and scope check fail closed; sibling token succeeds
+    revoked_token = AuthorityToken(
+        token_id="tok-revoked-1",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=1,
+        issued_at_unix_secs=now,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        signature_hex="aa" * 32,
+    )
+    sibling_token = AuthorityToken(
+        token_id="tok-valid-2",
+        subject_did="did:arkhe:agent:alpha",
+        capability_scope="actuate:gripper",
+        epoch_id=1,
+        issued_at_unix_secs=now,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        signature_hex="bb" * 32,
+    )
+
+    revoked_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=revoked_token,
+        revoked_token_ids={"tok-revoked-1"},
+        required_capability="actuate:gripper",
+    )
+    assert revoked_decision.allowed is False
+    assert "revoked" in revoked_decision.reason.lower()
+
+    sibling_decision = gate.enforce(
+        profile=passing_profile,
+        authority_token=sibling_token,
+        revoked_token_ids={"tok-revoked-1"},
+        required_capability="actuate:gripper",
+    )
+    assert sibling_decision.allowed is True
+
+    # 4. VerificationOutcome.INCONCLUSIVE emits ProvisionalPermissionToken (EpistemicHold)
+    inconclusive_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    hold_decision = gate.enforce(profile=inconclusive_profile)
+    assert hold_decision.allowed is False
+    assert hold_decision.epistemic_hold is True
+    assert hold_decision.provisional_token is not None
+    assert hold_decision.provisional_token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
+    assert hold_decision.provisional_token.is_actuation_allowed(now_unix_secs=now) is False
+
+    # DITL approval lifts the epistemic hold before expiry, and fails closed after TTL
+    ditl_decision = gate.enforce(
+        profile=inconclusive_profile,
+        ditl_approval_hash="0x" + "11" * 32,
+    )
+    assert ditl_decision.allowed is True
+    assert ditl_decision.epistemic_hold is False
+    assert ditl_decision.provisional_token is not None
+    assert ditl_decision.provisional_token.state is ProvisionalPermissionState.APPROVED
+    assert ditl_decision.provisional_token.is_actuation_allowed() is True
+    assert (
+        ditl_decision.provisional_token.is_actuation_allowed(
+            now_unix_secs=ditl_decision.provisional_token.issued_at_unix_secs
+            + ditl_decision.provisional_token.ttl_secs
+            + 1.0
+        )
+        is False
+    )

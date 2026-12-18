@@ -198,16 +198,17 @@ pnpm --filter @arkhe/enterprise typecheck
 pnpm --filter @arkhe/govtech typecheck
 pnpm --filter @arkhe/intra typecheck
 pnpm --dir plugins/paybox run typecheck
+pnpm --dir p2p run lint
 ```
 
 ### Solidity e Foundry (`forge fmt --check` e `solhint`)
 
-Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit, além de `.github/workflows/p2p-zk-contracts.yml` (job `foundry-contracts`) para `p2p/contracts`.
+Workflows de CI: `.github/workflows/agievm-contracts.yml` (job `agievm-foundry`), `.github/workflows/agi-n1-stage0.yml` (job `agi-n1-foundry`), `.github/workflows/bridge-contracts.yml` (job `bridge-contracts-foundry`), `.github/workflows/evm-anchors.yml` (jobs `afir-anchor-evm` e `quasar-anchor`), `.github/workflows/arkhe-rbb-contracts.yml` (job `arkhe-rbb-foundry`) e `.github/workflows/reusable-foundry-ci.yml` (job `foundry-ci`), delegando para `rafael-arkhe/arkhe/.github/workflows/reusable-foundry-lint-and-test.yml` fixado por SHA de commit, além de `.github/workflows/p2p-zk-contracts.yml` (job `foundry-contracts`) para `contracts/p2p`.
 
-Os 5 projetos Foundry com `.solhint.json` canônico (`contracts/agievm`, `contracts/agi-n1`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test` (e `p2p/contracts` executa `forge test` em `.github/workflows/p2p-zk-contracts.yml`):
+Os 7 projetos Foundry com `.solhint.json` canônico (`contracts/agievm`, `contracts/agi-n1`, `contracts/bridges`, `contracts/p2p`, `integration/arkhe-rbb/contracts`, `integrations/quasar-anchor` e `integrations/afir-anchor-evm`) executam `forge fmt --check`, `solhint --max-warnings 0`, `forge build` e `forge test`:
 
 ```bash
-for dir in contracts/agievm contracts/agi-n1 integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
+for dir in contracts/agievm contracts/agi-n1 contracts/bridges contracts/p2p integration/arkhe-rbb/contracts integrations/quasar-anchor integrations/afir-anchor-evm; do
   (cd "$dir" && forge fmt --check && npx --yes solhint@6.2.5 --max-warnings 0 "src/**/*.sol" "contracts/**/*.sol" "*.sol" "test/**/*.sol" "script/**/*.sol")
 done
 ```

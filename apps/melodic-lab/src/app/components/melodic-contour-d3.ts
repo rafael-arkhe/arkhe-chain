@@ -48,7 +48,7 @@ export interface ContourTableRow {
           <div
             role="group"
             aria-label="Modo de visualização do contorno"
-            class="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5"
+            class="flex rounded-lg border border-slate-500 hover:border-slate-400 bg-slate-950 p-0.5"
           >
             <button
               type="button"
@@ -85,7 +85,7 @@ export interface ContourTableRow {
             (click)="toggleCurveType()"
             [attr.aria-pressed]="isStepped()"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="isStepped() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="gesture"></mat-icon>
             <span>Curva em Degrau</span>
@@ -98,7 +98,7 @@ export interface ContourTableRow {
             [attr.aria-expanded]="showDataTable()"
             aria-controls="melodic-contour-data-table"
             class="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border transition"
-            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'"
+            [class]="showDataTable() ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 font-bold' : 'border-slate-500 hover:border-slate-400 bg-slate-800 hover:bg-slate-700 text-slate-200'"
           >
             <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="table_chart"></mat-icon>
             <span>{{ showDataTable() ? 'Ocultar Tabela' : 'Tabela de Dados' }}</span>
@@ -210,15 +210,35 @@ export interface ContourTableRow {
       }
 
       <!-- Visual Motif Explanation Footer -->
-      @if (!pipeline.isCustomSession()) {
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
-          @if (pipeline.activePresetId() === 'benjor-stewart') {
-            <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
-              <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
-              <p class="text-slate-400 text-[11px] leading-relaxed">
-                Jorge Ben inicia em <strong class="text-slate-200">C#5 (73)</strong> descendo por A4 &rarr; F#4 &rarr; D4 (queda em tríade pentatônica menor até a tônica). Rod Stewart espelha o movimento partindo de <strong class="text-slate-200">C5 (72)</strong> descendo por A4 &rarr; F4 &rarr; D4.
-              </p>
-            </div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs font-mono text-slate-300">
+        @if (pipeline.activeSession().kind === 'custom') {
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-amber-400 font-bold block">1. Alvo A: {{ targetA().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetA().artist }} · {{ targetA().notes.length }} notas analisadas em {{ targetA().bpm }} BPM na sessão personalizada atual.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-rose-400 font-bold block">2. Alvo B: {{ targetB().title }}</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              {{ targetB().artist }} · {{ targetB().notes.length }} notas analisadas em {{ targetB().bpm }} BPM para comparação de contorno relativo.
+            </p>
+          </div>
+
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-emerald-400 font-bold block">3. Alinhamento Personalizado</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              Alinhamento Smith-Waterman de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}% com {{ pipeline.similarityResult().alignedLength }} intervalos alinhados (limiar conformal τ = {{ (pipeline.calibrationResult().threshold * 100).toFixed(1) }}%).
+            </p>
+          </div>
+        } @else if (pipeline.activePresetId() === 'benjor-stewart') {
+          <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
+            <span class="text-amber-400 font-bold block">1. Descida Inicial do Gancho (Compasso 1)</span>
+            <p class="text-slate-400 text-[11px] leading-relaxed">
+              Jorge Ben inicia em <strong class="text-slate-200">C#5 (73)</strong> descendo por A4 &rarr; F#4 &rarr; D4 (queda em tríade pentatônica menor até a tônica). Rod Stewart espelha o movimento partindo de <strong class="text-slate-200">C5 (72)</strong> descendo por A4 &rarr; F4 &rarr; D4.
+            </p>
+          </div>
 
             <div class="p-3 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
               <span class="text-rose-400 font-bold block">2. Riff Sincopado de Retorno (Compasso 2)</span>
@@ -275,9 +295,8 @@ export interface ContourTableRow {
                 Discriminação de verdadeiro negativo com pontuação de alinhamento de {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%, confirmando controle rigoroso sobre falsos positivos (&le; {{ (pipeline.alpha() * 100).toFixed(0) }}%).
               </p>
             </div>
-          }
-        </div>
-      }
+        }
+      </div>
     </div>
   `,
 })

@@ -44,6 +44,7 @@
     "orchestration/arkhe-health",
     "orchestration/arkhe-telemetry",
     "orchestration/arkhe-runtime",
+    "orchestration/arkhe-runtime-client",
     "orchestration/arkhe-runtime/onchain-client",
     "orchestration/arkhe-runtime/evm-governance-hub",
     "orchestration/arkhe-supervisor",
@@ -53,6 +54,7 @@
     "orchestration/arkhe-safety-gateway",
     "orchestration/arkhe-heartbeat-bridge",
     "orchestration/arkhe-health-agent",
+    "orchestration/arkhe-host-dispatch",
     "storage/sql/crates/arkhe-sql",
     "storage/sql/crates/arkhe-sql-migrate",
     "verification/crates/arkhe-spdx-eval",
@@ -61,7 +63,6 @@
     "verification/crates/arkhe-verify-cli",
     "verification/crates/arkhe-verify-wasm",
     "verification/crates/arkhe-policy-verify-wasm",
-    "verification/crates/arkhe-host-dispatch",
     "verification/crates/arkhe-license-issuer",
     "verification/arkhe-native-control-lab",
     "verification/c2pa-sidecar",
@@ -977,97 +978,5 @@
       "reason": "Pacote isolado de devnet com cópias locais dos crates e lock próprio. Não substitui kernel/arkhe-chain."
     }
   ],
-  "boundary_waivers": [
-    {
-      "id": "waiver-host-dispatch-kernel-dep",
-      "path": "verification/crates/arkhe-host-dispatch/Cargo.toml",
-      "owner": "@arkhe-verification",
-      "reason": "Legacy dependency on arkhe-kernel crosses verification-does-not-authorize wall; tracked for follow-up crate boundary refactor.",
-      "expires_on": "2027-03-16",
-      "rule": "dependency_wall",
-      "detail": "arkhe-kernel"
-    },
-    {
-      "id": "waiver-kernel-allow-construction",
-      "path": "kernel/arkhe-kernel/src/lib.rs",
-      "owner": "@arkhe-kernel",
-      "reason": "Multiple AuthorizationDecision::Allow construction sites in arkhe-kernel; tracked for follow-up consolidation into single checked constructor.",
-      "expires_on": "2027-03-16",
-      "rule": "authorization_allow"
-    },
-    {
-      "id": "waiver-verify-core-rfc3161-std-time",
-      "path": "verification/crates/arkhe-verify-core/src/rfc3161.rs",
-      "owner": "@arkhe-verification",
-      "reason": "Legacy std::time::Duration usage in rfc3161.rs crosses pure_verifier boundary; tracked for follow-up pure arithmetic refactor.",
-      "expires_on": "2027-03-16",
-      "rule": "pure_verifier",
-      "detail": "std::time"
-    },
-    {
-      "id": "waiver-safety-gateway-work-intent-dto",
-      "path": "orchestration/arkhe-safety-gateway/src/jules_wire.rs",
-      "owner": "@arkhe-orchestration",
-      "reason": "Duplicate wire DTO named pub struct WorkIntent in jules_wire.rs; tracked for follow-up rename/reuse of kernel/arkhe-core WorkIntent.",
-      "expires_on": "2027-03-16",
-      "rule": "work_identity",
-      "detail": "WorkIntent"
-    },
-    {
-      "id": "waiver-broker-daemon-migrate-build-rs",
-      "path": "orchestration/arkhe-broker-daemon/tests/broker_dispatch_postgres.rs",
-      "owner": "@arkhe-orchestration",
-      "reason": "Missing build.rs cargo:rerun-if-changed directive for ../../storage/sql/migrations; tracked for follow-up build.rs addition.",
-      "expires_on": "2027-03-16",
-      "rule": "embedded_assets"
-    },
-    {
-      "id": "waiver-ritual-migrate-build-rs",
-      "path": "integration/arkhe-ritual/src/store.rs",
-      "owner": "@arkhe-integration",
-      "reason": "Missing build.rs cargo:rerun-if-changed directive for ./migrations; tracked for follow-up build.rs addition.",
-      "expires_on": "2027-03-16",
-      "rule": "embedded_assets"
-    },
-    {
-      "id": "waiver-pix-receipt-nonliteral-include",
-      "path": "integration/arkhe-pix/crates/arkhe-pix-receipt/tests/receipt.rs",
-      "owner": "@arkhe-integration",
-      "reason": "Test fixtures loaded via include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), ...)); tracked for follow-up literal relative include_str! refactor.",
-      "expires_on": "2027-03-16",
-      "rule": "embedded_assets"
-    },
-    {
-      "id": "waiver-ritual-legacy-migration-prefix",
-      "path": "integration/arkhe-ritual/migrations",
-      "owner": "@arkhe-integration",
-      "reason": "Legacy 3-digit migration prefixes (001_ritual.sql, 002_stripe_test.sql) locked by SHA-256 checksum; tracked for 14-digit timestamp normalization.",
-      "expires_on": "2027-03-16",
-      "rule": "migration_prefix"
-    },
-    {
-      "id": "waiver-unlinked-safety-protocol",
-      "path": "kernel/arkhe-safety-protocol",
-      "owner": "@arkhe-kernel",
-      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
-      "expires_on": "2027-03-16",
-      "rule": "workspace_membership"
-    },
-    {
-      "id": "waiver-unlinked-heartbeat-bridge",
-      "path": "orchestration/arkhe-heartbeat-bridge",
-      "owner": "@arkhe-orchestration",
-      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
-      "expires_on": "2027-03-16",
-      "rule": "workspace_membership"
-    },
-    {
-      "id": "waiver-unlinked-runtime-client",
-      "path": "orchestration/arkhe-runtime-client",
-      "owner": "@arkhe-orchestration",
-      "reason": "Crate on disk outside root Cargo.toml workspace.members; tracked for follow-up workspace integration or archival.",
-      "expires_on": "2027-03-16",
-      "rule": "workspace_membership"
-    }
-  ]
+  "boundary_waivers": []
 }

@@ -786,6 +786,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lease_distributor_admin_server_serves_probes_and_metrics_on_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-lease-distributor").with_check(
+                arkhe_health::SyncHealthCheck::new("lease_publisher", || true),
+            ),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) = arkhe_health::axum::spawn_loopback_admin_server(
+            "127.0.0.1:0".parse().unwrap(),
+            registry,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        arkhe_observability::record_rpc_request(
+            "arkhe-lease-distributor",
+            "publish_once",
+            "ok",
+            std::time::Duration::from_millis(4),
+        );
+
+        for (path, expected_substr) in [
+            ("/healthz", "\"alive\":true"),
+            ("/readyz", "\"ready\":true"),
+            ("/metrics", "rpc_requests_total"),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).await.unwrap();
+            assert!(
+                raw.starts_with("HTTP/1.1 200"),
+                "rota {path} deve responder HTTP 200, obtido: {raw}"
+            );
+            assert!(
+                raw.contains(expected_substr),
+                "rota {path} deve conter {expected_substr}, obtido: {raw}"
+            );
+        }
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("admin server do lease-distributor deve encerrar graciosamente")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn daemon_updates_heartbeat_file_and_serves_sync_metrics() {
         use std::io::{Read, Write};
 

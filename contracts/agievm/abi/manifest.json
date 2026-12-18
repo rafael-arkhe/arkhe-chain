@@ -15,6 +15,11 @@
       "file": "AgiN1GateFacade.json",
       "file_sha256": "73f6963a35deaae7e03f96f235524afe221fbe91be9e7ae30288c6030d8286dc"
     },
+    "AutomataDcapQuoteAdapter": {
+      "abi_sha256": "054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba",
+      "file": "AutomataDcapQuoteAdapter.json",
+      "file_sha256": "36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c"
+    },
     "Bls12381VerifierAdapter": {
       "abi_sha256": "7e70f94f698e9d8d2a382e0b05bd416a4bde05df89cf915166e4133e0b92c73e",
       "file": "Bls12381VerifierAdapter.json",
@@ -51,9 +56,9 @@
       "file_sha256": "def885030bd837e30843d1653eee0ecc414fd197deaaf057c39f4f6ed189ca2e"
     },
     "PqStarkVerifierAdapter": {
-      "abi_sha256": "db827f5b84f3158cf2f6532fa332d178157c2f551e079bcfba742d97ea0a58ea",
+      "abi_sha256": "4f2972637545352d3bf6da1ca282369eb81377a2d086ed2c614dc9012aa511d9",
       "file": "PqStarkVerifierAdapter.json",
-      "file_sha256": "7042c8caee2772ebe2dd5c241a6d28721669c149fed68a2b63a4cfb980538552"
+      "file_sha256": "a7f5ff9d4388ebdec885c6822db6a4a118d314035077f73ec30f24341ef7ee0f"
     },
     "ProofSchemeRouter": {
       "abi_sha256": "d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5",

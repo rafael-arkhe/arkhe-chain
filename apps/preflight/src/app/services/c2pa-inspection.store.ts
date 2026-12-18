@@ -83,7 +83,7 @@ export class C2paInspectionStore {
 
   // Inspector UI state
   readonly activeInspectorTarget = signal<'A' | 'B'>('A');
-  readonly drawerOpen = signal<boolean>(false);
+  readonly expandedTargetDetail = signal<'A' | 'B' | null>(null);
   readonly hasLocalFileA = signal<boolean>(false);
   readonly hasLocalFileB = signal<boolean>(false);
   readonly inspectionSettledSeq = signal<number>(0);
@@ -389,6 +389,7 @@ export class C2paInspectionStore {
     this.resetTargetToDemo('B', scenario.audioBName, scenario.c2paBVerified);
     this.dropzoneError.set(null);
     this.intakeMessages.set([]);
+    this.expandedTargetDetail.set(null);
   }
 
   /**
@@ -437,17 +438,22 @@ export class C2paInspectionStore {
     return true;
   }
 
-  openInspector(target: 'A' | 'B'): void {
-    this.activeInspectorTarget.set(target);
-    this.drawerOpen.set(true);
-  }
-
-  closeInspector(): void {
-    this.drawerOpen.set(false);
-  }
-
   selectInspectorTarget(target: 'A' | 'B'): void {
     this.activeInspectorTarget.set(target);
+  }
+
+  expandTargetDetail(target: 'A' | 'B'): void {
+    this.activeInspectorTarget.set(target);
+    this.expandedTargetDetail.set(target);
+  }
+
+  toggleTargetDetail(target: 'A' | 'B'): void {
+    if (this.expandedTargetDetail() === target) {
+      this.expandedTargetDetail.set(null);
+      return;
+    }
+    this.activeInspectorTarget.set(target);
+    this.expandedTargetDetail.set(target);
   }
 
   setDropzoneError(message: string | null): void {

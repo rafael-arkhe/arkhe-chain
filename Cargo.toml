@@ -55,8 +55,8 @@ members = [
   "orchestration/arkhe-attestation-daemon",
   "orchestration/arkhe-health",
   "orchestration/arkhe-telemetry",
-  "orchestration/arkhe-runtime-client",
   "orchestration/arkhe-runtime",
+  "orchestration/arkhe-runtime-client",
   "orchestration/arkhe-runtime/onchain-client",
   "orchestration/arkhe-runtime/evm-governance-hub",
   "orchestration/arkhe-supervisor",
@@ -66,6 +66,7 @@ members = [
   "orchestration/arkhe-safety-gateway",
   "orchestration/arkhe-heartbeat-bridge",
   "orchestration/arkhe-health-agent",
+  "orchestration/arkhe-host-dispatch",
 
   # Storage (SQL)
   "storage/sql/crates/arkhe-sql",
@@ -77,7 +78,6 @@ members = [
   "verification/crates/arkhe-verify-cli",
   "verification/crates/arkhe-verify-wasm",
   "verification/crates/arkhe-policy-verify-wasm",
-  "verification/crates/arkhe-host-dispatch",
   "verification/crates/arkhe-license-issuer",
   "verification/arkhe-native-control-lab",
   "verification/c2pa-sidecar",
