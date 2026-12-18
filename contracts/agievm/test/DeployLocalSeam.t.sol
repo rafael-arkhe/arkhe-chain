@@ -7,13 +7,15 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
+import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
+import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
 import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
-import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @title DeployLocalSeamTest
 /// @notice Teste de costura (seam) do consumidor `script/DeployLocal.s.sol`.
@@ -52,9 +54,6 @@ contract DeployLocalSeamTest is Test {
 
         deployLocal = new DeployLocal();
         (safetyPlane, verifier, registry, mockModel, gate, receiptAnchor, checkpointAnchor) = deployLocal.run();
-        SeamS7Stub seamS7 = new SeamS7Stub();
-        vm.prank(anvilDeployer);
-        gate.setSeamS7(seamS7);
     }
 
     function _signAction(bytes32 proposalHash, bytes32 modelId, uint256 nonce) internal view returns (bytes memory) {
@@ -139,6 +138,14 @@ contract DeployLocalSeamTest is Test {
             address(realPlane.policyRegistry()) != address(0),
             "SafetyPlane deve apontar para um AegisPolicyRegistry valido"
         );
+        assertTrue(address(gate.seamS6()) != address(0), "DeployLocal deve conectar SeamS6AxiomaticCore");
+        assertTrue(gate.seamS6Required(), "DeployLocal deve exigir Seam S6 em modo fail-closed");
+        assertEq(
+            gate.expectedConstitutionalRoot(),
+            deployLocal.CANONICAL_CONSTITUTIONAL_ROOT(),
+            "DeployLocal deve ancorar a raiz constitucional canonica"
+        );
+        assertTrue(address(gate.seamS7()) != address(0), "DeployLocal deve conectar SeamS7AuthorityVerifier");
     }
 
     /// @notice Verifica que o `SafetyPlane` real impõe allowlist fail-closed e controles de guardião.
@@ -217,14 +224,57 @@ contract DeployLocalSeamTest is Test {
         assertTrue(allowedEval, "evaluateAction deve aprovar o modelo padrao apos DeployLocal");
         assertEq(reasonEval, ReasonCodes.APPROVED, "evaluateAction deve retornar APPROVED");
 
+        SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));
+        SeamS7AuthorityVerifier seamS7 = SeamS7AuthorityVerifier(address(gate.seamS7()));
+
+        bytes32 constitutionalRoot = seamS6.constitutionalRoot();
+        vm.prank(anvilDeployer);
+        seamS6.recordQuorumDecision(
+            PROPOSAL_OK,
+            ISeamS6.Verdict.APPROVED,
+            constitutionalRoot,
+            keccak256("quorum-deploy-local-ok"),
+            ReasonCodes.APPROVED
+        );
+
         bytes memory sig = _signAction(PROPOSAL_OK, modelId, 1);
+
+        // Sem registro do AuthorityToken L9, o Seam S7 real falha fechado em G_FAIL (nunca REJECTED_SEAM_S7_MISSING).
+        // Ao final do teste (rejeição + aprovação), chat() deve ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
+        ActionGate.GateResult memory resUnreg =
+            gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
+        assertFalse(resUnreg.approved, "sem AuthorityToken L9 o ActionGate deve rejeitar em fail-closed");
+        assertEq(
+            resUnreg.reasonCode,
+            ReasonCodes.REJECTED_SEAM_S7_FAILED,
+            "DeployLocal nao pode retornar REJECTED_SEAM_S7_MISSING"
+        );
+        assertEq(gate.lastTerminalState(), ReasonCodes.G_FAIL, "estado terminal deve ser G_FAIL sem S7");
+
+        bytes32 messageHash = gate.computeMessageHash(PROPOSAL_OK, modelId, 1, PROMPT);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
+        vm.prank(anvilDeployer);
+        bytes32 authorityDigest = seamS7.registerAuthorityToken(
+            PROPOSAL_OK,
+            modelId,
+            messageHash,
+            signerKey,
+            keccak256("commit-cert-deploy-local-1"),
+            uint64(block.timestamp + 1 hours)
+        );
+
         ActionGate.GateResult memory res =
             gate.executeAction(PROPOSAL_OK, modelId, 1, PROMPT, sig, anvilPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1);
 
         assertTrue(res.approved, "ActionGate deve aprovar acao assinada apos DeployLocal");
         assertEq(res.reasonCode, ReasonCodes.APPROVED, "ActionGate deve retornar APPROVED");
         assertTrue(res.receiptHash != bytes32(0), "receiptHash deve ser ancorado");
+        assertEq(
+            gate.receiptSeamS7Digest(res.receiptHash),
+            authorityDigest,
+            "digest S7 ancorado no recibo deve coincidir com o AuthorityToken L9"
+        );
         assertEq(receiptAnchor.sequence(), 1, "sequencia do WormGraphReceiptAnchor deve avancar");
         assertEq(
             receiptAnchor.latestReceiptHash(),
@@ -272,6 +322,18 @@ contract DeployLocalSeamTest is Test {
         vm.prank(anvilDeployer);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED));
         SafetyPlane(address(safetyPlane)).releaseProposalHold(PROPOSAL_VETOED);
+
+        // Aprova Seam S6 para PROPOSAL_VETOED para validar que o veto assinado no SafetyPlane bloqueia antes de chat().
+        SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));
+        bytes32 constitutionalRoot = seamS6.constitutionalRoot();
+        vm.prank(anvilDeployer);
+        seamS6.recordQuorumDecision(
+            PROPOSAL_VETOED,
+            ISeamS6.Verdict.APPROVED,
+            constitutionalRoot,
+            keccak256("quorum-deploy-local-veto-check"),
+            ReasonCodes.APPROVED
+        );
 
         // ActionGate deve rejeitar com SAFETY_VETO sem chamar IChatModel.chat().
         bytes memory actionSig = _signAction(PROPOSAL_VETOED, modelId, 1);
