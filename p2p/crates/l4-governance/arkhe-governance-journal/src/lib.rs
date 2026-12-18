@@ -887,6 +887,83 @@ impl GovernanceReplayJournal {
         Ok(count.max(0) as usize)
     }
 
+    /// Recupera o envelope de contingência `SLH-DSA-SHA2-128s` persistido no diário WAL
+    /// para `(chain_id, rotation_epoch)` para montagem do testemunho do provador STARK.
+    pub fn get_slh_dsa_contingency_entry(
+        &self,
+        chain_id: &str,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaContingencyEntry>, ReplayJournalError> {
+        if chain_id.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        self.conn
+            .query_row(
+                "SELECT chain_id, rotation_epoch, envelope_hash, quorum_root_commitment,
+                        signer_pubkey_hex, fips205_context, recorded_at
+                 FROM slh_dsa_contingency_journal
+                 WHERE chain_id = ?1 AND rotation_epoch = ?2",
+                params![chain_id, rotation_epoch as i64],
+                |row| {
+                    let ep: i64 = row.get(1)?;
+                    let rec_at: i64 = row.get(6)?;
+                    Ok(SlhDsaContingencyEntry {
+                        chain_id: row.get(0)?,
+                        rotation_epoch: ep.max(0) as u64,
+                        envelope_hash: row.get(2)?,
+                        quorum_root_commitment: row.get(3)?,
+                        signer_pubkey_hex: row.get(4)?,
+                        fips205_context: row.get(5)?,
+                        recorded_at: rec_at.max(0) as u64,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))
+    }
+
+    /// Lista todos os envelopes de contingência `SLH-DSA-SHA2-128s` persistidos para `chain_id`
+    /// em ordem crescente de `rotation_epoch`.
+    pub fn list_slh_dsa_contingency_entries(
+        &self,
+        chain_id: &str,
+    ) -> Result<Vec<SlhDsaContingencyEntry>, ReplayJournalError> {
+        if chain_id.trim().is_empty() {
+            return Err(ReplayJournalError::InvalidInput("chain_id"));
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT chain_id, rotation_epoch, envelope_hash, quorum_root_commitment,
+                        signer_pubkey_hex, fips205_context, recorded_at
+                 FROM slh_dsa_contingency_journal
+                 WHERE chain_id = ?1
+                 ORDER BY rotation_epoch ASC",
+            )
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![chain_id], |row| {
+                let ep: i64 = row.get(1)?;
+                let rec_at: i64 = row.get(6)?;
+                Ok(SlhDsaContingencyEntry {
+                    chain_id: row.get(0)?,
+                    rotation_epoch: ep.max(0) as u64,
+                    envelope_hash: row.get(2)?,
+                    quorum_root_commitment: row.get(3)?,
+                    signer_pubkey_hex: row.get(4)?,
+                    fips205_context: row.get(5)?,
+                    recorded_at: rec_at.max(0) as u64,
+                })
+            })
+            .map_err(|e| ReplayJournalError::Persistence(e.to_string()))?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row.map_err(|e| ReplayJournalError::Persistence(e.to_string()))?);
+        }
+        Ok(entries)
+    }
+
     /// Remove evidências constitucionais expiradas (`epoch < min_epoch`), verifica ausência
     /// de replay e persiste atomicamente os digests consumidos sob `BEGIN IMMEDIATE`.
     pub fn check_and_record_constitutional_evidence(

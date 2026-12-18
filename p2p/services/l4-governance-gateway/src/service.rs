@@ -1,6 +1,7 @@
 use crate::journal_actor::{
-    JournalActorError, RecordGatewayEventRequest, ReplayJournalActor, ReplayJournalHandle,
-    DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT, DEFAULT_JOURNAL_CHANNEL_CAPACITY,
+    JournalActorError, RecordGatewayEventRequest, RecordSlhDsaContingencyRequest,
+    ReplayJournalActor, ReplayJournalHandle, DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT,
+    DEFAULT_JOURNAL_CHANNEL_CAPACITY,
 };
 use crate::keystore::GatewayKeyProvider;
 use crate::replay_store::{PersistentReplayStore, ReplayError};
@@ -10,6 +11,7 @@ use arkhe_ann_spec::{
 };
 use arkhe_core::Digest32;
 use arkhe_crypto::{CryptoError, GatewayTrustRoot, RsiAdmissionCertificate};
+use arkhe_governance_journal::SlhDsaContingencyEntry;
 use arkhe_openclaw::{ProposalScope, SelfImprovementProposal};
 use k256::schnorr::{
     signature::hazmat::{PrehashSigner, PrehashVerifier},
@@ -24,6 +26,8 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 pub const GATEWAY_CHAIN_ID: &str = "l4-governance-gateway";
+pub const PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID: &str = "PROOF_SCHEME_PQ_STARK_SLH_DSA_128S";
+pub const SLH_DSA_STARK_AIR_DOMAIN: &str = "ARKHE-SLH-DSA-128S-STARK-V1";
 
 #[derive(Error, Debug)]
 pub enum GatewayError {
@@ -321,6 +325,115 @@ pub struct IngestRsiResponse {
     pub delta_bundle_digest: String,
     pub bundle_header_digest: String,
     pub nostr_event_id: String,
+}
+
+/// Requisição de ingestão e verificação FIPS 205 de envelope de contingência `SLH-DSA-SHA2-128s`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IngestSlhDsaContingencyRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub payload_hex: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+    pub fips205_context: String,
+    pub quorum_root_commitment_hex: String,
+    #[serde(default)]
+    pub recorded_at: Option<u64>,
+}
+
+/// Resposta da verificação FIPS 205 e persistência WAL de envelope `SLH-DSA-SHA2-128s`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestSlhDsaContingencyResponse {
+    pub entry: SlhDsaContingencyEntry,
+    pub proof_scheme_id: String,
+    pub persisted_in_wal: bool,
+}
+
+/// Pacote de testemunho de quórum `SLH-DSA-SHA2-128s` exportado pelo gateway L4 para
+/// consumo direto pelo serviço provador PQ-STARK (`SlhDsaStarkVerifier.sol`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlhDsaQuorumWitnessPackage {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub envelope_hash: String,
+    pub quorum_root_commitment: String,
+    pub signer_pubkey_hex: String,
+    pub fips205_context: String,
+    pub recorded_at: u64,
+    pub proof_scheme_id: String,
+    pub air_domain: String,
+    pub ready_for_stark_prover: bool,
+}
+
+fn parse_slh_dsa_contingency_request(
+    req: IngestSlhDsaContingencyRequest,
+) -> Result<RecordSlhDsaContingencyRequest, GatewayError> {
+    if req.chain_id.trim().is_empty() {
+        return Err(GatewayError::InvalidRequest(
+            "chain_id é obrigatório".to_string(),
+        ));
+    }
+    if req.rotation_epoch == 0 {
+        return Err(GatewayError::InvalidRequest(
+            "rotation_epoch deve ser maior que zero".to_string(),
+        ));
+    }
+    if req.fips205_context.trim().is_empty() || req.fips205_context.len() > 255 {
+        return Err(GatewayError::InvalidRequest(
+            "fips205_context deve ser não vazio e ter no máximo 255 bytes".to_string(),
+        ));
+    }
+    let payload = hex::decode(req.payload_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("payload_hex inválido: {e}")))?;
+    let public_key = hex::decode(req.public_key_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("public_key_hex inválido: {e}")))?;
+    let signature = hex::decode(req.signature_hex.trim())
+        .map_err(|e| GatewayError::InvalidRequest(format!("signature_hex inválido: {e}")))?;
+    let commitment_vec = hex::decode(req.quorum_root_commitment_hex.trim()).map_err(|e| {
+        GatewayError::InvalidRequest(format!("quorum_root_commitment_hex inválido: {e}"))
+    })?;
+    let quorum_root_commitment: [u8; 32] = commitment_vec.try_into().map_err(|_| {
+        GatewayError::InvalidRequest(
+            "quorum_root_commitment_hex deve codificar exatamente 32 bytes".to_string(),
+        )
+    })?;
+    if quorum_root_commitment == [0u8; 32] {
+        return Err(GatewayError::InvalidRequest(
+            "quorum_root_commitment não pode ser zero".to_string(),
+        ));
+    }
+    let recorded_at = req.recorded_at.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+
+    Ok(RecordSlhDsaContingencyRequest {
+        chain_id: req.chain_id,
+        rotation_epoch: req.rotation_epoch,
+        payload,
+        public_key,
+        signature,
+        fips205_context: req.fips205_context.into_bytes(),
+        quorum_root_commitment,
+        recorded_at,
+    })
+}
+
+fn entry_to_witness_package(entry: SlhDsaContingencyEntry) -> SlhDsaQuorumWitnessPackage {
+    SlhDsaQuorumWitnessPackage {
+        chain_id: entry.chain_id,
+        rotation_epoch: entry.rotation_epoch,
+        envelope_hash: entry.envelope_hash,
+        quorum_root_commitment: entry.quorum_root_commitment,
+        signer_pubkey_hex: entry.signer_pubkey_hex,
+        fips205_context: entry.fips205_context,
+        recorded_at: entry.recorded_at,
+        proof_scheme_id: PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID.to_string(),
+        air_domain: SLH_DSA_STARK_AIR_DOMAIN.to_string(),
+        ready_for_stark_prover: true,
+    }
 }
 
 struct VerifiedIngestStage {
@@ -679,6 +792,82 @@ impl<K: GatewayKeyProvider> L4GatewayService<K> {
             bundle_header_digest: verified.bundle_header_digest.to_hex(),
             nostr_event_id: verified.event_id_hex,
         })
+    }
+
+    /// Verifica off-chain a assinatura FIPS 205 `SLH-DSA-SHA2-128s` e persiste atomicamente o
+    /// envelope de contingência no diário SQLite WAL (versão síncrona).
+    pub fn verify_and_record_slh_dsa_contingency(
+        &self,
+        req: IngestSlhDsaContingencyRequest,
+    ) -> Result<IngestSlhDsaContingencyResponse, GatewayError> {
+        let journal_req = parse_slh_dsa_contingency_request(req)?;
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency_blocking(journal_req)
+            .map_err(map_journal_error)?;
+        Ok(IngestSlhDsaContingencyResponse {
+            entry,
+            proof_scheme_id: PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID.to_string(),
+            persisted_in_wal: true,
+        })
+    }
+
+    /// Verifica off-chain a assinatura FIPS 205 `SLH-DSA-SHA2-128s` e persiste atomicamente o
+    /// envelope de contingência no diário SQLite WAL (versão assíncrona).
+    pub async fn verify_and_record_slh_dsa_contingency_async(
+        &self,
+        req: IngestSlhDsaContingencyRequest,
+    ) -> Result<IngestSlhDsaContingencyResponse, GatewayError> {
+        let journal_req = parse_slh_dsa_contingency_request(req)?;
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency(journal_req)
+            .await
+            .map_err(map_journal_error)?;
+        Ok(IngestSlhDsaContingencyResponse {
+            entry,
+            proof_scheme_id: PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID.to_string(),
+            persisted_in_wal: true,
+        })
+    }
+
+    /// Exporta o pacote de testemunho de quórum `SLH-DSA-SHA2-128s` persistido no WAL para
+    /// o serviço provador PQ-STARK (versão síncrona).
+    pub fn export_slh_dsa_quorum_witness(
+        &self,
+        chain_id: &str,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaQuorumWitnessPackage>, GatewayError> {
+        if chain_id.trim().is_empty() {
+            return Err(GatewayError::InvalidRequest(
+                "chain_id é obrigatório".to_string(),
+            ));
+        }
+        let maybe_entry = self
+            .journal
+            .get_slh_dsa_contingency_entry_blocking(chain_id.to_string(), rotation_epoch)
+            .map_err(map_journal_error)?;
+        Ok(maybe_entry.map(entry_to_witness_package))
+    }
+
+    /// Exporta o pacote de testemunho de quórum `SLH-DSA-SHA2-128s` persistido no WAL para
+    /// o serviço provador PQ-STARK (versão assíncrona).
+    pub async fn export_slh_dsa_quorum_witness_async(
+        &self,
+        chain_id: String,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaQuorumWitnessPackage>, GatewayError> {
+        if chain_id.trim().is_empty() {
+            return Err(GatewayError::InvalidRequest(
+                "chain_id é obrigatório".to_string(),
+            ));
+        }
+        let maybe_entry = self
+            .journal
+            .get_slh_dsa_contingency_entry(chain_id, rotation_epoch)
+            .await
+            .map_err(map_journal_error)?;
+        Ok(maybe_entry.map(entry_to_witness_package))
     }
 }
 

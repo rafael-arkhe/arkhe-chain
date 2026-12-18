@@ -8,8 +8,9 @@ use arkhe_openclaw::ProposalScope;
 use axum::http::StatusCode;
 use l4_governance_gateway::{
     build_router, GatewayError, GatewayKeyProvider, HttpGatewayState, IngestRsiRequest,
-    IngestRsiResponse, IsolatedGatewayKeystore, L4GatewayService, ReplayError,
-    WeightArtifactManifest,
+    IngestRsiResponse, IngestSlhDsaContingencyRequest, IngestSlhDsaContingencyResponse,
+    IsolatedGatewayKeystore, L4GatewayService, ReplayError, SlhDsaQuorumWitnessPackage,
+    WeightArtifactManifest, PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID, SLH_DSA_STARK_AIR_DOMAIN,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1175,6 +1176,231 @@ async fn test_http_ingest_rejects_unsigned_manifest_scope_downgrade() {
     );
     let parsed: IngestRsiResponse = serde_json::from_str(&ok_body).unwrap();
     assert_eq!(parsed.certified_scope, ProposalScope::ProtectedWeights);
+
+    server_task.abort();
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[test]
+fn test_gateway_verifies_and_persists_slh_dsa_contingency_envelope() {
+    let store_path = temp_store_path("slh_dsa_contingency_wal");
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+
+    let seed = [0x42u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
+    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
+        .expect("derivação determinística SLH-DSA-SHA2-128s");
+    let payload = b"arkhe-l4-slh-dsa-emergency-rotation-epoch-2";
+    let ctx_bytes = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let ctx_str = std::str::from_utf8(ctx_bytes).unwrap().to_string();
+    let sig = kp
+        .sign_deterministic_with_context(payload, ctx_bytes)
+        .expect("assinatura FIPS 205 SLH-DSA-SHA2-128s");
+    let commitment = hash_blake3(b"arkhe-slh-dsa-quorum-root-epoch-2");
+
+    let valid_req = IngestSlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 2,
+        payload_hex: hex::encode(payload),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig.sig_bytes),
+        fips205_context: ctx_str.clone(),
+        quorum_root_commitment_hex: commitment.to_hex(),
+        recorded_at: Some(1_770_000_500),
+    };
+
+    let recorded_hash = {
+        let gw = L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-dsa-1"),
+            policy.clone(),
+            &store_path,
+        )
+        .unwrap();
+
+        // 1. Contexto FIPS 205 vazio deve ser rejeitado fail-closed antes da persistência.
+        let mut empty_ctx_req = valid_req.clone();
+        empty_ctx_req.fips205_context = "   ".to_string();
+        assert!(matches!(
+            gw.verify_and_record_slh_dsa_contingency(empty_ctx_req),
+            Err(GatewayError::InvalidRequest(_))
+        ));
+
+        // 2. Assinatura SLH-DSA-SHA2-128s adulterada deve falhar na verificação FIPS 205.
+        let mut tampered_sig = sig.sig_bytes.clone();
+        tampered_sig[0] ^= 0xff;
+        let mut bad_sig_req = valid_req.clone();
+        bad_sig_req.signature_hex = hex::encode(&tampered_sig);
+        assert!(matches!(
+            gw.verify_and_record_slh_dsa_contingency(bad_sig_req),
+            Err(GatewayError::Replay(ReplayError::InvalidSlhDsaEnvelope(_)))
+        ));
+
+        // 3. Envelope válido é verificado via FIPS 205 e persistido atomicamente no WAL.
+        let resp = gw
+            .verify_and_record_slh_dsa_contingency(valid_req.clone())
+            .expect("envelope SLH-DSA-SHA2-128s válido deve ser verificado e persistido");
+        assert!(resp.persisted_in_wal);
+        assert_eq!(resp.proof_scheme_id, PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID);
+        assert_eq!(resp.entry.chain_id, "arkhe-mainnet");
+        assert_eq!(resp.entry.rotation_epoch, 2);
+        assert_eq!(resp.entry.quorum_root_commitment, commitment.to_hex());
+        assert_eq!(
+            resp.entry.signer_pubkey_hex,
+            hex::encode(&kp.public.key_bytes)
+        );
+        resp.entry.envelope_hash
+    };
+
+    // 4. Reinício do gateway usando o mesmo SQLite WAL mantém o envelope e bloqueia replay.
+    let gw_restarted = L4GatewayService::new(
+        IsolatedGatewayKeystore::generate("gw-slh-dsa-1"),
+        policy,
+        &store_path,
+    )
+    .unwrap();
+    let replay_err = gw_restarted.verify_and_record_slh_dsa_contingency(valid_req);
+    assert!(matches!(
+        replay_err,
+        Err(GatewayError::Replay(
+            ReplayError::DuplicateSlhDsaRotationEpoch { .. }
+                | ReplayError::DuplicateEnvelopeHash(_)
+        ))
+    ));
+    let persisted = gw_restarted
+        .export_slh_dsa_quorum_witness("arkhe-mainnet", 2)
+        .unwrap()
+        .expect("envelope persistido no WAL deve sobreviver ao reinício");
+    assert_eq!(persisted.envelope_hash, recorded_hash);
+
+    let _ = std::fs::remove_file(&store_path);
+}
+
+#[tokio::test]
+async fn test_gateway_exports_slh_dsa_quorum_witness_for_prover() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    let store_path = temp_store_path("slh_dsa_witness_http");
+    let policy =
+        RsiVerificationPolicy::with_training_defaults(vec![TRUSTED_PUBKEY_HEX.to_string()]);
+    let service = Arc::new(
+        L4GatewayService::new(
+            IsolatedGatewayKeystore::generate("gw-slh-dsa-http"),
+            policy,
+            &store_path,
+        )
+        .unwrap(),
+    );
+    let token = "slh-dsa-prover-token";
+    let app = build_router(HttpGatewayState::new(service, token.to_string()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    async fn send_get(addr: std::net::SocketAddr, path: &str, auth: Option<&str>) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let auth_hdr = auth
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let status: u16 = raw
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    // Sem autenticação -> 401; época inexistente -> 404.
+    let (unauth_status, _) =
+        send_get(addr, "/v1/governance/slh-dsa/witness/arkhe-mainnet/3", None).await;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED.as_u16());
+    let (missing_status, _) = send_get(
+        addr,
+        "/v1/governance/slh-dsa/witness/arkhe-mainnet/3",
+        Some(token),
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::NOT_FOUND.as_u16());
+
+    // Envia envelope FIPS 205 SLH-DSA-SHA2-128s válido via HTTP POST.
+    let seed = [0x77u8; arkhe_crypto::SLH_DSA_128S_SEED_LEN];
+    let kp = arkhe_crypto::SlhDsa128sKeyPair::from_seed(&seed)
+        .expect("derivação determinística SLH-DSA-SHA2-128s");
+    let payload = b"arkhe-l4-slh-dsa-emergency-rotation-epoch-3";
+    let ctx_bytes = arkhe_crypto::FIPS205_CTX_L4_CONTINGENCY_V1;
+    let sig = kp
+        .sign_deterministic_with_context(payload, ctx_bytes)
+        .expect("assinatura FIPS 205 SLH-DSA-SHA2-128s");
+    let commitment = hash_blake3(b"arkhe-slh-dsa-quorum-root-epoch-3");
+
+    let req_body = serde_json::to_string(&IngestSlhDsaContingencyRequest {
+        chain_id: "arkhe-mainnet".to_string(),
+        rotation_epoch: 3,
+        payload_hex: hex::encode(payload),
+        public_key_hex: hex::encode(&kp.public.key_bytes),
+        signature_hex: hex::encode(&sig.sig_bytes),
+        fips205_context: std::str::from_utf8(ctx_bytes).unwrap().to_string(),
+        quorum_root_commitment_hex: commitment.to_hex(),
+        recorded_at: Some(1_770_000_900),
+    })
+    .unwrap();
+
+    let (post_status, post_resp_body) = send_raw_http_post(
+        addr,
+        "/v1/governance/slh-dsa/contingency",
+        Some(token),
+        &req_body,
+    )
+    .await;
+    assert_eq!(
+        post_status,
+        StatusCode::OK.as_u16(),
+        "POST de envelope SLH-DSA válido deve retornar 200: {post_resp_body}"
+    );
+    let ingest_resp: IngestSlhDsaContingencyResponse =
+        serde_json::from_str(&post_resp_body).unwrap();
+    assert!(ingest_resp.persisted_in_wal);
+
+    // Exporta o pacote de testemunho pronto para o provador PQ-STARK via HTTP GET.
+    let (get_status, get_body) = send_get(
+        addr,
+        "/v1/governance/slh-dsa/witness/arkhe-mainnet/3",
+        Some(token),
+    )
+    .await;
+    assert_eq!(
+        get_status,
+        StatusCode::OK.as_u16(),
+        "GET de testemunho SLH-DSA deve retornar 200: {get_body}"
+    );
+    let witness: SlhDsaQuorumWitnessPackage = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(witness.chain_id, "arkhe-mainnet");
+    assert_eq!(witness.rotation_epoch, 3);
+    assert_eq!(witness.envelope_hash, ingest_resp.entry.envelope_hash);
+    assert_eq!(witness.quorum_root_commitment, commitment.to_hex());
+    assert_eq!(witness.signer_pubkey_hex, hex::encode(&kp.public.key_bytes));
+    assert_eq!(
+        witness.proof_scheme_id,
+        PROOF_SCHEME_PQ_STARK_SLH_DSA_128S_ID
+    );
+    assert_eq!(witness.air_domain, SLH_DSA_STARK_AIR_DOMAIN);
+    assert!(witness.ready_for_stark_prover);
 
     server_task.abort();
     let _ = std::fs::remove_file(&store_path);

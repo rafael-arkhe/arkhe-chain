@@ -1,4 +1,6 @@
-use arkhe_governance_journal::{GovernanceReplayJournal, ReplayJournalError};
+use arkhe_governance_journal::{
+    GovernanceReplayJournal, ReplayJournalError, SlhDsaContingencyEntry,
+};
 use std::path::Path;
 use thiserror::Error;
 
@@ -23,6 +25,15 @@ pub enum ReplayError {
         created_at: u64,
         watermark: u64,
     },
+    #[error(
+        "ataque de repetição detectado: época de rotação SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}"
+    )]
+    DuplicateSlhDsaRotationEpoch {
+        chain_id: String,
+        rotation_epoch: u64,
+    },
+    #[error("envelope de contingência SLH-DSA-SHA2-128s inválido: {0}")]
+    InvalidSlhDsaEnvelope(String),
     #[error("falha de persistência do cache de repetição: {0}")]
     Persistence(String),
 }
@@ -54,15 +65,14 @@ impl From<ReplayJournalError> for ReplayError {
             ReplayJournalError::DuplicateSlhDsaRotationEpoch {
                 chain_id,
                 rotation_epoch,
-            } => Self::Persistence(format!(
-                "época de rotação SLH-DSA já consumida para chain_id='{chain_id}', rotation_epoch={rotation_epoch}"
-            )),
+            } => Self::DuplicateSlhDsaRotationEpoch {
+                chain_id,
+                rotation_epoch,
+            },
             ReplayJournalError::DuplicateConstitutionalEvidence(digest) => Self::Persistence(
                 format!("INV-ARKHE-07 violado: replay de evidência constitucional ({digest})"),
             ),
-            ReplayJournalError::InvalidSlhDsaEnvelope(msg) => {
-                Self::Persistence(format!("envelope SLH-DSA inválido: {msg}"))
-            }
+            ReplayJournalError::InvalidSlhDsaEnvelope(msg) => Self::InvalidSlhDsaEnvelope(msg),
             ReplayJournalError::InvalidInput(field) => {
                 Self::Persistence(format!("campo obrigatório inválido: {field}"))
             }
@@ -186,5 +196,51 @@ impl PersistentReplayStore {
             issuer,
         )?;
         Ok(())
+    }
+
+    /// Verifica assinatura FIPS 205 `SLH-DSA-SHA2-128s` e persiste atomicamente o envelope
+    /// de contingência no diário SQLite WAL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_record_slh_dsa_contingency_envelope(
+        &mut self,
+        chain_id: &str,
+        rotation_epoch: u64,
+        payload: &[u8],
+        public_key: &[u8],
+        signature: &[u8],
+        fips205_context: &[u8],
+        quorum_root_commitment: [u8; 32],
+        recorded_at: u64,
+    ) -> Result<SlhDsaContingencyEntry, ReplayError> {
+        let entry = self
+            .journal
+            .verify_and_record_slh_dsa_contingency_envelope(
+                chain_id,
+                rotation_epoch,
+                payload,
+                public_key,
+                signature,
+                fips205_context,
+                quorum_root_commitment,
+                recorded_at,
+            )?;
+        Ok(entry)
+    }
+
+    /// Recupera o envelope de contingência SLH-DSA persistido para `(chain_id, rotation_epoch)`.
+    pub fn get_slh_dsa_contingency_entry(
+        &self,
+        chain_id: &str,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaContingencyEntry>, ReplayError> {
+        let entry = self
+            .journal
+            .get_slh_dsa_contingency_entry(chain_id, rotation_epoch)?;
+        Ok(entry)
+    }
+
+    /// Retorna o número de envelopes de contingência SLH-DSA persistidos no diário WAL.
+    pub fn slh_dsa_contingency_count(&self) -> usize {
+        self.journal.slh_dsa_contingency_count().unwrap_or(0)
     }
 }

@@ -1,4 +1,5 @@
 use crate::replay_store::{PersistentReplayStore, ReplayError};
+use arkhe_governance_journal::SlhDsaContingencyEntry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -57,6 +58,20 @@ pub struct RecordGatewayEventRequest {
     pub recorded_at: u64,
 }
 
+/// Parâmetros de um comando de verificação FIPS 205 e registro atômico de envelope de
+/// contingência `SLH-DSA-SHA2-128s` no diário SQLite WAL.
+#[derive(Debug, Clone)]
+pub struct RecordSlhDsaContingencyRequest {
+    pub chain_id: String,
+    pub rotation_epoch: u64,
+    pub payload: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub fips205_context: Vec<u8>,
+    pub quorum_root_commitment: [u8; 32],
+    pub recorded_at: u64,
+}
+
 /// Comandos aceitos pelo ator escritor único [`ReplayJournalActor`].
 pub enum ReplayJournalCommand {
     /// Verifica invariantes de repetição e persiste o evento atomicamente no SQLite WAL,
@@ -64,6 +79,18 @@ pub enum ReplayJournalCommand {
     RecordGatewayEvent {
         request: RecordGatewayEventRequest,
         reply: ReplySender<Result<usize, ReplayError>>,
+    },
+    /// Verifica assinatura FIPS 205 `SLH-DSA-SHA2-128s` e persiste o envelope no SQLite WAL.
+    VerifyAndRecordSlhDsaContingency {
+        request: RecordSlhDsaContingencyRequest,
+        reply: ReplySender<Result<SlhDsaContingencyEntry, ReplayError>>,
+    },
+    /// Consulta um envelope de contingência `SLH-DSA-SHA2-128s` persistido para exportação
+    /// ao serviço provador STARK.
+    GetSlhDsaContingencyEntry {
+        chain_id: String,
+        rotation_epoch: u64,
+        reply: ReplySender<Result<Option<SlhDsaContingencyEntry>, ReplayError>>,
     },
     /// Executa uma verificação de integridade (`health_check`) no SQLite WAL.
     HealthCheck {
@@ -137,6 +164,39 @@ impl ReplayJournalActor {
                             self.healthy.store(false, Ordering::Release);
                         }
                         Err(_) => {}
+                    }
+                    reply.send(result);
+                }
+                ReplayJournalCommand::VerifyAndRecordSlhDsaContingency { request, reply } => {
+                    let result = self.store.verify_and_record_slh_dsa_contingency_envelope(
+                        &request.chain_id,
+                        request.rotation_epoch,
+                        &request.payload,
+                        &request.public_key,
+                        &request.signature,
+                        &request.fips205_context,
+                        request.quorum_root_commitment,
+                        request.recorded_at,
+                    );
+                    match &result {
+                        Ok(_) => self.healthy.store(true, Ordering::Release),
+                        Err(ReplayError::Persistence(_)) => {
+                            self.healthy.store(false, Ordering::Release);
+                        }
+                        Err(_) => {}
+                    }
+                    reply.send(result);
+                }
+                ReplayJournalCommand::GetSlhDsaContingencyEntry {
+                    chain_id,
+                    rotation_epoch,
+                    reply,
+                } => {
+                    let result = self
+                        .store
+                        .get_slh_dsa_contingency_entry(&chain_id, rotation_epoch);
+                    if matches!(&result, Err(ReplayError::Persistence(_))) {
+                        self.healthy.store(false, Ordering::Release);
                     }
                     reply.send(result);
                 }
@@ -243,6 +303,98 @@ impl ReplayJournalHandle {
 
         match reply_rx.recv() {
             Ok(Ok(count)) => Ok(count),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Verifica e persiste um envelope de contingência `SLH-DSA-SHA2-128s` de forma assíncrona.
+    pub async fn verify_and_record_slh_dsa_contingency(
+        &self,
+        request: RecordSlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyEntry, JournalActorError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(JournalActorError::ActorUnavailable)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingency {
+            request,
+            reply: ReplySender::Async(reply_tx),
+        };
+        tx.send_timeout(cmd, self.backpressure_timeout)
+            .await
+            .map_err(map_send_timeout_err)?;
+
+        match reply_rx.await {
+            Ok(Ok(entry)) => Ok(entry),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Variante síncrona de [`Self::verify_and_record_slh_dsa_contingency`].
+    pub fn verify_and_record_slh_dsa_contingency_blocking(
+        &self,
+        request: RecordSlhDsaContingencyRequest,
+    ) -> Result<SlhDsaContingencyEntry, JournalActorError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let cmd = ReplayJournalCommand::VerifyAndRecordSlhDsaContingency {
+            request,
+            reply: ReplySender::Sync(reply_tx),
+        };
+        self.send_with_deadline_blocking(cmd)?;
+
+        match reply_rx.recv() {
+            Ok(Ok(entry)) => Ok(entry),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Consulta um envelope de contingência `SLH-DSA-SHA2-128s` persistido de forma assíncrona.
+    pub async fn get_slh_dsa_contingency_entry(
+        &self,
+        chain_id: String,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaContingencyEntry>, JournalActorError> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(JournalActorError::ActorUnavailable)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = ReplayJournalCommand::GetSlhDsaContingencyEntry {
+            chain_id,
+            rotation_epoch,
+            reply: ReplySender::Async(reply_tx),
+        };
+        tx.send_timeout(cmd, self.backpressure_timeout)
+            .await
+            .map_err(map_send_timeout_err)?;
+
+        match reply_rx.await {
+            Ok(Ok(entry)) => Ok(entry),
+            Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
+            Err(_) => Err(JournalActorError::ActorUnavailable),
+        }
+    }
+
+    /// Variante síncrona de [`Self::get_slh_dsa_contingency_entry`].
+    pub fn get_slh_dsa_contingency_entry_blocking(
+        &self,
+        chain_id: String,
+        rotation_epoch: u64,
+    ) -> Result<Option<SlhDsaContingencyEntry>, JournalActorError> {
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        let cmd = ReplayJournalCommand::GetSlhDsaContingencyEntry {
+            chain_id,
+            rotation_epoch,
+            reply: ReplySender::Sync(reply_tx),
+        };
+        self.send_with_deadline_blocking(cmd)?;
+
+        match reply_rx.recv() {
+            Ok(Ok(entry)) => Ok(entry),
             Ok(Err(replay_err)) => Err(JournalActorError::Replay(replay_err)),
             Err(_) => Err(JournalActorError::ActorUnavailable),
         }

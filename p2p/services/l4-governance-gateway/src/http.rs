@@ -1,8 +1,12 @@
 use crate::keystore::GatewayKeyProvider;
-use crate::service::{GatewayError, IngestRsiRequest, IngestRsiResponse, L4GatewayService};
+use crate::replay_store::ReplayError;
+use crate::service::{
+    GatewayError, IngestRsiRequest, IngestRsiResponse, IngestSlhDsaContingencyRequest,
+    IngestSlhDsaContingencyResponse, L4GatewayService, SlhDsaQuorumWitnessPackage,
+};
 use arkhe_ann_spec::RsiEvidenceError;
 use arkhe_crypto::GatewayTrustRoot;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -158,6 +162,14 @@ pub fn build_router<K: GatewayKeyProvider + 'static>(state: HttpGatewayState<K>)
         .route("/v1/trust-root", get(trust_root_handler::<K>))
         .route("/v2/rsi/ingest", post(ingest_handler::<K>))
         .route("/v3/rsi/ingest", post(ingest_handler::<K>))
+        .route(
+            "/v1/governance/slh-dsa/contingency",
+            post(ingest_slh_dsa_contingency_handler::<K>),
+        )
+        .route(
+            "/v1/governance/slh-dsa/witness/{chain_id}/{rotation_epoch}",
+            get(export_slh_dsa_witness_handler::<K>),
+        )
         .layer(middleware::from_fn(http_trace_middleware))
         .with_state(state);
     arkhe_observability::instrument_router(app, "l4-governance-gateway")
@@ -309,6 +321,89 @@ async fn ingest_handler<K: GatewayKeyProvider + 'static>(
                 | GatewayError::LockPoisoned
                 | GatewayError::JournalUnavailable(_)
                 | GatewayError::TaskJoin(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err((
+                status,
+                Json(ErrorResponse {
+                    error: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+async fn ingest_slh_dsa_contingency_handler<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+    headers: HeaderMap,
+    Json(payload): Json<IngestSlhDsaContingencyRequest>,
+) -> Result<Json<IngestSlhDsaContingencyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    if !verify_bearer_token(&headers, &state.bearer_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "token de autenticação ausente ou inválido".to_string(),
+            }),
+        ));
+    }
+
+    match state
+        .service
+        .verify_and_record_slh_dsa_contingency_async(payload)
+        .await
+    {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => {
+            let status = match &err {
+                GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                GatewayError::Replay(ReplayError::InvalidSlhDsaEnvelope(_)) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                GatewayError::Replay(_) => StatusCode::CONFLICT,
+                GatewayError::JournalOverloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            Err((
+                status,
+                Json(ErrorResponse {
+                    error: err.to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+async fn export_slh_dsa_witness_handler<K: GatewayKeyProvider + 'static>(
+    State(state): State<HttpGatewayState<K>>,
+    headers: HeaderMap,
+    Path((chain_id, rotation_epoch)): Path<(String, u64)>,
+) -> Result<Json<SlhDsaQuorumWitnessPackage>, (StatusCode, Json<ErrorResponse>)> {
+    if !verify_bearer_token(&headers, &state.bearer_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "token de autenticação ausente ou inválido".to_string(),
+            }),
+        ));
+    }
+
+    match state
+        .service
+        .export_slh_dsa_quorum_witness_async(chain_id, rotation_epoch)
+        .await
+    {
+        Ok(Some(witness)) => Ok(Json(witness)),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse {
+                error: "testemunho de contingência SLH-DSA não encontrado para a época informada"
+                    .to_string(),
+            }),
+        )),
+        Err(err) => {
+            let status = match &err {
+                GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                GatewayError::JournalOverloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             Err((
                 status,
