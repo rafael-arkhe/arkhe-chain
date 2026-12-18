@@ -9,6 +9,7 @@ import {ISafetyPlane} from "@agievm/ISafetyPlane.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 
 /// @notice Mock de ModelRegistry que reverte para validar modo fail-closed (REJECTED_INDETERMINATE).
 contract RevertingModelRegistryStage0 {
@@ -212,6 +213,7 @@ contract AgiN1Stage0Test is Test {
             MIN_EVIDENCE_REFS
         );
         safetyPlane.setAuthorizedGate(address(gate));
+        gate.setSeamS7(new SeamS7Stub());
         gate.setWriteActionAllowed(ACTION_WRITE_ALLOWED, true);
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
     }
@@ -520,5 +522,84 @@ contract AgiN1Stage0Test is Test {
         assertFalse(decision.approved);
         assertEq(decision.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         assertEq(bytes(decision.receipt.modelVersion).length, 0);
+    }
+
+    function test_stage0_enforces_action_budget_and_rejects_rate_limit() public {
+        uint64 windowDuration = 120;
+        safetyPlane.setWindowConfig(windowDuration, 10);
+        safetyPlane.setModelWindowBudget(modelId, 2);
+        uint256 startTs = vm.getBlockTimestamp();
+        uint256 windowId = startTs / windowDuration;
+        AgiN1GateFacade.ComplianceContext memory ctx = _defaultCompliance();
+
+        // Rejeições em G1, G3 e G4 não consomem o orçamento do modelo.
+        AgiN1GateFacade.Proposal memory pBadSig = _validProposal(keccak256("stage0-budget-g1"));
+        bytes memory badSig = _signProposal(gate, SIGNER_PK, pBadSig, ctx);
+        badSig[0] = bytes1(uint8(badSig[0]) ^ 0xFF);
+        AgiN1GateFacade.FacadeDecision memory dBadSig = gate.evaluateProposalWithCompliance(pBadSig, ctx, badSig);
+        assertFalse(dBadSig.approved);
+        assertEq(dBadSig.reasonCode, ReasonCodes.REJECTED_INVALID_SIGNATURE);
+
+        AgiN1GateFacade.Proposal memory pHighRisk = _validProposal(keccak256("stage0-budget-g3"));
+        pHighRisk.riskScore = POLICY_MAX_RISK + 1;
+        AgiN1GateFacade.FacadeDecision memory dHighRisk =
+            gate.evaluateProposalWithCompliance(pHighRisk, ctx, _signProposal(gate, SIGNER_PK, pHighRisk, ctx));
+        assertFalse(dHighRisk.approved);
+        assertEq(dHighRisk.reasonCode, ReasonCodes.REJECTED_POLICY_VIOLATION);
+
+        AgiN1GateFacade.Proposal memory pNoEv = _validProposal(keccak256("stage0-budget-g4"));
+        pNoEv.evidenceRefs = new bytes32[](0);
+        AgiN1GateFacade.FacadeDecision memory dNoEv =
+            gate.evaluateProposalWithCompliance(pNoEv, ctx, _signProposal(gate, SIGNER_PK, pNoEv, ctx));
+        assertFalse(dNoEv.approved);
+        assertEq(dNoEv.reasonCode, ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE);
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 0);
+
+        // Duas propostas válidas consomem integralmente a cota configurada para o modelo.
+        AgiN1GateFacade.Proposal memory p1 = _validProposal(keccak256("stage0-budget-ok-1"));
+        AgiN1GateFacade.FacadeDecision memory d1 =
+            gate.evaluateProposalWithCompliance(p1, ctx, _signProposal(gate, SIGNER_PK, p1, ctx));
+        assertTrue(d1.approved);
+        assertEq(d1.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(gate.isReceiptSealed(d1.receipt.receiptHash));
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 1);
+
+        AgiN1GateFacade.Proposal memory p2 = _validProposal(keccak256("stage0-budget-ok-2"));
+        AgiN1GateFacade.FacadeDecision memory d2 =
+            gate.evaluateProposalWithCompliance(p2, ctx, _signProposal(gate, SIGNER_PK, p2, ctx));
+        assertTrue(d2.approved);
+        assertEq(d2.reasonCode, ReasonCodes.APPROVED);
+        assertTrue(gate.isReceiptSealed(d2.receipt.receiptHash));
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // Terceira proposta na mesma janela é bloqueada com REJECTED_RATE_LIMIT e sem selar recibo.
+        AgiN1GateFacade.Proposal memory p3 = _validProposal(keccak256("stage0-budget-limit-3"));
+        AgiN1GateFacade.FacadeDecision memory d3 =
+            gate.evaluateProposalWithCompliance(p3, ctx, _signProposal(gate, SIGNER_PK, p3, ctx));
+        assertFalse(d3.approved);
+        assertEq(d3.reasonCode, ReasonCodes.REJECTED_RATE_LIMIT);
+        assertFalse(d3.receipt.safetyApproved);
+        assertFalse(gate.isReceiptSealed(d3.receipt.receiptHash));
+        assertEq(safetyPlane.windowActionCount(modelId, windowId), 2);
+
+        // Avanço para a janela seguinte volta a aprovar normalmente.
+        vm.warp(startTs + windowDuration);
+        uint256 nextWindowId = vm.getBlockTimestamp() / windowDuration;
+        AgiN1GateFacade.Proposal memory p4 = _validProposal(keccak256("stage0-budget-next-window"));
+        AgiN1GateFacade.FacadeDecision memory d4 =
+            gate.evaluateProposalWithCompliance(p4, ctx, _signProposal(gate, SIGNER_PK, p4, ctx));
+        assertTrue(d4.approved);
+        assertEq(d4.reasonCode, ReasonCodes.APPROVED);
+        assertEq(safetyPlane.windowActionCount(modelId, nextWindowId), 1);
+
+        // Desalinhamento de authorizedGate no SafetyPlane falha de forma fechada com REJECTED_INDETERMINATE.
+        safetyPlane.setAuthorizedGate(address(0xCAFE));
+        AgiN1GateFacade.Proposal memory p5 = _validProposal(keccak256("stage0-budget-unauth"));
+        AgiN1GateFacade.FacadeDecision memory d5 =
+            gate.evaluateProposalWithCompliance(p5, ctx, _signProposal(gate, SIGNER_PK, p5, ctx));
+        assertFalse(d5.approved);
+        assertEq(d5.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertFalse(gate.isReceiptSealed(d5.receipt.receiptHash));
+        assertEq(safetyPlane.windowActionCount(modelId, nextWindowId), 1);
     }
 }

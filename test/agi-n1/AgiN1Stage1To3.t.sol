@@ -9,6 +9,7 @@ import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
 import {SafetyPlane} from "@agievm/SafetyPlane.sol";
 import {WormGraphReceiptAnchor} from "@agievm/WormGraphReceiptAnchor.sol";
+import {SeamS7Stub} from "@agievm-test/mocks/SafetyPlaneStub.sol";
 import {HumanDecisionInput, HumanDecisionType, N1EpisodeRecord} from "@agi-n1/AgiN1Types.sol";
 import {N1EpisodeAnchor} from "@agi-n1/N1EpisodeAnchor.sol";
 
@@ -98,6 +99,7 @@ contract AgiN1Stage1To3Test is Test {
 
         stage3Gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(stage3Gate));
+        stage3Gate.setSeamS7(new SeamS7Stub());
         stage3Gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(agentSigner), true);
     }
 
