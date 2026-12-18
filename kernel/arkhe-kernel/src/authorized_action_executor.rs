@@ -1800,11 +1800,131 @@ pub fn nonce_journal_lock_path_for_db(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.lock", db_path.display()))
 }
 
+fn ensure_aae_consumed_nonces_status_column(conn: &Connection) -> Result<(), String> {
+    let has_status_col: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(aae_consumed_nonces)")
+            .map_err(|e| format!("falha ao inspecionar colunas de aae_consumed_nonces: {e}"))?;
+        let cols = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("falha ao ler colunas de aae_consumed_nonces: {e}"))?;
+        let mut found = false;
+        for col in cols {
+            if col.map_err(|e| e.to_string())? == "status" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_status_col {
+        conn.execute(
+            "ALTER TABLE aae_consumed_nonces ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED'",
+            [],
+        )
+        .map_err(|e| format!("falha ao migrar coluna status em aae_consumed_nonces: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Migra de forma idempotente e fail-closed qualquer arquivo `.mmap-journal` legado
+/// verificado por CRC32C para `aae_consumed_nonces` antes de aposentar o arquivo binário.
+fn migrate_legacy_mmap_journal(conn: &mut Connection, db_path: &Path) -> Result<usize, String> {
+    let legacy_path = journal_path_for_db(db_path);
+    if !legacy_path.exists() {
+        return Ok(0);
+    }
+
+    let entries = {
+        let file = File::open(&legacy_path).map_err(|e| {
+            format!(
+                "falha ao abrir journal legado .mmap-journal em {}: {e}",
+                legacy_path.display()
+            )
+        })?;
+        let meta_len = file
+            .metadata()
+            .map_err(|e| format!("falha ao inspecionar metadados do journal legado: {e}"))?
+            .len();
+        if meta_len < JOURNAL_HEADER_BYTES as u64 {
+            return Err("journal mmap legado truncado abaixo do tamanho do cabeçalho".into());
+        }
+        let mut header_buf = [0u8; JOURNAL_HEADER_BYTES];
+        read_exact_at(&file, &mut header_buf, 0)
+            .map_err(|e| format!("falha ao ler cabeçalho do journal mmap legado: {e}"))?;
+        let cap = decode_journal_header(&header_buf)?;
+        let expected_min = (JOURNAL_HEADER_BYTES as u64) + cap * (JOURNAL_ENTRY_BYTES as u64);
+        if meta_len < expected_min {
+            return Err(format!(
+                "journal mmap legado truncado: tamanho {meta_len} menor que o esperado {expected_min}"
+            ));
+        }
+
+        let mut map = HashMap::new();
+        let mut seq = 0u64;
+        let mut slot_buf = [0u8; JOURNAL_ENTRY_BYTES];
+        while seq < cap {
+            let offset = (JOURNAL_HEADER_BYTES as u64) + seq * (JOURNAL_ENTRY_BYTES as u64);
+            read_exact_at(&file, &mut slot_buf, offset)
+                .map_err(|e| format!("falha ao ler entrada {seq} do journal mmap legado: {e}"))?;
+            if slot_buf.iter().all(|&b| b == 0) {
+                break;
+            }
+            let decoded = decode_journal_entry(seq, &slot_buf)?;
+            map.insert(decoded.nonce.0, decoded);
+            seq += 1;
+        }
+        map
+    };
+
+    let migrated = entries.len();
+    if migrated > 0 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("falha ao iniciar transação de migração .mmap-journal: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(nonce) DO UPDATE SET status = CASE
+                         WHEN aae_consumed_nonces.status = 'COMPLETED' OR excluded.status = 'COMPLETED' THEN 'COMPLETED'
+                         ELSE 'UNCERTAIN'
+                     END",
+                )
+                .map_err(|e| format!("falha ao preparar migração .mmap-journal: {e}"))?;
+            for rec in entries.values() {
+                stmt.execute(params![
+                    &rec.nonce.0[..],
+                    &rec.proposal_hash.0[..],
+                    &rec.state_hash.0[..],
+                    &rec.context_id.0[..],
+                    rec.consumed_at_ns,
+                    rec.state.as_str(),
+                ])
+                .map_err(|e| {
+                    format!("falha ao importar entrada do .mmap-journal no SQLite: {e}")
+                })?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("falha ao confirmar migração .mmap-journal no SQLite: {e}"))?;
+    }
+
+    std::fs::remove_file(&legacy_path).map_err(|e| {
+        format!(
+            "falha ao aposentar arquivo legado .mmap-journal em {}: {e}",
+            legacy_path.display()
+        )
+    })?;
+    Ok(migrated)
+}
+
 /// Journal durável de nonces respaldado por SQLite WAL (`PRAGMA synchronous = FULL` e
 /// transações `BEGIN IMMEDIATE`) com proteção de escritor único via lock exclusivo do SO.
 pub struct SqliteNonceJournal {
     db_path: PathBuf,
-    _lock_file: Option<File>,
+    _lock_file: File,
     conn: Mutex<Option<Connection>>,
     healthy: AtomicBool,
 }
@@ -1812,8 +1932,73 @@ pub struct SqliteNonceJournal {
 impl SqliteNonceJournal {
     /// Abre ou inicializa o journal SQLite WAL em `db_path`, adquirindo lock exclusivo
     /// em `<db_path>.lock` e migrando eventual `.mmap-journal` legado antes de removê-lo.
-    pub fn open(_db_path: impl Into<PathBuf>) -> Result<Self, String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+    pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, String> {
+        let db_path = db_path.into();
+        if db_path.as_os_str().is_empty() {
+            return Err("caminho do journal SQLite WAL vazio".into());
+        }
+
+        let lock_path = nonce_journal_lock_path_for_db(&db_path);
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "falha ao abrir arquivo de lock exclusivo do journal em {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+        lock_file.try_lock().map_err(|e| {
+            format!(
+                "falha ao adquirir lock exclusivo do journal de nonces em {} (daemon duplicado ativo): {e}",
+                lock_path.display()
+            )
+        })?;
+
+        let mut conn = Connection::open(&db_path).map_err(|e| {
+            format!(
+                "falha ao abrir journal SQLite WAL em {}: {e}",
+                db_path.display()
+            )
+        })?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("falha ao configurar busy_timeout do journal SQLite WAL: {e}"))?;
+
+        let integrity: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(|e| format!("falha de integridade ao abrir journal SQLite WAL: {e}"))?;
+        if integrity != "ok" {
+            return Err(format!("journal SQLite WAL corrompido: {integrity}"));
+        }
+
+        conn.execute_batch(
+            "PRAGMA locking_mode = NORMAL;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA wal_autocheckpoint = 10000;
+             CREATE TABLE IF NOT EXISTS aae_consumed_nonces(
+                 nonce BLOB PRIMARY KEY NOT NULL,
+                 proposal_hash BLOB NOT NULL,
+                 state_hash BLOB NOT NULL,
+                 context_id BLOB NOT NULL,
+                 consumed_at_ns INTEGER NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'UNCERTAIN'
+             );",
+        )
+        .map_err(|e| format!("falha ao inicializar schema do journal SQLite WAL: {e}"))?;
+        ensure_aae_consumed_nonces_status_column(&conn)?;
+        migrate_legacy_mmap_journal(&mut conn, &db_path)?;
+
+        Ok(Self {
+            db_path,
+            _lock_file: lock_file,
+            conn: Mutex::new(Some(conn)),
+            healthy: AtomicBool::new(true),
+        })
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1829,30 +2014,223 @@ impl DurableNonceJournal for SqliteNonceJournal {
                 "journal SQLite WAL indisponível ou corrompido".into(),
             ));
         }
-        Err((
-            BlockedCode::BlockedDependencyUnavailable,
-            "SqliteNonceJournal ainda não implementado".into(),
-        ))
+        let guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            (
+                BlockedCode::BlockedDependencyUnavailable,
+                "lock do journal SQLite WAL envenenado".into(),
+            )
+        })?;
+        if guard.is_none() {
+            self.healthy.store(false, Ordering::Release);
+            return Err((
+                BlockedCode::BlockedDependencyUnavailable,
+                "handle do journal SQLite WAL desconectado".into(),
+            ));
+        }
+        Ok(())
     }
 
-    fn reserve_uncertain(&self, _entry: &DurableNonceEntry) -> Result<(), String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+    fn reserve_uncertain(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal SQLite WAL indisponível".into());
+        }
+        let mut guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal SQLite WAL envenenado".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.healthy.store(false, Ordering::Release);
+            return Err("handle do journal SQLite WAL desconectado".into());
+        };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha ao iniciar transação BEGIN IMMEDIATE de reserva UNCERTAIN: {e}")
+            })?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO aae_consumed_nonces(nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 'UNCERTAIN')",
+                )
+                .map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha ao preparar reserva UNCERTAIN no SQLite WAL: {e}")
+                })?;
+            stmt.execute(params![
+                &entry.nonce.0[..],
+                &entry.proposal_hash.0[..],
+                &entry.state_hash.0[..],
+                &entry.context_id.0[..],
+                entry.consumed_at_ns,
+            ])
+            .map_err(|e| {
+                let is_constraint = matches!(
+                    e,
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error {
+                            code: rusqlite::ErrorCode::ConstraintViolation,
+                            ..
+                        },
+                        _
+                    )
+                );
+                if !is_constraint {
+                    self.healthy.store(false, Ordering::Release);
+                }
+                format!("falha ao gravar reserva UNCERTAIN no SQLite WAL: {e}")
+            })?;
+        }
+        tx.commit().map_err(|e| {
+            self.healthy.store(false, Ordering::Release);
+            format!("falha ao confirmar reserva UNCERTAIN no SQLite WAL: {e}")
+        })?;
+        Ok(())
     }
 
-    fn mark_completed(&self, _entry: &DurableNonceEntry) -> Result<(), String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+    fn mark_completed(&self, entry: &DurableNonceEntry) -> Result<(), String> {
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal SQLite WAL indisponível".into());
+        }
+        let mut guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal SQLite WAL envenenado".to_owned()
+        })?;
+        let Some(conn) = guard.as_mut() else {
+            self.healthy.store(false, Ordering::Release);
+            return Err("handle do journal SQLite WAL desconectado".into());
+        };
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha ao iniciar transação BEGIN IMMEDIATE de conclusão COMPLETED: {e}")
+            })?;
+        let updated = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "UPDATE aae_consumed_nonces SET status = 'COMPLETED' WHERE nonce = ?1",
+                )
+                .map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    format!("falha ao preparar transição COMPLETED no SQLite WAL: {e}")
+                })?;
+            stmt.execute(params![&entry.nonce.0[..]]).map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha ao atualizar nonce para COMPLETED no SQLite WAL: {e}")
+            })?
+        };
+        if updated != 1 {
+            return Err("nonce não encontrado para transição UNCERTAIN -> COMPLETED".into());
+        }
+        tx.commit().map_err(|e| {
+            self.healthy.store(false, Ordering::Release);
+            format!("falha ao confirmar conclusão COMPLETED no SQLite WAL: {e}")
+        })?;
+        Ok(())
     }
 
     fn replay_entries(&self) -> Result<Vec<DurableNonceEntry>, String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal SQLite WAL indisponível".into());
+        }
+        let guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal SQLite WAL envenenado".to_owned()
+        })?;
+        let Some(conn) = guard.as_ref() else {
+            self.healthy.store(false, Ordering::Release);
+            return Err("handle do journal SQLite WAL desconectado".into());
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT nonce, proposal_hash, state_hash, context_id, consumed_at_ns, status
+                 FROM aae_consumed_nonces
+                 ORDER BY consumed_at_ns ASC",
+            )
+            .map_err(|e| format!("falha ao preparar replay do journal SQLite WAL: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|e| format!("falha ao ler entradas do journal SQLite WAL: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (n, p, s, c, ts, status) = row.map_err(|e| e.to_string())?;
+            let nonce: [u8; 32] = n
+                .try_into()
+                .map_err(|_| "nonce corrompido em aae_consumed_nonces".to_owned())?;
+            let proposal_hash: [u8; 32] = p
+                .try_into()
+                .map_err(|_| "proposal_hash corrompido em aae_consumed_nonces".to_owned())?;
+            let state_hash: [u8; 32] = s
+                .try_into()
+                .map_err(|_| "state_hash corrompido em aae_consumed_nonces".to_owned())?;
+            let context_id: [u8; 32] = c
+                .try_into()
+                .map_err(|_| "context_id corrompido em aae_consumed_nonces".to_owned())?;
+            let state = match status.as_str() {
+                "UNCERTAIN" => NonceRecordState::Uncertain,
+                "COMPLETED" => NonceRecordState::Completed,
+                other => {
+                    return Err(format!(
+                        "estado de nonce corrompido em aae_consumed_nonces: {other}"
+                    ));
+                }
+            };
+            out.push(DurableNonceEntry {
+                nonce: Digest32(nonce),
+                proposal_hash: Digest32(proposal_hash),
+                state_hash: Digest32(state_hash),
+                context_id: Digest32(context_id),
+                consumed_at_ns: ts,
+                state,
+            });
+        }
+        Ok(out)
     }
 
     fn list_uncertain(&self) -> Result<Vec<UncertainActionRecord>, String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal SQLite WAL indisponível".into());
+        }
+        let guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal SQLite WAL envenenado".to_owned()
+        })?;
+        let Some(conn) = guard.as_ref() else {
+            self.healthy.store(false, Ordering::Release);
+            return Err("handle do journal SQLite WAL desconectado".into());
+        };
+        query_uncertain_from_sqlite(conn)
     }
 
     fn sync_all(&self) -> Result<(), String> {
-        Err("SqliteNonceJournal ainda não implementado".into())
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err("journal SQLite WAL indisponível".into());
+        }
+        let guard = self.conn.lock().map_err(|_| {
+            self.healthy.store(false, Ordering::Release);
+            "lock do journal SQLite WAL envenenado".to_owned()
+        })?;
+        let Some(conn) = guard.as_ref() else {
+            self.healthy.store(false, Ordering::Release);
+            return Err("handle do journal SQLite WAL desconectado".into());
+        };
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| {
+                self.healthy.store(false, Ordering::Release);
+                format!("falha no checkpoint WAL do journal de nonces: {e}")
+            })
     }
 
     fn abort_handle(&self) {
