@@ -109,8 +109,12 @@ services:
         condition: service_started
     ports:
       - "8788:8788"
+      - "50054:50054"
     environment:
       ARKHE_LISTEN: "0.0.0.0:8788"
+      ARKHE_INSTANCE_ID: "${ARKHE_INSTANCE_ID:-arkhe-runtime-primary}"
+      ARKHE_REGION_ID: "${ARKHE_REGION_ID:-us-east-1}"
+      ARKHE_HUB_ID: "${ARKHE_HUB_ID:-hub-primary}"
       ARKHE_API_TOKEN: "${ARKHE_API_TOKEN:-0123456789abcdef0123456789abcdef}"
       ARKHE_ACTOR: "${ARKHE_ACTOR:-operator@arkhe}"
       ARKHE_TENANT_ID: "${ARKHE_TENANT_ID:-federation-dev}"
@@ -126,18 +130,70 @@ services:
       ARKHE_EVIDENCE_ANCHOR_PUBKEY_HEX: "${ARKHE_EVIDENCE_ANCHOR_PUBKEY_HEX:-9c97b38471c5e5d8f01a8bc4f9c23c202a1019b8a1b5b4927ec76e658e8f3051}"
       ARKHE_GATEWAY_PUBKEY_HEX: "${ARKHE_GATEWAY_PUBKEY_HEX:-26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85}"
       ARKHE_RUNTIME_SIGNING_KEY_HEX: "${ARKHE_RUNTIME_SIGNING_KEY_HEX:-1919191919191919191919191919191919191919191919191919191919191919}"
+      ARKHE_QUARANTINE_GRPC_LISTEN: "0.0.0.0:50054"
+      ARKHE_QUARANTINE_ALLOWED_PEERS: "${ARKHE_QUARANTINE_ALLOWED_PEERS:-gateway.arkhe.local,runtime.arkhe.local,runtime-peer.arkhe.local}"
+      ARKHE_QUARANTINE_GRPC_URL: "${ARKHE_QUARANTINE_GRPC_URL:-https://runtime-peer.arkhe.local:50054}"
+      ARKHE_QUARANTINE_SERVER_DOMAIN: "${ARKHE_QUARANTINE_SERVER_DOMAIN:-runtime-peer.arkhe.local}"
+      ARKHE_QUARANTINE_TRUSTED_SIGNERS_HEX: "${ARKHE_QUARANTINE_TRUSTED_SIGNERS_HEX:-d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da,31f3322d4923d36c41c109bdb0099193187bed99942096e4926a24c77efd0d2f}"
+      ARKHE_CORRELATED_AUDIT_PATH: "/var/lib/arkhe/audit/correlated-audit.ndjson"
+      ARKHE_EMERGENT_MAX_RISK_E6: "${ARKHE_EMERGENT_MAX_RISK_E6:-1000000}"
+      ARKHE_EMERGENT_MAX_RESOURCE_E6: "${ARKHE_EMERGENT_MAX_RESOURCE_E6:-1000000}"
+      ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS: "${ARKHE_EMERGENT_MAX_BLAST_RADIUS_BPS:-10000}"
+      ARKHE_EMERGENT_MAX_CLOCK_SKEW: "${ARKHE_EMERGENT_MAX_CLOCK_SKEW:-64}"
       ARKHE_FEDERATION_MTLS_CA_CERT: "/certs/ca.crt"
       ARKHE_FEDERATION_MTLS_CERT: "/certs/runtime.crt"
       ARKHE_FEDERATION_MTLS_KEY: "/certs/runtime.key"
       ARKHE_FEDERATION_TIMEOUT_MS: "5000"
     volumes:
       - federation-certs:/certs:ro
+      - federation-audit:/var/lib/arkhe/audit
     networks:
-      - federation
-      - default
+      federation:
+        aliases:
+          - runtime.arkhe.local
+      default:
+
+  arkhe-safety-gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/federation/Dockerfile.arkhe-runtime
+    entrypoint: ["/usr/local/bin/arkhe-safety-gateway"]
+    depends_on:
+      cert-init:
+        condition: service_completed_successfully
+      arkhe-runtime:
+        condition: service_started
+    ports:
+      - "50055:50055"
+    environment:
+      ARKHE_SAFETY_DAEMON_SOCKET: "/run/arkhe/safety-daemon.sock"
+      ARKHE_SAFETY_GATEWAY_SOCKET: "/run/arkhe/safety-gateway.sock"
+      ARKHE_JULES_SIDECAR_SOCKET: "/run/arkhe/jules-safety-sidecar.sock"
+      ARKHE_SAFETY_GATEWAY_ADMIN_SOCKET: "/run/arkhe/safety-gateway-admin.sock"
+      ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX: "${ARKHE_SAFETY_GATEWAY_SIGNING_KEY_HEX:-1515151515151515151515151515151515151515151515151515151515151515}"
+      ARKHE_HUB_ID: "${ARKHE_GATEWAY_HUB_ID:-gateway-primary}"
+      ARKHE_REGION_ID: "${ARKHE_REGION_ID:-us-east-1}"
+      ARKHE_FEDERATION_MTLS_CA_CERT: "/certs/ca.crt"
+      ARKHE_FEDERATION_MTLS_CERT: "/certs/gateway.crt"
+      ARKHE_FEDERATION_MTLS_KEY: "/certs/gateway.key"
+      ARKHE_QUARANTINE_GRPC_LISTEN: "0.0.0.0:50055"
+      ARKHE_QUARANTINE_ALLOWED_PEERS: "${ARKHE_GATEWAY_QUARANTINE_ALLOWED_PEERS:-runtime.arkhe.local,runtime-peer.arkhe.local,gateway.arkhe.local}"
+      ARKHE_QUARANTINE_PEERS: "${ARKHE_GATEWAY_QUARANTINE_PEERS:-hub-primary|us-east-1|https://runtime.arkhe.local:50054|runtime.arkhe.local|31f3322d4923d36c41c109bdb0099193187bed99942096e4926a24c77efd0d2f}"
+      ARKHE_QUARANTINE_TRUSTED_COHERENCE_SIGNERS_HEX: "${ARKHE_QUARANTINE_TRUSTED_COHERENCE_SIGNERS_HEX:-26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85,d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da}"
+      ARKHE_QUARANTINE_TTL_SECS: "${ARKHE_QUARANTINE_TTL_SECS:-300}"
+      ARKHE_QUARANTINE_RPC_TIMEOUT_MS: "${ARKHE_QUARANTINE_RPC_TIMEOUT_MS:-5000}"
+    volumes:
+      - federation-certs:/certs:ro
+      - safety-sockets:/run/arkhe
+    networks:
+      federation:
+        aliases:
+          - gateway.arkhe.local
 
 volumes:
   federation-certs:
+  federation-audit:
+  safety-sockets:
 
 networks:
   federation:

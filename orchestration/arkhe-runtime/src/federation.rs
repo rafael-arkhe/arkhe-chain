@@ -12,7 +12,7 @@
 
 use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
-    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink,
+    FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
 };
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope as CoreEvidenceEnvelope},
@@ -26,14 +26,15 @@ use arkhe_federation_proto::{
     ensure_protocol_version, logical_clock_lt, sign_attestation, sign_authority_token,
     sign_correlated_audit_record, sign_evidence, sign_quarantine_ack, sign_quarantine_order,
     sign_receipt, validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
-    verify_commit_certificate, verify_prepare_vote, verify_proposal,
+    verify_commit_certificate, verify_prepare_vote, verify_proposal, verify_quarantine_ack,
     verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent, AgiVerdictCode,
     AnchorReceiptRequest, AuthorityToken as ProtoAuthorityToken, CognitionServiceClient,
     CognitiveProposal, CoherenceReport, CommitCertificate, CommitVerdictRequest, ContractError,
     CorrelatedAuditRecord, CrossValidationAttestation, EffectVector, EvidenceAnchorServiceClient,
     EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt, FederationQuarantineService,
-    FormalVerdict, FormalVerificationServiceClient, LogicalClock, MtlsMaterials,
-    NetworkQuarantineOrder, PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
+    FederationQuarantineServiceClient, FederationQuarantineServiceServer, FormalVerdict,
+    FormalVerificationServiceClient, LogicalClock, MtlsMaterials, NetworkQuarantineOrder,
+    PrepareVote, ProposeRequest, ProposeVerdictRequest, QuarantineAck,
     WorkIntent as ProtoWorkIntent, DEFAULT_RPC_TIMEOUT, PROTOCOL_VERSION,
     REQUIRED_LEAN_KERNEL_MODE,
 };
@@ -1835,6 +1836,87 @@ impl FederationCoordinator {
     }
 }
 
+/// Recursos ativos do plano de controle federado L10 inicializados em produção.
+pub struct ProductionFederationHandle {
+    pub coordinator: Arc<FederationCoordinator>,
+    pub quarantine_listen_addr: Option<std::net::SocketAddr>,
+    pub quarantine_server: Option<tokio::task::JoinHandle<()>>,
+    pub correlated_audit_path: PathBuf,
+}
+
+/// Inicializa o [`FederationCoordinator`] de produção a partir das variáveis de ambiente:
+/// - substitui o sink em memória padrão por [`NdjsonCorrelatedAuditSink`] durável em disco;
+/// - conecta [`FleetEmergentEffectAggregator`] com o orçamento configurado em [`FederationConfig`];
+/// - expõe [`FederationQuarantineServiceServer`] sobre mTLS quando `ARKHE_QUARANTINE_GRPC_LISTEN` estiver definido.
+pub async fn bootstrap_production_federation(
+    tenant_id: &str,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<ProductionFederationHandle>, String> {
+    let Some(cfg) = FederationConfig::from_env(tenant_id)? else {
+        return Ok(None);
+    };
+    let audit_path = cfg
+        .correlated_audit_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/var/lib/arkhe/correlated-audit.ndjson"));
+    let audit_sink = Arc::new(NdjsonCorrelatedAuditSink::open(audit_path.clone())?);
+    let emergent_aggregator = Arc::new(FleetEmergentEffectAggregator::new(
+        cfg.emergent_budget.clone(),
+    ));
+    let quarantine_listen = cfg.quarantine_listen_addr.clone();
+    let allowed_peers = cfg.quarantine_allowed_peers.clone();
+    let server_tls = cfg.mtls.server_tls_config();
+
+    let coordinator = Arc::new(
+        FederationCoordinator::try_new(cfg)
+            .map_err(|e| e.to_string())?
+            .with_audit_sink(audit_sink)
+            .with_emergent_aggregator(emergent_aggregator),
+    );
+
+    let (quarantine_listen_addr, quarantine_server) = if let Some(bind_addr) = quarantine_listen {
+        let listener = tokio::net::TcpListener::bind(&bind_addr)
+            .await
+            .map_err(|e| {
+                format!(
+                    "FAIL_CLOSED: falha ao abrir listener gRPC de quarentena em {bind_addr}: {e}"
+                )
+            })?;
+        let local_addr = listener.local_addr().map_err(|e| {
+            format!("FAIL_CLOSED: falha ao consultar endereço local de quarentena: {e}")
+        })?;
+        let service = coordinator.quarantine_service(allowed_peers);
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let mut server_builder = tonic::transport::Server::builder()
+            .tls_config(server_tls)
+            .map_err(|e| format!("FAIL_CLOSED: falha ao configurar TLS de quarentena: {e}"))?;
+        let handle = tokio::spawn(async move {
+            let res = server_builder
+                .add_service(FederationQuarantineServiceServer::new(service))
+                .serve_with_incoming_shutdown(incoming, async move {
+                    let _ = shutdown_rx.wait_for(|v| *v).await;
+                })
+                .await;
+            if let Err(err) = res {
+                tracing::error!(
+                    error = %err,
+                    "servidor gRPC FederationQuarantineService encerrou com erro"
+                );
+            }
+        });
+        (Some(local_addr), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    Ok(Some(ProductionFederationHandle {
+        coordinator,
+        quarantine_listen_addr,
+        quarantine_server,
+        correlated_audit_path: audit_path,
+    }))
+}
+
 /// gRPC [`FederationQuarantineService`] server adapter for [`FederationCoordinator`].
 pub struct CoordinatorQuarantineService {
     coordinator: Arc<FederationCoordinator>,
@@ -1887,10 +1969,97 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
             };
-            sign_quarantine_order(&mut order, &self.coordinator.config.runtime_signing_key);
-            if let Ok(mut guard) = self.coordinator.quarantine_state.write() {
+            let order_digest =
+                sign_quarantine_order(&mut order, &self.coordinator.config.runtime_signing_key);
+            {
+                let mut guard =
+                    self.coordinator.quarantine_state.write().map_err(|_| {
+                        Status::internal("FAIL_CLOSED: quarantine_state lock poisoned")
+                    })?;
                 *guard = Some(order.clone());
             }
+
+            self.coordinator
+                .emit_correlated_audit(
+                    &order.order_id,
+                    "network_quarantine",
+                    order_digest,
+                    "NETWORK_QUARANTINED",
+                    &order.reason,
+                )
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+
+            // Fan-out paralelo da NetworkQuarantineOrder assinada para todos os hubs pares com quarantine_url.
+            let mtls = self.coordinator.config.mtls.clone();
+            let timeout = self.coordinator.config.rpc_timeout;
+            let local_instance_id = self.coordinator.config.instance_id.clone();
+            let trusted_ack_keys = trusted.clone();
+            let fanout_futs: Vec<_> = self
+                .coordinator
+                .config
+                .regional_hubs
+                .iter()
+                .filter_map(|hub| {
+                    if hub.hub_id == local_instance_id {
+                        return None;
+                    }
+                    let url = hub.quarantine_url.clone()?;
+                    let domain = hub
+                        .quarantine_server_domain
+                        .clone()
+                        .unwrap_or_else(|| "runtime.arkhe.local".into());
+                    let peer_hub_id = hub.hub_id.clone();
+                    let peer_vk = hub.hub_verifying_key;
+                    let order_clone = order.clone();
+                    let mtls_clone = mtls.clone();
+                    let trusted_keys = trusted_ack_keys.clone();
+                    Some(async move {
+                        let ch = match connect_mtls_channel(&url, &domain, &mtls_clone, timeout).await
+                        {
+                            Ok(ch) => ch,
+                            Err(err) => {
+                                tracing::warn!(
+                                    peer_hub_id = %peer_hub_id,
+                                    quarantine_url = %url,
+                                    error = %err,
+                                    "falha mTLS ao propagar NetworkQuarantineOrder para hub par"
+                                );
+                                return;
+                            }
+                        };
+                        let mut client = FederationQuarantineServiceClient::new(ch);
+                        let mut req = tonic::Request::new(order_clone);
+                        req.set_timeout(timeout);
+                        match client.propagate_quarantine(req).await {
+                            Ok(resp) => {
+                                let peer_ack = resp.into_inner();
+                                let ack_valid = verify_quarantine_ack(&peer_ack, &peer_vk).is_ok()
+                                    || trusted_keys
+                                        .iter()
+                                        .any(|vk| verify_quarantine_ack(&peer_ack, vk).is_ok());
+                                if !ack_valid {
+                                    tracing::warn!(
+                                        peer_hub_id = %peer_hub_id,
+                                        "QuarantineAck inválido retornado por hub par durante fan-out"
+                                    );
+                                }
+                            }
+                            Err(status) => {
+                                tracing::warn!(
+                                    peer_hub_id = %peer_hub_id,
+                                    error = %status,
+                                    "falha RPC propagate_quarantine durante fan-out para hub par"
+                                );
+                            }
+                        }
+                    })
+                })
+                .collect();
+            if !fanout_futs.is_empty() {
+                let _ = join_all(fanout_futs).await;
+            }
+
             let mut ack = QuarantineAck {
                 protocol_version: PROTOCOL_VERSION.into(),
                 hub_id: self.coordinator.config.instance_id.clone(),

@@ -10,7 +10,7 @@ use arkhe_runtime::{
         PgBrokerDispatchEnqueue,
     },
     exec_dispatch::ExecAdapterCapabilityExecutor,
-    federation::{FederationConfig, FederationCoordinator},
+    federation::bootstrap_production_federation,
     lean_bridge::ConstitutionalLeanVerifier,
     pg_broker::{PgDispatchJournal, PgInitialKillSwitchMode},
     policy::{load_capability_gate_from_env, load_runtime_policy_from_env},
@@ -242,16 +242,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|v| v.trim().as_bytes().to_vec())
         .filter(|b| !b.is_empty());
-    let federation = FederationConfig::from_env(&tenant_id)
-        .map_err(std::io::Error::other)?
-        .map(FederationCoordinator::try_new)
-        .transpose()
-        .map_err(std::io::Error::other)?
-        .map(Arc::new);
-    if federation.is_some() {
+    let (federation_shutdown_tx, federation_shutdown_rx) = tokio::sync::watch::channel(false);
+    let federation_handle = bootstrap_production_federation(&tenant_id, federation_shutdown_rx)
+        .await
+        .map_err(std::io::Error::other)?;
+    let federation = federation_handle
+        .as_ref()
+        .map(|h| Arc::clone(&h.coordinator));
+    if let Some(ref handle) = federation_handle {
         tracing::info!(
             tenant = %tenant_id,
-            "mTLS gRPC federation coordinator initialized fail-closed from environment"
+            quarantine_listen = ?handle.quarantine_listen_addr,
+            correlated_audit_path = %handle.correlated_audit_path.display(),
+            "plano de controle federado L10 inicializado em modo fail-closed com auditoria durável"
         );
     }
     let state = Arc::new(LiveState {
@@ -358,6 +361,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_res = axum::serve(listener, app)
         .with_graceful_shutdown(arkhe_telemetry::shutdown_signal())
         .await;
+    let _ = federation_shutdown_tx.send(true);
+    if let Some(mut handle) = federation_handle.and_then(|h| h.quarantine_server) {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("servidor gRPC de quarentena não encerrou no prazo; abortando");
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
     shutdown_mounted_gateways(
         #[cfg(all(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
         mirror_worker,
