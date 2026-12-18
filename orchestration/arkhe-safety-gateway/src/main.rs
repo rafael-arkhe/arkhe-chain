@@ -8,6 +8,12 @@ use arkhe_safety_gateway::{
     daemon_client::SafetyDaemonClient,
     jules_bridge::{serve_jules_bridge, JulesBridge, DEFAULT_DRAIN_TIMEOUT},
     jules_wire::ContentHash,
+    relayer::{
+        CosmWasmXClockObserver, EvmJsonRpcSafetyPlaneClient, GatewayQuarantineRelayService,
+        HeartbeatRelayer, QuarantineMeshConfig, QuarantineMeshEnvArgs, RelayerConfig,
+        SafetyPlaneEvmClient, UnconfiguredSafetyPlaneClient, UnconfiguredXClockObserver,
+        XClockObserver,
+    },
 };
 use arkhe_safety_transport::load_required_signing_key;
 use clap::Parser;
@@ -107,6 +113,82 @@ struct Cli {
     /// Endereço loopback opcional (ex.: `127.0.0.1:9102`) para expor `/metrics` síncrono sem `axum`.
     #[arg(long, env = "ARKHE_SAFETY_GATEWAY_METRICS_ADDR")]
     metrics_addr: Option<String>,
+
+    /// Lista de peers L10 da malha de quarentena (`hub_id|region_id|url|server_domain|pubkey_hex,...`).
+    #[arg(long, env = "ARKHE_QUARANTINE_MESH_PEERS")]
+    quarantine_mesh_peers: Option<String>,
+
+    /// Identificador do hub emissor de `NetworkQuarantineOrder`.
+    #[arg(long, env = "ARKHE_QUARANTINE_ISSUER_HUB_ID")]
+    quarantine_issuer_hub_id: Option<String>,
+
+    /// Região do gateway na malha federada L10.
+    #[arg(long, env = "ARKHE_QUARANTINE_REGION_ID")]
+    quarantine_region_id: Option<String>,
+
+    /// Chaves públicas Ed25519 (hex separadas por vírgula) autorizadas a assinar `CoherenceReport`.
+    #[arg(long, env = "ARKHE_QUARANTINE_TRUSTED_COHERENCE_KEYS_HEX")]
+    quarantine_trusted_coherence_keys: Option<String>,
+
+    /// Certificado CA PEM para mTLS da malha de quarentena.
+    #[arg(long, env = "ARKHE_QUARANTINE_MTLS_CA_CERT")]
+    quarantine_mtls_ca_cert: Option<PathBuf>,
+
+    /// Certificado folha PEM do gateway para mTLS da malha de quarentena.
+    #[arg(long, env = "ARKHE_QUARANTINE_MTLS_CERT")]
+    quarantine_mtls_cert: Option<PathBuf>,
+
+    /// Chave privada PEM do gateway para mTLS da malha de quarentena.
+    #[arg(long, env = "ARKHE_QUARANTINE_MTLS_KEY")]
+    quarantine_mtls_key: Option<PathBuf>,
+
+    /// TTL em segundos para ordens `NetworkQuarantineOrder` emitidas pelo gateway.
+    #[arg(long, env = "ARKHE_QUARANTINE_TTL_SECS", default_value_t = 3600)]
+    quarantine_ttl_secs: i64,
+
+    /// Timeout RPC em milissegundos para chamadas gRPC mTLS de quarentena.
+    #[arg(long, env = "ARKHE_QUARANTINE_RPC_TIMEOUT_MS", default_value_t = 5000)]
+    quarantine_rpc_timeout_ms: u64,
+
+    /// Endereço opcional de escuta gRPC mTLS do gateway para receber `CoherenceReport` e encaminhar via malha.
+    #[arg(long, env = "ARKHE_QUARANTINE_LISTEN")]
+    quarantine_listen: Option<SocketAddr>,
+
+    /// Identidades X.509 autorizadas a enviar `CoherenceReport` ao listener gRPC de quarentena.
+    #[arg(
+        long = "quarantine-allowed-peer",
+        env = "ARKHE_QUARANTINE_ALLOWED_PEERS",
+        value_delimiter = ','
+    )]
+    quarantine_allowed_peers: Vec<String>,
+
+    /// URL LCD opcional do supervisor CosmWasm x/clock v2 para ativar o loop on-chain do relayer.
+    #[arg(long, env = "ARKHE_XCLOCK_LCD_URL")]
+    xclock_lcd_url: Option<String>,
+
+    /// Endereço do contrato CosmWasm x/clock v2.
+    #[arg(long, env = "ARKHE_XCLOCK_CONTRACT")]
+    xclock_contract: Option<String>,
+
+    /// URL JSON-RPC opcional do SafetyPlane.sol para o loop on-chain do relayer.
+    #[arg(long, env = "ARKHE_SAFETY_PLANE_RPC_URL")]
+    safety_plane_rpc_url: Option<String>,
+
+    /// Endereço do contrato EVM SafetyPlane.sol.
+    #[arg(long, env = "ARKHE_SAFETY_PLANE_CONTRACT")]
+    safety_plane_contract: Option<String>,
+
+    /// Endereço remetente (from) do relayer para `recordHeartbeat`.
+    #[arg(long, env = "ARKHE_SAFETY_PLANE_RELAYER_FROM")]
+    safety_plane_from: Option<String>,
+
+    /// TTL do heartbeat em segundos para o relayer on-chain.
+    #[arg(long, env = "ARKHE_RELAYER_HEARTBEAT_TTL_SECS", default_value_t = 30)]
+    relayer_heartbeat_ttl_secs: u64,
+
+    /// Intervalo de polling em milissegundos para o relayer on-chain.
+    #[arg(long, env = "ARKHE_RELAYER_POLL_INTERVAL_MS", default_value_t = 5000)]
+    relayer_poll_interval_ms: u64,
 }
 
 #[tokio::main]
@@ -169,10 +251,88 @@ async fn run(cli: Cli) -> Result<(), String> {
         daemon.clone(),
         &cli.sidecar_socket,
         Duration::from_millis(cli.sidecar_timeout_ms),
-        signing_key,
+        signing_key.clone(),
         cli.signer_key_id,
         ContentHash::ZERO,
     ));
+
+    let quarantine_mesh = QuarantineMeshConfig::from_args(
+        &QuarantineMeshEnvArgs {
+            issuer_hub_id: cli.quarantine_issuer_hub_id.clone(),
+            region_id: cli.quarantine_region_id.clone(),
+            peers_raw: cli.quarantine_mesh_peers.clone(),
+            trusted_coherence_keys_hex: cli.quarantine_trusted_coherence_keys.clone(),
+            mtls_ca_cert_path: cli.quarantine_mtls_ca_cert.clone(),
+            mtls_cert_path: cli.quarantine_mtls_cert.clone(),
+            mtls_key_path: cli.quarantine_mtls_key.clone(),
+            quarantine_ttl_secs: Some(cli.quarantine_ttl_secs),
+            rpc_timeout_ms: Some(cli.quarantine_rpc_timeout_ms),
+        },
+        signing_key.clone(),
+    )?;
+
+    let has_onchain_relayer = cli.xclock_lcd_url.is_some()
+        || cli.xclock_contract.is_some()
+        || cli.safety_plane_rpc_url.is_some()
+        || cli.safety_plane_contract.is_some();
+
+    let (supervisor, onchain): (Arc<dyn XClockObserver>, Arc<dyn SafetyPlaneEvmClient>) =
+        if has_onchain_relayer {
+            let lcd = cli.xclock_lcd_url.clone().ok_or_else(|| {
+                "FAIL_CLOSED: ARKHE_XCLOCK_LCD_URL is required when on-chain relayer is enabled"
+                    .to_string()
+            })?;
+            let xclock_addr = cli.xclock_contract.clone().ok_or_else(|| {
+                "FAIL_CLOSED: ARKHE_XCLOCK_CONTRACT is required when on-chain relayer is enabled"
+                    .to_string()
+            })?;
+            let rpc = cli.safety_plane_rpc_url.clone().ok_or_else(|| {
+                "FAIL_CLOSED: ARKHE_SAFETY_PLANE_RPC_URL is required when on-chain relayer is enabled".to_string()
+            })?;
+            let sp_addr = cli.safety_plane_contract.clone().ok_or_else(|| {
+                "FAIL_CLOSED: ARKHE_SAFETY_PLANE_CONTRACT is required when on-chain relayer is enabled".to_string()
+            })?;
+            let from = cli
+                .safety_plane_from
+                .clone()
+                .unwrap_or_else(|| "0x0000000000000000000000000000000000000000".into());
+            (
+                Arc::new(CosmWasmXClockObserver::new(lcd, xclock_addr)),
+                Arc::new(EvmJsonRpcSafetyPlaneClient::new(rpc, sp_addr, from)),
+            )
+        } else {
+            (
+                Arc::new(UnconfiguredXClockObserver),
+                Arc::new(UnconfiguredSafetyPlaneClient),
+            )
+        };
+
+    let relayer = if let Some(ref mesh_cfg) = quarantine_mesh {
+        Some(Arc::new(
+            HeartbeatRelayer::new(
+                supervisor,
+                onchain,
+                daemon.clone(),
+                RelayerConfig {
+                    heartbeat_ttl_secs: cli.relayer_heartbeat_ttl_secs,
+                    poll_interval: Duration::from_millis(cli.relayer_poll_interval_ms.max(100)),
+                },
+            )
+            .with_quarantine_mesh(mesh_cfg.clone()),
+        ))
+    } else if has_onchain_relayer {
+        Some(Arc::new(HeartbeatRelayer::new(
+            supervisor,
+            onchain,
+            daemon.clone(),
+            RelayerConfig {
+                heartbeat_ttl_secs: cli.relayer_heartbeat_ttl_secs,
+                poll_interval: Duration::from_millis(cli.relayer_poll_interval_ms.max(100)),
+            },
+        )))
+    } else {
+        None
+    };
 
     let allowed_uids = if cli.allowed_admin_uids.is_empty() {
         vec![unsafe { libc::geteuid() }]
@@ -220,6 +380,51 @@ async fn run(cli: Cli) -> Result<(), String> {
     )
     .await?;
 
+    let relayer_loop_handle = if has_onchain_relayer {
+        relayer.as_ref().map(|r| Arc::clone(r).spawn_loop())
+    } else {
+        None
+    };
+
+    let quarantine_relay_handle = if let Some(listen_addr) = cli.quarantine_listen {
+        let Some(ref mesh_cfg) = quarantine_mesh else {
+            return Err(
+                "FAIL_CLOSED: ARKHE_QUARANTINE_LISTEN requires ARKHE_QUARANTINE_MESH_PEERS".into(),
+            );
+        };
+        let Some(ref relayer_arc) = relayer else {
+            return Err("FAIL_CLOSED: HeartbeatRelayer not initialized".into());
+        };
+        if cli.quarantine_allowed_peers.is_empty() {
+            return Err(
+                "FAIL_CLOSED: ARKHE_QUARANTINE_ALLOWED_PEERS must be non-empty when ARKHE_QUARANTINE_LISTEN is set".into(),
+            );
+        }
+        let relay_svc = GatewayQuarantineRelayService {
+            relayer: Arc::clone(relayer_arc),
+            allowed_peers: cli.quarantine_allowed_peers.clone(),
+            hub_id: mesh_cfg.issuer_hub_id.clone(),
+            region_id: mesh_cfg.region_id.clone(),
+            signing_key,
+        };
+        let (local_addr, handle) = relay_svc
+            .spawn_mtls_server(
+                listen_addr,
+                &mesh_cfg.mtls,
+                mesh_cfg.rpc_timeout,
+                shutdown_rx.clone(),
+            )
+            .await?;
+        tracing::info!(
+            quarantine_listen = %local_addr,
+            peers = mesh_cfg.peers.len(),
+            "gateway FederationQuarantineService mTLS relay listening"
+        );
+        Some(handle)
+    } else {
+        None
+    };
+
     let heartbeat_handle = cli.heartbeat_file.clone().map(|hb_path| {
         let mut hb_shutdown = shutdown_rx.clone();
         let _ = arkhe_observability::touch_heartbeat_file(&hb_path);
@@ -255,6 +460,13 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let _ = jules_handle.await;
     let _ = admin_handle.await;
+    if let Some(handle) = relayer_loop_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = quarantine_relay_handle {
+        let _ = tokio::time::timeout(drain_timeout, handle).await;
+    }
     if let Some(handle) = heartbeat_handle {
         let _ = handle.await;
     }

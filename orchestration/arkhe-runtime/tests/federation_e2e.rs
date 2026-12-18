@@ -802,6 +802,10 @@ async fn spawn_mesh_with_options(
         mtls: rt_tls,
         tenant_id: "tenant-e2e".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
     (cfg, gateway_key, cog_key, ver_keys, rt_key, cog_addr)
 }
@@ -1444,6 +1448,10 @@ async fn multiprocess_cross_repo_binaries_e2e() {
         mtls: rt_tls,
         tenant_id: "tenant-cross-repo".into(),
         rpc_timeout: Duration::from_secs(5),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -1789,6 +1797,10 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
     assert!(FederationCoordinator::try_new(bad_cfg.clone()).is_err());
     bad_cfg.quorum_k = 4;
@@ -1812,6 +1824,10 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         mtls: rt_tls.clone(),
         tenant_id: "tenant-quorum".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
     let coordinator = Arc::new(FederationCoordinator::try_new(cfg).unwrap());
     let gate = test_gate();
@@ -2197,6 +2213,221 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     let tampered_path = tmp_dir.join("tampered_audit.ndjson");
     std::fs::write(&tampered_path, raw.replacen("eu-west-1", "ap-east-9", 1)).unwrap();
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
+    use arkhe_federation_proto::{
+        sign_coherence_report, sign_quarantine_order, verify_quarantine_ack, CoherenceReport,
+        FederationQuarantineServiceClient, NetworkQuarantineOrder,
+    };
+    use arkhe_runtime::emergent_aggregator::{
+        verify_correlated_audit_log, EmergentPolicyBudget, FleetEmergentEffectAggregator,
+    };
+    use std::collections::HashMap;
+    use tonic::transport::Endpoint;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-l10-runtime-wiring-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let audit_path_a = tmp_dir.join("hub_a_audit.ndjson");
+    let audit_path_b = tmp_dir.join("hub_b_audit.ndjson");
+
+    // 1. Validate FederationConfig::from_env fail-closed when ARKHE_CORRELATED_AUDIT_PATH or mTLS is missing.
+    {
+        let mut bad_cfg = spawn_mesh(false, false).await.0;
+        bad_cfg.quarantine_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        bad_cfg.quarantine_allowed_peers = vec!["gateway.arkhe.local".into()];
+        bad_cfg.correlated_audit_path = None;
+        assert!(
+            bad_cfg.validate().is_err(),
+            "quarantine_listen_addr without correlated_audit_path must fail closed"
+        );
+        assert!(
+            FederationCoordinator::try_new_production(bad_cfg, None).is_err(),
+            "try_new_production without correlated_audit_path must fail closed (no InMemory fallback)"
+        );
+    }
+
+    // 2. Build Hub B (peer hub) with mTLS FederationQuarantineServiceServer + durable NDJSON sink.
+    let (mut cfg_a, gateway_key, _, _, rt_key_a, _) = spawn_mesh(false, false).await;
+    let rt_key_b = SigningKey::from_bytes(&[41u8; 32]);
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.instance_id = "runtime-hub-b".into();
+    cfg_b.region_id = "eu-west-1".into();
+    cfg_b.runtime_signing_key = rt_key_b.clone();
+    cfg_b
+        .trusted_quarantine_signers
+        .push(rt_key_a.verifying_key());
+    cfg_b.quarantine_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    cfg_b.quarantine_allowed_peers =
+        vec!["runtime.arkhe.local".into(), "gateway.arkhe.local".into()];
+    cfg_b.correlated_audit_path = Some(audit_path_b.clone());
+
+    let shared_budget = EmergentPolicyBudget {
+        max_risk_e6: 1_000_000,
+        max_resource_e6: 1_000_000,
+        max_blast_radius_bps: 5_000,
+        max_clock_skew: 64,
+    };
+    let shared_agg = Arc::new(FleetEmergentEffectAggregator::new(shared_budget.clone()));
+    let coord_b = FederationCoordinator::try_new_production(cfg_b, Some(shared_agg.clone()))
+        .expect("hub B production coordinator must initialize with durable audit");
+    let (shutdown_b_tx, shutdown_b_rx) = tokio::sync::watch::channel(false);
+    let (hub_b_q_addr, hub_b_q_handle) = coord_b
+        .spawn_quarantine_grpc_server(shutdown_b_rx)
+        .await
+        .expect("hub B quarantine server must bind")
+        .expect("hub B quarantine server must be spawned");
+
+    // 3. Build Hub A pointing regional_hubs[0].quarantine_url at Hub B and exposing its own mTLS quarantine server.
+    cfg_a.instance_id = "runtime-hub-a".into();
+    cfg_a.region_id = "us-east-1".into();
+    cfg_a.quarantine_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    cfg_a.quarantine_allowed_peers =
+        vec!["runtime.arkhe.local".into(), "gateway.arkhe.local".into()];
+    cfg_a.correlated_audit_path = Some(audit_path_a.clone());
+    cfg_a.emergent_policy_budget = shared_budget;
+    cfg_a.regional_hubs[0].quarantine_url = Some(format!("https://{hub_b_q_addr}"));
+    cfg_a.regional_hubs[0].quarantine_server_domain = Some("runtime.arkhe.local".into());
+    cfg_a.regional_hubs[0].hub_verifying_key = rt_key_b.verifying_key();
+
+    let coord_a = FederationCoordinator::try_new_production(cfg_a.clone(), Some(shared_agg))
+        .expect("hub A production coordinator must initialize with durable audit");
+    let (shutdown_a_tx, shutdown_a_rx) = tokio::sync::watch::channel(false);
+    let (hub_a_q_addr, hub_a_q_handle) = coord_a
+        .spawn_quarantine_grpc_server(shutdown_a_rx)
+        .await
+        .expect("hub A quarantine server must bind")
+        .expect("hub A quarantine server must be spawned");
+
+    // 4. Send signed CoherenceReport below threshold to Hub A -> must fan out signed NetworkQuarantineOrder to Hub B!
+    let ch = Endpoint::from_shared(format!("https://{hub_a_q_addr}"))
+        .unwrap()
+        .tls_config(cfg_a.mtls.client_tls_config("runtime.arkhe.local"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = FederationQuarantineServiceClient::new(ch);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut report = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "gateway-primary".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "gateway-1".into(),
+        coherence_score_e6: 310_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "regional coherence collapse".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+    };
+    sign_coherence_report(&mut report, &gateway_key);
+
+    let ack = client
+        .report_coherence(report.clone())
+        .await
+        .expect("report_coherence must succeed when peer hub B acknowledges fan-out")
+        .into_inner();
+    assert!(ack.quarantine_active);
+    verify_quarantine_ack(&ack, &rt_key_a.verifying_key()).unwrap();
+
+    // Both Hub A and Hub B must now be quarantined and block federated work fail-closed.
+    assert!(coord_a.active_quarantine(now_unix).is_some());
+    assert!(
+        coord_b.active_quarantine(now_unix).is_some(),
+        "Hub B MUST be quarantined via parallel fan-out from Hub A report_coherence"
+    );
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let intent_b = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let bundle_b = signed_host_telemetry(&intent_b, &telemetry_sk);
+    let err_b = coord_b
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_b,
+            &bundle_b,
+            &telemetry_vk,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_b, FederationError::NetworkQuarantined { .. }));
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Shut down Hub B and verify report_coherence fails closed when ALL quarantine peers fail.
+    let _ = shutdown_b_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_b_q_handle).await;
+    let fanout_err = client
+        .report_coherence(report)
+        .await
+        .expect_err("report_coherence MUST fail closed when all peer hubs are unreachable");
+    assert_eq!(fanout_err.code(), tonic::Code::Unavailable);
+
+    // 6. Simulate arkhe-runtime restart on Hub A: new coordinator resumes BLAKE3 prev_hash chain from disk!
+    let _ = shutdown_a_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), hub_a_q_handle).await;
+
+    let coord_a_restarted = FederationCoordinator::try_new_production(cfg_a, None)
+        .expect("restarted coordinator must resume durable NDJSON audit chain");
+    let mut order_after_restart = NetworkQuarantineOrder {
+        protocol_version: PROTOCOL_VERSION.into(),
+        order_id: "q-post-restart-1".into(),
+        issuer_hub_id: "gateway-primary".into(),
+        region_id: "us-east-1".into(),
+        reason: "post-restart verification".into(),
+        coherence_score_e6: 250_000,
+        threshold_e6: 750_000,
+        issued_at_unix: now_unix,
+        expires_at_unix: now_unix + 600,
+        attestations: vec![],
+        canonical_digest: vec![],
+        signer_public_key: vec![],
+        signature: vec![],
+    };
+    sign_quarantine_order(&mut order_after_restart, &gateway_key);
+    coord_a_restarted
+        .apply_network_quarantine_order(order_after_restart, now_unix)
+        .await
+        .expect("post-restart quarantine order must append chained audit record");
+
+    let mut trusted_keys = HashMap::new();
+    trusted_keys.insert("runtime-hub-a".to_string(), rt_key_a.verifying_key());
+    let verified_a = verify_correlated_audit_log(&audit_path_a, &trusted_keys)
+        .expect("durable correlated audit log MUST pass cryptographic verification across restart");
+    assert!(
+        verified_a.len() >= 2,
+        "expected pre- and post-restart records in durable NDJSON log"
+    );
+
+    let mut trusted_keys_b = HashMap::new();
+    trusted_keys_b.insert("runtime-hub-b".to_string(), rt_key_b.verifying_key());
+    let verified_b = verify_correlated_audit_log(&audit_path_b, &trusted_keys_b)
+        .expect("Hub B durable correlated audit log MUST pass cryptographic verification");
+    assert!(!verified_b.is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -2673,6 +2904,10 @@ async fn federated_work_reaches_quorum_concurrently_despite_stalled_hub() {
         mtls: rt_tls,
         tenant_id: "tenant-stalled-test".into(),
         rpc_timeout,
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -2912,6 +3147,10 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         mtls: rt_tls,
         tenant_id: "tenant-pool".into(),
         rpc_timeout: Duration::from_secs(3),
+        quarantine_listen_addr: None,
+        quarantine_allowed_peers: Vec::new(),
+        correlated_audit_path: None,
+        emergent_policy_budget: Default::default(),
     };
 
     let coordinator = FederationCoordinator::try_new(cfg).unwrap();
@@ -2927,13 +3166,24 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
         policy_digest: Digest32([0x55; 32]),
     };
 
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
     let total_requests = 4u8;
     for req_idx in 0..total_requests {
         let mut intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
         intent.request_identity = vec![10u8 + req_idx; 32];
         sign_work_intent(&mut intent, &gateway_key);
+        let telemetry_bundle = signed_host_telemetry(&intent, &telemetry_sk);
         let outcome = coordinator
-            .execute_federated_work(&gate, &store, &executor, &policy, intent)
+            .execute_federated_work(
+                &gate,
+                &store,
+                &executor,
+                &policy,
+                intent,
+                &telemetry_bundle,
+                &telemetry_vk,
+            )
             .await
             .expect("pooled mTLS federated work request must succeed");
         assert!(outcome.evidence_anchor_digest.is_some());

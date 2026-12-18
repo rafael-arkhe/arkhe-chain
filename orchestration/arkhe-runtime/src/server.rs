@@ -2828,6 +2828,10 @@ mod probe_tests {
                 },
                 tenant_id: "tenant-test".into(),
                 rpc_timeout: Duration::from_secs(1),
+                quarantine_listen_addr: None,
+                quarantine_allowed_peers: Vec::new(),
+                correlated_audit_path: None,
+                emergent_policy_budget: crate::emergent_aggregator::EmergentPolicyBudget::default(),
             })
             .expect("valid test federation config"),
         )
