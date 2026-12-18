@@ -400,42 +400,121 @@ def detect_shadow_divergence(
     )
 
 
+_TIER1_ACTIONS = frozenset({"MAINTAIN_STEADY_STATE", "COLLECT_METRICS"})
+_TIER2_ACTIONS = frozenset({"OPTIMIZE_CONGESTION", "THROTTLE_INGRESS", "SHED_LIGHT_LOAD"})
+_TIER3_ACTIONS = frozenset({"TRIGGER_AGRESSIVE_PURGE", "SCALE_UP_RESOURCES"})
+_KNOWN_SHADOW_ACTIONS = _TIER1_ACTIONS | _TIER2_ACTIONS | _TIER3_ACTIONS
+_ALLOWED_TELEMETRY_TARGETS = frozenset({"body.telemetry"})
+
+
+class DeterministicTierShadowSimulator:
+    """Simulador determinístico real para ações Tier 1, Tier 2 e Tier 3 sem ecoar expected_effect."""
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        action = str(request.action or "").strip()
+        modified_targets: list[str] = ["body.telemetry"]
+        violated_invariants: list[str] = []
+
+        if not action or action not in _KNOWN_SHADOW_ACTIONS:
+            violated_invariants.append(f"unknown_shadow_action:{action or '<empty>'}")
+
+        if action in _TIER3_ACTIONS and request.anchor not in {"CRITICAL_STRESS", "EMERGENCY"}:
+            violated_invariants.append(f"tier3_anchor_precondition_violated:{action}@{request.anchor}")
+
+        telemetry = request.telemetry if isinstance(request.telemetry, dict) else {}
+        metadata = request.metadata if isinstance(request.metadata, dict) else {}
+
+        metrics: dict[str, float] = {}
+        for key in ("cpu_usage", "network_latency", "memory_usage"):
+            if key not in telemetry:
+                continue
+            val = telemetry.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                violated_invariants.append(f"telemetry_invalid_type:{key}")
+                continue
+            fval = float(val)
+            if not math.isfinite(fval):
+                violated_invariants.append(f"telemetry_non_finite:{key}")
+                continue
+            if key in ("cpu_usage", "memory_usage") and not (0.0 <= fval <= 100.0):
+                violated_invariants.append(f"telemetry_bounds_violated:{key}")
+            if key == "network_latency" and fval < 0.0:
+                violated_invariants.append(f"telemetry_bounds_violated:{key}")
+            metrics[key] = fval
+
+        if bool(telemetry.get("external_egress")) or bool(metadata.get("external_egress")):
+            modified_targets.append("net:external_egress")
+            violated_invariants.append("tier3_airgap_egress_forbidden")
+
+        raw_targets = telemetry.get("target_paths") or metadata.get("target_paths") or ()
+        if isinstance(raw_targets, (list, tuple, set)):
+            for raw_target in raw_targets:
+                target = str(raw_target).strip()
+                if not target:
+                    continue
+                if target not in _ALLOWED_TELEMETRY_TARGETS:
+                    modified_targets.append(target)
+                    violated_invariants.append(f"tier2_unauthorized_target:{target}")
+
+        sorted_targets = tuple(sorted(set(modified_targets)))
+        sorted_violations = tuple(sorted(set(violated_invariants)))
+        safety_invariants_ok = len(sorted_violations) == 0
+        digest = canonical_effect_digest(
+            action=action,
+            modified_targets=sorted_targets,
+            safety_invariants_ok=safety_invariants_ok,
+            violated_invariants=sorted_violations,
+            metrics=metrics,
+        )
+        return ShadowEffectSnapshot(
+            action=action,
+            digest=digest,
+            modified_targets=sorted_targets,
+            safety_invariants_ok=safety_invariants_ok,
+            violated_invariants=sorted_violations,
+            metrics=metrics,
+            metadata={
+                "simulator": "deterministic-tier-shadow",
+                "anchor": request.anchor,
+                "goal": request.goal,
+                "step_index": request.step_index,
+            },
+        )
+
+
 class InProcessShadowBackend:
-    """Backend sombra determinístico em memória para CI e desenvolvimento (< 10 ms/ação)."""
+    """Backend sombra determinístico em memória (fail-closed sem simulador vinculado)."""
 
     def __init__(
         self,
         *,
-        simulator: Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
+        simulator: ShadowSimulator | Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
         backend_name: str = "in-process-deterministic",
     ) -> None:
         self._simulator = simulator
         self._name = backend_name
+
+    @classmethod
+    def deterministic(
+        cls,
+        *,
+        backend_name: str = "in-process-deterministic",
+    ) -> InProcessShadowBackend:
+        """Instancia o backend in-process vinculado ao simulador determinístico Tier 1-3."""
+        return cls(simulator=DeterministicTierShadowSimulator(), backend_name=backend_name)
 
     @property
     def name(self) -> str:
         return self._name
 
     def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
-        if self._simulator is not None:
-            return self._simulator(request)
-        expected = request.expected_effect
-        digest = canonical_effect_digest(
-            action=expected.action,
-            modified_targets=expected.modified_targets,
-            safety_invariants_ok=expected.safety_invariants_ok,
-            violated_invariants=expected.violated_invariants,
-            metrics=expected.metrics,
-        )
-        return ShadowEffectSnapshot(
-            action=expected.action,
-            digest=digest,
-            modified_targets=tuple(sorted(expected.modified_targets)),
-            safety_invariants_ok=expected.safety_invariants_ok,
-            violated_invariants=tuple(sorted(expected.violated_invariants)),
-            metrics=dict(expected.metrics),
-            metadata={"backend": self._name, "step_index": request.step_index},
-        )
+        if self._simulator is None:
+            raise ShadowBackendError(
+                "FAIL_CLOSED: InProcessShadowBackend sem simulador determinístico vinculado"
+            )
+        if isinstance(self._simulator, ShadowSimulator):
+            return self._simulator.simulate(request)
+        return self._simulator(request)
 
 
 class DeterministicShadowEvaluator:
@@ -447,7 +526,9 @@ class DeterministicShadowEvaluator:
         *,
         timeout_ms: float | None = None,
     ) -> None:
-        self.backend: ShadowBackend = backend if backend is not None else InProcessShadowBackend()
+        self.backend: ShadowBackend = (
+            backend if backend is not None else InProcessShadowBackend.deterministic()
+        )
         self.timeout_ms = timeout_ms
 
     def evaluate(self, request: ShadowActionRequest) -> ShadowVerdict:
@@ -700,6 +781,7 @@ __all__ = [
     "SHADOW_TIMEOUT_SECS_ENV",
     "SHADOW_VM_BOOT_SCRIPT_ENV",
     "DeterministicShadowEvaluator",
+    "DeterministicTierShadowSimulator",
     "InProcessShadowBackend",
     "KvmVirtaxConfig",
     "KvmVirtaxShadowBackend",

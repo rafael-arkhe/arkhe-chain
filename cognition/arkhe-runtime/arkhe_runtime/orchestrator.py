@@ -449,7 +449,7 @@ class AgenticCognitiveCycle:
         self.shadow_evaluator: ShadowEvaluator = (
             shadow_evaluator
             if shadow_evaluator is not None
-            else DeterministicShadowEvaluator(InProcessShadowBackend())
+            else DeterministicShadowEvaluator(InProcessShadowBackend.deterministic())
         )
         self.strict_onchain_finality = bool(strict_onchain_finality)
 
