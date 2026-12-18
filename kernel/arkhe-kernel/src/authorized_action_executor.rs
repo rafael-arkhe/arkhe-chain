@@ -25,7 +25,10 @@ pub use crate::kill_switch_shm::{
     kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
 };
 pub use crate::mcu_local_sensor_source::{
-    LocalDualChannelSensorSource, LocalSensorError, UnconfiguredLocalSensorSource,
+    write_dual_channel_sensor_shm, write_dual_channel_sensor_shm_with_written_at,
+    EtherCatBusSensorBridge, LocalDualChannelSensorSource, LocalSensorError,
+    SharedMemoryDualChannelSensorSource, UnconfiguredLocalSensorSource,
+    DUAL_CHANNEL_SHM_PAGE_BYTES,
 };
 #[cfg(unix)]
 pub use crate::mcu_unix_transport::UnixSocketMcuServer;
@@ -954,14 +957,14 @@ impl<T: McuTransport> SafetyPlaneClient for McuSafetyPlaneClient<T> {
                 }
             }
             SafetyCommand::Actuate {
-                joint_index: _,
+                joint_index,
                 torque_nm,
                 velocity_radps,
                 position_rad,
             } => {
                 let proposal = ActionProposal {
                     actuator_id: "control_channel".into(),
-                    joint_index: 0,
+                    joint_index,
                     proposal_hash: Digest32([0x11u8; 32]),
                     nonce: Digest32([0x22u8; 32]),
                     context_id: Digest32([0x33u8; 32]),

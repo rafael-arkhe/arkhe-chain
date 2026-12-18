@@ -1160,4 +1160,93 @@ mod tests {
         assert_eq!(out[0].torque_nm, 0.0);
         assert_eq!(out[0].stage, WatchdogStage::DeEnergized);
     }
+
+    #[test]
+    fn verify_dual_channel_fast_cycle_enforces_adr001_and_deenergizes_on_fault() {
+        let (mcu_key, gov_key) = test_keys();
+        let mut mcu = SafetyMcuController::new_stm32h7(
+            [SafetyLimits::default(); DOF_COUNT],
+            mcu_key,
+            gov_key.verifying_key(),
+        );
+        mcu.physical_key_reset_estop();
+
+        let intent_digest = [0xAB; 32];
+        let token = ProceedToken::sign(&gov_key, intent_digest, [0x11; 32], 1, 0, 5_000);
+        let init_frame = CanFdIntentFrame {
+            kind: CanFdCommandKind::Actuate33Dof,
+            sequence: 1,
+            intent_digest,
+            proceed_token: Some(token),
+        };
+        let (session_id, _) = mcu
+            .establish_authenticated_session(&init_frame)
+            .expect("estabelecer sessão autenticada");
+        let session_key = derive_mcu_session_key(
+            &gov_key.verifying_key(),
+            &mcu.mcu_verifying_key(),
+            intent_digest,
+            session_id,
+        );
+
+        let now_us = 20_000;
+        let mut samples = core::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 5.0, 500, 5.1, 510, now_us - 100)
+        });
+        let req = [JointActuationCommand {
+            joint_index: 0,
+            torque_nm: 10.0,
+            velocity_radps: 1.0,
+            position_rad: 0.1,
+        }; DOF_COUNT];
+        let mut out = [ClampedJointCommand::default(); DOF_COUNT];
+
+        // 1. Nominal -> ADMIT com receipt_hash não-nulo.
+        let mac1 = compute_mcu_session_request_mac(&session_key, session_id, 2, &intent_digest);
+        let (outcome, admit) = mcu
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                BrakeState::Released,
+                &samples,
+                now_us,
+                session_id,
+                2,
+                intent_digest,
+                &mac1,
+                &req,
+                &mut out,
+            )
+            .expect("ciclo rápido nominal deve aprovar");
+        assert!(outcome.actuation_permitted);
+        assert_ne!(admit.receipt_hash, [0u8; 32]);
+        assert_eq!(admit.verified_joints, DOF_COUNT);
+
+        // 2. Divergência dual-channel -> rejeita fail-closed e desenergiza o contator.
+        samples[32].secondary.torque_nm = 25.0;
+        let mac2 = compute_mcu_session_request_mac(&session_key, session_id, 3, &intent_digest);
+        let err = mcu
+            .verify_dual_channel_and_execute_33dof_fast_cycle(
+                BrakeState::Released,
+                &samples,
+                now_us,
+                session_id,
+                3,
+                intent_digest,
+                &mac2,
+                &req,
+                &mut out,
+            )
+            .expect_err("divergência dual-channel deve falhar fechado no fast-cycle");
+        assert!(matches!(
+            err,
+            McuCommandError::DualChannelTorqueRejected(
+                SafetyLayerViolation::CrossCheckDivergence {
+                    joint_index: 32,
+                    ..
+                }
+            )
+        ));
+        assert!(!mcu.is_contactor_energized());
+        assert_eq!(out[32].torque_nm, 0.0);
+        assert_eq!(out[32].stage, WatchdogStage::DeEnergized);
+    }
 }

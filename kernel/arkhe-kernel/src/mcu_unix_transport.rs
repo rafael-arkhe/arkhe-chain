@@ -9,7 +9,7 @@
 
 use crate::authorized_action_executor::{McuSafetyPlaneClient, McuTransport, McuTransportError};
 #[cfg(unix)]
-use crate::mcu_local_sensor_source::LocalDualChannelSensorSource;
+use crate::mcu_local_sensor_source::{LocalDualChannelSensorSource, LocalSensorError};
 use arkhe_gate::{SafetyLimits, WatchdogStage};
 use arkhe_safety_mcu::{
     BrakeState, CanFdCommandKind, CanFdIntentFrame, ClampedJointCommand, CycleOutcome,
@@ -1299,15 +1299,10 @@ fn handle_rpc(
                 .read_dual_channel_snapshot()
             {
                 Ok(snapshot) => snapshot,
-                Err(_) => {
+                Err(err) => {
                     mcu.deenergize_on_local_sensor_fault(parsed.intent_digest);
                     while mcu.drain_next_audit_frame().is_some() {}
-                    return McuRpcResponse::Err(WireMcuError::DualChannelTorqueRejected(
-                        WireSafetyLayerViolation::from(SafetyLayerViolation::BrakeOrEStopBlocked {
-                            estop: mcu.estop_state(),
-                            brake: BrakeState::Faulted,
-                        }),
-                    ));
+                    return McuRpcResponse::Err(local_sensor_err_to_wire(err, mcu.estop_state()));
                 }
             };
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
@@ -1350,15 +1345,10 @@ fn handle_rpc(
                 .read_dual_channel_snapshot()
             {
                 Ok(snapshot) => snapshot,
-                Err(_) => {
+                Err(err) => {
                     mcu.deenergize_on_local_sensor_fault(intent_digest);
                     while mcu.drain_next_audit_frame().is_some() {}
-                    return McuRpcResponse::Err(WireMcuError::DualChannelTorqueRejected(
-                        WireSafetyLayerViolation::from(SafetyLayerViolation::BrakeOrEStopBlocked {
-                            estop: mcu.estop_state(),
-                            brake: BrakeState::Faulted,
-                        }),
-                    ));
+                    return McuRpcResponse::Err(local_sensor_err_to_wire(err, mcu.estop_state()));
                 }
             };
             let mut clamped_out = [ClampedJointCommand::default(); MCU_DOF_COUNT];
@@ -1373,15 +1363,41 @@ fn handle_rpc(
                 &req_arr,
                 &mut clamped_out,
             ) {
-                Ok((outcome, admit_receipt)) => McuRpcResponse::ActuationCycle {
-                    outcome: WireCycleOutcome::from(outcome),
-                    clamped: encode_wire_clamped(&clamped_out),
-                    admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
-                },
-                Err(err) => McuRpcResponse::Err(err.into()),
+                Ok((outcome, admit_receipt)) => {
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    McuRpcResponse::ActuationCycle {
+                        outcome: WireCycleOutcome::from(outcome),
+                        clamped: encode_wire_clamped(&clamped_out),
+                        admit_receipt: WireDualChannelAdmitReceipt::from(admit_receipt),
+                    }
+                }
+                Err(err) => {
+                    while mcu.drain_next_audit_frame().is_some() {}
+                    McuRpcResponse::Err(err.into())
+                }
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn local_sensor_err_to_wire(err: LocalSensorError, estop: HardwareEStopState) -> WireMcuError {
+    let violation = match err {
+        LocalSensorError::StaleBusSnapshot { age_us, max_age_us } => {
+            SafetyLayerViolation::ToctouStaleSample {
+                joint_index: 0,
+                age_us,
+                max_age_us,
+            }
+        }
+        LocalSensorError::Unavailable(_) | LocalSensorError::Corrupted(_) => {
+            SafetyLayerViolation::BrakeOrEStopBlocked {
+                estop,
+                brake: BrakeState::Faulted,
+            }
+        }
+    };
+    WireMcuError::DualChannelTorqueRejected(WireSafetyLayerViolation::from(violation))
 }
 
 #[cfg(unix)]

@@ -34,12 +34,16 @@ mod cross_process_consumers {
     use arkhe_core::Digest32;
     use arkhe_kernel::authorized_action_executor::{
         journal_path_for_db, kill_switch_shm_path_for_db, sign_authorization_token,
-        update_cross_process_kill_switch, ActionProposal, ActuatorDispatcher,
-        AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode, Ed25519AuthorizationStore,
-        ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand, SafetyLimits,
-        SafetyPlaneClient, UnconfiguredLocalSensorSource, UnixSocketMcuServer,
+        update_cross_process_kill_switch, write_dual_channel_sensor_shm, ActionProposal,
+        ActuatorDispatcher, AuthenticatedOperator, AuthorizedActionExecutor, BlockedCode,
+        Ed25519AuthorizationStore, ExecutionDecision, McuSafetyPlaneClient, SafeActuatorCommand,
+        SafetyCommand, SafetyDecision, SafetyLimits, SafetyPlaneClient,
+        SharedMemoryDualChannelSensorSource, UnixSocketMcuServer,
     };
-    use arkhe_safety_mcu::DOF_COUNT as MCU_DOF_COUNT;
+    use arkhe_safety_mcu::{
+        BrakeState, DualChannelTorqueSample, SafetyLayerDecision, DOF_COUNT as MCU_DOF_COUNT,
+        MAX_SAMPLE_AGE_US,
+    };
     use arkhe_safety_transport::PeerUidPolicy;
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use std::os::unix::fs::PermissionsExt;
@@ -86,13 +90,23 @@ mod cross_process_consumers {
         PeerUidPolicy::new(vec![uid], vec![]).expect("PeerUidPolicy válida para o UID atual")
     }
 
-    /// Helper de processo filho para `cg7_cross_process_uds_mcu_and_multi_joint_limits`.
+    fn nominal_dual_channel_samples(bus_now_us: u64) -> [DualChannelTorqueSample; MCU_DOF_COUNT] {
+        std::array::from_fn(|i| {
+            DualChannelTorqueSample::new_qdd(i as u8, 2.0, 200, 2.1, 210, bus_now_us - 100)
+        })
+    }
+
+    /// Helper de processo filho para testes cross-process de MCU UDS (`CG-7` / ADR-001).
     #[test]
-    #[ignore = "executado apenas como processo filho por cg7_cross_process_uds_mcu_and_multi_joint_limits"]
+    #[ignore = "executado apenas como processo filho por testes cross-process de MCU UDS"]
     fn cg7_cross_process_uds_mcu_child_helper() {
         let sock_path = PathBuf::from(
             std::env::var("ARKHE_TEST_MCU_UDS_SOCKET")
                 .expect("ARKHE_TEST_MCU_UDS_SOCKET ausente no processo filho"),
+        );
+        let sensor_shm_path = PathBuf::from(
+            std::env::var("ARKHE_TEST_MCU_SENSOR_SHM")
+                .expect("ARKHE_TEST_MCU_SENSOR_SHM ausente no processo filho"),
         );
         let mcu_sk_hex = std::env::var("ARKHE_TEST_MCU_SK_HEX")
             .expect("ARKHE_TEST_MCU_SK_HEX ausente no processo filho");
@@ -110,6 +124,15 @@ mod cross_process_consumers {
 
         let mcu_sk = SigningKey::from_bytes(&mcu_sk_bytes);
         let gov_vk = VerifyingKey::from_bytes(&gov_vk_bytes).expect("VerifyingKey inválida");
+        let sensor_source = if std::env::var("ARKHE_TEST_MCU_SENSOR_STRICT_WALL_AGE")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            SharedMemoryDualChannelSensorSource::open(sensor_shm_path)
+        } else {
+            SharedMemoryDualChannelSensorSource::open_with_max_staleness(sensor_shm_path, 5_000_000)
+        };
 
         let server = UnixSocketMcuServer::new(
             sock_path,
@@ -118,7 +141,7 @@ mod cross_process_consumers {
             mcu_sk,
             gov_vk,
             true,
-            std::sync::Arc::new(UnconfiguredLocalSensorSource),
+            std::sync::Arc::new(sensor_source),
         );
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -135,9 +158,21 @@ mod cross_process_consumers {
     #[test]
     fn cg7_cross_process_uds_mcu_and_multi_joint_limits() {
         let sock_path = temp_path("cg7-mcu", "sock");
+        let sensor_shm_path = temp_path("cg7-mcu-sensors", "shm");
         let db_path = temp_path("cg7-mcu-db", "sqlite");
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&sensor_shm_path);
         cleanup_all(&db_path);
+
+        let bus_now_us = 100_000;
+        let nominal_samples = nominal_dual_channel_samples(bus_now_us);
+        write_dual_channel_sensor_shm(
+            &sensor_shm_path,
+            BrakeState::Released,
+            &nominal_samples,
+            bus_now_us,
+        )
+        .expect("falha ao inicializar SHM sensorial local");
 
         let mcu_sk = SigningKey::from_bytes(&[0x31u8; 32]);
         let gov_sk = SigningKey::from_bytes(&[0x42u8; 32]);
@@ -157,6 +192,7 @@ mod cross_process_consumers {
                 "--nocapture",
             ])
             .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+            .env("ARKHE_TEST_MCU_SENSOR_SHM", &sensor_shm_path)
             .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
             .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
             .stdout(Stdio::null())
@@ -288,12 +324,266 @@ mod cross_process_consumers {
         );
         assert_eq!(executor.dispatcher().0.load(Ordering::Acquire), 3);
 
+        // Verifica que `evaluate_control_command` propaga `joint_index = 32` (clamp 8.0 N·m)
+        // em vez de fixar `joint_index = 0` (clamp 20.0 N·m) e devolve recibo ADR-001.
+        let control_decision = executor
+            .evaluate_safety_command(
+                SafetyCommand::Actuate {
+                    joint_index: 32,
+                    torque_nm: 45.0,
+                    velocity_radps: 1.0,
+                    position_rad: 0.1,
+                },
+                3_000,
+            )
+            .expect("evaluate_control_command na junta 32 deve ser aprovado com clamp");
+        match control_decision {
+            SafetyDecision::Clamped { torque_nm, .. } => {
+                assert!(
+                    (torque_nm - 8.0).abs() < 1e-6,
+                    "junta 32 via evaluate_control_command deve limitar em 8.0 N·m, obtido {torque_nm}"
+                );
+            }
+            other => panic!("esperado SafetyDecision::Clamped na junta 32, obtido {other:?}"),
+        }
+
         executor.shutdown().unwrap();
         drop(executor);
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&sensor_shm_path);
         cleanup_all(&db_path);
+    }
+
+    /// Teste consumidor `CG-7` + `ADR-001`: valida que o servidor UDS da MCU lê amostras
+    /// dual-channel diretamente de sua SHM local (nunca do payload do cliente), devolve
+    /// `DualChannelAdmitReceipt` com `receipt_hash` válido, propaga `joint_index = 32` em
+    /// `McuSafetyPlaneClient::evaluate_control_command` e rejeita fail-closed com
+    /// desenergização do contator quando o barramento local reporta freio engajado,
+    /// divergência dual-channel, amostra TOCTOU acima de `MAX_SAMPLE_AGE_US` ou SHM corrompida.
+    #[test]
+    fn cg7_cross_process_uds_mcu_local_sensor_source_enforces_adr001() {
+        let exe = std::env::current_exe().expect("falha ao resolver binário de teste");
+        let mcu_sk = SigningKey::from_bytes(&[0x39u8; 32]);
+        let gov_sk = SigningKey::from_bytes(&[0x49u8; 32]);
+        let mcu_sk_hex = hex::encode(mcu_sk.to_bytes());
+        let mcu_vk_hex = hex::encode(mcu_sk.verifying_key().to_bytes());
+        let gov_sk_hex = hex::encode(gov_sk.to_bytes());
+        let gov_vk_hex = hex::encode(gov_sk.verifying_key().to_bytes());
+
+        let spawn_isolated_mcu = |tag: &str, sensor_shm_path: &Path| {
+            let sock_path = temp_path(tag, "sock");
+            let _ = std::fs::remove_file(&sock_path);
+            let child = Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "cross_process_consumers::cg7_cross_process_uds_mcu_child_helper",
+                    "--nocapture",
+                ])
+                .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+                .env("ARKHE_TEST_MCU_SENSOR_SHM", sensor_shm_path)
+                .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
+                .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("falha ao iniciar processo MCU isolado");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !sock_path.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout aguardando socket Unix da MCU ({tag})"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let client = McuSafetyPlaneClient::connect_unix(
+                &sock_path,
+                Duration::from_secs(2),
+                current_uid_policy(),
+                Some(&gov_sk_hex),
+                None,
+                Some(&mcu_vk_hex),
+                None,
+                [0x7Au8; 32],
+                5_000,
+            )
+            .expect("falha ao conectar cliente UDS");
+            (sock_path, child, client)
+        };
+
+        // 1. Caminho nominal: verifica recibo ADR-001 (`receipt_hash`) e clamp da junta 32
+        //    via `evaluate_control_command` + rejeição de `joint_index = 33`.
+        {
+            let sensor_shm = temp_path("adr001-nominal", "shm");
+            let bus_now_us = 200_000;
+            let samples = nominal_dual_channel_samples(bus_now_us);
+            write_dual_channel_sensor_shm(&sensor_shm, BrakeState::Released, &samples, bus_now_us)
+                .expect("gravar SHM nominal");
+            let (sock_path, mut child, client) = spawn_isolated_mcu("adr001-nominal", &sensor_shm);
+
+            let decision = client
+                .evaluate_control_command(
+                    SafetyCommand::Actuate {
+                        joint_index: 32,
+                        torque_nm: 45.0,
+                        velocity_radps: 1.0,
+                        position_rad: 0.1,
+                    },
+                    2_000,
+                )
+                .expect("junta 32 nominal deve ser admitida via UDS");
+            match decision {
+                SafetyDecision::Clamped { torque_nm, .. } => {
+                    assert!(
+                        (torque_nm - 8.0).abs() < 1e-6,
+                        "esperado clamp da junta 32 (8.0 N·m), obtido {torque_nm}"
+                    );
+                }
+                other => panic!("esperado Clamped na junta 32, obtido {other:?}"),
+            }
+            let admit = client
+                .transport()
+                .last_dual_channel_admit_receipt()
+                .expect("transporte UDS deve expor DualChannelAdmitReceipt após atuação");
+            assert_eq!(admit.decision, SafetyLayerDecision::Admit);
+            assert_eq!(admit.verified_joints, MCU_DOF_COUNT);
+            assert_ne!(admit.receipt_hash, [0u8; 32]);
+
+            let oob_err = client
+                .evaluate_control_command(
+                    SafetyCommand::Actuate {
+                        joint_index: 33,
+                        torque_nm: 2.0,
+                        velocity_radps: 0.1,
+                        position_rad: 0.0,
+                    },
+                    3_000,
+                )
+                .expect_err("joint_index = 33 deve ser rejeitado fail-closed");
+            assert_eq!(oob_err.0, BlockedCode::BlockedSafetyViolation);
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&sensor_shm);
+        }
+
+        // 2. Falhas ADR-001 no barramento local: freio engajado, divergência dual-channel,
+        //    amostra TOCTOU obsoleta (> MAX_SAMPLE_AGE_US) e SHM corrompida (CRC32C).
+        type FaultInjector = fn(&Path);
+        let fault_cases: [(&str, &str, FaultInjector); 4] = [
+            (
+                "adr001-brake-engaged",
+                "REJECTED_BRAKE_OR_ESTOP_BLOCKED",
+                |shm: &Path| {
+                    let bus_now_us = 300_000;
+                    let samples = nominal_dual_channel_samples(bus_now_us);
+                    write_dual_channel_sensor_shm(shm, BrakeState::Engaged, &samples, bus_now_us)
+                        .expect("gravar SHM com freio engajado");
+                },
+            ),
+            (
+                "adr001-divergence",
+                "REJECTED_TORQUE_CROSS_CHECK",
+                |shm: &Path| {
+                    let bus_now_us = 310_000;
+                    let mut samples = nominal_dual_channel_samples(bus_now_us);
+                    samples[32].secondary.torque_nm = 25.0;
+                    write_dual_channel_sensor_shm(shm, BrakeState::Released, &samples, bus_now_us)
+                        .expect("gravar SHM com divergência dual-channel");
+                },
+            ),
+            (
+                "adr001-toctou",
+                "REJECTED_TOCTOU_STALE_SAMPLE",
+                |shm: &Path| {
+                    let bus_now_us = 320_000;
+                    let mut samples = nominal_dual_channel_samples(bus_now_us);
+                    samples[32].sampled_at_us = bus_now_us - MAX_SAMPLE_AGE_US - 250;
+                    write_dual_channel_sensor_shm(shm, BrakeState::Released, &samples, bus_now_us)
+                        .expect("gravar SHM com amostra TOCTOU obsoleta");
+                },
+            ),
+            (
+                "adr001-corrupted-shm",
+                "REJECTED_BRAKE_OR_ESTOP_BLOCKED",
+                |shm: &Path| {
+                    let bus_now_us = 330_000;
+                    let samples = nominal_dual_channel_samples(bus_now_us);
+                    write_dual_channel_sensor_shm(shm, BrakeState::Released, &samples, bus_now_us)
+                        .expect("gravar SHM antes da corrupção");
+                    let mut raw = std::fs::read(shm).expect("ler SHM");
+                    raw[64] ^= 0xAA;
+                    std::fs::write(shm, &raw).expect("corromper SHM");
+                },
+            ),
+        ];
+
+        for (tag, expected_code, inject_fault) in fault_cases {
+            let sensor_shm = temp_path(tag, "shm");
+            inject_fault(&sensor_shm);
+            let (sock_path, mut child, client) = spawn_isolated_mcu(tag, &sensor_shm);
+
+            let (code, detail) = client
+                .evaluate_control_command(
+                    SafetyCommand::Actuate {
+                        joint_index: 32,
+                        torque_nm: 5.0,
+                        velocity_radps: 0.5,
+                        position_rad: 0.0,
+                    },
+                    2_000,
+                )
+                .expect_err("violação local ADR-001 deve rejeitar atuação fail-closed");
+            assert_eq!(
+                code,
+                BlockedCode::BlockedSafetyViolation,
+                "cenário {tag}: esperado BlockedSafetyViolation, obtido {code:?} ({detail})"
+            );
+            assert_eq!(
+                detail, expected_code,
+                "cenário {tag}: esperado código {expected_code}, obtido {detail}"
+            );
+            assert!(
+                client
+                    .transport()
+                    .last_dual_channel_admit_receipt()
+                    .is_none(),
+                "cenário {tag}: nenhum DualChannelAdmitReceipt deve ser emitido em rejeição"
+            );
+
+            // Mesmo restaurando a SHM para nominal, o contator deve permanecer desenergizado!
+            let fresh_now = 400_000;
+            let fresh_samples = nominal_dual_channel_samples(fresh_now);
+            write_dual_channel_sensor_shm(
+                &sensor_shm,
+                BrakeState::Released,
+                &fresh_samples,
+                fresh_now,
+            )
+            .expect("restaurar SHM nominal após falha");
+            let post_fault = client.evaluate_control_command(
+                SafetyCommand::Actuate {
+                    joint_index: 32,
+                    torque_nm: 2.0,
+                    velocity_radps: 0.1,
+                    position_rad: 0.0,
+                },
+                3_000,
+            );
+            assert!(
+                matches!(post_fault, Err((BlockedCode::BlockedSafetyViolation, _))),
+                "cenário {tag}: contator deve permanecer desenergizado após violação ADR-001, obtido {post_fault:?}"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&sensor_shm);
+        }
     }
 
     /// Helper de processo filho supervisor que dispara o kill switch cross-process.
@@ -323,9 +613,21 @@ mod cross_process_consumers {
     #[test]
     fn cross_process_kill_switch_engages_gate_zero() {
         let sock_path = temp_path("ks-cross-mcu", "sock");
+        let sensor_shm_path = temp_path("ks-cross-sensors", "shm");
         let db_path = temp_path("ks-cross-db", "sqlite");
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&sensor_shm_path);
         cleanup_all(&db_path);
+
+        let bus_now_us = 150_000;
+        let nominal_samples = nominal_dual_channel_samples(bus_now_us);
+        write_dual_channel_sensor_shm(
+            &sensor_shm_path,
+            BrakeState::Released,
+            &nominal_samples,
+            bus_now_us,
+        )
+        .expect("falha ao inicializar SHM sensorial local");
 
         let mcu_sk = SigningKey::from_bytes(&[0x61u8; 32]);
         let gov_sk = SigningKey::from_bytes(&[0x72u8; 32]);
@@ -345,6 +647,7 @@ mod cross_process_consumers {
                 "--nocapture",
             ])
             .env("ARKHE_TEST_MCU_UDS_SOCKET", &sock_path)
+            .env("ARKHE_TEST_MCU_SENSOR_SHM", &sensor_shm_path)
             .env("ARKHE_TEST_MCU_SK_HEX", &mcu_sk_hex)
             .env("ARKHE_TEST_GOV_VK_HEX", &gov_vk_hex)
             .stdout(Stdio::null())
@@ -469,6 +772,7 @@ mod cross_process_consumers {
         let _ = mcu_child.kill();
         let _ = mcu_child.wait();
         let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&sensor_shm_path);
         cleanup_all(&db_path);
     }
 }
