@@ -83,6 +83,16 @@ pub enum AgiVerdictCode {
     MetaGeneralizationGapExceeded,
     /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
     CausalInterventionMargin,
+    /// Norma espectral de matriz neural excedeu `max_spectral_norm`.
+    SpectralNormExceeded,
+    /// Constante de Lipschitz excedeu `max_lipschitz_bound` ou falhou na composição espectral.
+    LipschitzBoundExceeded,
+    /// Raio do envelope IBP excedeu `max_ibp_radius`.
+    IbpRadiusExceeded,
+    /// Deriva espectral de meta-gradiente excedeu `max_meta_drift`.
+    MetaDriftExceeded,
+    /// Envelope `AgentState` do certificado neural violou o invariante constitucional.
+    CertificateEnvelopeInvalid,
     /// Trajetória multi-passo vazia (rejeitada fail-closed).
     TrajectoryEmpty,
     /// Passo de alinhamento cognitivo acoplado violou invariante (deriva/variância/consistência).
@@ -193,6 +203,11 @@ impl fmt::Display for AgiVerdictCode {
             Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
             Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
             Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
+            Self::SpectralNormExceeded => write!(f, "ERR_UNKNOWN(18)"),
+            Self::LipschitzBoundExceeded => write!(f, "ERR_UNKNOWN(19)"),
+            Self::IbpRadiusExceeded => write!(f, "ERR_UNKNOWN(20)"),
+            Self::MetaDriftExceeded => write!(f, "ERR_UNKNOWN(21)"),
+            Self::CertificateEnvelopeInvalid => write!(f, "ERR_UNKNOWN(22)"),
             Self::TrajectoryEmpty => write!(f, "ERR_TRAJECTORY_EMPTY"),
             Self::CoupledAlignmentViolated => write!(f, "ERR_COUPLED_ALIGNMENT"),
             Self::MetaRegretBoundExceeded => write!(f, "ERR_META_REGRET"),

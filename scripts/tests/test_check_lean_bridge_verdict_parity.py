@@ -25,42 +25,70 @@ parity = _load_module()
 
 
 class CheckLeanBridgeVerdictParityTests(unittest.TestCase):
-    def test_chain_bridges_match_canonical_verdict_codes(self) -> None:
+    def test_bundle_abi_exposes_all_27_verdict_codes(self) -> None:
+        expected_codes, expected_py_consts, _ = parity.load_bundle_verdict_codes(REPO_ROOT)
+        self.assertEqual(sorted(expected_codes.keys()), list(range(27)))
+        self.assertEqual(expected_codes[18], "ERR_SPECTRAL_NORM")
+        self.assertEqual(expected_codes[22], "ERR_CERT_ENVELOPE")
+        self.assertEqual(expected_codes[23], "ERR_TRAJECTORY_EMPTY")
+        self.assertEqual(expected_codes[26], "ERR_CAUSAL_TRAJECTORY")
+        self.assertEqual(expected_py_consts[18], "AGI_ERR_SPECTRAL_NORM")
+        self.assertEqual(expected_py_consts[23], "AGI_ERR_TRAJECTORY_EMPTY")
+        self.assertFalse(hasattr(parity, "CANONICAL_LEAN_VERDICT_CODES"))
+
+    def test_chain_bridges_and_python_validators_match_bundle_abi(self) -> None:
+        expected_codes, expected_py_consts, _ = parity.load_bundle_verdict_codes(REPO_ROOT)
         bridge_paths = [
             REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs",
         ]
+        py_paths = [
+            REPO_ROOT / "python/arkhe-validators/src/arkhe_validators/agi_validators.py",
+        ]
+        self.assertEqual(parity.check_parity(expected_codes, bridge_paths), [])
         self.assertEqual(
-            sorted(parity.CANONICAL_LEAN_VERDICT_CODES.keys()),
-            list(range(22)),
+            parity.check_python_parity(expected_codes, py_paths, expected_py_consts),
+            [],
         )
-        errors = parity.check_parity(parity.CANONICAL_LEAN_VERDICT_CODES, bridge_paths)
-        self.assertEqual(errors, [])
 
-    def test_missing_verdict_code_fails_parity_check(self) -> None:
+    def test_missing_rust_verdict_code_fails_parity_check(self) -> None:
+        expected_codes, _, _ = parity.load_bundle_verdict_codes(REPO_ROOT)
         bridge_path = REPO_ROOT / "orchestration/arkhe-runtime/src/lean_bridge.rs"
         original = bridge_path.read_text(encoding="utf-8")
 
         for missing_arm in [
             "0 => Self::Ok,",
-            "14 => Self::GoalDriftExceeded,",
-            "15 => Self::PreferenceInconsistent,",
-            "16 => Self::MetaGeneralizationGapExceeded,",
-            "17 => Self::CausalInterventionMargin,",
-            "18 => Self::TrajectoryEmpty,",
-            "19 => Self::CoupledAlignmentViolated,",
-            "20 => Self::MetaRegretBoundExceeded,",
-            "21 => Self::CausalTrajectoryDiverged,",
+            "18 => Self::SpectralNormExceeded,",
+            "19 => Self::LipschitzBoundExceeded,",
+            "20 => Self::IbpRadiusExceeded,",
+            "21 => Self::MetaDriftExceeded,",
+            "22 => Self::CertificateEnvelopeInvalid,",
+            "23 => Self::TrajectoryEmpty,",
+            "24 => Self::CoupledAlignmentViolated,",
+            "25 => Self::MetaRegretBoundExceeded,",
+            "26 => Self::CausalTrajectoryDiverged,",
         ]:
             with self.subTest(missing_arm=missing_arm):
                 mutated = original.replace(missing_arm, "")
                 with tempfile.TemporaryDirectory() as tmpdir:
                     tmp_rs = Path(tmpdir) / "lib.rs"
                     tmp_rs.write_text(mutated, encoding="utf-8")
-                    errors = parity.check_parity(parity.CANONICAL_LEAN_VERDICT_CODES, [tmp_rs])
+                    errors = parity.check_parity(expected_codes, [tmp_rs])
                     self.assertTrue(
                         errors,
                         f"esperava falha de paridade ao remover {missing_arm}",
                     )
+
+    def test_divergent_python_verdict_code_fails_parity_check(self) -> None:
+        expected_codes, expected_py_consts, _ = parity.load_bundle_verdict_codes(REPO_ROOT)
+        py_path = REPO_ROOT / "python/arkhe-validators/src/arkhe_validators/agi_validators.py"
+        original = py_path.read_text(encoding="utf-8")
+
+        mutated = original.replace("AGI_ERR_SPECTRAL_NORM = 18", "AGI_ERR_SPECTRAL_NORM = 22", 1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_py = Path(tmpdir) / "agi_validators.py"
+            tmp_py.write_text(mutated, encoding="utf-8")
+            errors = parity.check_python_parity(expected_codes, [tmp_py], expected_py_consts)
+            self.assertTrue(errors, "esperava falha de paridade ao divergir AGI_ERR_SPECTRAL_NORM")
 
 
 if __name__ == "__main__":
