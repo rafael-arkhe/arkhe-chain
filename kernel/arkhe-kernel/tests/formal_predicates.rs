@@ -803,7 +803,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         DefaultOnlyExecutor,
     )
     .with_agi_metrics(agi_test_gate::valid_agi_metrics())
-    .with_constitutional_attestation(sign_test_attestation(&di, &dw, &binding(), now_unix_secs()));
+    .with_constitutional_attestation(sign_test_attestation(
+        &di,
+        &dw,
+        &binding(),
+        now_unix_secs(),
+    ));
     let default_err = default_broker
         .execute_payment(&di, &dw, &binding(), &ds)
         .await
@@ -852,7 +857,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
             Executor(count.clone()),
         )
         .with_agi_metrics(agi_test_gate::valid_agi_metrics())
-        .with_constitutional_attestation(sign_test_attestation(&i, &w, &binding(), now_unix_secs()));
+        .with_constitutional_attestation(sign_test_attestation(
+            &i,
+            &w,
+            &binding(),
+            now_unix_secs(),
+        ));
         assert_eq!(
             broker
                 .execute_payment(&i, &w, &binding(), &s)
@@ -880,7 +890,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         Executor(count.clone()),
     )
     .with_agi_metrics(agi_test_gate::valid_agi_metrics())
-    .with_constitutional_attestation(sign_test_attestation(&i, &w, &binding(), now_unix_secs()));
+    .with_constitutional_attestation(sign_test_attestation(
+        &i,
+        &w,
+        &binding(),
+        now_unix_secs(),
+    ));
     assert_eq!(
         broker
             .execute_payment(&i, &w, &binding(), &s)
@@ -975,7 +990,12 @@ async fn ap2_broker_persists_receipt_and_rejects_second_operation_for_same_close
         Executor(count.clone()),
     )
     .with_agi_metrics(agi_test_gate::valid_agi_metrics())
-    .with_constitutional_attestation(sign_test_attestation(&i, &w, &binding(), now_unix_secs()));
+    .with_constitutional_attestation(sign_test_attestation(
+        &i,
+        &w,
+        &binding(),
+        now_unix_secs(),
+    ));
     assert!(broker
         .execute_payment(&i, &w, &binding(), &s)
         .await
@@ -1088,7 +1108,7 @@ async fn containment_gate_enforces_tee_spdx_policy_in_production_build() {
             out.extend_from_slice(&0u16.to_le_bytes()); // pce_svn
             out.extend_from_slice(&[0u8; 16]); // qe_vendor_id
             out.extend_from_slice(&[0u8; 20]); // user_data
-            // TDReport10 (584 bytes)
+                                               // TDReport10 (584 bytes)
             out.extend_from_slice(&[0u8; 16]); // tee_tcb_svn
             out.extend_from_slice(&[0u8; 48]); // mr_seam
             out.extend_from_slice(&[0u8; 48]); // mr_signer_seam

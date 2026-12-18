@@ -409,7 +409,10 @@ async fn cg7_sigkill_arkhe_process_does_not_interrupt_safety_daemon() {
         // Sem `sim-test-only`, o binário de produção usa `FailClosedFsoePlcBridge`:
         // antes do primeiro tick de 10 ms o estado é `Nominal`; após o tick, falha fechado em `ActiveStop`.
         assert!(
-            matches!(hb.safety_state, EStopState::Nominal | EStopState::ActiveStop),
+            matches!(
+                hb.safety_state,
+                EStopState::Nominal | EStopState::ActiveStop
+            ),
             "unexpected initial state without sim-test-only: {:?}",
             hb.safety_state
         );
