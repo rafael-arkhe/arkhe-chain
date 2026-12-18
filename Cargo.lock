@@ -2836,7 +2836,7 @@ dependencies = [
 [[package]]
 name = "arkhe-safety-lease-core"
 version = "0.2.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=7632fc86f5f66847baed3630a44571fc824dfe01#7632fc86f5f66847baed3630a44571fc824dfe01"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=b045f0b578a99c81bc2a41c76fe783a1ddc5bc76#b045f0b578a99c81bc2a41c76fe783a1ddc5bc76"
 dependencies = [
  "ed25519-dalek",
  "hex",
