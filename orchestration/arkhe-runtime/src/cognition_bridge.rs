@@ -5,7 +5,7 @@
 //! - forwards live `CognitiveProposal` and `TelemetryInput` signals through
 //!   `LiveAcalTelemetryAdapter` (`BroadcastToMetacognition` + `AttentionSchemaSelfModel`)
 //!   for strictly observational ACAL monitoring with zero execution or signing authority;
-//! - mirrors bridged ACAL IPC telemetry (`acal-ipc/v1`) from the Python/Rust bridge
+//! - mirrors bridged ACAL IPC telemetry (`acal-ipc/v2`) from the Python/Rust bridge
 //!   into [`arkhe_metacognition::MetacognitiveGate`] via [`MetacognitiveAcalAdapter`],
 //!   without granting execution authority outside `ContainmentGate`.
 
@@ -31,6 +31,7 @@ use arkhe_metacognition::{
     ProcessSelfReport, SelfModelScope, TauEpistemicStatus, MIN_BASELINE_SEEDS,
 };
 
+use crate::acal_monitor::AcalMonitorService;
 use crate::Runtime;
 
 /// Adaptador Rust que conecta a telemetria ACAL recebida da ponte IPC ao
@@ -96,86 +97,95 @@ fn digest_from_ipc_id(id: &str) -> CognitionDigest32 {
 }
 
 #[cfg(feature = "cognition-full")]
+pub(crate) fn ingest_acal_into_gate(
+    gate: &mut MetacognitiveGate,
+    telemetry: &AcalTelemetryIpc,
+) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+    // Fail-closed antes de qualquer mutação de estado em `gate`.
+    telemetry.validate()?;
+    let actual_transition = parse_control_transition(&telemetry.observation.actual_transition)?;
+    let _ = parse_control_transition(&telemetry.self_report.reported_transition)?;
+
+    // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`.
+    if !telemetry.broadcast_event.broadcast_active {
+        let _ = gate.lesion_broadcast();
+    }
+    if !telemetry.broadcast_event.metacognition_active {
+        let _ = gate.lesion_metacognition();
+    }
+    if !telemetry.self_report.schema_active {
+        let _ = gate.lesion_attention_schema();
+    }
+    if !telemetry.self_report.process_model_active {
+        let _ = gate.lesion_process_self_model();
+    }
+
+    let broadcast_id = digest_from_ipc_id(&telemetry.broadcast_event.broadcast_id);
+    let event = BroadcastEvent {
+        broadcast_id,
+        source_module: telemetry.broadcast_event.source_module.clone(),
+        salience_bps: telemetry.broadcast_event.salience_bps,
+        noise_level: telemetry.broadcast_event.noise_level,
+        evidence_refs: vec![broadcast_id],
+    };
+    let marker = gate.on_broadcast(&event);
+    let status = gate.attended_status();
+
+    let competing_signals: Vec<CompetingSignal> = telemetry
+        .observation
+        .competing_signals
+        .iter()
+        .map(|sig| CompetingSignal {
+            signal_id: digest_from_ipc_id(&sig.signal_id),
+            label: sig.label.clone(),
+            salience_bps: sig.salience_bps,
+            noise_level: sig.noise_level,
+        })
+        .collect();
+
+    let observation = AttentionProcessObservation {
+        step_index: telemetry.observation.step_index,
+        competing_signals,
+        attended_focus_id: digest_from_ipc_id(&telemetry.observation.attended_focus_id),
+        actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
+        actual_competition_bps: telemetry.observation.actual_competition_bps,
+        actual_transition,
+        first_order_task_succeeded: telemetry.observation.first_order_task_succeeded,
+    };
+
+    let snapshot = gate.update_attention_schema(&observation);
+    let self_report = gate.metacognitive_self_report();
+
+    Ok(AcalBridgeIngestReport {
+        provenance: telemetry.provenance.clone(),
+        tau_status: telemetry.tau_status,
+        modeling_scope: scope_to_str(self_report.modeling_scope).to_string(),
+        broadcast_attended: marker.as_ref().is_some_and(|m| m.attended),
+        effective_noise: marker
+            .as_ref()
+            .map_or(status.last_effective_noise, |m| m.effective_noise),
+        calibrated_confidence_bps: marker.as_ref().and_then(|m| m.calibrated_confidence_bps),
+        exceeds_noise_threshold: marker
+            .as_ref()
+            .map_or(status.noise_amplified, |m| m.exceeds_noise_threshold),
+        reported_focus_share_bps: self_report.reported_focus_share_bps,
+        reported_competition_bps: self_report.reported_competition_bps,
+        reported_transition: transition_to_str(self_report.reported_transition).to_string(),
+        process_confidence_bps: self_report.process_confidence_bps,
+        schema_active: self_report.schema_active,
+        process_model_active: self_report.process_model_active,
+        focus_dwell_steps: snapshot.focus_dwell_steps,
+        focus_transitions_tracked: snapshot.focus_transitions_tracked,
+    })
+}
+
+#[cfg(feature = "cognition-full")]
 impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
     fn ingest_acal_telemetry(
         &mut self,
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
-        // Fail-closed antes de qualquer mutação de estado em `self.gate`.
-        telemetry.validate()?;
-        let actual_transition = parse_control_transition(&telemetry.observation.actual_transition)?;
-        let _ = parse_control_transition(&telemetry.self_report.reported_transition)?;
-
-        // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`.
-        if !telemetry.broadcast_event.broadcast_active {
-            let _ = self.gate.lesion_broadcast();
-        }
-        if !telemetry.broadcast_event.metacognition_active {
-            let _ = self.gate.lesion_metacognition();
-        }
-        if !telemetry.self_report.schema_active {
-            let _ = self.gate.lesion_attention_schema();
-        }
-        if !telemetry.self_report.process_model_active {
-            let _ = self.gate.lesion_process_self_model();
-        }
-
-        let broadcast_id = digest_from_ipc_id(&telemetry.broadcast_event.broadcast_id);
-        let event = BroadcastEvent {
-            broadcast_id,
-            source_module: telemetry.broadcast_event.source_module.clone(),
-            salience_bps: telemetry.broadcast_event.salience_bps,
-            noise_level: telemetry.broadcast_event.noise_level,
-            evidence_refs: vec![broadcast_id],
-        };
-        let marker = self.gate.on_broadcast(&event);
-        let status = self.gate.attended_status();
-
-        let competing_signals: Vec<CompetingSignal> = telemetry
-            .observation
-            .competing_signals
-            .iter()
-            .map(|sig| CompetingSignal {
-                signal_id: digest_from_ipc_id(&sig.signal_id),
-                label: sig.label.clone(),
-                salience_bps: sig.salience_bps,
-                noise_level: sig.noise_level,
-            })
-            .collect();
-
-        let observation = AttentionProcessObservation {
-            step_index: telemetry.observation.step_index,
-            competing_signals,
-            attended_focus_id: digest_from_ipc_id(&telemetry.observation.attended_focus_id),
-            actual_focus_share_bps: telemetry.observation.actual_focus_share_bps,
-            actual_competition_bps: telemetry.observation.actual_competition_bps,
-            actual_transition,
-            first_order_task_succeeded: telemetry.observation.first_order_task_succeeded,
-        };
-
-        let snapshot = self.gate.update_attention_schema(&observation);
-        let self_report = self.gate.metacognitive_self_report();
-
-        Ok(AcalBridgeIngestReport {
-            tau_status: telemetry.tau_status,
-            modeling_scope: scope_to_str(self_report.modeling_scope).to_string(),
-            broadcast_attended: marker.as_ref().is_some_and(|m| m.attended),
-            effective_noise: marker
-                .as_ref()
-                .map_or(status.last_effective_noise, |m| m.effective_noise),
-            calibrated_confidence_bps: marker.as_ref().and_then(|m| m.calibrated_confidence_bps),
-            exceeds_noise_threshold: marker
-                .as_ref()
-                .map_or(status.noise_amplified, |m| m.exceeds_noise_threshold),
-            reported_focus_share_bps: self_report.reported_focus_share_bps,
-            reported_competition_bps: self_report.reported_competition_bps,
-            reported_transition: transition_to_str(self_report.reported_transition).to_string(),
-            process_confidence_bps: self_report.process_confidence_bps,
-            schema_active: self_report.schema_active,
-            process_model_active: self_report.process_model_active,
-            focus_dwell_steps: snapshot.focus_dwell_steps,
-            focus_transitions_tracked: snapshot.focus_transitions_tracked,
-        })
+        ingest_acal_into_gate(&mut self.gate, telemetry)
     }
 
     fn lesion_metacognition(&mut self) -> bool {
@@ -195,40 +205,99 @@ impl AcalBridgeAdapter for MetacognitiveAcalAdapter {
     }
 }
 
+/// Relatório combinado de separação estatística ACAL via teste `t` de Welch
+/// (`n >= 20`, `p < 0.05`) cobrindo ruído efetivo (GWT+HOT) e dissociação AST
+/// (`process_confidence_bps`).
+#[cfg(feature = "cognition-full")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgedAcalSeparationReport {
+    /// Separação estatística de `effective_noise` sob lesão de metacognição.
+    pub noise_separation: NoiseThresholdBaselineReport,
+    /// Separação estatística da perda de confiança processual (`10_000 - process_confidence_bps`)
+    /// sob lesão de Attention Schema (AST).
+    pub ast_dissociation: NoiseThresholdBaselineReport,
+    /// Média de `process_confidence_bps` no regime acoplado.
+    pub coupled_process_confidence_mean_bps: f64,
+    /// Média de `process_confidence_bps` no regime com AST lesionado.
+    pub lesioned_ast_process_confidence_mean_bps: f64,
+}
+
 /// Avalia em modo fail-closed a separação estatística via teste `t` de Welch
 /// (`n >= 20` seeds, `p < 0.05`) sobre relatórios ACAL ingeridos da ponte IPC
-/// nos regimes acoplado e lesionado, sem mutar qualquer estado em caso de erro.
+/// tanto em `effective_noise` (metacognição) quanto em dissociação AST
+/// (`process_confidence_bps`), sem mutar qualquer estado em caso de erro.
 #[cfg(feature = "cognition-full")]
 pub fn verify_bridged_acal_separation(
     coupled_reports: &[AcalBridgeIngestReport],
-    lesioned_reports: &[AcalBridgeIngestReport],
-) -> Result<NoiseThresholdBaselineReport, BaselineCalibrationError> {
-    if coupled_reports.len() < MIN_BASELINE_SEEDS || lesioned_reports.len() < MIN_BASELINE_SEEDS {
+    lesioned_meta_reports: &[AcalBridgeIngestReport],
+    lesioned_ast_reports: &[AcalBridgeIngestReport],
+) -> Result<BridgedAcalSeparationReport, BaselineCalibrationError> {
+    let min_observed = coupled_reports
+        .len()
+        .min(lesioned_meta_reports.len())
+        .min(lesioned_ast_reports.len());
+    if min_observed < MIN_BASELINE_SEEDS {
         return Err(BaselineCalibrationError::InsufficientSeeds {
-            observed: coupled_reports.len().min(lesioned_reports.len()),
+            observed: min_observed,
             required: MIN_BASELINE_SEEDS,
         });
     }
-    let coupled_noise: Vec<f64> = coupled_reports.iter().map(|r| r.effective_noise).collect();
-    let lesioned_noise: Vec<f64> = lesioned_reports.iter().map(|r| r.effective_noise).collect();
     let criteria = FalsificationCriteria {
         min_seeds: MIN_BASELINE_SEEDS,
         max_p_value: 0.05,
         require_non_overlapping_margin: false,
     };
-    NoiseThresholdBaselineReport::from_paired_samples(&coupled_noise, &lesioned_noise, &criteria)
+
+    let coupled_noise: Vec<f64> = coupled_reports.iter().map(|r| r.effective_noise).collect();
+    let lesioned_noise: Vec<f64> = lesioned_meta_reports
+        .iter()
+        .map(|r| r.effective_noise)
+        .collect();
+    let noise_separation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_noise,
+        &lesioned_noise,
+        &criteria,
+    )?;
+
+    let coupled_conf: Vec<f64> = coupled_reports
+        .iter()
+        .map(|r| r.process_confidence_bps.map_or(0.0, f64::from))
+        .collect();
+    let lesioned_ast_conf: Vec<f64> = lesioned_ast_reports
+        .iter()
+        .map(|r| r.process_confidence_bps.map_or(0.0, f64::from))
+        .collect();
+    // Perda de confiança processual (0..=10_000 bps): aumenta sob lesão de AST.
+    let coupled_ast_loss: Vec<f64> = coupled_conf.iter().map(|c| 10_000.0 - c).collect();
+    let lesioned_ast_loss: Vec<f64> = lesioned_ast_conf.iter().map(|c| 10_000.0 - c).collect();
+    let ast_dissociation = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_ast_loss,
+        &lesioned_ast_loss,
+        &criteria,
+    )?;
+
+    let coupled_process_confidence_mean_bps =
+        coupled_conf.iter().sum::<f64>() / (coupled_conf.len() as f64);
+    let lesioned_ast_process_confidence_mean_bps =
+        lesioned_ast_conf.iter().sum::<f64>() / (lesioned_ast_conf.len() as f64);
+
+    Ok(BridgedAcalSeparationReport {
+        noise_separation,
+        ast_dissociation,
+        coupled_process_confidence_mean_bps,
+        lesioned_ast_process_confidence_mean_bps,
+    })
 }
 
 #[cfg(feature = "cognition-full")]
-fn ingest_proposal_acal_default(proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    let acal = proposal.acal_telemetry.as_ref()?;
+fn ingest_proposal_acal_fail_closed(
+    proposal: &CognitiveProposal,
+) -> Result<Option<AcalBridgeIngestReport>, AcalSchemaError> {
+    let Some(acal) = proposal.acal_telemetry.as_ref() else {
+        return Ok(None);
+    };
     let mut adapter = MetacognitiveAcalAdapter::default();
-    adapter.ingest_acal_telemetry(acal).ok()
-}
-
-#[cfg(not(feature = "cognition-full"))]
-fn ingest_proposal_acal_default(_proposal: &CognitiveProposal) -> Option<AcalBridgeIngestReport> {
-    None
+    adapter.ingest_acal_telemetry(acal).map(Some)
 }
 
 /// Strictly observational ACAL monitoring trace captured during cognitive
@@ -441,7 +510,7 @@ impl<R: PolicyResolver> Runtime<R> {
         previous_focus: Option<Digest32>,
     ) -> CognitiveEvaluation {
         let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
+        let acal_result = ingest_proposal_acal_fail_closed(&proposal);
         let acal_monitoring = observe_proposal_with_acal(
             adapter,
             intent,
@@ -450,8 +519,17 @@ impl<R: PolicyResolver> Runtime<R> {
             step_index,
             previous_focus,
         );
-        // ContainmentGate::authorize remains the sole execution authority.
-        let decision = self.gate.authorize(intent, Some(&record), policy);
+        // ContainmentGate::authorize remains the sole execution authority;
+        // erros de esquema ACAL falham fechado sem promover autorização.
+        let (acal_evaluation, decision) = match acal_result {
+            Ok(report) => (report, self.gate.authorize(intent, Some(&record), policy)),
+            Err(err) => (
+                None,
+                AuthorizationDecision::Reject {
+                    reason: format!("acal schema rejected (fail-closed): {err}"),
+                },
+            ),
+        };
         CognitiveEvaluation {
             proposal,
             record,
@@ -459,6 +537,34 @@ impl<R: PolicyResolver> Runtime<R> {
             acal_evaluation,
             acal_monitoring,
         }
+    }
+
+    /// Executa a avaliação cognitiva síncrona preservando continuidade observacional
+    /// (`step_index`, `previous_focus` e `MetacognitiveGate`) no [`AcalMonitorService`]
+    /// em modo fail-closed, mantendo `ContainmentGate` como único portão de autorização.
+    pub fn evaluate_cognitive_proposal_with_monitor(
+        &self,
+        bridge: &PythonCognitionBridge,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        policy: &PolicyBinding,
+        monitor: &AcalMonitorService,
+    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
+        let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
+        #[cfg(feature = "cognition-full")]
+        let (acal_evaluation, acal_monitoring) =
+            monitor.observe_proposal(intent, &proposal, telemetry)?;
+        #[cfg(not(feature = "cognition-full"))]
+        let acal_evaluation = monitor.observe_proposal_minimal(&proposal)?;
+        let decision = self.gate.authorize(intent, Some(&record), policy);
+        Ok(CognitiveEvaluation {
+            proposal,
+            record,
+            decision,
+            acal_evaluation,
+            #[cfg(feature = "cognition-full")]
+            acal_monitoring,
+        })
     }
 
     /// Requests a bounded cognitive proposal from the isolated Rust-Python bridge
@@ -470,23 +576,35 @@ impl<R: PolicyResolver> Runtime<R> {
         telemetry: &TelemetryInput,
         policy: &PolicyBinding,
     ) -> CognitiveEvaluation {
-        #[cfg(feature = "cognition-full")]
+        let monitor = AcalMonitorService::new();
+        match self
+            .evaluate_cognitive_proposal_with_monitor(bridge, intent, telemetry, policy, &monitor)
         {
-            let mut gate = MetacognitiveGate::default();
-            return self.evaluate_cognitive_proposal_with_acal(
-                bridge, intent, telemetry, policy, &mut gate, 0, None,
-            );
-        }
-        #[cfg(not(feature = "cognition-full"))]
-        {
-            let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
-            let acal_evaluation = ingest_proposal_acal_default(&proposal);
-            let decision = self.gate.authorize(intent, Some(&record), policy);
-            CognitiveEvaluation {
-                proposal,
-                record,
-                decision,
-                acal_evaluation,
+            Ok(eval) => eval,
+            Err(err) => {
+                let (proposal, record) = bridge.propose_or_fallback(intent, telemetry);
+                #[cfg(feature = "cognition-full")]
+                let acal_monitoring = {
+                    let mut adapter = MetacognitiveAcalAdapter::default();
+                    observe_proposal_with_acal(
+                        adapter.gate_mut(),
+                        intent,
+                        &proposal,
+                        telemetry,
+                        0,
+                        None,
+                    )
+                };
+                CognitiveEvaluation {
+                    proposal,
+                    record,
+                    decision: AuthorizationDecision::Reject {
+                        reason: format!("acal schema rejected (fail-closed): {err}"),
+                    },
+                    acal_evaluation: None,
+                    #[cfg(feature = "cognition-full")]
+                    acal_monitoring,
+                }
             }
         }
     }
@@ -511,10 +629,54 @@ impl<R: PolicyResolver> Runtime<R> {
         };
         #[cfg(feature = "cognition-full")]
         let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, intent, &proposal, telemetry, 0, None)
+            let monitor = AcalMonitorService::new();
+            let (_, obs) = monitor.observe_proposal(intent, &proposal, telemetry)?;
+            obs
         };
         let decision = self.gate.authorize(intent, Some(&record), policy);
+        Ok(CognitiveEvaluation {
+            proposal,
+            record,
+            decision,
+            acal_evaluation,
+            #[cfg(feature = "cognition-full")]
+            acal_monitoring,
+        })
+    }
+
+    /// Executa a avaliação cognitiva assíncrona via `spawn_blocking` conectada a um
+    /// [`AcalMonitorService`] compartilhado, preservando `step_index` e `previous_focus`
+    /// entre requisições HTTP consecutivas em modo fail-closed.
+    pub async fn evaluate_cognitive_proposal_async_with_monitor(
+        &self,
+        bridge: PythonCognitionBridge,
+        intent: WorkIntent,
+        telemetry: TelemetryInput,
+        policy: PolicyBinding,
+        monitor: &AcalMonitorService,
+    ) -> Result<CognitiveEvaluation, AcalSchemaError> {
+        let intent_for_worker = intent.clone();
+        let telemetry_for_worker = telemetry.clone();
+        let (proposal, record) = tokio::task::spawn_blocking(move || {
+            bridge.propose_or_fallback(&intent_for_worker, &telemetry_for_worker)
+        })
+        .await
+        .unwrap_or_else(|join_err| {
+            let fallback_bridge_cfg = arkhe_cognition_bridge::BridgeConfig {
+                python_bin: std::path::PathBuf::from(format!(
+                    "/join-error/{}",
+                    join_err.to_string().replace(' ', "_")
+                )),
+                ..Default::default()
+            };
+            PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
+        });
+        #[cfg(feature = "cognition-full")]
+        let (acal_evaluation, acal_monitoring) =
+            monitor.observe_proposal(&intent, &proposal, &telemetry)?;
+        #[cfg(not(feature = "cognition-full"))]
+        let acal_evaluation = monitor.observe_proposal_minimal(&proposal)?;
+        let decision = self.gate.authorize(&intent, Some(&record), &policy);
         Ok(CognitiveEvaluation {
             proposal,
             record,
@@ -534,36 +696,43 @@ impl<R: PolicyResolver> Runtime<R> {
         telemetry: TelemetryInput,
         policy: PolicyBinding,
     ) -> CognitiveEvaluation {
-        let intent_for_worker = intent.clone();
-        let telemetry_for_worker = telemetry.clone();
-        let (proposal, record) = tokio::task::spawn_blocking(move || {
-            bridge.propose_or_fallback(&intent_for_worker, &telemetry_for_worker)
-        })
-        .await
-        .unwrap_or_else(|join_err| {
-            let fallback_bridge_cfg = arkhe_cognition_bridge::BridgeConfig {
-                python_bin: std::path::PathBuf::from(format!(
-                    "/join-error/{}",
-                    join_err.to_string().replace(' ', "_")
-                )),
-                ..Default::default()
-            };
-            PythonCognitionBridge::new(fallback_bridge_cfg).propose_or_fallback(&intent, &telemetry)
-        });
-        let acal_evaluation = ingest_proposal_acal_default(&proposal);
-        #[cfg(feature = "cognition-full")]
-        let acal_monitoring = {
-            let mut gate = MetacognitiveGate::default();
-            observe_proposal_with_acal(&mut gate, &intent, &proposal, &telemetry, 0, None)
-        };
-        let decision = self.gate.authorize(&intent, Some(&record), &policy);
-        CognitiveEvaluation {
-            proposal,
-            record,
-            decision,
-            acal_evaluation,
-            #[cfg(feature = "cognition-full")]
-            acal_monitoring,
+        let monitor = AcalMonitorService::new();
+        match self
+            .evaluate_cognitive_proposal_async_with_monitor(
+                bridge.clone(),
+                intent.clone(),
+                telemetry.clone(),
+                policy.clone(),
+                &monitor,
+            )
+            .await
+        {
+            Ok(eval) => eval,
+            Err(err) => {
+                let (proposal, record) = bridge.propose_or_fallback(&intent, &telemetry);
+                #[cfg(feature = "cognition-full")]
+                let acal_monitoring = {
+                    let mut adapter = MetacognitiveAcalAdapter::default();
+                    observe_proposal_with_acal(
+                        adapter.gate_mut(),
+                        &intent,
+                        &proposal,
+                        &telemetry,
+                        0,
+                        None,
+                    )
+                };
+                CognitiveEvaluation {
+                    proposal,
+                    record,
+                    decision: AuthorizationDecision::Reject {
+                        reason: format!("acal schema rejected (fail-closed): {err}"),
+                    },
+                    acal_evaluation: None,
+                    #[cfg(feature = "cognition-full")]
+                    acal_monitoring,
+                }
+            }
         }
     }
 }
