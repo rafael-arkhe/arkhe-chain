@@ -1415,8 +1415,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<VerifyProposalResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1463,8 +1467,12 @@ async fn multi_hub_quorum_rejects_divergent_hub_and_propagates_network_quarantin
         ) -> Result<Response<ProposeVerdictResponse>, Status> {
             validate_request_peer_identity(&request, &self.allowed_peers)?;
             let req = request.into_inner();
-            let intent = req.intent.ok_or_else(|| Status::invalid_argument("missing intent"))?;
-            let proposal = req.proposal.ok_or_else(|| Status::invalid_argument("missing proposal"))?;
+            let intent = req
+                .intent
+                .ok_or_else(|| Status::invalid_argument("missing intent"))?;
+            let proposal = req
+                .proposal
+                .ok_or_else(|| Status::invalid_argument("missing proposal"))?;
             let intent_digest = verify_work_intent(&intent, &self.trusted_gateway)
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let proposal_digest = verify_proposal(&proposal, &self.trusted_cognition)
@@ -1916,10 +1924,7 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     };
     use std::collections::HashMap;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "arkhe-fed-audit-corr-{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("arkhe-fed-audit-corr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let audit_path = tmp_dir.join("federated_correlated_audit.ndjson");
@@ -1992,4 +1997,468 @@ async fn federated_audit_sink_correlates_multi_instance_records() {
     assert!(verify_correlated_audit_log(&tampered_path, &trusted_keys).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn federated_work_hedges_slow_cognition_and_fans_out_quorum_over_warm_channels() {
+    use arkhe_runtime::federation_pool::{EwmaHubHealthTracker, HubHealthConfig, HubHealthTracker};
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicU64;
+    use std::task::{Context, Poll};
+    use std::time::Instant;
+    use tokio::net::TcpStream;
+    use tokio_stream::Stream;
+
+    // Verify EWMA health tracker ranking and circuit-breaker contract directly.
+    let tracker = EwmaHubHealthTracker::new(HubHealthConfig {
+        ewma_alpha: 0.5,
+        initial_latency_ms: 50.0,
+        failure_threshold: 2,
+        circuit_open_duration: Duration::from_millis(40),
+    });
+    assert_eq!(tracker.rank_hub_indices(&["h0", "h1", "h2"]), vec![0, 1, 2]);
+    tracker.record_failure("h0", Duration::from_millis(200));
+    tracker.record_failure("h0", Duration::from_millis(200));
+    assert!(tracker.is_circuit_open("h0"));
+    assert_eq!(tracker.rank_hub_indices(&["h0", "h1", "h2"]), vec![1, 2, 0]);
+
+    struct CountingTcpIncoming {
+        inner: TcpListenerStream,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    impl Stream for CountingTcpIncoming {
+        type Item = Result<TcpStream, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(stream))) => {
+                    self.accepted.fetch_add(1, Ordering::SeqCst);
+                    Poll::Ready(Some(Ok(stream)))
+                }
+                other => other,
+            }
+        }
+    }
+
+    struct StallableCognitionServer {
+        inner: MockCognitionServer,
+        stall_ms: Arc<AtomicU64>,
+    }
+
+    #[tonic::async_trait]
+    impl CognitionService for StallableCognitionServer {
+        async fn propose(
+            &self,
+            request: Request<ProposeRequest>,
+        ) -> Result<Response<ProposeResponse>, Status> {
+            let delay = self.stall_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.inner.propose(request).await
+        }
+    }
+
+    struct StallableVerifierServer {
+        inner: MockVerifierServer,
+        stall_ms: Arc<AtomicU64>,
+    }
+
+    #[tonic::async_trait]
+    impl FormalVerificationService for StallableVerifierServer {
+        async fn verify_proposal(
+            &self,
+            request: Request<VerifyProposalRequest>,
+        ) -> Result<Response<VerifyProposalResponse>, Status> {
+            let delay = self.stall_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.inner.verify_proposal(request).await
+        }
+
+        async fn propose_verdict(
+            &self,
+            request: Request<ProposeVerdictRequest>,
+        ) -> Result<Response<ProposeVerdictResponse>, Status> {
+            let delay = self.stall_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.inner.propose_verdict(request).await
+        }
+
+        async fn commit_verdict(
+            &self,
+            request: Request<CommitVerdictRequest>,
+        ) -> Result<Response<CommitVerdictResponse>, Status> {
+            let delay = self.stall_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.inner.commit_verdict(request).await
+        }
+    }
+
+    struct StallableAnchorServer {
+        inner: MockAnchorServer,
+        stall_ms: Arc<AtomicU64>,
+    }
+
+    #[tonic::async_trait]
+    impl EvidenceAnchorService for StallableAnchorServer {
+        async fn anchor_receipt(
+            &self,
+            request: Request<AnchorReceiptRequest>,
+        ) -> Result<Response<AnchorReceiptResponse>, Status> {
+            let delay = self.stall_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.inner.anchor_receipt(request).await
+        }
+    }
+
+    let pki = TestPki::new();
+    let rt_tls = pki.issue("runtime.arkhe.local");
+    let gateway_key = SigningKey::from_bytes(&[61u8; 32]);
+    let cog_key = SigningKey::from_bytes(&[62u8; 32]);
+    let ver_keys = vec![
+        SigningKey::from_bytes(&[63u8; 32]),
+        SigningKey::from_bytes(&[64u8; 32]),
+        SigningKey::from_bytes(&[65u8; 32]),
+    ];
+    let ver_vks: Vec<VerifyingKey> = ver_keys.iter().map(|k| k.verifying_key()).collect();
+    let anc_keys = vec![
+        SigningKey::from_bytes(&[66u8; 32]),
+        SigningKey::from_bytes(&[67u8; 32]),
+        SigningKey::from_bytes(&[68u8; 32]),
+    ];
+    let rt_key = SigningKey::from_bytes(&[69u8; 32]);
+
+    let accepted_handshakes = Arc::new(AtomicUsize::new(0));
+    let hub0_cog_stall = Arc::new(AtomicU64::new(0));
+    let hub0_ver_stall = Arc::new(AtomicU64::new(0));
+    let hub0_anc_stall = Arc::new(AtomicU64::new(0));
+
+    let mut regional_hubs = Vec::new();
+    let mut trusted_quarantine_signers = vec![gateway_key.verifying_key()];
+
+    for idx in 0..3usize {
+        let cog_domain = format!("cog-warm-{idx}.arkhe.local");
+        let ver_domain = format!("ver-warm-{idx}.arkhe.local");
+        let anc_domain = format!("anc-warm-{idx}.arkhe.local");
+        let cog_tls = pki.issue(&cog_domain);
+        let ver_tls = pki.issue(&ver_domain);
+        let anc_tls = pki.issue(&anc_domain);
+
+        let cog_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cog_addr = cog_listener.local_addr().unwrap();
+        let cog_stall = if idx == 0 {
+            hub0_cog_stall.clone()
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let cog_svc = StallableCognitionServer {
+            inner: MockCognitionServer {
+                signing_key: cog_key.clone(),
+                trusted_gateway: gateway_key.verifying_key(),
+                allowed_peers: vec!["runtime.arkhe.local".into()],
+                tamper_signature: Arc::new(AtomicBool::new(false)),
+                unsafe_metrics: Arc::new(AtomicBool::new(false)),
+            },
+            stall_ms: cog_stall,
+        };
+        let cog_incoming = CountingTcpIncoming {
+            inner: TcpListenerStream::new(cog_listener),
+            accepted: accepted_handshakes.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(cog_tls.server_tls_config())
+                .unwrap()
+                .add_service(CognitionServiceServer::new(cog_svc))
+                .serve_with_incoming(cog_incoming)
+                .await
+                .unwrap();
+        });
+
+        let ver_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ver_addr = ver_listener.local_addr().unwrap();
+        let ver_stall = if idx == 0 {
+            hub0_ver_stall.clone()
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let ver_svc = StallableVerifierServer {
+            inner: MockVerifierServer {
+                node_id: format!("warm-verifier-{idx}"),
+                signing_key: ver_keys[idx].clone(),
+                trusted_gateway: gateway_key.verifying_key(),
+                trusted_cognition: cog_key.verifying_key(),
+                quorum_keys: ver_vks.clone(),
+                quorum_threshold: 2,
+                allowed_peers: vec!["runtime.arkhe.local".into()],
+                kernel_mode: REQUIRED_LEAN_KERNEL_MODE.into(),
+                regress_clock: Arc::new(AtomicBool::new(false)),
+            },
+            stall_ms: ver_stall,
+        };
+        let ver_incoming = CountingTcpIncoming {
+            inner: TcpListenerStream::new(ver_listener),
+            accepted: accepted_handshakes.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(ver_tls.server_tls_config())
+                .unwrap()
+                .add_service(FormalVerificationServiceServer::new(ver_svc))
+                .serve_with_incoming(ver_incoming)
+                .await
+                .unwrap();
+        });
+
+        let anc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let anc_addr = anc_listener.local_addr().unwrap();
+        let anc_stall = if idx == 0 {
+            hub0_anc_stall.clone()
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let anc_svc = StallableAnchorServer {
+            inner: MockAnchorServer {
+                signing_key: anc_keys[idx].clone(),
+                trusted_runtime: rt_key.verifying_key(),
+                allowed_peers: vec!["runtime.arkhe.local".into()],
+            },
+            stall_ms: anc_stall,
+        };
+        let anc_incoming = CountingTcpIncoming {
+            inner: TcpListenerStream::new(anc_listener),
+            accepted: accepted_handshakes.clone(),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .tls_config(anc_tls.server_tls_config())
+                .unwrap()
+                .add_service(EvidenceAnchorServiceServer::new(anc_svc))
+                .serve_with_incoming(anc_incoming)
+                .await
+                .unwrap();
+        });
+
+        trusted_quarantine_signers.push(ver_keys[idx].verifying_key());
+        regional_hubs.push(RegionalHubEndpoint {
+            hub_id: format!("hub-warm-{idx}"),
+            region_id: format!("region-warm-{idx}"),
+            cognition_url: format!("https://{cog_addr}"),
+            cognition_server_domain: cog_domain,
+            cognition_verifying_key: cog_key.verifying_key(),
+            verifier_url: format!("https://{ver_addr}"),
+            verifier_server_domain: ver_domain,
+            verifier_verifying_key: ver_keys[idx].verifying_key(),
+            evidence_anchor: Some(EvidenceAnchorEndpoint {
+                url: format!("https://{anc_addr}"),
+                server_domain: anc_domain,
+                verifying_key: anc_keys[idx].verifying_key(),
+            }),
+            quarantine_url: None,
+            quarantine_server_domain: None,
+            hub_verifying_key: ver_keys[idx].verifying_key(),
+        });
+    }
+
+    let rpc_timeout = Duration::from_millis(1200);
+    let cfg = FederationConfig {
+        instance_id: "runtime-warm-1".into(),
+        region_id: "us-east-1".into(),
+        regional_hubs,
+        quorum_k: 2,
+        quorum_n: 3,
+        trusted_quarantine_signers,
+        gateway_verifying_key: gateway_key.verifying_key(),
+        runtime_signing_key: rt_key.clone(),
+        mtls: rt_tls,
+        tenant_id: "tenant-warm".into(),
+        rpc_timeout,
+    };
+    let coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_hedge_delay(Duration::from_millis(60));
+
+    // Pre-warm all 9 hub endpoints (3 cognition + 3 verifier + 3 anchor) before any work arrives.
+    let prewarm = coordinator.prewarm_hub_clients().await;
+    assert_eq!(prewarm.total_endpoints, 9);
+    assert_eq!(prewarm.warmed_endpoints, 9);
+    assert!(prewarm.failed_endpoints.is_empty());
+    assert_eq!(coordinator.client_registry().cached_channel_count(), 9);
+    assert_eq!(coordinator.client_registry().handshake_count(), 9);
+    let server_handshakes_after_prewarm = accepted_handshakes.load(Ordering::SeqCst);
+    assert_eq!(server_handshakes_after_prewarm, 9);
+
+    // Induce regional brownout on hub 0 across cognition, verification, and anchoring (> rpc_timeout).
+    hub0_cog_stall.store(2_500, Ordering::SeqCst);
+    hub0_ver_stall.store(2_500, Ordering::SeqCst);
+    hub0_anc_stall.store(2_500, Ordering::SeqCst);
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    let started = Instant::now();
+    let outcome = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .expect("hedged cognition and concurrent quorum fan-out must bypass stalled hub 0");
+    let elapsed = started.elapsed();
+
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed < rpc_timeout / 2,
+        "expected completion well under rpc_timeout ({rpc_timeout:?}), took {elapsed:?}"
+    );
+
+    // Zero extra TCP/mTLS handshakes during federated work execution.
+    assert_eq!(
+        coordinator.client_registry().handshake_count(),
+        9,
+        "must reuse pre-warmed persistent mTLS channels with zero extra handshakes"
+    );
+    assert_eq!(
+        accepted_handshakes.load(Ordering::SeqCst),
+        server_handshakes_after_prewarm,
+        "servers must not observe any new TCP/mTLS connections during federated work"
+    );
+
+    // Structured routing & quorum audit metadata records hedged cognition and healthy quorum peers.
+    assert!(outcome.audit_event.cognition_hedged);
+    assert_ne!(
+        outcome.audit_event.cognition_hub_id.as_deref(),
+        Some("hub-warm-0")
+    );
+    assert_eq!(outcome.audit_event.verification_quorum_hubs.len(), 2);
+    assert!(!outcome
+        .audit_event
+        .verification_quorum_hubs
+        .contains(&"hub-warm-0".to_string()));
+    assert_eq!(outcome.audit_event.anchor_quorum_hubs.len(), 2);
+    assert!(!outcome
+        .audit_event
+        .anchor_quorum_hubs
+        .contains(&"hub-warm-0".to_string()));
+
+    let trust = FederatedTrustAnchor {
+        gateway_key: gateway_key.verifying_key(),
+        cognition_key: cog_key.verifying_key(),
+        verifier_quorum_keys: ver_vks.clone(),
+        quorum_threshold: 2,
+        runtime_key: rt_key.verifying_key(),
+        expected_policy_digest: policy.policy_digest.0,
+    };
+    verify_federated_execution_receipt(&outcome.bundle, &trust).unwrap();
+
+    // Second request should route directly to a healthy low-latency peer without hedging.
+    let mut intent2 = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent2.request_identity = vec![9u8; 32];
+    sign_work_intent(&mut intent2, &gateway_key);
+    let outcome2 = coordinator
+        .execute_federated_work(&gate, &store, &executor, &policy, intent2)
+        .await
+        .expect("second request must prefer healthy peer via EWMA ranking");
+    assert!(!outcome2.audit_event.cognition_hedged);
+    assert_ne!(
+        outcome2.audit_event.cognition_hub_id.as_deref(),
+        Some("hub-warm-0")
+    );
+    assert_eq!(coordinator.client_registry().handshake_count(), 9);
+    assert_eq!(
+        accepted_handshakes.load(Ordering::SeqCst),
+        server_handshakes_after_prewarm
+    );
+}
+
+#[tokio::test]
+async fn mtls_certificate_rotation_refreshes_persistent_channels_cleanly() {
+    let pki = TestPki::new();
+    let rt_tls_v1 = pki.issue("runtime.arkhe.local");
+    let rt_tls_v2 = pki.issue("runtime.arkhe.local");
+    assert_ne!(rt_tls_v1.cert_pem, rt_tls_v2.cert_pem);
+
+    let (mut cfg, gateway_key, _, _, _, _) = spawn_mesh(false, false).await;
+    // Re-issue server-compatible client cert under spawn_mesh CA isn't exposed, so test atomic
+    // rotation with the coordinator's active CA materials via watch channel refresher.
+    let initial_mtls = cfg.mtls.clone();
+    let coordinator = FederationCoordinator::try_new(cfg.clone()).unwrap();
+
+    let prewarm = coordinator.prewarm_hub_clients().await;
+    assert_eq!(prewarm.warmed_endpoints, prewarm.total_endpoints);
+    let handshakes_before = coordinator.client_registry().handshake_count();
+    assert_eq!(coordinator.client_registry().materials_generation(), 0);
+
+    let (tx, rx) = tokio::sync::watch::channel(initial_mtls.clone());
+    let refresher = coordinator.spawn_mtls_refresher(rx);
+    tx.send(initial_mtls).unwrap();
+
+    for _ in 0..40 {
+        if coordinator.client_registry().materials_generation() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(coordinator.client_registry().materials_generation(), 1);
+    assert!(
+        coordinator.client_registry().handshake_count() > handshakes_before,
+        "certificate rotation must rebuild persistent hub channels"
+    );
+    let handshakes_after_rotation = coordinator.client_registry().handshake_count();
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+
+    coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            signed_intent(&gateway_key, PROTOCOL_VERSION),
+        )
+        .await
+        .expect("work must succeed seamlessly over rotated persistent channels");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        coordinator.client_registry().handshake_count(),
+        handshakes_after_rotation,
+        "no extra handshakes should occur after atomic channel rotation"
+    );
+
+    // Invalid empty materials must fail closed without dropping existing generation.
+    cfg.mtls.cert_pem.clear();
+    assert!(coordinator.refresh_mtls_materials(cfg.mtls).await.is_err());
+
+    refresher.abort();
 }

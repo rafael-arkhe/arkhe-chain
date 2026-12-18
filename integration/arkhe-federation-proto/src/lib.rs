@@ -1373,7 +1373,6 @@ impl HubClientRegistry for PersistentHubClientRegistry {
                 .map_err(|_| ContractError::Transport("mTLS materials lock poisoned".into()))?;
             *mat_guard = new_materials.clone();
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
 
         let endpoints: Vec<HubEndpointSpec> = {
             let mut set = HashSet::new();
@@ -1401,6 +1400,8 @@ impl HubClientRegistry for PersistentHubClientRegistry {
             .write()
             .map_err(|_| ContractError::Transport("hub channel cache lock poisoned".into()))?;
         *guard = rebuilt;
+        drop(guard);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(rebuilt_count)
     }
 
