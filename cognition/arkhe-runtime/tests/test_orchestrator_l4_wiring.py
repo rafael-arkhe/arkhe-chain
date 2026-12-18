@@ -8,6 +8,13 @@ import urllib.request
 
 import numpy as np
 import pytest
+from arkhe_runtime.action_gate_client import (
+    REASON_G_FAIL_HEX,
+    REASON_REJECTED_SEAM_S7_FAILED_HEX,
+    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+    TERMINAL_STATE_E_EXEC,
+    TERMINAL_STATE_G_FAIL,
+)
 from arkhe_runtime.bridge_worker import handle_request
 from arkhe_runtime.broker_service import bind_service
 from arkhe_runtime.metacognition.interrupt import (
@@ -21,6 +28,7 @@ from arkhe_runtime.teleology.constraint_engine import (
     VerificationOutcome,
 )
 from arkhe_runtime.teleology.evaluator import TrajectoryEvaluator
+from arkhe_runtime.wormgraph_client import LocalActionGateClient
 
 NOMINAL = {
     "cpu_usage": 35.0,
@@ -48,7 +56,11 @@ class _AlwaysFailConstraint:
 
 def test_step_under_l4_interrupt_restores_mutable_layers_and_blocks_actuation():
     body = _RecordingBody()
-    cycle = AgenticCognitiveCycle(body=body)  # type: ignore[arg-type]
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
 
     # Run one healthy step first to populate mutable state
     ok_report = cycle.step(NOMINAL, peers=[{"id": "p1", "load": 0.9, "action": "DISTRESS_SIGNAL"}])
@@ -346,7 +358,10 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
 
 
 def test_step_exception_after_projector_update_rolls_back_projector_gate_lineage(monkeypatch):
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
 
     # Run an initial valid step so projector and projector.gate have non-trivial lineage
     first = cycle.step(NOMINAL)
@@ -512,7 +527,11 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
 
     now = time.time()
     body = _RecordingBody()
-    cycle = AgenticCognitiveCycle(body=body)  # type: ignore[arg-type]
+    cycle = AgenticCognitiveCycle(
+        body=body,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(),
+        strict_onchain_finality=False,
+    )
 
     # 1. Stage skip (0 -> 2) is rejected fail-closed with actuation_allowed=False
     jump_report = cycle.step(
@@ -612,6 +631,63 @@ def test_orchestrator_enforces_graduated_response_no_stage_skip_and_epistemic_ho
         == ProvisionalPermissionState.APPROVED.value
     )
     assert len(body.apply_calls) == 3
+
+
+def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
+    """Guardrail 1: step() falha fechado para G_FAIL sem action_gate_client ou sem Seam S7."""
+    # 1. action_gate_client=None -> G_FAIL, actuation_allowed=False, rollback de estado, 0 chamadas em body.apply
+    body_none = _RecordingBody()
+    cycle_none = AgenticCognitiveCycle(body=body_none)  # type: ignore[arg-type]
+    w1_before = cycle_none.projector.W1.copy()
+    step_before = cycle_none.step_index
+
+    report_none = cycle_none.step(NOMINAL)
+    assert report_none["actuation_allowed"] is False
+    assert report_none["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert report_none["action_gate"]["approved"] is False
+    assert report_none["action_gate"]["reason_code"] == REASON_G_FAIL_HEX
+    assert (
+        report_none["action_gate"]["metadata"]["cause_code"] == REASON_REJECTED_SEAM_S7_MISSING_HEX
+    )
+    assert report_none["action_gate"]["metadata"]["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert len(body_none.apply_calls) == 0
+    assert cycle_none.step_index == step_before
+    assert np.array_equal(cycle_none.projector.W1, w1_before)
+
+    # 2. Cliente presente porém Seam S7 desabilitado (S3 && !S7) -> G_FAIL, 0 atuações
+    body_no_s7 = _RecordingBody()
+    cycle_no_s7 = AgenticCognitiveCycle(
+        body=body_no_s7,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=False),
+        strict_onchain_finality=False,
+    )
+    report_no_s7 = cycle_no_s7.step(NOMINAL)
+    assert report_no_s7["actuation_allowed"] is False
+    assert report_no_s7["terminal_state"] == TERMINAL_STATE_G_FAIL
+    assert report_no_s7["action_gate"]["approved"] is False
+    assert report_no_s7["action_gate"]["reason_code"] in (
+        REASON_REJECTED_SEAM_S7_FAILED_HEX,
+        "REJECTED_SEAM_S7_FAILED",
+    )
+    assert len(body_no_s7.apply_calls) == 0
+
+    # 3. Conjunção válida S3 && S7 -> E_EXEC com atuação executada e digest do ShadowEvaluator
+    body_ok = _RecordingBody()
+    cycle_ok = AgenticCognitiveCycle(
+        body=body_ok,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+    )
+    report_ok = cycle_ok.step(NOMINAL)
+    assert report_ok["actuation_allowed"] is True
+    assert report_ok["terminal_state"] == TERMINAL_STATE_E_EXEC
+    assert report_ok["action_gate"]["approved"] is True
+    assert report_ok["shadow_evaluation"]["status"] == "Converged"
+    assert (
+        report_ok["action_gate"]["metadata"]["shadow_eval_digest"]
+        == report_ok["shadow_evaluation"]["shadow_eval_digest"]
+    )
+    assert len(body_ok.apply_calls) == 1
 
 
 def test_shadow_evaluator_interface_contracts():

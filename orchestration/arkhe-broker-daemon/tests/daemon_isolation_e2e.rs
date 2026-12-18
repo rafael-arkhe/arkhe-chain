@@ -916,11 +916,13 @@ async fn drain_background_tasks_bounds_wedged_peer_with_timeout() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
+#[tokio::test]
+async fn daemon_boots_verified_firecracker_and_enforces_landlock_net() {
     use arkhe_barrier::{
-        host_isolation::probe_landlock_abi, validate_landlock_abi, FirecrackerPolicy,
-        HostIsolationPolicy, LandlockPolicy, MIN_LANDLOCK_NET_ABI_VERSION,
+        enforce_firecracker_with_kvm_path, enforce_host_isolation,
+        host_isolation::probe_landlock_abi, validate_landlock_abi,
+        validate_landlock_abi_for_policy, FirecrackerPolicy, HostIsolationPolicy, LandlockPolicy,
+        DEFAULT_KVM_DEVICE_PATH, LANDLOCK_ACCESS_NET_TCP_ALL, MIN_LANDLOCK_NET_ABI_VERSION,
     };
     use std::net::TcpListener;
     use std::process::Command;
@@ -952,43 +954,77 @@ fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
         return;
     }
 
-    let dir = temp_dir("daemon-host-isolation");
+    let dir = temp_dir("daemon-fc-landlock-net");
     let uid = current_effective_uid().unwrap();
-    let now = 1_700_000_000i64;
-    let qual_signer = SigningKey::from_bytes(&[43u8; 32]);
-    let mut cfg = build_qualified_config(&dir, StateKind::Atomic, &qual_signer, uid, now);
-    let qual_digest_hex = hex::encode(cfg.qualification.as_ref().unwrap().digest());
-    cfg.sealed_qualification_digest_hex = Some(qual_digest_hex);
+    let qual_signer = SigningKey::from_bytes(&[0x33u8; 32]);
+    let now = 1_700_000_000;
 
-    // 1. FirecrackerMicroVm MUST fail closed in BrokerDaemonConfig and daemon startup
-    //    even when dummy jailer and firecracker binaries exist on disk.
-    let jailer = dir.join("jailer");
-    let vmm = dir.join("firecracker");
-    fs::write(&jailer, b"#!/bin/sh\n").unwrap();
-    fs::write(&vmm, b"#!/bin/sh\n").unwrap();
-    cfg.host_isolation = Some(HostIsolationPolicy::FirecrackerMicroVm(FirecrackerPolicy {
-        jailer_binary: jailer,
-        firecracker_binary: vmm,
-        kernel_image_sha256: format!("sha256:{}", "1".repeat(64)),
-        rootfs_sha256: format!("sha256:{}", "2".repeat(64)),
+    let args_log = dir.join("jailer-args.log");
+    let jailer_bin = dir.join("jailer");
+    let vmm_bin = dir.join("firecracker");
+    fs::write(
+        &jailer_bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&vmm_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&jailer_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&vmm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let kernel_img = dir.join("vmlinux.bin");
+    let rootfs_img = dir.join("rootfs.ext4");
+    fs::write(&kernel_img, b"arkhe-broker-daemon-vmlinux-v1").unwrap();
+    fs::write(&rootfs_img, b"arkhe-broker-daemon-rootfs-v1").unwrap();
+    let kernel_sha = "sha256:7bdbdf809dd7c1b0cc6f65f5a5dda755017dcb236809ff9faa9dc65a0da1909f";
+    let rootfs_sha = "sha256:e8f591cd83c965250c2867f94266fc2b8c9e45797943f8a17ab4cc5393402d62";
+
+    let mock_kvm = dir.join("mock-kvm");
+    fs::write(&mock_kvm, b"kvm-ready").unwrap();
+
+    let fc_policy = FirecrackerPolicy {
+        jailer_binary: jailer_bin,
+        firecracker_binary: vmm_bin,
+        kernel_image_path: kernel_img.clone(),
+        kernel_image_sha256: kernel_sha.to_owned(),
+        rootfs_path: rootfs_img,
+        rootfs_sha256: rootfs_sha.to_owned(),
         uid: 10001,
         gid: 10001,
-        vcpu_count: 2,
-        mem_size_mib: 256,
+        vcpu_count: 1,
+        mem_size_mib: 128,
         seccomp_strict: true,
-    }));
+    };
 
-    let fc_err = cfg
-        .enforce_host_isolation()
-        .expect_err("BrokerDaemonConfig must reject unimplemented FirecrackerMicroVm");
+    let mut cfg = build_qualified_config(&dir, StateKind::Journal, &qual_signer, uid, now);
+    let qual_digest = cfg.qualification.as_ref().unwrap().digest();
+    cfg.sealed_qualification_digest_hex = Some(hex::encode(qual_digest));
+    cfg.host_isolation = Some(HostIsolationPolicy::FirecrackerMicroVm(fc_policy.clone()));
+
+    // Verify daemon config startup preconditions (UID, sealed qualification).
+    cfg.verify_process_isolation().unwrap();
+    cfg.verify_sealed_qualification().unwrap();
+
+    let host_policy = cfg.host_isolation.as_ref().unwrap();
+    let policy_digest = host_policy.digest();
+
+    // 1. Kernel digest verification must fail closed when kernel image is tampered,
+    //    both directly and when invoked via the real arkhe-broker-daemon binary.
+    fs::write(&kernel_img, b"tampered-kernel-bytes").unwrap();
+    let tamper_err =
+        enforce_firecracker_with_kvm_path(&fc_policy, &mock_kvm, vec![], policy_digest)
+            .unwrap_err();
     assert!(
-        fc_err.contains("FAIL_CLOSED") && fc_err.contains("Firecracker"),
-        "unexpected Firecracker error: {fc_err}"
+        tamper_err.contains("FAIL_CLOSED") && tamper_err.contains("SHA-256 digest mismatch"),
+        "tampered kernel must fail closed, got: {tamper_err}"
     );
-
-    // Invoke the real arkhe-broker-daemon binary with this Firecracker config and verify
-    // it aborts at host isolation enforcement before reaching KMS/DB setup.
-    let cfg_path = dir.join("firecracker-daemon-config.json");
+    let cfg_path = dir.join("firecracker-tampered-daemon-config.json");
     fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     let daemon_bin = env!("CARGO_BIN_EXE_arkhe-broker-daemon");
     let out = Command::new(daemon_bin)
@@ -999,7 +1035,7 @@ fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
         .expect("spawn arkhe-broker-daemon binary");
     assert!(
         !out.status.success(),
-        "arkhe-broker-daemon must exit non-zero on unimplemented FirecrackerMicroVm"
+        "arkhe-broker-daemon must exit non-zero on tampered Firecracker kernel"
     );
     let combined = format!(
         "{}\n{}",
@@ -1007,11 +1043,42 @@ fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        combined.contains("FAIL_CLOSED") && combined.contains("Firecracker"),
-        "daemon must fail closed at Firecracker isolation check, output:\n{combined}"
+        combined.contains("FAIL_CLOSED") && combined.contains("SHA-256 digest mismatch"),
+        "daemon must fail closed at Firecracker digest check, output:\n{combined}"
     );
+    fs::write(&kernel_img, b"arkhe-broker-daemon-vmlinux-v1").unwrap();
 
-    // 2. Landlock ABI v4 check MUST reject ABI 1..=3 when restrict_network is true.
+    // 2. /dev/kvm probing must fail closed when KVM device is absent.
+    let missing_kvm = dir.join("missing-kvm");
+    let kvm_err =
+        enforce_firecracker_with_kvm_path(&fc_policy, &missing_kvm, vec![], policy_digest)
+            .unwrap_err();
+    assert!(
+        kvm_err.contains("FAIL_CLOSED") && kvm_err.contains("KVM device"),
+        "missing KVM device must fail closed, got: {kvm_err}"
+    );
+    if !std::path::Path::new(DEFAULT_KVM_DEVICE_PATH).exists() {
+        let host_err = enforce_host_isolation(host_policy).unwrap_err();
+        assert!(
+            host_err.contains("FAIL_CLOSED") && host_err.contains("/dev/kvm"),
+            "enforce_host_isolation must fail closed without /dev/kvm, got: {host_err}"
+        );
+    }
+
+    // 3. Valid Firecracker policy with verified digests + KVM launches jailer with strict flags.
+    let fc_att =
+        enforce_firecracker_with_kvm_path(&fc_policy, &mock_kvm, vec![], policy_digest).unwrap();
+    assert!(fc_att.enforced);
+    assert!(fc_att.kvm_verified);
+    assert!(fc_att.jailer_pid.is_some());
+    assert_eq!(fc_att.verified_kernel_sha256.as_deref(), Some(kernel_sha));
+    assert_eq!(fc_att.verified_rootfs_sha256.as_deref(), Some(rootfs_sha));
+    let recorded_args = fs::read_to_string(&args_log).unwrap();
+    assert!(recorded_args.contains("--seccomp-level\n2"));
+    assert!(recorded_args.contains("memory.max=134217728"));
+    assert!(recorded_args.contains("pids.max=16"));
+
+    // 4. Landlock ABI v4 TCP enforcement must fail closed below ABI 4 and bind handled_access_net at ABI >= 4.
     let ll_policy = LandlockPolicy {
         min_abi_version: 1,
         allowed_read_paths: vec![PathBuf::from("/etc")],
@@ -1021,8 +1088,19 @@ fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
     for abi in 1..MIN_LANDLOCK_NET_ABI_VERSION {
         let err = validate_landlock_abi(&ll_policy, abi).unwrap_err();
         assert!(
-            err.contains("FAIL_CLOSED"),
+            err.contains("FAIL_CLOSED") && err.contains("ABI 4"),
             "expected FAIL_CLOSED for Landlock ABI {abi}, got: {err}"
+        );
+        assert!(validate_landlock_abi_for_policy(&ll_policy, abi).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (attr, size) =
+            arkhe_barrier::host_isolation::build_landlock_ruleset_attr(&ll_policy, 4).unwrap();
+        assert_eq!(attr.handled_access_net, LANDLOCK_ACCESS_NET_TCP_ALL);
+        assert_eq!(
+            size,
+            std::mem::size_of::<arkhe_barrier::host_isolation::LandlockRulesetAttr>()
         );
     }
 
@@ -1033,7 +1111,7 @@ fn daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net() {
             let child_out = Command::new(exe)
                 .args([
                     "--exact",
-                    "daemon_rejects_unimplemented_firecracker_and_enforces_landlock_net",
+                    "daemon_boots_verified_firecracker_and_enforces_landlock_net",
                     "--nocapture",
                 ])
                 .env(CHILD_ENV, "1")

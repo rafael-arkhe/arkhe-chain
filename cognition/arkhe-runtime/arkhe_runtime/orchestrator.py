@@ -19,9 +19,17 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 import numpy as np
 
 from arkhe_runtime.action_gate_client import (
+    REASON_G_FAIL_HEX,
+    REASON_REJECTED_SEAM_S7_FAILED_HEX,
+    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+    TERMINAL_STATE_E_EXEC,
+    TERMINAL_STATE_G_FAIL,
+    ActionGateReceipt,
+    build_g_fail_payload,
+)
+from arkhe_runtime.action_gate_client import (
     ActionGateClient as EvmActionGateClient,
 )
-from arkhe_runtime.action_gate_client import ActionGateReceipt
 from arkhe_runtime.affect import AffectiveController
 from arkhe_runtime.decision import CausalDecisionEngine
 from arkhe_runtime.driver import IntrinsicDriver
@@ -156,9 +164,9 @@ def _dispatch_action_gate(
             step_index=step_index,
         )
 
-    approved = bool(result.approved)
-    if approved:
-        # Defesa em profundidade: recibos EVM exigem âncora on-chain, identidades não nulas e reply_hash válido.
+    s3_approved = bool(result.approved)
+    if s3_approved:
+        # Defesa em profundidade (S3): recibos EVM exigem âncora on-chain, identidades não nulas e reply_hash válido.
         if isinstance(result, ActionGateReceipt):
             reply_bytes = (
                 bytes(result.reply)
@@ -178,7 +186,7 @@ def _dispatch_action_gate(
                 or _is_empty_or_zero_hex(result.model_id)
                 or actual_reply_hash != expected_reply_hash
             ):
-                approved = False
+                s3_approved = False
         else:
             metadata = getattr(result, "metadata", None)
             has_anchor_fields = isinstance(metadata, dict) and (
@@ -186,7 +194,7 @@ def _dispatch_action_gate(
             )
             if strict_onchain_finality or has_anchor_fields:
                 if not isinstance(metadata, dict):
-                    approved = False
+                    s3_approved = False
                 else:
                     seq = metadata.get("sequence")
                     mmr_root = metadata.get("mmr_root")
@@ -196,7 +204,24 @@ def _dispatch_action_gate(
                         or seq <= 0
                         or _is_empty_or_zero_hex(mmr_root)
                     ):
-                        approved = False
+                        s3_approved = False
+
+    # Conjunção obrigatória `S3 && S7 -> E_EXEC`: Seam S7 precisa estar explicitamente aprovado.
+    if isinstance(result, ActionGateReceipt):
+        seam_s7_approved = bool(result.seam_s7_approved) and not _is_empty_or_zero_hex(
+            result.seam_s7_digest
+        )
+    else:
+        raw_meta = getattr(result, "metadata", None)
+        if isinstance(raw_meta, dict):
+            s7_digest = raw_meta.get("seam_s7_digest")
+            seam_s7_approved = bool(raw_meta.get("seam_s7_approved")) and not _is_empty_or_zero_hex(
+                s7_digest
+            )
+        else:
+            seam_s7_approved = False
+
+    approved = s3_approved and seam_s7_approved
 
     raw_receipt_hash = result.receipt_hash
     actuation_grant: ActuationGrant | None = None
@@ -227,9 +252,24 @@ def _dispatch_action_gate(
     else:
         action_gate_metadata = {}
 
+    terminal_state = TERMINAL_STATE_E_EXEC if approved else TERMINAL_STATE_G_FAIL
+    cause_code = (
+        result.reason_code
+        if approved
+        else (
+            REASON_REJECTED_SEAM_S7_FAILED_HEX
+            if (s3_approved and not seam_s7_approved)
+            else result.reason_code
+        )
+    )
+    action_gate_metadata["terminal_state"] = terminal_state
+    action_gate_metadata["s3_approved"] = s3_approved
+    action_gate_metadata["seam_s7_approved"] = seam_s7_approved
+    action_gate_metadata["cause_code"] = cause_code
+
     action_gate_payload: ActionGatePayload = {
         "approved": approved,
-        "reason_code": result.reason_code,
+        "reason_code": cause_code,
         "receipt_hash": result.receipt_hash if approved else None,
         "chat_seed": result.chat_seed if approved else None,
         "reply_hash": result.reply_hash if approved else None,
@@ -238,8 +278,13 @@ def _dispatch_action_gate(
     }
     if hasattr(result, "to_dict") and callable(result.to_dict):
         action_gate_receipt_dict = result.to_dict()
+        action_gate_receipt_dict["terminal_state"] = terminal_state
+        action_gate_receipt_dict["s3_approved"] = s3_approved
+        action_gate_receipt_dict["seam_s7_approved"] = seam_s7_approved
+        action_gate_receipt_dict["cause_code"] = cause_code
         if not approved:
             action_gate_receipt_dict["approved"] = False
+            action_gate_receipt_dict["reason_code"] = cause_code
             action_gate_receipt_dict["receipt_hash"] = ZERO_BYTES32_HEX
             action_gate_receipt_dict["chat_seed"] = ZERO_BYTES32_HEX
             action_gate_receipt_dict["reply_hash"] = ZERO_BYTES32_HEX
@@ -634,10 +679,10 @@ class AgenticCognitiveCycle:
         self.meta._proposal_seq = int(state["proposal_seq"])
 
     def _capture_self_model(self) -> dict[str, Any]:
-        return {"workspace": copy.deepcopy(self.self_model.workspace)}
+        return self.self_model.capture_state()
 
     def _restore_self_model(self, state: dict[str, Any]) -> None:
-        self.self_model.workspace = copy.deepcopy(state["workspace"])
+        self.self_model.restore_state(state)
 
     def _capture_cycle_state(self) -> dict[str, Any]:
         return {
@@ -1260,8 +1305,24 @@ class AgenticCognitiveCycle:
             action_gate_receipt_dict: dict[str, Any] | None = None
             ag_result: ActionGateReceipt | ActionGateExecutionResult | None = None
             actuation_grant: ActuationGrant | None = None
-            actuation_allowed = True
-            if self.action_gate_client is not None and action_eligible:
+            actuation_allowed = False
+            if self.action_gate_client is None:
+                action_gate_payload = build_g_fail_payload(
+                    REASON_REJECTED_SEAM_S7_MISSING_HEX,
+                    reason="action_gate_client ausente (fail-closed para G_FAIL)",
+                    s3_approved=False,
+                    seam_s7_approved=False,
+                )
+                action_gate_receipt_dict = dict(action_gate_payload)
+            elif not action_eligible:
+                action_gate_payload = build_g_fail_payload(
+                    REASON_G_FAIL_HEX,
+                    reason="ação ausente, ilegal ou vetada pela ética (curto-circuito G_FAIL)",
+                    s3_approved=False,
+                    seam_s7_approved=False,
+                )
+                action_gate_receipt_dict = dict(action_gate_payload)
+            else:
                 causal_parents = tuple(
                     ep.record_hash for ep in (decision.get("anchored_episodes") or [])[:4]
                 )
@@ -1309,6 +1370,7 @@ class AgenticCognitiveCycle:
                         },
                         checkpoint_handle=pre_step_handle.handle_token,
                     )
+                    halt_payload["terminal_state"] = TERMINAL_STATE_G_FAIL
                     halt_payload["action_gate"] = action_gate_payload
                     halt_payload["action_gate_receipt"] = action_gate_receipt_dict
                     return halt_payload
@@ -1321,6 +1383,7 @@ class AgenticCognitiveCycle:
                 return {
                     "halted": False,
                     "actuation_allowed": False,
+                    "terminal_state": TERMINAL_STATE_G_FAIL,
                     "l4_gate": serialized_gate,
                     "metacognitive_gate": serialized_gate,
                     "checkpoint_handle": pre_step_handle.handle_token,
@@ -1446,17 +1509,39 @@ class AgenticCognitiveCycle:
             self._previous_action = action
 
             salience_base = 0.5 * affect["arousal"] + 0.5 * prediction_error + energy
+            base_noise = max(0.04, min(0.45, 0.06 + 0.15 * float(prediction_error)))
             broadcast = self.self_model.broadcast(
                 [
                     {
                         "kind": "anchor",
                         "value": anchor,
                         "salience": 0.4 + (0.6 if anchor == "CRITICAL_STRESS" else 0.0),
+                        "noise_level": base_noise,
                     },
-                    {"kind": "goal", "value": drive["goal"], "salience": drive["urgency"]},
-                    {"kind": "action", "value": action, "salience": salience_base},
-                    {"kind": "surprise", "value": prediction_error, "salience": prediction_error},
-                    {"kind": "social", "value": social_act, "salience": 0.3 if social_act else 0.0},
+                    {
+                        "kind": "goal",
+                        "value": drive["goal"],
+                        "salience": drive["urgency"],
+                        "noise_level": base_noise * 0.9,
+                    },
+                    {
+                        "kind": "action",
+                        "value": action,
+                        "salience": salience_base,
+                        "noise_level": base_noise * 1.05,
+                    },
+                    {
+                        "kind": "surprise",
+                        "value": prediction_error,
+                        "salience": prediction_error,
+                        "noise_level": base_noise * 1.15,
+                    },
+                    {
+                        "kind": "social",
+                        "value": social_act,
+                        "salience": 0.3 if social_act else 0.0,
+                        "noise_level": base_noise * 0.95,
+                    },
                 ]
             )
             meu, purge, probs = self.causal.evaluate_decisions(
@@ -1467,6 +1552,7 @@ class AgenticCognitiveCycle:
             return {
                 "halted": False,
                 "actuation_allowed": actuation_allowed,
+                "terminal_state": TERMINAL_STATE_E_EXEC,
                 "l4_gate": serialized_gate,
                 "metacognitive_gate": serialized_gate,
                 "checkpoint_handle": pre_step_handle.handle_token,

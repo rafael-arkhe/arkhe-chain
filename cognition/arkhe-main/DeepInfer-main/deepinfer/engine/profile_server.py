@@ -16,6 +16,8 @@ DEEPINFER_PROFILE_HTTP_ENABLE=1 开启。
 # query 参数（表现为所有请求 422）。
 import asyncio
 import concurrent.futures
+import hmac
+import ipaddress
 import json
 import os
 import socket
@@ -24,6 +26,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -104,6 +107,38 @@ def _fmt_error(e: Exception) -> str:
     return "; ".join(f"{'.'.join(str(x) for x in d['loc'])}: {d['msg']}" for d in errors())
 
 
+def resolve_confined_output_dir(requested: str | None, base_dir: str) -> Path:
+    """Resolve requested output_dir strictly inside base_dir, rejecting traversal or symlink escapes."""
+    if not base_dir or "\x00" in base_dir:
+        raise ValueError("base_dir must be a non-empty valid path")
+    base = Path(base_dir).resolve(strict=False)
+    if requested is None or requested == "":
+        return base
+    if "\x00" in requested:
+        raise ValueError("output_dir must not contain null bytes")
+    req_path = Path(requested)
+    if req_path.is_absolute() or req_path.anchor:
+        raise ValueError(f"output_dir {requested!r} must be a relative path inside {str(base)!r}")
+    if ".." in req_path.parts:
+        raise ValueError(f"output_dir {requested!r} must not contain '..' path segments")
+    candidate = (base / req_path).resolve(strict=False)
+    if not candidate.is_relative_to(base):
+        raise ValueError(f"output_dir {requested!r} escapes base directory {str(base)!r}")
+    return candidate
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip()
+    if not normalized:
+        return False
+    if normalized.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 class ProfileManager:
     """engine 侧的 profiling 状态机。
 
@@ -145,18 +180,34 @@ class ProfileManager:
             logger.error(f"profile http server disabled, missing dependency: {e}")
             return
 
+        host = envs.DEEPINFER_PROFILE_HTTP_HOST
+        token = envs.DEEPINFER_PROFILE_HTTP_TOKEN
+        if not _is_loopback_host(host) and not (token and token.strip()):
+            logger.error(
+                f"profile http server refused to bind non-loopback host {host!r} without DEEPINFER_PROFILE_HTTP_TOKEN. "
+                "Profiling API disabled."
+            )
+            return
+
         try:
-            sock = socket.create_server(("0.0.0.0", self._port))
+            addr_family = socket.AF_INET
+            try:
+                if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+                    addr_family = socket.AF_INET6
+            except ValueError:
+                pass
+            sock = socket.create_server((host, self._port), family=addr_family)
         except OSError as e:
-            logger.error(f"profile http server failed to bind port {self._port}: {e}. Profiling API disabled.")
+            logger.error(f"profile http server failed to bind {host}:{self._port}: {e}. Profiling API disabled.")
             return
 
         # log_config=None：别让 uvicorn 的 dictConfig 覆盖 deepinfer 自己的 logging 配置
         config = uvicorn.Config(app, log_config=None, access_log=False, log_level="warning")
         server = uvicorn.Server(config)
         threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="profile-http-server", daemon=True).start()
-        # 打出本机 ip 而不只是 0.0.0.0，否则不知道该从别的节点往哪儿发请求
-        logger.info(f"profile http server up, try: curl -XPOST http://{self._ip}:{self._port}{_ENDPOINT}")
+        display_host = self._ip if host in ("0.0.0.0", "::", "") else host
+        auth_hint = " -H 'Authorization: Bearer <token>'" if token else ""
+        logger.info(f"profile http server up, try: curl -XPOST{auth_hint} http://{display_host}:{self._port}{_ENDPOINT}")
 
     def _build_app(self) -> Any:
         from fastapi import FastAPI, Request
@@ -190,8 +241,15 @@ class ProfileManager:
             detail = f"{exc.detail} ({request.method} {request.url.path})"
             return as_response(_Reply.error(HTTPStatus(exc.status_code), detail))
 
-        @app.api_route(_ENDPOINT, methods=["GET", "POST"])
+        @app.api_route(_ENDPOINT, methods=["POST"])
         async def profile(request: Request) -> JSONResponse:
+            token = envs.DEEPINFER_PROFILE_HTTP_TOKEN
+            if token:
+                auth_header = request.headers.get("authorization", "")
+                scheme, sep, provided = auth_header.partition(" ")
+                if scheme.lower() != "bearer" or not sep or not provided or not hmac.compare_digest(provided, token):
+                    return as_response(_Reply.error(HTTPStatus.UNAUTHORIZED, "missing or invalid bearer token"))
+
             # query string 和 JSON body 合并，body 优先
             params: dict[str, Any] = dict(request.query_params)
             try:
@@ -204,17 +262,24 @@ class ProfileManager:
             except (ValueError, ValidationError) as e:  # json.JSONDecodeError 也是 ValueError
                 return as_response(_Reply.error(HTTPStatus.BAD_REQUEST, _fmt_error(e)))
 
+            try:
+                output_dir = str(resolve_confined_output_dir(p.output_dir, envs.DEEPINFER_TORCH_PROFILER_DIR))
+            except ValueError as e:
+                return as_response(_Reply.error(HTTPStatus.BAD_REQUEST, str(e)))
+
+            if self._req_ready.is_set():
+                return as_response(_Reply.error(HTTPStatus.CONFLICT, "another profile request is already queued"))
+
             loop = asyncio.get_running_loop()
-            output_dir = p.output_dir or envs.DEEPINFER_TORCH_PROFILER_DIR
             try:
                 await loop.run_in_executor(self._io_pool, lambda: os.makedirs(output_dir, exist_ok=True))
             except OSError as e:
                 msg = f"output_dir {output_dir!r} is not usable: {e}"
                 return as_response(_Reply.error(HTTPStatus.BAD_REQUEST, msg))
 
-            req = _ProfileRequest(output_dir=output_dir, num_steps=p.num_steps)
             if self._req_ready.is_set():
                 return as_response(_Reply.error(HTTPStatus.CONFLICT, "another profile request is already queued"))
+            req = _ProfileRequest(output_dir=output_dir, num_steps=p.num_steps)
             # 顺序不能换：先写槽位再置信号。反了的话 engine 可能看到信号却读到 None。
             # 只有本线程（event loop）会写，两句之间没有 await，所以不会被别的协程插进来。
             self._pending_req = req
