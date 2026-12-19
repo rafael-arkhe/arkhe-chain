@@ -51,9 +51,7 @@ interface ISeamS7OperationalEnvelope {
         bytes32 observedContextDigest
     );
 
-    event AuthorityHoldUpdated(
-        bytes32 indexed bindingKey, bytes32 indexed proposalHash, bool held, bytes32 reasonCode
-    );
+    event AuthorityHoldUpdated(bytes32 indexed bindingKey, bytes32 indexed proposalHash, bool held, bytes32 reasonCode);
 
     event AuthorizedEnforcerUpdated(address indexed enforcer, bool allowed);
 
@@ -127,12 +125,14 @@ interface ISeamS7OperationalEnvelope {
 }
 
 /// @title SeamS7AuthorityVerifier
-/// @notice Verificador on-chain canônico do Seam S7 (`ISeamS7`) para atestados `AuthorityToken` L9
-///         vinculados à tupla `(proposalHash, modelId, messageHash, signerKey)`.
+/// @notice Verificador on-chain canônico do Seam S7 (`ISeamS7`) para atestados `AuthorityToken` L8/L9
+///         vinculados à tupla `(proposalHash, modelId, messageHash, signerKey)` e a um
+///         `OperationalEnvelope` declarado (`modelId`, `chainId`, `maxLatencyMs`, `hardwareProfileHash`).
 /// @dev Opera estritamente em modo fail-closed: qualquer proposta sem atestado registrado, revogada,
-///      expirada, com pausa global ativa ou com campos nulos falha fechado, fazendo curto-circuito no
-///      `ActionGate` para `ReasonCodes.G_FAIL` antes de `IChatModel.chat`.
-contract SeamS7AuthorityVerifier is ISeamS7 {
+///      em `HOLD`, expirada, com pausa global ativa, com campos nulos ou fora do `OperationalEnvelope`
+///      falha fechado, fazendo curto-circuito no `ActionGate` para `ReasonCodes.G_FAIL` antes de
+///      `IChatModel.chat`.
+contract SeamS7AuthorityVerifier is ISeamS7, ISeamS7OperationalEnvelope {
     error ZeroField();
     error InvalidExpiration();
     error TokenAlreadyRevoked();
@@ -141,14 +141,36 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
     /// @notice Domínio criptográfico canônico de separação dos vínculos `AuthorityToken` L9.
     bytes32 public constant AUTHORITY_DOMAIN = keccak256("ARKHE_SEAM_S7_AUTHORITY_TOKEN_L9_V1");
 
+    /// @notice Domínio criptográfico canônico do digest de `OperationalEnvelope`.
+    bytes32 public constant OPERATIONAL_ENVELOPE_DOMAIN = keccak256("ARKHE_SEAM_S7_OPERATIONAL_ENVELOPE_V1");
+
+    /// @notice Perfil de hardware canônico padrão aplicado aos registros legados sem envelope explícito.
+    bytes32 public constant DEFAULT_HARDWARE_PROFILE_HASH = keccak256("ARKHE_SEAM_S7_DEFAULT_HARDWARE_PROFILE_V1");
+
+    /// @notice Teto de latência padrão (em ms) aplicado aos registros legados sem envelope explícito.
+    uint64 public constant DEFAULT_MAX_LATENCY_MS = 5_000;
+
+    /// @notice Códigos canônicos de rejeição/HOLD para violações do `OperationalEnvelope`.
+    bytes32 public constant REASON_ENVELOPE_UNBOUND = keccak256("REJECTED_SEAM_S7_ENVELOPE_UNBOUND");
+    bytes32 public constant REASON_ENVELOPE_MODEL_MISMATCH = keccak256("REJECTED_SEAM_S7_ENVELOPE_MODEL_MISMATCH");
+    bytes32 public constant REASON_ENVELOPE_CHAIN_MISMATCH = keccak256("REJECTED_SEAM_S7_ENVELOPE_CHAIN_MISMATCH");
+    bytes32 public constant REASON_ENVELOPE_LATENCY_EXCEEDED = keccak256("HOLD_SEAM_S7_ENVELOPE_LATENCY_EXCEEDED");
+    bytes32 public constant REASON_ENVELOPE_HARDWARE_MISMATCH =
+        keccak256("REJECTED_SEAM_S7_ENVELOPE_HARDWARE_MISMATCH");
+
     struct AuthorityRecord {
         bool registered;
         bool revoked;
+        bool held;
+        bool envelopeBound;
         uint64 registeredAt;
         uint64 expiresAt;
         bytes32 tokenDigest;
         bytes32 seamDigest;
         bytes32 revokeReason;
+        bytes32 holdReason;
+        bytes32 envelopeDigest;
+        OperationalEnvelope envelope;
     }
 
     /// @notice Endereço de governança L9 autorizado a registrar e revogar atestados `AuthorityToken`.
@@ -163,6 +185,9 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
     /// @notice Conjunto permanente de digests de `AuthorityToken` revogados (fail-closed irreversível).
     mapping(bytes32 => bool) public revokedDigests;
 
+    /// @notice Enforcers autorizados pela governança a acionar `enforceSeamS7WithEnvelope`.
+    mapping(address => bool) public authorizedEnforcers;
+
     constructor(address governance_) {
         if (governance_ == address(0)) revert ZeroAddress();
         governance = governance_;
@@ -171,6 +196,11 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
 
     modifier onlyGovernance() {
         if (msg.sender != governance) revert Unauthorized();
+        _;
+    }
+
+    modifier onlyGovernanceOrEnforcer() {
+        if (msg.sender != governance && !authorizedEnforcers[msg.sender]) revert Unauthorized();
         _;
     }
 
@@ -186,6 +216,13 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
     function setGlobalPaused(bool paused) external onlyGovernance {
         globalPaused = paused;
         emit GlobalPauseUpdated(paused);
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function setAuthorizedEnforcer(address enforcer, bool allowed) external override onlyGovernance {
+        if (enforcer == address(0)) revert ZeroAddress();
+        authorizedEnforcers[enforcer] = allowed;
+        emit AuthorizedEnforcerUpdated(enforcer, allowed);
     }
 
     /// @notice Calcula a chave canônica de vínculo separada por domínio e cadeia para a tupla S7.
@@ -206,6 +243,11 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         returns (bytes32)
     {
         return keccak256(abi.encode("SEAM_S7_CONTEXT_V1", proposalHash, modelId, messageHash, signerKey));
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function computeEnvelopeDigest(OperationalEnvelope calldata envelope) external pure override returns (bytes32) {
+        return _computeEnvelopeDigest(envelope);
     }
 
     /// @notice Calcula o digest determinístico do atestado de `AuthorityToken` L9.
@@ -230,7 +272,31 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         );
     }
 
-    /// @notice Registra um atestado `AuthorityToken` L9 vinculado a `(proposalHash, modelId, messageHash, signerKey)`.
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function computeAuthorityDigestWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt,
+        bytes32 envelopeDigest
+    ) public pure override returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                "SEAM_S7_AUTHORITY_TOKEN_ENVELOPE_V1",
+                proposalHash,
+                modelId,
+                messageHash,
+                signerKey,
+                commitCertificateDigest,
+                expiresAt,
+                envelopeDigest
+            )
+        );
+    }
+
+    /// @notice Registra um atestado `AuthorityToken` L9 com envelope operacional padrão derivado da cadeia atual.
     /// @dev Rejeita campos nulos, timestamps já expirados e re-registro de vínculos previamente revogados.
     function registerAuthority(
         bytes32 proposalHash,
@@ -240,38 +306,33 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         bytes32 tokenDigest,
         uint64 expiresAt
     ) external onlyGovernance returns (bytes32 bindingKey) {
-        if (
-            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
-                || tokenDigest == bytes32(0)
-        ) {
-            revert InvalidAuthorityBinding();
-        }
-        if (expiresAt != 0 && expiresAt <= block.timestamp) {
-            revert InvalidAuthorityBinding();
-        }
-
-        bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
-        bytes32 computedSeamDigest = keccak256(abi.encode(bindingKey, tokenDigest));
-        if (attestations[bindingKey].revoked || revokedDigests[tokenDigest] || revokedDigests[computedSeamDigest]) {
-            revert AuthorityAlreadyRevoked(bindingKey);
-        }
-
-        attestations[bindingKey] = AuthorityRecord({
-            registered: true,
-            revoked: false,
-            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
-            // forge-lint: disable-next-line(unsafe-typecast)
-            registeredAt: uint64(block.timestamp),
-            expiresAt: expiresAt,
-            tokenDigest: tokenDigest,
-            seamDigest: computedSeamDigest,
-            revokeReason: bytes32(0)
+        OperationalEnvelope memory defaultEnvelope = OperationalEnvelope({
+            modelId: modelId,
+            chainId: block.chainid,
+            maxLatencyMs: DEFAULT_MAX_LATENCY_MS,
+            hardwareProfileHash: DEFAULT_HARDWARE_PROFILE_HASH
         });
-
-        emit AuthorityRegistered(bindingKey, proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt);
+        return _registerAuthorityInternal(
+            proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt, defaultEnvelope
+        );
     }
 
-    /// @notice Registra explicitamente o atestado de um `AuthorityToken` L9 com `commitCertificateDigest` e expiração obrigatória.
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function registerAuthorityWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 tokenDigest,
+        uint64 expiresAt,
+        OperationalEnvelope calldata envelope
+    ) external override onlyGovernance returns (bytes32 bindingKey) {
+        return _registerAuthorityInternal(
+            proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt, envelope
+        );
+    }
+
+    /// @notice Registra explicitamente o atestado de um `AuthorityToken` L9 com expiração obrigatória e envelope padrão.
     function registerAuthorityToken(
         bytes32 proposalHash,
         bytes32 modelId,
@@ -280,40 +341,29 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         bytes32 commitCertificateDigest,
         uint64 expiresAt
     ) external onlyGovernance returns (bytes32 authorityDigest) {
-        if (
-            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
-                || commitCertificateDigest == bytes32(0)
-        ) {
-            revert ZeroField();
-        }
-        if (expiresAt <= block.timestamp) {
-            revert InvalidExpiration();
-        }
-
-        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
-        authorityDigest =
-            computeAuthorityDigest(proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt);
-        if (attestations[bindingKey].revoked || revokedDigests[authorityDigest]) {
-            revert TokenAlreadyRevoked();
-        }
-
-        attestations[bindingKey] = AuthorityRecord({
-            registered: true,
-            revoked: false,
-            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
-            // forge-lint: disable-next-line(unsafe-typecast)
-            registeredAt: uint64(block.timestamp),
-            expiresAt: expiresAt,
-            tokenDigest: commitCertificateDigest,
-            seamDigest: authorityDigest,
-            revokeReason: bytes32(0)
+        OperationalEnvelope memory defaultEnvelope = OperationalEnvelope({
+            modelId: modelId,
+            chainId: block.chainid,
+            maxLatencyMs: DEFAULT_MAX_LATENCY_MS,
+            hardwareProfileHash: DEFAULT_HARDWARE_PROFILE_HASH
         });
-
-        emit AuthorityRegistered(
-            bindingKey, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+        return _registerAuthorityTokenInternal(
+            proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, defaultEnvelope, false
         );
-        emit AuthorityTokenRegistered(
-            authorityDigest, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function registerAuthorityTokenWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt,
+        OperationalEnvelope calldata envelope
+    ) external override onlyGovernance returns (bytes32 authorityDigest) {
+        return _registerAuthorityTokenInternal(
+            proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, envelope, true
         );
     }
 
@@ -339,6 +389,9 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         if (record.seamDigest != bytes32(0)) {
             revokedDigests[record.seamDigest] = true;
         }
+        if (record.tokenDigest != bytes32(0)) {
+            revokedDigests[record.tokenDigest] = true;
+        }
 
         emit AuthorityRevoked(bindingKey, proposalHash, effectiveReason);
     }
@@ -360,6 +413,9 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         if (authorityDigest != bytes32(0)) {
             revokedDigests[authorityDigest] = true;
         }
+        if (record.tokenDigest != bytes32(0)) {
+            revokedDigests[record.tokenDigest] = true;
+        }
         emit AuthorityRevoked(bindingKey, proposalHash, ReasonCodes.REJECTED_SEAM_S7_REVOKED);
         emit AuthorityTokenRevoked(authorityDigest, proposalHash);
     }
@@ -373,6 +429,43 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         emit AuthorityTokenRevoked(authorityDigest, bytes32(0));
     }
 
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function releaseAuthorityHold(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        external
+        override
+        onlyGovernance
+        returns (bytes32 bindingKey)
+    {
+        if (proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0))
+        {
+            revert InvalidAuthorityBinding();
+        }
+
+        bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        AuthorityRecord storage record = attestations[bindingKey];
+        if (!record.registered) {
+            revert TokenNotFound();
+        }
+        if (record.revoked || revokedDigests[record.seamDigest] || revokedDigests[record.tokenDigest]) {
+            revert AuthorityAlreadyRevoked(bindingKey);
+        }
+
+        record.held = false;
+        record.holdReason = bytes32(0);
+        emit AuthorityHoldUpdated(bindingKey, proposalHash, false, ReasonCodes.APPROVED);
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function getOperationalEnvelope(bytes32 bindingKey)
+        external
+        view
+        override
+        returns (OperationalEnvelope memory envelope, bytes32 envelopeDigest, bool bound)
+    {
+        AuthorityRecord storage record = attestations[bindingKey];
+        return (record.envelope, record.envelopeDigest, record.envelopeBound);
+    }
+
     /// @inheritdoc ISeamS7
     function verifySeamS7(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
         external
@@ -380,12 +473,235 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         override
         returns (bool approved, bytes32 reasonCode, bytes32 seamDigest)
     {
-        if (globalPaused) {
-            return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
-        }
         if (proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0))
         {
             return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+        }
+
+        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        AuthorityRecord storage record = attestations[bindingKey];
+        OperationalContext memory onChainContext = OperationalContext({
+            modelId: modelId,
+            chainId: block.chainid,
+            observedLatencyMs: 0,
+            hardwareProfileHash: record.envelope.hardwareProfileHash
+        });
+
+        (bool ok,, bytes32 code, bytes32 digest) =
+            _evaluateAuthority(proposalHash, modelId, messageHash, signerKey, onChainContext);
+        return (ok, code, digest);
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function verifySeamS7WithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        OperationalContext calldata context
+    ) external view override returns (bool approved, EnvelopeVerdict verdict, bytes32 reasonCode, bytes32 seamDigest) {
+        return _evaluateAuthority(proposalHash, modelId, messageHash, signerKey, context);
+    }
+
+    /// @inheritdoc ISeamS7OperationalEnvelope
+    function enforceSeamS7WithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        OperationalContext calldata context
+    )
+        external
+        override
+        onlyGovernanceOrEnforcer
+        returns (bool approved, EnvelopeVerdict verdict, bytes32 reasonCode, bytes32 seamDigest)
+    {
+        (approved, verdict, reasonCode, seamDigest) =
+            _evaluateAuthority(proposalHash, modelId, messageHash, signerKey, context);
+        if (approved) {
+            return (true, EnvelopeVerdict.APPROVED, ReasonCodes.APPROVED, seamDigest);
+        }
+
+        if (proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0))
+        {
+            return (false, verdict, reasonCode, bytes32(0));
+        }
+
+        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        AuthorityRecord storage record = attestations[bindingKey];
+        if (!record.registered || record.revoked || globalPaused) {
+            return (false, verdict, reasonCode, bytes32(0));
+        }
+
+        bytes32 observedContextDigest = _computeContextDigest(context);
+        if (verdict == EnvelopeVerdict.REVOKE && _isEnvelopeViolationReason(reasonCode)) {
+            record.revoked = true;
+            record.revokeReason = reasonCode;
+            if (record.seamDigest != bytes32(0)) {
+                revokedDigests[record.seamDigest] = true;
+            }
+            if (record.tokenDigest != bytes32(0)) {
+                revokedDigests[record.tokenDigest] = true;
+            }
+            emit AuthorityRevoked(bindingKey, proposalHash, reasonCode);
+            emit AuthorityTokenRevoked(record.seamDigest, proposalHash);
+            emit OperationalEnvelopeAutoAction(
+                bindingKey,
+                proposalHash,
+                EnvelopeVerdict.REVOKE,
+                reasonCode,
+                record.envelopeDigest,
+                observedContextDigest
+            );
+        } else if (verdict == EnvelopeVerdict.HOLD && !record.held && reasonCode == REASON_ENVELOPE_LATENCY_EXCEEDED) {
+            record.held = true;
+            record.holdReason = reasonCode;
+            emit AuthorityHoldUpdated(bindingKey, proposalHash, true, reasonCode);
+            emit OperationalEnvelopeAutoAction(
+                bindingKey, proposalHash, EnvelopeVerdict.HOLD, reasonCode, record.envelopeDigest, observedContextDigest
+            );
+        }
+
+        return (false, verdict, reasonCode, bytes32(0));
+    }
+
+    function _registerAuthorityInternal(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 tokenDigest,
+        uint64 expiresAt,
+        OperationalEnvelope memory envelope
+    ) internal returns (bytes32 bindingKey) {
+        if (
+            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
+                || tokenDigest == bytes32(0)
+        ) {
+            revert InvalidAuthorityBinding();
+        }
+        if (expiresAt != 0 && expiresAt <= block.timestamp) {
+            revert InvalidAuthorityBinding();
+        }
+        _validateOperationalEnvelope(modelId, envelope);
+
+        bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        bytes32 envelopeDigest = _computeEnvelopeDigest(envelope);
+        bytes32 computedSeamDigest = keccak256(abi.encode(bindingKey, tokenDigest, envelopeDigest));
+        if (attestations[bindingKey].revoked || revokedDigests[tokenDigest] || revokedDigests[computedSeamDigest]) {
+            revert AuthorityAlreadyRevoked(bindingKey);
+        }
+
+        attestations[bindingKey] = AuthorityRecord({
+            registered: true,
+            revoked: false,
+            held: false,
+            envelopeBound: true,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            registeredAt: uint64(block.timestamp),
+            expiresAt: expiresAt,
+            tokenDigest: tokenDigest,
+            seamDigest: computedSeamDigest,
+            revokeReason: bytes32(0),
+            holdReason: bytes32(0),
+            envelopeDigest: envelopeDigest,
+            envelope: envelope
+        });
+
+        emit AuthorityRegistered(bindingKey, proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt);
+        emit OperationalEnvelopeBound(
+            bindingKey,
+            envelopeDigest,
+            envelope.modelId,
+            envelope.chainId,
+            envelope.maxLatencyMs,
+            envelope.hardwareProfileHash
+        );
+    }
+
+    function _registerAuthorityTokenInternal(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt,
+        OperationalEnvelope memory envelope,
+        bool commitEnvelopeInDigest
+    ) internal returns (bytes32 authorityDigest) {
+        if (
+            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
+                || commitCertificateDigest == bytes32(0)
+        ) {
+            revert ZeroField();
+        }
+        if (expiresAt <= block.timestamp) {
+            revert InvalidExpiration();
+        }
+        _validateOperationalEnvelope(modelId, envelope);
+
+        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        bytes32 envelopeDigest = _computeEnvelopeDigest(envelope);
+        authorityDigest = commitEnvelopeInDigest
+            ? computeAuthorityDigestWithEnvelope(
+                proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt, envelopeDigest
+            )
+            : computeAuthorityDigest(proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt);
+
+        if (
+            attestations[bindingKey].revoked || revokedDigests[authorityDigest]
+                || revokedDigests[commitCertificateDigest]
+        ) {
+            revert TokenAlreadyRevoked();
+        }
+
+        attestations[bindingKey] = AuthorityRecord({
+            registered: true,
+            revoked: false,
+            held: false,
+            envelopeBound: true,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            registeredAt: uint64(block.timestamp),
+            expiresAt: expiresAt,
+            tokenDigest: commitCertificateDigest,
+            seamDigest: authorityDigest,
+            revokeReason: bytes32(0),
+            holdReason: bytes32(0),
+            envelopeDigest: envelopeDigest,
+            envelope: envelope
+        });
+
+        emit AuthorityRegistered(
+            bindingKey, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+        );
+        emit AuthorityTokenRegistered(
+            authorityDigest, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+        );
+        emit OperationalEnvelopeBound(
+            bindingKey,
+            envelopeDigest,
+            envelope.modelId,
+            envelope.chainId,
+            envelope.maxLatencyMs,
+            envelope.hardwareProfileHash
+        );
+    }
+
+    function _evaluateAuthority(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        OperationalContext memory context
+    ) internal view returns (bool approved, EnvelopeVerdict verdict, bytes32 reasonCode, bytes32 seamDigest) {
+        if (globalPaused) {
+            return (false, EnvelopeVerdict.HOLD, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+        }
+        if (proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0))
+        {
+            return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
 
         bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
@@ -393,18 +709,87 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
 
         if (record.revoked) {
             bytes32 code = record.revokeReason == bytes32(0) ? ReasonCodes.REJECTED_SEAM_S7_FAILED : record.revokeReason;
-            return (false, code, bytes32(0));
+            return (false, EnvelopeVerdict.REVOKE, code, bytes32(0));
         }
         if (!record.registered || record.tokenDigest == bytes32(0) || record.seamDigest == bytes32(0)) {
-            return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+            return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
         if (revokedDigests[record.seamDigest] || revokedDigests[record.tokenDigest]) {
-            return (false, ReasonCodes.REJECTED_SEAM_S7_REVOKED, bytes32(0));
+            return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_REVOKED, bytes32(0));
         }
         if (record.expiresAt != 0 && block.timestamp >= record.expiresAt) {
-            return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
+            return (false, EnvelopeVerdict.REVOKE, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
 
-        return (true, ReasonCodes.APPROVED, record.seamDigest);
+        // Checagem unificada e obrigatória do OperationalEnvelope (fail-closed).
+        if (!record.envelopeBound || record.envelopeDigest == bytes32(0)) {
+            return (false, EnvelopeVerdict.REVOKE, REASON_ENVELOPE_UNBOUND, bytes32(0));
+        }
+        if (
+            context.modelId == bytes32(0) || context.modelId != record.envelope.modelId
+                || record.envelope.modelId != modelId
+        ) {
+            return (false, EnvelopeVerdict.REVOKE, REASON_ENVELOPE_MODEL_MISMATCH, bytes32(0));
+        }
+        if (
+            record.envelope.chainId == 0 || record.envelope.chainId != block.chainid
+                || context.chainId != record.envelope.chainId
+        ) {
+            return (false, EnvelopeVerdict.REVOKE, REASON_ENVELOPE_CHAIN_MISMATCH, bytes32(0));
+        }
+        if (
+            context.hardwareProfileHash == bytes32(0)
+                || context.hardwareProfileHash != record.envelope.hardwareProfileHash
+        ) {
+            return (false, EnvelopeVerdict.REVOKE, REASON_ENVELOPE_HARDWARE_MISMATCH, bytes32(0));
+        }
+        if (record.held) {
+            bytes32 holdCode = record.holdReason == bytes32(0) ? REASON_ENVELOPE_LATENCY_EXCEEDED : record.holdReason;
+            return (false, EnvelopeVerdict.HOLD, holdCode, bytes32(0));
+        }
+        if (context.observedLatencyMs > record.envelope.maxLatencyMs) {
+            return (false, EnvelopeVerdict.HOLD, REASON_ENVELOPE_LATENCY_EXCEEDED, bytes32(0));
+        }
+
+        return (true, EnvelopeVerdict.APPROVED, ReasonCodes.APPROVED, record.seamDigest);
+    }
+
+    function _validateOperationalEnvelope(bytes32 modelId, OperationalEnvelope memory envelope) internal view {
+        if (
+            envelope.modelId == bytes32(0) || envelope.modelId != modelId || envelope.chainId == 0
+                || envelope.chainId != block.chainid || envelope.maxLatencyMs == 0
+                || envelope.hardwareProfileHash == bytes32(0)
+        ) {
+            revert InvalidOperationalEnvelope();
+        }
+    }
+
+    function _computeEnvelopeDigest(OperationalEnvelope memory envelope) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                OPERATIONAL_ENVELOPE_DOMAIN,
+                envelope.modelId,
+                envelope.chainId,
+                envelope.maxLatencyMs,
+                envelope.hardwareProfileHash
+            )
+        );
+    }
+
+    function _computeContextDigest(OperationalContext memory context) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                OPERATIONAL_ENVELOPE_DOMAIN,
+                context.modelId,
+                context.chainId,
+                context.observedLatencyMs,
+                context.hardwareProfileHash
+            )
+        );
+    }
+
+    function _isEnvelopeViolationReason(bytes32 reasonCode) internal pure returns (bool) {
+        return reasonCode == REASON_ENVELOPE_UNBOUND || reasonCode == REASON_ENVELOPE_MODEL_MISMATCH
+            || reasonCode == REASON_ENVELOPE_CHAIN_MISMATCH || reasonCode == REASON_ENVELOPE_HARDWARE_MISMATCH;
     }
 }
