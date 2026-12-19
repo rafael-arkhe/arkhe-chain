@@ -184,6 +184,8 @@ contract ActionGate {
     address internal constant RIP7212_PRECOMPILE = address(0x0100);
     uint256 internal constant BN254_SCALAR_FIELD =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 internal constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 internal constant STARK_P = 0x0800000000000011000000000000000000000000000000000000000000000001;
 
     // Parâmetros canônicos da curva NIST P-256 (secp256r1) para defesa em profundidade.
     uint256 internal constant P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
@@ -593,6 +595,36 @@ contract ActionGate {
                 htnDigest
             )
         );
+    }
+
+    /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
+    ///         vinculando `(messageHash, modelId)` no corpo escalar do esquema ativo.
+    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
+    function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
+        public
+        pure
+        returns (bytes32[] memory expectedInputs)
+    {
+        uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
+        if (modulus == 0) {
+            revert InvalidScheme();
+        }
+        expectedInputs = new bytes32[](2);
+        expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
+        expectedInputs[1] = bytes32(uint256(modelId) % modulus);
+    }
+
+    function _proofSchemeScalarModulus(bytes32 proofSchemeId) internal pure returns (uint256) {
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BN254_GROTH16) {
+            return BN254_SCALAR_FIELD;
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16) {
+            return BLS12_381_R;
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            return STARK_P;
+        }
+        return 0;
     }
 
     function _computeReceiptHashV2(
@@ -1062,12 +1094,22 @@ contract ActionGate {
         if (address(teeAttestationVerifier) == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION, bytes32(0));
         }
+        if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
+        }
+        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
+        if (
+            req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
+                || req.proofPublicInputs[1] != expectedInputs[1]
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
         if (!proofOk) {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
-        proofDigest = keccak256(req.proofEnvelope);
+        proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
         (bool teeOk, bytes32 teeReason) =
             teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
         if (!teeOk) {
