@@ -8,6 +8,8 @@ from pathlib import Path
 
 REQUIRED_MESSAGES = [
     "message AcalEpistemicAttestation",
+    "message WorkloadIdentityBinding",
+    "message CommitCertificate",
     "message AuthorityToken",
     "message WorkIntent",
     "message CognitiveProposal",
@@ -30,6 +32,13 @@ REQUIRED_ACAL_ATTESTATION_FIELDS = [
     "bool ablation_integrity_ok = 3;",
     "uint64 calibration_error_e6 = 4;",
     "bytes attestation_digest = 5;",
+]
+
+REQUIRED_WORKLOAD_IDENTITY_FIELDS = [
+    "string workload_id = 1;",
+    "bytes binary_sha256 = 2;",
+    "bytes trusted_base_manifest_digest = 3;",
+    "string compiler_version = 4;",
 ]
 
 REQUIRED_SERVICES = [
@@ -107,6 +116,15 @@ def main() -> int:
         if content.count("AcalEpistemicAttestation acal_attestation =") < 3:
             errors.append(
                 "AcalEpistemicAttestation acal_attestation must be embedded in AuthorityToken, CoherenceReport, and CorrelatedAuditRecord"
+            )
+        for field in REQUIRED_WORKLOAD_IDENTITY_FIELDS:
+            if field not in content:
+                errors.append(
+                    f"missing required WorkloadIdentityBinding field '{field}' in federation.proto"
+                )
+        if content.count("WorkloadIdentityBinding workload_identity =") < 2:
+            errors.append(
+                "WorkloadIdentityBinding workload_identity must be embedded in CommitCertificate and CrossValidationAttestation"
             )
         for svc in REQUIRED_SERVICES:
             if svc not in content:

@@ -163,6 +163,14 @@ message PrepareVote {
   bytes signature = 13;
 }
 
+// Cryptographic workload identity and TrustedBaseManifest binding for L9 formal proofs.
+message WorkloadIdentityBinding {
+  string workload_id = 1;
+  bytes binary_sha256 = 2;
+  bytes trusted_base_manifest_digest = 3;
+  string compiler_version = 4;
+}
+
 // Phase 2 k-of-n commit certificate aggregating distinct signed PrepareVotes.
 message CommitCertificate {
   string protocol_version = 1;
@@ -174,6 +182,7 @@ message CommitCertificate {
   LogicalClock commit_clock = 7;
   repeated PrepareVote votes = 8;
   bytes canonical_digest = 9;
+  WorkloadIdentityBinding workload_identity = 10;
 }
 
 // ACAL epistemic discipline (τ) and ablation integrity attestation for L8-L10 fail-closed gating.
@@ -355,6 +364,7 @@ message CrossValidationAttestation {
   bytes canonical_digest = 8;
   bytes signer_public_key = 9;
   bytes signature = 10;
+  WorkloadIdentityBinding workload_identity = 11;
 }
 
 // Layer L10: Signed coherence telemetry report used to trigger collective network quarantine.
