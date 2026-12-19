@@ -74,6 +74,7 @@ pub enum SafetyEStopState {
 }
 
 impl SafetyEStopState {
+    #[must_use]
     pub const fn allows_actuation(self) -> bool {
         matches!(self, Self::Nominal)
     }
@@ -91,6 +92,7 @@ pub enum SafetyWatchdogLevel {
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).
+#[must_use = "decisões de capacidade não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum CapabilityCheckDecision {
@@ -124,6 +126,7 @@ pub struct SignedHeartbeatUpdate {
 
 impl SignedHeartbeatUpdate {
     /// Calcula o digest BLAKE3 canônico sobre todos os campos semânticos do heartbeat on-chain.
+    #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(SIGNED_HEARTBEAT_UPDATE_DOMAIN);
@@ -306,6 +309,7 @@ fn default_true() -> bool {
 
 impl CanonicalSafetyReceipt {
     /// Calcula o digest BLAKE3 canônico encadeado (`prev_hash_hex` + campos semânticos).
+    #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(CANONICAL_SAFETY_RECEIPT_DOMAIN);
@@ -504,6 +508,7 @@ pub struct CanonicalSafetyResponse {
 impl CanonicalSafetyResponse {
     /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
     /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain/externo válido.
+    #[must_use = "verificação nominal de atuação não deve ser descartada silenciosamente"]
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
             Some(stage) => stage == "NOMINAL",

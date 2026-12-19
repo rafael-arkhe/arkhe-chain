@@ -6,6 +6,7 @@
 //! tests in `tests/fail_closed.rs` exercise eight cases. They are not a Kani proof and they do not quantify over
 //! every input.
 
+#[must_use = "decisões fail-closed de arkhe-gate não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow { action: String },
@@ -78,6 +79,7 @@ pub trait HardwareStopSink: Send + Sync {
     fn trigger_estop(&self, stage: WatchdogStage, reason: &str) -> std::io::Result<()>;
 
     /// Returns `true` when the hardware E-stop output has been triggered or latched.
+    #[must_use]
     fn is_estop_active(&self) -> bool;
 }
 
@@ -183,6 +185,7 @@ impl HardwareStopSink for FileHardwareStopSink {
 
 /// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
 pub trait SafetyPlaneSinkExt {
+    #[must_use]
     fn is_estop_engaged(&self) -> bool;
     fn trigger_estop(&mut self);
     fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
@@ -190,6 +193,7 @@ pub trait SafetyPlaneSinkExt {
         elapsed_since_heartbeat_ms: u64,
         sink: &S,
     ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>);
+    #[must_use]
     fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
