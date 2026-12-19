@@ -117,10 +117,28 @@
         <path class="area" d=""/><path d=""/>
       </svg>
     </div>
-    <div class="card">
-      <h3>TemporalChain</h3>
-      <div class="value blue" id="chainStatus">—</div>
-      <div class="meta">
+    <div class="card span-2 replication-diff-card" id="replicationDiffPanel" aria-labelledby="replicationDiffHeading">
+      <div class="replication-diff-header">
+        <h3 id="replicationDiffHeading"><span aria-hidden="true">⚖</span> Comparador de Replicação Independente</h3>
+        <span id="replicationCoiBadge" class="coi-badge missing" role="status" aria-live="polite" data-coi-status="missing">Declaração não-COI ausente (fail-closed)</span>
+      </div>
+      <p class="meta">Comparação lado a lado por seed, delta de custo computacional e selo de declaração de não-conflito de interesses (não-COI)</p>
+      <div id="replicationDiffBody" class="replication-diff-body" aria-live="polite">
+        <div class="replication-columns">
+          <div class="replication-run-box" data-run-role="original">
+            <h4>Execução Original (Local)</h4>
+            <div class="replication-run-meta">Aguardando execução original…</div>
+          </div>
+          <div class="replication-run-box" data-run-role="independent">
+            <h4>Replicação Independente (Terceiros)</h4>
+            <div class="replication-run-meta">Aguardando replicação independente…</div>
+          </div>
+        </div>
+        <div class="replication-cost-summary" id="replicationCostSummary">Delta de custo computacional: Custo indisponível</div>
+        <div class="replication-policy-summary" id="replicationPolicySummary">Aguardando execução original e replicação independente de terceiros para comparação por seed.</div>
+      </div>
+      <div class="meta replication-chain-footer">
+        TemporalChain: <span id="chainStatus">—</span> |
         <span id="chainBlocks">0</span> sinais retidos |
         <span id="chainValid">—</span>
       </div>

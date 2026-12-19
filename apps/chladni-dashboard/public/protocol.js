@@ -51,6 +51,220 @@ export function extractGoalShiftMarker(frameOrRaw) {
   }
   return null;
 }
+export const DEFAULT_MAX_METRIC_DIVERGENCE = 0.02;
+const finiteNumber=v=>typeof v==='number'&&Number.isFinite(v);
+const nonNegativeNumber=v=>finiteNumber(v)&&v>=0;
+function normalizeSeedsMap(seeds) {
+  const out = new Map();
+  if (Array.isArray(seeds)) {
+    for (const entry of seeds) {
+      if (!isObject(entry)) continue;
+      const seedId = entry.seed ?? entry.id;
+      if ((typeof seedId !== 'string' && typeof seedId !== 'number') || String(seedId).trim() === '') continue;
+      const key = String(seedId).trim();
+      const metric = text(entry.metric, 64) ? entry.metric : 'phiInterop';
+      const value = finiteNumber(entry.value) ? entry.value : null;
+      out.set(key, { seed: key, metric, value });
+    }
+  } else if (isObject(seeds)) {
+    for (const [rawKey, entry] of Object.entries(seeds)) {
+      if (['__proto__', 'prototype', 'constructor'].includes(rawKey)) continue;
+      const key = String(rawKey).trim();
+      if (!key) continue;
+      if (finiteNumber(entry)) {
+        out.set(key, { seed: key, metric: 'phiInterop', value: entry });
+      } else if (isObject(entry)) {
+        const metric = text(entry.metric, 64) ? entry.metric : 'phiInterop';
+        const value = finiteNumber(entry.value) ? entry.value : null;
+        out.set(key, { seed: key, metric, value });
+      }
+    }
+  }
+  return out;
+}
+function normalizeReplicationRun(run) {
+  if (!isObject(run)) return null;
+  const seedsMap = normalizeSeedsMap(run.seeds);
+  const nonCoiDeclaration = isObject(run.nonCoiDeclaration)
+    ? {
+        attested: run.nonCoiDeclaration.attested === true,
+        verified: run.nonCoiDeclaration.verified === true,
+        signer: text(run.nonCoiDeclaration.signer, 128) ? run.nonCoiDeclaration.signer : null,
+        statement: text(run.nonCoiDeclaration.statement, 512) ? run.nonCoiDeclaration.statement : null,
+        digest: text(run.nonCoiDeclaration.digest, 128) ? run.nonCoiDeclaration.digest : null,
+      }
+    : null;
+  return {
+    runId: text(run.runId, 128) ? run.runId : 'sem-id',
+    source: text(run.source, 128) ? run.source : 'desconhecida',
+    evaluator: text(run.evaluator, 128) ? run.evaluator : null,
+    totalCostUsd: nonNegativeNumber(run.totalCostUsd) ? run.totalCostUsd : null,
+    computeTimeMs: nonNegativeNumber(run.computeTimeMs) ? run.computeTimeMs : null,
+    seeds: Array.from(seedsMap.values()),
+    nonCoiDeclaration,
+  };
+}
+function computeSeedDivergences(originalRun, independentRun, maxMetricDivergence, explicitDivergences) {
+  if (Array.isArray(explicitDivergences)) {
+    return explicitDivergences
+      .filter(isObject)
+      .map((item) => {
+        const seed = (typeof item.seed === 'string' || typeof item.seed === 'number') ? String(item.seed) : 'desconhecida';
+        const metric = text(item.metric, 64) ? item.metric : 'phiInterop';
+        const originalValue = finiteNumber(item.originalValue) ? item.originalValue : null;
+        const independentValue = finiteNumber(item.independentValue) ? item.independentValue : null;
+        const divergence = finiteNumber(item.divergence)
+          ? Math.abs(item.divergence)
+          : (originalValue !== null && independentValue !== null ? Math.abs(independentValue - originalValue) : null);
+        const exceedsPolicy = divergence === null || divergence > maxMetricDivergence;
+        return { seed, metric, originalValue, independentValue, divergence, exceedsPolicy };
+      });
+  }
+  if (!originalRun && !independentRun) return [];
+  const origMap = normalizeSeedsMap(originalRun?.seeds);
+  const indMap = normalizeSeedsMap(independentRun?.seeds);
+  const allSeeds = Array.from(new Set([...origMap.keys(), ...indMap.keys()]));
+  return allSeeds.map((seed) => {
+    const o = origMap.get(seed) || null;
+    const ind = indMap.get(seed) || null;
+    const metric = ind?.metric || o?.metric || 'phiInterop';
+    const originalValue = o && finiteNumber(o.value) ? o.value : null;
+    const independentValue = ind && finiteNumber(ind.value) ? ind.value : null;
+    const divergence = originalValue !== null && independentValue !== null
+      ? Math.abs(independentValue - originalValue)
+      : null;
+    const exceedsPolicy = divergence === null || divergence > maxMetricDivergence;
+    return { seed, metric, originalValue, independentValue, divergence, exceedsPolicy };
+  });
+}
+function computeCostDelta(originalRun, independentRun, explicitCostDelta) {
+  if (isObject(explicitCostDelta)) {
+    const originalCostUsd = nonNegativeNumber(explicitCostDelta.originalCostUsd) ? explicitCostDelta.originalCostUsd : (originalRun?.totalCostUsd ?? null);
+    const independentCostUsd = nonNegativeNumber(explicitCostDelta.independentCostUsd) ? explicitCostDelta.independentCostUsd : (independentRun?.totalCostUsd ?? null);
+    const deltaUsd = finiteNumber(explicitCostDelta.deltaUsd)
+      ? explicitCostDelta.deltaUsd
+      : (originalCostUsd !== null && independentCostUsd !== null ? independentCostUsd - originalCostUsd : null);
+    const deltaRatio = finiteNumber(explicitCostDelta.deltaRatio)
+      ? explicitCostDelta.deltaRatio
+      : (originalCostUsd !== null && originalCostUsd > 0 && deltaUsd !== null ? deltaUsd / originalCostUsd : null);
+    const originalComputeMs = nonNegativeNumber(explicitCostDelta.originalComputeMs) ? explicitCostDelta.originalComputeMs : (originalRun?.computeTimeMs ?? null);
+    const independentComputeMs = nonNegativeNumber(explicitCostDelta.independentComputeMs) ? explicitCostDelta.independentComputeMs : (independentRun?.computeTimeMs ?? null);
+    const deltaComputeMs = finiteNumber(explicitCostDelta.deltaComputeMs)
+      ? explicitCostDelta.deltaComputeMs
+      : (originalComputeMs !== null && independentComputeMs !== null ? independentComputeMs - originalComputeMs : null);
+    return { originalCostUsd, independentCostUsd, deltaUsd, deltaRatio, originalComputeMs, independentComputeMs, deltaComputeMs };
+  }
+  const originalCostUsd = originalRun?.totalCostUsd ?? null;
+  const independentCostUsd = independentRun?.totalCostUsd ?? null;
+  const deltaUsd = finiteNumber(explicitCostDelta)
+    ? explicitCostDelta
+    : (originalCostUsd !== null && independentCostUsd !== null ? independentCostUsd - originalCostUsd : null);
+  const deltaRatio = originalCostUsd !== null && originalCostUsd > 0 && deltaUsd !== null ? deltaUsd / originalCostUsd : null;
+  const originalComputeMs = originalRun?.computeTimeMs ?? null;
+  const independentComputeMs = independentRun?.computeTimeMs ?? null;
+  const deltaComputeMs = originalComputeMs !== null && independentComputeMs !== null ? independentComputeMs - originalComputeMs : null;
+  return { originalCostUsd, independentCostUsd, deltaUsd, deltaRatio, originalComputeMs, independentComputeMs, deltaComputeMs };
+}
+function resolveNonCoiState(originalRun, independentRun, explicitAttested) {
+  if (!independentRun) {
+    return { nonCoiAttested: false, nonCoiStatus: 'MISSING', nonCoiReason: 'no_independent_run' };
+  }
+  if (
+    originalRun?.evaluator &&
+    independentRun.evaluator &&
+    originalRun.evaluator.trim().toLowerCase() === independentRun.evaluator.trim().toLowerCase()
+  ) {
+    return { nonCoiAttested: false, nonCoiStatus: 'UNVERIFIED', nonCoiReason: 'circular_evaluator' };
+  }
+  const decl = independentRun.nonCoiDeclaration;
+  if (decl) {
+    if (decl.attested === true && decl.verified === true) {
+      return { nonCoiAttested: true, nonCoiStatus: 'VERIFIED', nonCoiReason: 'verified_declaration' };
+    }
+    return { nonCoiAttested: false, nonCoiStatus: 'UNVERIFIED', nonCoiReason: 'unverified_declaration' };
+  }
+  if (explicitAttested === true) {
+    return { nonCoiAttested: true, nonCoiStatus: 'VERIFIED', nonCoiReason: 'explicit_verified' };
+  }
+  return { nonCoiAttested: false, nonCoiStatus: 'MISSING', nonCoiReason: 'missing_declaration' };
+}
+export class ReplicationDiffPanelState {
+  constructor(input = {}) {
+    const cfg = isObject(input) ? input : {};
+    this.maxMetricDivergence = nonNegativeNumber(cfg.maxMetricDivergence)
+      ? cfg.maxMetricDivergence
+      : DEFAULT_MAX_METRIC_DIVERGENCE;
+    this.originalRun = normalizeReplicationRun(cfg.originalRun);
+    this.independentRun = normalizeReplicationRun(cfg.independentRun);
+    this.seedDivergences = computeSeedDivergences(
+      this.originalRun,
+      this.independentRun,
+      this.maxMetricDivergence,
+      cfg.seedDivergences,
+    );
+    this.costDelta = computeCostDelta(this.originalRun, this.independentRun, cfg.costDelta);
+    const coi = resolveNonCoiState(this.originalRun, this.independentRun, cfg.nonCoiAttested);
+    this.nonCoiAttested = coi.nonCoiAttested;
+    this.nonCoiStatus = coi.nonCoiStatus;
+    this.nonCoiReason = coi.nonCoiReason;
+  }
+
+  static fromRuns(originalRun, independentRun, options = {}) {
+    const opts = isObject(options) ? options : {};
+    return new ReplicationDiffPanelState({
+      ...opts,
+      originalRun,
+      independentRun,
+    });
+  }
+
+  get exceedingSeeds() {
+    return this.seedDivergences.filter((entry) => entry.exceedsPolicy);
+  }
+
+  get hasPolicyViolation() {
+    return this.exceedingSeeds.length > 0;
+  }
+
+  toJSON() {
+    return {
+      originalRun: this.originalRun,
+      independentRun: this.independentRun,
+      seedDivergences: this.seedDivergences,
+      costDelta: this.costDelta,
+      nonCoiAttested: this.nonCoiAttested,
+      nonCoiStatus: this.nonCoiStatus,
+      nonCoiReason: this.nonCoiReason,
+      maxMetricDivergence: this.maxMetricDivergence,
+      hasPolicyViolation: this.hasPolicyViolation,
+    };
+  }
+}
+function validReplicationRunPayload(run) {
+  if (!isObject(run)) return false;
+  if (run.runId !== undefined && !text(run.runId, 128)) return false;
+  if (run.source !== undefined && !text(run.source, 128)) return false;
+  if (run.evaluator !== undefined && !text(run.evaluator, 128)) return false;
+  if (run.totalCostUsd !== undefined && !nonNegativeNumber(run.totalCostUsd)) return false;
+  if (run.computeTimeMs !== undefined && !nonNegativeNumber(run.computeTimeMs)) return false;
+  if (run.nonCoiDeclaration !== undefined && run.nonCoiDeclaration !== null) {
+    if (!isObject(run.nonCoiDeclaration)) return false;
+    if (run.nonCoiDeclaration.attested !== undefined && typeof run.nonCoiDeclaration.attested !== 'boolean') return false;
+    if (run.nonCoiDeclaration.verified !== undefined && typeof run.nonCoiDeclaration.verified !== 'boolean') return false;
+    if (run.nonCoiDeclaration.signer !== undefined && !text(run.nonCoiDeclaration.signer, 128)) return false;
+    if (run.nonCoiDeclaration.statement !== undefined && !text(run.nonCoiDeclaration.statement, 512)) return false;
+  }
+  return true;
+}
+function validReplicationDiffPayload(value) {
+  if (!isObject(value)) return false;
+  if (value.originalRun !== undefined && value.originalRun !== null && !validReplicationRunPayload(value.originalRun)) return false;
+  if (value.independentRun !== undefined && value.independentRun !== null && !validReplicationRunPayload(value.independentRun)) return false;
+  if (value.maxMetricDivergence !== undefined && !nonNegativeNumber(value.maxMetricDivergence)) return false;
+  if (value.nonCoiAttested !== undefined && typeof value.nonCoiAttested !== 'boolean') return false;
+  if (value.seedDivergences !== undefined && !Array.isArray(value.seedDivergences)) return false;
+  return true;
+}
 export function boundedValue(v,depth=0,budget={nodes:0}) {
   if(++budget.nodes>512||depth>6)return false;
   if(v===null||typeof v==='boolean')return true;
@@ -74,6 +288,8 @@ export function validMetric(metric,value) {
   if(metric==='gate_status')return ['UNKNOWN','FAIL_CLOSED','REJECTED','ALLOWED','DENIED','OPEN','CLOSED','VERIFIED'].includes(value);
   if(metric==='goal_shift')return validGoalShiftMarker(value);
   if(metric==='cycle_stats')return isObject(value)&&Object.entries(value).every(([k,v])=>v===null||validMetric(k,v));
+  if(metric==='replication_diff')return validReplicationDiffPayload(value);
+  if(metric==='replication_run')return validReplicationRunPayload(value);
   return boundedValue(value);
 }
 export function validSignal(s) {
