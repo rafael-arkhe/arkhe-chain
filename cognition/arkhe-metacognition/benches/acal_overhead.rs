@@ -142,6 +142,10 @@ fn build_deterministic_ipc(seed: u64, step: u64) -> AcalTelemetryIpc {
         },
         focus_dwell_steps: (step % 4) + 1,
         focus_transitions_tracked: step / 2,
+        signature_mldsa65: None,
+        signer_key_id: None,
+        nonce: None,
+        fips204_context: None,
     }
 }
 
