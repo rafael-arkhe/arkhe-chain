@@ -35,6 +35,8 @@ export default function NewDocument() {
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [pendingTemplate, setPendingTemplate] = useState<DocumentTemplate | null>(null);
   const submittedRef = useRef(false);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const templateButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const hasDraftContent = Boolean(title.trim() || body.trim());
 
@@ -85,12 +87,15 @@ export default function NewDocument() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasDraftContent]);
 
-  function applyTemplate(template: DocumentTemplate) {
+  function applyTemplate(template: DocumentTemplate, focusEditor = false) {
     setTitle(template.title);
     setDepartment(template.department);
     setBody(template.body);
     setSelectedTemplateId(template.id);
     setPendingTemplate(null);
+    if (focusEditor) {
+      titleInputRef.current?.focus();
+    }
   }
 
   function handleTemplateClick(template: DocumentTemplate) {
@@ -99,6 +104,16 @@ export default function NewDocument() {
       return;
     }
     applyTemplate(template);
+  }
+
+  function handleCancelPendingTemplate() {
+    const templateId = pendingTemplate?.id;
+    setPendingTemplate(null);
+    if (templateId && templateButtonRefs.current[templateId]) {
+      templateButtonRefs.current[templateId]?.focus();
+    } else {
+      titleInputRef.current?.focus();
+    }
   }
 
   function handleDiscardDraft() {
@@ -110,6 +125,7 @@ export default function NewDocument() {
     setLastSavedAt(null);
     setSelectedTemplateId(null);
     setPendingTemplate(null);
+    titleInputRef.current?.focus();
   }
 
   const savedTimeLabel = lastSavedAt ? formatDraftSavedTime(lastSavedAt) : '';
@@ -169,6 +185,9 @@ export default function NewDocument() {
               {DOCUMENT_TEMPLATES.map(template => (
                 <button
                   key={template.id}
+                  ref={el => {
+                    templateButtonRefs.current[template.id] = el;
+                  }}
                   type="button"
                   className="draft-template-pill"
                   aria-pressed={selectedTemplateId === template.id}
@@ -188,7 +207,7 @@ export default function NewDocument() {
                   <button
                     type="button"
                     className="button secondary"
-                    onClick={() => setPendingTemplate(null)}
+                    onClick={handleCancelPendingTemplate}
                     disabled={busy}
                   >
                     Cancelar
@@ -196,7 +215,7 @@ export default function NewDocument() {
                   <button
                     type="button"
                     className="button"
-                    onClick={() => applyTemplate(pendingTemplate)}
+                    onClick={() => applyTemplate(pendingTemplate, true)}
                     disabled={busy}
                   >
                     Substituir conteúdo
@@ -209,6 +228,7 @@ export default function NewDocument() {
           <label>
             Título do documento
             <input
+              ref={titleInputRef}
               disabled={busy}
               name="title"
               value={title}
@@ -246,7 +266,7 @@ export default function NewDocument() {
               placeholder="Escreva o conteúdo da minuta. O texto é tratado como conteúdo, sem execução de HTML."
             />
             <span className="field-help">
-              <span>
+              <span role="status" aria-live="polite">
                 {savedTimeLabel
                   ? `Texto simples · Rascunho salvo localmente às ${savedTimeLabel}`
                   : 'Texto simples · edição disponível enquanto for rascunho'}

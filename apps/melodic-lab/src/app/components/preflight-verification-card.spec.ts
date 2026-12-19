@@ -189,7 +189,13 @@ describe('PreflightVerificationCard', () => {
     const copyBtn = (fixture.nativeElement as HTMLElement).querySelector<HTMLButtonElement>(
       '[data-testid="copy-preflight-command"]',
     );
+    const copyStatus = (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(
+      '[data-testid="preflight-copy-status"][role="status"][aria-live="polite"]',
+    );
     expect(copyBtn).toBeTruthy();
+    expect(copyBtn?.classList.contains('melodic-control-border')).toBe(true);
+    expect(copyBtn?.className).not.toContain('border-slate-700');
+    expect(copyStatus).toBeTruthy();
 
     copyBtn!.click();
     await Promise.resolve();
@@ -198,10 +204,12 @@ describe('PreflightVerificationCard', () => {
     expect(writeText).toHaveBeenCalledWith(fixture.componentInstance.cliPreflightCommand());
     expect(fixture.componentInstance.copiedCommand()).toBe(true);
     expect(copyBtn?.textContent).toContain('Copiado!');
+    expect(copyStatus?.textContent).toContain('copiado');
 
     vi.advanceTimersByTime(2000);
     fixture.detectChanges();
     expect(fixture.componentInstance.copiedCommand()).toBe(false);
+    expect(copyStatus?.textContent?.trim()).toBe('');
 
     writeText.mockRejectedValueOnce(new Error('clipboard unavailable'));
     copyBtn!.click();
@@ -209,5 +217,6 @@ describe('PreflightVerificationCard', () => {
     fixture.detectChanges();
     expect(fixture.componentInstance.copyError()).toBe(true);
     expect(copyBtn?.textContent).toContain('Erro ao copiar');
+    expect(copyStatus?.textContent).toContain('Erro ao copiar');
   });
 });
