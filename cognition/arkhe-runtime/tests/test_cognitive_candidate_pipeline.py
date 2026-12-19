@@ -56,10 +56,13 @@ from arkhe_runtime.eval_harness import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
+    CognitivePreregContract,
     DatasetIdentity,
     EnvironmentIdentity,
     EpistemicTypeViolationError,
@@ -68,6 +71,7 @@ from arkhe_runtime.experiment_contract import (
     OperationalLimits,
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
+    sign_cognitive_prereg_contract,
 )
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
@@ -106,6 +110,7 @@ def _make_manifest(
     *,
     code_digest: str = _hex64("2"),
     model_digest: str = _hex64("1"),
+    prereg_contract: CognitivePreregContract | None = None,
 ) -> ExperimentManifest:
     return ExperimentManifest(
         experiment_id="exp-f3-cognitive-001",
@@ -165,6 +170,18 @@ def _make_manifest(
             grants_execution_authority=False,
         ),
         created_at=1_700_000_000,
+        cognitive_prereg_contract=prereg_contract,
+    )
+
+
+def _make_prereg(manifest: ExperimentManifest, priv_hex: str) -> CognitivePreregContract:
+    return sign_cognitive_prereg_contract(
+        contract_id=f"prereg-{manifest.experiment_id}",
+        experiment_id=manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_700_000_005,
+        signer_private_key_hex=priv_hex,
     )
 
 
@@ -402,6 +419,7 @@ def test_four_role_separation_rejects_self_approval_and_shared_identities() -> N
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     spoofed_proposal = _make_proposal(baseline, generator_actor_id="gov-promotion-board")
     with pytest.raises(RoleSeparationViolationError):
@@ -464,6 +482,7 @@ def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split(
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     with pytest.raises(IsolatedRuntimeViolationError):
         pipeline.evaluate_candidate(
@@ -500,6 +519,7 @@ def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> Non
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     _, valid_verdict = pipeline.evaluate_candidate(
@@ -548,6 +568,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     with pytest.raises(BaselineIntegrityError):
         verify_frozen_baseline(baseline, expected_artifact_digest=_hex64("0"))
 
+    prereg = _make_prereg(manifest, priv_hex)
     pipeline = CognitiveCandidatePipeline(
         manifest=manifest,
         roster=roster,
@@ -555,6 +576,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
         budget=CandidateCycleBudget(),
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     proposal = _make_proposal(baseline)
@@ -613,7 +635,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     )
     assert valid_verdict.status is ProtocolVerdictStatus.PASSED
 
-    mutated_manifest = _make_manifest(code_digest=_hex64("9"))
+    mutated_manifest = _make_manifest(code_digest=_hex64("9"), prereg_contract=prereg)
     updated_tasks, invalidated = invalidate_on_dependency_change(
         (valid_verdict.task_record,),
         mutated_manifest,
@@ -668,6 +690,7 @@ def test_bounded_cycle_budget_and_iteration_overrun_trigger_atomic_rollback() ->
         budget=budget_tight,
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     clock = iter(range(1_700_000_100, 1_700_000_500))
 
@@ -707,6 +730,7 @@ def test_bounded_cycle_budget_and_iteration_overrun_trigger_atomic_rollback() ->
         budget=iter_budget,
         key_registry=EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex})),
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=_make_prereg(manifest, priv_hex),
     )
     clock2 = iter(range(1_700_000_100, 1_700_000_500))
     iter_result = iter_pipeline.run_bounded_cycle(
@@ -760,6 +784,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
         )
 
     # Tentativa de declarar AGI global -> rejeitada fail-closed (F0-I02)
+    prereg = _make_prereg(manifest, priv_hex)
     with pytest.raises(ScopeAuthorityViolationError):
         instrument.run_cognitive_candidate_cycle(
             manifest=manifest,
@@ -775,6 +800,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
             measured_at=1_700_000_100,
             expires_at=1_700_003_600,
             now_fn=lambda: 1_700_000_120,
+            prereg_contract=prereg,
         )
 
     # Promoção técnica válida no escopo do runtime cognitivo
@@ -790,6 +816,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        prereg_contract=prereg,
     )
     assert promoted_result.protocol_version == COGNITIVE_RUNTIME_INTEGRATION_VERSION
     assert promoted_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
@@ -828,6 +855,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         CanonicalCandidateIntake.from_experiment_contract(proposal, None)  # type: ignore[arg-type]
     assert exc_no_manifest.value.reason == "missing_canonical_experiment_contract"
 
+    prereg = _make_prereg(manifest, priv_hex)
     pipeline = CognitiveCandidatePipeline(
         manifest=manifest,
         roster=roster,
@@ -835,6 +863,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         budget=CandidateCycleBudget(),
         key_registry=registry,
         evaluator_private_key_hex=priv_hex,
+        prereg_contract=prereg,
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
 
@@ -944,6 +973,7 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        prereg_contract=prereg,
     )
     assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert cycle_result.global_agi_validated is False
@@ -1038,7 +1068,11 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
         )
 
     # 3. Contrato válido passa ponta a ponta e decide_promotion rejeita current_manifest inválido/sem contrato
-    valid_manifest = replace(manifest_without_contract, pretraining_arch_contract=valid_contract)
+    valid_manifest = replace(
+        manifest_without_contract,
+        pretraining_arch_contract=valid_contract,
+        cognitive_prereg_contract=_make_prereg(manifest_without_contract, priv_hex),
+    )
     valid_baseline = _make_baseline(valid_manifest)
     pipeline = CognitiveCandidatePipeline(
         manifest=valid_manifest,
@@ -1107,11 +1141,11 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
 
 def test_blocks_domain_specific_scaffolding_plugins() -> None:
     """F0-I05: UnifiedOodHarnessRunner único bloqueia plugins/scaffolding por domínio e harness divergente."""
-    manifest = _make_manifest()
-    roster = _make_roster()
-    baseline = _make_baseline(manifest)
     priv_hex, pub_hex = _make_keypair()
     registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(prereg_contract=_make_prereg(_make_manifest(), priv_hex))
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
 
     shared_runner = UnifiedOodHarnessRunner.from_harness_source(
         runner_id="unified-ood-v1",

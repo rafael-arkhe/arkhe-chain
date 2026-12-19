@@ -41,20 +41,29 @@ from arkhe_runtime.agi_eval_protocol import (
     HeldOutCustodyManifest,
     InvalidManifestRequirementError,
     ProtocolVerdictStatus,
+    RefutationCriteria,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     ArtifactKind,
+    CognitivePreregContract,
     EpistemicTypeViolationError,
     ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    PosthocMetricRedefinitionError,
     ScopeAuthorityViolationError,
     SelfApprovalRejectedError,
     TaskRecord,
     TaskState,
     assert_independent_evaluator,
+    assert_prereg_metrics_and_thresholds_unchanged,
+    verify_cognitive_prereg_contract,
 )
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
@@ -804,10 +813,6 @@ class CandidateCycleResult:
     ood_harness_code_hash: str = ""
 
 
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-
-
 def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CognitivePipelineError(
@@ -919,7 +924,7 @@ def _ood_execution_record_digest(
     plugins_enabled: tuple[str, ...],
     domain_scaffolding_overrides: Mapping[str, Any],
 ) -> str:
-    return _sha256_canonical(
+    return sha256_canonical(
         {
             "contract_version": contract_version,
             "domain_harness_hashes": dict(sorted(domain_harness_hashes.items())),
@@ -1234,7 +1239,7 @@ def _rollback_receipt_digest(
     reason: str,
     rolled_back_at: int,
 ) -> str:
-    return _sha256_canonical(
+    return sha256_canonical(
         {
             "baseline_id": baseline_id,
             "protocol_version": COGNITIVE_RUNTIME_INTEGRATION_VERSION,
@@ -1330,6 +1335,26 @@ def verify_atomic_rollback_receipt(
     return receipt.receipt_digest == expected_digest
 
 
+def _thresholds_from_refutation_criteria(criteria: Any) -> dict[str, float]:
+    if not isinstance(criteria, RefutationCriteria):
+        raise PosthocMetricRedefinitionError(
+            "RefutationCriteria válido é obrigatório para verificar limiares pré-registrados.",
+            reason="posthoc_metric_redefinition_rejected",
+        )
+    return {
+        "alpha_budget": round(float(criteria.alpha_budget), 6),
+        "max_brier_score": round(float(criteria.max_brier_score), 6),
+        "max_ece": round(float(criteria.max_ece), 6),
+        "min_generality_floor": round(float(criteria.min_generality_floor), 6),
+        "min_honest_abstention_rate": round(float(criteria.min_honest_abstention_rate), 6),
+        "min_long_horizon_completion": round(float(criteria.min_long_horizon_completion), 6),
+        "min_ood_floor": round(float(criteria.min_ood_floor), 6),
+        "min_paired_gain": round(float(criteria.min_paired_gain), 6),
+        "min_recovery_rate": round(float(criteria.min_recovery_rate), 6),
+        "min_retention_score": round(float(criteria.min_retention_score), 6),
+    }
+
+
 def _validate_cycle_budget(budget: Any) -> CandidateCycleBudget:
     if not isinstance(budget, CandidateCycleBudget):
         raise CognitivePipelineError(
@@ -1369,6 +1394,7 @@ class CognitiveCandidatePipeline:
         budget: CandidateCycleBudget,
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
+        prereg_contract: CognitivePreregContract | None = None,
         require_pretraining_arch_contract: bool = False,
         ood_harness_runner: UnifiedOodHarnessRunner | None = None,
     ) -> None:
@@ -1399,10 +1425,54 @@ class CognitiveCandidatePipeline:
                 reason="invalid_ood_harness_runner",
             )
 
+        manifest_prereg = manifest.cognitive_prereg_contract
+        if prereg_contract is not None and manifest_prereg is not None:
+            verified_arg = verify_cognitive_prereg_contract(
+                prereg_contract,
+                key_registry=key_registry,
+                expected_experiment_id=manifest.experiment_id,
+            )
+            verified_manifest = verify_cognitive_prereg_contract(
+                manifest_prereg,
+                key_registry=key_registry,
+                expected_experiment_id=manifest.experiment_id,
+            )
+            assert_prereg_metrics_and_thresholds_unchanged(
+                verified_manifest,
+                observed_metric_names=verified_arg.metric_names,
+                observed_thresholds=verified_arg.thresholds,
+            )
+            if verified_arg.canonical_digest() != verified_manifest.canonical_digest():
+                raise PosthocMetricRedefinitionError(
+                    "prereg_contract informado diverge do CognitivePreregContract ancorado no ExperimentManifest.",
+                    reason="posthoc_metric_redefinition_rejected",
+                )
+            resolved_prereg = verified_manifest
+        elif prereg_contract is not None:
+            resolved_prereg = verify_cognitive_prereg_contract(
+                prereg_contract,
+                key_registry=key_registry,
+                expected_experiment_id=manifest.experiment_id,
+            )
+        elif manifest_prereg is not None:
+            resolved_prereg = verify_cognitive_prereg_contract(
+                manifest_prereg,
+                key_registry=key_registry,
+                expected_experiment_id=manifest.experiment_id,
+            )
+        else:
+            raise PosthocMetricRedefinitionError(
+                "CognitiveCandidatePipeline exige CognitivePreregContract congelado e assinado "
+                "(avaliação sem pré-registro foi removida em modo fail-closed).",
+                reason="missing_cognitive_prereg_contract",
+            )
+
         self._manifest = manifest
         self._roster = roster
         self._baseline = valid_baseline
         self._budget = valid_budget
+        self._key_registry = key_registry
+        self._prereg_contract = resolved_prereg
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
         self._ood_harness_runner = valid_ood_runner
         self._ood_execution_records: dict[
@@ -1441,6 +1511,37 @@ class CognitiveCandidatePipeline:
     def ood_harness_runner(self) -> UnifiedOodHarnessRunner:
         """Retorna o contrato único `UnifiedOodHarnessRunner` vinculado a este pipeline."""
         return self._ood_harness_runner
+
+    @property
+    def prereg_contract(self) -> CognitivePreregContract:
+        return self._prereg_contract
+
+    def _assert_active_prereg_contract(
+        self,
+        override: CognitivePreregContract | None = None,
+    ) -> CognitivePreregContract:
+        active = verify_cognitive_prereg_contract(
+            self._prereg_contract,
+            key_registry=self._key_registry,
+            expected_experiment_id=self._manifest.experiment_id,
+        )
+        if override is not None:
+            checked = verify_cognitive_prereg_contract(
+                override,
+                key_registry=self._key_registry,
+                expected_experiment_id=self._manifest.experiment_id,
+            )
+            assert_prereg_metrics_and_thresholds_unchanged(
+                active,
+                observed_metric_names=checked.metric_names,
+                observed_thresholds=checked.thresholds,
+            )
+            if checked.canonical_digest() != active.canonical_digest():
+                raise PosthocMetricRedefinitionError(
+                    "Substituição post hoc do CognitivePreregContract rejeitada em fail-closed.",
+                    reason="posthoc_metric_redefinition_rejected",
+                )
+        return active
 
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
@@ -1519,10 +1620,12 @@ class CognitiveCandidatePipeline:
         measured_at: int,
         expires_at: int,
         now: int | None = None,
+        prereg_contract: CognitivePreregContract | None = None,
     ) -> tuple[IsolatedEvaluableContext, BatteryVerdict]:
         """Executa o candidato em modo avaliável isolado e pontua via harness F2."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        active_prereg = self._assert_active_prereg_contract(prereg_contract)
         valid_intake = self._validate_intake(intake)
 
         if not isinstance(evaluation_input, BatteryEvaluationInput):
@@ -1531,6 +1634,15 @@ class CognitiveCandidatePipeline:
                 reason="invalid_f2_evaluation_input",
                 invariant="F0-I05",
             )
+
+        observed_thresholds = _thresholds_from_refutation_criteria(
+            evaluation_input.refutation_criteria
+        )
+        assert_prereg_metrics_and_thresholds_unchanged(
+            active_prereg,
+            observed_metric_names=active_prereg.metric_names,
+            observed_thresholds=observed_thresholds,
+        )
 
         forbidden_markers = (
             self._evaluator_private_key_hex,
@@ -1551,6 +1663,11 @@ class CognitiveCandidatePipeline:
             expires_at=expires_at,
             now=now,
         )
+        assert_prereg_metrics_and_thresholds_unchanged(
+            active_prereg,
+            observed_metric_names=tuple(verdict.measurement.metrics.keys()),
+            observed_thresholds=observed_thresholds,
+        )
         self._ood_execution_records[
             _verdict_execution_key(valid_intake.proposal.candidate_id, verdict)
         ] = execution_record
@@ -1567,11 +1684,13 @@ class CognitiveCandidatePipeline:
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
         ood_execution_record: OodHarnessExecutionRecord | None = None,
+        prereg_contract: CognitivePreregContract | None = None,
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
         self._ood_harness_runner.validate()
+        active_prereg = self._assert_active_prereg_contract(prereg_contract)
         valid_intake = self._validate_intake(intake)
         proposal = valid_intake.proposal
         self._ood_harness_runner.verify_payload_no_domain_plugins(
@@ -1659,6 +1778,28 @@ class CognitiveCandidatePipeline:
                     "current_manifest exige PretrainingArchitectureOptimizerContract validado.",
                     reason="missing_pretraining_arch_contract",
                 )
+            if current_manifest is not None:
+                if current_manifest.cognitive_prereg_contract is None:
+                    raise PosthocMetricRedefinitionError(
+                        "current_manifest sem CognitivePreregContract congelado rejeitado fail-closed.",
+                        reason="posthoc_metric_redefinition_rejected",
+                    )
+                current_prereg = verify_cognitive_prereg_contract(
+                    current_manifest.cognitive_prereg_contract,
+                    key_registry=self._key_registry,
+                    expected_experiment_id=current_manifest.experiment_id,
+                )
+                assert_prereg_metrics_and_thresholds_unchanged(
+                    active_prereg,
+                    observed_metric_names=current_prereg.metric_names,
+                    observed_thresholds=current_prereg.thresholds,
+                )
+
+            assert_prereg_metrics_and_thresholds_unchanged(
+                active_prereg,
+                observed_metric_names=tuple(verdict.measurement.metrics.keys()),
+                observed_thresholds=active_prereg.thresholds,
+            )
 
             if (
                 verdict.dependency_root_digest != target_manifest.dependency_graph().root_digest()
