@@ -267,7 +267,8 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
         })
     }
 
-    /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` e `HumanQuorumRegistry`
+    /// Avança o pipeline para `epoch + 1`, rotacionando `ValidatorSet` (via
+    /// `next_epoch_validator_set`) e `HumanQuorumRegistry`, limpando `admitted_proposals`
     /// sem redefinir o estado de [`AgentReputationTracker`] (preservando cauções, cortes por
     /// equivocação e prazos probatórios).
     pub fn advance_epoch(
@@ -279,6 +280,7 @@ impl<S: ReplayProtectionStore> L4GovernancePipeline<S> {
             .next_epoch(&HashSet::new(), self.human_registry.threshold())?;
         self.bft.rotate_epoch(byzantine_nodes)?;
         self.human_registry = next_registry;
+        self.admitted_proposals.clear();
         Ok(self.bft.validator_set())
     }
 
@@ -557,5 +559,85 @@ mod tests {
             1 + DEFAULT_PROBATION_EPOCHS,
             DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
         ));
+    }
+
+    #[test]
+    fn pipeline_advance_epoch_excludes_low_reputation_and_clears_admitted_proposals() {
+        let (vset, keys) = make_validators("arkhe-pipeline-rotate-sync", 1, 5, 1);
+        let mut tracker = AgentReputationTracker::new();
+        for (_, sk) in &keys {
+            let pk = sk.verifying_key().to_bytes();
+            tracker
+                .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+                .unwrap();
+            tracker.get_mut(&pk).unwrap().record_success();
+        }
+        // Degrada a reputação de val_0 abaixo de DEFAULT_MIN_VALIDATOR_REPUTATION_BPS (sem equivocação):
+        // 1 sucesso e 1 disputa (peso 5) -> 1 / (1 + 5) = 1666 bps < 5000 bps.
+        let low_rep_pk = keys[0].1.verifying_key().to_bytes();
+        tracker.get_mut(&low_rep_pk).unwrap().record_dispute();
+        assert!(
+            tracker.get(&low_rep_pk).unwrap().reputation_bps()
+                < DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
+        );
+
+        let trusted_privkey = [0x44u8; 32];
+        let (bundle, acc_hash) = crate::bft::tests::make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy =
+            RsiVerificationPolicy::with_training_defaults(vec![bundle.nostr_event.pubkey.clone()]);
+        let human_sk = SigningKey::from_bytes(&[89u8; 32]);
+        let mut humans = HashMap::new();
+        humans.insert("human_0".to_string(), human_sk.verifying_key());
+
+        let mut pipeline = L4GovernancePipeline::new(
+            vset,
+            tracker,
+            policy,
+            DEFAULT_MIN_VALIDATOR_REPUTATION_BPS,
+            humans,
+            1,
+        )
+        .unwrap();
+
+        let prop = SelfImprovementProposal::new(
+            "agent-epoch-clear".into(),
+            "proposal admitted in epoch 1".into(),
+            "bafk2-epoch-clear".into(),
+            acc_hash,
+            1_770_000_200,
+            crate::proposal::ProposalScope::Standard,
+        );
+        pipeline.admit_proposal(&prop, &bundle).unwrap();
+        assert!(pipeline.is_proposal_admitted(&prop.proposal_id));
+
+        // Avança para a época 2 (4 validadores elegíveis restantes -> f=1)
+        let next_vset = pipeline.advance_epoch(1).unwrap().clone();
+        assert_eq!(next_vset.epoch(), 2);
+        assert!(
+            !next_vset.contains_voter(&keys[0].0),
+            "rotate_epoch deve excluir validadores abaixo do limiar de reputação, alinhado a next_epoch_validator_set"
+        );
+        assert_eq!(next_vset.total_nodes(), 4);
+        assert!(
+            !pipeline.is_proposal_admitted(&prop.proposal_id),
+            "advance_epoch deve limpar admitted_proposals ao rotacionar de época"
+        );
+
+        // Voto na época 2 sobre proposta antiga deve falhar fechado com ProposalNotAdmitted
+        let stale_vote = BftVote::new_signed(
+            &next_vset,
+            keys[1].0.clone(),
+            prop.proposal_id,
+            true,
+            1,
+            &keys[1].1,
+        )
+        .unwrap();
+        assert_eq!(
+            pipeline.cast_vote(stale_vote),
+            Err(L4PipelineError::Bft(BftError::ProposalNotAdmitted(
+                prop.proposal_id
+            )))
+        );
     }
 }

@@ -8,8 +8,12 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
+    acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
+    http_auth::{
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        SCOPE_COGNITION_EXECUTE,
+    },
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -36,7 +40,7 @@ use arkhe_rag::{
 };
 use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
 use axum::{
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -140,7 +144,7 @@ pub struct PerceptionObservationSummary {
 }
 
 /// Resumo serializável da avaliação metacognitiva produzida por `arkhe-metacognition`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetacognitiveAssessmentSummary {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
@@ -150,6 +154,10 @@ pub struct MetacognitiveAssessmentSummary {
     pub sample_count: u32,
     pub uncertainty: String,
     pub assessment_record_digest: Digest32,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
@@ -276,6 +284,10 @@ pub struct CausalSimulationResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Passo resumido de um plano determinístico produzido pelo `arkhe-agent`.
@@ -407,6 +419,10 @@ pub struct RagGroundResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Trait de integração dos motores cognitivos determinísticos no `arkhe-runtime`.
@@ -655,6 +671,7 @@ where
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
     trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+    acal_monitor: Option<Arc<dyn AcalMonitor>>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -680,6 +697,7 @@ where
             planner: TopologicalDagPlanner,
             calibration: None,
             trusted_evaluator_keys: HashMap::new(),
+            acal_monitor: None,
         }
     }
 
@@ -702,6 +720,15 @@ where
     ) -> Self {
         self.calibration = Some(provider);
         self
+    }
+
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = Some(monitor);
+        self
+    }
+
+    fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
+        self.acal_monitor.as_ref().map(|m| m.snapshot())
     }
 
     fn enforce_containment(
@@ -797,6 +824,9 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(outcome.calibration_status, acal_snapshot.as_ref());
+
         Ok(CausalSimulationResponse {
             target_variable: outcome.target_variable,
             predicted_value_bps: outcome.predicted_value_bps,
@@ -812,6 +842,8 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
     }
 
@@ -966,6 +998,8 @@ where
         }
         record.confidence_bps = assessment.confidence_bps;
         record.uncertainty_note = Some(assessment.uncertainty.clone());
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(assessment.calibration_status, acal_snapshot.as_ref());
         let metacognitive_assessment = MetacognitiveAssessmentSummary {
             confidence_bps: assessment.confidence_bps,
             evidence_coverage_bps: assessment.evidence_coverage_bps,
@@ -975,6 +1009,8 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
+            tau_label,
+            acal_snapshot,
         };
 
         let proposal_digest = record.output_digest;
@@ -1124,6 +1160,21 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = acal_snapshot
+            .as_ref()
+            .and_then(|s| s.last_tau_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if rag_response.grounded {
+                    "DERIVADO".to_string()
+                } else {
+                    "NÃO ENCONTRADO".to_string()
+                }
+            });
+
         Ok(RagGroundResponse {
             answer_digest: rag_response.answer_digest,
             grounded: rag_response.grounded,
@@ -1135,7 +1186,23 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
+    }
+}
+
+fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
+    if let Some(label) = acal_snapshot
+        .and_then(|s| s.last_tau_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
+    match status {
+        HistoryStatus::DescriptiveMetricsAvailable => "DERIVADO".to_string(),
+        HistoryStatus::InsufficientHistory => "HIPÓTESE".to_string(),
     }
 }
 
@@ -1207,13 +1274,31 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
     }
 }
 
+fn enforce_actor_binding(
+    auth: &AuthenticatedActor,
+    claimed_actor: &str,
+    field: &'static str,
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    if claimed_actor != auth.actor {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        )
+        .with_field("field", serde_json::Value::String(field.to_string())));
+    }
+    Ok(())
+}
+
 async fn require_cognition_auth(
     State(ep): State<Arc<CognitiveEndpoint>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    authenticate_delegated_bearer(
+    let auth = authenticate_delegated_bearer(
         request.headers(),
         DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1224,15 +1309,27 @@ async fn require_cognition_auth(
         },
         locale,
     )?;
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    request.extensions_mut().insert(auth);
     Ok(next.run(request).await)
 }
 
 async fn simulate_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1243,10 +1340,18 @@ async fn simulate_handler(
 
 async fn plan_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(
+        &auth,
+        &req.intent.requested_by,
+        "intent.requested_by",
+        locale,
+    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1257,10 +1362,20 @@ async fn plan_handler(
 
 async fn shadow_rsi_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1271,10 +1386,21 @@ async fn shadow_rsi_handler(
 
 async fn rag_ground_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(&auth, &req.tenant, "tenant", locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .ground_rag(req)
@@ -1770,13 +1896,13 @@ mod tests {
         let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
 
         let body = serde_json::to_vec(&RagGroundRequest {
-            tenant: "tenant-batch".into(),
+            tenant: "cognition-static-dev".into(),
             subject: "lineage-check".into(),
             query: "auditoria causal em lote".into(),
             answer: "evidencias auditadas em lote deterministico".into(),
             documents: vec![RagDocumentInput {
                 id: "doc-1".into(),
-                tenant: "tenant-batch".into(),
+                tenant: "cognition-static-dev".into(),
                 text: "auditoria causal em lote com evidencias verificadas".into(),
             }],
             top_k: Some(1),
