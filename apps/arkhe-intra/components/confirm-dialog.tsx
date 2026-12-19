@@ -28,6 +28,7 @@ export type ConfirmDialogProps = {
   error?: ReactNode;
   id?: string;
   returnFocusTo?: RefObject<HTMLElement | null>;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
   onConfirm: () => void | Promise<void>;
 };
 
@@ -48,6 +49,7 @@ export function ConfirmDialog({
   error,
   id,
   returnFocusTo,
+  fallbackFocusRef,
   onConfirm,
 }: ConfirmDialogProps) {
   function handleOpenChange(nextOpen: boolean) {
@@ -71,9 +73,15 @@ export function ConfirmDialog({
           }}
           onCloseAutoFocus={event => {
             const target = returnFocusTo?.current;
-            if (target?.isConnected) {
+            if (target?.isConnected && !('disabled' in target && (target as HTMLButtonElement).disabled)) {
               event.preventDefault();
               target.focus();
+              return;
+            }
+            const fallback = fallbackFocusRef?.current;
+            if (fallback?.isConnected) {
+              event.preventDefault();
+              fallback.focus();
             }
           }}
         >

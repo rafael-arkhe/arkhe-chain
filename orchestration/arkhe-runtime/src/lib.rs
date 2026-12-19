@@ -58,7 +58,7 @@ pub mod server;
 pub mod solana_swap_gateway;
 #[cfg(feature = "sqlite-activation")]
 pub mod solana_swap_upstream;
-#[cfg(feature = "sqlite-activation")]
+#[cfg(any(feature = "sqlite-activation", feature = "sqlite-dispatch"))]
 pub(crate) mod sqlite_actor;
 pub mod task_admission;
 pub mod telemetry;
