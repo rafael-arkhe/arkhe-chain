@@ -2175,6 +2175,8 @@ dependencies = [
  "http-body-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "subtle",
  "tokio",
  "tower 0.5.3",
