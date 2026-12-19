@@ -58,7 +58,8 @@ pub const MIN_BASELINE_SEEDS: usize = 20;
 #[cfg(feature = "cognition-full")]
 use arkhe_metacognition::{
     AttentionProcessObservation, AttentionSchemaSelfModel, BroadcastEvent,
-    BroadcastToMetacognition, CompetingSignal, ControlTransition, MetacognitiveGate,
+    BroadcastToMetacognition, CompetingSignal, ControlTransition, FalsificationCriteria,
+    MetacognitiveGate, NoiseThresholdBaselineReport,
 };
 
 #[cfg(feature = "cognition-full")]
@@ -906,6 +907,110 @@ impl AblationContrastVerdict {
     }
 }
 
+fn contains_prohibited_phenomenal_claim(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains('φ')
+        || lower.contains("integrated information")
+        || lower.contains("phenomenal")
+        || lower.contains("fenomenal")
+        || lower.contains("qualia")
+        || lower.contains("sentience")
+        || lower.contains("senciência")
+        || lower.contains("senciencia")
+        || lower.contains("subjective experience")
+        || lower.contains("experiência subjetiva")
+        || lower.contains("experiencia subjetiva")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == "phi")
+}
+
+#[cfg(not(feature = "cognition-full"))]
+fn fallback_welch_p_upper_bound(abs_t: f64, welch_df: f64) -> f64 {
+    if !abs_t.is_finite() || !welch_df.is_finite() || welch_df < 19.0 {
+        return 1.0;
+    }
+    if abs_t >= 6.0 {
+        1e-5
+    } else if abs_t >= 3.8834 {
+        0.001
+    } else if abs_t >= 2.8609 {
+        0.01
+    } else if abs_t >= 2.0930 {
+        0.05 - 1e-6
+    } else {
+        1.0
+    }
+}
+
+#[cfg(not(feature = "cognition-full"))]
+fn evaluate_welch_without_cognition_full(
+    low_samples: &[f64],
+    high_samples: &[f64],
+    max_p_value: f64,
+    require_non_overlapping_margin: bool,
+) -> Result<(f64, f64, f64, f64, f64, f64), String> {
+    let n = low_samples.len() as f64;
+    let low_mean = low_samples.iter().sum::<f64>() / n;
+    let high_mean = high_samples.iter().sum::<f64>() / n;
+    let low_var = low_samples
+        .iter()
+        .map(|&v| {
+            let d = v - low_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let high_var = high_samples
+        .iter()
+        .map(|&v| {
+            let d = v - high_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (n - 1.0);
+    let var_l_over_n = low_var / n;
+    let var_h_over_n = high_var / n;
+    let se_diff = (var_l_over_n + var_h_over_n).sqrt();
+    if !se_diff.is_finite() || se_diff <= 0.0 {
+        return Err("variância degenerada entre os regimes impede teste t de Welch".into());
+    }
+    let welch_t = (high_mean - low_mean) / se_diff;
+    let df_num = (var_l_over_n + var_h_over_n).powi(2);
+    let df_den = (var_l_over_n.powi(2) / (n - 1.0)) + (var_h_over_n.powi(2) / (n - 1.0));
+    let welch_df = if df_den > 0.0 {
+        df_num / df_den
+    } else {
+        n - 1.0
+    };
+    let p_upper = if welch_t > 0.0 {
+        fallback_welch_p_upper_bound(welch_t, welch_df)
+    } else {
+        1.0
+    };
+    let low_max = low_samples
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let high_min = high_samples.iter().copied().fold(f64::INFINITY, f64::min);
+    let margin = high_min - low_max;
+    if !high_mean.is_finite() || !low_mean.is_finite() || high_mean <= low_mean {
+        return Err("ausência de separação direcional entre os regimes".into());
+    }
+    if !p_upper.is_finite() || p_upper >= max_p_value {
+        return Err(format!(
+            "separação estatística insuficiente: p_upper={p_upper:.6} >= alpha={max_p_value:.6}"
+        ));
+    }
+    if require_non_overlapping_margin && margin <= 0.0 {
+        return Err(format!("margem não-sobreposta violada: margin={margin:.6}"));
+    }
+    Ok((low_mean, high_mean, welch_t, welch_df, p_upper, margin))
+}
+
 /// Avalia em modo fail-closed um contrato [`PreregisteredAblationContrast`] antes de
 /// promover sinais do [`AcalMonitorService`] como evidência operacional ACAL.
 ///
@@ -917,10 +1022,230 @@ impl AblationContrastVerdict {
 pub fn evaluate_ablation_contrast(
     contrast: &PreregisteredAblationContrast,
 ) -> AblationContrastVerdict {
-    AblationContrastVerdict::NoAblationControl {
-        observed_coupled: contrast.coupled_samples.len(),
-        tau_label: "HIPÓTESE".into(),
-        reason: "FAIL_CLOSED: avaliador de contraste de ablação ainda não implementado".into(),
+    if contrast.protocol_id.trim().is_empty() || contrast.metric_name.trim().is_empty() {
+        return AblationContrastVerdict::NoSignificantSeparation {
+            seed_count: contrast.coupled_samples.len(),
+            coupled_mean: 0.0,
+            ablated_mean: 0.0,
+            welch_t_statistic: 0.0,
+            p_value_upper_bound: 1.0,
+            tau_label: "HOLD".into(),
+            reason: "FAIL_CLOSED: protocol_id e metric_name pré-registrados são obrigatórios"
+                .into(),
+        };
+    }
+
+    if contains_prohibited_phenomenal_claim(&contrast.protocol_id)
+        || contains_prohibited_phenomenal_claim(&contrast.ablated_module)
+        || contains_prohibited_phenomenal_claim(&contrast.metric_name)
+    {
+        return AblationContrastVerdict::NoSignificantSeparation {
+            seed_count: contrast.coupled_samples.len(),
+            coupled_mean: 0.0,
+            ablated_mean: 0.0,
+            welch_t_statistic: 0.0,
+            p_value_upper_bound: 1.0,
+            tau_label: "HOLD".into(),
+            reason:
+                "FAIL_CLOSED: disciplina τ proíbe alegações de Φ ou consciência fenomenal em contratos ACAL"
+                    .into(),
+        };
+    }
+
+    let Some(ablated_samples) = contrast.ablated_samples.as_deref() else {
+        return AblationContrastVerdict::NoAblationControl {
+            observed_coupled: contrast.coupled_samples.len(),
+            tau_label: "HIPÓTESE".into(),
+            reason:
+                "FAIL_CLOSED: telemetria passiva sem condição de controle ablatado pré-registrada não pode ultrapassar HIPÓTESE"
+                    .into(),
+        };
+    };
+
+    if ablated_samples.is_empty() || contrast.ablated_module.trim().is_empty() {
+        return AblationContrastVerdict::NoAblationControl {
+            observed_coupled: contrast.coupled_samples.len(),
+            tau_label: "HIPÓTESE".into(),
+            reason:
+                "FAIL_CLOSED: condição de controle ablatado vazia ou módulo ablatado não declarado"
+                    .into(),
+        };
+    }
+
+    let required = contrast.min_seeds.max(MIN_BASELINE_SEEDS);
+    let observed_coupled = contrast.coupled_samples.len();
+    let observed_ablated = ablated_samples.len();
+    if observed_coupled < required
+        || observed_ablated < required
+        || observed_coupled != observed_ablated
+    {
+        return AblationContrastVerdict::InsufficientSeeds {
+            observed_coupled,
+            observed_ablated,
+            required,
+            tau_label: "HOLD".into(),
+            reason: format!(
+                "FAIL_CLOSED: seeds insuficientes ou desbalanceadas para contraste pré-registrado (coupled={observed_coupled}, ablated={observed_ablated}, mínimo={required})"
+            ),
+        };
+    }
+
+    if !contrast.max_p_value.is_finite()
+        || contrast.max_p_value <= 0.0
+        || contrast.max_p_value >= 1.0
+    {
+        return AblationContrastVerdict::NoSignificantSeparation {
+            seed_count: observed_coupled,
+            coupled_mean: 0.0,
+            ablated_mean: 0.0,
+            welch_t_statistic: 0.0,
+            p_value_upper_bound: 1.0,
+            tau_label: "HOLD".into(),
+            reason:
+                "FAIL_CLOSED: max_p_value pré-registrado deve estar no intervalo aberto (0.0, 1.0)"
+                    .into(),
+        };
+    }
+
+    if contrast
+        .coupled_samples
+        .iter()
+        .chain(ablated_samples.iter())
+        .any(|v| !v.is_finite() || *v < 0.0)
+    {
+        return AblationContrastVerdict::NoSignificantSeparation {
+            seed_count: observed_coupled,
+            coupled_mean: 0.0,
+            ablated_mean: 0.0,
+            welch_t_statistic: 0.0,
+            p_value_upper_bound: 1.0,
+            tau_label: "HOLD".into(),
+            reason: "FAIL_CLOSED: amostras não finitas ou negativas detectadas no contraste ACAL"
+                .into(),
+        };
+    }
+
+    let n = observed_coupled as f64;
+    let coupled_mean = contrast.coupled_samples.iter().sum::<f64>() / n;
+    let ablated_mean = ablated_samples.iter().sum::<f64>() / n;
+
+    #[cfg(feature = "cognition-full")]
+    {
+        let criteria = FalsificationCriteria {
+            min_seeds: required,
+            max_p_value: contrast.max_p_value,
+            require_non_overlapping_margin: contrast.require_non_overlapping_margin,
+        };
+        let (report_res, inverted) = if ablated_mean >= coupled_mean {
+            (
+                NoiseThresholdBaselineReport::from_paired_samples(
+                    &contrast.coupled_samples,
+                    ablated_samples,
+                    &criteria,
+                ),
+                false,
+            )
+        } else {
+            (
+                NoiseThresholdBaselineReport::from_paired_samples(
+                    ablated_samples,
+                    &contrast.coupled_samples,
+                    &criteria,
+                ),
+                true,
+            )
+        };
+        match report_res {
+            Ok(report) => {
+                let (c_mean, a_mean, welch_t) = if inverted {
+                    (
+                        report.lesioned.mean,
+                        report.coupled.mean,
+                        -report.welch_t_statistic,
+                    )
+                } else {
+                    (
+                        report.coupled.mean,
+                        report.lesioned.mean,
+                        report.welch_t_statistic,
+                    )
+                };
+                AblationContrastVerdict::SufficientSeparation {
+                    seed_count: report.seed_count,
+                    coupled_mean: c_mean,
+                    ablated_mean: a_mean,
+                    welch_t_statistic: welch_t,
+                    welch_df: report.welch_df,
+                    p_value_upper_bound: report.p_value_upper_bound,
+                    non_overlapping_margin: report.non_overlapping_margin,
+                    // Teto epistêmico estrito: jamais CONFIRMADO sem atestação externa de hardware.
+                    tau_label: "DERIVADO".into(),
+                }
+            }
+            Err(err) => AblationContrastVerdict::NoSignificantSeparation {
+                seed_count: observed_coupled,
+                coupled_mean,
+                ablated_mean,
+                welch_t_statistic: 0.0,
+                p_value_upper_bound: 1.0,
+                tau_label: "HOLD".into(),
+                reason: format!("FAIL_CLOSED: {err}"),
+            },
+        }
+    }
+
+    #[cfg(not(feature = "cognition-full"))]
+    {
+        let (res, inverted) = if ablated_mean >= coupled_mean {
+            (
+                evaluate_welch_without_cognition_full(
+                    &contrast.coupled_samples,
+                    ablated_samples,
+                    contrast.max_p_value,
+                    contrast.require_non_overlapping_margin,
+                ),
+                false,
+            )
+        } else {
+            (
+                evaluate_welch_without_cognition_full(
+                    ablated_samples,
+                    &contrast.coupled_samples,
+                    contrast.max_p_value,
+                    contrast.require_non_overlapping_margin,
+                ),
+                true,
+            )
+        };
+        match res {
+            Ok((low_mean, high_mean, welch_t, welch_df, p_upper, margin)) => {
+                let (c_mean, a_mean, signed_t) = if inverted {
+                    (high_mean, low_mean, -welch_t)
+                } else {
+                    (low_mean, high_mean, welch_t)
+                };
+                AblationContrastVerdict::SufficientSeparation {
+                    seed_count: observed_coupled,
+                    coupled_mean: c_mean,
+                    ablated_mean: a_mean,
+                    welch_t_statistic: signed_t,
+                    welch_df,
+                    p_value_upper_bound: p_upper,
+                    non_overlapping_margin: margin,
+                    // Teto epistêmico estrito: jamais CONFIRMADO sem atestação externa de hardware.
+                    tau_label: "DERIVADO".into(),
+                }
+            }
+            Err(err) => AblationContrastVerdict::NoSignificantSeparation {
+                seed_count: observed_coupled,
+                coupled_mean,
+                ablated_mean,
+                welch_t_statistic: 0.0,
+                p_value_upper_bound: 1.0,
+                tau_label: "HOLD".into(),
+                reason: format!("FAIL_CLOSED: {err}"),
+            },
+        }
     }
 }
 
@@ -1798,7 +2123,41 @@ impl AcalMonitorService {
         &self,
         contrast: &PreregisteredAblationContrast,
     ) -> AblationContrastVerdict {
-        evaluate_ablation_contrast(contrast)
+        let verdict = evaluate_ablation_contrast(contrast);
+        match &verdict {
+            AblationContrastVerdict::SufficientSeparation {
+                seed_count,
+                welch_t_statistic,
+                p_value_upper_bound,
+                tau_label,
+                ..
+            } => {
+                tracing::info!(
+                    service = ACAL_RUNTIME_SERVICE_NAME,
+                    protocol_id = contrast.protocol_id.as_str(),
+                    ablated_module = contrast.ablated_module.as_str(),
+                    metric_name = contrast.metric_name.as_str(),
+                    seed_count = *seed_count,
+                    welch_t = *welch_t_statistic,
+                    p_upper = *p_value_upper_bound,
+                    acal_tau_status = tau_label.as_str(),
+                    monotonic_ms = self.monotonic_ms(),
+                    "contraste de ablação multi-seed pré-registrado validado até o teto DERIVADO"
+                );
+            }
+            other => {
+                tracing::warn!(
+                    service = ACAL_RUNTIME_SERVICE_NAME,
+                    protocol_id = contrast.protocol_id.as_str(),
+                    ablated_module = contrast.ablated_module.as_str(),
+                    metric_name = contrast.metric_name.as_str(),
+                    acal_tau_status = other.tau_label(),
+                    monotonic_ms = self.monotonic_ms(),
+                    "fail-closed: contraste de ablação ACAL rejeitado/rebaixado sem mutar estado"
+                );
+            }
+        }
+        verdict
     }
 
     fn emit_ablation_lesion(&self, module: AcalAblationModule, changed: bool) {
