@@ -27,7 +27,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -244,6 +244,72 @@ EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
 
+PREREG_MANIFEST_REF_KEY = "prereg_manifest_ref"
+PREREG_MANIFEST_REF_REQUIRED_KEYS: tuple[str, ...] = (
+    "manifest_path",
+    "manifest_sha256",
+    "signed_at_utc",
+    "signature_scheme",
+)
+PREREG_MANIFEST_REF_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "manifest_path",
+        "manifest_sha256",
+        "signed_at_utc",
+        "signature_scheme",
+        "signature_hex",
+        "cosign_bundle_path",
+        "signature_ref",
+        "signer_identity",
+        "public_key_id",
+    }
+)
+SUPPORTED_PREREG_SIGNATURE_SCHEMES: tuple[str, ...] = (
+    "cosign-oidc-bundle-v0.3",
+    "ed25519-detached-v1",
+)
+
+EVIDENCE_PREREG_MANIFEST_MISSING = "EVIDENCE_PREREG_MANIFEST_MISSING"
+EVIDENCE_PREREG_MANIFEST_PATH_INVALID = "EVIDENCE_PREREG_MANIFEST_PATH_INVALID"
+EVIDENCE_PREREG_MANIFEST_SHA256_INVALID = "EVIDENCE_PREREG_MANIFEST_SHA256_INVALID"
+EVIDENCE_PREREG_SIGNED_AT_INVALID = "EVIDENCE_PREREG_SIGNED_AT_INVALID"
+EVIDENCE_PREREG_TIMESTAMP_ORDER = "EVIDENCE_PREREG_TIMESTAMP_ORDER"
+EVIDENCE_PREREG_SIGNATURE_MISSING = "EVIDENCE_PREREG_SIGNATURE_MISSING"
+EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID = "EVIDENCE_PREREG_SIGNATURE_SCHEME_INVALID"
+
+
+class PreregManifestRef(NamedTuple):
+    """Contrato imutável de referência criptográfica a manifesto pré-registrado assinado (M1/M4)."""
+
+    manifest_path: str
+    manifest_sha256: str
+    signed_at_utc: str
+    signature_scheme: str
+    signature_hex: str | None = None
+    cosign_bundle_path: str | None = None
+    signature_ref: str | None = None
+    signer_identity: str | None = None
+    public_key_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "manifest_path": self.manifest_path,
+            "manifest_sha256": self.manifest_sha256,
+            "signed_at_utc": self.signed_at_utc,
+            "signature_scheme": self.signature_scheme,
+        }
+        for optional_field in (
+            "signature_hex",
+            "cosign_bundle_path",
+            "signature_ref",
+            "signer_identity",
+            "public_key_id",
+        ):
+            val = getattr(self, optional_field)
+            if val is not None:
+                payload[optional_field] = val
+        return payload
+
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     """Compute canonical SHA-256 over all bundle fields excluding `signature`."""
@@ -254,17 +320,21 @@ def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _is_valid_utc_iso8601(value: Any) -> bool:
+def _parse_utc_iso8601(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
-        return False
+        return None
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         dt = datetime.fromisoformat(normalized)
     except ValueError:
-        return False
-    return (
-        dt.tzinfo is not None and dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
-    )
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None or dt.utcoffset().total_seconds() != 0:
+        return None
+    return dt
+
+
+def _is_valid_utc_iso8601(value: Any) -> bool:
+    return _parse_utc_iso8601(value) is not None
 
 
 def _contains_forbidden_token(value: Any) -> str | None:
