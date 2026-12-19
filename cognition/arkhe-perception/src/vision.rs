@@ -722,13 +722,15 @@ impl TensorRtYoloV8GpuStereoBackend {
         }
 
         let total_shm_bytes = required_stride.saturating_mul(SHM_RING_SLOTS);
-        let shm = arkhe_perception_posix::PosixShmRegion::create("vis", total_shm_bytes).map_err(
-            |err| {
-                VisionBackendError::HardwareUnavailable(format!(
-                    "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
-                ))
-            },
-        )?;
+        let shm = arkhe_perception_posix::PosixShmRegion::create(
+            &self.config.shm_prefix,
+            total_shm_bytes,
+        )
+        .map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
+            ))
+        })?;
 
         let mut cmd = if self
             .config

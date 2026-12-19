@@ -548,12 +548,13 @@ time.sleep(5.0)
     )
     .expect("gravar worker travado");
 
-    let pid_marker = format!("arkhe_vis_{}_", std::process::id());
+    let pid_marker = format!("arkhe_vis_timeout_{}_", std::process::id());
     {
         let cfg = TensorRtYoloV8Config {
             engine_path: fake_engine,
             worker_command: worker_script,
             ipc_timeout_ms: 80,
+            shm_prefix: "vis_timeout".to_string(),
             ..TensorRtYoloV8Config::default()
         };
         let pipeline =
