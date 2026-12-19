@@ -49,6 +49,13 @@ pub fn classify_acal_schema_error(err: &AcalSchemaError) -> AcalSchemaRejectionR
 }
 
 #[cfg(feature = "cognition-full")]
+pub use arkhe_metacognition::MIN_BASELINE_SEEDS;
+
+#[cfg(not(feature = "cognition-full"))]
+/// Número mínimo obrigatório de seeds independentes para contraste de ablação ACAL.
+pub const MIN_BASELINE_SEEDS: usize = 20;
+
+#[cfg(feature = "cognition-full")]
 use arkhe_metacognition::{
     AttentionProcessObservation, AttentionSchemaSelfModel, BroadcastEvent,
     BroadcastToMetacognition, CompetingSignal, ControlTransition, MetacognitiveGate,
@@ -402,8 +409,12 @@ pub struct AcalMonitorSnapshot {
 }
 
 impl AcalMonitorSnapshot {
-    /// Avalia em modo fail-closed se o snapshot ACAL satisfaz integridade de todos
-    /// os módulos ablatáveis e disciplina epistêmica `τ`.
+    /// Avalia em modo fail-closed se o snapshot ACAL satisfaz integridade estrutural
+    /// dos módulos ablatáveis e disciplina epistêmica `τ`.
+    ///
+    /// Este cheque **não** promove telemetria passiva isolada a evidência operacional
+    /// ACAL; toda promoção exige avaliação explícita via [`PreregisteredAblationContrast`]
+    /// e [`evaluate_ablation_contrast`].
     pub fn validate_epistemic_health(&self) -> Result<(), String> {
         let mut lesioned = Vec::new();
         if !self.schema_active {
@@ -674,6 +685,242 @@ pub trait AcalMonitor: Send + Sync {
         let attestation = self.epistemic_attestation();
         verify_acal_attestation_for_authority(&attestation)?;
         Ok(attestation)
+    }
+
+    /// Avalia em modo fail-closed um contraste de ablação multi-seed pré-registrado
+    /// antes de promover sinais observacionais como evidência operacional ACAL.
+    fn evaluate_ablation_contrast(
+        &self,
+        contrast: &PreregisteredAblationContrast,
+    ) -> AblationContrastVerdict {
+        evaluate_ablation_contrast(contrast)
+    }
+}
+
+/// Contrato de contraste de ablação multi-seed pré-registrado exigido antes de
+/// promover qualquer conjunto de sinais do [`AcalMonitorService`] como evidência
+/// operacional ACAL.
+///
+/// Telemetria puramente passiva (sem condição ablatada ou com menos de
+/// [`MIN_BASELINE_SEEDS`] seeds pareadas) jamais recebe status validado e é
+/// rebaixada em modo fail-closed para `HIPÓTESE` ou `HOLD`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreregisteredAblationContrast {
+    /// Identificador não vazio do protocolo de ablação pré-registrado.
+    pub protocol_id: String,
+    /// Módulo ablatável sob intervenção (ex.: `"metacognition"`, `"attention_schema"`).
+    pub ablated_module: String,
+    /// Nome do indicador funcional observado (proibido alegar `Φ` ou consciência fenomenal).
+    pub metric_name: String,
+    /// Número mínimo pré-registrado de seeds independentes (imposto como `>= MIN_BASELINE_SEEDS`).
+    pub min_seeds: usize,
+    /// Limite superior pré-registrado do p-valor de Welch em `(0.0, 1.0)` (padrão `0.05`).
+    pub max_p_value: f64,
+    /// Quando `true`, exige também margem estritamente não-sobreposta entre os regimes.
+    pub require_non_overlapping_margin: bool,
+    /// Amostras coletadas no regime acoplado (nominal) ao longo das seeds pré-registradas.
+    pub coupled_samples: Vec<f64>,
+    /// Amostras pareadas coletadas no regime ablatado (`lesion_*()` aplicado).
+    /// `None` representa telemetria puramente passiva sem controle de ablação.
+    pub ablated_samples: Option<Vec<f64>>,
+}
+
+impl PreregisteredAblationContrast {
+    /// Constrói um registro puramente passivo (sem condição de controle ablatado),
+    /// que deve ser rejeitado em modo fail-closed com [`AblationContrastVerdict::NoAblationControl`].
+    pub fn passive(
+        protocol_id: impl Into<String>,
+        metric_name: impl Into<String>,
+        coupled_samples: Vec<f64>,
+    ) -> Self {
+        Self {
+            protocol_id: protocol_id.into(),
+            ablated_module: String::new(),
+            metric_name: metric_name.into(),
+            min_seeds: MIN_BASELINE_SEEDS,
+            max_p_value: 0.05,
+            require_non_overlapping_margin: false,
+            coupled_samples,
+            ablated_samples: None,
+        }
+    }
+
+    /// Constrói um contraste pareado pré-registrado comparando regime acoplado vs. ablatado.
+    pub fn paired(
+        protocol_id: impl Into<String>,
+        ablated_module: impl Into<String>,
+        metric_name: impl Into<String>,
+        coupled_samples: Vec<f64>,
+        ablated_samples: Vec<f64>,
+    ) -> Self {
+        Self {
+            protocol_id: protocol_id.into(),
+            ablated_module: ablated_module.into(),
+            metric_name: metric_name.into(),
+            min_seeds: MIN_BASELINE_SEEDS,
+            max_p_value: 0.05,
+            require_non_overlapping_margin: false,
+            coupled_samples,
+            ablated_samples: Some(ablated_samples),
+        }
+    }
+
+    /// Constrói um contraste pré-registrado diretamente a partir de observações
+    /// de rota emitidas pelo [`AcalMonitorService`], extraindo o sinal funcional
+    /// correspondente ao módulo ablatado (`effective_noise` para metacognição/broadcast;
+    /// erro absoluto de calibração de foco para Attention Schema/Self-Model).
+    pub fn from_route_observations(
+        protocol_id: impl Into<String>,
+        ablated_module: impl Into<String>,
+        coupled: &[AcalRouteObservation],
+        ablated: Option<&[AcalRouteObservation]>,
+    ) -> Self {
+        let module = ablated_module.into();
+        let use_focus_error = matches!(
+            module.trim(),
+            "attention_schema" | "schema_active" | "process_self_model" | "process_model_active"
+        );
+        let metric_name = if use_focus_error {
+            "focus_calibration_error_bps".to_string()
+        } else {
+            "effective_noise".to_string()
+        };
+        let extract = |obs: &AcalRouteObservation| -> f64 {
+            if use_focus_error {
+                f64::from(
+                    obs.actual_focus_share_bps
+                        .abs_diff(obs.reported_focus_share_bps),
+                )
+            } else {
+                obs.effective_noise
+            }
+        };
+        Self {
+            protocol_id: protocol_id.into(),
+            ablated_module: module,
+            metric_name,
+            min_seeds: MIN_BASELINE_SEEDS,
+            max_p_value: 0.05,
+            require_non_overlapping_margin: false,
+            coupled_samples: coupled.iter().map(extract).collect(),
+            ablated_samples: ablated.map(|items| items.iter().map(extract).collect()),
+        }
+    }
+}
+
+/// Veredito fail-closed produzido por [`evaluate_ablation_contrast`] para um
+/// [`PreregisteredAblationContrast`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AblationContrastVerdict {
+    /// Separação estatística real verificada em `>= MIN_BASELINE_SEEDS` seeds pareadas.
+    /// Teto epistêmico estrito: `DERIVADO` (jamais `CONFIRMADO` sem atestação externa de hardware).
+    SufficientSeparation {
+        /// Quantidade de seeds pareadas avaliadas.
+        seed_count: usize,
+        /// Média amostral no regime acoplado.
+        coupled_mean: f64,
+        /// Média amostral no regime ablatado.
+        ablated_mean: f64,
+        /// Estatística `t` de Welch entre os regimes.
+        welch_t_statistic: f64,
+        /// Graus de liberdade de Welch–Satterthwaite.
+        welch_df: f64,
+        /// Cota superior conservadora para o p-valor bilateral de Welch.
+        p_value_upper_bound: f64,
+        /// Margem não-sobreposta observada entre os regimes.
+        non_overlapping_margin: f64,
+        /// Rótulo epistêmico `τ` resultante (`"DERIVADO"`).
+        tau_label: String,
+    },
+    /// Quantidade de seeds abaixo de [`MIN_BASELINE_SEEDS`] ou desbalanceada entre regimes.
+    InsufficientSeeds {
+        /// Amostras observadas no regime acoplado.
+        observed_coupled: usize,
+        /// Amostras observadas no regime ablatado.
+        observed_ablated: usize,
+        /// Mínimo obrigatório de seeds exigido (`>= MIN_BASELINE_SEEDS`).
+        required: usize,
+        /// Rótulo epistêmico rebaixado (`"HOLD"`).
+        tau_label: String,
+        /// Motivo auditável da rejeição fail-closed.
+        reason: String,
+    },
+    /// Telemetria passiva submetida sem condição de controle ablatado pré-registrada.
+    NoAblationControl {
+        /// Quantidade de observações passivas submetidas.
+        observed_coupled: usize,
+        /// Rótulo epistêmico rebaixado (`"HIPÓTESE"`).
+        tau_label: String,
+        /// Motivo auditável da rejeição fail-closed.
+        reason: String,
+    },
+    /// Condição ablatada presente, porém sem separação estatística significativa ou
+    /// com violação de protocolo/disciplina `τ`.
+    NoSignificantSeparation {
+        /// Quantidade de seeds pareadas avaliadas.
+        seed_count: usize,
+        /// Média amostral no regime acoplado.
+        coupled_mean: f64,
+        /// Média amostral no regime ablatado.
+        ablated_mean: f64,
+        /// Estatística `t` de Welch computada (`0.0` se degenerada).
+        welch_t_statistic: f64,
+        /// Cota superior conservadora para o p-valor bilateral (`1.0` em falha).
+        p_value_upper_bound: f64,
+        /// Rótulo epistêmico rebaixado (`"HOLD"`).
+        tau_label: String,
+        /// Motivo auditável da rejeição fail-closed.
+        reason: String,
+    },
+}
+
+impl AblationContrastVerdict {
+    /// Retorna o rótulo epistêmico `τ` associado a este veredito.
+    pub fn tau_label(&self) -> &str {
+        match self {
+            Self::SufficientSeparation { tau_label, .. }
+            | Self::InsufficientSeeds { tau_label, .. }
+            | Self::NoAblationControl { tau_label, .. }
+            | Self::NoSignificantSeparation { tau_label, .. } => tau_label.as_str(),
+        }
+    }
+
+    /// Indica se o veredito autoriza promoção como evidência operacional ACAL (`DERIVADO`).
+    pub fn is_operational_evidence(&self) -> bool {
+        matches!(self, Self::SufficientSeparation { .. })
+    }
+
+    /// Indica se o veredito foi rejeitado/rebaixado em modo fail-closed.
+    pub fn is_rejected_fail_closed(&self) -> bool {
+        !self.is_operational_evidence()
+    }
+
+    /// Converte o veredito em `Result`, falhando fechado para qualquer variante não validada.
+    pub fn as_result(&self) -> Result<&Self, String> {
+        match self {
+            Self::SufficientSeparation { .. } => Ok(self),
+            Self::InsufficientSeeds { reason, .. }
+            | Self::NoAblationControl { reason, .. }
+            | Self::NoSignificantSeparation { reason, .. } => Err(reason.clone()),
+        }
+    }
+}
+
+/// Avalia em modo fail-closed um contrato [`PreregisteredAblationContrast`] antes de
+/// promover sinais do [`AcalMonitorService`] como evidência operacional ACAL.
+///
+/// Regras da disciplina epistêmica `τ`:
+/// - Telemetria passiva sem condição ablatada -> [`AblationContrastVerdict::NoAblationControl`] (`HIPÓTESE`).
+/// - Menos de [`MIN_BASELINE_SEEDS`] seeds pareadas -> [`AblationContrastVerdict::InsufficientSeeds`] (`HOLD`).
+/// - Ausência de separação estatística real -> [`AblationContrastVerdict::NoSignificantSeparation`] (`HOLD`).
+/// - Separação estatística real em `>= MIN_BASELINE_SEEDS` seeds -> [`AblationContrastVerdict::SufficientSeparation`] (`DERIVADO`, jamais `CONFIRMADO`).
+pub fn evaluate_ablation_contrast(
+    contrast: &PreregisteredAblationContrast,
+) -> AblationContrastVerdict {
+    AblationContrastVerdict::NoAblationControl {
+        observed_coupled: contrast.coupled_samples.len(),
+        tau_label: "HIPÓTESE".into(),
+        reason: "FAIL_CLOSED: avaliador de contraste de ablação ainda não implementado".into(),
     }
 }
 
@@ -1238,7 +1485,7 @@ impl AcalMonitorService {
                 process_model_active: guard.process_model_active,
                 broadcast_active: guard.broadcast_active,
                 metacognition_active: guard.metacognition_active,
-                tau_status: Some(AcalTauDecisionStatus::Derivado),
+                tau_status: Some(AcalTauDecisionStatus::Hipotese),
             };
             (guard.step_index, metric_snapshot)
         };
@@ -1544,6 +1791,16 @@ impl AcalMonitorService {
         applied
     }
 
+    /// Avalia em modo fail-closed um contraste de ablação multi-seed pré-registrado
+    /// ([`PreregisteredAblationContrast`]) antes de promover sinais observacionais
+    /// como evidência operacional ACAL, sem mutar estado interno em caso de rejeição.
+    pub fn evaluate_ablation_contrast(
+        &self,
+        contrast: &PreregisteredAblationContrast,
+    ) -> AblationContrastVerdict {
+        evaluate_ablation_contrast(contrast)
+    }
+
     fn emit_ablation_lesion(&self, module: AcalAblationModule, changed: bool) {
         record_acal_ablation_state(ACAL_RUNTIME_SERVICE_NAME, module, false);
         tracing::warn!(
@@ -1604,6 +1861,13 @@ impl AcalMonitor for AcalMonitorService {
 
     fn lesion_process_self_model(&self) -> bool {
         AcalMonitorService::lesion_process_self_model(self)
+    }
+
+    fn evaluate_ablation_contrast(
+        &self,
+        contrast: &PreregisteredAblationContrast,
+    ) -> AblationContrastVerdict {
+        AcalMonitorService::evaluate_ablation_contrast(self, contrast)
     }
 }
 
