@@ -5,7 +5,40 @@ export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
 export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
+export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
+export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const EFFECT_LEDGER_STATES = Object.freeze({
+  PREPARE: 'Prepare',
+  EXECUTE: 'Execute',
+  COMMIT: 'Commit',
+  COMPENSATE: 'Compensate',
+  RECONCILIATION_REQUIRED: 'RECONCILIATION_REQUIRED',
+});
+export const EFFECT_LEDGER_TRANSITIONS = Object.freeze([
+  Object.freeze(['Prepare', 'Execute']),
+  Object.freeze(['Prepare', 'Compensate']),
+  Object.freeze(['Execute', 'Commit']),
+  Object.freeze(['Execute', 'Compensate']),
+  Object.freeze(['Execute', 'RECONCILIATION_REQUIRED']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Commit']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Compensate']),
+]);
+export const AUTHORITY_STATES = Object.freeze({
+  ACTIVE: 'ACTIVE',
+  HOLD: 'HOLD',
+  REVOKED: 'REVOKED',
+});
+export const f5GovernancePolicy = Object.freeze({
+  requireVerifiedExternalReceipt: true,
+  allowOptimisticCommit: false,
+  allowMetricBasedAuthorityEscalation: false,
+  allowSilentSelfRecovery: false,
+  requireExplicitReauthorization: true,
+  requireQualifiedEnvironment: true,
+  qualifiedEnvironments: Object.freeze(['sandbox-qualified', 'staging-qualified', 'isolated-qualified']),
+  forbiddenEvidenceSources: Object.freeze(['intent', 'optimistic', 'optimistic_ack', 'self_report', 'telemetry_only', 'unverified_telemetry']),
+});
 export const REGIME_STATUS = Object.freeze({
   STABLE: 'STABLE',
   REGIME_SHIFT_DETECTED: 'REGIME_SHIFT_DETECTED',
