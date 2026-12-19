@@ -13,13 +13,15 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -47,6 +49,13 @@ REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
 PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
+DEFAULT_PTBR_FERTILITY_CORPUS_PATH: Path = (
+    Path(__file__).resolve().parents[2] / "benchmarks" / "v2" / "ptbr_tech_code_fertility.jsonl"
+)
+DEFAULT_PTBR_FERTILITY_CORPUS_SHA256: str = (
+    "c705ac5052281963932588b08f085c293b393b593a9aca82d1219add4d4692c9"
+)
+REQUIRED_FERTILITY_CORPUS_DOMAINS: frozenset[str] = frozenset({"pt-br", "code", "digits"})
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
@@ -949,6 +958,202 @@ class PretrainingDataTokenizerContract:
 
     def canonical_digest(self) -> str:
         return _sha256_canonical(self.to_canonical_dict())
+
+
+def _validate_encoded_tokens(tokens: Any, context: str) -> Sequence[int | str]:
+    if isinstance(tokens, (str, bytes)) or not isinstance(tokens, Sequence) or not tokens:
+        raise ExperimentContractError(
+            f"encode_fn retornou sequência de tokens inválida ou vazia para {context}.",
+            reason="invalid_encoded_tokens",
+            invariant="F0-I03",
+        )
+    for token in tokens:
+        if isinstance(token, bool) or not isinstance(token, (int, str)):
+            raise ExperimentContractError(
+                f"Token inválido retornado por encode_fn em {context}: {token!r}",
+                reason="invalid_encoded_tokens",
+                invariant="F0-I03",
+            )
+    return tokens
+
+
+def _is_single_digit_split(digits_seq: str, tokens: Sequence[int | str]) -> bool:
+    if len(tokens) < len(digits_seq):
+        return False
+    return all(sum(ch.isdigit() for ch in tok) <= 1 for tok in tokens if isinstance(tok, str))
+
+
+def _resolve_tokenizer_vocab_size(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    explicit_vocab_size: int | None,
+    observed_tokens: set[int | str],
+    max_int_token: int,
+) -> int:
+    if explicit_vocab_size is not None:
+        return _require_strict_pos_int(explicit_vocab_size, "vocab_size", min_value=1)
+    attr_vocab = getattr(encode_fn, "vocab_size", None)
+    if attr_vocab is None:
+        bound_self = getattr(encode_fn, "__self__", None)
+        attr_vocab = getattr(bound_self, "vocab_size", None)
+    if attr_vocab is not None:
+        return _require_strict_pos_int(attr_vocab, "vocab_size", min_value=1)
+    inferred = max(max_int_token + 1, len(observed_tokens), 1)
+    return int(inferred)
+
+
+def measure_bpe_tokenizer_fertility(
+    encode_fn: Callable[[str], Sequence[int | str]],
+    corpus_path: str | Path = DEFAULT_PTBR_FERTILITY_CORPUS_PATH,
+    expected_corpus_sha256: str = DEFAULT_PTBR_FERTILITY_CORPUS_SHA256,
+    *,
+    vocab_size: int | None = None,
+) -> TokenizerFertilityReport:
+    """Mede deterministicamente fertilidade pt-BR, código e divisão por dígito sobre corpus congelado."""
+    if not callable(encode_fn):
+        raise ExperimentContractError(
+            "encode_fn deve ser um chamável que recebe str e retorna sequência de tokens.",
+            reason="invalid_encode_fn",
+            invariant="F0-I03",
+        )
+    expected_sha256 = _require_hex(expected_corpus_sha256, 64, "expected_corpus_sha256")
+    path = Path(corpus_path)
+    if not path.is_file():
+        raise ExperimentContractError(
+            f"Corpus congelado de fertilidade BPE não encontrado: {path}",
+            reason="fertility_corpus_not_found",
+            invariant="F0-I03",
+        )
+    raw_bytes = path.read_bytes()
+    actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha256 != expected_sha256:
+        raise ExperimentContractError(
+            f"SHA-256 do corpus congelado ({actual_sha256}) diverge do esperado "
+            f"({expected_sha256}).",
+            reason="fertility_corpus_sha256_mismatch",
+            invariant="F0-I03",
+        )
+
+    try:
+        decoded = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ExperimentContractError(
+            f"Corpus congelado não é UTF-8 válido: {path}",
+            reason="invalid_fertility_corpus",
+            invariant="F0-I03",
+        ) from exc
+
+    pt_br_tokens = 0
+    pt_br_words = 0
+    code_tokens = 0
+    code_words = 0
+    total_digit_runs = 0
+    single_digit_runs = 0
+    seen_ids: set[str] = set()
+    seen_domains: set[str] = set()
+    observed_tokens: set[int | str] = set()
+    max_int_token = -1
+
+    for line_no, raw_line in enumerate(decoded.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado não é JSON válido.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            ) from exc
+        if not isinstance(record, Mapping):
+            raise ExperimentContractError(
+                f"Linha {line_no} do corpus congelado deve ser objeto JSON.",
+                reason="invalid_fertility_corpus",
+                invariant="F0-I03",
+            )
+        sample_id = _require_non_empty_str(record.get("sample_id"), f"sample_id[linha {line_no}]")
+        if sample_id in seen_ids:
+            raise ExperimentContractError(
+                f"sample_id duplicado no corpus congelado: {sample_id!r}",
+                reason="duplicate_fertility_sample_id",
+                invariant="F0-I03",
+            )
+        seen_ids.add(sample_id)
+
+        domain = _require_non_empty_str(record.get("domain"), f"domain[{sample_id}]").lower()
+        if domain not in REQUIRED_FERTILITY_CORPUS_DOMAINS:
+            raise ExperimentContractError(
+                f"Domínio não suportado no corpus congelado para {sample_id!r}: {domain!r}",
+                reason="invalid_fertility_corpus_domain",
+                invariant="F0-I03",
+            )
+        text = _require_non_empty_str(record.get("text"), f"text[{sample_id}]")
+        seen_domains.add(domain)
+
+        if domain in {"pt-br", "code"}:
+            words = text.split()
+            tokens = _validate_encoded_tokens(encode_fn(text), sample_id)
+            for tok in tokens:
+                observed_tokens.add(tok)
+                if isinstance(tok, int) and tok > max_int_token:
+                    max_int_token = tok
+            if domain == "pt-br":
+                pt_br_words += len(words)
+                pt_br_tokens += len(tokens)
+            else:
+                code_words += len(words)
+                code_tokens += len(tokens)
+        else:
+            digit_runs = re.findall(r"\d{2,}", text)
+            if not digit_runs:
+                raise ExperimentContractError(
+                    f"Amostra numérica {sample_id!r} não contém sequências multi-dígito.",
+                    reason="invalid_fertility_corpus",
+                    invariant="F0-I03",
+                )
+            for idx, digits_seq in enumerate(digit_runs):
+                tokens = _validate_encoded_tokens(encode_fn(digits_seq), f"{sample_id}[{idx}]")
+                for tok in tokens:
+                    observed_tokens.add(tok)
+                    if isinstance(tok, int) and tok > max_int_token:
+                        max_int_token = tok
+                total_digit_runs += 1
+                if _is_single_digit_split(digits_seq, tokens):
+                    single_digit_runs += 1
+
+    missing_domains = sorted(REQUIRED_FERTILITY_CORPUS_DOMAINS - seen_domains)
+    if missing_domains or pt_br_words == 0 or code_words == 0 or total_digit_runs == 0:
+        raise ExperimentContractError(
+            "Corpus congelado incompleto; domínios obrigatórios ausentes: "
+            f"{', '.join(missing_domains) or 'amostras insuficientes'}.",
+            reason="incomplete_fertility_corpus_domains",
+            invariant="F0-I03",
+        )
+
+    resolved_vocab_size = _resolve_tokenizer_vocab_size(
+        encode_fn, vocab_size, observed_tokens, max_int_token
+    )
+    pt_br_fertility = round(pt_br_tokens / pt_br_words, 6)
+    code_fertility = round(code_tokens / code_words, 6)
+    single_digit_split_rate = round(single_digit_runs / total_digit_runs, 6)
+
+    canonical_payload = {
+        "code_fertility": code_fertility,
+        "corpus_sha256": actual_sha256,
+        "pt_br_fertility": pt_br_fertility,
+        "single_digit_split_rate": single_digit_split_rate,
+        "vocab_size": resolved_vocab_size,
+    }
+    report = TokenizerFertilityReport(
+        corpus_sha256=actual_sha256,
+        pt_br_fertility=pt_br_fertility,
+        code_fertility=code_fertility,
+        single_digit_split_rate=single_digit_split_rate,
+        vocab_size=resolved_vocab_size,
+        report_digest=_sha256_canonical(canonical_payload),
+    )
+    report.to_canonical_dict()
+    return report
 
 
 def validate_pretraining_data_contract(
@@ -2028,6 +2233,8 @@ def measurement_from_eval_receipt(
 __all__ = [
     "ALLOWED_TASK_TRANSITIONS",
     "DEFAULT_MAX_PT_BR_FERTILITY",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_PATH",
+    "DEFAULT_PTBR_FERTILITY_CORPUS_SHA256",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
@@ -2072,6 +2279,7 @@ __all__ = [
     "assert_independent_evaluator",
     "evaluate_task_completion",
     "invalidate_on_dependency_change",
+    "measure_bpe_tokenizer_fertility",
     "measurement_from_eval_receipt",
     "sign_measurement",
     "transition_task_state",
