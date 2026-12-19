@@ -23,6 +23,8 @@ from arkhe_runtime.eval_receipt import (
     sign_evaluation_receipt,
 )
 from arkhe_runtime.experiment_contract import (
+    DEFAULT_F2_PREREG_METRICS,
+    DEFAULT_F2_PREREG_THRESHOLDS,
     GLOBAL_AGI_CLAIM_SCOPE,
     AcceptanceCriteria,
     ActorIdentity,
@@ -43,6 +45,7 @@ from arkhe_runtime.experiment_contract import (
     MinHashLshConfig,
     ModelIdentity,
     OperationalLimits,
+    PosthocMetricRedefinitionError,
     PretrainingDataTokenizerContract,
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
@@ -53,12 +56,15 @@ from arkhe_runtime.experiment_contract import (
     TokenizerFertilityEntry,
     TokenizerFertilityReport,
     assert_independent_evaluator,
+    assert_prereg_metrics_and_thresholds_unchanged,
     evaluate_task_completion,
     invalidate_on_dependency_change,
     measurement_from_eval_receipt,
+    sign_cognitive_prereg_contract,
     sign_measurement,
     transition_task_state,
     validate_pretraining_data_contract,
+    verify_cognitive_prereg_contract,
 )
 from arkhe_runtime.pretraining_arch_contract import (
     ArchitectureSpec,
@@ -1346,3 +1352,54 @@ def test_bpe_fertility_comparison_32k_vs_64k_emits_valid_f1_spec(
     assert set(cli_payload["by_vocab_size"].keys()) == {"32k", "64k", "128k"}
     assert (cli_out / "fertility_report.json").is_file()
     assert (cli_out / "tokenizer.json").is_file()
+
+
+def test_cognitive_prereg_contract_freezes_metrics_thresholds_and_rejects_posthoc_tampering() -> (
+    None
+):
+    """CognitivePreregContract congela métricas/limiares em Ed25519 e rejeita redefinição post hoc."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    prereg = sign_cognitive_prereg_contract(
+        contract_id="prereg-f1-001",
+        experiment_id=base_manifest.experiment_id,
+        metric_names=DEFAULT_F2_PREREG_METRICS,
+        thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        registered_at=1_760_000_010,
+        signer_private_key_hex=eval_priv,
+    )
+    verified = verify_cognitive_prereg_contract(
+        prereg,
+        key_registry=registry,
+        expected_experiment_id=base_manifest.experiment_id,
+    )
+    assert verified.metrics_thresholds_digest == prereg.compute_metrics_thresholds_digest()
+
+    manifest_with_prereg = replace(base_manifest, cognitive_prereg_contract=prereg)
+    manifest_with_prereg.validate()
+    assert manifest_with_prereg.artifact_digest() != base_manifest.artifact_digest()
+
+    # Alterar limiar ou métrica após assinatura falha fechado em verify e manifest.validate()
+    tampered = replace(prereg, thresholds={**prereg.thresholds, "min_ood_floor": 0.10})
+    with pytest.raises(PosthocMetricRedefinitionError) as exc_thr:
+        replace(base_manifest, cognitive_prereg_contract=tampered).validate()
+    assert exc_thr.value.reason == "posthoc_metric_redefinition_rejected"
+
+    with pytest.raises(PosthocMetricRedefinitionError) as exc_add:
+        assert_prereg_metrics_and_thresholds_unchanged(
+            prereg,
+            observed_metric_names=(*DEFAULT_F2_PREREG_METRICS, "extra_posthoc_metric"),
+            observed_thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        )
+    assert exc_add.value.reason == "posthoc_metric_redefinition_rejected"
+
+    with pytest.raises(PosthocMetricRedefinitionError) as exc_rem:
+        assert_prereg_metrics_and_thresholds_unchanged(
+            prereg,
+            observed_metric_names=DEFAULT_F2_PREREG_METRICS[:-1],
+            observed_thresholds=DEFAULT_F2_PREREG_THRESHOLDS,
+        )
+    assert exc_rem.value.reason == "posthoc_metric_redefinition_rejected"
