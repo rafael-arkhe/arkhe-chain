@@ -1164,7 +1164,7 @@ dependencies = [
 [[package]]
 name = "arkhe-agi-lean-bridge"
 version = "0.1.0"
-source = "git+https://github.com/rafael-arkhe/arkhe?rev=bee92d33f61383bfd68fe3fcf02220334e1ee7f7#bee92d33f61383bfd68fe3fcf02220334e1ee7f7"
+source = "git+https://github.com/rafael-arkhe/arkhe?rev=87a797ab8e59ee154ad3166c1c81bb6ead721e76#87a797ab8e59ee154ad3166c1c81bb6ead721e76"
 dependencies = [
  "hex",
  "serde",
