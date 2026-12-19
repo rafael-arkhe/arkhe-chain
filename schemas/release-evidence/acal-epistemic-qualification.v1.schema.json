@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://arkhe.dev/schemas/release-evidence/acal-epistemic-qualification.v1.schema.json",
+  "title": "Arkhe ACAL Epistemic Qualification Evidence Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "gate",
+    "release_tag",
+    "commit_sha",
+    "ci_run_id",
+    "benchmark_schema_version",
+    "tau_label",
+    "criteria_tau_label",
+    "runtime_hardware_attested",
+    "protocols_verified",
+    "lesion_hooks_verified",
+    "seed_count",
+    "welch_p_value_upper_bound",
+    "noop_negative_control_rejected",
+    "self_eval_isolation_verified",
+    "phenomenal_or_phi_claims_absent",
+    "synthetic",
+    "ablation_report_sha256",
+    "executed_at_utc",
+    "signature"
+  ],
+  "properties": {
+    "schema": {
+      "const": "arkhe-evidence-acal-epistemic-qualification/v1"
+    },
+    "authority": {
+      "const": false
+    },
+    "gate": {
+      "const": "acal_epistemic_qualification"
+    },
+    "release_tag": {
+      "type": "string",
+      "minLength": 2
+    },
+    "commit_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "ci_run_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "benchmark_schema_version": {
+      "const": "acal-bench/v1"
+    },
+    "tau_label": {
+      "type": "string",
+      "enum": ["DERIVADO", "CONFIRMADO"]
+    },
+    "criteria_tau_label": {
+      "type": "string",
+      "enum": ["DERIVADO", "CONFIRMADO"]
+    },
+    "runtime_hardware_attested": {
+      "type": "boolean"
+    },
+    "runtime_attestation_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "protocols_verified": {
+      "type": "array",
+      "minItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["gwt_hot", "attention_schema"]
+      }
+    },
+    "lesion_hooks_verified": {
+      "type": "array",
+      "minItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "lesion_metacognition",
+          "lesion_broadcast",
+          "lesion_attention_schema",
+          "lesion_process_self_model"
+        ]
+      }
+    },
+    "seed_count": {
+      "type": "integer",
+      "minimum": 20
+    },
+    "welch_p_value_upper_bound": {
+      "type": "number",
+      "minimum": 0,
+      "exclusiveMaximum": 0.05
+    },
+    "noop_negative_control_rejected": {
+      "const": true
+    },
+    "self_eval_isolation_verified": {
+      "const": true
+    },
+    "phenomenal_or_phi_claims_absent": {
+      "const": true
+    },
+    "synthetic": {
+      "const": false
+    },
+    "ablation_report_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "executed_at_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "signature": {
+      "$ref": "./signature-envelope.v1.schema.json"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {
+            "properties": {
+              "tau_label": {
+                "const": "CONFIRMADO"
+              }
+            },
+            "required": ["tau_label"]
+          },
+          {
+            "properties": {
+              "criteria_tau_label": {
+                "const": "CONFIRMADO"
+              }
+            },
+            "required": ["criteria_tau_label"]
+          }
+        ]
+      },
+      "then": {
+        "required": ["runtime_hardware_attested", "runtime_attestation_sha256"],
+        "properties": {
+          "runtime_hardware_attested": {
+            "const": true
+          },
+          "runtime_attestation_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    }
+  ]
+}

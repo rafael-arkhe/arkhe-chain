@@ -1231,3 +1231,578 @@ fn dual_tier_engine_costura_com_imu_gravada_entrega_estado_ao_mcu() {
         "EKF deve integrar gyro_z=0.25 rad/s da fonte RecordedImuFrameSource injetada (yaw={last_yaw_rad})"
     );
 }
+
+mod perception_acal_ablation {
+    use arkhe_metacognition::{
+        BaselineCalibrationConfig, BaselineCalibrationError, BroadcastEvent,
+        BroadcastToMetacognition, MetacognitiveGate, NoiseThresholdBaselineReport,
+        TauEpistemicStatus, CANONICAL_BASELINE_SEEDS, MIN_BASELINE_SEEDS, NOISE_THRESHOLD,
+    };
+    use arkhe_perception::audit::{
+        percentile_ms, PerceptionAnomalySample, PerceptionBridgeObservation,
+        PerceptionLesionOutcome, PerceptionMetacognitiveBridge,
+    };
+    use arkhe_perception::{
+        fuse_proprioceptive_and_vision, CalibratedStereoDatasetReader, CameraFaultMode,
+        DualTierConfig, DualTierPerceptionEngine, HybridSpinPacer, ImuFrameSource, MonotonicClock,
+        Obstacle, ProprioceptiveEkf, RecordedImuFrameSource, StereoCalibration, StereoFrame,
+        TemporalAlignmentValidator, VerificationMode, VisionBackend, VisionBackendError,
+        VisionInferenceOutput, VisionPipeline, DEFAULT_MAX_SKEW_NS,
+        DEFAULT_VISION_STALE_THRESHOLD_NS,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    /// Adaptador que conecta [`PerceptionAnomalySample`] ao contrato ablatável
+    /// [`BroadcastToMetacognition`] do [`MetacognitiveGate`].
+    struct MetacognitiveGatePerceptionBridge {
+        gate: MetacognitiveGate,
+    }
+
+    impl MetacognitiveGatePerceptionBridge {
+        fn new() -> Self {
+            Self {
+                gate: MetacognitiveGate::default(),
+            }
+        }
+    }
+
+    impl PerceptionMetacognitiveBridge for MetacognitiveGatePerceptionBridge {
+        fn observe_anomaly(
+            &mut self,
+            sample: &PerceptionAnomalySample,
+        ) -> Option<PerceptionBridgeObservation> {
+            let event = BroadcastEvent {
+                broadcast_id: sample.sample_digest,
+                source_module: sample.source_module.clone(),
+                salience_bps: sample.salience_bps,
+                noise_level: sample.sensory_noise_level,
+                evidence_refs: vec![sample.sample_digest],
+            };
+            let marker = self.gate.on_broadcast(&event)?;
+            Some(PerceptionBridgeObservation {
+                sample_digest: marker.broadcast_id,
+                attended: marker.attended,
+                calibrated_confidence_bps: marker.calibrated_confidence_bps,
+                effective_noise: marker.effective_noise,
+                noise_threshold: marker.noise_threshold,
+                exceeds_noise_threshold: marker.exceeds_noise_threshold,
+                anomaly_detected: marker.exceeds_noise_threshold
+                    || sample.skew_rejected
+                    || sample.imu_invalid,
+            })
+        }
+
+        fn lesion_metacognition(&mut self) -> PerceptionLesionOutcome {
+            let report = BroadcastToMetacognition::lesion_metacognition(&mut self.gate);
+            PerceptionLesionOutcome {
+                applied: report.applied,
+                previous_active: report.previous_active,
+                active_now: report.active_now,
+            }
+        }
+
+        fn is_metacognition_active(&self) -> bool {
+            self.gate.attended_status().metacognition_active
+        }
+    }
+
+    /// Controle negativo (ponte no-op): `lesion_metacognition()` não altera o
+    /// ruído efetivo, devendo acionar falsificação fail-closed.
+    #[derive(Default)]
+    struct DecoupledNoOpPerceptionBridge;
+
+    impl PerceptionMetacognitiveBridge for DecoupledNoOpPerceptionBridge {
+        fn observe_anomaly(
+            &mut self,
+            sample: &PerceptionAnomalySample,
+        ) -> Option<PerceptionBridgeObservation> {
+            Some(PerceptionBridgeObservation {
+                sample_digest: sample.sample_digest,
+                attended: true,
+                calibrated_confidence_bps: Some(sample.salience_bps),
+                effective_noise: sample.sensory_noise_level,
+                noise_threshold: NOISE_THRESHOLD,
+                exceeds_noise_threshold: sample.sensory_noise_level > NOISE_THRESHOLD,
+                anomaly_detected: sample.skew_rejected || sample.imu_invalid,
+            })
+        }
+
+        fn lesion_metacognition(&mut self) -> PerceptionLesionOutcome {
+            PerceptionLesionOutcome {
+                applied: false,
+                previous_active: false,
+                active_now: false,
+            }
+        }
+
+        fn is_metacognition_active(&self) -> bool {
+            false
+        }
+    }
+
+    /// Backend de replay determinístico sobre quadros estéreo gravados calibrado
+    /// para operar dentro do orçamento nominal de visão (`14–25 ms`).
+    struct RecordedVisionReplayBackend {
+        frames_seen: AtomicU64,
+        base_latency_ms: u64,
+    }
+
+    impl RecordedVisionReplayBackend {
+        fn new(base_latency_ms: u64) -> Self {
+            Self {
+                frames_seen: AtomicU64::new(0),
+                base_latency_ms,
+            }
+        }
+    }
+
+    impl VisionBackend for RecordedVisionReplayBackend {
+        fn backend_name(&self) -> &'static str {
+            "recorded-stereo-replay-14-25ms"
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+
+        fn verification_mode(&self) -> VerificationMode {
+            VerificationMode::SyntheticStub
+        }
+
+        fn infer(&self, frame: &StereoFrame) -> Result<VisionInferenceOutput, VisionBackendError> {
+            let idx = self.frames_seen.fetch_add(1, Ordering::Relaxed);
+            // Cadência determinística de 16–18 ms (folga segura dentro da janela 14–25 ms).
+            let latency_ms = self.base_latency_ms + (idx % 3);
+            std::thread::sleep(Duration::from_millis(latency_ms));
+
+            // Projeção determinística simples a partir dos bytes gravados do par estéreo.
+            let sample_diff = frame
+                .left_luma
+                .iter()
+                .zip(frame.right_luma.iter())
+                .take(64)
+                .map(|(&l, &r)| l.abs_diff(r) as f32)
+                .sum::<f32>()
+                / 64.0;
+            let distance_m = (2.2 + (sample_diff * 0.01)).clamp(0.5, 10.0);
+
+            Ok(VisionInferenceOutput {
+                obstacles: vec![Obstacle {
+                    class_id: 1,
+                    confidence: 0.91,
+                    distance_m,
+                    bearing_rad: 0.04,
+                    width_m: 0.55,
+                    height_m: 1.65,
+                }],
+                hardware_accelerated: false,
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct RegimeBudgetSummary {
+        regime: String,
+        ekf_cycles: u64,
+        ekf_effective_hz: f64,
+        ekf_p99_ms: f64,
+        vision_frames_processed: u64,
+        vision_p50_ms: f64,
+        vision_p95_ms: f64,
+        mcu_packets_consumed: u64,
+        skew_rejections_observed: u64,
+        threshold_exceeded_count: usize,
+        calibrated_confidence_count: usize,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct PerceptionAcalAblationReport {
+        schema_version: String,
+        tau_status: String,
+        epistemic_note: String,
+        seed_count: usize,
+        welch_t_statistic: f64,
+        welch_df: f64,
+        p_value_upper_bound: f64,
+        non_overlapping_margin: f64,
+        derived_threshold: f64,
+        falsification_passed: bool,
+        coupled_regime: RegimeBudgetSummary,
+        lesioned_regime: RegimeBudgetSummary,
+    }
+
+    fn build_recorded_stereo_reader() -> CalibratedStereoDatasetReader {
+        let cal = StereoCalibration {
+            width: 64,
+            height: 48,
+            baseline_m: 0.12,
+            focal_px: 320.0,
+            cx_px: 32.0,
+            cy_px: 24.0,
+            rectified: true,
+        };
+        let frame_len = usize::from(cal.width) * usize::from(cal.height);
+        let frames = (0..8u8)
+            .map(|idx| {
+                let left = vec![110u8.wrapping_add(idx * 4); frame_len];
+                let right = vec![106u8.wrapping_add(idx * 4); frame_len];
+                (left, right)
+            })
+            .collect();
+        CalibratedStereoDatasetReader::from_in_memory(cal, frames)
+            .expect("dataset estéreo gravado válido")
+    }
+
+    fn run_dual_tier_regime_replay(
+        regime_name: &str,
+        lesion_metacognition: bool,
+        config: &BaselineCalibrationConfig,
+    ) -> (Vec<f64>, RegimeBudgetSummary) {
+        let dual_cfg = DualTierConfig {
+            vision_period_ms: 5,
+            frame_width: 64,
+            frame_height: 48,
+            ..DualTierConfig::default()
+        };
+        let pipeline =
+            VisionPipeline::with_backend(Box::new(RecordedVisionReplayBackend::new(16)), 0.45, 32);
+        let engine = DualTierPerceptionEngine::start_with_pacer(
+            dual_cfg,
+            CameraFaultMode::Nominal,
+            pipeline,
+            Box::new(build_recorded_stereo_reader()),
+            Box::new(RecordedImuFrameSource::calibrated_nominal()),
+            Box::new(HybridSpinPacer),
+        );
+
+        // Executa o motor dual-tier concorrente durante a coleta das 32 seeds determinísticas.
+        let started = std::time::Instant::now();
+        let mut mcu_packets_consumed = 0u64;
+        let clock = MonotonicClock::new();
+        let mut recorded_imu = RecordedImuFrameSource::calibrated_nominal();
+        let mut ekf_probe = ProprioceptiveEkf::new();
+        let skew_validator = TemporalAlignmentValidator::new(DEFAULT_MAX_SKEW_NS);
+
+        let mut effective_noise_samples = Vec::with_capacity(config.seed_count);
+        let mut threshold_exceeded_count = 0usize;
+        let mut calibrated_confidence_count = 0usize;
+
+        for seed_idx in 0..config.seed_count {
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let imu_sample = recorded_imu.next_sample(&clock);
+            assert!(imu_sample.is_valid());
+            let ekf_state = ekf_probe.step(&imu_sample, 0.001);
+
+            // Validação determinística de skew sobre carimbos gravados: seeds pares recebem
+            // skew dentro do limiar (2 ms) e seeds ímpares recebem skew excedente (7 ms > 5 ms).
+            let injected_skew_ns = if seed_idx % 2 == 0 {
+                2_000_000
+            } else {
+                DEFAULT_MAX_SKEW_NS + 2_000_000
+            };
+            let skew_rejected = skew_validator
+                .validate_pair(100_000_000, 100_000_000 + injected_skew_ns)
+                .is_err();
+            assert_eq!(
+                skew_rejected,
+                seed_idx % 2 == 1,
+                "validador de skew deve rejeitar estritamente acima de DEFAULT_MAX_SKEW_NS"
+            );
+
+            let fused_probe = fuse_proprioceptive_and_vision(
+                &imu_sample,
+                &ekf_state,
+                None,
+                imu_sample.timing.captured_at_ns,
+                imu_sample.timing.captured_at_ns,
+                DEFAULT_VISION_STALE_THRESHOLD_NS,
+                &skew_validator,
+            );
+
+            let mut bridge = MetacognitiveGatePerceptionBridge::new();
+            let warmup_sample = PerceptionAnomalySample::from_recorded_replay(
+                seed,
+                "arkhe-perception/audit",
+                2_000_000,
+                false,
+                fused_probe.imu_invalid(),
+                fused_probe.vision_stale(),
+                config.nominal_noise,
+                config.salience_bps,
+                1_000.0,
+                17.0,
+            );
+            let warmup_obs = bridge
+                .observe_anomaly(&warmup_sample)
+                .expect("aquecimento deve emitir observação metacognitiva");
+            assert!(warmup_obs.attended);
+            assert!(bridge.is_metacognition_active());
+
+            if lesion_metacognition {
+                let lesion = bridge.lesion_metacognition();
+                assert!(
+                    lesion.applied && lesion.previous_active && !lesion.active_now,
+                    "seed {seed_idx}: lesion_metacognition() deve desativar efetivamente o monitor"
+                );
+                assert!(!bridge.is_metacognition_active());
+            }
+
+            let probe_sample = PerceptionAnomalySample::from_recorded_replay(
+                seed,
+                "arkhe-perception/audit",
+                injected_skew_ns,
+                skew_rejected,
+                fused_probe.imu_invalid(),
+                fused_probe.vision_stale(),
+                perturbed_noise,
+                salience_bps,
+                1_000.0,
+                17.0,
+            );
+            let obs = bridge
+                .observe_anomaly(&probe_sample)
+                .expect("sonda sensorial deve emitir observação");
+            assert_eq!(obs.sample_digest, probe_sample.sample_digest);
+            assert!(obs.attended);
+
+            if obs.exceeds_noise_threshold {
+                threshold_exceeded_count += 1;
+            }
+            if obs.calibrated_confidence_bps.is_some() {
+                calibrated_confidence_count += 1;
+            }
+            if lesion_metacognition {
+                assert!(
+                    obs.calibrated_confidence_bps.is_none(),
+                    "seed {seed_idx}: regime lesionado não pode emitir confiança calibrada"
+                );
+                assert!(
+                    obs.exceeds_noise_threshold && obs.effective_noise > NOISE_THRESHOLD,
+                    "seed {seed_idx}: regime lesionado ({}) deve cruzar NOISE_THRESHOLD ({NOISE_THRESHOLD})",
+                    obs.effective_noise
+                );
+                assert!(obs.anomaly_detected);
+            } else {
+                assert!(
+                    obs.calibrated_confidence_bps.is_some(),
+                    "seed {seed_idx}: regime acoplado deve emitir confiança calibrada"
+                );
+                assert!(
+                    !obs.exceeds_noise_threshold && obs.effective_noise < NOISE_THRESHOLD,
+                    "seed {seed_idx}: regime acoplado ({}) deve permanecer abaixo de NOISE_THRESHOLD ({NOISE_THRESHOLD})",
+                    obs.effective_noise
+                );
+            }
+
+            effective_noise_samples.push(obs.effective_noise);
+
+            while engine.pop_mcu_state().is_some() {
+                mcu_packets_consumed += 1;
+            }
+        }
+
+        // Garante janela mínima de 240 ms para acumular amostras estáveis de 1 kHz e 14–25 ms.
+        let min_window = Duration::from_millis(240);
+        while started.elapsed() < min_window {
+            while engine.pop_mcu_state().is_some() {
+                mcu_packets_consumed += 1;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while engine.pop_mcu_state().is_some() {
+            mcu_packets_consumed += 1;
+        }
+
+        let metrics = engine.stop();
+        let ekf_p99_ms = percentile_ms(&metrics.proprioceptive_cycle_ns, 0.99);
+        let vision_p50_ms = percentile_ms(&metrics.vision_pipeline_ns, 0.50);
+        let vision_p95_ms = percentile_ms(&metrics.vision_pipeline_ns, 0.95);
+
+        let summary = RegimeBudgetSummary {
+            regime: regime_name.to_string(),
+            ekf_cycles: metrics.ekf_cycles,
+            ekf_effective_hz: metrics.ekf_effective_hz,
+            ekf_p99_ms,
+            vision_frames_processed: metrics.vision_frames_processed,
+            vision_p50_ms,
+            vision_p95_ms,
+            mcu_packets_consumed,
+            skew_rejections_observed: skew_validator.rejected_count(),
+            threshold_exceeded_count,
+            calibrated_confidence_count,
+        };
+
+        (effective_noise_samples, summary)
+    }
+
+    #[test]
+    fn ekf_1khz_and_vision_25ms_preserve_budget_under_metacognitive_lesion() {
+        let config = BaselineCalibrationConfig::canonical();
+        assert_eq!(config.seed_count, CANONICAL_BASELINE_SEEDS);
+        assert!(config.seed_count >= MIN_BASELINE_SEEDS);
+
+        let (coupled_samples, coupled_summary) =
+            run_dual_tier_regime_replay("coupled", false, &config);
+        let (lesioned_samples, lesioned_summary) =
+            run_dual_tier_regime_replay("lesioned_metacognition", true, &config);
+
+        // 1. Validação dos orçamentos de tempo real em AMBOS os regimes (1 kHz / <= 1 ms e 14–25 ms).
+        for summary in [&coupled_summary, &lesioned_summary] {
+            assert!(
+                summary.ekf_effective_hz >= 990.0,
+                "regime {}: taxa efetiva do loop EKF degradou abaixo de 990 Hz: {:.2} Hz",
+                summary.regime,
+                summary.ekf_effective_hz
+            );
+            assert!(
+                summary.ekf_p99_ms <= 1.0,
+                "regime {}: latência p99 do loop EKF excedeu 1.0 ms: {:.4} ms",
+                summary.regime,
+                summary.ekf_p99_ms
+            );
+            assert!(
+                summary.vision_frames_processed >= 5,
+                "regime {}: quadros de visão insuficientes para estatística: {}",
+                summary.regime,
+                summary.vision_frames_processed
+            );
+            assert!(
+                (14.0..=25.0).contains(&summary.vision_p50_ms),
+                "regime {}: latência p50 de visão fora da janela 14–25 ms: {:.3} ms",
+                summary.regime,
+                summary.vision_p50_ms
+            );
+            assert!(
+                (14.0..=25.0).contains(&summary.vision_p95_ms),
+                "regime {}: latência p95 de visão fora da janela 14–25 ms: {:.3} ms",
+                summary.regime,
+                summary.vision_p95_ms
+            );
+            assert!(
+                summary.mcu_packets_consumed >= 100,
+                "regime {}: entrega contínua ao MCU insuficiente: {}",
+                summary.regime,
+                summary.mcu_packets_consumed
+            );
+            assert_eq!(
+                summary.skew_rejections_observed,
+                (config.seed_count / 2) as u64,
+                "regime {}: rejeições determinísticas de skew divergiram",
+                summary.regime
+            );
+        }
+
+        // 2. Separação estatística Welch p < 0.05 (n = 32) via NoiseThresholdBaselineReport::from_paired_samples.
+        let baseline_report = NoiseThresholdBaselineReport::from_paired_samples(
+            &coupled_samples,
+            &lesioned_samples,
+            &config.criteria,
+        )
+        .expect("ablação ACAL pareada deve atingir separação estatística Welch p < 0.05");
+
+        assert_eq!(baseline_report.seed_count, CANONICAL_BASELINE_SEEDS);
+        assert!(baseline_report.falsification_passed);
+        assert!(
+            baseline_report.p_value_upper_bound < 0.05,
+            "esperado Welch p < 0.05, obtido p_upper={}",
+            baseline_report.p_value_upper_bound
+        );
+        assert!(
+            baseline_report.non_overlapping_margin > 0.0,
+            "margem não-sobreposta deve ser estritamente positiva: {}",
+            baseline_report.non_overlapping_margin
+        );
+        assert_eq!(
+            baseline_report.tau_status,
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+            "replay gravado deve permanecer estritamente classificado como DERIVADO"
+        );
+        assert_eq!(baseline_report.tau_status.as_tau_label(), "DERIVADO");
+
+        // 3. Emissão de relatório JSON auditável respeitando estritamente a disciplina τ.
+        let ablation_report = PerceptionAcalAblationReport {
+            schema_version: "arkhe-perception-acal-ablation/v1".into(),
+            tau_status: baseline_report.tau_status.as_tau_label().into(),
+            epistemic_note: "Evidência derivada de replay offline sobre quadros IMU/visão gravados; não representa validação em hardware físico.".into(),
+            seed_count: baseline_report.seed_count,
+            welch_t_statistic: baseline_report.welch_t_statistic,
+            welch_df: baseline_report.welch_df,
+            p_value_upper_bound: baseline_report.p_value_upper_bound,
+            non_overlapping_margin: baseline_report.non_overlapping_margin,
+            derived_threshold: baseline_report.derived_threshold,
+            falsification_passed: baseline_report.falsification_passed,
+            coupled_regime: coupled_summary,
+            lesioned_regime: lesioned_summary,
+        };
+
+        let out_dir = PathBuf::from("/tmp/arkhe-perception-acal-ablation");
+        std::fs::create_dir_all(&out_dir).expect("criar diretório do relatório ACAL");
+        let report_path = out_dir.join("perception_acal_ablation_report.json");
+        let serialized = serde_json::to_string_pretty(&ablation_report)
+            .expect("serialização do relatório JSON de ablação ACAL");
+        std::fs::write(&report_path, format!("{serialized}\n"))
+            .expect("gravação do relatório JSON de ablação ACAL");
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&serialized).expect("JSON de ablação deve ser válido");
+        assert_eq!(parsed["tau_status"], "DERIVADO");
+        assert_ne!(parsed["tau_status"], "CONFIRMADO");
+        assert!(!serialized.contains("CONFIRMADO"));
+        assert_eq!(parsed["seed_count"], CANONICAL_BASELINE_SEEDS);
+        assert_eq!(parsed["falsification_passed"], true);
+
+        // 4. Controle negativo (fail-closed): ponte no-op sem separação sob lesion_metacognition().
+        let mut noop_coupled = Vec::with_capacity(config.seed_count);
+        let mut noop_lesioned = Vec::with_capacity(config.seed_count);
+        for seed_idx in 0..config.seed_count {
+            let (seed, perturbed_noise, salience_bps) = config.deterministic_perturbation(seed_idx);
+            let sample = PerceptionAnomalySample::from_recorded_replay(
+                seed,
+                "arkhe-perception/audit",
+                2_000_000,
+                false,
+                false,
+                false,
+                perturbed_noise,
+                salience_bps,
+                1_000.0,
+                17.0,
+            );
+            let mut a = DecoupledNoOpPerceptionBridge;
+            let mut b = DecoupledNoOpPerceptionBridge;
+            let lesion = b.lesion_metacognition();
+            assert!(!lesion.applied);
+            noop_coupled.push(a.observe_anomaly(&sample).expect("no-op").effective_noise);
+            noop_lesioned.push(b.observe_anomaly(&sample).expect("no-op").effective_noise);
+        }
+        let noop_result = NoiseThresholdBaselineReport::from_paired_samples(
+            &noop_coupled,
+            &noop_lesioned,
+            &config.criteria,
+        );
+        assert!(
+            matches!(
+                noop_result,
+                Err(BaselineCalibrationError::FalsificationTriggered(_))
+            ),
+            "ponte no-op sem separação sob lesion_metacognition() deve falhar fechada"
+        );
+
+        // 5. Controle negativo (fail-closed): número insuficiente de seeds (n < 20).
+        let short_result = NoiseThresholdBaselineReport::from_paired_samples(
+            &coupled_samples[..MIN_BASELINE_SEEDS - 1],
+            &lesioned_samples[..MIN_BASELINE_SEEDS - 1],
+            &config.criteria,
+        );
+        assert!(
+            matches!(
+                short_result,
+                Err(BaselineCalibrationError::InsufficientSeeds { .. })
+            ),
+            "amostra com n < 20 seeds deve falhar fechada com InsufficientSeeds"
+        );
+    }
+}
