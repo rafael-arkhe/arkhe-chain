@@ -326,6 +326,26 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         emit ModelWeightsHashBound(modelId, weightsHash);
     }
 
+    /// @notice Vincula de forma append-only e imutável o `assuranceBundleHash` F6 ao par `(modelId, weightsHash)`.
+    /// @dev Exige que o modelo esteja registrado e que `weightsHash` coincida com o hash canônico previamente vinculado.
+    function bindModelAssuranceBundleHash(bytes32 modelId, bytes32 weightsHash, bytes32 assuranceBundleHash)
+        external
+        onlyGovernance
+    {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (weightsHash == bytes32(0)) revert InvalidWeightsHash();
+        if (assuranceBundleHash == bytes32(0)) revert InvalidAssuranceBundleHash();
+        bytes32 canonicalWeights = _modelWeightsHashes[modelId];
+        if (canonicalWeights == bytes32(0)) revert ModelWeightsHashNotBound(modelId);
+        if (canonicalWeights != weightsHash) {
+            revert ModelWeightsHashMismatch(modelId, canonicalWeights, weightsHash);
+        }
+        if (_modelAssuranceBundleHashes[modelId] != bytes32(0)) {
+            revert ModelAssuranceBundleHashAlreadyBound(modelId);
+        }
+        _bindModelAssuranceBundleHash(modelId, weightsHash, assuranceBundleHash);
+    }
+
     /// @notice Retorna o hash canônico de pesos (`weightsHash`) registrado para `modelId` (ou `bytes32(0)` se ausente).
     function modelWeightsHash(bytes32 modelId) external view returns (bytes32) {
         return _modelWeightsHashes[modelId];
@@ -459,6 +479,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         requirePinBeforePromote = required;
     }
 
+    /// @notice Configura se a promoção exige `assuranceBundleHash` F6 vinculado previamente ao `modelId`.
+    function setRequireAssuranceBundleBeforePromote(bool required) external onlyGovernance {
+        requireAssuranceBundleBeforePromote = required;
+        emit RequireAssuranceBundleBeforePromoteUpdated(required);
+    }
+
     /// @notice Vincula permanentemente o portão de governança autorizado (`MetacognitiveGate`).
     function setGateAdapter(address adapter) external onlyGovernance {
         if (adapter == address(0)) revert ZeroGateAdapter();
@@ -557,6 +583,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requirePinBeforePromote && !record.pinned) {
             revert ModelVersionNotPinned(modelName, modelVersion);
         }
+        if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
+            revert InvalidAssuranceBundleHash();
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
@@ -567,12 +596,45 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     }
 
     /// @inheritdoc IModelVersionPromotionTarget
-    function promoteWithAssurance(string calldata, string calldata, bytes32, bytes32)
-        external
-        override
-        onlyGateAdapter
-    {
-        revert InvalidAssuranceBundleHash();
+    function promoteWithAssurance(
+        string calldata modelName,
+        string calldata modelVersion,
+        bytes32 weightsHash,
+        bytes32 assuranceBundleHash
+    ) external override onlyGateAdapter {
+        if (bytes(modelName).length == 0) revert EmptyModelName();
+        if (isAlias(modelVersion)) revert InvalidModelVersion(modelVersion);
+        if (weightsHash == bytes32(0)) revert InvalidWeightsHash();
+        if (assuranceBundleHash == bytes32(0)) revert InvalidAssuranceBundleHash();
+
+        bytes32 modelId = computeModelId(modelName, modelVersion);
+        VersionRecord storage record = _versionRecords[modelId];
+        if (!record.registered) {
+            revert ModelVersionNotRegistered(modelName, modelVersion);
+        }
+        if (requirePinBeforePromote && !record.pinned) {
+            revert ModelVersionNotPinned(modelName, modelVersion);
+        }
+
+        bytes32 canonicalWeights = _modelWeightsHashes[modelId];
+        if (canonicalWeights == bytes32(0)) revert ModelWeightsHashNotBound(modelId);
+        if (canonicalWeights != weightsHash) {
+            revert ModelWeightsHashMismatch(modelId, canonicalWeights, weightsHash);
+        }
+
+        bytes32 existingAssurance = _modelAssuranceBundleHashes[modelId];
+        if (existingAssurance == bytes32(0)) {
+            _bindModelAssuranceBundleHash(modelId, weightsHash, assuranceBundleHash);
+        } else if (existingAssurance != assuranceBundleHash) {
+            revert ModelAssuranceBundleHashAlreadyBound(modelId);
+        }
+
+        record.promoted = true;
+        _activeVersionByNameHash[keccak256(bytes(modelName))] = modelVersion;
+        bytes32 previous = activeModelId;
+        activeModelId = modelId;
+        emit ActiveModelUpdated(previous, modelId, _models[modelId]);
+        emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
     }
 
     /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap (antes do `gateAdapter`) sem promovê-la.
@@ -735,6 +797,9 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         if (requirePinBeforePromote && !record.pinned) {
             revert ModelVersionNotPinned(modelName, modelVersion);
         }
+        if (requireAssuranceBundleBeforePromote && _modelAssuranceBundleHashes[modelId] == bytes32(0)) {
+            revert InvalidAssuranceBundleHash();
+        }
 
         record.promoted = true;
         _activeVersionByNameHash[nameHash] = modelVersion;
@@ -742,6 +807,12 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         activeModelId = modelId;
         emit ActiveModelUpdated(previous, modelId, _models[modelId]);
         emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
+    }
+
+    function _bindModelAssuranceBundleHash(bytes32 modelId, bytes32 weightsHash, bytes32 assuranceBundleHash) private {
+        _modelAssuranceBundleHashes[modelId] = assuranceBundleHash;
+        _assuranceBundleByModelAndWeights[keccak256(abi.encode(modelId, weightsHash))] = assuranceBundleHash;
+        emit ModelAssuranceBundleHashBound(modelId, weightsHash, assuranceBundleHash);
     }
 
     function _registerAppendOnly(bytes32 modelId, address model, bytes32 proofSchemeId, bool activate) private {
