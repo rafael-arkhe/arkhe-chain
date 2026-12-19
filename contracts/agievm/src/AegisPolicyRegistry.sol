@@ -24,6 +24,7 @@ contract AegisPolicyRegistry {
     error SkillAlreadyRevoked();
     error EmergencyRevokeAlreadyPending();
     error EmergencyRevokeNotPending();
+    error StalePolicyEpoch(uint64 provided, uint64 current);
 
     /// @notice Janela de timelock de 48 horas (172800 segundos) para revogação emergencial por relayer.
     uint64 public constant EMERGENCY_REVOKE_TIMELOCK = 48 hours;
@@ -130,6 +131,7 @@ contract AegisPolicyRegistry {
     );
 
     event PolicyRevoked(bytes32 indexed policyId, uint256 indexed version, bytes32 reasonCode, address indexed revoker);
+    event PolicyEpochAdvanced(bytes32 indexed policyId, uint64 newEpoch, uint256 sourceChainId);
 
     event ClaimRegistered(
         bytes32 indexed claimId,
@@ -149,6 +151,11 @@ contract AegisPolicyRegistry {
     mapping(address => bool) public authorizedIssuers;
     address public governance;
     address public relayer;
+
+    /// @notice Contador monotônico global de época de política sincronizado a cada transição de regra.
+    uint64 public policyEpoch;
+    /// @notice Última época monotônica registrada por identificador de política.
+    mapping(bytes32 => uint64) public policyEpochById;
 
     mapping(bytes32 => uint256) public latestVersion;
     mapping(bytes32 => mapping(uint256 => PolicyRecord)) private _policies;
@@ -446,6 +453,29 @@ contract AegisPolicyRegistry {
     /// @notice Avalia se uma versão específica de política existe, não foi revogada e não expirou.
     function isPolicyVersionActive(bytes32 policyId, uint256 version)
         external
+        view
+        returns (bool active, bytes32 reasonCode)
+    {
+        return _isPolicyVersionActive(policyId, version);
+    }
+
+    /// @notice Valida em modo fail-closed uma ação cross-chain vinculada à época monotônica de política.
+    /// @dev Reverte com `StalePolicyEpoch(provided, current)` quando `expectedPolicyEpoch` diverge de `policyEpoch`.
+    function verifyCrossChainPolicyAction(bytes32 policyId, uint256 version, uint64 expectedPolicyEpoch)
+        external
+        view
+        returns (bool active, bytes32 reasonCode)
+    {
+        uint64 currentEpoch = policyEpoch;
+        if (expectedPolicyEpoch != currentEpoch) {
+            revert StalePolicyEpoch(expectedPolicyEpoch, currentEpoch);
+        }
+        return _isPolicyVersionActive(policyId, version);
+    }
+
+    /// @dev Avalia internamente a vigência de uma versão específica de política.
+    function _isPolicyVersionActive(bytes32 policyId, uint256 version)
+        internal
         view
         returns (bool active, bytes32 reasonCode)
     {
