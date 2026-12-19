@@ -17,6 +17,7 @@ use arkhe_core::Digest32;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const DOMAIN_BINDING: &[u8] = b"AKG:IDBIND:v1\0";
 pub const DOMAIN_BINDING_SIG: &[u8] = b"AKG:IDBIND-SIG:v1\0";
@@ -487,19 +488,52 @@ pub fn resolve_transitive_validity(
 fn resolve_transitive_validity_with_key(
     target: Digest32,
     target_arkhe_key: Option<&[u8; 32]>,
-    _envelopes: &[EvidenceEnvelope],
+    envelopes: &[EvidenceEnvelope],
     revocations: &[BindingRevocation],
     roster: &GovernanceRoster,
     at: i64,
 ) -> TransitiveRevocationStatus {
-    if let Some(rev) =
-        earliest_effective_revocation(target, target_arkhe_key, revocations, roster, at)
-    {
-        return TransitiveRevocationStatus::DirectlyRevoked {
-            revoked_at: rev.revoked_at,
-            revocation_digest: rev.core_digest(),
-        };
+    let mut index: BTreeMap<Digest32, &EvidenceEnvelope> = BTreeMap::new();
+    for envelope in envelopes {
+        index.entry(envelope.record_hash).or_insert(envelope);
     }
+
+    let mut visited: BTreeSet<Digest32> = BTreeSet::new();
+    let mut queue: VecDeque<(Digest32, usize)> = VecDeque::new();
+    visited.insert(target);
+    queue.push_back((target, 0));
+
+    while let Some((current, depth)) = queue.pop_front() {
+        let arkhe_key = if depth == 0 { target_arkhe_key } else { None };
+        if let Some(rev) =
+            earliest_effective_revocation(current, arkhe_key, revocations, roster, at)
+        {
+            return if depth == 0 {
+                TransitiveRevocationStatus::DirectlyRevoked {
+                    revoked_at: rev.revoked_at,
+                    revocation_digest: rev.core_digest(),
+                }
+            } else {
+                TransitiveRevocationStatus::TransitivelyRevoked {
+                    revoked_ancestor: current,
+                    depth,
+                    revoked_at: rev.revoked_at,
+                    revocation_digest: rev.core_digest(),
+                }
+            };
+        }
+
+        if let Some(envelope) = index.get(&current) {
+            let mut parents = envelope.causal_parents.clone();
+            parents.sort();
+            for parent in parents {
+                if visited.insert(parent) {
+                    queue.push_back((parent, depth + 1));
+                }
+            }
+        }
+    }
+
     TransitiveRevocationStatus::Valid
 }
 
