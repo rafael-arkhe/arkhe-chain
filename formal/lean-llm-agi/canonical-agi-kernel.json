@@ -1,7 +1,7 @@
 {
   "schema_version": "arkhe-canonical-agi-kernel-pin-v2",
   "canonical_repo": "rafael-arkhe/arkhe",
-  "canonical_rev": "3735df9b862f0f98cd21b236bdc3fcd7781eeb07",
+  "canonical_rev": "87a797ab8e59ee154ad3166c1c81bb6ead721e76",
   "canonical_subdir": "lean-llm-agi",
   "canonical_bridge_crate": "safe-core-monorepo/crates/arkhe-agi-lean-bridge",
   "abi_version": 2,
