@@ -3,7 +3,31 @@ import { createHash, createHmac } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
+export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const PIPELINE_ROLES = Object.freeze({
+  CANDIDATE_GENERATOR: 'candidate_generator',
+  INDEPENDENT_EVALUATOR: 'independent_evaluator',
+  PROMOTION_GOVERNOR: 'promotion_governor',
+  OPERATIONAL_EXECUTOR: 'operational_executor',
+});
+export const CANDIDATE_STAGES = Object.freeze({
+  DRAFT: 'DRAFT',
+  ISOLATED_EVAL: 'ISOLATED_EVAL',
+  EVALUATED: 'EVALUATED',
+  PROMOTED_TECHNICAL_SCOPE: 'PROMOTED_TECHNICAL_SCOPE',
+  ROLLED_BACK: 'ROLLED_BACK',
+  BLOCKED: 'BLOCKED',
+});
+export const f3CycleBudgetPolicy = Object.freeze({
+  maxIterations: 5,
+  maxSteps: 64,
+  maxWallTimeSecs: 240,
+  maxTokens: 32768,
+  maxCostUsd: 5.0,
+  requirePrePromotionCheckpoint: true,
+  requireVerifiableRollback: true,
+});
 export const EVAL_SPLITS = Object.freeze({
   DEV: 'dev',
   HELD_OUT: 'held_out',
