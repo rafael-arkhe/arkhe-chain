@@ -2271,6 +2271,7 @@ async fn federated_work(
                 | FederationError::InvalidConfig(_) => StatusCode::BAD_REQUEST,
                 FederationError::FormalVerdictRejected { .. }
                 | FederationError::ContainmentRejected(_)
+                | FederationError::AcalEpistemicViolation { .. }
                 | FederationError::EmergentInvariantViolated { .. } => StatusCode::FORBIDDEN,
                 FederationError::NetworkQuarantined { .. }
                 | FederationError::QuorumNotMet { .. }
