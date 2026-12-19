@@ -4,7 +4,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..teleology.constraint_engine import VerificationOutcome
@@ -496,8 +496,7 @@ class MetacognitiveGate:
 
         approved_token: ProvisionalPermissionToken | None = None
         if signal.provisional_token is not None:
-            token = signal.provisional_token
-            token.epoch_id = self.active_epoch_id
+            token = replace(signal.provisional_token, epoch_id=self.active_epoch_id)
             if ditl_approval_hash is not None:
                 target_token = self._resolve_pending_provisional_token(
                     ditl_approval_hash,
@@ -505,7 +504,7 @@ class MetacognitiveGate:
                     fallback_token=token,
                 )
                 try:
-                    target_token.approve_ditl(
+                    target_token = target_token.approve_ditl(
                         ditl_approval_hash,
                         key_registry=self.authority_key_registry,
                         expected_epoch_id=self.active_epoch_id,
@@ -533,7 +532,10 @@ class MetacognitiveGate:
                         True,
                         None,
                     )
-                if not target_token.is_actuation_allowed():
+                if not target_token.is_actuation_allowed(
+                    self.authority_key_registry,
+                    expected_epoch_id=self.active_epoch_id,
+                ):
                     stage_now = self._escalate_stage_for_rejection(
                         GraduatedStage.SANDBOX_HOLD,
                         reason="epistemic_hold_not_allowed",
@@ -692,7 +694,7 @@ class MetacognitiveGate:
                     fallback_token=token,
                 )
                 try:
-                    target_token.approve_ditl(
+                    target_token = target_token.approve_ditl(
                         ditl_approval_hash,
                         key_registry=self.authority_key_registry,
                         expected_epoch_id=self.active_epoch_id,
@@ -721,7 +723,11 @@ class MetacognitiveGate:
                         True,
                         None,
                     )
-                if target_token.is_actuation_allowed(now_unix_secs=now):
+                if target_token.is_actuation_allowed(
+                    self.authority_key_registry,
+                    now_unix_secs=now,
+                    expected_epoch_id=self.active_epoch_id,
+                ):
                     if commit_stage:
                         self._pending_provisional_tokens.pop(target_token.token_id, None)
                     approved_token = target_token
