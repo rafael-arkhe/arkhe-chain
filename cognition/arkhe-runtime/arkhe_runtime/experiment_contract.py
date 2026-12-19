@@ -932,8 +932,13 @@ def verify_pretraining_shards_on_disk(
     chunk_size_bytes: int = 65_536,
 ) -> ShardVerificationReport:
     """Verifica fail-closed shards de pré-treino em disco (SHA-256, MinHash/LSH e contaminação F2/F6)."""
-    raise NotImplementedError(
-        "Implementação do verificador offline de shards em pretraining_shard_verifier.py pendente."
+    from arkhe_runtime.pretraining_shard_verifier import verify_pretraining_shards_on_disk_impl
+
+    return verify_pretraining_shards_on_disk_impl(
+        contract,
+        shard_paths,
+        benchmark_suite_paths=benchmark_suite_paths,
+        chunk_size_bytes=chunk_size_bytes,
     )
 
 
