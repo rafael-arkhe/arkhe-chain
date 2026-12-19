@@ -4,10 +4,13 @@ pub mod keystore;
 pub mod replay_store;
 pub mod service;
 
+pub use arkhe_governance_journal::SlhDsaContingencyEntry;
 pub use http::{build_router, ErrorResponse, HealthResponse, HttpGatewayState};
 pub use journal_actor::{
-    JournalActorError, RecordGatewayEventRequest, ReplayJournalActor, ReplayJournalCommand,
-    ReplayJournalHandle, DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT, DEFAULT_JOURNAL_CHANNEL_CAPACITY,
+    JournalActorError, RecordGatewayEventRequest, RecordSlhDsaEmergencyRotationRequest,
+    ReplayJournalActor, ReplayJournalCommand, ReplayJournalHandle,
+    VerifyAndRecordSlhDsaContingencyRequest, DEFAULT_JOURNAL_BACKPRESSURE_TIMEOUT,
+    DEFAULT_JOURNAL_CHANNEL_CAPACITY,
 };
 pub use keystore::{
     read_custodied_key_file, GatewayKeyProvider, IsolatedGatewayKeystore, KeyCustodyError,

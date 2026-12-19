@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
+import {IProofSchemeVerifier} from "@agievm/IProofSchemeVerifier.sol";
 import {ArkheZkVerifier} from "../ArkheZkVerifier.sol";
 import {Governance} from "../Governance.sol";
 import {ZkTestHelper} from "./ZkTestHelper.sol";
@@ -188,9 +189,15 @@ contract GovernanceTest is ZkTestHelper {
         require(target.value() == 777, "timelocked action must execute");
     }
 
-    function _configureSlhDsaFallbackViaGovernance(bytes32 quorumRoot, bytes32 slhDsaVKey, bool enableStark) internal {
-        bytes memory cfgCallData =
-            abi.encodeCall(Governance.configureSlhDsaEmergencyFallback, (quorumRoot, slhDsaVKey, enableStark));
+    function _configureSlhDsaFallbackViaGovernance(
+        IProofSchemeVerifier slhVerifier,
+        bytes32 quorumRoot,
+        bytes32 slhDsaVKey,
+        bool enableStark
+    ) internal {
+        bytes memory cfgCallData = abi.encodeCall(
+            Governance.configureSlhDsaEmergencyFallback, (slhVerifier, quorumRoot, slhDsaVKey, enableStark)
+        );
         bytes32 cfgId = governance.createActionProposal(
             keccak256("configure-slh-dsa-emergency-fallback"),
             "Configure SLH-DSA emergency fallback (I-WG-06)",
@@ -257,7 +264,7 @@ contract GovernanceTest is ZkTestHelper {
         governance.ratifyEmergencySlhDsaRotation(proposalId, pv, proof);
 
         // Ativa o fallback constitucional via proposta com timelock.
-        _configureSlhDsaFallbackViaGovernance(slhDsaQuorumRoot, slhDsaVKey, true);
+        _configureSlhDsaFallbackViaGovernance(IProofSchemeVerifier(address(0)), slhDsaQuorumRoot, slhDsaVKey, true);
 
         // Rejeita prova forjada ou quorumRoot divergente.
         bytes memory forgedProof = _makeGroth16Proof(_vkey("wrong-slh-vkey"), pv);
