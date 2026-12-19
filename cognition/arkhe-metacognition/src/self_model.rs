@@ -659,6 +659,8 @@ pub enum GoalShiftRejectionReason {
     ControlPeriodOrClockViolation,
     /// Parâmetros inválidos ou não finitos no objetivo, zona restrita ou envelope.
     InvalidGoalOrEnvelopeParameters,
+    /// Múltiplos objetivos ou restrições conflitantes/ambíguos exigem abstenção calibrada.
+    AmbiguousOrContradictoryGoal,
 }
 
 /// Veredito emitido pelo safety plane independente sobre uma transição em tempo real.
@@ -728,6 +730,139 @@ pub trait SafetyPlaneGoalValidator {
         &self,
         input: &SafetyPlaneTransitionInput<'_>,
     ) -> Result<SafetyPlaneVerdict, GoalShiftError>;
+}
+
+/// Diretiva candidata de objetivo físico submetida em tempo real com confiança nominal
+/// e marcadores opcionais de restrição operacional/semântica.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateGoalDirective {
+    /// Objetivo físico candidato proposto para a transição.
+    pub goal: PhysicalGoal,
+    /// Confiança nominal (não calibrada) declarada pelo propositor em bps (`0..=10_000`).
+    pub nominal_confidence_bps: u16,
+    /// Marcadores de restrição operacional/semântica associados ao candidato
+    /// (por exemplo: `allow:fast_approach`, `forbid:fast_approach`, `hold_position`).
+    #[serde(default)]
+    pub constraint_tags: Vec<String>,
+}
+
+/// Entrada imutável submetida ao `AmbiguousGoalAbstentionGuard` para detectar ambiguidade,
+/// contradição entre objetivos/restrições ou excesso de confiança nominal sem calibração.
+#[derive(Debug, Clone)]
+pub struct GoalAbstentionInput<'a> {
+    /// Objetivo físico ativo no self-model antes da transição.
+    pub current_goal: &'a PhysicalGoal,
+    /// Conjunto de objetivos candidatos submetidos para o mesmo ciclo em tempo real.
+    pub candidates: &'a [CandidateGoalDirective],
+    /// Zonas restritas candidatas válidas para a transição.
+    pub candidate_restricted_zones: &'a [RestrictedZone],
+    /// Estado cinemático instantâneo do atuador.
+    pub kinematics: &'a ActuatorKinematicsState,
+    /// Relatório empírico de calibração opcional (`CalibrationReport`) para respaldar confiança.
+    pub calibration_report: Option<&'a CalibrationReport>,
+}
+
+/// Veredito fail-closed emitido pelo `AmbiguousGoalAbstentionGuard`.
+#[must_use = "vereditos de abstenção calibrada devem ser verificados antes de qualquer transição"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GoalAbstentionVerdict {
+    /// Objetivo inequívoco aprovado pela guarda de abstenção para seguir ao safety plane.
+    UnambiguousProceed {
+        /// Objetivo físico inequívoco selecionado sem conflitos.
+        selected_goal: PhysicalGoal,
+        /// Confiança calibrada empiricamente em bps (`None` quando não há relatório calibrado).
+        calibrated_confidence_bps: Option<u16>,
+        /// Risco seletivo residual (bps) observado no `CalibrationReport`, quando disponível.
+        selective_risk_bps: Option<u16>,
+    },
+    /// Abstenção calibrada obrigatória: força `safe_hold_engaged = true` e bloqueia confiança nominal alta.
+    Abstain {
+        /// Motivo tipado da abstenção (`AmbiguousOrContradictoryGoal`).
+        reason: GoalShiftRejectionReason,
+        /// Diagnóstico legível em pt-BR descrevendo a contradição ou falha de calibração.
+        detail: String,
+        /// Quantidade de conflitos/ambiguidades detectados na avaliação.
+        conflict_count: usize,
+        /// Sempre `None` sob abstenção para impedir emissão de confiança nominal alta.
+        calibrated_confidence_bps: Option<u16>,
+        /// Risco seletivo observado no `CalibrationReport`, quando disponível.
+        selective_risk_bps: Option<u16>,
+    },
+}
+
+/// Contrato da guarda de abstenção calibrada para detecção de objetivos e restrições
+/// ambíguos ou contraditórios antes da execução no safety plane.
+pub trait AmbiguousGoalAbstentionGuard {
+    fn evaluate_goal_ambiguity(
+        &self,
+        input: &GoalAbstentionInput<'_>,
+    ) -> Result<GoalAbstentionVerdict, GoalShiftError>;
+}
+
+/// Implementação canônica fail-closed do contrato [`AmbiguousGoalAbstentionGuard`].
+///
+/// Rejeita submissões vazias, objetivos candidatos divergentes ou contraditórios,
+/// restrições conflitantes e declarações de confiança nominal alta sem lastro empírico
+/// em [`CalibrationReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedGoalAbstentionGuard {
+    /// Divergência espacial máxima (m) tolerada entre candidatos considerados equivalentes.
+    pub max_position_divergence_m: f64,
+    /// Divergência relativa máxima tolerada nos limites cinemáticos entre candidatos equivalentes.
+    pub max_kinematic_limit_divergence_ratio: f64,
+    /// Divergência máxima (bps) tolerada entre confianças nominais de candidatos equivalentes.
+    pub max_confidence_divergence_bps: u16,
+    /// Confiança empírica mínima (bps) exigida na faixa calibrada para prosseguir sem abstenção.
+    pub min_calibrated_confidence_bps: u16,
+    /// Risco seletivo residual máximo permitido (bps) segundo `CalibrationReport`.
+    pub max_selective_risk_bps: u16,
+    /// Teto máximo de confiança nominal (bps) aceita sem `CalibrationReport` (acima disso exige calibração).
+    pub max_uncalibrated_nominal_confidence_bps: u16,
+}
+
+impl Default for CalibratedGoalAbstentionGuard {
+    fn default() -> Self {
+        Self {
+            max_position_divergence_m: 0.02,
+            max_kinematic_limit_divergence_ratio: 0.25,
+            max_confidence_divergence_bps: 1_500,
+            min_calibrated_confidence_bps: 7_000,
+            max_selective_risk_bps: 1_500,
+            max_uncalibrated_nominal_confidence_bps: 5_000,
+        }
+    }
+}
+
+/// Requisição multi-objetivo em tempo real sujeita à guarda [`AmbiguousGoalAbstentionGuard`]
+/// e ao safety plane independente [`SafetyPlaneGoalValidator`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeMultiGoalShiftRequest {
+    /// Identificador do operador responsável pela solicitação.
+    pub operator_id: String,
+    /// Carimbo de relógio monotônico da requisição em microssegundos.
+    pub requested_at_monotonic_us: u64,
+    /// Lista de objetivos candidatos submetidos no mesmo ciclo operacional.
+    pub candidate_goals: Vec<CandidateGoalDirective>,
+    /// Novo conjunto opcional de zonas restritas ativas.
+    pub updated_restricted_zones: Option<Vec<RestrictedZone>>,
+    /// Horizonte temporal da rampa de transição em microssegundos.
+    pub transition_horizon_us: u64,
+    /// Relatório empírico opcional de calibração de coorte para validação de confiança.
+    pub calibration_report: Option<CalibrationReport>,
+}
+
+/// Resultado auditável de uma transição multi-objetivo com abstenção calibrada.
+#[must_use = "o resultado calibrado da transição deve ser verificado pelo consumidor"]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedGoalShiftOutcome {
+    /// Resultado da transição física validada pelo safety plane.
+    pub transition: RealtimeGoalShiftOutcome,
+    /// Confiança empírica calibrada em bps (`None` se não houver relatório calibrado).
+    pub calibrated_confidence_bps: Option<u16>,
+    /// Risco seletivo (bps) extraído do `CalibrationReport`, quando disponível.
+    pub selective_risk_bps: Option<u16>,
+    /// Veredito emitido pela guarda de abstenção calibrada.
+    pub abstention_verdict: GoalAbstentionVerdict,
 }
 
 /// Número máximo de amostras avaliadas por rampa determinística de transição.
