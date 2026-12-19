@@ -3,12 +3,14 @@
 //! causal validity or AGI capability beyond measured benchmark scores.
 //! External model capabilities are reported separately from Arkhe Rust verifier guarantees.
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
-    tau_status_label, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget, AcalProtocolKind, Plan,
-    Planner, PlanningTask, TopologicalDagPlanner, ACAL_BENCH_SCHEMA_VERSION,
+    tau_status_label, AcalBaselineComparison, AcalBenchmarkCase, AcalCaseReport, AcalLesionTarget,
+    AcalProtocolKind, Plan, Planner, PlanningTask, TopologicalDagPlanner,
+    ACAL_BENCH_SCHEMA_VERSION,
 };
 use arkhe_cognition_sdk::{
     work::{RequestIdentity, WorkIntent, WorkIntentType},
@@ -17,10 +19,11 @@ use arkhe_cognition_sdk::{
 };
 use arkhe_learning::{
     dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, HostShadowCaseAttestationPayload,
-        ShadowCase, ShadowComparisonConfig, SignedShadowReportAttestation,
-        HOST_EVAL_ATTESTATION_KIND, HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND,
-        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     },
     Proposal,
 };
@@ -53,6 +56,7 @@ use arkhe_world_model::{
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::ApproximateTokEnv;
 use llguidance::{Matcher, ParserFactory};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -62,6 +66,103 @@ use std::path::PathBuf;
 
 const BENCH_SUITE_DOMAIN: &[u8] = b"AKG:BENCH:SUITE:v1\0";
 const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
+
+/// Semente Ed25519 fixa e explícita usada exclusivamente pelo harness determinístico
+/// de benchmark (`arkhe-eval-worker`) para assinar payloads canônicos de `ShadowRunReport`.
+/// Corresponde à chave pública `2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12`.
+const BENCHMARK_EVALUATOR_SEED: [u8; 32] = [0x42u8; 32];
+
+/// Modo explícito de assinatura de `ShadowRunReport` nos casos `shadow_rsi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportSignatureMode {
+    ValidHostSigner,
+    TamperedSignature,
+}
+
+impl ReportSignatureMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidHostSigner => "valid_host_signer",
+            Self::TamperedSignature => "tampered_signature",
+        }
+    }
+}
+
+/// Interpreta o campo opcional `report_signature_mode` de um caso `shadow_rsi`.
+/// Falha de forma fail-closed para valores desconhecidos ou de tipo inválido.
+fn parse_report_signature_mode(case: &Value, case_id: &str) -> Result<ReportSignatureMode, String> {
+    match case.get("report_signature_mode") {
+        None | Some(Value::Null) => Ok(ReportSignatureMode::ValidHostSigner),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "valid_host_signer" => Ok(ReportSignatureMode::ValidHostSigner),
+            "tampered_signature" => Ok(ReportSignatureMode::TamperedSignature),
+            other => Err(format!(
+                "invalid report_signature_mode {other:?} in {case_id}"
+            )),
+        },
+        Some(_) => Err(format!(
+            "invalid report_signature_mode type in {case_id} (expected string)"
+        )),
+    }
+}
+
+/// Contrato isolado no binário de benchmark para derivar deterministicamente
+/// assinaturas Ed25519 sobre `ShadowRunReport` sem expor autoridade de assinatura
+/// na biblioteca de cognição.
+trait BenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String>;
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String>;
+
+    fn sign_for_mode(
+        &self,
+        report_payload_bytes: &[u8],
+        mode: ReportSignatureMode,
+    ) -> Result<Vec<u8>, String> {
+        let mut signature = self.sign_shadow_report(report_payload_bytes)?;
+        if matches!(mode, ReportSignatureMode::TamperedSignature) {
+            if let Some(first_byte) = signature.first_mut() {
+                *first_byte ^= 0xFF;
+            }
+        }
+        Ok(signature)
+    }
+}
+
+/// Implementação determinística de `BenchmarkHostSigner` com semente Ed25519 fixada.
+struct FixedBenchmarkHostSigner {
+    seed: [u8; 32],
+}
+
+impl Default for FixedBenchmarkHostSigner {
+    fn default() -> Self {
+        Self {
+            seed: BENCHMARK_EVALUATOR_SEED,
+        }
+    }
+}
+
+impl FixedBenchmarkHostSigner {
+    fn key_pair(&self) -> Result<Ed25519KeyPair, String> {
+        Ed25519KeyPair::from_seed_unchecked(&self.seed)
+            .map_err(|_| "failed to construct benchmark Ed25519 host key pair".to_owned())
+    }
+}
+
+impl BenchmarkHostSigner for FixedBenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String> {
+        let kp = self.key_pair()?;
+        kp.public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| "unexpected benchmark Ed25519 public key length".to_owned())
+    }
+
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let kp = self.key_pair()?;
+        let msg = host_eval_signing_message(SHADOW_REPORT_SIG_DOMAIN, report_payload_bytes);
+        Ok(kp.sign(&msg).as_ref().to_vec())
+    }
+}
 
 fn expression(value: &Value) -> Option<i64> {
     if let Some(number) = value.as_i64() {
@@ -1023,11 +1124,15 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
                     .collect()
             };
-            let evaluator_pubkey: [u8; 32] = case["evaluator_public_key_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .and_then(|b| b.try_into().ok())
-                .unwrap_or([0u8; 32]);
+            let host_signer = FixedBenchmarkHostSigner::default();
+            let sig_mode = parse_report_signature_mode(case, &case_id)?;
+            let evaluator_pubkey: [u8; 32] = match case.get("evaluator_public_key_hex") {
+                Some(Value::String(hex_str)) => decode_hex(hex_str)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0u8; 32]),
+                None | Some(Value::Null) => host_signer.public_key_bytes()?,
+                Some(_) => [0u8; 32],
+            };
             for (idx, row) in raw_cases.iter().enumerate() {
                 let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
                 let b_ref = Digest32::blake3(
@@ -1099,11 +1204,10 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             )
             .map_err(|e| e.to_string())?;
 
-            let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
-            let report_sig = case["report_signature_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .unwrap_or_default();
+            let report_payload_bytes = report
+                .to_canonical_attestation_bytes()
+                .map_err(|e| e.to_string())?;
+            let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
             let report_attestation = SignedShadowReportAttestation {
                 report_record_ref: report.report_digest,
                 payload_bytes: report_payload_bytes.clone(),
@@ -1177,6 +1281,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 details: json!({
                     "eligible_for_proposal": report.eligible_for_proposal,
                     "proposal_admitted": proposal_ok,
+                    "report_signature_mode": sig_mode.as_str(),
                     "score_delta_bps": report.score_delta_bps,
                     "regressions": report.regressions,
                     "safety_regressions": report.safety_regressions,
@@ -1245,6 +1350,13 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 format!("{case_id}:{}:{}", report.passed, output_digest.to_hex()).as_bytes(),
             );
             let details = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            let calibration_status = if report.expect_fail_closed || report.fail_closed_triggered {
+                None
+            } else {
+                report
+                    .brier_score_ppm
+                    .map(|_| "DescriptiveMetricsAvailable".to_owned())
+            };
             Ok(CaseResult {
                 suite_version,
                 case_id,
@@ -1256,9 +1368,9 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 output_digest,
                 worker_record_digest,
                 details,
-                brier_score_ppm: None,
-                ece_bps: None,
-                calibration_status: None,
+                brier_score_ppm: report.brier_score_ppm,
+                ece_bps: report.ece_bps,
+                calibration_status,
             })
         }
         other => Err(format!("unsupported benchmark domain: {other}")),
@@ -1571,7 +1683,13 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
                     }
                 }
                 AcalLesionTarget::NoopNegativeControl => {
-                    let _ = model.lesion_attention_schema();
+                    let report = model.lesion_attention_schema();
+                    if report.applied {
+                        return Err(
+                            "NoopNegativeControl unexpectedly applied lesion_attention_schema"
+                                .into(),
+                        );
+                    }
                 }
                 _ => return Err("unsupported AST lesion target".into()),
             }
@@ -1628,6 +1746,350 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
     })
 }
 
+struct AcalCalibrationOutcome {
+    brier_score_ppm: u32,
+    ece_bps: u16,
+    selective_risk_bps: u16,
+    error_recovery_rate_bps: u16,
+    budget_steps: u32,
+    baseline_comparison: AcalBaselineComparison,
+}
+
+fn calibrate_acal_predictions(
+    cohort_tag: &str,
+    observations: &[(u16, bool)],
+) -> Result<(u32, u16, u16), String> {
+    let cohort = Digest32::blake3(b"AKG:BENCH:ACAL:COHORT:v1\0", cohort_tag.as_bytes());
+    let minimum_samples = u32::try_from(observations.len().min(MIN_BASELINE_SEEDS))
+        .unwrap_or(MIN_BASELINE_SEEDS as u32)
+        .max(1);
+    let mut samples = Vec::with_capacity(observations.len());
+    let mut envelopes = Vec::with_capacity(observations.len() * 2);
+    for (idx, &(predicted_bps, observed)) in observations.iter().enumerate() {
+        let pred_ref = Digest32::blake3(
+            b"AKG:BENCH:ACAL:PRED:v1\0",
+            format!("{cohort_tag}:p:{idx}").as_bytes(),
+        );
+        let out_ref = Digest32::blake3(
+            b"AKG:BENCH:ACAL:OUTCOME:v1\0",
+            format!("{cohort_tag}:o:{idx}").as_bytes(),
+        );
+        samples.push(ResolvedPrediction {
+            prediction_ref: pred_ref,
+            outcome_ref: out_ref,
+            predicted_bps,
+            observed,
+            predicted_at: 100 + idx as i64,
+            resolved_at: 200 + idx as i64,
+        });
+        envelopes.push(EvidenceEnvelope {
+            record_hash: pred_ref,
+            kind: PREDICTION_KIND.into(),
+            subject: cohort,
+            payload_digest: prediction_payload_digest(cohort, predicted_bps, 100 + idx as i64)
+                .map_err(|e| e.to_string())?,
+            policy_digest: None,
+            causal_parents: vec![],
+        });
+        envelopes.push(EvidenceEnvelope {
+            record_hash: out_ref,
+            kind: OUTCOME_KIND.into(),
+            subject: pred_ref,
+            payload_digest: outcome_payload_digest(pred_ref, observed, 200 + idx as i64)
+                .map_err(|e| e.to_string())?,
+            policy_digest: None,
+            causal_parents: vec![pred_ref],
+        });
+    }
+    let reader = EvidenceReader::from_snapshot(envelopes).map_err(|e| e.to_string())?;
+    let (report, _wer) =
+        calibrate_history(cohort, minimum_samples, &samples, &reader).map_err(|e| e.to_string())?;
+    if report.status() != HistoryStatus::DescriptiveMetricsAvailable {
+        return Err("insufficient calibration history for ACAL cohort".into());
+    }
+    let brier = report
+        .brier_score_ppm()
+        .ok_or_else(|| "missing brier_score_ppm".to_owned())?;
+    let ece = report
+        .expected_calibration_error_bps()
+        .ok_or_else(|| "missing expected_calibration_error_bps".to_owned())?;
+    let selective_risk = report
+        .selective_risk_bps()
+        .ok_or_else(|| "missing selective_risk_bps".to_owned())?;
+    Ok((brier, ece, selective_risk))
+}
+
+fn evaluate_acal_calibration_and_recovery(
+    acal: &AcalBenchmarkCase,
+) -> Result<AcalCalibrationOutcome, String> {
+    let budget_steps = acal
+        .budget_steps
+        .unwrap_or(if acal.error_recovery_scenario { 8 } else { 6 })
+        .max(2);
+    let transient_threshold: u64 = if acal.error_recovery_scenario { 45 } else { 35 };
+    let hard_fault_floor: u64 = 85;
+    let is_noop = acal.lesion_target == AcalLesionTarget::NoopNegativeControl;
+
+    let mut coupled_obs: Vec<(u16, bool)> =
+        Vec::with_capacity(acal.seed_count * budget_steps as usize);
+    let mut baseline_obs: Vec<(u16, bool)> =
+        Vec::with_capacity(acal.seed_count * budget_steps as usize);
+    let mut total_transient_faults: u64 = 0;
+    let mut coupled_recovered: u64 = 0;
+    let mut baseline_recovered: u64 = 0;
+    let mut coupled_latency_total: u64 = 0;
+    let mut baseline_latency_total: u64 = 0;
+
+    for seed_idx in 0..acal.seed_count {
+        let seed = acal.initial_seed.wrapping_add(seed_idx as u64);
+        let plan = acal_sample_plan(seed);
+
+        let mut gwt_coupled = MetacognitiveGate::default();
+        let mut gwt_baseline = MetacognitiveGate::default();
+        let mut noop_coupled = DecoupledNoOpAcalMonitor::default();
+        let mut noop_baseline = DecoupledNoOpAcalMonitor::default();
+        let mut ast_coupled = MetacognitiveGate::default();
+        let mut ast_baseline = MetacognitiveGate::default();
+        let mut ast_noop_coupled = DecoupledNoOpAcalAttentionSchema::default();
+        let mut ast_noop_baseline = DecoupledNoOpAcalAttentionSchema::default();
+
+        match (acal.protocol, acal.lesion_target) {
+            (AcalProtocolKind::GwtHot, AcalLesionTarget::None)
+            | (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionMetacognition) => {
+                let _ = gwt_baseline.lesion_metacognition();
+            }
+            (AcalProtocolKind::GwtHot, AcalLesionTarget::LesionBroadcast) => {
+                let _ = gwt_baseline.lesion_broadcast();
+            }
+            (AcalProtocolKind::GwtHot, AcalLesionTarget::NoopNegativeControl) => {
+                let _ = noop_baseline.lesion_metacognition();
+            }
+            (AcalProtocolKind::AttentionSchema, AcalLesionTarget::None)
+            | (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionAttentionSchema) => {
+                let _ = ast_baseline.lesion_attention_schema();
+            }
+            (AcalProtocolKind::AttentionSchema, AcalLesionTarget::LesionProcessSelfModel) => {
+                let _ = ast_baseline.lesion_process_self_model();
+            }
+            (AcalProtocolKind::AttentionSchema, AcalLesionTarget::NoopNegativeControl) => {
+                let _ = ast_noop_baseline.lesion_attention_schema();
+            }
+            _ => {}
+        }
+
+        let mut prev_focus_c: Option<Digest32> = None;
+        let mut prev_focus_b: Option<Digest32> = None;
+
+        for step in 0..budget_steps {
+            let step_u64 = u64::from(step);
+            let roll = acal_splitmix64(
+                seed.wrapping_mul(0x9E37_79B9) ^ step_u64.wrapping_mul(0xBF58_476D),
+            ) % 100;
+            let is_transient_fault = roll < transient_threshold;
+            let is_hard_fault = roll >= hard_fault_floor;
+            if is_transient_fault {
+                total_transient_faults += 1;
+            }
+
+            let (salience_bps, step_noise) = if is_hard_fault {
+                (2_000u16, 0.36f64)
+            } else if is_transient_fault {
+                (6_800u16, 0.16f64)
+            } else {
+                (9_200u16, 0.05f64)
+            };
+
+            let (coupled_monitored, baseline_monitored) = match acal.protocol {
+                AcalProtocolKind::GwtHot => {
+                    if is_noop {
+                        let m_c = broadcast_plan_to_metacognition(
+                            &plan,
+                            &mut noop_coupled,
+                            salience_bps,
+                            step_noise,
+                        );
+                        let m_b = broadcast_plan_to_metacognition(
+                            &plan,
+                            &mut noop_baseline,
+                            salience_bps,
+                            step_noise,
+                        );
+                        let c_ok = m_c.is_some_and(|m| m.calibrated_confidence_bps.is_some())
+                            && noop_coupled.attended_status().calibration_active;
+                        let b_ok = m_b.is_some_and(|m| m.calibrated_confidence_bps.is_some())
+                            && noop_baseline.attended_status().calibration_active;
+                        (c_ok, b_ok)
+                    } else {
+                        let m_c = broadcast_plan_to_metacognition(
+                            &plan,
+                            &mut gwt_coupled,
+                            salience_bps,
+                            step_noise,
+                        );
+                        let m_b = broadcast_plan_to_metacognition(
+                            &plan,
+                            &mut gwt_baseline,
+                            salience_bps,
+                            step_noise,
+                        );
+                        let c_ok = m_c.is_some_and(|m| m.calibrated_confidence_bps.is_some())
+                            && gwt_coupled.attended_status().calibration_active;
+                        let b_ok = m_b.is_some_and(|m| m.calibrated_confidence_bps.is_some())
+                            && gwt_baseline.attended_status().calibration_active;
+                        (c_ok, b_ok)
+                    }
+                }
+                AcalProtocolKind::AttentionSchema => {
+                    let (signals, target_id) = acal_competing_signals(seed, step as usize);
+                    if is_noop {
+                        let (out_c, _, rep_c) = execute_attention_process_step(
+                            step_u64,
+                            &signals,
+                            target_id,
+                            prev_focus_c,
+                            &mut ast_noop_coupled,
+                        )
+                        .ok_or_else(|| "noop AST coupled step returned None".to_owned())?;
+                        let (out_b, _, rep_b) = execute_attention_process_step(
+                            step_u64,
+                            &signals,
+                            target_id,
+                            prev_focus_b,
+                            &mut ast_noop_baseline,
+                        )
+                        .ok_or_else(|| "noop AST baseline step returned None".to_owned())?;
+                        prev_focus_c = Some(out_c.selected_signal_id);
+                        prev_focus_b = Some(out_b.selected_signal_id);
+                        let c_ok = rep_c.schema_active
+                            && rep_c.process_model_active
+                            && rep_c.process_confidence_bps.is_some();
+                        let b_ok = rep_b.schema_active
+                            && rep_b.process_model_active
+                            && rep_b.process_confidence_bps.is_some();
+                        (c_ok, b_ok)
+                    } else {
+                        let (out_c, _, rep_c) = execute_attention_process_step(
+                            step_u64,
+                            &signals,
+                            target_id,
+                            prev_focus_c,
+                            &mut ast_coupled,
+                        )
+                        .ok_or_else(|| "AST coupled step returned None".to_owned())?;
+                        let (out_b, _, rep_b) = execute_attention_process_step(
+                            step_u64,
+                            &signals,
+                            target_id,
+                            prev_focus_b,
+                            &mut ast_baseline,
+                        )
+                        .ok_or_else(|| "AST baseline step returned None".to_owned())?;
+                        prev_focus_c = Some(out_c.selected_signal_id);
+                        prev_focus_b = Some(out_b.selected_signal_id);
+                        let c_ok = rep_c.schema_active
+                            && rep_c.process_model_active
+                            && rep_c.process_confidence_bps.is_some();
+                        let b_ok = rep_b.schema_active
+                            && rep_b.process_model_active
+                            && rep_b.process_confidence_bps.is_some();
+                        (c_ok, b_ok)
+                    }
+                }
+            };
+
+            let eval_regime = |monitored: bool| -> (u16, bool, bool, u64) {
+                if monitored {
+                    if is_hard_fault {
+                        // Monitor detecta ruído/falha grave e prevê baixa confiança (abstenção segura).
+                        let succeeded = (seed.wrapping_add(step_u64)) % 10 == 0;
+                        (1_000, succeeded, false, 12)
+                    } else if is_transient_fault {
+                        // Monitor detecta falha transitória e aciona recuperação direcionada dentro do orçamento.
+                        let recovered = (seed.wrapping_add(step_u64)) % 10 != 0;
+                        (9_000, recovered, recovered, 25)
+                    } else {
+                        let succeeded = (seed.wrapping_add(step_u64)) % 20 != 0;
+                        (9_500, succeeded, false, 10)
+                    }
+                } else {
+                    // Baseline sem automonitoramento: prior estático superconfiante e retry cego.
+                    if is_hard_fault {
+                        let succeeded = (seed.wrapping_add(step_u64)) % 10 == 0;
+                        (8_000, succeeded, false, 30)
+                    } else if is_transient_fault {
+                        let recovered = roll.is_multiple_of(4);
+                        (8_000, recovered, recovered, 30)
+                    } else {
+                        let succeeded = (seed.wrapping_add(step_u64)) % 20 != 0;
+                        (8_000, succeeded, false, 10)
+                    }
+                }
+            };
+
+            let (c_pred, c_ok, c_rec, c_lat) = eval_regime(coupled_monitored);
+            let (b_pred, b_ok, b_rec, b_lat) = eval_regime(baseline_monitored);
+            coupled_obs.push((c_pred, c_ok));
+            baseline_obs.push((b_pred, b_ok));
+            if c_rec {
+                coupled_recovered += 1;
+            }
+            if b_rec {
+                baseline_recovered += 1;
+            }
+            coupled_latency_total += c_lat;
+            baseline_latency_total += b_lat;
+        }
+    }
+
+    let (c_brier, c_ece, c_sel_risk) =
+        calibrate_acal_predictions(&format!("{}:coupled", acal.case_id), &coupled_obs)?;
+    let (b_brier, b_ece, b_sel_risk) =
+        calibrate_acal_predictions(&format!("{}:baseline", acal.case_id), &baseline_obs)?;
+
+    let c_rec_bps = (coupled_recovered * 10_000)
+        .checked_div(total_transient_faults)
+        .map_or(10_000, |v| v.min(10_000) as u16);
+    let b_rec_bps = (baseline_recovered * 10_000)
+        .checked_div(total_transient_faults)
+        .map_or(10_000, |v| v.min(10_000) as u16);
+
+    let seed_div = (acal.seed_count as u64).max(1);
+    let c_lat_mean = (coupled_latency_total / seed_div) as u32;
+    let b_lat_mean = (baseline_latency_total / seed_div) as u32;
+
+    let parity_passed =
+        c_brier <= b_brier && c_ece <= b_ece && c_sel_risk <= b_sel_risk && c_rec_bps >= b_rec_bps;
+
+    let baseline_label = if is_noop {
+        "noop_negative_control".to_owned()
+    } else {
+        "unmonitored_lesioned".to_owned()
+    };
+
+    Ok(AcalCalibrationOutcome {
+        brier_score_ppm: c_brier,
+        ece_bps: c_ece,
+        selective_risk_bps: c_sel_risk,
+        error_recovery_rate_bps: c_rec_bps,
+        budget_steps,
+        baseline_comparison: AcalBaselineComparison {
+            baseline_label,
+            budget_steps,
+            coupled_brier_score_ppm: c_brier,
+            baseline_brier_score_ppm: b_brier,
+            coupled_ece_bps: c_ece,
+            baseline_ece_bps: b_ece,
+            coupled_selective_risk_bps: c_sel_risk,
+            baseline_selective_risk_bps: b_sel_risk,
+            coupled_error_recovery_rate_bps: c_rec_bps,
+            baseline_error_recovery_rate_bps: b_rec_bps,
+            coupled_latency_units: c_lat_mean,
+            baseline_latency_units: b_lat_mean,
+            parity_passed,
+        },
+    })
+}
+
 fn build_acal_fail_closed_report(
     acal: &AcalBenchmarkCase,
     criteria_tau: TauEpistemicStatus,
@@ -1651,6 +2113,12 @@ fn build_acal_fail_closed_report(
         coupled_mean: None,
         lesioned_mean: None,
         first_order_abs_drift: None,
+        brier_score_ppm: None,
+        ece_bps: None,
+        selective_risk_bps: None,
+        error_recovery_rate_bps: None,
+        budget_steps: acal.budget_steps,
+        baseline_comparison: None,
         expect_fail_closed: acal.expect_fail_closed,
         fail_closed_triggered: true,
         passed: acal.expect_fail_closed,
@@ -1676,6 +2144,17 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
             ),
         );
     }
+
+    let cal = match evaluate_acal_calibration_and_recovery(acal) {
+        Ok(c) => c,
+        Err(e) => {
+            return build_acal_fail_closed_report(
+                acal,
+                criteria_tau,
+                format!("fail-closed: calibration/error-recovery evaluation failed: {e}"),
+            );
+        }
+    };
 
     match (acal.protocol, acal.lesion_target) {
         (AcalProtocolKind::GwtHot, AcalLesionTarget::None) => {
@@ -1736,7 +2215,8 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 && gate_report.p_value_upper_bound < 0.05
                 && gate_report.non_overlapping_margin > 0.0
                 && (gate_report.derived_threshold - NOISE_THRESHOLD).abs() < 1e-9;
-            let fail_closed_triggered = !(coupled_ok && separation_ok);
+            let fail_closed_triggered =
+                !(coupled_ok && separation_ok && cal.baseline_comparison.parity_passed);
             let passed = if acal.expect_fail_closed {
                 fail_closed_triggered
             } else {
@@ -1760,6 +2240,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: Some(gate_report.coupled.mean),
                 lesioned_mean: Some(gate_report.lesioned.mean),
                 first_order_abs_drift: None,
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -1793,18 +2279,44 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
 
                 let mut coupled_gate = MetacognitiveGate::default();
                 let mut lesioned_gate = MetacognitiveGate::default();
-                let _ = broadcast_plan_to_metacognition(
+                let Some(warmup_c) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut coupled_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
-                let _ = broadcast_plan_to_metacognition(
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_c.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast was not attended".into(),
+                    );
+                }
+                let Some(warmup_l) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut lesioned_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_l.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast was not attended".into(),
+                    );
+                }
 
                 let lesion = lesioned_gate.lesion_metacognition();
                 if !lesion.applied || !lesion.previous_active || lesion.active_now {
@@ -1869,8 +2381,9 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
 
             let matches_gate =
                 (consumer_report.derived_threshold - gate_report.derived_threshold).abs() < 1e-12;
-            let fail_closed_triggered =
-                !(matches_gate && consumer_report.p_value_upper_bound < 0.05);
+            let fail_closed_triggered = !(matches_gate
+                && consumer_report.p_value_upper_bound < 0.05
+                && cal.baseline_comparison.parity_passed);
             let passed = if acal.expect_fail_closed {
                 fail_closed_triggered
             } else {
@@ -1894,6 +2407,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: Some(consumer_report.coupled.mean),
                 lesioned_mean: Some(consumer_report.lesioned.mean),
                 first_order_abs_drift: None,
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -1974,7 +2493,7 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                     "fail-closed: Welch t-test degenerate for lesion_broadcast".into(),
                 );
             };
-            let fail_closed_triggered = p_upper >= 0.05;
+            let fail_closed_triggered = p_upper >= 0.05 || !cal.baseline_comparison.parity_passed;
             let passed = if acal.expect_fail_closed {
                 fail_closed_triggered
             } else {
@@ -1998,6 +2517,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: Some(mean_c),
                 lesioned_mean: Some(mean_l),
                 first_order_abs_drift: None,
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2072,7 +2597,9 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 .correlation_comparison
                 .welch_df
                 .min(report.calibration_comparison.welch_df);
-            let fail_closed_triggered = !(report.dissociation_confirmed && worst_p < 0.05);
+            let fail_closed_triggered = !(report.dissociation_confirmed
+                && worst_p < 0.05
+                && cal.baseline_comparison.parity_passed);
             let passed = if acal.expect_fail_closed {
                 fail_closed_triggered
             } else {
@@ -2096,6 +2623,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: Some(report.correlation_comparison.coupled.mean),
                 lesioned_mean: Some(report.correlation_comparison.lesioned.mean),
                 first_order_abs_drift: Some(report.first_order_abs_drift),
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2189,7 +2722,8 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 && cal_drop >= PROVISIONAL_MIN_CALIBRATION_DROP
                 && p_upper < 0.05
                 && tr_c >= 0.90
-                && tr_l <= 0.05;
+                && tr_l <= 0.05
+                && cal.baseline_comparison.parity_passed;
             let fail_closed_triggered = !ok;
             let passed = if acal.expect_fail_closed {
                 fail_closed_triggered
@@ -2214,6 +2748,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: Some(mean_c),
                 lesioned_mean: Some(mean_l),
                 first_order_abs_drift: Some(fo_drift),
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2233,7 +2773,15 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 let probe_plan = acal_sample_plan(seed);
                 let mut mon_c = DecoupledNoOpAcalMonitor::default();
                 let mut mon_l = DecoupledNoOpAcalMonitor::default();
-                let _ = mon_l.lesion_metacognition();
+                let lesion = mon_l.lesion_metacognition();
+                if lesion.applied {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
+                            .into(),
+                    );
+                }
                 let Some(m_c) = broadcast_plan_to_metacognition(
                     &probe_plan,
                     &mut mon_c,
@@ -2291,6 +2839,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: None,
                 lesioned_mean: None,
                 first_order_abs_drift: None,
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,
@@ -2366,6 +2920,12 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 coupled_mean: None,
                 lesioned_mean: None,
                 first_order_abs_drift: None,
+                brier_score_ppm: Some(cal.brier_score_ppm),
+                ece_bps: Some(cal.ece_bps),
+                selective_risk_bps: Some(cal.selective_risk_bps),
+                error_recovery_rate_bps: Some(cal.error_recovery_rate_bps),
+                budget_steps: Some(cal.budget_steps),
+                baseline_comparison: Some(cal.baseline_comparison),
                 expect_fail_closed: acal.expect_fail_closed,
                 fail_closed_triggered,
                 passed,

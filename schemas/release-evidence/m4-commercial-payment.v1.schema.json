@@ -76,8 +76,119 @@
       "type": "string",
       "minLength": 2
     },
+    "packages_cognitive_modules": {
+      "type": "boolean"
+    },
+    "epistemic_label": {
+      "type": "string",
+      "enum": [
+        "CONFIRMADO",
+        "REPORTADO",
+        "DERIVADO",
+        "HIPÓTESE",
+        "NÃO ENCONTRADO"
+      ]
+    },
+    "acal_epistemic_attestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tau_floor",
+        "ablation_verdict",
+        "ablation_seed",
+        "ablation_report_sha256",
+        "epistemic_label"
+      ],
+      "properties": {
+        "tau_floor": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 1
+        },
+        "ablation_verdict": {
+          "const": "PASS"
+        },
+        "ablation_seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ablation_report_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "epistemic_label": {
+          "type": "string",
+          "enum": [
+            "CONFIRMADO",
+            "REPORTADO",
+            "DERIVADO",
+            "HIPÓTESE",
+            "NÃO ENCONTRADO"
+          ]
+        },
+        "attestation_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "epistemic_label": {
+                "const": "CONFIRMADO"
+              }
+            },
+            "required": [
+              "epistemic_label"
+            ]
+          },
+          "then": {
+            "required": [
+              "attestation_digest"
+            ]
+          }
+        }
+      ]
+    },
     "signature": {
       "$ref": "./signature-envelope.v1.schema.json"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "packages_cognitive_modules": {
+            "const": true
+          }
+        },
+        "required": [
+          "packages_cognitive_modules"
+        ]
+      },
+      "then": {
+        "required": [
+          "acal_epistemic_attestation"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "epistemic_label": {
+            "const": "CONFIRMADO"
+          }
+        },
+        "required": [
+          "epistemic_label"
+        ]
+      },
+      "then": {
+        "required": [
+          "acal_epistemic_attestation"
+        ]
+      }
+    }
+  ]
 }

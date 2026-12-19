@@ -5,10 +5,15 @@ function check(ok, status, message) {
   if (!ok) throw Object.assign(new Error(message), { status });
 }
 
+function optionalTenantId() {
+  const id = process.env.ARKHE_BILLING_TENANT_ID?.trim();
+  return id && /^[a-zA-Z0-9_-]{1,100}$/.test(id) ? id : null;
+}
+
 const tenant = () => {
-  const id = process.env.ARKHE_BILLING_TENANT_ID;
+  const id = optionalTenantId();
   check(
-    id && /^[a-zA-Z0-9_-]{1,100}$/.test(id),
+    Boolean(id),
     503,
     'Configure ARKHE_BILLING_TENANT_ID no servidor.',
   );
@@ -644,35 +649,52 @@ function resolvePlan(planTier) {
 }
 
 function cloudBillingBaseUrl() {
-  const raw = process.env.ARKHE_BILLING_API_URL?.trim();
+  const raw = (rawGatewayUrl() || process.env.ARKHE_BILLING_API_URL || '').trim();
   if (!raw) return null;
   let parsed;
   try {
     parsed = new URL(raw);
   } catch {
-    check(false, 503, 'ARKHE_BILLING_API_URL inválida.');
+    check(false, 503, 'URL do gateway cloud de faturamento inválida.');
   }
   check(
     parsed.protocol === 'https:' || parsed.protocol === 'http:',
     503,
-    'ARKHE_BILLING_API_URL deve usar HTTP ou HTTPS.',
+    'URL do gateway cloud de faturamento deve usar HTTP ou HTTPS.',
   );
   return raw.replace(/\/+$/, '');
 }
 
-async function cloudBillingGet(path, searchParams, tenantId) {
+function cloudBillingBearerToken() {
+  return (rawBearerToken() || process.env.ARKHE_BILLING_API_TOKEN || '').trim();
+}
+
+async function cloudBillingGet(path, searchParams, tenantId = null) {
   const base = cloudBillingBaseUrl();
   const qs = searchParams.toString();
   const url = `${base}${path}${qs ? `?${qs}` : ''}`;
-  const headers = { Accept: 'application/json', 'X-Arkhe-Tenant': tenantId };
-  if (process.env.ARKHE_BILLING_API_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.ARKHE_BILLING_API_TOKEN}`;
+  const headers = { Accept: 'application/json' };
+  if (tenantId) {
+    headers['X-Arkhe-Tenant'] = tenantId;
   }
-  const response = await fetch(url, {
-    method: 'GET',
-    headers,
-    signal: AbortSignal.timeout(15000),
-  });
+  const token = cloudBillingBearerToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    check(
+      false,
+      503,
+      'Gateway cloud de faturamento indisponível. Verifique a conectividade com arkhe-provenance-mcp.',
+    );
+  }
   let payload;
   try {
     payload = await response.json();
@@ -773,14 +795,14 @@ export async function billingUsage(params = {}, api = stripeRequest) {
     window = parseCycleWindow(cycleParam);
   }
 
-  const id = tenant();
+  const optionalId = optionalTenantId();
   if (cloudBillingBaseUrl()) {
     const query = new URLSearchParams({ granularity });
     if (cycleParam) query.set('cycle', cycleParam);
     if (fromParam) query.set('from', fromParam);
     if (toParam) query.set('to', toParam);
     if (refresh) query.set('refresh', 'true');
-    const data = await cloudBillingGet('/v1/billing/usage', query, id);
+    const data = await cloudBillingGet('/v1/billing/usage', query, optionalId);
     const localUnits = Number(data.local_units ?? data.total_units ?? 0);
     const totalUnits = Number(data.total_units ?? localUnits);
     const includedUnits = Number(data.included_units ?? 0);
@@ -798,8 +820,10 @@ export async function billingUsage(params = {}, api = stripeRequest) {
       : buckets.map(b => ({ date: b.bucket, localUnits: b.units, stripeUnits: null }));
     return {
       schema: data.schema || 'arkhe-billing-usage/v1',
+      mode: 'cloud-gateway',
+      available: true,
       source: 'cloud',
-      tenantId: data.tenant_id || id,
+      tenantId: data.tenant_id || optionalId || null,
       cycle: data.cycle || window.cycle,
       periodStart: window.periodStart,
       periodEnd: window.periodEnd,
@@ -837,6 +861,51 @@ export async function billingUsage(params = {}, api = stripeRequest) {
     };
   }
 
+  if (!isBillingEnforced() && !optionalId) {
+    return {
+      schema: 'arkhe-billing-usage/v1',
+      mode: 'offline-bypass',
+      available: false,
+      source: 'offline-bypass',
+      tenantId: null,
+      cycle: window.cycle,
+      periodStart: window.periodStart,
+      periodEnd: window.periodEnd,
+      from: new Date(window.periodStart * 1000).toISOString(),
+      to: new Date(window.periodEnd * 1000).toISOString(),
+      granularity,
+      plan: null,
+      planName: null,
+      status: 'offline_bypass',
+      anchoringAllowed: true,
+      customerId: null,
+      currency: 'USD',
+      includedUnits: 0,
+      totalUnits: 0,
+      localUnits: 0,
+      overageUnits: 0,
+      stripeUnits: null,
+      divergenceUnits: 0,
+      usagePercent: 0,
+      quotaUtilizationPct: 0,
+      monthlyBaseMinor: 0,
+      unitPriceMinor: 0,
+      overageCostMinor: 0,
+      estimatedCostMinor: 0,
+      burnRatePerDay: 0,
+      projectedUnits: 0,
+      projectedCostMinor: 0,
+      reconciliationStatus: 'local_only',
+      stale: false,
+      lastReconciledAt: null,
+      syncLagSeconds: null,
+      reconciliationError: null,
+      series: [],
+      buckets: [],
+    };
+  }
+
+  const id = tenant();
   const sql = billingStore();
   const state = localBillingState();
   const plan = resolvePlan(state.plan);
@@ -988,6 +1057,8 @@ export async function billingUsage(params = {}, api = stripeRequest) {
 
   return {
     schema: 'arkhe-billing-usage/v1',
+    mode: 'local',
+    available: true,
     source: 'local',
     tenantId: id,
     cycle: window.cycle,
@@ -1037,12 +1108,12 @@ export async function billingInvoices(params = {}) {
     check(limit >= 1 && limit <= 100, 400, 'Parâmetro limit deve estar entre 1 e 100.');
   }
   const cursor = sp.get('cursor') || null;
-  const id = tenant();
+  const optionalId = optionalTenantId();
 
   if (cloudBillingBaseUrl()) {
     const query = new URLSearchParams({ limit: String(limit) });
     if (cursor) query.set('cursor', cursor);
-    const data = await cloudBillingGet('/v1/billing/invoices', query, id);
+    const data = await cloudBillingGet('/v1/billing/invoices', query, optionalId);
     const invoices = Array.isArray(data.invoices)
       ? data.invoices.map(inv => ({
           id: inv.stripe_invoice_id,
@@ -1062,14 +1133,30 @@ export async function billingInvoices(params = {}) {
       : [];
     return {
       schema: data.schema || 'arkhe-billing-invoices/v1',
+      mode: 'cloud-gateway',
+      available: true,
       source: 'cloud',
-      tenantId: data.tenant_id || id,
+      tenantId: data.tenant_id || optionalId || null,
       invoices,
       nextCursor: data.next_cursor ?? null,
       hasMore: Boolean(data.has_more),
     };
   }
 
+  if (!isBillingEnforced() && !optionalId) {
+    return {
+      schema: 'arkhe-billing-invoices/v1',
+      mode: 'offline-bypass',
+      available: false,
+      source: 'offline-bypass',
+      tenantId: null,
+      invoices: [],
+      nextCursor: null,
+      hasMore: false,
+    };
+  }
+
+  const id = tenant();
   const sql = billingStore();
   let cursorTs = null;
   let cursorId = null;
@@ -1113,6 +1200,8 @@ export async function billingInvoices(params = {}) {
 
   return {
     schema: 'arkhe-billing-invoices/v1',
+    mode: 'local',
+    available: true,
     source: 'local',
     tenantId: id,
     invoices: page.map(row => ({
@@ -1164,9 +1253,34 @@ function validateAlertDestination(channel, destination) {
 }
 
 export function billingAlerts() {
+  const currentCycle = cycleKeyFor();
+  const optionalId = optionalTenantId();
+  if (!optionalId) {
+    if (cloudBillingBaseUrl()) {
+      return {
+        mode: 'cloud-gateway',
+        available: false,
+        tenantId: null,
+        cycle: currentCycle,
+        channel: 'email',
+        destination: '',
+        thresholds: [],
+      };
+    }
+    if (!isBillingEnforced()) {
+      return {
+        mode: 'offline-bypass',
+        available: false,
+        tenantId: null,
+        cycle: currentCycle,
+        channel: 'email',
+        destination: '',
+        thresholds: [],
+      };
+    }
+  }
   const sql = billingStore();
   const id = tenant();
-  const currentCycle = cycleKeyFor();
   const rows = sql
     .prepare(
       'SELECT threshold_percent, enabled, channel, destination, last_triggered_cycle, last_triggered_at FROM billing_quota_alerts WHERE tenant_id=? ORDER BY threshold_percent ASC',
@@ -1194,6 +1308,8 @@ export function billingAlerts() {
         }));
   const primary = rows[0];
   return {
+    mode: 'local',
+    available: true,
     tenantId: id,
     cycle: currentCycle,
     channel: primary?.channel || 'email',

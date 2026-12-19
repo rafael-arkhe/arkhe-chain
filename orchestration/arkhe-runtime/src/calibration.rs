@@ -7,9 +7,7 @@
 //! unified assessments via `arkhe_metacognition::assess_with_snapshot`.
 
 use crate::{
-    http_auth::{
-        AuthenticatedActor, RUNTIME_SCOPE_CALIBRATION_READ, RUNTIME_SCOPE_CALIBRATION_WRITE,
-    },
+    http_auth::{AuthenticatedActor, SCOPE_CALIBRATION_READ, SCOPE_CALIBRATION_WRITE},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -1422,7 +1420,7 @@ async fn require_calibration_auth(
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    let actor = crate::http_auth::authenticate_delegated_bearer(
+    let auth = crate::http_auth::authenticate_delegated_bearer(
         request.headers(),
         crate::http_auth::DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1433,7 +1431,7 @@ async fn require_calibration_auth(
         },
         locale,
     )?;
-    request.extensions_mut().insert(actor);
+    request.extensions_mut().insert(auth);
     Ok(next.run(request).await)
 }
 
@@ -1444,7 +1442,7 @@ async fn submit_prediction(
     Json(req): Json<PredictionSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(RUNTIME_SCOPE_CALIBRATION_WRITE, locale)?;
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_prediction(&req)
@@ -1464,7 +1462,7 @@ async fn submit_outcome(
     Json(req): Json<OutcomeSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(RUNTIME_SCOPE_CALIBRATION_WRITE, locale)?;
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_outcome(&req)
@@ -1480,7 +1478,7 @@ async fn submit_pair(
     Json(req): Json<ResolvedPairSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(RUNTIME_SCOPE_CALIBRATION_WRITE, locale)?;
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_pair(&req)
@@ -1496,7 +1494,7 @@ async fn get_cohort_snapshot(
     Path(cohort_hex): Path<String>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(RUNTIME_SCOPE_CALIBRATION_READ, locale)?;
+    auth.require_scope(SCOPE_CALIBRATION_READ, locale)?;
     let cohort_digest = parse_digest(&cohort_hex).map_err(|_| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1538,7 +1536,7 @@ async fn assess_handler(
     Json(req): Json<AssessRequest>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    auth.require_scope(RUNTIME_SCOPE_CALIBRATION_READ, locale)?;
+    auth.require_scope(SCOPE_CALIBRATION_READ, locale)?;
     let cohort_digest = cohort_digest_for_id(&req.cohort_id)
         .map_err(|e| map_http_error(CalibrationError::InvalidInput(e), locale))?;
     let input_digest = parse_digest(&req.input_digest).map_err(|_| {
@@ -1937,7 +1935,7 @@ mod tests {
             let body: Value =
                 serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
             assert_eq!(body["code"], "INSUFFICIENT_SCOPE");
-            assert_eq!(body["required_scope"], RUNTIME_SCOPE_CALIBRATION_WRITE);
+            assert_eq!(body["required_scope"], SCOPE_CALIBRATION_WRITE);
         }
 
         // Rotas de leitura de calibração também exigem `calibration:read` (não `evidence:read`).
@@ -1957,7 +1955,7 @@ mod tests {
         let snap_body: Value =
             serde_json::from_slice(&to_bytes(snap_resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(snap_body["code"], "INSUFFICIENT_SCOPE");
-        assert_eq!(snap_body["required_scope"], RUNTIME_SCOPE_CALIBRATION_READ);
+        assert_eq!(snap_body["required_scope"], SCOPE_CALIBRATION_READ);
 
         let assess_resp = app
             .oneshot(
@@ -1985,9 +1983,6 @@ mod tests {
             serde_json::from_slice(&to_bytes(assess_resp.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(assess_body["code"], "INSUFFICIENT_SCOPE");
-        assert_eq!(
-            assess_body["required_scope"],
-            RUNTIME_SCOPE_CALIBRATION_READ
-        );
+        assert_eq!(assess_body["required_scope"], SCOPE_CALIBRATION_READ);
     }
 }

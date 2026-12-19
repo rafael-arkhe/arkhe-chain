@@ -195,8 +195,10 @@ export const stateNames: Record<string, string> = { draft: 'Rascunho', review: '
 export type BillingUsageBucket = { bucket: string; units: number };
 export type BillingUsageResponse = {
   schema: string;
-  source: 'local' | 'cloud';
-  tenantId: string;
+  mode?: 'offline-bypass' | 'local' | 'cloud-gateway' | string;
+  available?: boolean;
+  source: 'local' | 'cloud' | 'offline-bypass';
+  tenantId: string | null;
   plan: string | null;
   planName: string | null;
   status: string;
@@ -229,8 +231,10 @@ export type BillingInvoiceRow = {
 };
 export type BillingInvoicesResponse = {
   schema: string;
-  source: 'local' | 'cloud';
-  tenantId: string;
+  mode?: 'offline-bypass' | 'local' | 'cloud-gateway' | string;
+  available?: boolean;
+  source: 'local' | 'cloud' | 'offline-bypass';
+  tenantId: string | null;
   invoices: BillingInvoiceRow[];
   nextCursor: string | null;
   hasMore: boolean;

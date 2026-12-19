@@ -253,3 +253,55 @@ test("findUnmanagedStitchScreens and runBuildOrCheck fail with exact uncovered f
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIRMADO labels", () => {
+  const catalogPath = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "..",
+    "i18n",
+    "catalogs",
+    "stitch-cockpit.pt-BR.json",
+  );
+  const raw = fs.readFileSync(catalogPath, "utf8");
+  const catalog = JSON.parse(raw);
+  const messages = catalog.messages ?? {};
+  const values = Object.values(messages).filter((v) => typeof v === "string");
+
+  assert.equal(
+    raw.includes("CONSCIÊNCIA:"),
+    false,
+    "stitch-cockpit.pt-BR.json não pode conter rótulos antropomórficos 'CONSCIÊNCIA:'",
+  );
+  assert.equal(
+    values.filter((v) => v.includes("CONSCIÊNCIA:")).length,
+    0,
+    "stitch-cockpit.pt-BR.json não pode conter rótulos antropomórficos 'CONSCIÊNCIA:'",
+  );
+  assert.equal(
+    values.filter((v) => v.includes("[CONFIRMED]") || v.includes("MMR CONFIRMED")).length,
+    0,
+    "stitch-cockpit.pt-BR.json não pode manter selos '[CONFIRMED]' ou 'MMR CONFIRMED' em inglês",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_diverg_ncia_forense_de_build_l0_ni.awareness_strict_fail_closed"],
+    "MODO DE MONITORAMENTO: Fail-Closed Estrito",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_inspe_o_forense_tar_zst_internal_f.awareness_strict_fail_closed"],
+    "MODO DE MONITORAMENTO: Fail-Closed Estrito",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_observador_e_transpar_ncia_p_blica.3_491_820_confirmed"],
+    "#3,491,820 [CONFIRMADO]",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_1.mmr_confirmed"],
+    "MMR CONFIRMADO",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_confirmed"],
+    "MMR CONFIRMADO",
+  );
+});

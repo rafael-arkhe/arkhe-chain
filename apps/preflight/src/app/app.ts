@@ -963,27 +963,7 @@ export class App {
     this.clearJsonVerifyTimer();
     try {
       const rawText = await file.text();
-      const {parsed, error} = this.verifier.parseJsonRejectingDuplicates(rawText);
-      if (error) {
-        this.jsonError.set(`Erro ao importar ${file.name}: ${error}`);
-        this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${error}`);
-        return false;
-      }
-
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        Array.isArray(parsed) ||
-        !(parsed as Record<string, unknown>)['target_a'] ||
-        !(parsed as Record<string, unknown>)['target_b']
-      ) {
-        const msg = 'Estrutura de Ledger Arkhe inválida (campos target_a e target_b obrigatórios).';
-        this.jsonError.set(msg);
-        this.notifications.error(msg);
-        return false;
-      }
-
-      const ledger = parsed as ArkheLedger;
+      const ledger = this.verifier.parseAndValidateLedgerJson(rawText);
       this.currentLedger.set(ledger);
       this.rawJsonString.set(JSON.stringify(ledger, null, 2));
       this.jsonError.set(null);
@@ -992,8 +972,8 @@ export class App {
       return true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : 'Falha ao ler arquivo JSON.';
-      this.jsonError.set(msg);
-      this.notifications.error(`Falha ao importar JSON: ${msg}`);
+      this.jsonError.set(`Erro ao importar ${file.name}: ${msg}`);
+      this.notifications.error(`Ledger JSON rejeitado (${file.name}): ${msg}`);
       return false;
     }
   }
@@ -1097,7 +1077,7 @@ export class App {
     this.rawJsonString.set(val);
     this.clearJsonVerifyTimer();
     try {
-      const parsed = JSON.parse(val);
+      const parsed = this.verifier.parseAndValidateLedgerJson(val);
       this.currentLedger.set(parsed);
       this.jsonError.set(null);
       this.jsonVerifyTimer = setTimeout(() => {
@@ -1105,7 +1085,7 @@ export class App {
         void this.executeVerification();
       }, 250);
     } catch (e: unknown) {
-      this.jsonError.set((e as Error)?.message || 'JSON inválido');
+      this.jsonError.set(e instanceof Error ? e.message : 'JSON inválido');
     }
   }
 
@@ -1122,7 +1102,7 @@ export class App {
   recalculateContentHash() {
     this.clearJsonVerifyTimer();
     try {
-      const cloned = JSON.parse(this.rawJsonString());
+      const cloned = this.verifier.parseAndValidateLedgerJson(this.rawJsonString());
       const updatedHash = this.verifier.computeContentHash(cloned);
       cloned.content_hash = updatedHash;
 
@@ -1146,7 +1126,7 @@ export class App {
       this.executeVerification();
       this.notifications.success(`Hashes canônicos RFC 8785 recalculados com sucesso!`);
     } catch (e: unknown) {
-      this.jsonError.set((e as Error)?.message || 'Falha ao recalcular hashes');
+      this.jsonError.set(e instanceof Error ? e.message : 'Falha ao recalcular hashes');
     }
   }
 

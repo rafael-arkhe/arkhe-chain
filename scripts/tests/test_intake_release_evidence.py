@@ -3,6 +3,7 @@ Windows & Podman evidence bundles, On-Prem staging vs production separation, and
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -46,6 +47,10 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.PODMAN_CONTAINMENT_WORKFLOW_REL,
         rg.PODMAN_PREPARE_SCRIPT_REL,
         rg.PODMAN_VERIFIER_SCRIPT_REL,
+        rg.ACAL_EVIDENCE_SCHEMA_REL,
+        rg.ACAL_AGENT_LIB_REL,
+        rg.ACAL_EVAL_WORKER_REL,
+        rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
@@ -106,7 +111,11 @@ def _valid_gate0_report(auditor: str = "External Audit Partner (@ext-partner)") 
 """
 
 
-def _make_signed(payload: dict, signer: str = "auditor@acme.org") -> dict:
+def _make_signed(
+    payload: dict,
+    signer: str = "auditor@acme.org",
+    cosign_bundle_path: str = "bundle.json.sigstore.json",
+) -> dict:
     return intake.attach_signature_metadata(
         payload,
         signature_scheme="cosign-oidc-bundle-v0.3",
@@ -114,7 +123,33 @@ def _make_signed(payload: dict, signer: str = "auditor@acme.org") -> dict:
         signed_at_utc="2026-12-13T10:00:00Z",
         oidc_issuer="https://token.actions.githubusercontent.com",
         certificate_identity="https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
+        cosign_bundle_path=cosign_bundle_path,
     )
+
+
+def _write_bundle_with_cosign(path: Path, bundle: dict) -> Path:
+    sig = bundle.get("signature")
+    if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
+        cosign_name = f"{path.name}.sigstore.json"
+        sig["cosign_bundle_path"] = cosign_name
+        statement = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": path.name, "digest": {"sha256": sig["payload_sha256"]}}],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {},
+        }
+        cosign = {
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+            "verificationMaterial": {"certificate": {"rawBytes": ""}},
+            "dsseEnvelope": {
+                "payloadType": "application/vnd.in-toto+json",
+                "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
+                "signatures": [],
+            },
+        }
+        (path.parent / cosign_name).write_text(json.dumps(cosign), encoding="utf-8")
+    path.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+    return path
 
 
 def _make_m4_bundle() -> dict:
@@ -236,8 +271,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
             )
-            tmp_bundle = Path(td) / "m1-acme.json"
-            tmp_bundle.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+            tmp_bundle = _write_bundle_with_cosign(Path(td) / "m1-acme.json", bundle)
 
             res = intake.ingest_verified_bundle(tmp_bundle, root=repo, sync_manifest=True)
             self.assertTrue(res["ok"], msg=res)
@@ -262,6 +296,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "onprem_production_profile",
+                    "acal_epistemic_qualification",
                 },
             )
 
@@ -279,8 +314,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 "EVIDENCE_DRAFT_INVOICE_FORBIDDEN", bad_res["verification"]["error_codes"]
             )
 
-            good_path = Path(td) / "m4-acme.json"
-            good_path.write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
+            good_path = _write_bundle_with_cosign(Path(td) / "m4-acme.json", _make_m4_bundle())
             good_res = intake.ingest_verified_bundle(
                 good_path, root=repo, sync_design_partners=True
             )
@@ -308,11 +342,11 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 oidc_issuer="https://token.actions.githubusercontent.com",
                 certificate_identity="https://github.com/acme/audit/.github/workflows/v.yml@refs/heads/main",
             )
-            (tmp / "m1.json").write_text(json.dumps(m1_bundle), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "m1.json", m1_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "m1.json", root=repo)["ok"])
 
             # 2. M4
-            (tmp / "m4.json").write_text(json.dumps(_make_m4_bundle()), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "m4.json", _make_m4_bundle())
             self.assertTrue(
                 intake.ingest_verified_bundle(
                     tmp / "m4.json", root=repo, sync_design_partners=True
@@ -344,7 +378,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/salesforce-crm-bridge.yml@refs/tags/v0.2.0",
             )
-            (tmp / "sf.json").write_text(json.dumps(sf_bundle), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "sf.json", sf_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "sf.json", root=repo)["ok"])
 
             # 4. Windows signed release
@@ -362,7 +396,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/windows-release.yml@refs/tags/v0.2.0",
             )
-            (tmp / "win.json").write_text(json.dumps(win_bundle), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "win.json", win_bundle)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "win.json", root=repo)["ok"])
 
             # 5. Podman 22-vector containment (first reject unverified, then accept verified)
@@ -421,7 +455,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/podman-containment-verify.yml@refs/tags/v0.2.0",
             )
-            (tmp / "podman.json").write_text(json.dumps(good_pod), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "podman.json", good_pod)
             self.assertTrue(intake.ingest_verified_bundle(tmp / "podman.json", root=repo)["ok"])
 
             # 6a. On-Prem ephemeral staging bundle is valid but MUST NOT close commercial_ga!
@@ -434,7 +468,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 signer_identity="github-actions[bot]@users.noreply.github.com",
                 certificate_identity="https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/onprem-staging-rehearsal.yml@refs/tags/v0.2.0",
             )
-            (tmp / "onprem-staging.json").write_text(json.dumps(staging_bundle), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "onprem-staging.json", staging_bundle)
             staging_res = intake.ingest_verified_bundle(tmp / "onprem-staging.json", root=repo)
             self.assertTrue(staging_res["ok"], msg=staging_res)
             self.assertEqual(staging_res["gate"], "onprem_staging_rehearsal")
@@ -443,7 +477,10 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 repo, release_tag="v0.2.0", tier="commercial_ga"
             )
             self.assertFalse(ga_before_prod["eligible_for_release"])
-            self.assertEqual(ga_before_prod["missing_gates"], ["onprem_production_profile"])
+            self.assertEqual(
+                set(ga_before_prod["missing_gates"]),
+                {"onprem_production_profile", "acal_epistemic_qualification"},
+            )
             self.assertEqual(len(ga_before_prod["staging_rehearsals"]), 1)
 
             # 6b. Customer-host production on-prem bundle cannot spoof a staging host ID
@@ -480,10 +517,45 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 },
                 signer="ops@acme.org",
             )
-            (tmp / "onprem-prod.json").write_text(json.dumps(prod_onprem), encoding="utf-8")
+            _write_bundle_with_cosign(tmp / "onprem-prod.json", prod_onprem)
             self.assertTrue(
                 intake.ingest_verified_bundle(tmp / "onprem-prod.json", root=repo)["ok"]
             )
+
+            # 7. ACAL epistemic qualification bundle closes commercial_ga!
+            acal_bundle = _make_signed(
+                {
+                    "schema": ev.SCHEMA_ACAL,
+                    "authority": False,
+                    "gate": "acal_epistemic_qualification",
+                    "release_tag": "v0.2.0",
+                    "commit_sha": COMMIT_SHA,
+                    "ci_run_id": "99887769",
+                    "benchmark_schema_version": ev.ACAL_BENCH_SCHEMA_VERSION,
+                    "tau_label": "DERIVADO",
+                    "criteria_tau_label": "DERIVADO",
+                    "runtime_hardware_attested": False,
+                    "runtime_attestation_sha256": None,
+                    "protocols_verified": ["gwt_hot", "attention_schema"],
+                    "lesion_hooks_verified": [
+                        "lesion_metacognition",
+                        "lesion_broadcast",
+                        "lesion_attention_schema",
+                        "lesion_process_self_model",
+                    ],
+                    "seed_count": 20,
+                    "welch_p_value_upper_bound": 0.001,
+                    "noop_negative_control_rejected": True,
+                    "self_eval_isolation_verified": True,
+                    "phenomenal_or_phi_claims_absent": True,
+                    "synthetic": False,
+                    "ablation_report_sha256": VALID_SHA256,
+                    "executed_at_utc": "2026-12-13T09:25:00Z",
+                },
+                signer="github-actions[bot]@users.noreply.github.com",
+            )
+            _write_bundle_with_cosign(tmp / "acal.json", acal_bundle)
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "acal.json", root=repo)["ok"])
 
             ga_after_prod = ev.evaluate_release_train(
                 repo, release_tag="v0.2.0", tier="commercial_ga"

@@ -619,6 +619,7 @@ def export_gate0_report_and_m1_draft(
         "independence_confirmed": True,
         "clean_environment_confirmed": True,
         "no_private_secrets_confirmed": True,
+        "packages_cognitive_modules": False,
     }
     canonical_bytes = json.dumps(
         m1_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False

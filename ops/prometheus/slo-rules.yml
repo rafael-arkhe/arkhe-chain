@@ -215,3 +215,64 @@ groups:
         annotations:
           summary: "High TCP/RPC availability SLO burn rate (14.4x) on {{ $labels.service_name }}"
           description: "RPC service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows."
+
+  - name: arkhe_acal_slo_rules
+    interval: 30s
+    rules:
+      # ACAL schema rejection rate and calibration error recording rules
+      - record: arkhe:acal_schema_rejections:increase5m
+        expr: |
+          sum by (service) (increase(arkhe_acal_schema_rejections_total[5m]))
+
+      - record: arkhe:acal_calibration_error:max5m
+        expr: |
+          max by (service) (max_over_time(arkhe_acal_calibration_error[5m]))
+
+      # Production alert: any ACAL ablation module disabled/lesioned
+      - alert: ArkheAcalAblationModuleInactive
+        expr: arkhe_acal_ablation_module_active == 0
+        for: 1m
+        labels:
+          severity: critical
+          slo: acal-integrity
+          pager: oncall-sre
+        annotations:
+          summary: "ACAL ablation module {{ $labels.module }} inactive on {{ $labels.service }}"
+          description: "ACAL module {{ $labels.module }} on service {{ $labels.service }} reported arkhe_acal_ablation_module_active == 0 for >1m in production."
+
+      # Production alert: spike of fail-closed ACAL_SCHEMA_INVALID rejections
+      - alert: ArkheAcalSchemaRejectionSpike
+        expr: arkhe:acal_schema_rejections:increase5m >= 5
+        for: 1m
+        labels:
+          severity: warning
+          slo: acal-schema-integrity
+          pager: oncall-sre
+        annotations:
+          summary: "Spike in ACAL_SCHEMA_INVALID rejections on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} rejected >=5 ACAL payloads (ACAL_SCHEMA_INVALID) in the last 5m. Inspect arkhe_acal_schema_rejections_total by reason."
+
+      # Production alert: sustained ACAL calibration error degradation
+      - alert: ArkheAcalCalibrationErrorHigh
+        expr: arkhe_acal_calibration_error > 0.25
+        for: 5m
+        labels:
+          severity: warning
+          slo: acal-calibration
+          pager: oncall-sre
+        annotations:
+          summary: "Elevated ACAL calibration error on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} sustained arkhe_acal_calibration_error > 0.25 for >5m."
+
+      # Production alert: sustained ACAL metacognitive noise degradation
+      - alert: ArkheAcalMetacognitiveNoiseHigh
+        expr: arkhe_acal_metacognitive_noise > 0.70
+        for: 5m
+        labels:
+          severity: warning
+          slo: acal-metacognition
+          pager: oncall-sre
+        annotations:
+          summary: "Elevated ACAL metacognitive noise on {{ $labels.service }}"
+          description: "Service {{ $labels.service }} sustained arkhe_acal_metacognitive_noise > 0.70 for >5m."
+

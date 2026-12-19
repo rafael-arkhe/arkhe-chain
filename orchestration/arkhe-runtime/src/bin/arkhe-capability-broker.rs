@@ -367,11 +367,15 @@ async fn run_serve(
     );
 
     let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
-    let dispatch_task = tokio::spawn(serve_dispatch_listener(dispatch_listener, state));
+    let dispatch_task = tokio::spawn(serve_dispatch_listener(
+        dispatch_listener,
+        Arc::clone(&state),
+    ));
 
     shutdown_signal().await;
     admin_task.abort();
     dispatch_task.abort();
+    state.shutdown().await;
     let _ = fs::remove_file(&admin_socket);
     let _ = fs::remove_file(&dispatch_socket);
     Ok(())

@@ -22,17 +22,14 @@ use subtle::ConstantTimeEq;
 /// Capacidade padrão máxima de entradas ativas no cache em memória de `jti`.
 pub const DEFAULT_JTI_REPLAY_CACHE_CAPACITY: usize = 16_384;
 
-/// Escopo de leitura para rotas de calibração (`/v1/calibration/cohorts/{cohort}/snapshot`, `/v1/calibration/assess`).
-pub const RUNTIME_SCOPE_CALIBRATION_READ: &str = "calibration:read";
-
-/// Escopo de escrita para rotas de calibração (`/v1/calibration/predictions`, `/v1/calibration/outcomes`, `/v1/calibration/pairs`).
-pub const RUNTIME_SCOPE_CALIBRATION_WRITE: &str = "calibration:write";
-
-/// Escopo de execução para rotas dos motores cognitivos (`/v1/cognition/*`).
-pub const RUNTIME_SCOPE_COGNITION_EXECUTE: &str = "cognition:execute";
-
-/// Escopo de leitura para o snapshot observacional ACAL (`/v1/acal/snapshot`).
-pub const RUNTIME_SCOPE_ACAL_READ: &str = "acal:read";
+/// Escopo HTTP exigido para mutações de calibração (`/v1/calibration/predictions`, `/outcomes`, `/pairs`).
+pub const SCOPE_CALIBRATION_WRITE: &str = "calibration:write";
+/// Escopo HTTP exigido para consultas e avaliações de calibração (`/v1/calibration/cohorts/*/snapshot`, `/assess`).
+pub const SCOPE_CALIBRATION_READ: &str = "calibration:read";
+/// Escopo HTTP exigido para execução dos motores cognitivos (`/v1/cognition/*`).
+pub const SCOPE_COGNITION_EXECUTE: &str = "cognition:execute";
+/// Escopo HTTP exigido para leitura de snapshots observacionais ACAL (`/v1/acal/snapshot`).
+pub const SCOPE_ACAL_READ: &str = "acal:read";
 
 /// Cache limitado em memória de identificadores `jti` com expiração por TTL para
 /// mitigar ataques de replay de tokens delegados dentro da janela de validade.
@@ -272,10 +269,10 @@ pub fn authenticate_delegated_bearer(
             scopes: vec![
                 arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
                 arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
-                RUNTIME_SCOPE_CALIBRATION_READ.into(),
-                RUNTIME_SCOPE_CALIBRATION_WRITE.into(),
-                RUNTIME_SCOPE_COGNITION_EXECUTE.into(),
-                RUNTIME_SCOPE_ACAL_READ.into(),
+                SCOPE_CALIBRATION_WRITE.into(),
+                SCOPE_CALIBRATION_READ.into(),
+                SCOPE_COGNITION_EXECUTE.into(),
+                SCOPE_ACAL_READ.into(),
             ],
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),

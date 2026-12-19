@@ -7,6 +7,10 @@
 //! signs `Ap2RoleAttestation` payloads.
 
 use crate::{
+    http_auth::{
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthConfig,
+        JtiReplayCache,
+    },
     http_error::{resolve_locale, HttpApiError},
     portable_wer::{InMemoryEd25519Signer, WerSigner},
 };
@@ -14,11 +18,16 @@ use arkhe_core::{
     formal_proof::{Ap2Flow, Ap2RoleAttestation, PaymentExecution},
     Digest32,
 };
+use arkhe_runtime_client::{
+    sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_TOKEN_AUDIENCE,
+};
 use arkhe_verify_core::{hash::sha256, payment};
 use async_trait::async_trait;
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -35,6 +44,10 @@ pub const AP2_V02_VCT_URI: &str = "https://ap2.dev/credentials/payment-mandate/v
 pub const AP2_V02_VCT_URN: &str = "ap2:payment_mandate:v0.2";
 /// Default validity window (seconds) for issued `kb+jwt` challenge nonces.
 pub const DEFAULT_CHALLENGE_TTL_SECS: i64 = 300;
+/// Escopo delegado obrigatório na borda HTTP do serviço `arkhe-ap2-role`.
+pub const AP2_SCOPE_ATTEST: &str = "ap2:attest";
+/// Limite máximo de tamanho de payload JSON aceito na borda HTTP AP2 (256 KiB).
+pub const AP2_MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Minimal RFC 4648 base64url (no padding) encoder.
 pub fn b64url_encode(input: &[u8]) -> String {
@@ -159,7 +172,9 @@ pub struct Ap2AttestRequest {
     pub closed_sd_jwt: String,
     pub open_sd_jwt: Option<String>,
     pub checkout_jwt: String,
-    /// Evaluation timestamp (Unix seconds).
+    /// Evaluation timestamp (Unix seconds). Na borda HTTP (`attest_handler`), este campo é
+    /// interno ao servidor e sempre sobrescrito pelo relógio UTC do servidor (`current_unix_secs`).
+    #[serde(default)]
     pub now: i64,
 }
 
@@ -1077,32 +1092,87 @@ async fn health_handler() -> Json<Value> {
     }))
 }
 
-fn extract_ap2_tenant_id(
+fn resolve_authenticated_ap2_tenant(
     headers: &HeaderMap,
+    auth: &AuthenticatedActor,
     locale: arkhe_l10n::Locale,
 ) -> Result<String, HttpApiError> {
-    headers
-        .get("x-tenant-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| {
+    let actor = auth.actor.trim();
+    if actor.is_empty() {
+        return Err(HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "AUTH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        ));
+    }
+    if let Some(raw_header) = headers.get("x-tenant-id") {
+        let claimed = raw_header.to_str().map(str::trim).map_err(|_| {
             HttpApiError::new(
-                StatusCode::BAD_REQUEST,
+                StatusCode::FORBIDDEN,
                 locale,
-                "TENANT_REQUIRED",
-                "http.error.TENANT_REQUIRED",
+                "TENANT_MISMATCH",
+                "http.error.AUTHORIZATION_REJECTED",
             )
-        })
+        })?;
+        if claimed != actor {
+            return Err(HttpApiError::new(
+                StatusCode::FORBIDDEN,
+                locale,
+                "TENANT_MISMATCH",
+                "http.error.AUTHORIZATION_REJECTED",
+            ));
+        }
+    }
+    Ok(actor.to_owned())
+}
+
+#[derive(Debug, Clone)]
+struct AuthenticatedAp2Tenant(String);
+
+fn authenticate_ap2_service_request(
+    headers: &HeaderMap,
+    auth_config: &HttpAuthConfig,
+    locale: arkhe_l10n::Locale,
+) -> Result<String, HttpApiError> {
+    let auth = authenticate_delegated_bearer(
+        headers,
+        DelegatedAuthPolicy {
+            delegation_key: auth_config.delegation_key.as_deref(),
+            allow_static_dev_token: false,
+            static_token: "",
+            static_actor: "",
+            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+        },
+        locale,
+    )?;
+    auth.require_scope(AP2_SCOPE_ATTEST, locale)?;
+    resolve_authenticated_ap2_tenant(headers, &auth, locale)
+}
+
+async fn ap2_service_auth_middleware(
+    State(state): State<Arc<Ap2RoleServiceState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let locale = resolve_locale(request.headers());
+    match authenticate_ap2_service_request(request.headers(), &state.auth, locale) {
+        Ok(tenant_id) => {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedAp2Tenant(tenant_id));
+            next.run(request).await
+        }
+        Err(err) => err.into_response(),
+    }
 }
 
 async fn challenge_handler(
-    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    State(state): State<Arc<Ap2RoleServiceState>>,
+    Extension(AuthenticatedAp2Tenant(tenant_id)): Extension<AuthenticatedAp2Tenant>,
     headers: HeaderMap,
 ) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
     let now = current_unix_secs().map_err(|_| {
         HttpApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1111,7 +1181,8 @@ async fn challenge_handler(
             "http.error.CLOCK_UNAVAILABLE",
         )
     })?;
-    verifier
+    state
+        .verifier
         .issue_challenge_async(&tenant_id, now)
         .await
         .map(Json)
@@ -1126,13 +1197,23 @@ async fn challenge_handler(
 }
 
 async fn attest_handler(
-    State(verifier): State<Arc<Ap2RoleVerifier>>,
+    State(state): State<Arc<Ap2RoleServiceState>>,
+    Extension(AuthenticatedAp2Tenant(tenant_id)): Extension<AuthenticatedAp2Tenant>,
     headers: HeaderMap,
-    Json(req): Json<Ap2AttestRequest>,
+    Json(mut req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
-    verifier
+    let server_now = current_unix_secs().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
+        )
+    })?;
+    req.now = server_now;
+    state
+        .verifier
         .attest_async(&tenant_id, &req)
         .await
         .map(Json)
@@ -1146,13 +1227,32 @@ async fn attest_handler(
         })
 }
 
+struct Ap2RoleServiceState {
+    verifier: Arc<Ap2RoleVerifier>,
+    auth: Arc<HttpAuthConfig>,
+}
+
 /// Axum router exposing the external AP2 v0.2 role verifier HTTP service.
-pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
-    Router::new()
-        .route("/health", get(health_handler))
+pub fn ap2_role_service_router(
+    verifier: Arc<Ap2RoleVerifier>,
+    auth_config: Arc<HttpAuthConfig>,
+) -> Router {
+    let state = Arc::new(Ap2RoleServiceState {
+        verifier,
+        auth: auth_config,
+    });
+    let protected = Router::new()
         .route("/v1/ap2/challenge", post(challenge_handler))
         .route("/v1/ap2/attest", post(attest_handler))
-        .with_state(verifier)
+        .layer(DefaultBodyLimit::max(AP2_MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            ap2_service_auth_middleware,
+        ))
+        .with_state(state);
+    Router::new()
+        .route("/health", get(health_handler))
+        .merge(protected)
 }
 
 /// HTTP client connector for talking to an external AP2 v0.2 role service.
@@ -1160,31 +1260,64 @@ pub fn ap2_role_service_router(verifier: Arc<Ap2RoleVerifier>) -> Router {
 pub struct HttpAp2RoleConnector {
     base_url: String,
     client: reqwest::Client,
+    delegation_key: Vec<u8>,
+    issuer: String,
 }
 
 impl HttpAp2RoleConnector {
-    pub fn new(base_url: impl Into<String>) -> Result<Self, String> {
+    pub fn new(base_url: impl Into<String>, delegation_key: Vec<u8>) -> Result<Self, String> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             return Err("AP2 role connector base_url must start with http:// or https://".into());
+        }
+        if delegation_key.is_empty() || delegation_key.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(
+                "FAIL_CLOSED: chave de delegação HMAC-SHA256 é obrigatória no HttpAp2RoleConnector"
+                    .into(),
+            );
         }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-        Ok(Self { base_url, client })
+        Ok(Self {
+            base_url,
+            client,
+            delegation_key,
+            issuer: "arkhe-runtime".to_owned(),
+        })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
+    fn mint_delegated_bearer(&self, tenant_id: &str) -> Result<String, String> {
+        let tenant = tenant_id.trim();
+        if tenant.is_empty() {
+            return Err("tenant_id must be non-empty".into());
+        }
+        let now = current_unix_secs()?;
+        let claims = DelegatedRuntimeTokenClaims {
+            tenant_id: tenant.to_owned(),
+            iss: self.issuer.clone(),
+            aud: RUNTIME_TOKEN_AUDIENCE.to_owned(),
+            scope: AP2_SCOPE_ATTEST.to_owned(),
+            iat: now,
+            exp: now + 60,
+            jti: uuid::Uuid::new_v4().to_string(),
+        };
+        sign_delegated_runtime_token(&claims, &self.delegation_key)
+            .map_err(|e| format!("falha ao assinar token delegado AP2: {e}"))
+    }
+
     pub async fn request_challenge(&self, tenant_id: &str) -> Result<Ap2ChallengeResponse, String> {
         let url = format!("{}/v1/ap2/challenge", self.base_url);
+        let token = self.mint_delegated_bearer(tenant_id)?;
         let resp = self
             .client
             .post(&url)
-            .header("x-tenant-id", tenant_id)
+            .bearer_auth(&token)
             .send()
             .await
             .map_err(|e| format!("AP2 role service challenge request failed: {e}"))?;
@@ -1206,10 +1339,11 @@ impl HttpAp2RoleConnector {
         request: &Ap2AttestRequest,
     ) -> Result<Ap2AttestResponse, String> {
         let url = format!("{}/v1/ap2/attest", self.base_url);
+        let token = self.mint_delegated_bearer(tenant_id)?;
         let resp = self
             .client
             .post(&url)
-            .header("x-tenant-id", tenant_id)
+            .bearer_auth(&token)
             .json(request)
             .send()
             .await
@@ -1227,7 +1361,26 @@ impl HttpAp2RoleConnector {
 
 struct RuntimeAp2ProxyState {
     connector: HttpAp2RoleConnector,
-    api_token: String,
+    auth: Arc<HttpAuthConfig>,
+}
+
+fn authenticate_proxy_request(
+    headers: &HeaderMap,
+    auth_config: &HttpAuthConfig,
+    locale: arkhe_l10n::Locale,
+) -> Result<String, HttpApiError> {
+    let auth = authenticate_delegated_bearer(
+        headers,
+        DelegatedAuthPolicy {
+            delegation_key: auth_config.delegation_key.as_deref(),
+            allow_static_dev_token: auth_config.allow_static_dev_token,
+            static_token: &auth_config.static_token,
+            static_actor: &auth_config.static_actor,
+            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+        },
+        locale,
+    )?;
+    resolve_authenticated_ap2_tenant(headers, &auth, locale)
 }
 
 fn check_proxy_bearer(
@@ -1246,13 +1399,29 @@ fn check_proxy_bearer(
     Ok(())
 }
 
+async fn ap2_proxy_auth_middleware(
+    State(state): State<Arc<RuntimeAp2ProxyState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let locale = resolve_locale(request.headers());
+    match authenticate_proxy_request(request.headers(), &state.auth, locale) {
+        Ok(tenant_id) => {
+            request
+                .extensions_mut()
+                .insert(AuthenticatedAp2Tenant(tenant_id));
+            next.run(request).await
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
 async fn runtime_ap2_challenge_handler(
     State(state): State<Arc<RuntimeAp2ProxyState>>,
+    Extension(AuthenticatedAp2Tenant(tenant_id)): Extension<AuthenticatedAp2Tenant>,
     headers: HeaderMap,
 ) -> Result<Json<Ap2ChallengeResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    check_proxy_bearer(&headers, &state.api_token, locale)?;
-    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
     state
         .connector
         .request_challenge(&tenant_id)
@@ -1270,12 +1439,20 @@ async fn runtime_ap2_challenge_handler(
 
 async fn runtime_ap2_attest_handler(
     State(state): State<Arc<RuntimeAp2ProxyState>>,
+    Extension(AuthenticatedAp2Tenant(tenant_id)): Extension<AuthenticatedAp2Tenant>,
     headers: HeaderMap,
-    Json(req): Json<Ap2AttestRequest>,
+    Json(mut req): Json<Ap2AttestRequest>,
 ) -> Result<Json<Ap2AttestResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    check_proxy_bearer(&headers, &state.api_token, locale)?;
-    let tenant_id = extract_ap2_tenant_id(&headers, locale)?;
+    let server_now = current_unix_secs().map_err(|_| {
+        HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "CLOCK_UNAVAILABLE",
+            "http.error.CLOCK_UNAVAILABLE",
+        )
+    })?;
+    req.now = server_now;
     state
         .connector
         .request_attestation(&tenant_id, &req)
@@ -1303,13 +1480,34 @@ async fn runtime_ap2_attest_handler(
 /// Authenticated runtime routes (`/v1/ap2/challenge` and `/v1/ap2/attest`) that
 /// delegate to the external `arkhe-ap2-role` service via `HttpAp2RoleConnector`.
 pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String) -> Router {
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: api_token,
+        static_actor: String::new(),
+        allow_static_dev_token: false,
+        delegation_key: Some(connector.delegation_key.clone()),
+        jti_replay_cache: Arc::new(JtiReplayCache::default()),
+    });
+    ap2_role_client_router_with_auth(connector, auth_config)
+}
+
+/// Authenticated runtime routes (`/v1/ap2/challenge` and `/v1/ap2/attest`) applying
+/// explicit [`HttpAuthConfig`] delegated authentication policy.
+pub fn ap2_role_client_router_with_auth(
+    connector: HttpAp2RoleConnector,
+    auth_config: Arc<HttpAuthConfig>,
+) -> Router {
     let state = Arc::new(RuntimeAp2ProxyState {
         connector,
-        api_token,
+        auth: auth_config,
     });
     Router::new()
         .route("/v1/ap2/challenge", post(runtime_ap2_challenge_handler))
         .route("/v1/ap2/attest", post(runtime_ap2_attest_handler))
+        .layer(DefaultBodyLimit::max(AP2_MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            ap2_proxy_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -1338,6 +1536,21 @@ pub fn build_required_ap2_role_router_from_env(
     build_required_ap2_role_router(url.as_deref(), api_token, required)
 }
 
+fn resolve_connector_delegation_key(fallback_token: &str) -> Vec<u8> {
+    for var in [
+        "ARKHE_AP2_ROLE_DELEGATION_KEY",
+        "ARKHE_RUNTIME_DELEGATION_KEY",
+    ] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.as_bytes().to_vec();
+            }
+        }
+    }
+    fallback_token.trim().as_bytes().to_vec()
+}
+
 /// Build the runtime's `/v1/ap2/*` router from an explicit optional URL, failing
 /// closed when `required` is `true` and the URL is absent or empty.
 pub fn build_required_ap2_role_router(
@@ -1352,7 +1565,8 @@ pub fn build_required_ap2_role_router(
         }
         return Ok(None);
     };
-    let connector = HttpAp2RoleConnector::new(trimmed)?;
+    let delegation_key = resolve_connector_delegation_key(api_token);
+    let connector = HttpAp2RoleConnector::new(trimmed, delegation_key)?;
     let base_url = connector.base_url().to_owned();
     let router = ap2_role_client_router(connector, api_token.to_owned());
     Ok(Some((base_url, router)))
@@ -1420,7 +1634,8 @@ pub fn build_ap2_role_router_with_policy(
     if let Some(raw) = role_url {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let connector = HttpAp2RoleConnector::new(trimmed)?;
+            let delegation_key = resolve_connector_delegation_key(api_token);
+            let connector = HttpAp2RoleConnector::new(trimmed, delegation_key)?;
             let base_url = connector.base_url().to_owned();
             let router = ap2_role_client_router(connector, api_token.to_owned());
             return Ok(Some((base_url, router)));

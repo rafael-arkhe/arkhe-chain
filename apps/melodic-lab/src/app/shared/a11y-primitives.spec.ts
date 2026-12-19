@@ -133,6 +133,35 @@ describe('Melodic Lab shared accessibility primitives and WCAG 2.2 tokens', () =
       expect(badge).toBeTruthy();
       expect(badge?.className).toContain('--arkhe-badge-accent-bg');
       expect(badge?.className).toContain('--arkhe-badge-accent-fg');
+      expect(badge?.className).not.toContain('text-[9px]');
+
+      const spectrumContainer = badge?.closest('div.relative');
+      expect(spectrumContainer).toBeTruthy();
+      expect(spectrumContainer?.className).not.toContain('overflow-hidden');
+
+      const shuffleButton = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes('Reembaralhar Negativos'),
+      );
+      expect(shuffleButton).toBeTruthy();
+      expect(shuffleButton?.className).toContain('melodic-control-border');
+      expect(shuffleButton?.className).not.toContain('border-slate-800');
+
+      const liveRegions = Array.from(
+        el.querySelectorAll<HTMLElement>('[role="status"][aria-live="polite"]'),
+      );
+      expect(
+        liveRegions.some(
+          (node) =>
+            node.textContent?.includes('CALIBRAÇÃO VÁLIDA') || node.textContent?.includes('NÃO CALIBRADO'),
+        ),
+      ).toBe(true);
+      expect(liveRegions.some((node) => node.textContent?.includes('Limiar τ ='))).toBe(true);
+
+      const icons = Array.from(el.querySelectorAll('mat-icon'));
+      expect(icons.length).toBeGreaterThan(0);
+      for (const icon of icons) {
+        expect(icon.getAttribute('aria-hidden')).toBe('true');
+      }
 
       const scatterButtons = Array.from(
         el.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),

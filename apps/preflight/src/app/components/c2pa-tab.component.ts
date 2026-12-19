@@ -1,5 +1,6 @@
 import {ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, output, signal} from '@angular/core';
 import {MatIconModule} from '@angular/material/icon';
+import {ArkheScrollRegionDirective} from '@arkhe/preflight-a11y';
 import {C2PAAssertion, C2PAManifestDetail} from '../models/arkhe.types';
 import {C2paInspectState, C2paVerifiedStatus} from '../models/tab-views.types';
 import {C2paInspectionStore} from '../services/c2pa-inspection.store';
@@ -8,7 +9,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
 @Component({
   selector: 'app-c2pa-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MatIconModule, C2paAlertBannerComponent],
+  imports: [MatIconModule, ArkheScrollRegionDirective, C2paAlertBannerComponent],
   template: `
     <div class="space-y-4">
       <app-c2pa-alert-banner />
@@ -40,6 +41,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
         @for (card of targetCards(); track card.target) {
           <section
             [attr.data-testid]="'c2pa-card-' + card.target"
+            [attr.aria-labelledby]="'c2pa-card-heading-' + card.target"
             tabindex="-1"
             class="bg-slate-900/60 border rounded-2xl flex flex-col justify-between transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-400/60"
             [class.border-cyan-500/50]="resolvedActiveTarget() === card.target"
@@ -49,7 +51,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
               <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
                 <div class="flex items-center gap-2 min-w-0">
                   <mat-icon class="text-[20px] shrink-0" [class]="card.iconClass" aria-hidden="true" svgIcon="audio_file"></mat-icon>
-                  <span class="font-bold text-sm truncate" [class]="card.titleClass">
+                  <span [id]="'c2pa-card-heading-' + card.target" class="font-bold text-sm truncate" [class]="card.titleClass">
                     Manifesto C2PA · Alvo {{ card.target }}
                   </span>
                 </div>
@@ -370,6 +372,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                     <p class="text-[11px] font-semibold text-slate-300">JSON do Manifesto</p>
                     <pre
                       [attr.data-testid]="'c2pa-manifest-json-' + card.target"
+                      [arkheScrollRegion]="'JSON do manifesto C2PA do Alvo ' + card.target"
                       class="max-h-72 overflow-auto rounded-lg bg-slate-900/90 border border-slate-800 p-3 text-[11px] font-mono text-slate-200 whitespace-pre-wrap break-words">{{ formatManifestJson(card.target, card.manifest, card.verified, card.inspectState, card.fileName) }}</pre>
                   </div>
                 </div>
@@ -387,11 +390,11 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 class="w-full py-2 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 [class.bg-cyan-500/20]="card.target === 'A'"
                 [class.hover:bg-cyan-500/30]="card.target === 'A'"
-                [class.border-cyan-500/40]="card.target === 'A'"
+                [class.border-cyan-500]="card.target === 'A'"
                 [class.text-cyan-200]="card.target === 'A'"
                 [class.bg-amber-500/20]="card.target === 'B'"
                 [class.hover:bg-amber-500/30]="card.target === 'B'"
-                [class.border-amber-500/40]="card.target === 'B'"
+                [class.border-amber-500]="card.target === 'B'"
                 [class.text-amber-200]="card.target === 'B'">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="policy"></mat-icon>
                 <span>{{ card.detailExpanded ? 'Ocultar Manifesto Completo' : 'Inspecionar Manifesto Completo' }}</span>
@@ -406,7 +409,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 [attr.data-testid]="'c2pa-toggle-integrity-' + card.target"
                 [disabled]="card.source === 'local'"
                 (click)="onToggleIntegrity(card.target)"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Integridade
               </button>
               <button
@@ -414,7 +417,7 @@ import {C2paAlertBannerComponent} from './c2pa-alert-banner.component';
                 [attr.data-testid]="'c2pa-toggle-trust-' + card.target"
                 [disabled]="card.source === 'local'"
                 (click)="onToggleTrust(card.target)"
-                class="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
+                class="flex-1 py-2 rounded-xl border preflight-control-border bg-slate-800 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-xs text-slate-200 cursor-pointer transition-colors">
                 Alternar Confiança (I10c)
               </button>
             </div>
@@ -512,13 +515,15 @@ export class C2paTabComponent {
   constructor() {
     effect(() => {
       const expanded = this.c2paStore.expandedTargetDetail();
+      const pendingFocus = this.c2paStore.pendingExternalFocusTarget();
       if (!expanded) return;
       if (expanded === 'A') {
         this.assertionsExpandedA.set(true);
       } else {
         this.assertionsExpandedB.set(true);
       }
-      if (typeof document !== 'undefined') {
+      if (pendingFocus === expanded && typeof document !== 'undefined') {
+        this.c2paStore.clearExternalFocusTarget();
         queueMicrotask(() => {
           const cardEl = this.hostRef.nativeElement.querySelector<HTMLElement>(
             `[data-testid="c2pa-card-${expanded}"]`,

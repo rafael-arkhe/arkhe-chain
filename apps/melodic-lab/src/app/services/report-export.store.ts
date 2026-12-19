@@ -46,6 +46,7 @@ export class ReportExportStore implements ReportExportStoreContract {
   });
 
   private async exportReport(): Promise<PipelineReport> {
+    await this.pipeline.ensureAllPresetsLoaded();
     const report = this.pipeline.generatedReport();
     const digest = await crypto.subtle.digest(
       'SHA-256',
@@ -75,6 +76,9 @@ export class ReportExportStore implements ReportExportStoreContract {
       await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
       this.historyError.set(false);
       this.copied.set(true);
+      const message = 'JSON do relatório copiado para a área de transferência.';
+      this.status.set(message);
+      this.statusState.set({ tone: 'success', message });
       setTimeout(() => this.copied.set(false), 2000);
     } catch {
       this.historyError.set(true);

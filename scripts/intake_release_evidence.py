@@ -44,6 +44,7 @@ GATE_SUBDIRS: dict[str, str] = {
     "windows_signed_release": "windows",
     "podman_runtime_containment": "podman",
     "onprem_production_profile": "onprem",
+    "acal_epistemic_qualification": "acal",
     "onprem_staging_rehearsal": "onprem-staging",
 }
 
@@ -123,6 +124,7 @@ def build_m1_bundle_from_report(
     public_key_id: str | None = None,
     signature_hex: str | None = None,
     signed_at_utc: str | None = None,
+    packages_cognitive_modules: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate a submitted Gate 0 report via canonical verifier and build an M1 evidence bundle."""
     verifier = _load_canonical_gate0_verifier(root)
@@ -163,6 +165,7 @@ def build_m1_bundle_from_report(
         "independence_confirmed": True,
         "clean_environment_confirmed": True,
         "no_private_secrets_confirmed": True,
+        "packages_cognitive_modules": bool(packages_cognitive_modules),
     }
     bundle = attach_signature_metadata(
         payload,
