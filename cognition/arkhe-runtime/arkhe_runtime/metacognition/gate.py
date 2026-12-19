@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -194,14 +195,23 @@ class MetacognitiveGate:
         self.interrupt_authority = interrupt_authority
         self.rollback_manager = rollback_manager
         self.trajectory_evaluator = trajectory_evaluator
+        self._lock = threading.RLock()
         self.graduated_response = GraduatedResponse(initial_stage)
         self.authority_key_registry: AuthorityKeyRegistry | None = authority_key_registry
         self.active_epoch_id: int = active_epoch_id
-        self.ditl_replay_registry: DitlReplayRegistry = (
-            ditl_replay_registry if ditl_replay_registry is not None else DitlReplayRegistry()
-        )
+        if ditl_replay_registry is not None:
+            self.ditl_replay_registry: DitlReplayRegistry = ditl_replay_registry
+        elif isinstance(getattr(interrupt_authority, "replay_registry", None), DitlReplayRegistry):
+            self.ditl_replay_registry = interrupt_authority.replay_registry
+        else:
+            self.ditl_replay_registry = DitlReplayRegistry()
         self.require_authority_token: bool = bool(require_authority_token)
         self._pending_provisional_tokens: dict[str, ProvisionalPermissionToken] = {}
+
+    def _interrupt_authority_stage(self) -> GraduatedStage:
+        graduated = getattr(self.interrupt_authority, "graduated_response", None)
+        stage = getattr(graduated, "current_stage", GraduatedStage.NOMINAL)
+        return stage if isinstance(stage, GraduatedStage) else GraduatedStage.NOMINAL
 
     def _try_rollback(
         self,
@@ -279,6 +289,34 @@ class MetacognitiveGate:
         Returns `(decision, needs_rollback, reason_prefix)` where `reason_prefix`,
         when set, is used by `enforce()` to format combined rollback errors.
         """
+        with self._lock:
+            return self._evaluate_core_locked(
+                profile,
+                trajectory,
+                objective,
+                halted=halted,
+                requested_stage=requested_stage,
+                authority_token=authority_token,
+                revoked_token_ids=revoked_token_ids,
+                required_capability=required_capability,
+                ditl_approval_hash=ditl_approval_hash,
+                commit_stage=commit_stage,
+            )
+
+    def _evaluate_core_locked(
+        self,
+        profile: MetacognitiveProfile,
+        trajectory: Any = None,
+        objective: Any = None,
+        *,
+        halted: bool = False,
+        requested_stage: GraduatedStage | None = None,
+        authority_token: AuthorityToken | None = None,
+        revoked_token_ids: AbstractSet[str] | None = None,
+        required_capability: str | None = None,
+        ditl_approval_hash: DitlApprovalEnvelope | Mapping[str, Any] | str | None = None,
+        commit_stage: bool = False,
+    ) -> tuple[GateDecision, bool, str | None]:
         prev_stage = self.graduated_response.current_stage
 
         containment = check_containment(
@@ -442,11 +480,99 @@ class MetacognitiveGate:
                 "Fail-closed halt: ",
             )
 
-        if hasattr(self.interrupt_authority, "epoch_id"):
+        approved_token: ProvisionalPermissionToken | None = None
+        if commit_stage and hasattr(self.interrupt_authority, "epoch_id"):
             self.interrupt_authority.epoch_id = self.active_epoch_id
 
         try:
-            signal = self.interrupt_authority.analyze_profile(profile)
+            if not commit_stage:
+                preview_fn = getattr(self.interrupt_authority, "preview_profile", None)
+                auth_cls = type(self.interrupt_authority)
+                use_preview = callable(preview_fn) and (
+                    getattr(auth_cls, "preview_profile", None)
+                    is not InterruptAuthority.preview_profile
+                    or getattr(auth_cls, "analyze_profile", None)
+                    is InterruptAuthority.analyze_profile
+                )
+                if use_preview:
+                    signal = preview_fn(profile)
+                else:
+                    signal = self.interrupt_authority.analyze_profile(profile)
+            else:
+                direct_ditl_token: ProvisionalPermissionToken | None = None
+                if (
+                    can_attempt_ditl_lift
+                    and ditl_approval_hash is not None
+                    and self._interrupt_authority_stage() >= GraduatedStage.SANDBOX_HOLD
+                ):
+                    preview_fn = getattr(self.interrupt_authority, "preview_profile", None)
+                    preview_sig = preview_fn(profile) if callable(preview_fn) else None
+                    if (
+                        isinstance(preview_sig, InterruptSignal)
+                        and preview_sig.provisional_token is None
+                        and preview_sig.requires_interrupt
+                        and preview_sig.stage is GraduatedStage.SANDBOX_HOLD
+                    ):
+                        try:
+                            parsed_env = DitlApprovalEnvelope.parse(ditl_approval_hash)
+                        except ValueError:
+                            parsed_env = None
+                        pending = (
+                            self._pending_provisional_tokens.get(parsed_env.token_id)
+                            if parsed_env is not None
+                            else None
+                        )
+                        if (
+                            pending is not None
+                            and pending.operation_id == "metacognitive_profile_gate"
+                        ):
+                            try:
+                                candidate = pending.approve_ditl(
+                                    ditl_approval_hash,
+                                    key_registry=self.authority_key_registry,
+                                    expected_epoch_id=self.active_epoch_id,
+                                    replay_registry=self.ditl_replay_registry,
+                                )
+                            except ValueError as exc:
+                                err = str(exc)
+                                stage_now = self._escalate_stage_for_rejection(
+                                    GraduatedStage.SANDBOX_HOLD,
+                                    reason=f"epistemic_hold_ditl_rejected: {err}",
+                                    commit_stage=commit_stage,
+                                )
+                                return (
+                                    GateDecision(
+                                        allowed=False,
+                                        action="halt",
+                                        reason=f"Fail-closed EpistemicHold: {err}",
+                                        interrupt_signal=preview_sig,
+                                        error=err,
+                                        stage=stage_now,
+                                        previous_stage=prev_stage,
+                                        provisional_token=pending,
+                                        epistemic_hold=True,
+                                    ),
+                                    True,
+                                    None,
+                                )
+                            if candidate.is_actuation_allowed(
+                                self.authority_key_registry,
+                                expected_epoch_id=self.active_epoch_id,
+                            ):
+                                direct_ditl_token = candidate
+
+                if direct_ditl_token is not None:
+                    signal = self.interrupt_authority.analyze_profile(
+                        profile,
+                        ditl_token=direct_ditl_token,
+                        trusted_keys=self.authority_key_registry,
+                        replay_registry=self.ditl_replay_registry,
+                    )
+                    if isinstance(signal, InterruptSignal) and not signal.requires_interrupt:
+                        self._pending_provisional_tokens.pop(direct_ditl_token.token_id, None)
+                        approved_token = direct_ditl_token
+                else:
+                    signal = self.interrupt_authority.analyze_profile(profile)
         except Exception as exc:
             err = str(exc)
             return (
@@ -494,7 +620,6 @@ class MetacognitiveGate:
                 None,
             )
 
-        approved_token: ProvisionalPermissionToken | None = None
         if signal.provisional_token is not None:
             token = replace(signal.provisional_token, epoch_id=self.active_epoch_id)
             if ditl_approval_hash is not None:
@@ -797,6 +922,45 @@ class MetacognitiveGate:
 
         if approved_token is not None and effective_stage is GraduatedStage.SANDBOX_HOLD:
             if commit_stage:
+                if self._interrupt_authority_stage() >= GraduatedStage.SANDBOX_HOLD:
+                    sync_signal = self.interrupt_authority.analyze_profile(
+                        MetacognitiveProfile(
+                            metacognitive_accuracy=VerificationOutcome.PASS,
+                            error_recovery=VerificationOutcome.PASS,
+                        ),
+                        ditl_token=approved_token,
+                        trusted_keys=self.authority_key_registry,
+                        replay_registry=self.ditl_replay_registry,
+                    )
+                    if (
+                        not isinstance(sync_signal, InterruptSignal)
+                        or sync_signal.requires_interrupt
+                    ):
+                        sync_err = (
+                            sync_signal.reason
+                            if isinstance(sync_signal, InterruptSignal)
+                            else "InterruptAuthority refused DITL de-escalation."
+                        )
+                        return (
+                            GateDecision(
+                                allowed=False,
+                                action="halt",
+                                reason=f"Fail-closed EpistemicHold: {sync_err}",
+                                interrupt_signal=(
+                                    sync_signal
+                                    if isinstance(sync_signal, InterruptSignal)
+                                    else signal
+                                ),
+                                verdict=verdict,
+                                error=sync_err,
+                                stage=self.graduated_response.current_stage,
+                                previous_stage=prev_stage,
+                                provisional_token=approved_token,
+                                epistemic_hold=True,
+                            ),
+                            True,
+                            None,
+                        )
                 self.graduated_response.transition(
                     GraduatedStage.THROTTLED,
                     reason="ditl_epistemic_hold_approved",

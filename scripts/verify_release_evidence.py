@@ -140,6 +140,92 @@ ACAL_EPISTEMIC_LABELS = (
     "NÃO ENCONTRADO",
 )
 ACAL_FORBIDDEN_RELEASE_LABELS = ("HIPÓTESE", "NÃO ENCONTRADO")
+FORBIDDEN_PRODUCER_MODULE_PREFIXES: tuple[str, ...] = (
+    "arkhe_runtime",
+    "arkhe",
+    "agi_n1_copilot",
+)
+ALLOWED_AGI_CORE_MODULES: frozenset[str] = frozenset({"agi_core", "agi_core.receipt_kernel"})
+OBSERVATIONAL_TELEMETRY_KINDS: frozenset[str] = frozenset(
+    {
+        "telemetry",
+        "observational_telemetry",
+        "observational",
+        "metrics",
+        "metric",
+        "trace",
+        "log",
+        "logs",
+        "self_report",
+        "unattested_telemetry",
+    }
+)
+EVIDENCE_TCB_ISOLATION_VIOLATION = "EVIDENCE_TCB_ISOLATION_VIOLATION"
+EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN = "EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN"
+_TELEMETRY_KIND_FIELDS: tuple[str, ...] = (
+    "evidence_kind",
+    "record_kind",
+    "payload_kind",
+    "kind",
+    "source",
+    "attestation_kind",
+    "proof_kind",
+)
+
+
+def find_forbidden_producer_modules(
+    loaded_modules: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Return loaded modules that violate the independent verifier TCB boundary."""
+    modules = sys.modules if loaded_modules is None else loaded_modules
+    leaked: list[str] = []
+    for mod in sorted(modules.keys()):
+        if any(
+            mod == prefix or mod.startswith(f"{prefix}.")
+            for prefix in FORBIDDEN_PRODUCER_MODULE_PREFIXES
+        ):
+            leaked.append(mod)
+            continue
+        if (mod == "agi_core" or mod.startswith("agi_core.")) and (
+            mod not in ALLOWED_AGI_CORE_MODULES
+        ):
+            leaked.append(mod)
+    return tuple(leaked)
+
+
+def assert_verifier_tcb_isolated(loaded_modules: dict[str, Any] | None = None) -> None:
+    """Fail closed if any producer runtime module is loaded in the verifier process."""
+    leaked = find_forbidden_producer_modules(loaded_modules)
+    if leaked:
+        raise AssertionError(
+            f"[{EVIDENCE_TCB_ISOLATION_VIOLATION}] Producer runtime modules loaded in verifier: "
+            f"{list(leaked)}"
+        )
+
+
+def _validate_not_observational_telemetry(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> None:
+    """Fail-closed barrier rejecting observational telemetry payloads masquerading as proof."""
+    if bundle.get("telemetry_only") is True or bundle.get("observational_only") is True:
+        _add_error(
+            errors,
+            EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN,
+            "telemetry_only",
+            "Observational telemetry payload cannot be accepted as cryptographic proof or CONFIRMADO receipt",
+        )
+    for field in _TELEMETRY_KIND_FIELDS:
+        raw_val = bundle.get(field)
+        if isinstance(raw_val, str) and raw_val.strip().lower() in OBSERVATIONAL_TELEMETRY_KINDS:
+            _add_error(
+                errors,
+                EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN,
+                field,
+                f"Observational telemetry marker {field}={raw_val!r} is forbidden as release proof",
+            )
+
+
 ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
     {
         "tau_floor",
@@ -678,6 +764,7 @@ def _validate_acal_epistemic_attestation(
         return
 
     extra_keys = sorted(set(attestation.keys()) - ACAL_ATTESTATION_ALLOWED_KEYS)
+    _validate_not_observational_telemetry(attestation, errors)
     if extra_keys:
         _add_error(
             errors,
@@ -1587,6 +1674,7 @@ def verify_evidence_bundle(
     trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed signed evidence bundle JSON object offline."""
+    assert_verifier_tcb_isolated()
     errors: list[dict[str, Any]] = []
     if not isinstance(bundle, dict):
         _add_error(
@@ -1600,6 +1688,8 @@ def verify_evidence_bundle(
             "error_codes": ["EVIDENCE_INVALID_JSON_OBJECT"],
             "errors": errors,
         }
+
+    _validate_not_observational_telemetry(bundle, errors)
 
     schema = bundle.get("schema")
     gate = SUPPORTED_SCHEMAS.get(str(schema))
