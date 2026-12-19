@@ -269,13 +269,12 @@ class InterruptAuthority:
                     assert ditl_token.ditl_envelope is not None
                     envelope = ditl_token.ditl_envelope
 
-                    if (
-                        not isinstance(ditl_token.stage, GraduatedStage)
-                        or ditl_token.stage is not prev_stage
-                    ):
+                    if not isinstance(ditl_token.stage, GraduatedStage) or int(
+                        ditl_token.stage
+                    ) < int(prev_stage):
                         reason = (
                             "Fail-closed latch: DITL token stage "
-                            f"{ditl_token.stage!r} does not match active stage {prev_stage.name}."
+                            f"{ditl_token.stage!r} is insufficient for active stage {prev_stage.name}."
                         )
                         stage = self.graduated_response.current_stage
                         return InterruptSignal(

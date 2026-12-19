@@ -2399,8 +2399,7 @@ def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
         pass_profile,
         ditl_token=lifted_b.provisional_token,
         trusted_keys=registry,
-        now_unix_secs=now,
+        now_unix_secs=time.time(),
     )
     assert replayed_direct.requires_interrupt is True
     assert "replay" in replayed_direct.reason.lower()
-
