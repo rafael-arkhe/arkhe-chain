@@ -9,6 +9,11 @@
 //! - HTTP methods are normalized to RFC verbs with `"_OTHER"` fallback.
 
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use opentelemetry::{
+    global,
+    metrics::{Counter, Gauge, Meter},
+    KeyValue,
+};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{
@@ -41,6 +46,143 @@ pub const ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC: &str = "arkhe_acal_schema_rejecti
 
 /// Canonical Prometheus counter name for ACAL epistemic `τ` decisions.
 pub const ACAL_TAU_DECISIONS_TOTAL_METRIC: &str = "arkhe_acal_tau_decisions_total";
+
+/// Nome canônico do `Meter` OpenTelemetry usado para exportar as séries `arkhe_acal_*`.
+pub const ACAL_OTLP_METER_NAME: &str = "arkhe-acal";
+
+/// Atributo OTLP/Prometheus de serviço preservado nas regras de `ops/prometheus/slo-rules.yml`.
+pub const ACAL_SERVICE_ATTR: &str = "service";
+
+/// Atributo OTLP/Prometheus de módulo ablatável (`arkhe_acal_ablation_module_active`).
+pub const ACAL_MODULE_ATTR: &str = "module";
+
+/// Atributo OTLP/Prometheus de motivo de rejeição (`arkhe_acal_schema_rejections_total`).
+pub const ACAL_REASON_ATTR: &str = "reason";
+
+/// Atributo OTLP/Prometheus de status epistêmico `τ` (`arkhe_acal_tau_decisions_total`).
+pub const ACAL_STATUS_ATTR: &str = "status";
+
+/// Conjunto obrigatório de atributos de baixa cardinalidade preservados pelo pipeline OTLP.
+pub const ACAL_OTLP_REQUIRED_ATTRIBUTES: [&str; 4] = [
+    ACAL_SERVICE_ATTR,
+    ACAL_MODULE_ATTR,
+    ACAL_REASON_ATTR,
+    ACAL_STATUS_ATTR,
+];
+
+/// Contrato de instrumentos OpenTelemetry (`opentelemetry::metrics`) correspondente às
+/// cinco séries canônicas `arkhe_acal_*` exigidas por `ops/prometheus/slo-rules.yml`.
+#[derive(Debug, Clone)]
+pub struct AcalOtlpInstruments {
+    calibration_error: Gauge<f64>,
+    metacognitive_noise: Gauge<f64>,
+    ablation_module_active: Gauge<f64>,
+    schema_rejections_total: Counter<u64>,
+    tau_decisions_total: Counter<u64>,
+}
+
+impl AcalOtlpInstruments {
+    /// Instancia os cinco instrumentos `arkhe_acal_*` a partir de um [`Meter`] explícito.
+    pub fn from_meter(meter: &Meter) -> Self {
+        Self {
+            calibration_error: meter
+                .f64_gauge(ACAL_CALIBRATION_ERROR_METRIC)
+                .with_description(
+                    "Latest ACAL calibration error in [0.0, 1.0], labeled by service.",
+                )
+                .build(),
+            metacognitive_noise: meter
+                .f64_gauge(ACAL_METACOGNITIVE_NOISE_METRIC)
+                .with_description(
+                    "Latest ACAL metacognitive noise level in [0.0, 1.0], labeled by service.",
+                )
+                .build(),
+            ablation_module_active: meter
+                .f64_gauge(ACAL_ABLATION_MODULE_ACTIVE_METRIC)
+                .with_description(
+                    "ACAL ablation module status (1 = active, 0 = lesioned/inactive), labeled by service and module.",
+                )
+                .build(),
+            schema_rejections_total: meter
+                .u64_counter(ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC)
+                .with_description(
+                    "Total fail-closed ACAL_SCHEMA_INVALID rejections, labeled by service and bounded reason.",
+                )
+                .build(),
+            tau_decisions_total: meter
+                .u64_counter(ACAL_TAU_DECISIONS_TOTAL_METRIC)
+                .with_description(
+                    "Total ACAL evaluations classified by epistemic tau status, labeled by service and status.",
+                )
+                .build(),
+        }
+    }
+
+    /// Instancia os cinco instrumentos `arkhe_acal_*` a partir do `Meter` global
+    /// `global::meter("arkhe-acal")`.
+    pub fn global() -> Self {
+        let meter = global::meter(ACAL_OTLP_METER_NAME);
+        Self::from_meter(&meter)
+    }
+
+    /// Registra o gauge `arkhe_acal_calibration_error` com o atributo `service`.
+    pub fn record_calibration_error(&self, service: &'static str, value: f64) {
+        self.calibration_error.record(
+            sanitize_unit_interval(value),
+            &[KeyValue::new(ACAL_SERVICE_ATTR, service)],
+        );
+    }
+
+    /// Registra o gauge `arkhe_acal_metacognitive_noise` com o atributo `service`.
+    pub fn record_metacognitive_noise(&self, service: &'static str, value: f64) {
+        self.metacognitive_noise.record(
+            sanitize_unit_interval(value),
+            &[KeyValue::new(ACAL_SERVICE_ATTR, service)],
+        );
+    }
+
+    /// Registra o gauge `arkhe_acal_ablation_module_active` com os atributos `service` e `module`.
+    pub fn record_ablation_state(
+        &self,
+        service: &'static str,
+        module: AcalAblationModule,
+        active: bool,
+    ) {
+        self.ablation_module_active.record(
+            if active { 1.0 } else { 0.0 },
+            &[
+                KeyValue::new(ACAL_SERVICE_ATTR, service),
+                KeyValue::new(ACAL_MODULE_ATTR, module.as_str()),
+            ],
+        );
+    }
+
+    /// Incrementa o contador `arkhe_acal_schema_rejections_total` com os atributos `service` e `reason`.
+    pub fn record_schema_rejection(
+        &self,
+        service: &'static str,
+        reason: AcalSchemaRejectionReason,
+    ) {
+        self.schema_rejections_total.add(
+            1,
+            &[
+                KeyValue::new(ACAL_SERVICE_ATTR, service),
+                KeyValue::new(ACAL_REASON_ATTR, reason.as_str()),
+            ],
+        );
+    }
+
+    /// Incrementa o contador `arkhe_acal_tau_decisions_total` com os atributos `service` e `status`.
+    pub fn record_tau_decision(&self, service: &'static str, status: AcalTauDecisionStatus) {
+        self.tau_decisions_total.add(
+            1,
+            &[
+                KeyValue::new(ACAL_SERVICE_ATTR, service),
+                KeyValue::new(ACAL_STATUS_ATTR, status.as_str()),
+            ],
+        );
+    }
+}
 
 /// Bounded low-cardinality label values for `arkhe_acal_ablation_module_active{module}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
