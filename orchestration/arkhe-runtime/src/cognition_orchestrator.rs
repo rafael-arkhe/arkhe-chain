@@ -726,9 +726,35 @@ where
         self
     }
 
+    /// Conecta o serviço observacional [`AcalMonitor`] compartilhado sem conceder
+    /// autoridade de autorização fora do `ContainmentGate`.
     pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
         self.acal_monitor = Some(monitor);
         self
+    }
+
+    /// Retorna o monitor ACAL observacional acoplado, se configurado.
+    pub fn acal_monitor(&self) -> Option<&Arc<dyn AcalMonitor>> {
+        self.acal_monitor.as_ref()
+    }
+
+    fn observe_acal_route(&self, route: &str, record: &WorkerExecutionRecord) {
+        if let Some(ref monitor) = self.acal_monitor {
+            let obs = monitor.observe_cognitive_route_step(
+                route,
+                arkhe_core::Digest32(record.digest().0),
+                record.confidence_bps,
+            );
+            tracing::debug!(
+                service = "arkhe-runtime",
+                acal_route = %obs.route,
+                acal_step_index = obs.step_index,
+                acal_monitored_evaluations = obs.monitored_evaluations,
+                acal_tau_label = %obs.tau_label,
+                acal_effective_noise = obs.effective_noise,
+                "observação ACAL registrada na rota cognitiva sem alterar ContainmentGate"
+            );
+        }
     }
 
     fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
@@ -821,6 +847,8 @@ where
             )
             .await?;
 
+        self.observe_acal_route("/v1/cognition/simulate", &record);
+
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
         } else {
@@ -898,6 +926,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/plan", &record);
 
         let containment_decision = if requires_containment {
             Some(self.enforce_containment(&request.intent, request.policy.as_ref(), &record)?)
@@ -1027,6 +1057,8 @@ where
                 policy_digest,
             )
             .await?;
+
+        self.observe_acal_route("/v1/cognition/shadow-rsi", &record);
 
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
@@ -1159,6 +1191,8 @@ where
             )
             .await?;
 
+        self.observe_acal_route("/v1/cognition/rag/ground", &record);
+
         let containment_decision = if let Some(ref intent) = request.protected_intent {
             Some(self.enforce_containment(intent, request.policy.as_ref(), &record)?)
         } else {
@@ -1198,22 +1232,20 @@ where
 }
 
 fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
-    if let Some(label) = acal_snapshot
-        .and_then(|s| s.last_tau_label.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return label.to_string();
-    }
     match status {
-        HistoryStatus::DescriptiveMetricsAvailable => {
-            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
-                .as_tau_label()
-                .to_string()
-        }
         HistoryStatus::InsufficientHistory => {
             TauEpistemicStatus::Hipotese.as_tau_label().to_string()
         }
+        HistoryStatus::DescriptiveMetricsAvailable => acal_snapshot
+            .and_then(|s| s.last_tau_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                    .as_tau_label()
+                    .to_string()
+            }),
     }
 }
 
