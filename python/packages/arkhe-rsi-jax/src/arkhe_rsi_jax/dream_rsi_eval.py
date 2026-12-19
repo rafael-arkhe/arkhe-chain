@@ -33,7 +33,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +64,29 @@ DEFAULT_MAX_ECE_REGRESSION_BPS = rsi_evidence.DEFAULT_MAX_ECE_REGRESSION_BPS
 DEFAULT_MAX_ECE_BPS = 10_000
 DEFAULT_ACAL_PROVENANCE = "in_memory_simulation"
 DEFAULT_ACAL_TAU_STATUS = "DERIVADO"
+DREAM_RSI_ACAL_METRICS_KEY = "acal_calibration"
+DREAM_RSI_ACAL_IPC_KEY = "acal_ipc_calibration"
+
+
+class DreamRSIEvaluationResult(TypedDict):
+    """Contrato unificado de retorno de ``run_dream_rsi_evaluation``.
+
+    - ``acal_calibration`` carrega ``AcalCalibrationMetrics`` (mesmo esquema de
+      ``report["acal_calibration"]`` e ``extensions["acal_calibration"]``).
+    - ``acal_ipc_calibration`` carrega o bloco assinado ``acal-ipc/v2`` (mesmo
+      esquema de ``extensions["acal_ipc_calibration"]``, cujo
+      ``calibration_report`` é exposto em ``report["acal_ipc_calibration"]``).
+    """
+
+    aborted: bool
+    abort_reason: str | None
+    acal_gate: dict[str, Any]
+    report: dict[str, Any]
+    evidence_bundle: dict[str, Any]
+    extensions: dict[str, Any]
+    worker_record: dict[str, Any] | None
+    acal_calibration: dict[str, int | str]
+    acal_ipc_calibration: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -777,7 +800,7 @@ def run_dream_rsi_evaluation(
         ]
         | None
     ) = None,
-) -> dict[str, Any]:
+) -> DreamRSIEvaluationResult:
     """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed."""
     if not math.isfinite(lr) or lr <= 0.0:
         raise ValueError(f"lr deve ser finito e positivo, recebido: {lr!r}")
