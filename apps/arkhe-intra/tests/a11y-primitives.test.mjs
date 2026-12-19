@@ -288,3 +288,137 @@ test('No generic <div> in apps/arkhe-intra/**/*.tsx applies aria-label without a
     'equipe.css must reset padding on .equipe-issued-list',
   );
 });
+
+test('RevisionComparator exposes sr-only diff labels, live VerificationPill status, group roles, and thead/th column headers', () => {
+  const comparator = readFileSync(join(root, 'components/revision-comparator.tsx'), 'utf8');
+
+  assert.match(
+    comparator,
+    /<div className="comparator-verify-item" role="status" aria-live="polite">/,
+    'VerificationPill must expose role="status" aria-live="polite" for async BLAKE3 updates (SC 4.1.3)',
+  );
+  assert.ok(
+    comparator.includes('<div className="comparator-verify-bar" role="group" aria-label="Integridade BLAKE3 das revisões selecionadas">'),
+    'comparator-verify-bar must declare role="group" with its aria-label (SC 4.1.2)',
+  );
+  assert.ok(
+    comparator.includes('<div className="comparator-meta-diffs" role="group" aria-label="Alterações de metadados">'),
+    'comparator-meta-diffs must declare role="group" with its aria-label (SC 4.1.2)',
+  );
+  assert.ok(
+    comparator.includes('<span className="sr-only">Removido: </span>'),
+    'changedMeta removed line must provide sr-only equivalent alongside aria-hidden "-" marker (SC 1.4.1 / 1.3.1)',
+  );
+  assert.ok(
+    comparator.includes('<span className="sr-only">Adicionado: </span>'),
+    'changedMeta added line must provide sr-only equivalent alongside aria-hidden "+" marker (SC 1.4.1 / 1.3.1)',
+  );
+  assert.match(
+    comparator,
+    /<table className="comparator-table">[\s\S]*?<thead>\s*<tr>\s*<th scope="col">Linha base<\/th>\s*<th scope="col">Linha alvo<\/th>\s*<th scope="col">Alteração<\/th>\s*<th scope="col">Conteúdo<\/th>\s*<\/tr>\s*<\/thead>/,
+    '.comparator-table must define <thead> with <th scope="col"> headers for Linha base, Linha alvo, Alteração, and Conteúdo (SC 1.3.1)',
+  );
+});
+
+test('Draft autosave status uses role="status" aria-live="polite" and moves focus on discard or closing .draft-confirm-prompt', () => {
+  const novo = readFileSync(join(root, 'app/documentos/novo/page.tsx'), 'utf8');
+  assert.match(
+    novo,
+    /<span className="field-help">\s*<span role="status" aria-live="polite">/,
+    'novo/page.tsx autosave indicator must expose role="status" aria-live="polite" (SC 4.1.3)',
+  );
+  assert.match(
+    novo,
+    /function handleDiscardDraft\(\)[\s\S]*?titleInputRef\.current\?\.focus\(\)/,
+    'novo/page.tsx handleDiscardDraft must restore focus to titleInputRef (SC 2.4.3)',
+  );
+  assert.match(
+    novo,
+    /function handleCancelPendingTemplate\(\)[\s\S]*?templateButtonRefs\.current\[templateId\]\?\.focus\(\)/,
+    'novo/page.tsx cancelling .draft-confirm-prompt must restore focus to the template pill button (SC 2.4.3)',
+  );
+  assert.match(
+    novo,
+    /onClick=\{\(\) => applyTemplate\(pendingTemplate, true\)\}/,
+    'novo/page.tsx confirming .draft-confirm-prompt must move focus to the editor field (SC 2.4.3)',
+  );
+
+  const detail = readFileSync(join(root, 'components/document-detail.tsx'), 'utf8');
+  assert.match(
+    detail,
+    /<span className="field-help">\s*<span role="status" aria-live="polite">/,
+    'document-detail.tsx autosave indicator must expose role="status" aria-live="polite" (SC 4.1.3)',
+  );
+  assert.match(
+    detail,
+    /function handleDiscardDraft\(\)[\s\S]*?titleInputRef\.current\?\.focus\(\)/,
+    'document-detail.tsx handleDiscardDraft must restore focus to titleInputRef (SC 2.4.3)',
+  );
+});
+
+test('ConfirmDialog restores focus via fallbackFocusRef when trigger unmounts and credenciais/equipe wire fallback targets', () => {
+  const dialogSrc = readFileSync(join(root, 'components/confirm-dialog.tsx'), 'utf8');
+  assert.match(
+    dialogSrc,
+    /fallbackFocusRef\?:\s*RefObject<HTMLElement \| null>/,
+    'ConfirmDialogProps must declare optional fallbackFocusRef',
+  );
+  assert.match(
+    dialogSrc,
+    /onCloseAutoFocus=\{event => \{[\s\S]*?returnFocusTo\?\.current[\s\S]*?fallbackFocusRef\?\.current[\s\S]*?fallback\.focus\(\)/,
+    'ConfirmDialog onCloseAutoFocus must fall back to fallbackFocusRef.current when returnFocusTo is disconnected',
+  );
+
+  // Verify runtime focus-restoration logic keeps document.activeElement !== document.body after trigger unmount
+  const body = { tagName: 'BODY', isConnected: true };
+  const fakeDocument = { body, activeElement: body };
+  const triggerBtn = {
+    isConnected: false,
+    disabled: false,
+    focus() {
+      fakeDocument.activeElement = this;
+    },
+  };
+  const fallbackEl = {
+    isConnected: true,
+    focus() {
+      fakeDocument.activeElement = this;
+    },
+  };
+  let prevented = false;
+  const fakeEvent = {
+    preventDefault() {
+      prevented = true;
+    },
+  };
+  const handlerMatch = dialogSrc.match(/onCloseAutoFocus=\{(event => \{[\s\S]*?\})\}/);
+  assert.ok(handlerMatch, 'ConfirmDialog must define onCloseAutoFocus handler');
+  const runnableBody = handlerMatch[1]
+    .replace(/\(target as HTMLButtonElement\)/g, 'target');
+  const runHandler = new Function(
+    'returnFocusTo',
+    'fallbackFocusRef',
+    `return (${runnableBody});`,
+  )({ current: triggerBtn }, { current: fallbackEl });
+
+  runHandler(fakeEvent);
+  assert.equal(prevented, true, 'onCloseAutoFocus must prevent default body fallback when fallbackFocusRef is connected');
+  assert.notEqual(
+    fakeDocument.activeElement,
+    fakeDocument.body,
+    'document.activeElement must not fall back to document.body after destructive trigger unmount (SC 2.4.3)',
+  );
+  assert.equal(fakeDocument.activeElement, fallbackEl, 'Focus must move to fallbackFocusRef.current');
+
+  for (const [label, relPath] of [
+    ['credenciais/page.tsx', 'app/credenciais/page.tsx'],
+    ['equipe/page.tsx', 'app/equipe/page.tsx'],
+  ]) {
+    const pageSrc = readFileSync(join(root, relPath), 'utf8');
+    assert.match(
+      pageSrc,
+      /<ConfirmDialog[\s\S]*?returnFocusTo=\{confirmTriggerRef\}[\s\S]*?fallbackFocusRef=\{confirmFallbackRef\}/,
+      `${label} must pass fallbackFocusRef={confirmFallbackRef} to ConfirmDialog`,
+    );
+  }
+});

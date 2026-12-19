@@ -40,12 +40,17 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.PODMAN_CONTAINMENT_WORKFLOW_REL,
         rg.PODMAN_PREPARE_SCRIPT_REL,
         rg.PODMAN_VERIFIER_SCRIPT_REL,
+        rg.ACAL_EVIDENCE_SCHEMA_REL,
+        rg.ACAL_AGENT_LIB_REL,
+        rg.ACAL_EVAL_WORKER_REL,
+        rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
         "packaging/core/deploy/compose.yaml",
         rg.ONPREM_REHEARSAL_SCRIPT_REL,
         "packaging/core/deploy/run_onprem_rehearsals.py",
+        "packaging/core/sdk/arkhe_l10n.py",
         rg.ONPREM_ALERTS_REL,
         rg.STATUS_MD_REL,
         rg.CLOSEOUT_MD_REL,
@@ -123,6 +128,7 @@ class ReleaseGatesTests(unittest.TestCase):
             "onprem_operational_signoffs",
             "windows_signed_release",
             "podman_runtime_containment",
+            "acal_epistemic_qualification",
         ):
             self.assertEqual(gates[gate_id]["code_readiness"]["status"], "READY", msg=gate_id)
             self.assertEqual(gates[gate_id]["external_evidence"]["status"], "OPEN", msg=gate_id)
@@ -146,6 +152,8 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertTrue(ga["claims_production_readiness"])
         self.assertIn("podman_runtime_containment", ga["required_gates"])
         self.assertIn("podman_runtime_containment", ga["external_evidence"]["blocking_gates"])
+        self.assertIn("acal_epistemic_qualification", ga["required_gates"])
+        self.assertIn("acal_epistemic_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["required_gates"])
         self.assertNotIn("podman_runtime_qualification", ga["external_evidence"]["blocking_gates"])
         self.assertEqual(ga["onprem_signoffs"]["required_count"], 6)
@@ -164,6 +172,7 @@ class ReleaseGatesTests(unittest.TestCase):
         self.assertEqual(len(blocking_gates), len(set(blocking_gates)), msg=blocking_gates)
         self.assertEqual(required_gates.count("windows_signed_release"), 1)
         self.assertEqual(required_gates.count("podman_runtime_containment"), 1)
+        self.assertEqual(required_gates.count("acal_epistemic_qualification"), 1)
         self.assertNotIn("podman_runtime_qualification", required_gates)
         self.assertNotIn("podman_runtime_qualification", blocking_gates)
 
@@ -530,6 +539,121 @@ class ReleaseGatesTests(unittest.TestCase):
                 any("duplicate migration numeric prefix" in err for err in dup_errors),
                 msg=dup_errors,
             )
+
+    def test_cognitive_m1_m4_bundles_require_valid_acal_attestation_to_close_gates(self) -> None:
+        import verify_release_evidence as ev  # noqa: E402
+
+        valid_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        def _sign(payload: dict, signer: str) -> dict:
+            bundle = dict(payload)
+            bundle["signature"] = {
+                "schema": ev.SIGNATURE_SCHEMA,
+                "signature_scheme": "cosign-oidc-bundle-v0.3",
+                "payload_sha256": ev.compute_canonical_payload_sha256(bundle),
+                "signer_identity": signer,
+                "signed_at_utc": "2026-12-12T12:00:00Z",
+                "oidc_issuer": "https://token.actions.githubusercontent.com",
+                "certificate_identity": "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
+            }
+            return bundle
+
+        m1_base = {
+            "schema": ev.SCHEMA_M1,
+            "authority": False,
+            "gate": "M1",
+            "release_tag": "arkhe-verify-v0.1.0-alpha.1",
+            "commit_sha": "cebf25e00ac253fb63615bc8073fb97ac382f1a7",
+            "ci_run_id": "45625806852",
+            "auditor": "Acme Security Labs (@ext-auditor)",
+            "executed_at_utc": "2026-12-12T10:00:00Z",
+            "os_arch": "Ubuntu 24.04 x86_64",
+            "archive": VALID_LINUX_ARCHIVE,
+            "archive_sha256": VALID_LINUX_SHA256,
+            "report_path": "docs/evidence/2026-12-12-acme/GATE0-REPORT-acme.md",
+            "report_sha256": VALID_LINUX_SHA256,
+            "verdicts_checked": 9,
+            "verdicts_passed": 9,
+            "sigstore_verified": True,
+            "independence_confirmed": True,
+            "clean_environment_confirmed": True,
+            "no_private_secrets_confirmed": True,
+            "packages_cognitive_modules": True,
+        }
+        m4_base = {
+            "schema": ev.SCHEMA_M4,
+            "authority": False,
+            "gate": "M4",
+            "invoice_id": "inv-2026-0001",
+            "invoice_status": "issued",
+            "collects_payment": True,
+            "payer_organization": "Acme Corp",
+            "payment_reference": "wire-2026-991",
+            "settlement_adapter": "stripe-live",
+            "settled_at_utc": "2026-12-12T11:00:00Z",
+            "production_receipt_id": "prod-rcpt-8841",
+            "production_receipt_overall": "PASS",
+            "trust_root_purpose": "acme-production-v1",
+            "reconcile_ok": True,
+            "witness": "CFO Acme Corp",
+            "packages_cognitive_modules": True,
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = _copy_minimal_repo(Path(td))
+            ledger = repo / rg.EVIDENCE_LEDGER_REL
+            ledger.mkdir(parents=True, exist_ok=True)
+
+            # Unattested cognitive M1 and unattested CONFIRMADO M4 must keep both gates OPEN
+            (ledger / "m1.json").write_text(
+                json.dumps(_sign(m1_base, "auditor@acme.org")), encoding="utf-8"
+            )
+            (ledger / "m4.json").write_text(
+                json.dumps(_sign({**m4_base, "epistemic_label": "CONFIRMADO"}, "cfo@acme.org")),
+                encoding="utf-8",
+            )
+            manifest_blocked = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest_blocked["gates"]["M1"]["overall_status"], "OPEN")
+            self.assertEqual(manifest_blocked["gates"]["M4"]["overall_status"], "OPEN")
+
+            # Valid ACAL epistemic attestation closes both M1 and M4
+            valid_att = {
+                "tau_floor": 0.9,
+                "ablation_verdict": "PASS",
+                "ablation_seed": 7,
+                "ablation_report_sha256": VALID_LINUX_SHA256,
+                "epistemic_label": "CONFIRMADO",
+                "attestation_digest": valid_digest,
+            }
+            (ledger / "m1.json").write_text(
+                json.dumps(
+                    _sign(
+                        {
+                            **m1_base,
+                            "epistemic_label": "CONFIRMADO",
+                            "acal_epistemic_attestation": valid_att,
+                        },
+                        "auditor@acme.org",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            (ledger / "m4.json").write_text(
+                json.dumps(
+                    _sign(
+                        {
+                            **m4_base,
+                            "epistemic_label": "CONFIRMADO",
+                            "acal_epistemic_attestation": valid_att,
+                        },
+                        "cfo@acme.org",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            manifest_closed = rg.build_release_gate_manifest(repo)
+            self.assertEqual(manifest_closed["gates"]["M1"]["overall_status"], "CLOSED")
+            self.assertEqual(manifest_closed["gates"]["M4"]["overall_status"], "CLOSED")
 
 
 if __name__ == "__main__":

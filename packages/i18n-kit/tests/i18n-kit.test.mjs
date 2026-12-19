@@ -256,7 +256,7 @@ test("findUnmanagedStitchScreens and runBuildOrCheck fail with exact uncovered f
 
 test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIRMADO labels", () => {
   const catalogPath = path.resolve(
-    path.dirname(new URL(import.meta.url).pathname),
+    import.meta.dirname,
     "..",
     "..",
     "..",
@@ -264,10 +264,16 @@ test("stitch-cockpit.pt-BR.json enforces ACAL epistemic clarity and pt-BR CONFIR
     "catalogs",
     "stitch-cockpit.pt-BR.json",
   );
-  const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
+  const raw = fs.readFileSync(catalogPath, "utf8");
+  const catalog = JSON.parse(raw);
   const messages = catalog.messages ?? {};
   const values = Object.values(messages).filter((v) => typeof v === "string");
 
+  assert.equal(
+    raw.includes("CONSCIÊNCIA:"),
+    false,
+    "stitch-cockpit.pt-BR.json não pode conter rótulos antropomórficos 'CONSCIÊNCIA:'",
+  );
   assert.equal(
     values.filter((v) => v.includes("CONSCIÊNCIA:")).length,
     0,

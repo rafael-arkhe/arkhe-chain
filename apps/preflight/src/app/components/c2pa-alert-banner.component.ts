@@ -56,7 +56,7 @@ import {C2paInspectionStore} from '../services/c2pa-inspection.store';
               data-testid="recheck-verifier-btn"
               [disabled]="store.isProbingStatus()"
               (click)="store.probeBackendStatus({forceRefresh: true})"
-              class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50">
+              class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-50">
               <mat-icon
                 class="text-sm text-amber-300"
                 [class.animate-spin]="store.isProbingStatus()"
