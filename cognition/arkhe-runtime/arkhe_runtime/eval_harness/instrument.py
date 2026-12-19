@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from arkhe_runtime.agi_eval_protocol import (
+    AgiEvalProtocolError,
     AgiEvaluationHarness,
     BatteryEvaluationInput,
     BatteryVerdict,
@@ -47,16 +49,145 @@ from arkhe_runtime.viability_observatory import (
 
 from .decomposition import TaskResult
 
+EPISTEMIC_LABEL_DERIVED: str = "DERIVADO"
+EPISTEMIC_LABEL_CONFIRMED: str = "CONFIRMADO"
+EPISTEMIC_LABEL_HYPOTHESIS: str = "HIPÓTESE"
+COMPUTE_GATE_READY: str = "READY"
+COMPUTE_GATE_HOLD: str = "HOLD"
+
+ComputeTelemetrySource = (
+    "EpisodeComputeLedger | Mapping[str, Any] | "
+    "Callable[[int], EpisodeComputeLedger | Mapping[str, Any] | None]"
+)
+
+
+class ComputeLedgerAuditError(AgiEvalProtocolError):
+    """Falha fail-closed quando seed ou custo computacional é omitido ou inválido.
+
+    Sob disciplina epistêmica τ, episódios rejeitados permanecem rotulados como
+    `HIPÓTESE`/`HOLD` e não podem ser promovidos.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "invalid_compute_ledger",
+        epistemic_label: str = EPISTEMIC_LABEL_HYPOTHESIS,
+        gate_status: str = COMPUTE_GATE_HOLD,
+    ) -> None:
+        self.epistemic_label = epistemic_label
+        self.gate_status = gate_status
+        super().__init__(message, reason=reason, invariant="F0-I03")
+
+
+@dataclass(frozen=True)
+class EpisodeComputeLedger:
+    """Contrato auditável de seeds determinísticas e custo computacional por episódio cognitivo."""
+
+    episode_id: str
+    seed: int
+    prompt_tokens: int
+    completion_tokens: int
+    inference_ms: float
+    estimated_flops: float
+    manifest_digest: str
+    epistemic_label: str = EPISTEMIC_LABEL_DERIVED
+    gate_status: str = COMPUTE_GATE_READY
+    promotable: bool = True
+
+    @property
+    def total_tokens(self) -> int:
+        """Retorna a soma total de tokens de entrada e geração do episódio."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
+    def validate(self, manifest: ExperimentManifest | None = None) -> None:
+        """Valida de forma fail-closed todos os campos auditáveis de custo e seed."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o ledger em dicionário canônico para replicação independente por terceiros."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
+    def ledger_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do ledger do episódio."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
 
 class EvaluatorInstrument:
     """Instrumento de avaliação para decomposição e execução sob os protocolos F2, F3, F4 e F5."""
 
-    def __init__(self, bare_model_runner: Callable, scaffolded_model_runner: Callable):
+    def __init__(
+        self,
+        bare_model_runner: Callable,
+        scaffolded_model_runner: Callable,
+        *,
+        compute_ledgers: Sequence[EpisodeComputeLedger] = (),
+    ):
         self.bare_model_runner = bare_model_runner
         self.scaffolded_model_runner = scaffolded_model_runner
+        self._compute_ledgers: list[EpisodeComputeLedger] = list(compute_ledgers)
 
-    def evaluate_task(self, task_name: str, task_input: Any) -> TaskResult:
+    @property
+    def compute_ledgers(self) -> tuple[EpisodeComputeLedger, ...]:
+        """Retorna a sequência imutável de ledgers de custo computacional registrados."""
+        return tuple(self._compute_ledgers)
+
+    @property
+    def last_compute_ledger(self) -> EpisodeComputeLedger | None:
+        """Retorna o último `EpisodeComputeLedger` registrado ou `None`."""
+        return self._compute_ledgers[-1] if self._compute_ledgers else None
+
+    def record_episode_compute(
+        self,
+        *,
+        manifest: ExperimentManifest | None,
+        episode_id: str | None = None,
+        seed: int | None = None,
+        compute_telemetry: EpisodeComputeLedger
+        | Mapping[str, Any]
+        | Callable[[int], EpisodeComputeLedger | Mapping[str, Any] | None]
+        | None = None,
+    ) -> EpisodeComputeLedger:
+        """Coleta, valida em modo fail-closed e registra o `EpisodeComputeLedger` do episódio."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
+    def assess_episode_promotion(
+        self,
+        ledger: EpisodeComputeLedger | None,
+        *,
+        manifest: ExperimentManifest | None = None,
+    ) -> tuple[bool, str, str]:
+        """Avalia elegibilidade de promoção sob disciplina τ (`(promotable, epistemic_label, gate_status)`)."""
+        raise NotImplementedError("Implementação pendente no commit de implementação.")
+
+    def evaluate_task(
+        self,
+        task_name: str,
+        task_input: Any,
+        *,
+        manifest: ExperimentManifest | None = None,
+        episode_id: str | None = None,
+        seed: int | None = None,
+        compute_telemetry: EpisodeComputeLedger
+        | Mapping[str, Any]
+        | Callable[[int], EpisodeComputeLedger | Mapping[str, Any] | None]
+        | None = None,
+        require_compute_ledger: bool = False,
+    ) -> TaskResult:
         """Executa a tarefa nos dois runners e retorna o `TaskResult` agregado."""
+        if (
+            require_compute_ledger
+            or compute_telemetry is not None
+            or seed is not None
+            or episode_id is not None
+        ):
+            self.record_episode_compute(
+                manifest=manifest,
+                episode_id=episode_id,
+                seed=seed,
+                compute_telemetry=compute_telemetry,
+            )
         bare_score = self.bare_model_runner(task_input)
         scaffolded_score = self.scaffolded_model_runner(task_input)
 
@@ -76,12 +207,31 @@ class EvaluatorInstrument:
         measured_at: int,
         expires_at: int,
         now: int | None = None,
+        episode_id: str | None = None,
+        seed: int | None = None,
+        compute_telemetry: EpisodeComputeLedger
+        | Mapping[str, Any]
+        | Callable[[int], EpisodeComputeLedger | Mapping[str, Any] | None]
+        | None = None,
+        require_compute_ledger: bool = False,
     ) -> BatteryVerdict:
         """Executa e pontua uma bateria F2 exigindo manifesto F1 válido (fail-closed)."""
         if manifest is None or not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
                 "EvaluatorInstrument.evaluate_protocol_battery exige ExperimentManifest F1 válido.",
                 reason="missing_f1_manifest",
+            )
+        if (
+            require_compute_ledger
+            or compute_telemetry is not None
+            or seed is not None
+            or episode_id is not None
+        ):
+            self.record_episode_compute(
+                manifest=manifest,
+                episode_id=episode_id,
+                seed=seed,
+                compute_telemetry=compute_telemetry,
             )
         harness = AgiEvaluationHarness(
             manifest,

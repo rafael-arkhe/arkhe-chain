@@ -225,7 +225,16 @@ from arkhe_runtime.viability_observatory import (
 
 from .decomposition import DecompositionInstrument, TaskResult
 from .harness_ratio import HarnessRatioCalculator
-from .instrument import EvaluatorInstrument
+from .instrument import (
+    COMPUTE_GATE_HOLD,
+    COMPUTE_GATE_READY,
+    EPISTEMIC_LABEL_CONFIRMED,
+    EPISTEMIC_LABEL_DERIVED,
+    EPISTEMIC_LABEL_HYPOTHESIS,
+    ComputeLedgerAuditError,
+    EpisodeComputeLedger,
+    EvaluatorInstrument,
+)
 
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
@@ -237,6 +246,8 @@ __all__ = [
     "CANONICAL_EFFECT_TRANSITIONS",
     "CAPABILITY_TOKEN_SIGNATURE_DOMAIN",
     "COGNITIVE_RUNTIME_INTEGRATION_VERSION",
+    "COMPUTE_GATE_HOLD",
+    "COMPUTE_GATE_READY",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_CONFIDENCE_LEVEL",
     "DEFAULT_MAX_METRIC_DIVERGENCE",
@@ -253,6 +264,9 @@ __all__ = [
     "EFFECT_LEDGER_SCHEMA_DOMAIN",
     "EFFECT_LEDGER_SCHEMA_VERSION",
     "EFFECT_LEDGER_TRANSITION_DOMAIN",
+    "EPISTEMIC_LABEL_CONFIRMED",
+    "EPISTEMIC_LABEL_DERIVED",
+    "EPISTEMIC_LABEL_HYPOTHESIS",
     "EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN",
     "EXTERNAL_EFFECT_RECEIPT_DOMAIN",
     "FORBIDDEN_EVIDENCE_SOURCES",
@@ -309,6 +323,7 @@ __all__ = [
     "CircularSelfApprovalError",
     "CognitiveCandidatePipeline",
     "CognitivePipelineError",
+    "ComputeLedgerAuditError",
     "ContainmentActiveError",
     "ContainmentEvent",
     "ContainmentTrigger",
@@ -324,6 +339,7 @@ __all__ = [
     "EffectLedgerTransitionRecord",
     "EligibleAvcObservation",
     "EnvelopeViolationError",
+    "EpisodeComputeLedger",
     "EvalSplit",
     "EvaluatorInstrument",
     "ExecutionBudget",
