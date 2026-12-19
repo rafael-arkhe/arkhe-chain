@@ -778,7 +778,18 @@ def run_dream_rsi_evaluation(
         | None
     ) = None,
 ) -> dict[str, Any]:
-    """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed."""
+    """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed.
+
+    Contrato de retorno estruturado:
+    - ``aborted`` (``bool``) e ``abort_reason`` (``str | None``): refletem aborto fail-closed
+      tanto do gate ``evaluate_acal_calibration_gate`` quanto do verificador ``acal-ipc/v2``
+      (``ece_regression``, ``ece_ceiling_exceeded`` e ``brier_ceiling_exceeded``).
+    - Em caso de aborto, ``worker_record`` é ``None`` e
+      ``report["handoff_refs"]["candidate_ref"] == report["handoff_refs"]["baseline_ref"]``.
+    - ``report["acal_calibration"]`` guarda ``AcalCalibrationMetrics``, enquanto o retorno de topo
+      ``acal_ipc_calibration`` guarda o bloco assinado ``acal-ipc/v2`` (ou ``None`` se abortado
+      pelo verificador ``acal-ipc/v2``), eliminando colisão de esquema sob ``acal_calibration``.
+    """
     if not math.isfinite(lr) or lr <= 0.0:
         raise ValueError(f"lr deve ser finito e positivo, recebido: {lr!r}")
     if not math.isfinite(dream_lr) or dream_lr <= 0.0:
