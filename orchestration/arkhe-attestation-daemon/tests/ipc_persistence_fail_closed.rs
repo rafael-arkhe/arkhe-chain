@@ -11,7 +11,8 @@ use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_persistence_and_shutdown,
     serve_unix_socket_with_shutdown, AttestationIpcCommand, AttestationIpcErrorCode,
     AttestationLedger, AttestationPersistence, AttestationPersistenceError, AttestationRequest,
-    DurablePersistenceProof, IsolatedAttestationService, PersistedFormalState, DEFAULT_WINDOW_SECS,
+    AuthorIdentity, DurablePersistenceProof, IsolatedAttestationService, PersistedFormalState,
+    ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -186,6 +187,21 @@ fn build_valid_request(
     }
 }
 
+fn build_valid_third_party_header(req: &AttestationRequest) -> ThirdPartyAttestationHeader {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_010),
+    )
+    .expect("assinar declaração de COI válida")
+}
+
 async fn wait_for_socket(socket_path: &Path) {
     for _ in 0..80 {
         if socket_path.exists() {
@@ -228,11 +244,12 @@ async fn ipc_aborts_fail_closed_on_ledger_io_error_without_emitting_receipt() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-ledger-io-fail-1", 1_000, 1_010);
+    let header = build_valid_third_party_header(&req);
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
-            third_party_header: None,
+            third_party_header: Some(header),
         },
     )
     .await
@@ -296,11 +313,12 @@ async fn ipc_aborts_fail_closed_on_mmr_io_error_without_emitting_receipt() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-mmr-io-fail-1", 1_000, 1_010);
+    let header = build_valid_third_party_header(&req);
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
-            third_party_header: None,
+            third_party_header: Some(header),
         },
     )
     .await
@@ -365,11 +383,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
 
     let req = build_valid_request(b"req-healthy-recorded-1", 1_000, 1_010);
     let expected_op = req.intent.operation_id().to_hex();
+    let header = build_valid_third_party_header(&req);
     let resp = send_ipc_command(
         &sock_recorded,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
-            third_party_header: None,
+            third_party_header: Some(header),
         },
     )
     .await
@@ -435,11 +454,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
     wait_for_socket(&sock_default).await;
 
     let req_a = build_valid_request(b"req-healthy-default-a", 1_000, 1_010);
+    let header_a = build_valid_third_party_header(&req_a);
     let resp_a = send_ipc_command(
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_a.clone()),
-            third_party_header: None,
+            third_party_header: Some(header_a),
         },
     )
     .await
@@ -460,11 +480,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
     assert_eq!(proof_a.leaf_index, 0);
 
     let req_b = build_valid_request(b"req-healthy-default-b", 1_020, 1_030);
+    let header_b = build_valid_third_party_header(&req_b);
     let resp_b = send_ipc_command(
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_b.clone()),
-            third_party_header: None,
+            third_party_header: Some(header_b),
         },
     )
     .await
@@ -526,11 +547,12 @@ async fn ipc_aborts_fail_closed_when_sqlite_ledger_write_fails() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-sqlite-locked-1", 1_000, 1_010);
+    let header = build_valid_third_party_header(&req);
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
-            third_party_header: None,
+            third_party_header: Some(header),
         },
     )
     .await

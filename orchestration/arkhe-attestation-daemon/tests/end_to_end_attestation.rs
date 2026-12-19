@@ -15,7 +15,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use arkhe_attestation_daemon::{send_ipc_command, AttestationIpcCommand, AttestationRequest};
+use arkhe_attestation_daemon::{
+    send_ipc_command, AttestationIpcCommand, AttestationRequest, AuthorIdentity,
+    ThirdPartyAttestationHeader,
+};
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
     work::{ContextEntry, ContextKind, RequestIdentity, WorkIntent, WorkIntentType},
@@ -32,7 +35,7 @@ use arkhe_kernel::{
     AuthorizationDecision, ContainmentGate, SignedConstitutionalAttestation,
 };
 use async_trait::async_trait;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use tempfile::TempDir;
 
 struct AllowPolicy;
@@ -214,11 +217,23 @@ async fn request_attestation(
     socket: &Path,
     req: AttestationRequest,
 ) -> Result<SignedConstitutionalAttestation, String> {
+    let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+    let author = AuthorIdentity::from_verifying_key("author-alice", &author_sk.verifying_key());
+    let header = ThirdPartyAttestationHeader::sign_coi(
+        author,
+        "replicator-bob",
+        &replicator_sk,
+        req.intent.operation_id(),
+        "Declaro ausência de conflito de interesse com o autor original.",
+        req.now_epoch.unwrap_or(1_010),
+    )
+    .expect("assinar declaração de COI válida");
     let resp = send_ipc_command(
         socket,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
-            third_party_header: None,
+            third_party_header: Some(header),
         },
     )
     .await?;
