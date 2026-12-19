@@ -18,7 +18,10 @@ pub mod eval_learning;
 pub mod planner;
 pub mod verified_plan;
 
-pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+pub use planner::{
+    CounterfactualCheckReport, CounterfactualIntervention, Planner, PlanningError, PlanningTask,
+    TopologicalDagPlanner,
+};
 
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
