@@ -21,7 +21,7 @@ pub use ipc::{
     AttestationPersistenceError, DurablePersistenceProof, LedgerMmrPersistence,
     DEFAULT_SHUTDOWN_TIMEOUT,
 };
-pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
+pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState, SqliteDurabilitySnapshot};
 pub use verifier::{
     AttestationRequest, IsolatedAttestationService, VerifiedHostTelemetry, VerifierError,
     DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,

@@ -21,6 +21,14 @@ pub struct PersistedFormalState {
     pub committed_at: i64,
 }
 
+/// Instantâneo dos pragmas de durabilidade ativos em uma conexão SQLite do razão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqliteDurabilitySnapshot {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: i64,
+}
+
 /// Erros determinísticos do razão durável de estado formal e replay.
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -30,6 +38,8 @@ pub enum LedgerError {
     LockPoisoned,
     #[error("FAIL_CLOSED: INV-ARKHE-07 replay detectado no diário durável para operation_id={0}")]
     ReplayDetected(String),
+    #[error("FAIL_CLOSED: política de durabilidade SQLite violada ({0})")]
+    DurabilityViolation(String),
 }
 
 /// Razão durável SQLite pertencente exclusivamente ao serviço verificador isolado.
@@ -85,6 +95,20 @@ impl AttestationLedger {
         let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
         let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(())
+    }
+
+    /// Consulta os pragmas efetivos de durabilidade (`journal_mode`, `synchronous`, `foreign_keys`)
+    /// ativos na conexão SQLite do razão.
+    pub fn durability_snapshot(&self) -> Result<SqliteDurabilitySnapshot, LedgerError> {
+        let conn = self.conn.lock().map_err(|_| LedgerError::LockPoisoned)?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))?;
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+        Ok(SqliteDurabilitySnapshot {
+            journal_mode: journal_mode.to_ascii_lowercase(),
+            synchronous,
+            foreign_keys,
+        })
     }
 
     /// Executa `PRAGMA wal_checkpoint(TRUNCATE)` para consolidar e truncar o WAL antes do encerramento.
