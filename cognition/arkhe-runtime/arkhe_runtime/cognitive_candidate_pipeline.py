@@ -23,7 +23,6 @@ invariantes `F0-I01..F0-I10`):
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -42,7 +41,11 @@ from arkhe_runtime.agi_eval_protocol import (
     InvalidManifestRequirementError,
     ProtocolVerdictStatus,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     ArtifactKind,
@@ -570,10 +573,6 @@ class CandidateCycleResult:
     reasons: tuple[str, ...] = ()
 
 
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-
-
 def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CognitivePipelineError(
@@ -1087,7 +1086,7 @@ def _rollback_receipt_digest(
     reason: str,
     rolled_back_at: int,
 ) -> str:
-    return _sha256_canonical(
+    return sha256_canonical(
         {
             "baseline_id": baseline_id,
             "protocol_version": COGNITIVE_RUNTIME_INTEGRATION_VERSION,
