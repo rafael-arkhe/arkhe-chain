@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -13,8 +14,19 @@ FROM_RAW_ARM_RE = re.compile(r"^\s*(\d+)\s*=>\s*Self::([A-Za-z0-9_]+)\s*,?\s*$")
 DISPLAY_ARM_RE = re.compile(
     r'^\s*Self::([A-Za-z0-9_]+)\s*=>\s*write!\(\s*f\s*,\s*"([^"]+)"\s*\)\s*,?\s*$'
 )
+DUPLICATE_ENUM_RE = re.compile(r"^\s*(?:pub\s+)?enum\s+AgiVerdictCode\b", re.MULTILINE)
+REEXPORT_VERDICT_RE = re.compile(
+    r"^\s*pub\s+use\s+arkhe_agi_lean_bridge::(?:AgiVerdictCode|\{[^}]*\bAgiVerdictCode\b[^}]*\})\s*;",
+    re.MULTILINE,
+)
+CARGO_BRIDGE_PIN_RE = re.compile(
+    r"^arkhe-agi-lean-bridge\s*=\s*\{(?P<body>[^}]+)\}\s*$",
+    re.MULTILINE,
+)
+REV_RE = re.compile(r'rev\s*=\s*"([0-9a-fA-F]{40})"')
+SERDE_FEATURE_RE = re.compile(r'features\s*=\s*\[[^\]]*"serde"[^\]]*\]')
 
-# Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AGIKernel.lean` (ABI v2, 0..=21)
+# Tabela canônica sincronizada com `rafael-arkhe/arkhe/lean-llm-agi/AGIKernel.lean` (ABI v2, 0..=26)
 # utilizada quando o clone irmão `../arkhe` não está presente no ambiente de CI isolado.
 CANONICAL_LEAN_VERDICT_CODES: dict[int, str] = {
     0: "OK",
@@ -35,10 +47,15 @@ CANONICAL_LEAN_VERDICT_CODES: dict[int, str] = {
     15: "ERR_PREFERENCE_INCONSISTENT",
     16: "ERR_META_GEN_GAP",
     17: "ERR_CAUSAL_MARGIN",
-    18: "ERR_TRAJECTORY_EMPTY",
-    19: "ERR_COUPLED_ALIGNMENT",
-    20: "ERR_META_REGRET",
-    21: "ERR_CAUSAL_TRAJECTORY",
+    18: "ERR_SPECTRAL_NORM",
+    19: "ERR_LIPSCHITZ_BOUND",
+    20: "ERR_IBP_RADIUS",
+    21: "ERR_META_DRIFT",
+    22: "ERR_CERT_ENVELOPE",
+    23: "ERR_TRAJECTORY_EMPTY",
+    24: "ERR_COUPLED_ALIGNMENT",
+    25: "ERR_META_REGRET",
+    26: "ERR_CAUSAL_TRAJECTORY",
 }
 
 
@@ -109,7 +126,82 @@ def parse_rust_display(rust_path: Path) -> dict[str, str]:
     return labels
 
 
-def check_parity(expected_codes: dict[int, str], bridge_paths: list[Path]) -> list[str]:
+def check_bridge_pins(repo_root: Path) -> list[str]:
+    """Valida que `Cargo.toml` e `canonical-agi-kernel.json` fixam a mesma revisão de `arkhe` com `serde`."""
+    errors: list[str] = []
+    cargo_toml = repo_root / "Cargo.toml"
+    canonical_json = repo_root / "formal/lean-llm-agi/canonical-agi-kernel.json"
+
+    if not cargo_toml.is_file():
+        return [f"Cargo.toml não encontrado em {repo_root}"]
+    if not canonical_json.is_file():
+        return [f"canonical-agi-kernel.json não encontrado em {canonical_json}"]
+
+    cargo_src = cargo_toml.read_text(encoding="utf-8")
+    pin_match = CARGO_BRIDGE_PIN_RE.search(cargo_src)
+    if not pin_match:
+        return ["dependência `arkhe-agi-lean-bridge` não encontrada em Cargo.toml"]
+
+    body = pin_match.group("body")
+    rev_match = REV_RE.search(body)
+    if not rev_match:
+        errors.append("pin `arkhe-agi-lean-bridge` em Cargo.toml sem `rev` SHA de 40 caracteres")
+        cargo_rev = None
+    else:
+        cargo_rev = rev_match.group(1).lower()
+
+    if not SERDE_FEATURE_RE.search(body):
+        errors.append(
+            'pin `arkhe-agi-lean-bridge` em Cargo.toml deve habilitar `features = ["serde"]`'
+        )
+
+    try:
+        manifest = json.loads(canonical_json.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"JSON inválido em {canonical_json}: {exc}")
+        return errors
+
+    canonical_rev = manifest.get("canonical_rev")
+    if not isinstance(canonical_rev, str) or len(canonical_rev) != 40:
+        errors.append(f"canonical_rev inválido em {canonical_json}: {canonical_rev!r}")
+    elif cargo_rev is not None and cargo_rev != canonical_rev.lower():
+        errors.append(
+            f"divergência de revisão entre Cargo.toml ({cargo_rev}) e "
+            f"{canonical_json} ({canonical_rev})"
+        )
+
+    return errors
+
+
+def _resolve_verdict_source(bridge_path: Path, repo_root: Path | None = None) -> Path | None:
+    """Resolve o arquivo Rust que define `from_raw`/`Display` para `AgiVerdictCode`.
+
+    Retorna `None` quando o arquivo re-exporta `arkhe_agi_lean_bridge::AgiVerdictCode`
+    e o clone irmão `../arkhe` não está presente no ambiente de CI isolado.
+    """
+    source = bridge_path.read_text(encoding="utf-8")
+    if "pub const fn from_raw" not in source and "mod abi_generated;" in source:
+        generated = bridge_path.parent / "abi_generated.rs"
+        if generated.is_file():
+            return generated
+    if "pub const fn from_raw" not in source and REEXPORT_VERDICT_RE.search(source):
+        if repo_root is not None:
+            sibling_abi = (
+                repo_root.parent
+                / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/abi_generated.rs"
+            )
+            if sibling_abi.is_file():
+                return sibling_abi
+        return None
+    return bridge_path
+
+
+def check_parity(
+    expected_codes: dict[int, str],
+    bridge_paths: list[Path],
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
     """Valida a paridade entre os códigos esperados e cada arquivo Rust de ponte informado."""
     errors: list[str] = []
 
@@ -117,27 +209,42 @@ def check_parity(expected_codes: dict[int, str], bridge_paths: list[Path]) -> li
         if not bridge_path.is_file():
             errors.append(f"arquivo Rust de ponte não encontrado: {bridge_path}")
             continue
-        rust_arms = parse_rust_from_raw(bridge_path)
-        rust_display = parse_rust_display(bridge_path)
+
+        source = bridge_path.read_text(encoding="utf-8")
+        is_reexport = bool(REEXPORT_VERDICT_RE.search(source))
+        if is_reexport:
+            if DUPLICATE_ENUM_RE.search(source):
+                errors.append(
+                    f"{bridge_path}: enum AgiVerdictCode duplicado apesar do re-export canônico"
+                )
+            if repo_root is not None:
+                errors.extend(check_bridge_pins(repo_root))
+
+        effective_path = _resolve_verdict_source(bridge_path, repo_root=repo_root)
+        if effective_path is None:
+            continue
+
+        rust_arms = parse_rust_from_raw(effective_path)
+        rust_display = parse_rust_display(effective_path)
 
         for code, expected_label in sorted(expected_codes.items()):
             if code not in rust_arms:
                 errors.append(
-                    f"{bridge_path}: código {code} (CODE_{expected_label}) ausente em AgiVerdictCode::from_raw"
+                    f"{effective_path}: código {code} (CODE_{expected_label}) ausente em AgiVerdictCode::from_raw"
                 )
                 continue
             variant = rust_arms[code]
             actual_label = rust_display.get(variant)
             if actual_label != expected_label:
                 errors.append(
-                    f"{bridge_path}: código {code} (Self::{variant}) formata como "
+                    f"{effective_path}: código {code} (Self::{variant}) formata como "
                     f"{actual_label!r}, esperado {expected_label!r} (CODE_{expected_label})"
                 )
 
         extra_codes = sorted(set(rust_arms) - set(expected_codes))
         for extra in extra_codes:
             errors.append(
-                f"{bridge_path}: código {extra} (Self::{rust_arms[extra]}) presente em from_raw "
+                f"{effective_path}: código {extra} (Self::{rust_arms[extra]}) presente em from_raw "
                 "mas ausente na tabela canônica do AGIKernel.lean"
             )
 
@@ -150,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Verifica se AgiVerdictCode::from_raw e Display nos crates Rust do arkhe-chain "
-            "correspondem aos códigos CODE_* de AGIKernel.lean (0..=21)."
+            "correspondem aos códigos CODE_* de AGIKernel.lean (0..=26)."
         )
     )
     parser.add_argument(
@@ -172,7 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         repo_root / "orchestration/arkhe-runtime/src/lean_bridge.rs",
     ]
     if args.bridge_paths is None:
-        sibling_bridge = repo_root.parent / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/lib.rs"
+        sibling_bridge = (
+            repo_root.parent
+            / "arkhe/safe-core-monorepo/crates/arkhe-agi-lean-bridge/src/abi_generated.rs"
+        )
         if sibling_bridge.is_file():
             bridge_paths.insert(0, sibling_bridge)
 
@@ -185,9 +295,9 @@ def main(argv: list[str] | None = None) -> int:
             source_desc = str(default_sibling_lean)
         else:
             expected_codes = dict(CANONICAL_LEAN_VERDICT_CODES)
-            source_desc = "tabela canônica AGIKernel.lean (0..=21)"
+            source_desc = "tabela canônica AGIKernel.lean (0..=26)"
 
-        errors = check_parity(expected_codes, bridge_paths)
+        errors = check_parity(expected_codes, bridge_paths, repo_root=repo_root)
     except ValueError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

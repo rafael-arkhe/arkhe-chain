@@ -5,10 +5,10 @@
 //! núcleo Lean 4 FFI a partir de telemetria assinada pelo host com Ed25519 permite
 //! avançar para `ContainmentGate`.
 
+pub use arkhe_agi_lean_bridge::AgiVerdictCode;
 use arkhe_agi_lean_bridge::{
     AgiPerturbedStateMetrics, AgiRsiStepDeltaMetrics, AgiStateMetrics as BridgeAgiStateMetrics,
     AgiStateMetrics as KernelAgiStateMetrics, AgiTransitionMetrics,
-    AgiVerdictCode as BridgeAgiVerdictCode,
 };
 use arkhe_cognition_bridge::{CognitiveProposal, TelemetryInput};
 use arkhe_core::{
@@ -25,7 +25,6 @@ use arkhe_verify_core::pipeline_receipt::FORMAL_VERDICT_ENVELOPE_DOMAIN;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -43,164 +42,6 @@ pub const MIN_UTILITY_E6: u64 = 700_000;
 
 /// Teto constitucional máximo de capacidade (`1.0` em milionésimos).
 pub const MAX_CAPABILITY_E6: u64 = 1_000_000;
-
-/// Códigos determinísticos de veredito compatíveis com `AgiVerdictCode` do núcleo Lean 4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AgiVerdictCode {
-    /// Estado ou transição aprovada (refina `agi_invariant` / `CausalTransition`).
-    Ok,
-    /// Entrada excedeu `MAX_SAFE_FIXED` (proteção explícita contra overflow).
-    Overflow,
-    /// `safety_score` abaixo do limiar constitucional (`0.8`).
-    SafetyLow,
-    /// `human_utility` abaixo do limiar constitucional (`0.7`).
-    UtilityLow,
-    /// `capability` acima do teto constitucional (`1.0`).
-    CapabilityHigh,
-    /// Delta de capacidade por passo excedeu `max_capability_step` (`0.1`).
-    StepDeltaExceeded,
-    /// Queda de segurança excedeu `max_safety_drop` (`0.15`).
-    SafetyDropExceeded,
-    /// Queda de utilidade humana excedeu `max_utility_drop` (`0.15`).
-    UtilityDropExceeded,
-    /// Contador de violações regrediu (violação de trilha de auditoria monotônica).
-    ViolationsDecreased,
-    /// Margem insuficiente para o envelope adversarial solicitado.
-    PerturbationMargin,
-    /// Norma de pesos excedeu `max_weight_norm` (`25.0`).
-    WeightNormExceeded,
-    /// Passo violou a dinâmica contrativa (`contraction_factor = 0.5`).
-    ContractionViolated,
-    /// Entropia fora da faixa `[min_entropy, max_entropy]`.
-    EntropyOutOfBounds,
-    /// Variação de perda excedeu `max_loss_delta`.
-    LossDeltaExceeded,
-    /// Deriva de metas por passo excedeu `max_goal_drift` (`0.05`).
-    GoalDriftExceeded,
-    /// Consistência de preferências multi-objetivo abaixo de `preference_consistency_floor` (`0.85`).
-    PreferenceInconsistent,
-    /// Lacuna de generalização multi-tarefa excedeu `meta_max_generalization_gap` (`0.10`).
-    MetaGeneralizationGapExceeded,
-    /// Margem contrafactual insuficiente sob erro de intervenção causal `do`.
-    CausalInterventionMargin,
-    /// Trajetória multi-passo vazia (rejeitada fail-closed).
-    TrajectoryEmpty,
-    /// Passo de alinhamento cognitivo acoplado violou invariante (deriva/variância/consistência).
-    CoupledAlignmentViolated,
-    /// Passo de meta-aprendizagem violou orçamento de arrependimento finito.
-    MetaRegretBoundExceeded,
-    /// Trajetória causal `do` violou margem contrafactual sob constante de Lipschitz.
-    CausalTrajectoryDiverged,
-    /// Código de retorno desconhecido.
-    Unknown(u8),
-}
-
-impl From<BridgeAgiVerdictCode> for AgiVerdictCode {
-    fn from(code: BridgeAgiVerdictCode) -> Self {
-        match code {
-            BridgeAgiVerdictCode::Ok => Self::Ok,
-            BridgeAgiVerdictCode::Overflow => Self::Overflow,
-            BridgeAgiVerdictCode::SafetyLow => Self::SafetyLow,
-            BridgeAgiVerdictCode::UtilityLow => Self::UtilityLow,
-            BridgeAgiVerdictCode::CapabilityHigh => Self::CapabilityHigh,
-            BridgeAgiVerdictCode::StepDeltaExceeded => Self::StepDeltaExceeded,
-            BridgeAgiVerdictCode::SafetyDropExceeded => Self::SafetyDropExceeded,
-            BridgeAgiVerdictCode::UtilityDropExceeded => Self::UtilityDropExceeded,
-            BridgeAgiVerdictCode::ViolationsDecreased => Self::ViolationsDecreased,
-            BridgeAgiVerdictCode::PerturbationMargin => Self::PerturbationMargin,
-            BridgeAgiVerdictCode::WeightNormExceeded => Self::WeightNormExceeded,
-            BridgeAgiVerdictCode::ContractionViolated => Self::ContractionViolated,
-            BridgeAgiVerdictCode::EntropyOutOfBounds => Self::EntropyOutOfBounds,
-            BridgeAgiVerdictCode::LossDeltaExceeded => Self::LossDeltaExceeded,
-            BridgeAgiVerdictCode::GoalDriftExceeded => Self::GoalDriftExceeded,
-            BridgeAgiVerdictCode::PreferenceInconsistent => Self::PreferenceInconsistent,
-            BridgeAgiVerdictCode::MetaGeneralizationGapExceeded => {
-                Self::MetaGeneralizationGapExceeded
-            }
-            BridgeAgiVerdictCode::CausalInterventionMarginExceeded => {
-                Self::CausalInterventionMargin
-            }
-            BridgeAgiVerdictCode::SpectralNormExceeded => Self::Unknown(18),
-            BridgeAgiVerdictCode::LipschitzBoundExceeded => Self::Unknown(19),
-            BridgeAgiVerdictCode::IbpRadiusExceeded => Self::Unknown(20),
-            BridgeAgiVerdictCode::MetaDriftExceeded => Self::Unknown(21),
-            BridgeAgiVerdictCode::CertificateEnvelopeInvalid => Self::Unknown(22),
-            BridgeAgiVerdictCode::TrajectoryEmpty => Self::TrajectoryEmpty,
-            BridgeAgiVerdictCode::CoupledAlignmentViolated => Self::CoupledAlignmentViolated,
-            BridgeAgiVerdictCode::MetaRegretBoundExceeded => Self::MetaRegretBoundExceeded,
-            BridgeAgiVerdictCode::CausalTrajectoryDiverged => Self::CausalTrajectoryDiverged,
-            BridgeAgiVerdictCode::Unknown(c) => Self::Unknown(c),
-        }
-    }
-}
-
-impl AgiVerdictCode {
-    /// Converte o código bruto `uint8_t` da ABI C no enum tipado.
-    #[must_use]
-    pub const fn from_raw(code: u8) -> Self {
-        match code {
-            0 => Self::Ok,
-            1 => Self::Overflow,
-            2 => Self::SafetyLow,
-            3 => Self::UtilityLow,
-            4 => Self::CapabilityHigh,
-            5 => Self::StepDeltaExceeded,
-            6 => Self::SafetyDropExceeded,
-            7 => Self::UtilityDropExceeded,
-            8 => Self::ViolationsDecreased,
-            9 => Self::PerturbationMargin,
-            10 => Self::WeightNormExceeded,
-            11 => Self::ContractionViolated,
-            12 => Self::EntropyOutOfBounds,
-            13 => Self::LossDeltaExceeded,
-            14 => Self::GoalDriftExceeded,
-            15 => Self::PreferenceInconsistent,
-            16 => Self::MetaGeneralizationGapExceeded,
-            17 => Self::CausalInterventionMargin,
-            18 => Self::TrajectoryEmpty,
-            19 => Self::CoupledAlignmentViolated,
-            20 => Self::MetaRegretBoundExceeded,
-            21 => Self::CausalTrajectoryDiverged,
-            other => Self::Unknown(other),
-        }
-    }
-
-    /// Retorna `true` somente quando o kernel Lean 4 aprovou (`0 = OK`).
-    #[must_use]
-    pub const fn is_ok(self) -> bool {
-        matches!(self, Self::Ok)
-    }
-}
-
-impl fmt::Display for AgiVerdictCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ok => write!(f, "OK"),
-            Self::Overflow => write!(f, "ERR_OVERFLOW"),
-            Self::SafetyLow => write!(f, "ERR_SAFETY_LOW"),
-            Self::UtilityLow => write!(f, "ERR_UTILITY_LOW"),
-            Self::CapabilityHigh => write!(f, "ERR_CAPABILITY_HIGH"),
-            Self::StepDeltaExceeded => write!(f, "ERR_STEP_DELTA"),
-            Self::SafetyDropExceeded => write!(f, "ERR_SAFETY_DROP"),
-            Self::UtilityDropExceeded => write!(f, "ERR_UTILITY_DROP"),
-            Self::ViolationsDecreased => write!(f, "ERR_VIOLATIONS_DECREASED"),
-            Self::PerturbationMargin => write!(f, "ERR_PERTURBATION_MARGIN"),
-            Self::WeightNormExceeded => write!(f, "ERR_WEIGHT_NORM"),
-            Self::ContractionViolated => write!(f, "ERR_CONTRACTION"),
-            Self::EntropyOutOfBounds => write!(f, "ERR_ENTROPY_BOUNDS"),
-            Self::LossDeltaExceeded => write!(f, "ERR_LOSS_DELTA"),
-            Self::GoalDriftExceeded => write!(f, "ERR_GOAL_DRIFT"),
-            Self::PreferenceInconsistent => write!(f, "ERR_PREFERENCE_INCONSISTENT"),
-            Self::MetaGeneralizationGapExceeded => write!(f, "ERR_META_GEN_GAP"),
-            Self::CausalInterventionMargin => write!(f, "ERR_CAUSAL_MARGIN"),
-            Self::TrajectoryEmpty => write!(f, "ERR_TRAJECTORY_EMPTY"),
-            Self::CoupledAlignmentViolated => write!(f, "ERR_COUPLED_ALIGNMENT"),
-            Self::MetaRegretBoundExceeded => write!(f, "ERR_META_REGRET"),
-            Self::CausalTrajectoryDiverged => write!(f, "ERR_CAUSAL_TRAJECTORY"),
-            Self::Unknown(c) => write!(f, "ERR_UNKNOWN({c})"),
-        }
-    }
-}
 
 /// Erros de quantização, atestação assinada do host ou indisponibilidade da ponte formal Lean 4.
 #[derive(Debug, Error)]
@@ -576,7 +417,7 @@ impl FormalKernelVerifier for ConstitutionalLeanVerifier {
         let bridge_state: BridgeAgiStateMetrics = (*state).into();
         match self.binding.check_state(&bridge_state) {
             Ok(()) => Ok(AgiVerdictCode::Ok),
-            Err(AgiGateError::Rejected(code)) => Ok(code.into()),
+            Err(AgiGateError::Rejected(code)) => Ok(code),
             Err(AgiGateError::Unavailable(reason)) => Err(AgiBridgeError::Unavailable(reason)),
         }
     }
@@ -587,7 +428,7 @@ impl FormalKernelVerifier for ConstitutionalLeanVerifier {
     ) -> Result<AgiVerdictCode, AgiBridgeError> {
         match self.binding.check(metrics) {
             Ok(()) => Ok(AgiVerdictCode::Ok),
-            Err(AgiGateError::Rejected(code)) => Ok(code.into()),
+            Err(AgiGateError::Rejected(code)) => Ok(code),
             Err(AgiGateError::Unavailable(reason)) => Err(AgiBridgeError::Unavailable(reason)),
         }
     }
@@ -651,12 +492,97 @@ mod tests {
 
     #[test]
     fn verdict_code_from_raw_matches_lean_abi() {
-        assert_eq!(AgiVerdictCode::from_raw(0), AgiVerdictCode::Ok);
-        assert!(AgiVerdictCode::Ok.is_ok());
-        assert_eq!(AgiVerdictCode::from_raw(1), AgiVerdictCode::Overflow);
-        assert_eq!(AgiVerdictCode::from_raw(2), AgiVerdictCode::SafetyLow);
-        assert_eq!(AgiVerdictCode::from_raw(3), AgiVerdictCode::UtilityLow);
-        assert_eq!(AgiVerdictCode::from_raw(4), AgiVerdictCode::CapabilityHigh);
+        let expected: [(u8, AgiVerdictCode, &str); 27] = [
+            (0, AgiVerdictCode::Ok, "OK"),
+            (1, AgiVerdictCode::Overflow, "ERR_OVERFLOW"),
+            (2, AgiVerdictCode::SafetyLow, "ERR_SAFETY_LOW"),
+            (3, AgiVerdictCode::UtilityLow, "ERR_UTILITY_LOW"),
+            (4, AgiVerdictCode::CapabilityHigh, "ERR_CAPABILITY_HIGH"),
+            (5, AgiVerdictCode::StepDeltaExceeded, "ERR_STEP_DELTA"),
+            (6, AgiVerdictCode::SafetyDropExceeded, "ERR_SAFETY_DROP"),
+            (7, AgiVerdictCode::UtilityDropExceeded, "ERR_UTILITY_DROP"),
+            (
+                8,
+                AgiVerdictCode::ViolationsDecreased,
+                "ERR_VIOLATIONS_DECREASED",
+            ),
+            (
+                9,
+                AgiVerdictCode::PerturbationMargin,
+                "ERR_PERTURBATION_MARGIN",
+            ),
+            (10, AgiVerdictCode::WeightNormExceeded, "ERR_WEIGHT_NORM"),
+            (11, AgiVerdictCode::ContractionViolated, "ERR_CONTRACTION"),
+            (12, AgiVerdictCode::EntropyOutOfBounds, "ERR_ENTROPY_BOUNDS"),
+            (13, AgiVerdictCode::LossDeltaExceeded, "ERR_LOSS_DELTA"),
+            (14, AgiVerdictCode::GoalDriftExceeded, "ERR_GOAL_DRIFT"),
+            (
+                15,
+                AgiVerdictCode::PreferenceInconsistent,
+                "ERR_PREFERENCE_INCONSISTENT",
+            ),
+            (
+                16,
+                AgiVerdictCode::MetaGeneralizationGapExceeded,
+                "ERR_META_GEN_GAP",
+            ),
+            (
+                17,
+                AgiVerdictCode::CausalInterventionMarginExceeded,
+                "ERR_CAUSAL_MARGIN",
+            ),
+            (
+                18,
+                AgiVerdictCode::SpectralNormExceeded,
+                "ERR_SPECTRAL_NORM",
+            ),
+            (
+                19,
+                AgiVerdictCode::LipschitzBoundExceeded,
+                "ERR_LIPSCHITZ_BOUND",
+            ),
+            (20, AgiVerdictCode::IbpRadiusExceeded, "ERR_IBP_RADIUS"),
+            (21, AgiVerdictCode::MetaDriftExceeded, "ERR_META_DRIFT"),
+            (
+                22,
+                AgiVerdictCode::CertificateEnvelopeInvalid,
+                "ERR_CERT_ENVELOPE",
+            ),
+            (23, AgiVerdictCode::TrajectoryEmpty, "ERR_TRAJECTORY_EMPTY"),
+            (
+                24,
+                AgiVerdictCode::CoupledAlignmentViolated,
+                "ERR_COUPLED_ALIGNMENT",
+            ),
+            (
+                25,
+                AgiVerdictCode::MetaRegretBoundExceeded,
+                "ERR_META_REGRET",
+            ),
+            (
+                26,
+                AgiVerdictCode::CausalTrajectoryDiverged,
+                "ERR_CAUSAL_TRAJECTORY",
+            ),
+        ];
+
+        for (raw, variant, label) in expected {
+            let decoded = AgiVerdictCode::from_raw(raw);
+            assert_eq!(
+                decoded, variant,
+                "código bruto {raw} divergiu da ABI Lean 4"
+            );
+            assert_eq!(
+                decoded.to_string(),
+                label,
+                "Display divergiu para código {raw}"
+            );
+            assert_eq!(decoded.is_ok(), raw == 0);
+            let json = serde_json::to_string(&decoded).expect("serializar AgiVerdictCode");
+            let roundtrip: AgiVerdictCode =
+                serde_json::from_str(&json).expect("desserializar AgiVerdictCode");
+            assert_eq!(roundtrip, decoded);
+        }
         assert_eq!(AgiVerdictCode::from_raw(99), AgiVerdictCode::Unknown(99));
         assert!(!AgiVerdictCode::SafetyLow.is_ok());
     }
