@@ -24,6 +24,7 @@
     "independence_confirmed",
     "clean_environment_confirmed",
     "no_private_secrets_confirmed",
+    "packages_cognitive_modules",
     "signature"
   ],
   "properties": {
@@ -120,7 +121,7 @@
       "properties": {
         "tau_floor": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0.05,
           "maximum": 1
         },
         "ablation_verdict": {

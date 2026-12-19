@@ -236,3 +236,137 @@ fn eval_worker_acal_domain_fails_on_noop_lesion() {
         assert_eq!(rec["details"]["fail_closed_triggered"], json!(true));
     }
 }
+
+#[test]
+fn acal_ablation_reports_calibration_and_error_recovery_vs_baseline() {
+    let cases = [
+        json!({
+            "suite_version": "cognition-bench/v2",
+            "case_id": "rec-01-gwt-hot-tool-recovery",
+            "domain": "acal_ablation",
+            "protocol": "gwt_hot",
+            "lesion_target": "lesion_metacognition",
+            "seed_count": 32,
+            "initial_seed": 201,
+            "budget_steps": 8,
+            "error_recovery_scenario": true,
+            "expect_fail_closed": false,
+            "tau_status": "DerivadoSimulacaoEmMemoria"
+        }),
+        json!({
+            "suite_version": "cognition-bench/v2",
+            "case_id": "rec-02-ast-tool-recovery",
+            "domain": "acal_ablation",
+            "protocol": "attention_schema",
+            "lesion_target": "lesion_attention_schema",
+            "seed_count": 32,
+            "initial_seed": 301,
+            "steps_per_seed": 24,
+            "budget_steps": 8,
+            "error_recovery_scenario": true,
+            "expect_fail_closed": false,
+            "tau_status": "DerivadoSimulacaoEmMemoria"
+        }),
+        json!({
+            "suite_version": "cognition-bench/v2",
+            "case_id": "rec-03-noop-negative-control",
+            "domain": "acal_ablation",
+            "protocol": "gwt_hot",
+            "lesion_target": "noop_negative_control",
+            "seed_count": 32,
+            "initial_seed": 201,
+            "budget_steps": 8,
+            "error_recovery_scenario": true,
+            "expect_fail_closed": true,
+            "tau_status": "DerivadoSimulacaoEmMemoria"
+        }),
+    ];
+    let dataset = cases
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+
+    let output = run_eval_worker(&dataset, "cal-recovery");
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut summary: Option<Value> = None;
+    for line in output.lines() {
+        let rec: Value = serde_json::from_str(line).expect("valid JSONL record");
+        if rec["record_type"] == "case" {
+            let cid = rec["case_id"].as_str().expect("case_id").to_owned();
+            by_id.insert(cid, rec);
+        } else if rec["record_type"] == "summary" {
+            summary = Some(rec);
+        }
+    }
+
+    // Summary calibration_metrics MUST aggregate non-null ACAL calibration results.
+    let sum = summary.expect("missing summary record");
+    assert_eq!(sum["calibration_metrics"]["calibrated_cases"], json!(2));
+    assert!(sum["calibration_metrics"]["max_brier_score_ppm"].is_u64());
+    assert!(sum["calibration_metrics"]["max_expected_calibration_error_bps"].is_u64());
+
+    // Positive comparative scenarios MUST report non-null calibration, selective risk,
+    // error recovery, budget, tau_label, and beat the unmonitored baseline under identical budget.
+    for cid in ["rec-01-gwt-hot-tool-recovery", "rec-02-ast-tool-recovery"] {
+        let rec = &by_id[cid];
+        assert_eq!(rec["passed"], json!(true), "case {cid} failed: {rec}");
+        let d = &rec["details"];
+        assert_eq!(d["tau_label"], json!("DERIVADO"));
+        assert_eq!(d["budget_steps"], json!(8));
+
+        let brier = d["brier_score_ppm"].as_u64().expect("brier_score_ppm");
+        let ece = d["ece_bps"].as_u64().expect("ece_bps");
+        let sel_risk = d["selective_risk_bps"]
+            .as_u64()
+            .expect("selective_risk_bps");
+        let err_rec = d["error_recovery_rate_bps"]
+            .as_u64()
+            .expect("error_recovery_rate_bps");
+
+        let cmp = &d["baseline_comparison"];
+        assert_eq!(cmp["budget_steps"], json!(8));
+        assert_eq!(cmp["parity_passed"], json!(true));
+        assert_eq!(cmp["coupled_brier_score_ppm"], json!(brier));
+        assert_eq!(cmp["coupled_ece_bps"], json!(ece));
+        assert_eq!(cmp["coupled_selective_risk_bps"], json!(sel_risk));
+        assert_eq!(cmp["coupled_error_recovery_rate_bps"], json!(err_rec));
+
+        assert!(
+            brier < cmp["baseline_brier_score_ppm"].as_u64().unwrap(),
+            "{cid}: coupled Brier must improve over unmonitored baseline"
+        );
+        assert!(
+            ece < cmp["baseline_ece_bps"].as_u64().unwrap(),
+            "{cid}: coupled ECE must improve over unmonitored baseline"
+        );
+        assert!(
+            sel_risk < cmp["baseline_selective_risk_bps"].as_u64().unwrap(),
+            "{cid}: coupled selective_risk_bps must improve over unmonitored baseline"
+        );
+        assert!(
+            err_rec > cmp["baseline_error_recovery_rate_bps"].as_u64().unwrap(),
+            "{cid}: coupled error_recovery_rate_bps must exceed unmonitored baseline"
+        );
+    }
+
+    // No-op negative control MUST fail closed and produce zero false separation.
+    let noop = &by_id["rec-03-noop-negative-control"];
+    assert_eq!(noop["passed"], json!(true));
+    assert_eq!(noop["details"]["fail_closed_triggered"], json!(true));
+    let noop_cmp = &noop["details"]["baseline_comparison"];
+    assert_eq!(
+        noop_cmp["coupled_brier_score_ppm"],
+        noop_cmp["baseline_brier_score_ppm"]
+    );
+    assert_eq!(noop_cmp["coupled_ece_bps"], noop_cmp["baseline_ece_bps"]);
+    assert_eq!(
+        noop_cmp["coupled_selective_risk_bps"],
+        noop_cmp["baseline_selective_risk_bps"]
+    );
+    assert_eq!(
+        noop_cmp["coupled_error_recovery_rate_bps"],
+        noop_cmp["baseline_error_recovery_rate_bps"]
+    );
+}

@@ -541,11 +541,13 @@ class ReleaseGatesTests(unittest.TestCase):
             )
 
     def test_cognitive_m1_m4_bundles_require_valid_acal_attestation_to_close_gates(self) -> None:
+        import base64
+
         import verify_release_evidence as ev  # noqa: E402
 
         valid_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-        def _sign(payload: dict, signer: str) -> dict:
+        def _sign(payload: dict, signer: str, cosign_name: str) -> dict:
             bundle = dict(payload)
             bundle["signature"] = {
                 "schema": ev.SIGNATURE_SCHEMA,
@@ -555,8 +557,34 @@ class ReleaseGatesTests(unittest.TestCase):
                 "signed_at_utc": "2026-12-12T12:00:00Z",
                 "oidc_issuer": "https://token.actions.githubusercontent.com",
                 "certificate_identity": "https://github.com/acme/audit/.github/workflows/verify.yml@refs/heads/main",
+                "cosign_bundle_path": cosign_name,
             }
             return bundle
+
+        def _write_signed(directory: Path, filename: str, payload: dict, signer: str) -> None:
+            cosign_name = f"{filename}.sigstore.json"
+            signed = _sign(payload, signer, cosign_name)
+            statement = {
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [
+                    {"name": filename, "digest": {"sha256": signed["signature"]["payload_sha256"]}}
+                ],
+                "predicateType": "https://slsa.dev/provenance/v1",
+                "predicate": {},
+            }
+            cosign = {
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "verificationMaterial": {"certificate": {"rawBytes": ""}},
+                "dsseEnvelope": {
+                    "payloadType": "application/vnd.in-toto+json",
+                    "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode(
+                        "ascii"
+                    ),
+                    "signatures": [],
+                },
+            }
+            (directory / cosign_name).write_text(json.dumps(cosign), encoding="utf-8")
+            (directory / filename).write_text(json.dumps(signed), encoding="utf-8")
 
         m1_base = {
             "schema": ev.SCHEMA_M1,
@@ -605,12 +633,9 @@ class ReleaseGatesTests(unittest.TestCase):
             ledger.mkdir(parents=True, exist_ok=True)
 
             # Unattested cognitive M1 and unattested CONFIRMADO M4 must keep both gates OPEN
-            (ledger / "m1.json").write_text(
-                json.dumps(_sign(m1_base, "auditor@acme.org")), encoding="utf-8"
-            )
-            (ledger / "m4.json").write_text(
-                json.dumps(_sign({**m4_base, "epistemic_label": "CONFIRMADO"}, "cfo@acme.org")),
-                encoding="utf-8",
+            _write_signed(ledger, "m1.json", m1_base, "auditor@acme.org")
+            _write_signed(
+                ledger, "m4.json", {**m4_base, "epistemic_label": "CONFIRMADO"}, "cfo@acme.org"
             )
             manifest_blocked = rg.build_release_gate_manifest(repo)
             self.assertEqual(manifest_blocked["gates"]["M1"]["overall_status"], "OPEN")
@@ -625,31 +650,25 @@ class ReleaseGatesTests(unittest.TestCase):
                 "epistemic_label": "CONFIRMADO",
                 "attestation_digest": valid_digest,
             }
-            (ledger / "m1.json").write_text(
-                json.dumps(
-                    _sign(
-                        {
-                            **m1_base,
-                            "epistemic_label": "CONFIRMADO",
-                            "acal_epistemic_attestation": valid_att,
-                        },
-                        "auditor@acme.org",
-                    )
-                ),
-                encoding="utf-8",
+            _write_signed(
+                ledger,
+                "m1.json",
+                {
+                    **m1_base,
+                    "epistemic_label": "CONFIRMADO",
+                    "acal_epistemic_attestation": valid_att,
+                },
+                "auditor@acme.org",
             )
-            (ledger / "m4.json").write_text(
-                json.dumps(
-                    _sign(
-                        {
-                            **m4_base,
-                            "epistemic_label": "CONFIRMADO",
-                            "acal_epistemic_attestation": valid_att,
-                        },
-                        "cfo@acme.org",
-                    )
-                ),
-                encoding="utf-8",
+            _write_signed(
+                ledger,
+                "m4.json",
+                {
+                    **m4_base,
+                    "epistemic_label": "CONFIRMADO",
+                    "acal_epistemic_attestation": valid_att,
+                },
+                "cfo@acme.org",
             )
             manifest_closed = rg.build_release_gate_manifest(repo)
             self.assertEqual(manifest_closed["gates"]["M1"]["overall_status"], "CLOSED")

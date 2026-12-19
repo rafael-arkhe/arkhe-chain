@@ -79,3 +79,71 @@ tests:
       - eval_time: 65m
         alertname: ArkheServiceAvailabilityFastBurn
         exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      # Metacognition module lesioned (0) while broadcast stays active (1)
+      - series: 'arkhe_acal_ablation_module_active{service="arkhe-runtime",module="metacognition"}'
+        values: '0x10'
+      - series: 'arkhe_acal_ablation_module_active{service="arkhe-runtime",module="broadcast"}'
+        values: '1x10'
+      # Sustained ACAL_SCHEMA_INVALID rejection spike (>= 5 in 5m)
+      - series: 'arkhe_acal_schema_rejections_total{service="arkhe-runtime",reason="invalid_schema_version"}'
+        values: '0+2x10'
+      # Sustained elevated ACAL calibration error (> 0.25 for > 5m)
+      - series: 'arkhe_acal_calibration_error{service="arkhe-runtime"}'
+        values: '0.42x10'
+      # Sustained elevated ACAL metacognitive noise (> 0.70 for > 5m)
+      - series: 'arkhe_acal_metacognitive_noise{service="arkhe-runtime"}'
+        values: '0.85x10'
+
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ArkheAcalAblationModuleInactive
+        exp_alerts:
+          - exp_labels:
+              service: arkhe-runtime
+              module: metacognition
+              severity: critical
+              slo: acal-integrity
+              pager: oncall-sre
+            exp_annotations:
+              summary: "ACAL ablation module metacognition inactive on arkhe-runtime"
+              description: "ACAL module metacognition on service arkhe-runtime reported arkhe_acal_ablation_module_active == 0 for >1m in production."
+
+      - eval_time: 8m
+        alertname: ArkheAcalSchemaRejectionSpike
+        exp_alerts:
+          - exp_labels:
+              service: arkhe-runtime
+              severity: warning
+              slo: acal-schema-integrity
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Spike in ACAL_SCHEMA_INVALID rejections on arkhe-runtime"
+              description: "Service arkhe-runtime rejected >=5 ACAL payloads (ACAL_SCHEMA_INVALID) in the last 5m. Inspect arkhe_acal_schema_rejections_total by reason."
+
+      - eval_time: 8m
+        alertname: ArkheAcalCalibrationErrorHigh
+        exp_alerts:
+          - exp_labels:
+              service: arkhe-runtime
+              severity: warning
+              slo: acal-calibration
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Elevated ACAL calibration error on arkhe-runtime"
+              description: "Service arkhe-runtime sustained arkhe_acal_calibration_error > 0.25 for >5m."
+
+      - eval_time: 8m
+        alertname: ArkheAcalMetacognitiveNoiseHigh
+        exp_alerts:
+          - exp_labels:
+              service: arkhe-runtime
+              severity: warning
+              slo: acal-metacognition
+              pager: oncall-sre
+            exp_annotations:
+              summary: "Elevated ACAL metacognitive noise on arkhe-runtime"
+              description: "Service arkhe-runtime sustained arkhe_acal_metacognitive_noise > 0.70 for >5m."
+
