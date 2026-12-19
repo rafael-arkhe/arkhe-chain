@@ -51,6 +51,7 @@ impl AttestationPersistence for CountingPersistence {
     fn persist_durable_attestation(
         &self,
         attestation: &SignedConstitutionalAttestation,
+        policy_version_digest: Digest32,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         let leaf_index = u64::try_from(self.calls.fetch_add(1, Ordering::SeqCst)).unwrap_or(0);
         let op_hex = attestation.payload.operation_id.to_hex();
@@ -59,6 +60,7 @@ impl AttestationPersistence for CountingPersistence {
             operation_id_hex: op_hex,
             mmr_root_hex: root.to_hex(),
             leaf_index,
+            policy_version_digest,
         })
     }
 }
@@ -213,11 +215,13 @@ async fn rejects_replication_attestation_with_same_author_key() {
     )
     .expect("assinar cabeçalho com mesma chave");
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
             third_party_header: Some(header_same_key.clone()),
+            policy_version_digest,
         },
     )
     .await
@@ -261,6 +265,7 @@ async fn rejects_replication_attestation_with_same_author_key() {
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
             third_party_header: Some(header_same_key),
+            policy_version_digest,
         },
     )
     .await
@@ -305,6 +310,7 @@ async fn rejects_replication_attestation_with_missing_header_or_coi_declaration(
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-coi-missing-1", 1_000, 1_010);
+    let policy_version_digest = req.policy.policy_digest;
 
     // 1. Cabeçalho ThirdPartyAttestationHeader completamente ausente.
     let resp_no_header = send_ipc_command(
@@ -312,6 +318,7 @@ async fn rejects_replication_attestation_with_missing_header_or_coi_declaration(
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
             third_party_header: None,
+            policy_version_digest,
         },
     )
     .await
@@ -343,6 +350,7 @@ async fn rejects_replication_attestation_with_missing_header_or_coi_declaration(
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
             third_party_header: Some(header_without_coi),
+            policy_version_digest,
         },
     )
     .await
@@ -389,6 +397,7 @@ async fn rejects_replication_attestation_with_invalid_coi_signature() {
 
     let req = build_valid_request(b"req-coi-bad-sig-1", 1_000, 1_010);
     let op_id = req.intent.operation_id();
+    let policy_version_digest = req.policy.policy_digest;
 
     let author_sk = SigningKey::from_bytes(&[0x11u8; 32]);
     let replicator_sk = SigningKey::from_bytes(&[0x22u8; 32]);
@@ -424,6 +433,7 @@ async fn rejects_replication_attestation_with_invalid_coi_signature() {
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
             third_party_header: Some(header_wrong_signer),
+            policy_version_digest,
         },
     )
     .await
@@ -457,6 +467,7 @@ async fn rejects_replication_attestation_with_invalid_coi_signature() {
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
             third_party_header: Some(header_tampered),
+            policy_version_digest,
         },
     )
     .await
@@ -484,6 +495,7 @@ async fn rejects_replication_attestation_with_invalid_coi_signature() {
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
             third_party_header: Some(header_corrupt),
+            policy_version_digest,
         },
     )
     .await
@@ -540,11 +552,13 @@ async fn accepts_replication_attestation_with_distinct_identities_and_valid_sign
     )
     .expect("assinar cabeçalho de terceiros válido");
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
             third_party_header: Some(header),
+            policy_version_digest,
         },
     )
     .await

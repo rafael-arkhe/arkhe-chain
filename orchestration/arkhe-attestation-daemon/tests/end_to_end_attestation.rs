@@ -229,11 +229,13 @@ async fn request_attestation(
         req.now_epoch.unwrap_or(1_010),
     )
     .expect("assinar declaração de COI válida");
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         socket,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
             third_party_header: Some(header),
+            policy_version_digest,
         },
     )
     .await?;
