@@ -73,6 +73,33 @@ jobs:
       install_command: pnpm install --frozen-lockfile --filter @arkhe/enterprise...
       typecheck_command: pnpm --filter @arkhe/enterprise typecheck
 
+  enterprise-a11y:
+    name: Accessibility Axe WCAG 2.2 AA (apps/arkhe-enterprise)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: Install locked dependencies for @arkhe/enterprise
+        run: pnpm install --frozen-lockfile --filter @arkhe/enterprise... --filter @arkhe/intra...
+      - name: Build workspace prerequisites and @arkhe/enterprise
+        run: |
+          pnpm --filter @arkhe/tokens build
+          pnpm --filter @arkhe/i18n-pt-br build
+          pnpm --filter @arkhe/enterprise build
+      - name: Install Playwright Chromium
+        run: pnpm --filter @arkhe/enterprise exec playwright install --with-deps chromium
+      - name: Run WCAG 2.2 A/AA axe-core gate
+        run: pnpm --filter @arkhe/enterprise run test:a11y
+
   govtech-typecheck:
     name: TypeScript Typecheck (apps/arkhe-govtech)
     uses: rafael-arkhe/arkhe/.github/workflows/reusable-js-lint.yml@fff611cdf6c7f5e2965a68fd5ed4ed4322de4113 # main

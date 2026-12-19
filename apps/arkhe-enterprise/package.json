@@ -8,10 +8,12 @@
     "build": "node scripts/build.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3004",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/enterprise-shell.test.mjs tests/onboarding-draft.test.mjs tests/recovery-boundaries.test.mjs",
+    "test:a11y": "node --test tests/enterprise-axe.a11y.test.mjs"
   },
   "dependencies": {
     "@arkhe/i18n-pt-br": "workspace:*",
+    "@arkhe/tokens": "workspace:*",
     "@arkhe/ui": "file:../../vendor/arkhe-ui-0.1.0.tgz",
     "@tanstack/react-query": "5.90.5",
     "lucide-react": "1.46.0",
@@ -20,10 +22,12 @@
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.10.2",
     "@tailwindcss/postcss": "^4.1.12",
     "@types/node": "24.10.0",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "playwright": "1.65.2",
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.12",
     "typescript": "5.9.3"
