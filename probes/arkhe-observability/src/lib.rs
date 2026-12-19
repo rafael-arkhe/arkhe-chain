@@ -27,6 +27,137 @@ pub const STANDARD_HTTP_BUCKETS: &[f64] = &[
 /// Canonical Prometheus text exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+/// Canonical Prometheus gauge name for ACAL calibration error (`[0.0, 1.0]`).
+pub const ACAL_CALIBRATION_ERROR_METRIC: &str = "arkhe_acal_calibration_error";
+
+/// Canonical Prometheus gauge name for ACAL metacognitive noise (`[0.0, 1.0]`).
+pub const ACAL_METACOGNITIVE_NOISE_METRIC: &str = "arkhe_acal_metacognitive_noise";
+
+/// Canonical Prometheus gauge name for ACAL ablation module liveness (`1` active, `0` lesioned).
+pub const ACAL_ABLATION_MODULE_ACTIVE_METRIC: &str = "arkhe_acal_ablation_module_active";
+
+/// Canonical Prometheus counter name for fail-closed `ACAL_SCHEMA_INVALID` rejections.
+pub const ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC: &str = "arkhe_acal_schema_rejections_total";
+
+/// Canonical Prometheus counter name for ACAL epistemic `τ` decisions.
+pub const ACAL_TAU_DECISIONS_TOTAL_METRIC: &str = "arkhe_acal_tau_decisions_total";
+
+/// Bounded low-cardinality label values for `arkhe_acal_ablation_module_active{module}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AcalAblationModule {
+    AttentionSchema,
+    ProcessSelfModel,
+    Broadcast,
+    Metacognition,
+}
+
+impl AcalAblationModule {
+    /// All canonical ACAL ablation modules in deterministic order.
+    pub const ALL: [Self; 4] = [
+        Self::AttentionSchema,
+        Self::ProcessSelfModel,
+        Self::Broadcast,
+        Self::Metacognition,
+    ];
+
+    /// Returns the canonical low-cardinality Prometheus label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AttentionSchema => "attention_schema",
+            Self::ProcessSelfModel => "process_self_model",
+            Self::Broadcast => "broadcast",
+            Self::Metacognition => "metacognition",
+        }
+    }
+}
+
+/// Bounded low-cardinality label values for `arkhe_acal_schema_rejections_total{reason}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AcalSchemaRejectionReason {
+    InvalidSchemaVersion,
+    InvalidProvenanceTau,
+    MalformedField,
+    Other,
+}
+
+impl AcalSchemaRejectionReason {
+    /// Returns the canonical low-cardinality Prometheus label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidSchemaVersion => "invalid_schema_version",
+            Self::InvalidProvenanceTau => "invalid_provenance_tau",
+            Self::MalformedField => "malformed_field",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Bounded low-cardinality label values for `arkhe_acal_tau_decisions_total{status}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AcalTauDecisionStatus {
+    Confirmado,
+    Reportado,
+    Derivado,
+    Hipotese,
+    NaoEncontrado,
+    Unknown,
+}
+
+impl AcalTauDecisionStatus {
+    /// Normalizes a raw `τ` epistemic label into a bounded low-cardinality Prometheus label value.
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim() {
+            "CONFIRMADO" | "confirmado" => Self::Confirmado,
+            "REPORTADO" | "reportado" => Self::Reportado,
+            "DERIVADO" | "derivado" => Self::Derivado,
+            "HIPÓTESE" | "HIPOTESE" | "hipótese" | "hipotese" => Self::Hipotese,
+            "NÃO ENCONTRADO" | "NAO ENCONTRADO" | "NAO_ENCONTRADO" | "nao_encontrado" => {
+                Self::NaoEncontrado
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns the canonical low-cardinality Prometheus label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmado => "CONFIRMADO",
+            Self::Reportado => "REPORTADO",
+            Self::Derivado => "DERIVADO",
+            Self::Hipotese => "HIPOTESE",
+            Self::NaoEncontrado => "NAO_ENCONTRADO",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+/// Canonical observational snapshot exported as ACAL Prometheus time series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcalMetricSnapshot {
+    /// Normalized calibration error in `[0.0, 1.0]` (non-finite values fail closed to `1.0`).
+    pub calibration_error: f64,
+    /// Derived or effective metacognitive noise in `[0.0, 1.0]` (non-finite values fail closed to `1.0`).
+    pub metacognitive_noise: f64,
+    /// Whether the Attention Schema (AST) module is active.
+    pub schema_active: bool,
+    /// Whether the Process Self-Model module is active.
+    pub process_model_active: bool,
+    /// Whether the Global Workspace broadcast (GWT) channel is active.
+    pub broadcast_active: bool,
+    /// Whether the Metacognitive monitor (HOT) is active.
+    pub metacognition_active: bool,
+    /// Epistemic `τ` status associated with this evaluation, if available.
+    pub tau_status: Option<AcalTauDecisionStatus>,
+}
+
+fn sanitize_unit_interval(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 /// Initializes and returns the process-wide Prometheus recorder handle.
 ///
 /// Safe to call multiple times from different routers or services in the same process.
@@ -82,6 +213,26 @@ pub fn prometheus_handle() -> &'static PrometheusHandle {
         metrics::describe_histogram!(
             "rpc_server_duration_seconds",
             "RPC/IPC/P2P server request latency in seconds, labeled by service, rpc_method, and rpc_status."
+        );
+        metrics::describe_gauge!(
+            ACAL_CALIBRATION_ERROR_METRIC,
+            "Latest ACAL calibration error in [0.0, 1.0], labeled by service."
+        );
+        metrics::describe_gauge!(
+            ACAL_METACOGNITIVE_NOISE_METRIC,
+            "Latest ACAL metacognitive noise level in [0.0, 1.0], labeled by service."
+        );
+        metrics::describe_gauge!(
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            "ACAL ablation module status (1 = active, 0 = lesioned/inactive), labeled by service and module."
+        );
+        metrics::describe_counter!(
+            ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+            "Total fail-closed ACAL_SCHEMA_INVALID rejections, labeled by service and bounded reason."
+        );
+        metrics::describe_counter!(
+            ACAL_TAU_DECISIONS_TOTAL_METRIC,
+            "Total ACAL evaluations classified by epistemic tau status, labeled by service and status."
         );
         handle
     })
@@ -186,6 +337,83 @@ pub fn record_rpc_request(
         "rpc_status" => normalized_status,
     )
     .record(duration.as_secs_f64());
+}
+
+/// Records the active/lesioned gauge for a single canonical ACAL ablation module.
+pub fn record_acal_ablation_state(service: &'static str, module: AcalAblationModule, active: bool) {
+    let _ = prometheus_handle();
+    metrics::gauge!(
+        ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+        "service" => service,
+        "module" => module.as_str(),
+    )
+    .set(if active { 1.0 } else { 0.0 });
+}
+
+/// Records a fail-closed `ACAL_SCHEMA_INVALID` rejection with a bounded reason label.
+pub fn record_acal_schema_rejection(service: &'static str, reason: AcalSchemaRejectionReason) {
+    let _ = prometheus_handle();
+    metrics::counter!(
+        ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+        "service" => service,
+        "reason" => reason.as_str(),
+    )
+    .increment(1);
+}
+
+/// Records an ACAL epistemic `τ` decision with a bounded status label.
+pub fn record_acal_tau_decision(service: &'static str, status: AcalTauDecisionStatus) {
+    let _ = prometheus_handle();
+    metrics::counter!(
+        ACAL_TAU_DECISIONS_TOTAL_METRIC,
+        "service" => service,
+        "status" => status.as_str(),
+    )
+    .increment(1);
+}
+
+/// Records a full canonical ACAL metric snapshot with bounded low-cardinality labels.
+pub fn record_acal_snapshot(service: &'static str, snapshot: &AcalMetricSnapshot) {
+    let _ = prometheus_handle();
+    let calibration_error = sanitize_unit_interval(snapshot.calibration_error);
+    let metacognitive_noise = sanitize_unit_interval(snapshot.metacognitive_noise);
+
+    metrics::gauge!(
+        ACAL_CALIBRATION_ERROR_METRIC,
+        "service" => service,
+    )
+    .set(calibration_error);
+
+    metrics::gauge!(
+        ACAL_METACOGNITIVE_NOISE_METRIC,
+        "service" => service,
+    )
+    .set(metacognitive_noise);
+
+    record_acal_ablation_state(
+        service,
+        AcalAblationModule::AttentionSchema,
+        snapshot.schema_active,
+    );
+    record_acal_ablation_state(
+        service,
+        AcalAblationModule::ProcessSelfModel,
+        snapshot.process_model_active,
+    );
+    record_acal_ablation_state(
+        service,
+        AcalAblationModule::Broadcast,
+        snapshot.broadcast_active,
+    );
+    record_acal_ablation_state(
+        service,
+        AcalAblationModule::Metacognition,
+        snapshot.metacognition_active,
+    );
+
+    if let Some(status) = snapshot.tau_status {
+        record_acal_tau_decision(service, status);
+    }
 }
 
 /// Handle to a background synchronous loopback HTTP `/metrics` listener.
@@ -674,5 +902,43 @@ mod tests {
         assert!(body.contains("rpc_status=\"ok\""));
         assert!(body.contains("rpc_status=\"error\""));
         assert!(body.contains("le=\"0.25\""));
+    }
+
+    #[test]
+    fn records_canonical_acal_metrics_with_bounded_labels() {
+        let snapshot = AcalMetricSnapshot {
+            calibration_error: 0.125,
+            metacognitive_noise: 0.375,
+            schema_active: true,
+            process_model_active: true,
+            broadcast_active: true,
+            metacognition_active: false,
+            tau_status: Some(AcalTauDecisionStatus::from_label("HIPÓTESE")),
+        };
+        record_acal_snapshot("test-acal-svc", &snapshot);
+        record_acal_schema_rejection(
+            "test-acal-svc",
+            AcalSchemaRejectionReason::InvalidSchemaVersion,
+        );
+        record_acal_tau_decision(
+            "test-acal-svc",
+            AcalTauDecisionStatus::from_label("free-form-untrusted-label"),
+        );
+
+        let body = render_metrics();
+        assert!(body.contains(ACAL_CALIBRATION_ERROR_METRIC));
+        assert!(body.contains(ACAL_METACOGNITIVE_NOISE_METRIC));
+        assert!(body.contains(ACAL_ABLATION_MODULE_ACTIVE_METRIC));
+        assert!(body.contains(ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC));
+        assert!(body.contains(ACAL_TAU_DECISIONS_TOTAL_METRIC));
+        assert!(body.contains("service=\"test-acal-svc\""));
+        assert!(body.contains("module=\"attention_schema\""));
+        assert!(body.contains("module=\"process_self_model\""));
+        assert!(body.contains("module=\"broadcast\""));
+        assert!(body.contains("module=\"metacognition\""));
+        assert!(body.contains("reason=\"invalid_schema_version\""));
+        assert!(body.contains("status=\"HIPOTESE\""));
+        assert!(body.contains("status=\"UNKNOWN\""));
+        assert!(!body.contains("free-form-untrusted-label"));
     }
 }

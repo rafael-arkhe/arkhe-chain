@@ -69,6 +69,8 @@ impl HyperspaceHealthMonitor {
                 .with_check(SyncHealthCheck::new("replay_guard", move || {
                     replay_engine.is_replay_guard_healthy()
                 }))
+                // Verifica o estado atômico de saúde do `state_store` atualizado pelo writer
+                // sem disputar o mutex de escrita SQLite com `SELECT 1` síncrono no worker Tokio.
                 .with_check(SyncHealthCheck::new("state_store", move || {
                     store_engine.is_state_store_healthy()
                 }))
@@ -262,5 +264,195 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn readyz_state_store_check_is_non_blocking_under_write_contention_and_tracks_failure() {
+        use crate::consensus::{
+            ConsensusStateError, ConsensusStateSnapshot, ConsensusStateStore,
+            FramePersistenceBatch, SelfImprovementProposal, SqliteConsensusStateStore,
+        };
+        use crate::p2p::{sign_frame, HyperspaceMessage, HyperspaceResponse};
+        use arkhe_afir::AfirSigner;
+        use arkhe_core::Digest32;
+        use arkhe_crypto::{MlDsa65KeyPair, MlDsa65PublicKey};
+        use arkhe_hyperspace_sdk::DagBlock;
+        use arkhe_p2p_guard::AfirReplayPolicy;
+        use ed25519_dalek::SigningKey;
+        use rand::rngs::OsRng;
+        use std::collections::BTreeMap;
+        use std::sync::mpsc;
+
+        struct BlockingStateStore {
+            inner: SqliteConsensusStateStore,
+            entered_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<mpsc::Receiver<bool>>>,
+        }
+
+        impl ConsensusStateStore for BlockingStateStore {
+            fn load_snapshot(&self) -> Result<ConsensusStateSnapshot, ConsensusStateError> {
+                self.inner.load_snapshot()
+            }
+            fn save_committee(
+                &self,
+                committee: &BTreeMap<String, MlDsa65PublicKey>,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.save_committee(committee)
+            }
+            fn append_dag_block(&self, block: &DagBlock) -> Result<(), ConsensusStateError> {
+                self.inner.append_dag_block(block)
+            }
+            fn record_replay_entry(
+                &self,
+                sender: [u8; 32],
+                message_id: [u8; 32],
+                timestamp_secs: u64,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .record_replay_entry(sender, message_id, timestamp_secs)
+            }
+            fn prune_replay_entries(&self, cutoff_secs: u64) -> Result<usize, ConsensusStateError> {
+                self.inner.prune_replay_entries(cutoff_secs)
+            }
+            fn put_anchored_afir_root(
+                &self,
+                inference_root: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_afir_root(inference_root, block_hash)
+            }
+            fn put_anchored_mmr_root(
+                &self,
+                bagged_peak_hash: Digest32,
+                block_hash: Digest32,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner
+                    .put_anchored_mmr_root(bagged_peak_hash, block_hash)
+            }
+            fn put_admitted_proposal(
+                &self,
+                proposal: &SelfImprovementProposal,
+            ) -> Result<(), ConsensusStateError> {
+                self.inner.put_admitted_proposal(proposal)
+            }
+            fn persist_frame_atomic(
+                &self,
+                _batch: FramePersistenceBatch,
+            ) -> Result<(), ConsensusStateError> {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let should_succeed = self
+                    .release_rx
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .and_then(|rx| rx.recv().ok())
+                    .unwrap_or(true);
+                if should_succeed {
+                    Ok(())
+                } else {
+                    Err(ConsensusStateError::Persistence(
+                        "falha de escrita simulada".into(),
+                    ))
+                }
+            }
+            fn health_check(&self) -> Result<(), ConsensusStateError> {
+                self.inner.health_check()
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let store = Arc::new(BlockingStateStore {
+            inner: SqliteConsensusStateStore::in_memory().unwrap(),
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+        });
+
+        let engine = MysticetiConsensusEngine::with_state_store(
+            "node-health-nonblocking".into(),
+            SigningKey::generate(&mut OsRng),
+            AfirReplayPolicy::default(),
+            None,
+            store,
+        )
+        .unwrap();
+
+        let client_sk = SigningKey::generate(&mut OsRng);
+        engine.allow_client(client_sk.verifying_key().to_bytes());
+        let afir_kp = MlDsa65KeyPair::generate();
+        let afir_pk = afir_kp.public.clone();
+        let afir_signer = AfirSigner::new(afir_kp);
+        engine.add_trusted_afir_key(afir_pk).unwrap();
+
+        let monitor = HyperspaceHealthMonitor::new(&engine);
+        let (health_addr, health_handle) =
+            spawn_loopback_health_server("127.0.0.1:0".parse().unwrap(), monitor.registry())
+                .await
+                .unwrap();
+        monitor.set_listener_ready(true);
+        monitor.beat();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let receipt = afir_signer
+            .issue_receipt(
+                "sess-health",
+                1,
+                now,
+                [0x55; 16],
+                "bafk2-health",
+                arkhe_core::hash_blake3(b"in-health"),
+                arkhe_core::hash_blake3(b"out-health"),
+                arkhe_core::hash_blake3(b"root-health"),
+            )
+            .unwrap();
+        let frame = sign_frame(
+            "client-health",
+            &client_sk,
+            serde_json::to_vec(&HyperspaceMessage::SubmitAfirAnchor {
+                receipt: Box::new(receipt),
+            })
+            .unwrap(),
+            now,
+        );
+
+        let write_engine = engine.clone();
+        let write_task =
+            tokio::spawn(
+                async move { write_engine.process_authenticated_frame(&frame, now).await },
+            );
+
+        // Aguarda a tarefa blocking entrar em persist_frame_atomic.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .expect("persist_frame_atomic deveria iniciar");
+
+        // Mesmo com escrita SQLite bloqueada em andamento, /readyz responde imediatamente.
+        let (status, body) = tokio::time::timeout(
+            Duration::from_millis(250),
+            get_probe(health_addr, "/readyz"),
+        )
+        .await
+        .expect("/readyz não pode bloquear aguardando mutex de escrita SQLite");
+        assert_eq!(status, 200);
+        assert_eq!(body["components"]["state_store"], "ready");
+
+        // Libera a escrita com falha e verifica transição fail-closed de /readyz para 503.
+        release_tx.send(false).unwrap();
+        let resp = write_task.await.unwrap();
+        assert!(matches!(resp, HyperspaceResponse::Rejected { .. }));
+
+        let (status, body) = get_probe(health_addr, "/readyz").await;
+        assert_eq!(status, 503);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["components"]["state_store"], "unavailable");
+
+        health_handle.abort();
     }
 }

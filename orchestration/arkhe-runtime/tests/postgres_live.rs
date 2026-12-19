@@ -455,6 +455,7 @@ async fn postgres_signed_policy_v1_work_dispatch_replay_and_reconciliation() {
         calibration: None,
         #[cfg(feature = "cognition-full")]
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
@@ -1064,6 +1065,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognitive_surface: Some(Arc::new(surface)),
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
@@ -1412,6 +1414,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
         cognitive_surface: None,
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
     let disabled_resp = app_disabled
@@ -1509,6 +1512,8 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
     let delegation_key = b"cognition-calibration-hmac-secret-32bytes".to_vec();
     let static_token = "static-dev-token-must-be-rejected-when-disabled".to_string();
 
+    let eval_sk = SigningKey::from_bytes(&[91u8; 32]);
+    let eval_key_id = "eval-live-1".to_string();
     let app = build_router(Arc::new(LiveState {
         runtime: Runtime {
             gate: ContainmentGate::new(resolver),
@@ -1531,6 +1536,10 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         cognitive_surface: None,
         calibration: Some(calibration_service.clone()),
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::from([(
+            eval_key_id.clone(),
+            eval_sk.verifying_key().to_bytes(),
+        )]),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }));
 
@@ -1869,8 +1878,6 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
     assert!(persisted_rag.causal_parents.contains(&rag_ref_hash));
 
     // 6. /v1/cognition/shadow-rsi usando CalibrationSnapshotContext real da mesma coorte.
-    let eval_sk = SigningKey::from_bytes(&[91u8; 32]);
-    let eval_pk_hex = hex::encode(eval_sk.verifying_key().to_bytes());
     let commit_leaf = |kind: &str, seed: &[u8]| {
         let payload = Digest32::blake3(b"TEST:LIVE:RSI:LEAF:v1\0", seed);
         let mut env = EvidenceEnvelope {
@@ -1947,7 +1954,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
                 rollback_ref,
                 baseline_traces: vec![base_trace],
                 candidate_traces: vec![cand_trace],
-                evaluator_public_key_hex: eval_pk_hex,
+                evaluator_key_id: eval_key_id,
                 min_accuracy_gain_bps: 1_000,
                 max_ece_regression_bps: 500,
                 cohort_id: Some(cohort_id),

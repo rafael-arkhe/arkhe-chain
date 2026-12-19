@@ -1,6 +1,7 @@
 //! Teste E2E de exposição Prometheus (`GET /metrics`) para séries `arkhe_acal_*`
 //! no `arkhe-runtime` após chamadas HTTP reais (`POST /v1/work` e `GET /v1/acal/snapshot`),
-//! sem mocks que ocultem o recorder compartilhado.
+//! validando tanto as séries canônicas de SLO (`arkhe-observability`) quanto os contadores
+//! e histogramas de telemetria ACAL, sem mocks que ocultem o recorder compartilhado.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,11 @@ use arkhe_governance::policy_bundle::{sign_policy_bundle, PolicyPayload, TrustSt
 use arkhe_kernel::{
     active_policy::ACTIVE_POLICY_SCHEMA, capability_for_intent, kill_switch_model::EStopState,
     ContainmentGate,
+};
+use arkhe_observability::{
+    ACAL_ABLATION_MODULE_ACTIVE_METRIC, ACAL_CALIBRATION_ERROR_METRIC,
+    ACAL_METACOGNITIVE_NOISE_METRIC, ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+    ACAL_TAU_DECISIONS_TOTAL_METRIC,
 };
 use arkhe_runtime::{
     acal_monitor::{
@@ -40,10 +46,11 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const TEST_BEARER_TOKEN: &str = "acal-metrics-e2e-bearer-token";
+const TEST_ACTOR: &str = "cognitive-operator";
 
 fn sample_intent(nonce: &[u8], claimed_created_at: i64) -> WorkIntent {
     WorkIntent {
-        requested_by: "cognitive-operator".into(),
+        requested_by: TEST_ACTOR.into(),
         intent_type: WorkIntentType::DraftDocument,
         target: Digest32::blake3(b"TEST:ACAL:METRICS:TARGET", nonce),
         parameters_digest: Digest32::blake3(b"TEST:ACAL:METRICS:PARAMS", nonce),
@@ -190,7 +197,7 @@ fn build_live_state(
         store,
         policy,
         token: TEST_BEARER_TOKEN.into(),
-        actor: "cognitive-operator".into(),
+        actor: TEST_ACTOR.into(),
         delegation_key: None,
         allow_static_dev_token: true,
         retention: RetentionPolicy::default(),
@@ -206,6 +213,7 @@ fn build_live_state(
         cognition_orchestrator: None,
         #[cfg(feature = "cognition-full")]
         cognitive_surface: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: monitor,
     })
 }
@@ -436,6 +444,42 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
     });
     assert!(noise_count >= 1.0);
 
+    // Séries canônicas de SLO de `arkhe-observability`.
+    let cal_err = prometheus_sample_value(
+        &metrics_after_valid,
+        ACAL_CALIBRATION_ERROR_METRIC,
+        &[(LABEL_SERVICE, ACAL_SERVICE_LABEL)],
+    )
+    .expect("arkhe_acal_calibration_error deve estar presente em GET /metrics");
+    assert!(
+        (0.0..=1.0).contains(&cal_err),
+        "erro de calibração fora de [0.0, 1.0]: {cal_err}"
+    );
+
+    let noise = prometheus_sample_value(
+        &metrics_after_valid,
+        ACAL_METACOGNITIVE_NOISE_METRIC,
+        &[(LABEL_SERVICE, ACAL_SERVICE_LABEL)],
+    )
+    .expect("arkhe_acal_metacognitive_noise deve estar presente em GET /metrics");
+    assert!(
+        (0.0..=1.0).contains(&noise),
+        "ruído metacognitivo fora de [0.0, 1.0]: {noise}"
+    );
+
+    let tau_decisions = prometheus_sample_value(
+        &metrics_after_valid,
+        ACAL_TAU_DECISIONS_TOTAL_METRIC,
+        &[(LABEL_SERVICE, ACAL_SERVICE_LABEL), ("status", "DERIVADO")],
+    )
+    .expect(
+        "arkhe_acal_tau_decisions_total{status=\"DERIVADO\"} deve estar presente em GET /metrics",
+    );
+    assert!(
+        tau_decisions >= 1.0,
+        "esperado >= 1 decisão tau DERIVADO registrada, observado {tau_decisions}"
+    );
+
     assert!(
         prometheus_sample_value(
             &metrics_after_valid,
@@ -470,6 +514,25 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
             ),
             Some(1.0),
             "módulo {module} deve iniciar ativo (=1) em /metrics"
+        );
+    }
+    for canonical_mod in [
+        "attention_schema",
+        "process_self_model",
+        "broadcast",
+        "metacognition",
+    ] {
+        assert_eq!(
+            prometheus_sample_value(
+                &metrics_after_valid,
+                ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+                &[
+                    (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                    (LABEL_MODULE, canonical_mod),
+                ],
+            ),
+            Some(1.0),
+            "módulo canônico {canonical_mod} deve iniciar ativo (=1) em /metrics"
         );
     }
 
@@ -533,6 +596,52 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
             &[
                 (LABEL_SERVICE, ACAL_SERVICE_LABEL),
                 (LABEL_MODULE, MODULE_BROADCAST_ACTIVE),
+            ],
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        prometheus_sample_value(
+            &metrics_after_lesion,
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_MODULE, "attention_schema"),
+            ],
+        ),
+        Some(0.0),
+        "arkhe_acal_ablation_module_active{{module=\"attention_schema\"}} deve refletir 0 após lesão AST"
+    );
+    assert_eq!(
+        prometheus_sample_value(
+            &metrics_after_lesion,
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_MODULE, "metacognition"),
+            ],
+        ),
+        Some(0.0),
+        "arkhe_acal_ablation_module_active{{module=\"metacognition\"}} deve refletir 0 após lesão HOT"
+    );
+    assert_eq!(
+        prometheus_sample_value(
+            &metrics_after_lesion,
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_MODULE, "broadcast"),
+            ],
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        prometheus_sample_value(
+            &metrics_after_lesion,
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_MODULE, "process_self_model"),
             ],
         ),
         Some(1.0)
@@ -652,6 +761,40 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
             >= 1.0,
         "esperava arkhe_acal_schema_invalid_total com reason=\"invalid_provenance_tau\":\n{metrics_after_rejections}"
     );
+    assert!(
+        prometheus_sample_value(
+            &metrics_after_rejections,
+            ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_REASON, "invalid_schema_version"),
+            ],
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "esperava arkhe_acal_schema_rejections_total com reason=\"invalid_schema_version\":\n{metrics_after_rejections}"
+    );
+    assert!(
+        prometheus_sample_value(
+            &metrics_after_rejections,
+            ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+            &[
+                (LABEL_SERVICE, ACAL_SERVICE_LABEL),
+                (LABEL_REASON, "invalid_provenance_tau"),
+            ],
+        )
+        .unwrap_or(0.0)
+            >= 1.0,
+        "esperava arkhe_acal_schema_rejections_total com reason=\"invalid_provenance_tau\":\n{metrics_after_rejections}"
+    );
+
+    // Garante ausência de vazamento de segredos ou alta cardinalidade nos rótulos.
+    for forbidden in [TEST_BEARER_TOKEN, TEST_ACTOR, "sig-primary", "acal-ipc/v1"] {
+        assert!(
+            !metrics_after_rejections.contains(forbidden),
+            "GET /metrics vazou token/identificador proibido: {forbidden}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

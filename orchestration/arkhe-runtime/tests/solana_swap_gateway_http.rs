@@ -39,7 +39,7 @@ use arkhe_verify_core::solana_swap::{
 use arkhe_verify_core::swap_guard_program::{
     execute_post_check, execute_pre_check, GuardError, GuardExecutionAccounts,
     DEFAULT_POST_CHECK_DISCRIMINATOR, DEFAULT_PRE_CHECK_DISCRIMINATOR, GUARD_STATE_SIZE,
-    SPL_TOKEN_ACCOUNT_MIN_LEN,
+    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_ACCOUNT_MIN_LEN, SPL_TOKEN_PROGRAM_ID,
 };
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -2871,8 +2871,10 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
         guard_state_owner: &guard_prog,
         guard_state_is_writable: true,
         src_token_pubkey: &sc.taker_in_ata,
+        src_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
         src_token_data: &src_pre,
         dst_token_pubkey: &sc.auth_dest_ata,
+        dst_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
         dst_token_data: &dst_pre,
         input_mint_pubkey: &in_mint_b,
         output_mint_pubkey: &out_mint_b,
@@ -2966,6 +2968,229 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
     );
     verify_solana_swap_confirmation_receipt(&signed_conf, &receipt_signer().verifying_key())
         .expect("full-stack guarded Settler confirmation verifies offline");
+}
+
+#[tokio::test]
+async fn wrap_0x_swap_with_guard_rejects_forged_spl_owner_or_delegate_mutation() {
+    let sc = TestScenario::new();
+    let guard_prog = key_bytes(71);
+    let guard_pda = key_bytes(72);
+    let attacker = key_bytes(88);
+    let forged_program = key_bytes(89);
+    let settler_data = hex::decode(
+        "002aa3c060be30ef0ae6d0094500e1f50500000000a3206e00000000000310221795fb0900ca9a3b024fae6e0000000000",
+    )
+    .unwrap();
+
+    let mut policy = sc.policy.clone();
+    policy.input_mint = "So11111111111111111111111111111111111111112".to_string();
+    policy.max_input_asset_debit = "150000000".to_string();
+    policy.max_total_sol_debit = Some("155000000".to_string());
+    policy.min_output_net_credit = "7000000".to_string();
+    policy.trusted_swap_guard_program = Some(SwapGuardProgramProfile {
+        program_id: base58_encode(&guard_prog),
+        pre_check_discriminator_hex: hex::encode(DEFAULT_PRE_CHECK_DISCRIMINATOR),
+        post_check_discriminator_hex: hex::encode(DEFAULT_POST_CHECK_DISCRIMINATOR),
+        guarantees: vec!["Atomic on-chain balance guard ArkheSwapGuardV1".to_string()],
+    });
+
+    let tmp = TestTempDir::new("guard-spl-hardening");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let state = open_gateway(&tmp.db_path(), policy.clone(), keys, clock);
+    let app = router(state);
+
+    let settler_payload = Raw0xSwapPayload {
+        network: Some("solana-mainnet-beta".to_string()),
+        genesis_hash: Some(GENESIS.to_string()),
+        address_lookup_table_addresses: vec![],
+        instructions: vec![Raw0xInstruction {
+            program_id: ZEROX_SETTLER_PROGRAM_ID.to_string(),
+            accounts: vec![
+                Raw0xAccountMeta {
+                    pubkey: policy.taker_input_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.authorized_destination_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.taker.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: TOKEN_PROGRAM_ID.to_string(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            data: base64_encode(&settler_data),
+        }],
+    };
+    let req_bytes = serde_json::to_vec(&json!({
+        "token_in": policy.input_mint,
+        "token_out": policy.output_mint,
+        "amount_in": 100_000_000u64,
+        "taker": policy.taker,
+    }))
+    .unwrap();
+    let res_bytes = serde_json::to_vec(&settler_payload).unwrap();
+    let (_req_ev, res_ev) = sign_0x_http_response(
+        HttpRequestEvidence {
+            method: "POST".to_string(),
+            authority: "api.0x.org".to_string(),
+            path: "/solana/swap-instructions".to_string(),
+            query: Some("?".to_string()),
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(&req_bytes),
+        },
+        HttpResponseEvidence {
+            status: 200,
+            headers: BTreeMap::new(),
+            body_base64: base64_encode(&res_bytes),
+        },
+        &test_0x_signer(),
+        TEST_0X_KEY_ID,
+        FIXED_CREATED,
+    )
+    .unwrap();
+
+    // Wrap 0x Settler payload with ArkheSwapGuardV1 [PreCheck, Settler, PostCheck]
+    let blockhash = base58_encode(&[78u8; 32]);
+    let (w_st, w_json) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_ev.body_base64,
+            "addressLookupTables": [],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(w_st, StatusCode::OK);
+    assert_eq!(w_json["instructionCount"], 3);
+
+    // Exercise on-chain ArkheSwapGuardV1 VM against forged SPL program, third-party owner,
+    // and delegate/close_authority mutation between PreCheck and PostCheck.
+    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
+        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
+        b[0..32].copy_from_slice(&mint);
+        b[32..64].copy_from_slice(&owner);
+        b[64..72].copy_from_slice(&amt.to_le_bytes());
+        b[108] = 1; // Initialized
+        b
+    };
+    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
+    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
+    let src_pre = mk_spl(in_mint_b, sc.taker, 200_000_000);
+    let dst_pre = mk_spl(out_mint_b, sc.taker, 10_000_000);
+    let mut guard_state_buf = vec![0u8; GUARD_STATE_SIZE];
+
+    let pre_accts = GuardExecutionAccounts {
+        guard_program_id: &guard_prog,
+        taker_pubkey: &sc.taker,
+        taker_is_signer: true,
+        taker_lamports: 1_000_000_000,
+        guard_state_owner: &guard_prog,
+        guard_state_is_writable: true,
+        src_token_pubkey: &sc.taker_in_ata,
+        src_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
+        src_token_data: &src_pre,
+        dst_token_pubkey: &sc.auth_dest_ata,
+        dst_token_program_owner: &SPL_TOKEN_2022_PROGRAM_ID,
+        dst_token_data: &dst_pre,
+        input_mint_pubkey: &in_mint_b,
+        output_mint_pubkey: &out_mint_b,
+        current_slot: 310_000_050,
+    };
+
+    // 1. Forged SPL program owner -> InvalidSplTokenProgram
+    let mut forged_prog_accts = pre_accts;
+    forged_prog_accts.dst_token_program_owner = &forged_program;
+    assert_eq!(
+        execute_pre_check(
+            &forged_prog_accts,
+            &mut guard_state_buf,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+        ),
+        Err(GuardError::InvalidSplTokenProgram)
+    );
+
+    // 2. Third-party destination token owner -> TokenOwnerMismatch
+    let dst_attacker_owned = mk_spl(out_mint_b, attacker, 10_000_000);
+    let mut third_party_accts = pre_accts;
+    third_party_accts.dst_token_data = &dst_attacker_owned;
+    assert_eq!(
+        execute_pre_check(
+            &third_party_accts,
+            &mut guard_state_buf,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+        ),
+        Err(GuardError::TokenOwnerMismatch)
+    );
+
+    // 3. Valid PreCheck followed by delegate & close_authority mutation -> TokenAuthorityMutated
+    execute_pre_check(
+        &pre_accts,
+        &mut guard_state_buf,
+        &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+        &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+    )
+    .expect("valid pre_check succeeds");
+
+    let mut post_ix_data = Vec::with_capacity(32);
+    post_ix_data.extend_from_slice(&DEFAULT_POST_CHECK_DISCRIMINATOR);
+    post_ix_data.extend_from_slice(&150_000_000u64.to_le_bytes());
+    post_ix_data.extend_from_slice(&7_000_000u64.to_le_bytes());
+    post_ix_data.extend_from_slice(&155_000_000u64.to_le_bytes());
+
+    let mut src_post_delegated = mk_spl(in_mint_b, sc.taker, 100_000_000);
+    src_post_delegated[72..76].copy_from_slice(&1u32.to_le_bytes());
+    src_post_delegated[76..108].copy_from_slice(&attacker);
+    let dst_post_ok = mk_spl(out_mint_b, sc.taker, 17_250_000);
+
+    let mut post_delegated = pre_accts;
+    post_delegated.taker_lamports = 999_995_000;
+    post_delegated.src_token_data = &src_post_delegated;
+    post_delegated.dst_token_data = &dst_post_ok;
+    assert_eq!(
+        execute_post_check(
+            &post_delegated,
+            &mut guard_state_buf,
+            &post_ix_data,
+            &DEFAULT_POST_CHECK_DISCRIMINATOR,
+        ),
+        Err(GuardError::TokenAuthorityMutated)
+    );
+
+    let src_post_clean = mk_spl(in_mint_b, sc.taker, 100_000_000);
+    let mut dst_post_close_mutated = dst_post_ok.clone();
+    dst_post_close_mutated[129..133].copy_from_slice(&1u32.to_le_bytes());
+    dst_post_close_mutated[133..165].copy_from_slice(&attacker);
+    let mut post_close_mutated = post_delegated;
+    post_close_mutated.src_token_data = &src_post_clean;
+    post_close_mutated.dst_token_data = &dst_post_close_mutated;
+    assert_eq!(
+        execute_post_check(
+            &post_close_mutated,
+            &mut guard_state_buf,
+            &post_ix_data,
+            &DEFAULT_POST_CHECK_DISCRIMINATOR,
+        ),
+        Err(GuardError::TokenAuthorityMutated)
+    );
 }
 
 #[tokio::test]

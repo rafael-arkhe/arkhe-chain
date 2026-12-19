@@ -275,8 +275,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     #[cfg(feature = "cognition-full")]
+    let trusted_evaluator_keys =
+        arkhe_runtime::cognition_orchestrator::load_shadow_rsi_evaluator_pubkeys_from_env()
+            .map_err(std::io::Error::other)?;
+    #[cfg(not(feature = "cognition-full"))]
+    let trusted_evaluator_keys = std::collections::HashMap::new();
+    let acal_monitor = Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new());
+    #[cfg(feature = "cognition-full")]
     let cognitive_surface = {
         use arkhe_runtime::{
+            acal_monitor::AcalMonitor,
             calibration::CalibrationProjectionService,
             cognition_orchestrator::{CognitiveHttpMode, CognitiveHttpSurface},
             http_auth::HttpAuthPolicy,
@@ -315,7 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .map_err(|e| std::io::Error::other(e.to_string()))?,
                 );
-                let surface = CognitiveHttpSurface::try_from_state(
+                let surface = CognitiveHttpSurface::try_from_state_with_runtime_deps(
                     mode,
                     Some(calibration_service),
                     cognition_gate,
@@ -326,6 +334,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         static_dev_actor: actor.clone(),
                         allow_static_dev_token,
                     },
+                    trusted_evaluator_keys.clone(),
+                    Some(Arc::clone(&acal_monitor) as Arc<dyn AcalMonitor>),
                 )
                 .map_err(std::io::Error::other)?
                 .map(Arc::new);
@@ -361,7 +371,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         calibration: None,
         #[cfg(feature = "cognition-full")]
         cognition_orchestrator: None,
-        acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
+        trusted_evaluator_keys,
+        acal_monitor,
     });
     let app = build_router(state).merge(control_plane_routes);
 

@@ -372,6 +372,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         calibration: None,
         #[cfg(feature = "cognition-full")]
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state.clone());

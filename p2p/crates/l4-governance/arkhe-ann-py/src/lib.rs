@@ -4,7 +4,15 @@ use arkhe_ann_spec::{
     StepMetrics as RustStepMetrics, WindingAccumulatorState as RustWindingAccumulatorState,
     DEFAULT_MAX_GRAD_NORM_FP, FIXED_POINT_SCALE, RSI_STEP_DELTA_SCHEMA_VERSION,
 };
+use arkhe_cognition_bridge::{AcalSchemaError, AcalTelemetryIpc, ACAL_IPC_SCHEMA_VERSION};
+use arkhe_cognition_sdk::{
+    CanonicalEncode, Digest32 as CognitionDigest32, EvidenceEnvelope, EvidenceReader,
+};
 use arkhe_core::Digest32;
+use arkhe_metacognition::self_model::{
+    calibrate_history, outcome_payload_digest, prediction_payload_digest, HistoryStatus,
+    ResolvedPrediction, OUTCOME_KIND, PREDICTION_KIND,
+};
 use arkhe_rsi_verifier::{
     CanonicalRsiVerifier, RsiEvidenceVerifier, RsiVerificationPolicy as RustVerifierPolicy,
     RsiVerifierError, SignedRsiEvidenceEnvelope, RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
@@ -13,7 +21,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use pyo3::create_exception;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 
 create_exception!(arkhe_ann_py, AnnVerificationError, PyValueError);
 create_exception!(
@@ -662,6 +670,260 @@ fn verify_rsi_evidence_bundle_with_policy(
     Ok(PyWindingAccumulatorState { inner: state })
 }
 
+fn acal_schema_error_to_py(err: AcalSchemaError) -> PyErr {
+    match err {
+        AcalSchemaError::InvalidSchemaVersion { expected, observed } => {
+            AnnVerificationError::new_err(format!(
+                "[InvalidSchemaVersion] invalid_acal_schema_version: esperado '{expected}', observado '{observed}'"
+            ))
+        }
+        AcalSchemaError::InvalidProvenanceTau {
+            provenance,
+            tau_status,
+            reason,
+        } => AnnVerificationError::new_err(format!(
+            "[InvalidProvenanceTau] invalid_provenance_tau: provenance='{provenance}', tau_status='{tau_status}': {reason}"
+        )),
+        AcalSchemaError::MalformedField(reason) => AnnVerificationError::new_err(format!(
+            "[MalformedField] malformed_acal_field: {reason}"
+        )),
+        AcalSchemaError::InvalidAttestationSignature(reason) => AnnVerificationError::new_err(
+            format!("[InvalidAttestationSignature] invalid_acal_attestation_signature: {reason}"),
+        ),
+        AcalSchemaError::ReplayDetected {
+            signer_key_id,
+            nonce,
+            last_nonce,
+        } => AnnVerificationError::new_err(format!(
+            "[ReplayDetected] acal_replay_detected: signer='{signer_key_id}', nonce={nonce}, last_nonce={last_nonce}"
+        )),
+    }
+}
+
+/// Valida um envelope JSON `acal-ipc/v2` usando o mesmo `AcalTelemetryIpc::validate`
+/// empregado pelo `AcalMonitorService` no runtime Rust.
+#[pyfunction]
+fn validate_acal_telemetry_ipc(py: Python<'_>, telemetry_json: &str) -> PyResult<Py<PyDict>> {
+    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    telemetry.validate().map_err(acal_schema_error_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("schema_version", &telemetry.schema_version)?;
+    out.set_item("provenance", telemetry.provenance.as_str())?;
+    out.set_item("tau_status", telemetry.tau_status.as_str())?;
+    out.set_item("modeling_scope", &telemetry.modeling_scope)?;
+    out.set_item(
+        "actual_focus_share_bps",
+        telemetry.observation.actual_focus_share_bps,
+    )?;
+    out.set_item(
+        "reported_focus_share_bps",
+        telemetry.self_report.reported_focus_share_bps,
+    )?;
+    out.set_item(
+        "reported_competition_bps",
+        telemetry.self_report.reported_competition_bps,
+    )?;
+    out.set_item("focus_dwell_steps", telemetry.focus_dwell_steps)?;
+    out.set_item(
+        "focus_transitions_tracked",
+        telemetry.focus_transitions_tracked,
+    )?;
+    Ok(out.unbind())
+}
+
+/// Valida um envelope JSON `acal-ipc/v2` (`AcalTelemetryIpc::validate`) e executa a
+/// calibração descritiva canônica em ponto fixo (`arkhe_metacognition::self_model::calibrate_history`)
+/// sobre predições binárias resolvidas `(predicted_bps, observed)`.
+///
+/// Falha fechado (`AnnVerificationError` / `ConvergenceViolationError`) quando:
+/// - O envelope `acal-ipc/v2` viola versão, proveniência ou disciplina `τ` (ex.: `CONFIRMADO`
+///   sem atestação de hardware);
+/// - Qualquer predição excede `10_000` bps ou a coorte/amostragem é inválida;
+/// - O `ece_bps` calculado regride acima de `baseline_ece_bps + max_ece_regression_bps`
+///   ou ultrapassa os tetos explícitos `max_ece_bps` / `max_brier_ppm`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    telemetry_json,
+    predictions,
+    *,
+    cohort_label = "arkhe-rsi-jax/dream-rsi/v1",
+    minimum_samples = 1,
+    baseline_ece_bps = None,
+    max_ece_regression_bps = 0,
+    max_ece_bps = None,
+    max_brier_ppm = None,
+))]
+fn verify_acal_rsi_calibration(
+    py: Python<'_>,
+    telemetry_json: &str,
+    predictions: Vec<(u16, bool)>,
+    cohort_label: &str,
+    minimum_samples: u32,
+    baseline_ece_bps: Option<u16>,
+    max_ece_regression_bps: u16,
+    max_ece_bps: Option<u16>,
+    max_brier_ppm: Option<u32>,
+) -> PyResult<Py<PyDict>> {
+    let telemetry: AcalTelemetryIpc = serde_json::from_str(telemetry_json)
+        .map_err(|e| AnnVerificationError::new_err(format!("[Serialization] {e}")))?;
+    telemetry.validate().map_err(acal_schema_error_to_py)?;
+
+    let trimmed_cohort = cohort_label.trim();
+    if trimmed_cohort.is_empty() {
+        return Err(AnnVerificationError::new_err(
+            "[MalformedField] malformed_acal_field: cohort_label não pode estar vazio",
+        ));
+    }
+    if minimum_samples == 0 {
+        return Err(AnnVerificationError::new_err(
+            "[MalformedField] malformed_acal_field: minimum_samples deve ser >= 1",
+        ));
+    }
+
+    let cohort = CognitionDigest32::blake3(b"AKG:ACAL:RSI:COHORT:v1\0", trimmed_cohort.as_bytes());
+    let mut samples = Vec::with_capacity(predictions.len());
+    let mut envelopes = Vec::with_capacity(predictions.len() * 2);
+
+    for (idx, &(predicted_bps, observed)) in predictions.iter().enumerate() {
+        if predicted_bps > 10_000 {
+            return Err(AnnVerificationError::new_err(format!(
+                "[MalformedField] malformed_acal_field: predicted_bps={predicted_bps} excede 10_000 no índice {idx}"
+            )));
+        }
+        let idx_bytes = (idx as u64).to_be_bytes();
+        let prediction_ref = CognitionDigest32::blake3(b"AKG:ACAL:RSI:PRED:v1\0", &idx_bytes);
+        let outcome_ref = CognitionDigest32::blake3(b"AKG:ACAL:RSI:OUTCOME:v1\0", &idx_bytes);
+        let predicted_at = (idx as i64) * 2 + 1;
+        let resolved_at = predicted_at + 1;
+
+        let pred_payload_digest = prediction_payload_digest(cohort, predicted_bps, predicted_at)
+            .map_err(|reason| {
+                AnnVerificationError::new_err(format!(
+                    "[MalformedField] malformed_acal_field: {reason}"
+                ))
+            })?;
+        let out_payload_digest = outcome_payload_digest(prediction_ref, observed, resolved_at)
+            .map_err(|reason| {
+                AnnVerificationError::new_err(format!(
+                    "[MalformedField] malformed_acal_field: {reason}"
+                ))
+            })?;
+
+        samples.push(ResolvedPrediction {
+            prediction_ref,
+            outcome_ref,
+            predicted_bps,
+            observed,
+            predicted_at,
+            resolved_at,
+        });
+        envelopes.push(EvidenceEnvelope {
+            record_hash: prediction_ref,
+            kind: PREDICTION_KIND.into(),
+            subject: cohort,
+            payload_digest: pred_payload_digest,
+            policy_digest: None,
+            causal_parents: vec![],
+        });
+        envelopes.push(EvidenceEnvelope {
+            record_hash: outcome_ref,
+            kind: OUTCOME_KIND.into(),
+            subject: prediction_ref,
+            payload_digest: out_payload_digest,
+            policy_digest: None,
+            causal_parents: vec![prediction_ref],
+        });
+    }
+
+    let reader = EvidenceReader::from_snapshot(envelopes).map_err(|reason| {
+        AnnVerificationError::new_err(format!("[MalformedField] malformed_acal_field: {reason}"))
+    })?;
+    let (report, _worker_record) = calibrate_history(cohort, minimum_samples, &samples, &reader)
+        .map_err(|reason| {
+            AnnVerificationError::new_err(format!(
+                "[MalformedField] malformed_acal_field: {reason}"
+            ))
+        })?;
+
+    let status_str = match report.status() {
+        HistoryStatus::InsufficientHistory => "InsufficientHistory",
+        HistoryStatus::DescriptiveMetricsAvailable => "DescriptiveMetricsAvailable",
+    };
+    let ece_bps = report.expected_calibration_error_bps();
+    let brier_ppm = report.brier_score_ppm();
+
+    let ece_delta_bps = match (baseline_ece_bps, ece_bps) {
+        (Some(base_ece), Some(curr_ece)) => {
+            let allowed = base_ece.saturating_add(max_ece_regression_bps);
+            if curr_ece > allowed {
+                return Err(ConvergenceViolationError::new_err(format!(
+                    "[CalibrationRegression] ece_regression: baseline_ece_bps={base_ece}, consolidated_ece_bps={curr_ece}, max_regression_bps={max_ece_regression_bps}"
+                )));
+            }
+            Some(i32::from(curr_ece) - i32::from(base_ece))
+        }
+        (Some(_), None) => {
+            return Err(ConvergenceViolationError::new_err(
+                "[InsufficientCalibrationHistory] insufficient_calibration_history: baseline_ece_bps informado mas nenhuma amostra de calibração disponível",
+            ));
+        }
+        (None, _) => None,
+    };
+
+    if let Some(limit) = max_ece_bps {
+        match ece_bps {
+            Some(curr_ece) if curr_ece <= limit => {}
+            Some(curr_ece) => {
+                return Err(ConvergenceViolationError::new_err(format!(
+                    "[CalibrationRegression] ece_ceiling_exceeded: ece_bps={curr_ece}, max_ece_bps={limit}"
+                )));
+            }
+            None => {
+                return Err(ConvergenceViolationError::new_err(
+                    "[InsufficientCalibrationHistory] insufficient_calibration_history: max_ece_bps exigido sem amostras de calibração",
+                ));
+            }
+        }
+    }
+
+    if let Some(limit) = max_brier_ppm {
+        match brier_ppm {
+            Some(curr_brier) if curr_brier <= limit => {}
+            Some(curr_brier) => {
+                return Err(ConvergenceViolationError::new_err(format!(
+                    "[CalibrationRegression] brier_ceiling_exceeded: brier_ppm={curr_brier}, max_brier_ppm={limit}"
+                )));
+            }
+            None => {
+                return Err(ConvergenceViolationError::new_err(
+                    "[InsufficientCalibrationHistory] insufficient_calibration_history: max_brier_ppm exigido sem amostras de calibração",
+                ));
+            }
+        }
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("schema_version", &telemetry.schema_version)?;
+    out.set_item("provenance", telemetry.provenance.as_str())?;
+    out.set_item("tau_status", telemetry.tau_status.as_str())?;
+    out.set_item("status", status_str)?;
+    out.set_item("count", report.count())?;
+    out.set_item("minimum_samples", report.minimum_samples())?;
+    out.set_item("ece_bps", ece_bps)?;
+    out.set_item("brier_ppm", brier_ppm)?;
+    out.set_item("mean_prediction_bps", report.mean_prediction_bps())?;
+    out.set_item("observed_success_bps", report.observed_success_bps())?;
+    out.set_item("baseline_ece_bps", baseline_ece_bps)?;
+    out.set_item("ece_delta_bps", ece_delta_bps)?;
+    out.set_item("cohort_digest", report.cohort().to_hex())?;
+    out.set_item("history_digest", report.history_digest().to_hex())?;
+    out.set_item("report_digest", report.object_digest().to_hex())?;
+    Ok(out.unbind())
+}
+
 #[pymodule]
 fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("SCHEMA_VERSION", RSI_STEP_DELTA_SCHEMA_VERSION)?;
@@ -673,6 +935,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION",
         RSI_EVIDENCE_ENVELOPE_SCHEMA_VERSION,
     )?;
+    m.add("ACAL_IPC_SCHEMA_VERSION", ACAL_IPC_SCHEMA_VERSION)?;
     m.add("FIXED_POINT_SCALE", FIXED_POINT_SCALE)?;
     m.add("DEFAULT_MAX_GRAD_NORM_FP", DEFAULT_MAX_GRAD_NORM_FP)?;
     m.add(
@@ -690,5 +953,7 @@ fn arkhe_ann_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(verify_gate_decision_lease, m)?)?;
     m.add_function(wrap_pyfunction!(verify_rsi_evidence_bundle_with_policy, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_acal_telemetry_ipc, m)?)?;
+    m.add_function(wrap_pyfunction!(verify_acal_rsi_calibration, m)?)?;
     Ok(())
 }

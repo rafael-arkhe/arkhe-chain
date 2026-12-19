@@ -2,7 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {ITokenMessenger} from "../src/circle-gateway/ArkheRoyaltyGateway.sol";
+import {IMessageTransmitter, ITokenMessenger} from "../src/circle-gateway/ArkheRoyaltyGateway.sol";
 import {
     ArkheRoyaltyGateway as WormholeArkheRoyaltyGateway,
     INttManager,
@@ -17,6 +17,12 @@ contract BridgeForkTest is Test {
             ITokenMessenger.depositForBurnWithHook.selector,
             bytes4(keccak256("depositForBurnWithHook(uint256,uint32,bytes32,address,bytes32,uint256,uint32,bytes)"))
         );
+
+        // Circle CCTP V2 MessageTransmitterV2 / Attestable selectors
+        assertEq(IMessageTransmitter.receiveMessage.selector, bytes4(keccak256("receiveMessage(bytes,bytes)")));
+        assertEq(IMessageTransmitter.usedNonces.selector, bytes4(keccak256("usedNonces(bytes32)")));
+        assertEq(IMessageTransmitter.signatureThreshold.selector, bytes4(keccak256("signatureThreshold()")));
+        assertEq(IMessageTransmitter.isEnabledAttester.selector, bytes4(keccak256("isEnabledAttester(address)")));
 
         // Wormhole NTT v2 official INttManager.transfer with additionalPayload selector
         assertEq(
