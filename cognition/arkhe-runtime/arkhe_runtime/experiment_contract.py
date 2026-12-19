@@ -12,7 +12,6 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import time
@@ -36,6 +35,7 @@ from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    sha256_canonical,
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
@@ -192,10 +192,6 @@ class InvalidStateTransitionError(ExperimentContractError):
 
     def __init__(self, message: str, *, reason: str = "invalid_state_transition") -> None:
         super().__init__(message, reason=reason, invariant="F0-I09")
-
-
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -378,7 +374,7 @@ class PromptConfigIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -408,7 +404,7 @@ class DatasetIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -718,7 +714,7 @@ class PretrainingDataTokenizerContract:
         }
 
     def canonical_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 def validate_pretraining_data_contract(
@@ -876,7 +872,7 @@ class EnvironmentIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -905,7 +901,7 @@ class ActorIdentity:
         }
 
     def identity_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -987,12 +983,48 @@ class DependencyGraph:
         }
 
     def root_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
     def diff(self, other: DependencyGraph) -> tuple[str, ...]:
         left = self.to_canonical_dict()
         right = other.to_canonical_dict()
         return tuple(field for field in DEPENDENCY_FIELDS if left[field] != right[field])
+
+
+@dataclass(frozen=True)
+class LatencyBudgetSpec:
+    """Orçamento de latência pré-registrado e travado no manifesto F1 (p95_ms <= p99_ms)."""
+
+    p95_ms: float
+    p99_ms: float
+
+    def validate(self) -> None:
+        p95 = _require_finite_number(
+            self.p95_ms,
+            "latency_budget_ms.p95_ms",
+            strictly_positive=True,
+        )
+        p99 = _require_finite_number(
+            self.p99_ms,
+            "latency_budget_ms.p99_ms",
+            strictly_positive=True,
+        )
+        if p99 < p95:
+            raise ExperimentContractError(
+                f"LatencyBudgetSpec inválido: p99_ms ({p99}) deve ser >= p95_ms ({p95}).",
+                reason="invalid_latency_budget_ordering",
+                invariant="F0-I03",
+            )
+
+    def to_canonical_dict(self) -> dict[str, float]:
+        self.validate()
+        return {
+            "p95_ms": round(float(self.p95_ms), 6),
+            "p99_ms": round(float(self.p99_ms), 6),
+        }
+
+    def canonical_digest(self) -> str:
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -1013,6 +1045,7 @@ class ExperimentManifest:
     pretraining_data_contract: PretrainingDataTokenizerContract | None = None
     is_pretraining: bool = False
     pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
+    latency_budget_ms: LatencyBudgetSpec | None = None
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -1050,12 +1083,21 @@ class ExperimentManifest:
             )
 
             validate_arch_optimizer_contract(self.pretraining_arch_contract)
+        if self.latency_budget_ms is not None:
+            if not isinstance(self.latency_budget_ms, LatencyBudgetSpec):
+                raise ExperimentContractError(
+                    "latency_budget_ms deve ser uma instância válida de LatencyBudgetSpec, "
+                    f"recebido {type(self.latency_budget_ms).__name__}.",
+                    reason="invalid_latency_budget_spec",
+                    invariant="F0-I03",
+                )
+            self.latency_budget_ms.validate()
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
         dataset_seed_digest = self.dataset.combined_digest()
         if self.pretraining_data_contract is not None:
-            dataset_seed_digest = _sha256_canonical(
+            dataset_seed_digest = sha256_canonical(
                 {
                     "dataset_seed_digest": dataset_seed_digest,
                     "pretraining_data_contract_digest": (
@@ -1102,10 +1144,12 @@ class ExperimentManifest:
             canonical["pretraining_arch_contract"] = (
                 self.pretraining_arch_contract.to_canonical_dict()
             )
+        if self.latency_budget_ms is not None:
+            canonical["latency_budget_ms"] = self.latency_budget_ms.to_canonical_dict()
         return canonical
 
     def artifact_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
     def experiment_hash(self) -> str:
         """Retorna o digest SHA-256 canônico do contrato F1 de experimento (inclui subcontratos de pré-treino)."""
@@ -1186,7 +1230,7 @@ class MeasurementRecord:
     def digest(self) -> str:
         payload = self.signing_payload()
         payload["signature_hex"] = _require_hex(self.signature_hex, 128, "signature_hex")
-        return _sha256_canonical(payload)
+        return sha256_canonical(payload)
 
 
 @dataclass(frozen=True)
@@ -1826,6 +1870,7 @@ __all__ = [
     "ForecastRecord",
     "FrozenBpeTokenizerSpec",
     "InvalidStateTransitionError",
+    "LatencyBudgetSpec",
     "MeasurementRecord",
     "MinHashLshConfig",
     "ModelIdentity",
