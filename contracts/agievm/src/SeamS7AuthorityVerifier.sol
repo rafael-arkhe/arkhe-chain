@@ -11,6 +11,11 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      expirada, com pausa global ativa ou com campos nulos falha fechado, fazendo curto-circuito no
 ///      `ActionGate` para `ReasonCodes.G_FAIL` antes de `IChatModel.chat`.
 contract SeamS7AuthorityVerifier is ISeamS7 {
+    error ZeroField();
+    error InvalidExpiration();
+    error TokenAlreadyRevoked();
+    error TokenNotFound();
+
     /// @notice Domínio criptográfico canônico de separação dos vínculos `AuthorityToken` L9.
     bytes32 public constant AUTHORITY_DOMAIN = keccak256("ARKHE_SEAM_S7_AUTHORITY_TOKEN_L9_V1");
 
@@ -20,6 +25,7 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         uint64 registeredAt;
         uint64 expiresAt;
         bytes32 tokenDigest;
+        bytes32 seamDigest;
         bytes32 revokeReason;
     }
 
@@ -31,6 +37,9 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
 
     /// @notice Registro determinístico de atestados `AuthorityToken` indexado por `bindingKey`.
     mapping(bytes32 => AuthorityRecord) public attestations;
+
+    /// @notice Conjunto permanente de digests de `AuthorityToken` revogados (fail-closed irreversível).
+    mapping(bytes32 => bool) public revokedDigests;
 
     constructor(address governance_) {
         if (governance_ == address(0)) revert ZeroAddress();
@@ -68,6 +77,37 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         );
     }
 
+    /// @notice Calcula a chave canônica de contexto do Seam S7 (independente de cadeia).
+    function computeContextKey(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(abi.encode("SEAM_S7_CONTEXT_V1", proposalHash, modelId, messageHash, signerKey));
+    }
+
+    /// @notice Calcula o digest determinístico do atestado de `AuthorityToken` L9.
+    function computeAuthorityDigest(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt
+    ) public pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                "SEAM_S7_AUTHORITY_TOKEN_V1",
+                proposalHash,
+                modelId,
+                messageHash,
+                signerKey,
+                commitCertificateDigest,
+                expiresAt
+            )
+        );
+    }
+
     /// @notice Registra um atestado `AuthorityToken` L9 vinculado a `(proposalHash, modelId, messageHash, signerKey)`.
     /// @dev Rejeita campos nulos, timestamps já expirados e re-registro de vínculos previamente revogados.
     function registerAuthority(
@@ -89,7 +129,8 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         }
 
         bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
-        if (attestations[bindingKey].revoked) {
+        bytes32 computedSeamDigest = keccak256(abi.encode(bindingKey, tokenDigest));
+        if (attestations[bindingKey].revoked || revokedDigests[tokenDigest] || revokedDigests[computedSeamDigest]) {
             revert AuthorityAlreadyRevoked(bindingKey);
         }
 
@@ -101,10 +142,57 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
             registeredAt: uint64(block.timestamp),
             expiresAt: expiresAt,
             tokenDigest: tokenDigest,
+            seamDigest: computedSeamDigest,
             revokeReason: bytes32(0)
         });
 
         emit AuthorityRegistered(bindingKey, proposalHash, modelId, messageHash, signerKey, tokenDigest, expiresAt);
+    }
+
+    /// @notice Registra explicitamente o atestado de um `AuthorityToken` L9 com `commitCertificateDigest` e expiração obrigatória.
+    function registerAuthorityToken(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt
+    ) external onlyGovernance returns (bytes32 authorityDigest) {
+        if (
+            proposalHash == bytes32(0) || modelId == bytes32(0) || messageHash == bytes32(0) || signerKey == bytes32(0)
+                || commitCertificateDigest == bytes32(0)
+        ) {
+            revert ZeroField();
+        }
+        if (expiresAt <= block.timestamp) {
+            revert InvalidExpiration();
+        }
+
+        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        authorityDigest =
+            computeAuthorityDigest(proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt);
+        if (attestations[bindingKey].revoked || revokedDigests[authorityDigest]) {
+            revert TokenAlreadyRevoked();
+        }
+
+        attestations[bindingKey] = AuthorityRecord({
+            registered: true,
+            revoked: false,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            registeredAt: uint64(block.timestamp),
+            expiresAt: expiresAt,
+            tokenDigest: commitCertificateDigest,
+            seamDigest: authorityDigest,
+            revokeReason: bytes32(0)
+        });
+
+        emit AuthorityRegistered(
+            bindingKey, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+        );
+        emit AuthorityTokenRegistered(
+            authorityDigest, proposalHash, modelId, messageHash, signerKey, commitCertificateDigest, expiresAt
+        );
     }
 
     /// @notice Revoga de forma irreversível e fail-closed um atestado `AuthorityToken` L9.
@@ -126,8 +214,41 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
         bytes32 effectiveReason = reasonCode == bytes32(0) ? ReasonCodes.REJECTED_SEAM_S7_FAILED : reasonCode;
         record.revoked = true;
         record.revokeReason = effectiveReason;
+        if (record.seamDigest != bytes32(0)) {
+            revokedDigests[record.seamDigest] = true;
+        }
 
         emit AuthorityRevoked(bindingKey, proposalHash, effectiveReason);
+    }
+
+    /// @notice Revoga o atestado de `AuthorityToken` L9 registrado para um contexto específico com `REJECTED_SEAM_S7_REVOKED`.
+    function revokeAuthorityToken(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        external
+        onlyGovernance
+        returns (bytes32 authorityDigest)
+    {
+        bytes32 bindingKey = computeBindingKey(proposalHash, modelId, messageHash, signerKey);
+        AuthorityRecord storage record = attestations[bindingKey];
+        if (!record.registered) {
+            revert TokenNotFound();
+        }
+        authorityDigest = record.seamDigest;
+        record.revoked = true;
+        record.revokeReason = ReasonCodes.REJECTED_SEAM_S7_REVOKED;
+        if (authorityDigest != bytes32(0)) {
+            revokedDigests[authorityDigest] = true;
+        }
+        emit AuthorityRevoked(bindingKey, proposalHash, ReasonCodes.REJECTED_SEAM_S7_REVOKED);
+        emit AuthorityTokenRevoked(authorityDigest, proposalHash);
+    }
+
+    /// @notice Revoga diretamente um digest de `AuthorityToken` L9 de forma permanente.
+    function revokeAuthorityDigest(bytes32 authorityDigest) external onlyGovernance {
+        if (authorityDigest == bytes32(0)) {
+            revert ZeroField();
+        }
+        revokedDigests[authorityDigest] = true;
+        emit AuthorityTokenRevoked(authorityDigest, bytes32(0));
     }
 
     /// @inheritdoc ISeamS7
@@ -152,14 +273,16 @@ contract SeamS7AuthorityVerifier is ISeamS7 {
             bytes32 code = record.revokeReason == bytes32(0) ? ReasonCodes.REJECTED_SEAM_S7_FAILED : record.revokeReason;
             return (false, code, bytes32(0));
         }
-        if (!record.registered || record.tokenDigest == bytes32(0)) {
+        if (!record.registered || record.tokenDigest == bytes32(0) || record.seamDigest == bytes32(0)) {
             return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
-        if (record.expiresAt != 0 && block.timestamp > record.expiresAt) {
+        if (revokedDigests[record.seamDigest] || revokedDigests[record.tokenDigest]) {
+            return (false, ReasonCodes.REJECTED_SEAM_S7_REVOKED, bytes32(0));
+        }
+        if (record.expiresAt != 0 && block.timestamp >= record.expiresAt) {
             return (false, ReasonCodes.REJECTED_SEAM_S7_FAILED, bytes32(0));
         }
 
-        seamDigest = keccak256(abi.encode(bindingKey, record.tokenDigest));
-        return (true, ReasonCodes.APPROVED, seamDigest);
+        return (true, ReasonCodes.APPROVED, record.seamDigest);
     }
 }
