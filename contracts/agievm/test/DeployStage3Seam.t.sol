@@ -5,8 +5,10 @@ import {Test} from "forge-std/Test.sol";
 import {DeployStage3} from "../script/DeployStage3.s.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
+import {ISeamS6} from "../src/ISeamS6.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {SeamS7Stub} from "./mocks/SafetyPlaneStub.sol";
 
 /// @notice Verificador Ed25519 determinístico mínimo usado apenas nos testes de costura do `DeployStage3`.
@@ -121,9 +123,21 @@ contract DeployStage3SeamTest is Test {
 
         // Executa uma acao V2 com CAP_HTN_STEP ponta a ponta no stack implantado por DeployStage3.
         address signer = vm.addr(ANVIL_DEFAULT_PK);
+        SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(d.gate.seamS6()));
+        assertTrue(address(seamS6) != address(0), "DeployStage3 deve configurar SeamS6");
+        assertTrue(d.gate.seamS6Required(), "DeployStage3 deve exigir SeamS6");
+
         SeamS7Stub seamS7 = new SeamS7Stub();
-        vm.prank(signer);
+        vm.startPrank(signer);
         d.gate.setSeamS7(seamS7);
+        seamS6.recordQuorumDecision(
+            keccak256("deploy-stage3-seam-proposal"),
+            ISeamS6.Verdict.APPROVED,
+            seamS6.CANONICAL_CONSTITUTIONAL_ROOT(),
+            keccak256("deploy-stage3-seam-quorum"),
+            ReasonCodes.APPROVED
+        );
+        vm.stopPrank();
 
         ActionGate.ActionRequestV2 memory req;
         req.proposalHash = keccak256("deploy-stage3-seam-proposal");

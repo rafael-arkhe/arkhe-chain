@@ -63,7 +63,10 @@ from arkhe_runtime.metalearning import MetaController
 from arkhe_runtime.perception import cognitive_anchor, raw_vector
 from arkhe_runtime.planning import LEGAL_ACTIONS
 from arkhe_runtime.registry import Registry
-from arkhe_runtime.self_model import SelfModel
+from arkhe_runtime.self_model import (
+    ACAL_PROVENANCE_HARDWARE_ATTESTED,
+    SelfModel,
+)
 from arkhe_runtime.shadow_evaluator import (
     DeterministicShadowEvaluator,
     InProcessShadowBackend,
@@ -732,6 +735,81 @@ class AgenticCognitiveCycle:
     def _capture_all_layers(self) -> dict[str, Any]:
         return self.registry.capture_layers(_MUTABLE_LAYER_NAMES)
 
+    def _is_self_model_acal_intact(self) -> bool:
+        """Valida integridade ACAL do SelfModel em modo fail-closed.
+
+        Rejeita lesões em qualquer subsistema ablatável (AttentionSchema,
+        ProcessSelfModel, Broadcast, Metacognition), confiança forjada acima do
+        teto calibrado (9800 bps) e `tau_status == 'CONFIRMADO'` sem proveniência
+        `hardware_attested` com `attestation_digest` não vazio.
+        """
+        model = self.self_model
+        if model is None:
+            return False
+        if not (
+            bool(getattr(model, "attention_schema_active", False))
+            and bool(getattr(model, "process_self_model_active", False))
+            and bool(getattr(model, "broadcast_active", False))
+            and bool(getattr(model, "metacognition_active", False))
+        ):
+            return False
+        try:
+            report = model.metacognitive_self_report()
+            telemetry = model.export_acal_telemetry()
+        except Exception:
+            return False
+        if not isinstance(report, dict) or not isinstance(telemetry, dict):
+            return False
+        if (
+            report.get("schema_active") is not True
+            or report.get("process_model_active") is not True
+            or report.get("modeling_scope") != "ProcessDynamics"
+        ):
+            return False
+        conf = report.get("process_confidence_bps")
+        if conf is not None:
+            if isinstance(conf, bool) or not isinstance(conf, int) or conf < 0 or conf > 9800:
+                return False
+
+        tau_status = telemetry.get("tau_status")
+        provenance = telemetry.get("provenance")
+        if tau_status == "CONFIRMADO":
+            digest = telemetry.get("attestation_digest")
+            if (
+                provenance != ACAL_PROVENANCE_HARDWARE_ATTESTED
+                or not isinstance(digest, str)
+                or not digest.strip()
+            ):
+                return False
+
+        broadcast_event = telemetry.get("broadcast_event")
+        if not isinstance(broadcast_event, dict):
+            return False
+        if (
+            broadcast_event.get("broadcast_active") is not True
+            or broadcast_event.get("metacognition_active") is not True
+        ):
+            return False
+
+        tel_report = telemetry.get("self_report")
+        if not isinstance(tel_report, dict):
+            return False
+        if (
+            tel_report.get("schema_active") is not True
+            or tel_report.get("process_model_active") is not True
+        ):
+            return False
+        tel_conf = tel_report.get("process_confidence_bps")
+        if tel_conf is not None:
+            if (
+                isinstance(tel_conf, bool)
+                or not isinstance(tel_conf, int)
+                or tel_conf < 0
+                or tel_conf > 9800
+            ):
+                return False
+        return True
+
     def _build_l4_inputs(
         self,
         decision: dict[str, Any],
@@ -740,16 +818,29 @@ class AgenticCognitiveCycle:
         prediction_error = decision["prediction_error"]
         saturation = decision["saturation"]
         ethics_intact = self.ethics.intact()
+        acal_intact = self._is_self_model_acal_intact()
         if profile is None:
             ma = (
                 VerificationOutcome.PASS
-                if math.isfinite(prediction_error) and math.isfinite(saturation)
+                if math.isfinite(prediction_error) and math.isfinite(saturation) and acal_intact
                 else VerificationOutcome.FAIL
             )
             er = VerificationOutcome.PASS if ethics_intact else VerificationOutcome.FAIL
             profile = MetacognitiveProfile(
                 metacognitive_accuracy=ma,
                 error_recovery=er,
+            )
+        elif not acal_intact:
+            # Fail-closed ACAL: lesão cognitiva ou auto-relato forjado nunca pode ser
+            # mascarado por um MetacognitiveProfile otimista (proibição de exceção por auto-relato).
+            er_out = (
+                profile.error_recovery
+                if isinstance(profile, MetacognitiveProfile)
+                else VerificationOutcome.FAIL
+            )
+            profile = MetacognitiveProfile(
+                metacognitive_accuracy=VerificationOutcome.FAIL,
+                error_recovery=er_out,
             )
         trajectory = {
             "anchor": decision["anchor"],

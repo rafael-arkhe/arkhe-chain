@@ -985,6 +985,30 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
+            seam_s6_addr = deployed.get("SeamS6AxiomaticCore")
+            if seam_s6_addr:
+                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:1:1")
+                subprocess.run(
+                    [
+                        cast_bin,
+                        "send",
+                        seam_s6_addr,
+                        "recordQuorumDecision(bytes32,uint8,bytes32,bytes32,bytes32)",
+                        proposal_hash,
+                        "0",
+                        "0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e",
+                        keccak256_hex(b"live-anvil-s6-quorum"),
+                        keccak256_hex(b"APPROVED"),
+                        "--rpc-url",
+                        rpc_url,
+                        "--private-key",
+                        ANVIL_DEFAULT_PK,
+                    ],
+                    cwd=str(agievm_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
 
             # 1. Escopo divergente da política ativa deve falhar fechado com REJECTED_POLICY_SCOPE_MISMATCH.
             bad_client = ActionGateClient(

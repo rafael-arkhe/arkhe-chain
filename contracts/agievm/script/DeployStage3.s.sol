@@ -12,6 +12,8 @@ import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {P256Verifier} from "../src/P256Verifier.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
+import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
+import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
 import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
@@ -52,6 +54,8 @@ contract DeployStage3 {
     bytes32 public constant DEFAULT_POLICY_HASH = keccak256("aegis-policy-v1");
     bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-stage3-v1");
     uint256 public constant DEFAULT_MAX_GAS = 500_000;
+    bytes32 public constant CANONICAL_CONSTITUTIONAL_ROOT =
+        0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
     uint256 public constant DEFAULT_AUTOMATA_GAS_CAP = 5_000_000;
     uint256 public constant NO_RIP7212_ONCHAIN_GAS_THRESHOLD = 4_000_000;
 
@@ -130,6 +134,14 @@ contract DeployStage3 {
         gate.setHtnStepVerifier(htnStepVerifier);
 
         safetyPlane.setAuthorizedGate(address(gate));
+
+        SeamS6AxiomaticCore seamS6 = new SeamS6AxiomaticCore(CANONICAL_CONSTITUTIONAL_ROOT, guardian);
+        gate.setSeamS6(seamS6);
+        gate.setSeamS6Required(true);
+        gate.setExpectedConstitutionalRoot(seamS6.constitutionalRoot());
+
+        SeamS7AuthorityVerifier seamS7 = new SeamS7AuthorityVerifier(guardian);
+        gate.setSeamS7(seamS7);
 
         if (stylusP256Verifier != address(0)) {
             gate.setP256StylusVerifier(stylusP256Verifier);

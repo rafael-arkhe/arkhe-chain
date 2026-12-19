@@ -313,12 +313,15 @@ async fn run_serve(
                         .map_err(|e| format!("failed creating db dir {}: {e}", parent.display()))?;
                 }
             }
-            Arc::new(BrokerDaemonState::open_halted(
-                &db_path,
-                resolver,
-                executor,
-                allowed_admin_uids.clone(),
-            )?)
+            Arc::new(
+                BrokerDaemonState::open_halted_async(
+                    &db_path,
+                    resolver,
+                    executor,
+                    allowed_admin_uids.clone(),
+                )
+                .await?,
+            )
         }
         JournalBackend::Postgres => {
             let url = database_url
@@ -364,11 +367,15 @@ async fn run_serve(
     );
 
     let admin_task = tokio::spawn(serve_admin_listener(admin_listener, Arc::clone(&state)));
-    let dispatch_task = tokio::spawn(serve_dispatch_listener(dispatch_listener, state));
+    let dispatch_task = tokio::spawn(serve_dispatch_listener(
+        dispatch_listener,
+        Arc::clone(&state),
+    ));
 
     shutdown_signal().await;
     admin_task.abort();
     dispatch_task.abort();
+    state.shutdown().await;
     let _ = fs::remove_file(&admin_socket);
     let _ = fs::remove_file(&dispatch_socket);
     Ok(())
