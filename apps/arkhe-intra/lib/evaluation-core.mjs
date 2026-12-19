@@ -167,6 +167,172 @@ export const domains = ['reasoning','planning','learning','tools'];
 export const splits = ['retention','fresh','generalization'];
 export const policy = Object.freeze({ casesPerDomain:16, minimumGain:0.05, maximumP:0.05, minimumGeneralization:0.5,
   taskTimeoutMs:1500, buildTimeoutMs:120000, sessionTimeoutMs:240000, maxToolCalls:8, repetitions:2 });
+export const episodeBudgetReportSchemaVersion = 'arkhe.episode-budget-report.v1';
+export const EPISODE_BUDGET_ALERT_CODES = Object.freeze({
+  TASK_DURATION_EXCEEDED: 'task_duration_budget_exceeded',
+  EPISODE_DURATION_EXCEEDED: 'episode_duration_budget_exceeded',
+  CONTAINER_MEMORY_EXCEEDED: 'container_memory_budget_exceeded',
+  OUTPUT_BYTES_EXCEEDED: 'worker_output_budget_exceeded',
+  STDERR_BYTES_EXCEEDED: 'worker_stderr_budget_exceeded',
+  LINE_BYTES_EXCEEDED: 'worker_line_budget_exceeded',
+});
+export const episodeBudgetPolicy = Object.freeze({
+  taskTimeoutMs: policy.taskTimeoutMs,
+  sessionTimeoutMs: policy.sessionTimeoutMs,
+  maxOutputBytes: 1048576,
+  maxStderrBytes: 1048576,
+  maxLineBytes: 65536,
+  maxMemoryBytes: 1536 * 1024 * 1024,
+});
+const MEMORY_UNIT_FACTORS = Object.freeze({
+  b: 1,
+  kb: 1e3,
+  kib: 1024,
+  mb: 1e6,
+  mib: 1024 ** 2,
+  gb: 1e9,
+  gib: 1024 ** 3,
+  tb: 1e12,
+  tib: 1024 ** 4,
+});
+export function parseContainerMemoryBytes(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const primary = raw.split('/')[0]?.trim();
+  if (!primary) return null;
+  const match = primary.match(/^(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)$/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  const factor = MEMORY_UNIT_FACTORS[match[2].toLowerCase()];
+  if (!Number.isFinite(value) || value < 0 || !factor) return null;
+  return Math.round(value * factor);
+}
+function roundDurationMs(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.round(num * 1000) / 1000;
+}
+function normalizeBudgetLimit(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : fallback;
+}
+export function buildEpisodeBudgetReport({
+  budget = episodeBudgetPolicy,
+  episodeDurationMs = 0,
+  taskMeasurements = [],
+  outputBytes = 0,
+  stderrBytes = 0,
+  maxLineBytesObserved = 0,
+  memoryUsageBytes = null,
+  memorySource = 'unavailable',
+} = {}) {
+  const limits = {
+    taskTimeoutMs: normalizeBudgetLimit(budget?.taskTimeoutMs, episodeBudgetPolicy.taskTimeoutMs),
+    sessionTimeoutMs: normalizeBudgetLimit(budget?.sessionTimeoutMs, episodeBudgetPolicy.sessionTimeoutMs),
+    maxOutputBytes: normalizeBudgetLimit(budget?.maxOutputBytes, episodeBudgetPolicy.maxOutputBytes),
+    maxStderrBytes: normalizeBudgetLimit(budget?.maxStderrBytes, episodeBudgetPolicy.maxStderrBytes),
+    maxLineBytes: normalizeBudgetLimit(budget?.maxLineBytes, episodeBudgetPolicy.maxLineBytes),
+    maxMemoryBytes: normalizeBudgetLimit(budget?.maxMemoryBytes, episodeBudgetPolicy.maxMemoryBytes),
+  };
+  const alerts = [];
+  const tasks = Array.isArray(taskMeasurements)
+    ? taskMeasurements.map(entry => {
+        const taskId = String(entry?.taskId ?? '');
+        const durationMs = roundDurationMs(entry?.durationMs ?? 0);
+        const toolCalls = Math.max(0, Math.trunc(Number(entry?.toolCalls ?? 0) || 0));
+        const exceededTimeout = durationMs > limits.taskTimeoutMs;
+        if (exceededTimeout) {
+          alerts.push({
+            code: EPISODE_BUDGET_ALERT_CODES.TASK_DURATION_EXCEEDED,
+            scope: 'task',
+            taskId,
+            limit: limits.taskTimeoutMs,
+            observed: durationMs,
+            unit: 'ms',
+          });
+        }
+        return { taskId, durationMs, toolCalls, exceededTimeout };
+      })
+    : [];
+  const roundedEpisodeDurationMs = roundDurationMs(episodeDurationMs);
+  if (roundedEpisodeDurationMs > limits.sessionTimeoutMs) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.EPISODE_DURATION_EXCEEDED,
+      scope: 'episode',
+      taskId: null,
+      limit: limits.sessionTimeoutMs,
+      observed: roundedEpisodeDurationMs,
+      unit: 'ms',
+    });
+  }
+  const normalizedOutputBytes = Math.max(0, Math.trunc(Number(outputBytes) || 0));
+  const normalizedStderrBytes = Math.max(0, Math.trunc(Number(stderrBytes) || 0));
+  const normalizedMaxLineBytes = Math.max(0, Math.trunc(Number(maxLineBytesObserved) || 0));
+  if (normalizedOutputBytes > limits.maxOutputBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.OUTPUT_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxOutputBytes,
+      observed: normalizedOutputBytes,
+      unit: 'bytes',
+    });
+  }
+  if (normalizedStderrBytes > limits.maxStderrBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.STDERR_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxStderrBytes,
+      observed: normalizedStderrBytes,
+      unit: 'bytes',
+    });
+  }
+  if (normalizedMaxLineBytes > limits.maxLineBytes) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.LINE_BYTES_EXCEEDED,
+      scope: 'io',
+      taskId: null,
+      limit: limits.maxLineBytes,
+      observed: normalizedMaxLineBytes,
+      unit: 'bytes',
+    });
+  }
+  const parsedMemoryBytes = parseContainerMemoryBytes(memoryUsageBytes);
+  const memoryExceeded = parsedMemoryBytes !== null && parsedMemoryBytes > limits.maxMemoryBytes;
+  if (memoryExceeded) {
+    alerts.push({
+      code: EPISODE_BUDGET_ALERT_CODES.CONTAINER_MEMORY_EXCEEDED,
+      scope: 'container',
+      taskId: null,
+      limit: limits.maxMemoryBytes,
+      observed: parsedMemoryBytes,
+      unit: 'bytes',
+    });
+  }
+  return {
+    schemaVersion: episodeBudgetReportSchemaVersion,
+    clockSource: 'monotonic:performance.now',
+    withinBudget: alerts.length === 0,
+    alerts,
+    limits,
+    episodeDurationMs: roundedEpisodeDurationMs,
+    tasks,
+    io: {
+      outputBytes: normalizedOutputBytes,
+      stderrBytes: normalizedStderrBytes,
+      maxLineBytesObserved: normalizedMaxLineBytes,
+    },
+    memory: {
+      source: parsedMemoryBytes === null ? 'unavailable' : String(memorySource || 'container-stats'),
+      usageBytes: parsedMemoryBytes,
+      limitBytes: limits.maxMemoryBytes,
+      exceeded: memoryExceeded,
+    },
+  };
+}
 export function canonical(value) {
   if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
   if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+canonical(value[key])).join(',')+'}';
