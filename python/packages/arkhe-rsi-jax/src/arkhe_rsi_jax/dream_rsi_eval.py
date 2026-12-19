@@ -741,6 +741,11 @@ def _prepare_dream_nostr_event(
     )
 
 
+_ACAL_IPC_ABORT_REASONS = frozenset(
+    {"ece_regression", "ece_ceiling_exceeded", "brier_ceiling_exceeded"}
+)
+
+
 def run_dream_rsi_evaluation(
     *,
     seed: int = DEFAULT_SEED,
@@ -1038,35 +1043,47 @@ def run_dream_rsi_evaluation(
         minimum_samples=min_cal_samples,
     )
     baseline_ece_bps = baseline_cal_report["ece_bps"]
-    consolidated_probe = rsi_evidence.verify_acal_rsi_calibration(
-        probe_ipc,
-        consolidated_cal_preds,
-        cohort_label=cohort_label,
-        minimum_samples=min_cal_samples,
-        baseline_ece_bps=baseline_ece_bps,
-        max_ece_regression_bps=max_ece_regression_bps,
-    )
-    acal_ipc = _build_dream_acal_telemetry_ipc(
-        step_index=len(hist["states"]),
-        consolidated_metrics=consolidated_metrics,
-        baseline_metrics=baseline_metrics,
-        hist=hist,
-        ece_bps=consolidated_probe["ece_bps"],
-    )
-    acal_calibration = rsi_evidence.build_acal_calibration_block(
-        acal_ipc=acal_ipc,
-        predictions=consolidated_cal_preds,
-        cohort_label=cohort_label,
-        minimum_samples=min_cal_samples,
-        baseline_ece_bps=baseline_ece_bps,
-        max_ece_regression_bps=max_ece_regression_bps,
-        nostr_private_key_hex=privkey,
-        aux_rand=explicit_aux_rand,
-    )
+    acal_ipc_calibration: dict[str, Any] | None = None
+    ipc_abort_reason: str | None = None
+    try:
+        consolidated_probe = rsi_evidence.verify_acal_rsi_calibration(
+            probe_ipc,
+            consolidated_cal_preds,
+            cohort_label=cohort_label,
+            minimum_samples=min_cal_samples,
+            baseline_ece_bps=baseline_ece_bps,
+            max_ece_regression_bps=max_ece_regression_bps,
+        )
+        acal_ipc = _build_dream_acal_telemetry_ipc(
+            step_index=len(hist["states"]),
+            consolidated_metrics=consolidated_metrics,
+            baseline_metrics=baseline_metrics,
+            hist=hist,
+            ece_bps=consolidated_probe["ece_bps"],
+        )
+        acal_ipc_calibration = rsi_evidence.build_acal_calibration_block(
+            acal_ipc=acal_ipc,
+            predictions=consolidated_cal_preds,
+            cohort_label=cohort_label,
+            minimum_samples=min_cal_samples,
+            baseline_ece_bps=baseline_ece_bps,
+            max_ece_regression_bps=max_ece_regression_bps,
+            nostr_private_key_hex=privkey,
+            aux_rand=explicit_aux_rand,
+        )
+    except rsi_evidence.SchemaValidationError as exc:
+        if exc.reason not in _ACAL_IPC_ABORT_REASONS:
+            raise
+        ipc_abort_reason = exc.reason
+
+    aborted = bool(acal_gate.aborted or ipc_abort_reason is not None)
+    abort_reason = acal_gate.reason if acal_gate.aborted else ipc_abort_reason
+    if aborted:
+        candidate_ref = baseline_ref
 
     extensions = rsi_evidence.build_extensions_attachment(
         acal_calibration=consolidated_acal,
-        acal_ipc_calibration=acal_calibration,
+        acal_ipc_calibration=acal_ipc_calibration,
         alignment_metrics=alignment_metrics,
         coupled_trajectory=coupled_trajectory,
     )
@@ -1093,7 +1110,7 @@ def run_dream_rsi_evaluation(
         trusted_pubkeys={evidence_bundle["nostr_event"]["pubkey"]},
     )
     worker_record: dict[str, Any] | None = None
-    if not acal_gate.aborted:
+    if not aborted:
         worker_record = arkhe_chain_handoff.build_worker_execution_record(
             baseline_ref=baseline_ref,
             candidate_ref=candidate_ref,
@@ -1109,8 +1126,8 @@ def run_dream_rsi_evaluation(
         "base_steps": int(base_steps),
         "adapt_steps": int(adapt_steps),
         "dream_steps": int(dream_steps),
-        "aborted": acal_gate.aborted,
-        "abort_reason": acal_gate.reason,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
         "acal_calibration": consolidated_acal.to_dict(),
         "acal_gate": acal_gate.to_dict(),
         "metrics": {
@@ -1125,18 +1142,20 @@ def run_dream_rsi_evaluation(
             "rollback_ref": rollback_ref,
         },
         "worker_execution_id": worker_record["execution_id"] if worker_record is not None else None,
-        "acal_ipc_calibration": acal_calibration["calibration_report"],
+        "acal_ipc_calibration": (
+            acal_ipc_calibration["calibration_report"] if acal_ipc_calibration is not None else None
+        ),
     }
 
     return {
-        "aborted": acal_gate.aborted,
-        "abort_reason": acal_gate.reason,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
         "acal_gate": acal_gate.to_dict(),
         "report": report,
         "evidence_bundle": evidence_bundle,
         "extensions": extensions,
         "worker_record": worker_record,
-        "acal_calibration": acal_calibration,
+        "acal_ipc_calibration": acal_ipc_calibration,
     }
 
 
