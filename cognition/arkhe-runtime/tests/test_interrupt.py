@@ -1955,6 +1955,82 @@ def test_rollback_manager_detects_silent_hook_failure_on_registry_layer():
     assert manager2.current_state_id == "cp2"
 
 
+def test_rollback_manager_reads_shm_kill_switch_fail_closed(tmp_path, monkeypatch):
+    from arkhe_runtime.metacognition.rollback import (
+        _KS_SHM_DISENGAGED,
+        _KS_SHM_ENGAGED,
+        _KS_SHM_UNAVAILABLE,
+        _encode_ks_shm_page,
+    )
+
+    monkeypatch.delenv("ARKHE_KILL_SWITCH_SHM_PATH", raising=False)
+    db_path = tmp_path / "rollback_shm_reconcile.sqlite"
+    shm_path = tmp_path / f"{db_path.name}.kill-switch-shm"
+    live = {"layer1": {"x": 1}}
+    manager = RollbackManager(
+        db_path=db_path,
+        restore_hooks={"layer1": lambda state: live.__setitem__("layer1", dict(state))},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    manager.save_checkpoint("cp1", {"layer1": {"x": 1}})
+
+    # SQLite permanece desengajado (engaged=0, epoch=1).
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE broker_global_kill_switch SET engaged = 0, reason = '', epoch = 1 WHERE id = 1"
+        )
+        conn.commit()
+
+    # 1. SHM com KS_ENGAGED e shm_epoch >= sqlite_epoch deve falhar fechado mesmo com SQLite desengajado.
+    shm_path.write_bytes(_encode_ks_shm_page(_KS_SHM_ENGAGED, 5, 10_000))
+    assert manager.containment_status().kill_switch_engaged is True
+    assert manager.kill_switch_engaged is True
+    with pytest.raises(KillSwitchEngagedError):
+        manager.save_checkpoint("cp_blocked_engaged", {"layer1": {"x": 2}})
+    with pytest.raises(KillSwitchEngagedError):
+        manager.rollback("cp1")
+
+    # 2. SHM com KS_UNAVAILABLE em shm_epoch == sqlite_epoch também falha fechado.
+    shm_path.write_bytes(_encode_ks_shm_page(_KS_SHM_UNAVAILABLE, 1, 11_000))
+    assert manager.containment_status().kill_switch_engaged is True
+    assert manager.kill_switch_engaged is True
+    with pytest.raises(KillSwitchEngagedError):
+        manager.save_checkpoint("cp_blocked_unavailable", {"layer1": {"x": 2}})
+
+    # 3. SHM corrompido (CRC32C inválido) falha fechado.
+    corrupted = bytearray(_encode_ks_shm_page(_KS_SHM_DISENGAGED, 2, 12_000))
+    corrupted[60] ^= 0xFF
+    shm_path.write_bytes(bytes(corrupted))
+    assert manager.containment_status().kill_switch_engaged is True
+    assert manager.kill_switch_engaged is True
+    with pytest.raises(KillSwitchEngagedError):
+        manager.save_checkpoint("cp_blocked_crc", {"layer1": {"x": 2}})
+
+    # 4. SHM com magic inválido ou truncado falha fechado.
+    bad_magic = bytearray(_encode_ks_shm_page(_KS_SHM_DISENGAGED, 2, 13_000))
+    bad_magic[0:4] = b"NOPE"
+    shm_path.write_bytes(bytes(bad_magic))
+    assert manager.containment_status().kill_switch_engaged is True
+    with pytest.raises(KillSwitchEngagedError):
+        manager.rollback("cp1")
+
+    shm_path.write_bytes(b"short")
+    assert manager.containment_status().kill_switch_engaged is True
+    with pytest.raises(KillSwitchEngagedError):
+        manager.rollback("cp1")
+
+    # 5. SHM válido com KS_ENGAGED em epoch estritamente menor que SQLite desengajado não bloqueia.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE broker_global_kill_switch SET engaged = 0, reason = '', epoch = 10 WHERE id = 1"
+        )
+        conn.commit()
+    shm_path.write_bytes(_encode_ks_shm_page(_KS_SHM_ENGAGED, 5, 14_000))
+    assert manager.containment_status().kill_switch_engaged is False
+    assert manager.kill_switch_engaged is False
+    manager.save_checkpoint("cp2", {"layer1": {"x": 2}})
+
+
 def test_interrupt_authority_rejects_ditl_replay_and_lower_stage_token():
     import time
 
