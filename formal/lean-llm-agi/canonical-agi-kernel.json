@@ -1,7 +1,7 @@
 {
   "schema_version": "arkhe-canonical-agi-kernel-pin-v2",
   "canonical_repo": "rafael-arkhe/arkhe",
-  "canonical_rev": "0473c2658a5c101b179b1953e9e64d0494598b8c",
+  "canonical_rev": "3735df9b862f0f98cd21b236bdc3fcd7781eeb07",
   "canonical_subdir": "lean-llm-agi",
   "canonical_bridge_crate": "safe-core-monorepo/crates/arkhe-agi-lean-bridge",
   "abi_version": 2,
@@ -11,7 +11,7 @@
       "sha256": "5984bc71cb89ef8d77f0dfc425d543615c2abae0d2df65d07967abfbccc3a8b1"
     },
     "agi_validators.h": {
-      "sha256": "dbba3849ec48fc43ceaa3223467ba0e8fb65d5df295d93290a10d91eeb3c8e0a"
+      "sha256": "0da38e3b78a45272c2c65c1ee786a29c01cd81a9a3455fdb94b02ba578caca4e"
     }
   },
   "required_abi_symbols": [

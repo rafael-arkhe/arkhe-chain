@@ -1,6 +1,7 @@
 use crate::Digest32;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceEnvelope {
@@ -23,6 +24,25 @@ pub trait EvidenceReader: Send + Sync {
         Ok(None)
     }
     async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String>;
+
+    /// Recupera múltiplos envelopes em lote a partir dos hashes informados.
+    /// Implementações com suporte nativo (como `PgWormGraph`) devem sobrescrever
+    /// este método para evitar consultas sequenciais N+1.
+    async fn get_batch(
+        &self,
+        hashes: &[Digest32],
+    ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+        let mut results = HashMap::with_capacity(hashes.len());
+        for &hash in hashes {
+            if results.contains_key(&hash) {
+                continue;
+            }
+            if let Some(envelope) = self.get(hash).await? {
+                results.insert(hash, envelope);
+            }
+        }
+        Ok(results)
+    }
 
     /// Opt-in untrusted transport. A required predicate with no proof fails closed.
     async fn formal_proof(
