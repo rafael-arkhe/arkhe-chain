@@ -1217,7 +1217,7 @@ async fn cognitive_http_surface_mounts_when_enabled_and_fails_closed_on_missing_
             tenant_id: "tenant-cognition-surface".into(),
             iss: "arkhe-mcp".into(),
             aud: "arkhe-runtime".into(),
-            scope: "cognition:write".into(),
+            scope: "cognition:execute calibration:write calibration:read".into(),
             iat: now - 5,
             exp: now + 60,
             jti: "jti-cognition-surface-1".into(),
