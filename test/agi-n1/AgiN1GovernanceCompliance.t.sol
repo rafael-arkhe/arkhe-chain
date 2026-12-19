@@ -69,8 +69,12 @@ contract AgiN1GovernanceComplianceTest is Test {
         modelRegistry = new ModelRegistry();
 
         modelRegistry.setRequirePinBeforePromote(true);
-        modelV1Id = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_V1, MODEL_V1_ADDR);
-        modelV2Id = modelRegistry.registerModelVersion(MODEL_NAME, MODEL_V2, MODEL_V2_ADDR);
+        modelV1Id = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_V1, MODEL_V1_ADDR, keccak256("agi-n1-governance-prereg-v1")
+        );
+        modelV2Id = modelRegistry.registerModelVersion(
+            MODEL_NAME, MODEL_V2, MODEL_V2_ADDR, keccak256("agi-n1-governance-prereg-v2")
+        );
         modelRegistry.setGateAdapter(address(0x6A7E));
         modelRegistry.pinModelVersion(MODEL_NAME, MODEL_V1);
         vm.prank(address(0x6A7E));

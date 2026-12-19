@@ -65,7 +65,8 @@ contract AgiN1Stage1To3Test is Test {
         policyRegistry = new AegisPolicyRegistry();
         modelRegistry = new ModelRegistry();
 
-        modelV1Id = modelRegistry.registerModelVersion(MODEL_NAME, V1, MODEL_V1_ADDR);
+        modelV1Id =
+            modelRegistry.registerModelVersion(MODEL_NAME, V1, MODEL_V1_ADDR, keccak256("agi-n1-stage1to3-prereg-v1"));
         modelRegistry.setGateAdapter(address(this));
         modelRegistry.pinModelVersion(MODEL_NAME, V1);
         modelRegistry.promote(MODEL_NAME, V1);
