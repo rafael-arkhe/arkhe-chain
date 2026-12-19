@@ -19,6 +19,7 @@ except ImportError:  # pragma: no cover - non-Unix fallback
 from arkhe_runtime.metacognition.rollback import _compute_live_digest
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
 from arkhe_runtime.self_model import SelfModel
+from arkhe_runtime.shadow_evaluator import build_shadow_evaluator_from_env
 
 
 def _apply_cpu_limit() -> None:
@@ -279,7 +280,7 @@ def _handle_propose(payload: dict) -> dict:
     if backend == "rsi_jax":
         return _handle_propose_rsi_jax(telemetry, external_goal, acal_lesion=acal_lesion)
 
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
     decision = cycle.decide(
         normalized_telemetry,
         external_goal=external_goal,
@@ -305,7 +306,7 @@ def _handle_propose(payload: dict) -> dict:
 
 
 def _handle_snapshot_layers(payload: dict) -> dict:
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
     telemetry = payload.get("telemetry")
     if isinstance(telemetry, dict) and payload.get("advance_step", False):
         cycle.step(
@@ -337,7 +338,7 @@ def _handle_apply_restore(payload: dict) -> dict:
     if not isinstance(target_layer_states, dict) or not target_layer_states:
         raise ValueError("target_layer_states must be a non-empty JSON object")
 
-    cycle = AgenticCognitiveCycle()
+    cycle = AgenticCognitiveCycle(shadow_evaluator=build_shadow_evaluator_from_env())
     # Enforce complete RestorableLayer coverage before any layer mutates.
     cycle.registry.restore_layers(target_layer_states)
 

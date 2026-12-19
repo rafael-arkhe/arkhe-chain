@@ -1,9 +1,16 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { Copy, Eye, EyeOff, KeyRound } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '@/lib/client';
+import {
+  applyOptimisticTokenMint,
+  applyOptimisticTokenRevoke,
+  resolveCallerTokensViewState,
+  type CallerTokenMetadata,
+  type CallerTokensListResult,
+} from '@/lib/api-tokens.mjs';
 import { Notice } from '@/components/ui';
 
 type ApiTokensConfig = {
@@ -31,15 +38,6 @@ type MintedToken = {
   verifyEndpoint: string;
 };
 
-type SessionNonce = {
-  nonce: string;
-  seat: string;
-  subject: string;
-  scopes: string[];
-  expiresAt: number;
-  revoked: boolean;
-};
-
 const TTL_OPTIONS = [
   { label: '15 min', seconds: 900 },
   { label: '1 hora', seconds: 3600 },
@@ -49,6 +47,7 @@ const TTL_OPTIONS = [
 
 const DEFAULT_SEATS = ['prod-core-01', 'ci-runner-02', 'staging-edge-04'];
 const AVAILABLE_SCOPES = ['verify:read', 'billing:read'] as const;
+const TOKENS_LIST_QUERY_KEY = ['api-tokens-list'] as const;
 
 function formatRemainingValidity(expiresAtUnix: number, nowMs: number): string {
   const remainingSec = Math.max(0, expiresAtUnix - Math.floor(nowMs / 1000));
@@ -70,9 +69,15 @@ function formatTableExpiry(expiresAtUnix: number, nowMs: number): string {
 }
 
 export function ApiTokensPanel() {
+  const queryClient = useQueryClient();
   const configQuery = useQuery({
     queryKey: ['api-tokens-config'],
     queryFn: () => api<ApiTokensConfig>('credentials/tokens/config'),
+  });
+  const tokensQuery = useQuery({
+    queryKey: TOKENS_LIST_QUERY_KEY,
+    queryFn: () => api<CallerTokensListResult>('credentials/tokens'),
+    retry: false,
   });
 
   const seats = configQuery.data?.seats?.length ? configQuery.data.seats : DEFAULT_SEATS;
@@ -83,12 +88,11 @@ export function ApiTokensPanel() {
   const [selectedScopes, setSelectedScopes] = useState<string[]>(['verify:read']);
   const [ttlSeconds, setTtlSeconds] = useState<number>(3600);
   const [busy, setBusy] = useState(false);
-  const [revokingNonce, setRevokingNonce] = useState<string | null>(null);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [issued, setIssued] = useState<MintedToken | null>(null);
   const [showToken, setShowToken] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [nonces, setNonces] = useState<SessionNonce[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -127,17 +131,19 @@ export function ApiTokensPanel() {
       setIssued(result);
       setShowToken(false);
       setNowMs(Date.now());
-      setNonces(prev => [
-        {
-          nonce: result.nonce,
+      queryClient.setQueryData<CallerTokensListResult | undefined>(TOKENS_LIST_QUERY_KEY, current =>
+        applyOptimisticTokenMint(current, {
+          token_id: result.nonce,
+          label: result.subject,
           seat: result.seat,
           subject: result.subject,
           scopes: result.scopes,
-          expiresAt: result.expiresAt,
-          revoked: false,
-        },
-        ...prev,
-      ]);
+          created_at: result.issuedAt,
+          expires_at: result.expiresAt,
+          revoked_at: null,
+        }),
+      );
+      await queryClient.invalidateQueries({ queryKey: TOKENS_LIST_QUERY_KEY });
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
@@ -156,25 +162,33 @@ export function ApiTokensPanel() {
     }
   }
 
-  async function handleRevoke(entry: SessionNonce) {
-    setRevokingNonce(entry.nonce);
+  async function handleRevoke(entry: CallerTokenMetadata) {
+    setRevokingTokenId(entry.token_id);
     setError('');
     try {
       await api('credentials/tokens/revoke', {
-        tokenId: entry.nonce,
-        expiresAt: entry.expiresAt,
+        tokenId: entry.token_id,
+        expiresAt: entry.expires_at,
       });
-      setNonces(prev =>
-        prev.map(item => (item.nonce === entry.nonce ? { ...item, revoked: true } : item)),
+      const revokedAt = Math.floor(Date.now() / 1000);
+      queryClient.setQueryData<CallerTokensListResult | undefined>(TOKENS_LIST_QUERY_KEY, current =>
+        applyOptimisticTokenRevoke(current, entry.token_id, revokedAt),
       );
+      await queryClient.invalidateQueries({ queryKey: TOKENS_LIST_QUERY_KEY });
     } catch (cause) {
       setError((cause as Error).message);
     } finally {
-      setRevokingNonce(null);
+      setRevokingTokenId(null);
     }
   }
 
-  const activeCount = nonces.filter(item => !item.revoked).length;
+  const listState = resolveCallerTokensViewState({
+    isPending: tokensQuery.isPending,
+    isError: tokensQuery.isError,
+    error: tokensQuery.error,
+    data: tokensQuery.data,
+  });
+  const activeCount = listState.activeCount;
   const activeVerifyUrl = issued?.verifyEndpoint || verifyEndpoint;
   const curlSnippet = issued
     ? `curl -X POST ${activeVerifyUrl} \\\n  -H "Authorization: Bearer ${showToken ? issued.token : '••••••••••••'}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"seat": "${issued.seat}", "subject": "${issued.subject}"}'`
@@ -187,7 +201,7 @@ export function ApiTokensPanel() {
         <section className="panel api-tokens-card">
           <h2 className="api-tokens-title">Emitir CallerToken temporário</h2>
           <p className="api-tokens-subtitle">
-            Assinado com a chave Ed25519 ativa do operador. Sem armazenamento de hash.
+            Assinado com a chave Ed25519 ativa do operador. O segredo é exibido uma única vez após a emissão.
           </p>
           <form className="api-tokens-form" onSubmit={handleMint}>
             <fieldset disabled={busy}>
@@ -322,61 +336,89 @@ export function ApiTokensPanel() {
 
           <section className="panel api-tokens-card">
             <div className="api-tokens-card-header">
-              <h2 className="api-tokens-title">Nonces ativos na sessão</h2>
+              <h2 className="api-tokens-title">Tokens emitidos</h2>
               <span className="api-tokens-count">
-                {activeCount} {activeCount === 1 ? 'ativo' : 'ativos'}
+                {listState.kind === 'error'
+                  ? 'Indisponível'
+                  : listState.kind === 'loading'
+                    ? 'Carregando…'
+                    : `${activeCount} ${activeCount === 1 ? 'ativo' : 'ativos'}`}
               </span>
             </div>
 
-            {nonces.length === 0 ? (
+            {listState.kind === 'loading' ? (
+              <p className="api-tokens-empty" role="status">
+                Carregando metadados de CallerTokens…
+              </p>
+            ) : listState.kind === 'error' ? (
+              <div className="api-tokens-error-state" role="alert">
+                <Notice error>{listState.errorMessage}</Notice>
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={() => void tokensQuery.refetch()}
+                >
+                  <RefreshCw size={15} />
+                  Tentar novamente
+                </button>
+              </div>
+            ) : listState.kind === 'empty' ? (
               <p className="api-tokens-empty">
-                Nenhum token emitido nesta sessão ainda. Os nonces emitidos aparecem aqui para revogação imediata via <code>POST /v1/auth/revoke</code>.
+                Nenhum CallerToken emitido até o momento. Os metadados dos tokens emitidos aparecem aqui para revogação imediata via <code>POST /v1/auth/revoke</code>.
               </p>
             ) : (
               <div className="nonce-table-wrap">
                 <table className="nonce-table">
                   <thead>
                     <tr>
-                      <th>Nonce</th>
-                      <th>Seat</th>
+                      <th>Token ID</th>
+                      <th>Identificador / Seat</th>
                       <th>Escopo</th>
-                      <th>Expiração</th>
+                      <th>Status / Expiração</th>
                       <th className="nonce-action-col">Ação</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {nonces.map(entry => (
-                      <tr key={entry.nonce} className={entry.revoked ? 'nonce-row revoked' : 'nonce-row'}>
-                        <td className="mono">{entry.nonce.slice(0, 11)}</td>
-                        <td className="mono nonce-seat">{entry.seat}</td>
-                        <td>
-                          <div className="scope-badge-list">
-                            {entry.scopes.map(scope => (
-                              <span key={scope} className="scope-badge mono">
-                                {scope}
-                              </span>
-                            ))}
-                          </div>
-                        </td>
-                        <td className="nonce-expiry">
-                          {entry.revoked ? 'Revogado' : formatTableExpiry(entry.expiresAt, nowMs)}
-                        </td>
-                        <td className="nonce-action-col">
-                          <button
-                            type="button"
-                            className="revoke-action"
-                            disabled={entry.revoked || revokingNonce === entry.nonce}
-                            onClick={() => void handleRevoke(entry)}
-                          >
-                            {entry.revoked
-                              ? 'Revogado'
-                              : revokingNonce === entry.nonce
-                                ? 'Revogando…'
-                                : 'Revogar'}
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {listState.tokens.map(entry => {
+                      const revoked = entry.revoked_at !== null;
+                      return (
+                        <tr key={entry.token_id} className={revoked ? 'nonce-row revoked' : 'nonce-row'}>
+                          <td className="mono" title={entry.token_id}>
+                            {entry.token_id.slice(0, 11)}
+                          </td>
+                          <td className="mono nonce-seat">
+                            {entry.label}
+                            {entry.seat && entry.seat !== entry.label ? ` · ${entry.seat}` : ''}
+                          </td>
+                          <td>
+                            <div className="scope-badge-list">
+                              {entry.scopes.map(scope => (
+                                <span key={scope} className="scope-badge mono">
+                                  {scope}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="nonce-expiry">
+                            {revoked ? 'Revogado' : formatTableExpiry(entry.expires_at, nowMs)}
+                          </td>
+                          <td className="nonce-action-col">
+                            <button
+                              type="button"
+                              className="revoke-action"
+                              disabled={revoked || revokingTokenId === entry.token_id}
+                              onClick={() => void handleRevoke(entry)}
+                            >
+                              {revoked
+                                ? 'Revogado'
+                                : revokingTokenId === entry.token_id
+                                  ? 'Revogando…'
+                                  : 'Revogar'}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

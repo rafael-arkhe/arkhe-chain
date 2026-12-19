@@ -776,6 +776,7 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
         canonical_digest: Vec::new(),
         signer_public_key: Vec::new(),
         signature: Vec::new(),
+        acal_attestation: None,
     };
     sign_coherence_report(&mut report, &reporter_key);
 
@@ -1158,6 +1159,7 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
         canonical_digest: Vec::new(),
         signer_public_key: Vec::new(),
         signature: Vec::new(),
+        acal_attestation: None,
     };
     sign_coherence_report(&mut report, &reporter_key);
 
