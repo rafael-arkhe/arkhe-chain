@@ -56,8 +56,8 @@ from arkhe_runtime.operational_governance import (
     validate_effect_ledger_transition,
 )
 from arkhe_runtime.viability_observatory import (
+    IsoFlopLadderPoint,
     IsoFlopLadderSpec,
-    IsoFlopPoint,
     IsoFlopPreregistrationLadder,
     RegimeShiftReport,
     RegimeStatus,
@@ -836,7 +836,7 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
     assert exc_info.value.reason == "missing_preregistered_isoflop_forecast"
 
     points = (
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="50M",
             param_count=50_000_000,
             token_count=7_500_000_000,
@@ -845,7 +845,7 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
             experiment_hash=exp_hash,
             recorded_at=NOW - 300,
         ),
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="200M",
             param_count=200_000_000,
             token_count=30_000_000_000,
@@ -854,7 +854,7 @@ def test_governance_requires_preregistered_isoflop_forecast_before_target_launch
             experiment_hash=exp_hash,
             recorded_at=NOW - 200,
         ),
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="500M",
             param_count=500_000_000,
             token_count=75_000_000_000,

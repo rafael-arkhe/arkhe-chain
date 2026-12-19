@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -42,8 +43,8 @@ from arkhe_runtime.eval_harness import (
     ForecastRecord,
     FrozenBaseline,
     IneligibleObservationError,
+    IsoFlopLadderPoint,
     IsoFlopLadderSpec,
-    IsoFlopPoint,
     IsoFlopPreregistrationError,
     IsoFlopPreregistrationLadder,
     PipelineActor,
@@ -76,6 +77,17 @@ from arkhe_runtime.experiment_contract import (
     TaskRecord,
     TaskState,
     evaluate_task_completion,
+)
+from arkhe_runtime.viability_observatory import (
+    ISOFLOP_SCALING_FITTER_VERSION,
+    REQUIRED_ISOFLOP_LADDER_SCALES_M,
+    AllocationRegime,
+    IsoFlopGateError,
+    IsoFlopGateStatus,
+    IsoFlopPoint,
+    IsoFlopRungSpec,
+    IsoFlopTargetSpec,
+    validate_isoflop_f4_gate,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -760,10 +772,10 @@ def _make_isoflop_points(
     experiment_hash: str,
     *,
     recorded_at: int = 1_700_000_500,
-) -> tuple[IsoFlopPoint, ...]:
+) -> tuple[IsoFlopLadderPoint, ...]:
     # Curva sintética estritamente decrescente em log-log: L(C) = 30.0 * C^(-0.05)
     return (
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="50M",
             param_count=50_000_000,
             token_count=7_500_000_000,
@@ -772,7 +784,7 @@ def _make_isoflop_points(
             experiment_hash=experiment_hash,
             recorded_at=recorded_at - 200,
         ),
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="200M",
             param_count=200_000_000,
             token_count=30_000_000_000,
@@ -781,7 +793,7 @@ def _make_isoflop_points(
             experiment_hash=experiment_hash,
             recorded_at=recorded_at - 100,
         ),
-        IsoFlopPoint(
+        IsoFlopLadderPoint(
             rung_label="500M",
             param_count=500_000_000,
             token_count=75_000_000_000,
@@ -813,7 +825,7 @@ def _make_isoflop_forecast(
     )
 
 
-def test_isoflop_gate_blocks_target_run_without_50m_200m_500m_ladder() -> None:
+def test_isoflop_preregistration_gate_blocks_target_run_without_50m_200m_500m_ladder() -> None:
     manifest = _make_manifest(experiment_id="exp-f4-isoflop-ladder")
     exp_hash = manifest.experiment_hash()
     points = _make_isoflop_points(exp_hash)
@@ -1109,3 +1121,364 @@ def test_isoflop_gate_requires_active_vs_total_params_and_flop_budget_for_30b_70
     assert result.target_total_params == 70_000_000_000
     assert result.target_active_params == 8_000_000_000
     assert result.target_flop_budget == 1.44e23
+
+
+def _make_synthetic_isoflop_rung(
+    *,
+    rung_scale_m: int,
+    tokens_per_param_opt: float = 20.0,
+    curvature_a: float = 0.08,
+    coeff_loss: float = 22.0,
+    alpha_loss: float = 0.05,
+    multipliers: tuple[float, ...] = (0.5, 0.75, 1.0, 1.35, 1.8),
+) -> IsoFlopRungSpec:
+    """Gera um degrau IsoFLOP convexo determinístico com ótimo exato em `rung_scale_m * 1e6`."""
+    n_opt = float(rung_scale_m) * 1_000_000.0
+    d_opt = n_opt * tokens_per_param_opt
+    compute_flops = 6.0 * n_opt * d_opt
+    min_loss = coeff_loss * (compute_flops ** (-alpha_loss))
+
+    points: list[IsoFlopPoint] = []
+    for idx, mult in enumerate(multipliers):
+        n_val = round(n_opt * mult)
+        d_val = round(compute_flops / (6.0 * float(n_val)))
+        delta_log_n = math.log(float(n_val) / n_opt)
+        loss = min_loss + curvature_a * (delta_log_n**2)
+        points.append(
+            IsoFlopPoint(
+                params=n_val,
+                tokens=d_val,
+                validation_loss=loss,
+                run_id=f"isoflop-{rung_scale_m}m-p{idx}",
+            )
+        )
+    return IsoFlopRungSpec(
+        rung_scale_m=rung_scale_m,
+        compute_flops=compute_flops,
+        points=tuple(points),
+    )
+
+
+def _make_standard_50m_200m_500m_ladder() -> tuple[IsoFlopRungSpec, ...]:
+    return tuple(_make_synthetic_isoflop_rung(rung_scale_m=s) for s in (50, 200, 500))
+
+
+def test_isoflop_fitter_emits_frozen_f4_forecast_for_inference_optimal_target() -> None:
+    _priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-3b-inf-opt")
+    observatory = AvcViabilityObservatory(key_registry=registry)
+    ladder = _make_standard_50m_200m_500m_ladder()
+
+    target_3b = IsoFlopTargetSpec(
+        target_params=3_000_000_000,
+        allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+        target_tokens_per_param=150.0,
+        target_scale_label="3B-local-first-inference-optimal",
+    )
+
+    forecast_a = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=ladder,
+        target=target_3b,
+        forecast_id="fc-isoflop-3b-001",
+        issued_at=1_700_001_000,
+        valid_until=1_700_050_000,
+    )
+    forecast_b = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=tuple(reversed(ladder)),
+        target=target_3b,
+        forecast_id="fc-isoflop-3b-001",
+        issued_at=1_700_001_000,
+        valid_until=1_700_050_000,
+    )
+
+    # Determinismo estrito independente da ordem de entrada dos degraus.
+    assert forecast_a == forecast_b
+    assert forecast_a.schema_version == ISOFLOP_SCALING_FITTER_VERSION
+    assert forecast_a.frozen is True
+    assert len(forecast_a.frozen_digest) == 64
+    assert forecast_a.ladder_scales_m == REQUIRED_ISOFLOP_LADDER_SCALES_M
+
+    # Ótimos por degrau recuperam 50M, 200M, 500M e razão ~20 tokens/parâmetro.
+    for expected_scale_m, opt in zip((50, 200, 500), forecast_a.rung_optima, strict=True):
+        assert opt.rung_scale_m == expected_scale_m
+        assert math.isclose(opt.optimal_params, expected_scale_m * 1_000_000, rel_tol=1e-3)
+        assert math.isclose(opt.optimal_tokens_per_param, 20.0, rel_tol=1e-3)
+        assert opt.quadratic_curvature_a > 0.0
+        assert opt.r_squared > 0.999
+
+    # Leis de potência recuperam expoentes Chinchilla (~0.5 / ~0.5 / ~0.05).
+    assert math.isclose(forecast_a.scaling_law.alpha_params, 0.5, rel_tol=1e-3)
+    assert math.isclose(forecast_a.scaling_law.alpha_tokens, 0.5, rel_tol=1e-3)
+    assert math.isclose(forecast_a.scaling_law.alpha_loss, 0.05, rel_tol=1e-3)
+
+    # Alocação inference-optimal sobre-treina o alvo 3B além da razão compute-ótima.
+    alloc = forecast_a.target_allocation
+    assert alloc.allocation_regime is AllocationRegime.INFERENCE_OPTIMAL
+    assert alloc.target_params == 3_000_000_000
+    assert alloc.target_tokens == 450_000_000_000
+    assert math.isclose(alloc.target_tokens_per_param, 150.0, rel_tol=1e-6)
+    assert alloc.overtrain_multiplier > 1.0
+    assert alloc.compute_optimal_params_at_budget > alloc.target_params
+    assert alloc.loss_lower_bound < alloc.predicted_validation_loss < alloc.loss_upper_bound
+
+    # ForecastRecord F1 acoplado e disciplina epistêmica (F0-I02, F0-I07, F0-I08).
+    rec = forecast_a.forecast_record
+    assert rec.kind == ArtifactKind.FORECAST.value
+    assert rec.experiment_id == manifest.experiment_id
+    assert rec.dependency_root_digest == manifest.dependency_graph().root_digest()
+    assert rec.predicted_metric == "isoflop_validation_loss"
+    assert rec.predicted_value == alloc.predicted_validation_loss
+    assert rec.confidence_interval == (alloc.loss_lower_bound, alloc.loss_upper_bound)
+    assert rec.horizon_label == "3B-local-first-inference-optimal"
+    assert forecast_a.counts_as_evidence is False
+    assert forecast_a.can_trigger_promotion is False
+    assert forecast_a.can_grant_authority is False
+    assert forecast_a.operational_authority_granted is False
+    assert forecast_a.global_agi_validated is False
+
+    # Gate F4 libera condicionalmente o run-alvo 3B com escada e forecast congelado prévio.
+    decision = observatory.validate_isoflop_f4_gate(
+        manifest=manifest,
+        target=target_3b,
+        ladder_rungs=ladder,
+        frozen_forecast=forecast_a,
+        target_run_started_at=1_700_002_000,
+    )
+    assert decision.status is IsoFlopGateStatus.APPROVED_CONDITIONAL
+    assert decision.allowed is True
+    assert decision.frozen_digest == forecast_a.frozen_digest
+    assert decision.counts_as_evidence is False
+    assert decision.can_trigger_promotion is False
+    assert decision.can_grant_authority is False
+    assert decision.global_agi_validated is False
+
+    # Extrapolação também suporta faixa frontier 70B+ com a mesma escada.
+    target_70b = IsoFlopTargetSpec(
+        target_params=70_000_000_000,
+        allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+        inference_overtrain_multiplier=4.0,
+        target_scale_label="70B-frontier-inference-optimal",
+    )
+    forecast_70b = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=ladder,
+        target=target_70b,
+        forecast_id="fc-isoflop-70b-001",
+        issued_at=1_700_001_000,
+        valid_until=1_700_050_000,
+    )
+    assert forecast_70b.target_allocation.target_params == 70_000_000_000
+    assert forecast_70b.target_allocation.overtrain_multiplier > 1.0
+    assert (
+        forecast_70b.target_allocation.predicted_validation_loss < alloc.predicted_validation_loss
+    )
+
+    # Disciplina epistêmica: forecast IsoFLOP nunca conta como evidência nem promoção/AGI.
+    with pytest.raises(IneligibleObservationError) as obs_err:
+        validate_eligible_observation(forecast_a, key_registry=registry, now=1_700_002_000)
+    assert obs_err.value.reason == "forecast_not_eligible_observation"
+
+    with pytest.raises(ForecastMisuseError) as misuse_err:
+        guard_forecast_against_misuse(forecast_a, intended_use="candidate_promotion")
+    assert misuse_err.value.invariant == "F0-I07"
+
+    task = TaskRecord(
+        task_id="task-f1-isoflop-gate",
+        experiment_id=manifest.experiment_id,
+        manifest=manifest,
+        state=TaskState.AWAITING_EVIDENCE,
+    )
+    with pytest.raises(EpistemicTypeViolationError):
+        evaluate_task_completion(
+            task,
+            measurements=(forecast_a.forecast_record,),
+            key_registry=registry,
+            now=1_700_002_000,
+        )
+
+
+def test_isoflop_gate_blocks_target_run_without_50m_200m_500m_ladder() -> None:
+    _priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-gate-block")
+    observatory = AvcViabilityObservatory(key_registry=registry)
+    rung_50m = _make_synthetic_isoflop_rung(rung_scale_m=50)
+    rung_200m = _make_synthetic_isoflop_rung(rung_scale_m=200)
+    rung_500m = _make_synthetic_isoflop_rung(rung_scale_m=500)
+    full_ladder = (rung_50m, rung_200m, rung_500m)
+
+    target_8b = IsoFlopTargetSpec(
+        target_params=8_000_000_000,
+        allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+        target_tokens_per_param=120.0,
+    )
+
+    valid_forecast = observatory.emit_isoflop_scaling_forecast(
+        manifest=manifest,
+        ladder_rungs=full_ladder,
+        target=target_8b,
+        forecast_id="fc-isoflop-8b-valid",
+        issued_at=1_700_001_000,
+        valid_until=1_700_050_000,
+    )
+
+    # 1. Sem nenhum degrau -> bloqueado em fail-closed.
+    with pytest.raises(IsoFlopGateError) as empty_err:
+        observatory.validate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target_8b,
+            ladder_rungs=(),
+            frozen_forecast=valid_forecast,
+            target_run_started_at=1_700_002_000,
+        )
+    assert empty_err.value.reason == "missing_required_isoflop_ladder_rungs"
+
+    # 2. Escada parcial sem 500M, sem 200M ou sem 50M -> bloqueada no fitter e no Gate F4.
+    for incomplete_ladder in (
+        (rung_50m, rung_200m),
+        (rung_50m, rung_500m),
+        (rung_200m, rung_500m),
+    ):
+        with pytest.raises(IsoFlopGateError) as fit_err:
+            observatory.emit_isoflop_scaling_forecast(
+                manifest=manifest,
+                ladder_rungs=incomplete_ladder,
+                target=target_8b,
+                forecast_id="fc-isoflop-8b-incomplete",
+                issued_at=1_700_001_000,
+                valid_until=1_700_050_000,
+            )
+        assert fit_err.value.reason == "missing_required_isoflop_ladder_rungs"
+
+        with pytest.raises(IsoFlopGateError) as gate_err:
+            validate_isoflop_f4_gate(
+                manifest=manifest,
+                target=target_8b,
+                ladder_rungs=incomplete_ladder,
+                frozen_forecast=valid_forecast,
+                target_run_started_at=1_700_002_000,
+            )
+        assert gate_err.value.reason == "missing_required_isoflop_ladder_rungs"
+
+    # 3. Escada completa sem ForecastRecord F4 congelado -> bloqueado.
+    with pytest.raises(IsoFlopGateError) as missing_fc_err:
+        observatory.validate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target_8b,
+            ladder_rungs=full_ladder,
+            frozen_forecast=None,
+            target_run_started_at=1_700_002_000,
+        )
+    assert missing_fc_err.value.reason == "missing_frozen_f4_forecast"
+
+    # 4. Forecast emitido pós-início do run-alvo (post-hoc) -> bloqueado (F0-I10).
+    with pytest.raises(IsoFlopGateError) as post_hoc_err:
+        observatory.validate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target_8b,
+            ladder_rungs=full_ladder,
+            frozen_forecast=valid_forecast,
+            target_run_started_at=1_700_000_500,
+        )
+    assert post_hoc_err.value.reason == "post_hoc_isoflop_forecast_rejected"
+    assert post_hoc_err.value.invariant == "F0-I10"
+
+    # 5. Forecast adulterado (digest divergente) -> bloqueado (F0-I03).
+    tampered = replace(valid_forecast, frozen_digest=_hex64("f"))
+    with pytest.raises(IsoFlopGateError) as tamper_err:
+        observatory.validate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target_8b,
+            ladder_rungs=full_ladder,
+            frozen_forecast=tampered,
+            target_run_started_at=1_700_002_000,
+        )
+    assert tamper_err.value.reason == "isoflop_forecast_digest_mismatch"
+
+    # 6. Mudança de dependência F1 (invalidação transitiva F0-I06) -> bloqueado.
+    mutated_manifest = _make_manifest(
+        experiment_id="exp-f4-isoflop-gate-block",
+        code_digest=_hex64("e"),
+    )
+    with pytest.raises(IsoFlopGateError) as inv_err:
+        observatory.validate_isoflop_f4_gate(
+            manifest=mutated_manifest,
+            target=target_8b,
+            ladder_rungs=full_ladder,
+            frozen_forecast=valid_forecast,
+            target_run_started_at=1_700_002_000,
+        )
+    assert inv_err.value.reason == "f1_dependency_transitively_invalidated"
+    assert inv_err.value.invariant == "F0-I06"
+
+
+def test_isoflop_fitter_rejects_non_convex_curve_and_compute_budget_mismatch() -> None:
+    _priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-invalid-math")
+    observatory = AvcViabilityObservatory(key_registry=registry)
+    target_1b = IsoFlopTargetSpec(
+        target_params=1_000_000_000,
+        allocation_regime=AllocationRegime.COMPUTE_OPTIMAL,
+    )
+
+    # 1. Curva IsoFLOP côncava (a < 0) -> rejeitada fail-closed.
+    concave_50m = _make_synthetic_isoflop_rung(rung_scale_m=50, curvature_a=-0.08)
+    with pytest.raises(IsoFlopGateError) as concave_err:
+        observatory.emit_isoflop_scaling_forecast(
+            manifest=manifest,
+            ladder_rungs=(
+                concave_50m,
+                _make_synthetic_isoflop_rung(rung_scale_m=200),
+                _make_synthetic_isoflop_rung(rung_scale_m=500),
+            ),
+            target=target_1b,
+            forecast_id="fc-isoflop-concave",
+            issued_at=1_700_001_000,
+            valid_until=1_700_050_000,
+        )
+    assert concave_err.value.reason == "non_convex_isoflop_curve"
+
+    # 2. Ponto com 6*N*D incompatível com compute_flops do degrau -> rejeitado.
+    bad_budget_50m = IsoFlopRungSpec(
+        rung_scale_m=50,
+        compute_flops=6.0 * 50_000_000 * 1_000_000_000,
+        points=(
+            IsoFlopPoint(params=25_000_000, tokens=2_000_000_000, validation_loss=3.20),
+            IsoFlopPoint(params=50_000_000, tokens=1_000_000_000, validation_loss=3.10),
+            IsoFlopPoint(params=100_000_000, tokens=900_000_000, validation_loss=3.25),
+        ),
+    )
+    with pytest.raises(IsoFlopGateError) as budget_err:
+        observatory.emit_isoflop_scaling_forecast(
+            manifest=manifest,
+            ladder_rungs=(
+                bad_budget_50m,
+                _make_synthetic_isoflop_rung(rung_scale_m=200),
+                _make_synthetic_isoflop_rung(rung_scale_m=500),
+            ),
+            target=target_1b,
+            forecast_id="fc-isoflop-budget-mismatch",
+            issued_at=1_700_001_000,
+            valid_until=1_700_050_000,
+        )
+    assert budget_err.value.reason == "isoflop_compute_budget_mismatch"
+
+    # 3. Regime INFERENCE_OPTIMAL sem sobre-treinamento (tokens/param <= compute-ótimo) -> rejeitado.
+    with pytest.raises(IsoFlopGateError) as ratio_err:
+        observatory.emit_isoflop_scaling_forecast(
+            manifest=manifest,
+            ladder_rungs=_make_standard_50m_200m_500m_ladder(),
+            target=IsoFlopTargetSpec(
+                target_params=1_000_000_000,
+                allocation_regime=AllocationRegime.INFERENCE_OPTIMAL,
+                target_tokens_per_param=10.0,
+            ),
+            forecast_id="fc-isoflop-undertrained",
+            issued_at=1_700_001_000,
+            valid_until=1_700_050_000,
+        )
+    assert ratio_err.value.reason == "inference_optimal_ratio_not_overtrained"

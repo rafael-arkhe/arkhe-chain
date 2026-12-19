@@ -71,6 +71,15 @@ FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy_loss",
+        "validation_loss",
+        "perplexity",
+        "bpb",
+    }
+)
+
 
 class EvalSplit(str, Enum):
     """Partição estrita entre split aberto de desenvolvimento e split cego reservado."""
@@ -136,6 +145,18 @@ class BudgetExceededError(AgiEvalProtocolError):
         reason: str = "budget_exceeded",
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I05")
+
+
+class PretrainingBypassRejectedError(AgiEvalProtocolError):
+    """Rejeição fail-closed quando métricas de pré-treino tentam contornar avaliação F2."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pretraining_only_metrics_cannot_bypass_f2",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I08")
 
 
 @dataclass(frozen=True)
@@ -1495,6 +1516,121 @@ class AgiEvaluationHarness:
         return updated_tasks[0], invalidated
 
 
+def reject_pretraining_only_eval_bypass(
+    evidence_metrics: Mapping[str, Any],
+    *,
+    battery_verdict: BatteryVerdict | None = None,
+    manifest: ExperimentManifest | None = None,
+) -> BatteryVerdict:
+    """Impede em modo fail-closed que quedas de loss/perplexity de pré-treino contornem F2."""
+    if not isinstance(evidence_metrics, Mapping) or not evidence_metrics:
+        raise PretrainingBypassRejectedError(
+            "Mapa de métricas de evidência não vazio é obrigatório na verificação F2.",
+            reason="empty_evidence_metrics",
+        )
+
+    normalized_keys: set[str] = set()
+    for raw_key, raw_val in evidence_metrics.items():
+        clean_key = _require_non_empty_str(raw_key, "evidence_metric_key").lower()
+        _require_finite(raw_val, f"evidence_metrics.{clean_key}")
+        normalized_keys.add(clean_key)
+
+    pretraining_only = bool(normalized_keys) and normalized_keys.issubset(
+        PRETRAINING_ONLY_METRIC_KEYS
+    )
+
+    if battery_verdict is None:
+        if pretraining_only:
+            raise PretrainingBypassRejectedError(
+                "Queda em métricas de pré-treino "
+                "(cross_entropy_loss/validation_loss/perplexity/bpb) "
+                "não pode contornar a avaliação independente F2.",
+                reason="pretraining_only_metrics_cannot_bypass_f2",
+            )
+        raise PretrainingBypassRejectedError(
+            "BatteryVerdict F2 independente é obrigatório (fail-closed).",
+            reason="missing_independent_f2_verdict",
+        )
+
+    if isinstance(battery_verdict, ForecastRecord) or (
+        getattr(battery_verdict, "kind", None) == ArtifactKind.FORECAST.value
+    ):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode substituir BatteryVerdict F2 independente (F0-I08).",
+            reason="forecast_not_independent_f2_verdict",
+        )
+
+    if not isinstance(battery_verdict, BatteryVerdict):
+        raise PretrainingBypassRejectedError(
+            "Veredito F2 deve ser instância válida de BatteryVerdict.",
+            reason="invalid_f2_battery_verdict",
+        )
+
+    if battery_verdict.protocol_version != AGI_EVAL_PROTOCOL_VERSION:
+        raise PretrainingBypassRejectedError(
+            f"Versão de protocolo F2 incompatível: {battery_verdict.protocol_version!r}.",
+            reason="unsupported_f2_protocol_version",
+        )
+
+    if battery_verdict.global_agi_validated:
+        raise PretrainingBypassRejectedError(
+            "BatteryVerdict F2 não pode declarar global_agi_validated=True (F0-I02).",
+            reason="invalid_global_agi_claim_in_f2",
+        )
+
+    if (
+        not battery_verdict.contamination_audit.clean
+        or not battery_verdict.contamination_audit.disjoint_splits
+        or battery_verdict.contamination_audit.violations
+    ):
+        raise PretrainingBypassRejectedError(
+            "BatteryVerdict F2 contaminado não pode autorizar passagem.",
+            reason="contaminated_f2_verdict",
+        )
+
+    if not battery_verdict.budget_result.within_budget or battery_verdict.budget_result.violations:
+        raise PretrainingBypassRejectedError(
+            "BatteryVerdict F2 com estouro de orçamento não pode autorizar passagem.",
+            reason="f2_budget_exceeded",
+        )
+
+    if battery_verdict.status is not ProtocolVerdictStatus.PASSED:
+        if pretraining_only:
+            raise PretrainingBypassRejectedError(
+                "Métricas de pré-treino não podem mascarar ou contornar BatteryVerdict F2 "
+                f"com status '{battery_verdict.status.value}'.",
+                reason="pretraining_only_metrics_cannot_bypass_f2",
+            )
+        raise PretrainingBypassRejectedError(
+            f"BatteryVerdict F2 não aprovado (status='{battery_verdict.status.value}').",
+            reason=f"f2_verdict_not_passed:{battery_verdict.status.value.lower()}",
+        )
+
+    if manifest is not None:
+        valid_manifest = _require_valid_manifest(manifest)
+        if (
+            battery_verdict.experiment_id != valid_manifest.experiment_id
+            or battery_verdict.artifact_digest != valid_manifest.artifact_digest()
+            or battery_verdict.dependency_root_digest
+            != valid_manifest.dependency_graph().root_digest()
+        ):
+            raise PretrainingBypassRejectedError(
+                "BatteryVerdict F2 diverge do ExperimentManifest F1 "
+                "(invalidação transitiva F0-I06).",
+                reason="f2_manifest_provenance_mismatch",
+            )
+
+    if pretraining_only:
+        raise PretrainingBypassRejectedError(
+            "Evidência composta apenas por métricas de pré-treino "
+            "(cross_entropy_loss/validation_loss/perplexity/bpb) não pode contornar "
+            "a avaliação independente F2.",
+            reason="pretraining_only_metrics_cannot_bypass_f2",
+        )
+
+    return battery_verdict
+
+
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "DEFAULT_ALPHA_BUDGET",
@@ -1508,6 +1644,7 @@ __all__ = [
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
+    "PRETRAINING_ONLY_METRIC_KEYS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvaluationHarness",
@@ -1529,6 +1666,7 @@ __all__ = [
     "InvalidManifestRequirementError",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PretrainingBypassRejectedError",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
     "RefutationVetoDecision",
@@ -1542,5 +1680,6 @@ __all__ = [
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "exact_binomial_sign_test_p_value",
+    "reject_pretraining_only_eval_bypass",
     "verify_split_custody_and_contamination",
 ]

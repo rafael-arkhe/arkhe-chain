@@ -22,6 +22,7 @@ from arkhe_runtime.agi_eval_protocol import (
     InvalidManifestRequirementError,
     LongHorizonMetric,
     PairedComparisonSummary,
+    PretrainingBypassRejectedError,
     ProtocolVerdictStatus,
     RefutationCriteria,
     ReplicationAttestation,
@@ -33,6 +34,7 @@ from arkhe_runtime.agi_eval_protocol import (
     enforce_execution_budget,
     evaluate_agi_battery,
     exact_binomial_sign_test_p_value,
+    reject_pretraining_only_eval_bypass,
     verify_split_custody_and_contamination,
 )
 from arkhe_runtime.eval_harness import EvaluatorInstrument
@@ -727,3 +729,86 @@ def test_f2_transitive_invalidation_on_every_f1_dependency_change_and_forecast_r
             now=1_760_000_120,
         )
     assert exc_fc.value.invariant == "F0-I08"
+
+
+def test_pretraining_loss_drop_cannot_bypass_independent_f2_eval() -> None:
+    """Garante fail-closed que quedas arbitrárias em loss/perplexity não contornam avaliação F2."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    # 1. Queda drástica apenas em métricas de pré-treino sem BatteryVerdict F2 -> rejeitada
+    pretraining_only_metrics = {
+        "cross_entropy_loss": 0.05,
+        "validation_loss": 0.06,
+        "perplexity": 1.05,
+        "bpb": 0.07,
+    }
+    with pytest.raises(PretrainingBypassRejectedError) as exc_no_verdict:
+        reject_pretraining_only_eval_bypass(
+            pretraining_only_metrics,
+            battery_verdict=None,
+            manifest=manifest,
+        )
+    assert exc_no_verdict.value.reason == "pretraining_only_metrics_cannot_bypass_f2"
+    assert exc_no_verdict.value.invariant == "F0-I08"
+
+    # 2. Mesmo com BatteryVerdict F2 NÃO aprovado (NOT_DEMONSTRATED/FAILED), loss de pré-treino falha
+    unreplicated_verdict = evaluate_agi_battery(
+        manifest,
+        _make_battery_input(replication=None),
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert unreplicated_verdict.status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+    with pytest.raises(PretrainingBypassRejectedError) as exc_not_passed:
+        reject_pretraining_only_eval_bypass(
+            pretraining_only_metrics,
+            battery_verdict=unreplicated_verdict,
+            manifest=manifest,
+        )
+    assert exc_not_passed.value.reason == "pretraining_only_metrics_cannot_bypass_f2"
+
+    # 3. Mesmo com BatteryVerdict F2 PASSED, submeter SOMENTE métricas de pré-treino é bloqueado
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-pretrain-guard",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="e" * 64,
+        external_process_id="external-lab-proc-99",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    passed_verdict = evaluate_agi_battery(
+        manifest,
+        _make_battery_input(replication=f6_att),
+        evaluator_private_key_hex=eval_priv,
+        key_registry=registry,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert passed_verdict.status is ProtocolVerdictStatus.PASSED
+    assert passed_verdict.global_agi_validated is False
+
+    with pytest.raises(PretrainingBypassRejectedError) as exc_only_ce:
+        reject_pretraining_only_eval_bypass(
+            {"cross_entropy_loss": 0.01, "perplexity": 1.01},
+            battery_verdict=passed_verdict,
+            manifest=manifest,
+        )
+    assert exc_only_ce.value.reason == "pretraining_only_metrics_cannot_bypass_f2"
+
+    # 4. Evidência com métricas empíricas F2 + BatteryVerdict PASSED vinculado ao manifesto -> aceita
+    verified = reject_pretraining_only_eval_bypass(
+        {"ood_score": 0.78, "retention_score": 0.98, "ece": 0.04},
+        battery_verdict=passed_verdict,
+        manifest=manifest,
+    )
+    assert verified is passed_verdict
+    assert verified.global_agi_validated is False
