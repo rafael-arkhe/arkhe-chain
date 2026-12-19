@@ -15,8 +15,11 @@ pub use evidential::{
 };
 
 pub use ipc::{
-    build_health_registry, send_ipc_command, serve_unix_socket, serve_unix_socket_with_shutdown,
-    AttestationIpcCommand, AttestationIpcResponse, DEFAULT_SHUTDOWN_TIMEOUT,
+    build_health_registry, send_ipc_command, serve_unix_socket,
+    serve_unix_socket_with_persistence_and_shutdown, serve_unix_socket_with_shutdown,
+    AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationPersistence,
+    AttestationPersistenceError, DurablePersistenceProof, LedgerMmrPersistence,
+    DEFAULT_SHUTDOWN_TIMEOUT,
 };
 pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
 pub use verifier::{
