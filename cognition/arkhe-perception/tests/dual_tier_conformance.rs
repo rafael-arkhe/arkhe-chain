@@ -469,6 +469,7 @@ finally:
         max_disparity_px: 64,
         gpu_device_id: 0,
         ipc_timeout_ms: 200,
+        ..TensorRtYoloV8Config::default()
     };
     let pipeline =
         VisionPipeline::tensorrt_yolov8_gpu_stereo(cfg).expect("inicializar backend TensorRT");
