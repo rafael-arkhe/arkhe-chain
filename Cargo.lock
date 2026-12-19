@@ -1478,6 +1478,7 @@ dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
  "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "arkhe-verify-core",
  "hex",
  "serde",
  "serde_json",

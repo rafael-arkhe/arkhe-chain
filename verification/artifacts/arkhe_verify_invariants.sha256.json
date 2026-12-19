@@ -6,7 +6,7 @@
   "target": "wasm32-unknown-unknown",
   "profile": "release",
   "features": [],
-  "sha256": "4230974aad5a3060ca677a560381509a3e4cef7a6329913b98fad7aee4bcf553",
+  "sha256": "ba3d69abe07e6384630395a0bd85b853058671bc821d96f4f51ccb0df9ab663d",
   "exports": [
     "arkhe_agi_abi_version",
     "arkhe_agi_fixed_point_scale",
@@ -23,6 +23,7 @@
     "arkhe_agi_validate_coupled_alignment_step",
     "arkhe_agi_validate_meta_regret_step",
     "arkhe_agi_validate_causal_trajectory_step",
+    "arkhe_agi_validate_acal_tau",
     "arkhe_kill_switch_decide_reserve",
     "arkhe_kill_switch_allows_actuation"
   ],

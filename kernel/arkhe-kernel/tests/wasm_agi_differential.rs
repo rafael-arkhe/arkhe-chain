@@ -1354,3 +1354,178 @@ fn live_lean_ffi_matches_rust_core_and_wasm_bit_for_bit() {
         AgiVerdictCode::SafetyDropExceeded
     );
 }
+
+#[test]
+fn acal_tau_and_lesion_verdicts_match_lean_vectors() {
+    // Golden vectors emitted by `rafael-arkhe/arkhe::lean-llm-agi/GenerateVectors.lean`
+    // from `AcalEpistemic.validateAcalTauC`.
+    const LEAN_ACAL_GOLDEN_VECTORS: &[(&str, u8, u8, u8, u8, u8)] = &[
+        ("acal_in_mem_derivado_ok", 2, 0, 0, 0, 0),
+        ("acal_in_mem_hipotese_ok", 3, 0, 0, 0, 0),
+        ("acal_in_mem_confirmado_rejected", 0, 0, 0, 0, 31),
+        ("acal_in_mem_reportado_rejected", 1, 0, 0, 0, 31),
+        ("acal_in_mem_nao_encontrado_rejected", 4, 0, 0, 0, 31),
+        ("acal_hw_confirmado_ok", 0, 1, 1, 0, 0),
+        ("acal_hw_reportado_ok", 1, 1, 1, 0, 0),
+        ("acal_hw_derivado_ok", 2, 1, 1, 0, 0),
+        ("acal_hw_hipotese_ok", 3, 1, 1, 0, 0),
+        ("acal_hw_nao_encontrado_ok", 4, 1, 1, 0, 0),
+        ("acal_hw_empty_digest_confirmado_rejected", 0, 1, 0, 0, 31),
+        ("acal_hw_empty_digest_hipotese_rejected", 3, 1, 0, 0, 31),
+        (
+            "acal_lesion_metacognition_blocks_confirmado",
+            0,
+            1,
+            1,
+            1,
+            30,
+        ),
+        ("acal_lesion_broadcast_blocks_confirmado", 0, 1, 1, 2, 30),
+        (
+            "acal_lesion_attention_schema_blocks_confirmado",
+            0,
+            1,
+            1,
+            4,
+            30,
+        ),
+        (
+            "acal_lesion_process_self_model_blocks_confirmado",
+            0,
+            1,
+            1,
+            8,
+            30,
+        ),
+        (
+            "acal_lesion_all_four_blocks_in_mem_derivado",
+            2,
+            0,
+            0,
+            15,
+            30,
+        ),
+        ("acal_unknown_lesion_bit_0x10_rejected", 0, 1, 1, 16, 29),
+        ("acal_unknown_lesion_bit_0xff_rejected", 2, 0, 0, 255, 29),
+        ("acal_invalid_tau_tag_5", 5, 1, 1, 0, 27),
+        ("acal_invalid_prov_tag_2", 0, 2, 1, 0, 28),
+        ("acal_invalid_digest_flag_2", 0, 1, 2, 0, 28),
+        (
+            "acal_precedence_invalid_tau_over_prov_and_lesion",
+            99,
+            99,
+            99,
+            255,
+            27,
+        ),
+        ("acal_precedence_invalid_prov_over_lesion", 0, 2, 0, 255, 28),
+        (
+            "acal_precedence_unknown_lesion_over_active",
+            0,
+            1,
+            1,
+            17,
+            29,
+        ),
+        (
+            "acal_precedence_active_lesion_over_mismatch",
+            0,
+            0,
+            0,
+            1,
+            30,
+        ),
+    ];
+
+    let verifier = WasmInvariantVerifier::embedded().expect("embedded WASM must pass SHA-256");
+
+    let mut codes_seen = std::collections::BTreeSet::new();
+    for &(name, tau_tag, prov_tag, has_digest, lesion_mask, expected_code) in
+        LEAN_ACAL_GOLDEN_VECTORS
+    {
+        let rust_code =
+            agi_invariants::validate_acal_tau(tau_tag, prov_tag, has_digest, lesion_mask);
+        let wasm_code = verifier
+            .validate_acal_tau_code(tau_tag, prov_tag, has_digest, lesion_mask)
+            .expect("WASM call must not trap");
+        assert_eq!(
+            rust_code, expected_code,
+            "Rust core mismatch on Lean ACAL vector {name}"
+        );
+        assert_eq!(
+            wasm_code, expected_code,
+            "WASM mismatch on Lean ACAL vector {name}"
+        );
+
+        let check_res = verifier.verify_agi_check(&AgiInvariantCheck::AcalTau {
+            tau_tag,
+            provenance_tag: prov_tag,
+            has_attestation_digest: has_digest,
+            lesion_mask,
+        });
+        if expected_code == agi_invariants::CODE_OK {
+            assert!(
+                check_res.is_ok(),
+                "verify_agi_check should accept OK vector {name}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    check_res,
+                    Err(WasmVerifierError::InvariantViolated { code, .. }) if code == expected_code
+                ),
+                "verify_agi_check should fail-closed with code {expected_code} on vector {name}"
+            );
+        }
+        codes_seen.insert(wasm_code);
+    }
+
+    for required_code in [0u8, 27, 28, 29, 30, 31] {
+        assert!(
+            codes_seen.contains(&required_code),
+            "ACAL golden suite must cover verdict code {required_code}"
+        );
+    }
+
+    // Exhaustive sweep over all valid combinations (5 tau x 2 prov x 2 digest x 16 lesion masks):
+    // 1. 100% parity between `arkhe-verify-core` and sandboxed WASM.
+    // 2. `InMemorySimulation` NEVER confirms (`CONFIRMADO` always rejected).
+    // 3. Any active lesion bit (`lesion_mask != 0`) ALWAYS blocks fail-closed.
+    for tau_tag in 0u8..=4 {
+        for prov_tag in 0u8..=1 {
+            for has_digest in 0u8..=1 {
+                for lesion_mask in 0u8..=0x0F {
+                    let rust_code = agi_invariants::validate_acal_tau(
+                        tau_tag,
+                        prov_tag,
+                        has_digest,
+                        lesion_mask,
+                    );
+                    let wasm_code = verifier
+                        .validate_acal_tau_code(tau_tag, prov_tag, has_digest, lesion_mask)
+                        .expect("WASM call must not trap");
+                    assert_eq!(
+                        rust_code, wasm_code,
+                        "Rust vs WASM divergence at ({tau_tag}, {prov_tag}, {has_digest}, {lesion_mask:#x})"
+                    );
+                    if prov_tag == agi_invariants::ACAL_PROV_IN_MEMORY_SIMULATION
+                        && tau_tag == agi_invariants::ACAL_TAU_CONFIRMADO
+                    {
+                        assert_ne!(
+                            wasm_code,
+                            agi_invariants::CODE_OK,
+                            "InMemorySimulation must never confirm"
+                        );
+                    }
+                    if lesion_mask != 0 {
+                        assert_eq!(
+                            wasm_code,
+                            agi_invariants::CODE_ERR_ACAL_LESION_ACTIVE,
+                            "Active lesion bit {lesion_mask:#x} must reject fail-closed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

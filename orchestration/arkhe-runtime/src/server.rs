@@ -2,6 +2,8 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
+#[cfg(feature = "cognition-full")]
+use crate::acal_monitor::AcalMonitor;
 use crate::{
     acal_monitor::{
         record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
@@ -525,6 +527,7 @@ impl LiveState {
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_state| {
             let store = Arc::clone(&self.store);
+            let acal_monitor: Arc<dyn AcalMonitor> = self.acal_monitor.clone();
             let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
                 DeterministicCognitiveOrchestrator::with_authorizer(
                     WeakLiveStateGate(weak_state.clone()),
@@ -532,7 +535,7 @@ impl LiveState {
                 )
                 .with_calibration_provider(calibration.clone())
                 .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone())
-                .with_acal_monitor(self.acal_monitor.clone()),
+                .with_acal_monitor(acal_monitor),
             );
             Self {
                 calibration: Some(calibration),
