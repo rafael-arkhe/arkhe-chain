@@ -12,6 +12,7 @@
 //!   daemon under a separate OS UID.
 
 use crate::http_error::{resolve_locale, HttpApiError};
+use crate::readiness_barrier::is_pending_reconciliation_state;
 use arkhe_core::{
     canonical::encode_value,
     evidence::EvidenceReader,
@@ -232,6 +233,15 @@ pub trait BrokerDispatchEnqueue: Send + Sync {
         requested_by: &str,
         operation_id: Digest32,
     ) -> Result<Option<DispatchStatusView>, String>;
+
+    /// Conta entradas pendentes que exigem reconciliação pós-crash
+    /// (`UNCERTAIN`, `RECONCILIATION_REQUIRED` ou `DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED`).
+    ///
+    /// A implementação padrão falha de modo fechado (`Err`) para impedir que filas
+    /// não instrumentadas liberem `/readyz` sem verificar pendências.
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        Err("barreira de reconciliação pós-crash não implementada pela fila de despacho".into())
+    }
 }
 
 /// PostgreSQL implementation writing into `broker_admissions` and `broker_dispatches`
@@ -526,6 +536,41 @@ impl BrokerDispatchEnqueue for PgBrokerDispatchEnqueue {
             }
         }))
     }
+
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("dispatch begin failed: {e}"))?;
+        sqlx::query("SET LOCAL ROLE arkhe_broker_enqueue")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("dispatch role switch failed: {e}"))?;
+        arkhe_sql::tenant::set_tenant(&mut tx, &self.tenant_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM broker_daemon_dispatches
+             WHERE tenant_id = $1
+               AND state IN (
+                   'UNCERTAIN',
+                   'RECONCILIATION_REQUIRED',
+                   'DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED'
+               )",
+        )
+        .bind(&self.tenant_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("reconciliation barrier query failed: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("dispatch commit failed: {e}"))?;
+        usize::try_from(count).map_err(|_| {
+            format!("contagem negativa inválida de pendências de reconciliação: {count}")
+        })
+    }
 }
 
 /// In-memory dispatch queue used for unit/HTTP tests without requiring a live
@@ -656,6 +701,20 @@ impl BrokerDispatchEnqueue for InMemoryBrokerDispatchEnqueue {
             .statuses
             .get(&(requested_by.to_owned(), operation_id))
             .cloned())
+    }
+
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        let guard = self.inner.lock().unwrap();
+        let count = guard
+            .statuses
+            .values()
+            .filter(|view| {
+                is_pending_reconciliation_state(&view.state)
+                    || (view.reconciliation_escalated
+                        && !matches!(view.state.trim(), "COMPLETED" | "COMPENSATED" | "Commit"))
+            })
+            .count();
+        Ok(count)
     }
 }
 
