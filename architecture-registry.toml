@@ -292,6 +292,11 @@ reason = "Workspace Cargo isolado para provers RISC Zero (arkhe-spdx-prover e ar
 ci_workflow = ".github/workflows/p2p-zk-contracts.yml"
 license_boundary = "LGPL-3.0-only"
 
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "rattle-agi-m1a"
+reason = "Workspace Cargo isolado da homologação Rattle-AGI M1-A (DAG fechado de 9 crates, ARC-02)"
+ci_workflow = ".github/workflows/rattle-agi-m1a.yml"
+
 [workspaces."rafael-arkhe/arkhe"]
 root = "."
 ci_workflows = [
@@ -721,6 +726,16 @@ ci_workflows = [
     ".github/workflows/p2p-zk-contracts.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/security.yml",
+]
+
+[tcb_graph.workspaces.arkhe-chain-rattle-agi-m1a]
+repo = "rafael-arkhe/arkhe-chain"
+manifest_path = "rattle-agi-m1a/Cargo.toml"
+role = "isolated-homologation-workspace"
+license_boundary = "Apache-2.0 OR MIT"
+isolated = true
+ci_workflows = [
+    ".github/workflows/rattle-agi-m1a.yml",
 ]
 
 [tcb_graph.workspaces.arkhe-root]
