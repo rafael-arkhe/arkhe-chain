@@ -20,7 +20,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     RoleSeparationRoster,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
-from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.experiment_contract import CognitivePreregContract, ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceEvidenceBundle,
@@ -113,6 +113,7 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        prereg_contract: CognitivePreregContract | None = None,
     ) -> CandidateCycleResult:
         """Executa o ciclo F3 de candidatos cognitivos sobre F1/F2 em modo fail-closed."""
         if manifest is None or not isinstance(manifest, ExperimentManifest):
@@ -127,6 +128,7 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            prereg_contract=prereg_contract,
         )
         return pipeline.run_bounded_cycle(
             candidate_provider=candidate_provider,
