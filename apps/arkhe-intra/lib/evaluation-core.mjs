@@ -6,8 +6,36 @@ export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
 export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
 export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
+export const independentAssuranceVersion = 'arkhe.f6.independent-assurance.v1';
 export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const ASSURANCE_GATE_STATUS = Object.freeze({
+  VERIFIED_IN_PROTOCOL_SCOPE: 'VERIFIED_IN_PROTOCOL_SCOPE',
+  NOT_DEMONSTRATED: 'NOT_DEMONSTRATED',
+  INCONCLUSIVE: 'INCONCLUSIVE',
+  FAILED: 'FAILED',
+});
+export const DIVERGENCE_SEVERITY = Object.freeze({
+  MINOR: 'MINOR',
+  MAJOR: 'MAJOR',
+  CRITICAL: 'CRITICAL',
+});
+export const REPLICATION_MODES = Object.freeze({
+  BLIND: 'blind',
+  OPEN_REPLAY: 'open_replay',
+});
+export const f6AssurancePolicy = Object.freeze({
+  minIndependentEvaluators: 2,
+  minBlindReplications: 1,
+  requireBlindMode: true,
+  requireIsolatedExternalTcb: true,
+  forbidCircularSelfApproval: true,
+  forbidForecastAsEvidence: true,
+  requireZeroPendingReconciliation: true,
+  requireStableRegime: true,
+  maxMetricDivergence: 0.02,
+  allowGlobalAgiDeclarationWithoutExternalDemo: false,
+});
 export const EFFECT_LEDGER_STATES = Object.freeze({
   PREPARE: 'Prepare',
   EXECUTE: 'Execute',
