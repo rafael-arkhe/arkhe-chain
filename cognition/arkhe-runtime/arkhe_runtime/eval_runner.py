@@ -9,7 +9,6 @@ do avaliador.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -34,9 +33,9 @@ from arkhe_runtime.eval_receipt import (
     EvaluationReceiptError,
     GuardrailPolicyDeltaSummary,
     StepMetricsSummary,
-    canonical_json_bytes,
     quantize_e6,
     quantize_signed_e6,
+    sha256_canonical,
     sign_evaluation_receipt,
 )
 from arkhe_runtime.gate import (
@@ -138,7 +137,7 @@ def _load_heldout_suite(
             "Suíte held-out deve conter lista não vazia 'probes'.",
             reason="empty_heldout_suite",
         )
-    digest = hashlib.sha256(canonical_json_bytes(raw)).hexdigest()
+    digest = sha256_canonical(raw)
     return probes, digest
 
 
