@@ -295,7 +295,43 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
     (i, w, p, s)
 }
 
-fn zk_license_receipt_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+#[derive(serde::Deserialize)]
+struct GoldenZkSpdxReceiptFixture {
+    guest_image_id: [u8; 32],
+    public_inputs: ZkSpdxPublicInputs,
+    journal_digest: Digest32,
+    journal_bytes_b64: String,
+    seal_bytes_b64: String,
+}
+
+/// Carrega o recibo ZK-SPDX determinístico (golden fixture) gerado pelo workspace `prover/`.
+fn load_golden_zk_spdx_receipt() -> ZkSpdxReceipt {
+    use base64::Engine as _;
+
+    let raw: GoldenZkSpdxReceiptFixture =
+        serde_json::from_str(include_str!("fixtures/spdx_zk_receipt_golden.json"))
+            .expect("golden fixture ZK-SPDX deve ser JSON válido");
+    let journal_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.journal_bytes_b64)
+        .expect("journal_bytes_b64 do golden fixture ZK-SPDX deve ser base64 válido");
+    let seal_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.seal_bytes_b64)
+        .expect("seal_bytes_b64 do golden fixture ZK-SPDX deve ser base64 válido");
+
+    ZkSpdxReceipt {
+        guest_image_id: raw.guest_image_id,
+        public_inputs: raw.public_inputs,
+        journal_digest: raw.journal_digest,
+        journal_bytes,
+        seal_bytes,
+    }
+}
+
+fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    assert_eq!(
+        expr, "MIT AND BSD-2-Clause",
+        "o golden fixture ZK-SPDX corresponde à expressão determinística \"MIT AND BSD-2-Clause\""
+    );
     let artifact = b"confidential enterprise artifact".to_vec();
     let checksum: String = sha256(&artifact)
         .iter()
@@ -328,27 +364,16 @@ fn zk_license_receipt_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord,
         tee_config: None,
         sigstore_oidc_policy: None,
     };
+    // Valida o recibo STARK determinístico contra arkhe-verify-core sem invocar arkhe-spdx-prover.
+    let receipt = load_golden_zk_spdx_receipt();
+    spdx_zk::verify_spdx_zk_receipt(&receipt, &spec)
+        .expect("recibo ZK-SPDX determinístico deve validar em arkhe-verify-core");
     let output = license_pco::propose_output(&input);
-    let public_inputs = ZkSpdxPublicInputs {
-        checker: spdx_zk::CHECKER_ZK.into(),
-        guest_image_id: image_id,
-        policy_digest: spec.digest(),
-        policy_registry_digest: registry.digest(),
-        governance_public_key: gov_key.verifying_key().to_bytes(),
-        sbom_issuer_public_key: issuer_key.verifying_key().to_bytes(),
-        sbom_digest: output.sbom_digest,
-        artifact_digest: output.artifact_digest,
-        compatible: true,
-    };
-    // Recibo sintético sem prova STARK gerada pelo prover (a geração de provas
-    // RISC Zero fica isolada no workspace `prover/`).
-    let receipt = ZkSpdxReceipt {
-        guest_image_id: image_id,
-        journal_digest: public_inputs.digest(),
-        public_inputs,
-        journal_bytes: vec![0x01, 0x02, 0x03, 0x04],
-        seal_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-    };
+    assert_eq!(receipt.public_inputs.sbom_digest, output.sbom_digest);
+    assert_eq!(
+        receipt.public_inputs.artifact_digest,
+        output.artifact_digest
+    );
     let (i, w) = base(
         receipt.journal_digest,
         output.digest(),
@@ -433,17 +458,15 @@ async fn zk_requirement_and_governance_denial_cannot_be_bypassed() {
 }
 
 #[tokio::test]
-async fn containment_gate_enforces_zk_spdx_receipt_fail_closed_without_prover() {
-    let (i, w, p, s) = zk_license_receipt_fixture("MIT AND BSD-2-Clause");
+async fn containment_gate_accepts_valid_zk_spdx_proof_and_rejects_tampering_or_unpinned_image() {
+    let (i, w, p, s) = zk_license_fixture("MIT AND BSD-2-Clause");
     // O payload empacotado não expõe bytes brutos de SBOM nem do artefato.
     let Some(ProofCarryingOutput::License(lp)) = &s.proof else {
         unreachable!()
     };
     assert!(lp.input.is_none());
     assert!(lp.zk_receipt.is_some());
-
-    // Selo STARK sintético/inválido é rejeitado em modo fail-closed.
-    assert!(!allowed(&i, &w, &p, &s).await);
+    assert!(allowed(&i, &w, &p, &s).await);
 
     // Entradas públicas adulteradas são rejeitadas.
     let mut tampered_s = s.clone();
@@ -465,6 +488,14 @@ async fn containment_gate_enforces_zk_spdx_receipt_fail_closed_without_prover() 
     };
     spec.zk_config.as_mut().unwrap().pinned_image_id[0] ^= 1;
     assert!(!allowed(&i, &w, &unpinned_p, &s).await);
+
+    // Selo STARK adulterado é rejeitado em modo fail-closed.
+    let mut bad_seal_s = s.clone();
+    let Some(ProofCarryingOutput::License(lp)) = &mut bad_seal_s.proof else {
+        unreachable!()
+    };
+    lp.zk_receipt.as_mut().unwrap().seal_bytes[0] ^= 0xFF;
+    assert!(!allowed(&i, &w, &p, &bad_seal_s).await);
 
     // Anexar entrada bruta em modo ZK é rejeitado.
     let mut leaky_s = s.clone();
