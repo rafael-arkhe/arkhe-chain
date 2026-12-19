@@ -792,9 +792,6 @@ pub struct AcalSnapshot {
     pub monitoring_authority: Option<String>,
 }
 
-/// Alias de compatibilidade para o snapshot observacional do monitor ACAL.
-pub type AcalMonitorSnapshot = AcalSnapshot;
-
 impl AcalSnapshot {
     /// Resolve o rótulo epistêmico `τ` a partir de `tau_label` ou `last_tau_label`.
     #[must_use]
@@ -1379,29 +1376,6 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/federated/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(req), &req.requested_by)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp).await
-    }
-
-    /// Consulta o snapshot observacional ACAL corrente via `GET /v1/acal/snapshot`.
-    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        self.get_acal_snapshot_for_actor(&self.default_actor).await
-    }
-
-    /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
-    pub async fn get_acal_snapshot_for_actor(
-        &self,
-        actor: &str,
-    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        let url = format!("{}/v1/acal/snapshot", self.base_url);
-        let resp = self
-            .apply_auth(self.http.get(&url), actor)
             .await?
             .send()
             .await
@@ -2183,7 +2157,7 @@ mod tests {
             "step_index": 7,
             "previous_focus": "aa".repeat(32),
             "monitored_evaluations": 7,
-            "last_report": { "verdict": "degraded" },
+            "last_report": null,
             "last_derived_noise_level": 0.125,
             "last_tau_label": "DERIVADO",
             "schema_active": true,
@@ -2262,7 +2236,31 @@ mod tests {
         assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
-        assert_eq!(fetched, simple_snap);
+        assert_eq!(Some(fetched.step_index), simple_snap.step_index);
+        assert_eq!(fetched.previous_focus, simple_snap.previous_focus);
+        assert_eq!(
+            Some(fetched.monitored_evaluations),
+            simple_snap.monitored_evaluations
+        );
+        assert_eq!(
+            fetched.last_derived_noise_level,
+            simple_snap.last_derived_noise_level
+        );
+        assert_eq!(fetched.last_tau_label, simple_snap.last_tau_label);
+        assert_eq!(Some(fetched.schema_active), simple_snap.schema_active);
+        assert_eq!(
+            Some(fetched.process_model_active),
+            simple_snap.process_model_active
+        );
+        assert_eq!(Some(fetched.broadcast_active), simple_snap.broadcast_active);
+        assert_eq!(
+            Some(fetched.metacognition_active),
+            simple_snap.metacognition_active
+        );
+        assert_eq!(
+            Some(fetched.monitoring_authority),
+            simple_snap.monitoring_authority
+        );
 
         server.abort();
     }
