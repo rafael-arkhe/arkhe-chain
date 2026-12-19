@@ -1,0 +1,10 @@
+[package]
+name = "m1a-projection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Projeção pura determinística de BeliefState com zero I/O (ARC-03, Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }

@@ -135,6 +135,7 @@ groups:
         annotations:
           summary: "High availability SLO burn rate (14.4x) on {{ $labels.service_name }}"
           description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows. Inspect histogram trace exemplars on http_server_request_duration_seconds_bucket."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheserviceavailabilityfastburn"
 
       # 99.9% availability SLO: 6x burn rate (5% budget in 6h)
       - alert: ArkheServiceAvailabilityMediumBurn
@@ -151,6 +152,7 @@ groups:
         annotations:
           summary: "Sustained availability SLO burn rate (6x) on {{ $labels.service_name }}"
           description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >6x across 30m and 6h windows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheserviceavailabilitymediumburn"
 
       # 99.9% availability SLO: 3x burn rate (10% budget in 24h)
       - alert: ArkheServiceAvailabilitySlowBurn
@@ -167,6 +169,7 @@ groups:
         annotations:
           summary: "Slow availability SLO burn rate (3x) on {{ $labels.service_name }}"
           description: "Service {{ $labels.service_name }} is burning 99.9% availability error budget at >3x across 2h and 1d windows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheserviceavailabilityslowburn"
 
       # 99% p99 <= 250ms latency SLO (budget = 0.01): 14.4x burn rate
       - alert: ArkheServiceLatencyFastBurn
@@ -183,6 +186,7 @@ groups:
         annotations:
           summary: "High p99 latency SLO burn rate (14.4x) on {{ $labels.service_name }}"
           description: "Service {{ $labels.service_name }} exceeds 250ms latency budget at >14.4x across 5m and 1h windows. Follow OpenMetrics exemplars to slow OTLP traces."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheservicelatencyfastburn"
 
       # 99% p99 <= 250ms latency SLO: 6x burn rate
       - alert: ArkheServiceLatencyMediumBurn
@@ -199,6 +203,7 @@ groups:
         annotations:
           summary: "Sustained p99 latency SLO burn rate (6x) on {{ $labels.service_name }}"
           description: "Service {{ $labels.service_name }} exceeds 250ms latency budget at >6x across 30m and 6h windows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheservicelatencymediumburn"
 
       # TCP / mTLS / Unix-socket RPC 99.9% availability SLO: 14.4x burn rate
       - alert: ArkheTcpRpcAvailabilityFastBurn
@@ -215,6 +220,7 @@ groups:
         annotations:
           summary: "High TCP/RPC availability SLO burn rate (14.4x) on {{ $labels.service_name }}"
           description: "RPC service {{ $labels.service_name }} is burning 99.9% availability error budget at >14.4x across 5m and 1h windows."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkhetcprpcavailabilityfastburn"
 
   - name: arkhe_acal_slo_rules
     interval: 30s
@@ -239,6 +245,7 @@ groups:
         annotations:
           summary: "ACAL ablation module {{ $labels.module }} inactive on {{ $labels.service }}"
           description: "ACAL module {{ $labels.module }} on service {{ $labels.service }} reported arkhe_acal_ablation_module_active == 0 for >1m in production."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheacalablationmoduleinactive"
 
       # Production alert: spike of fail-closed ACAL_SCHEMA_INVALID rejections
       - alert: ArkheAcalSchemaRejectionSpike
@@ -251,6 +258,7 @@ groups:
         annotations:
           summary: "Spike in ACAL_SCHEMA_INVALID rejections on {{ $labels.service }}"
           description: "Service {{ $labels.service }} rejected >=5 ACAL payloads (ACAL_SCHEMA_INVALID) in the last 5m. Inspect arkhe_acal_schema_rejections_total by reason."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheacalschemarejectionspike"
 
       # Production alert: sustained ACAL calibration error degradation
       - alert: ArkheAcalCalibrationErrorHigh
@@ -263,6 +271,7 @@ groups:
         annotations:
           summary: "Elevated ACAL calibration error on {{ $labels.service }}"
           description: "Service {{ $labels.service }} sustained arkhe_acal_calibration_error > 0.25 for >5m."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheacalcalibrationerrorhigh"
 
       # Production alert: sustained ACAL metacognitive noise degradation
       - alert: ArkheAcalMetacognitiveNoiseHigh
@@ -275,4 +284,5 @@ groups:
         annotations:
           summary: "Elevated ACAL metacognitive noise on {{ $labels.service }}"
           description: "Service {{ $labels.service }} sustained arkhe_acal_metacognitive_noise > 0.70 for >5m."
+          runbook_url: "ops/runbooks/slo-alerts.md#arkheacalmetacognitivenoisehigh"
 
