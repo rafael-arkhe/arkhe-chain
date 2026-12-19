@@ -1,0 +1,10 @@
+[package]
+name = "m0-root-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface da política raiz imutável M0 e verificação de origem (Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }
