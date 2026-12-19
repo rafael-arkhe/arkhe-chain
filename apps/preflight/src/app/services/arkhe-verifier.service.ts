@@ -42,6 +42,7 @@ import {
   isHex64,
   leafToMountain,
   pairIdCanonical,
+  parseAndValidateLedgerJson,
   parseJsonRejectingDuplicates,
   runGoldenVectors,
   runPreflightVerificationCore
@@ -211,6 +212,10 @@ export class ArkheVerifierService {
 
   parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown; error: string | null} {
     return parseJsonRejectingDuplicates(rawJson);
+  }
+
+  parseAndValidateLedgerJson(rawJson: string): ArkheLedger {
+    return parseAndValidateLedgerJson(rawJson);
   }
 
   runGoldenVectors(): GoldenVectorResult[] {
