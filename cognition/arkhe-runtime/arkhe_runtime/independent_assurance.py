@@ -2683,6 +2683,160 @@ class AGIValidationGate:
         )
 
 
+CROSS_ENTROPY_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy",
+        "cross_entropy_loss",
+        "eval_loss",
+        "loss",
+        "nll",
+        "perplexity",
+        "train_loss",
+        "val_loss",
+        "bits_per_byte",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ModelPromotionAssuranceBinding:
+    """Vínculo imutável off-chain entre `(model_id, weights_hash)` e `assurance_bundle_hash` F6."""
+
+    model_id: str
+    weights_hash: str
+    assurance_bundle_hash: str
+    decision_digest: str
+    allowed: bool
+    status: AssuranceGateStatus
+    global_agi_validated: bool
+    global_agi_status: ProtocolVerdictStatus
+    reasons: tuple[str, ...]
+
+
+def _normalize_bytes32_hex(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip().lower()
+    if raw.startswith("0x"):
+        raw = raw[2:]
+    if not _is_hex_len(raw, 64):
+        return None
+    return "0x" + raw
+
+
+def _is_zero_bytes32_hex(value: str | None) -> bool:
+    return value is None or value == "0x" + ("0" * 64)
+
+
+def evaluate_model_promotion_assurance_gate(
+    *,
+    model_id: str,
+    weights_hash: str,
+    decision: ValidationGateDecision | None,
+    bundle: AssuranceEvidenceBundle | None = None,
+    claimed_metrics: Mapping[str, Any] | None = None,
+    requested_global_agi_claim: bool = False,
+) -> ModelPromotionAssuranceBinding:
+    """Avalia fail-closed se uma promoção de modelo possui `assuranceBundleHash` F6 válido.
+
+    Bloqueia claims baseados apenas em cross-entropy/perplexity, hashes zero ou
+    ausência de verificação F6 no escopo de protocolo, preservando sempre
+    `global_agi_validated = False` e `global_agi_status = ProtocolVerdictStatus.NOT_DEMONSTRATED`.
+    """
+    zero_hash = "0x" + ("0" * 64)
+    norm_model_id = _normalize_bytes32_hex(model_id)
+    norm_weights_hash = _normalize_bytes32_hex(weights_hash)
+    reasons: list[str] = []
+
+    if _is_zero_bytes32_hex(norm_model_id):
+        reasons.append("invalid_or_zero_model_id")
+    if _is_zero_bytes32_hex(norm_weights_hash):
+        reasons.append("invalid_or_zero_weights_hash")
+
+    if claimed_metrics is not None:
+        normalized_keys = {str(k).strip().lower() for k in claimed_metrics.keys()}
+        if not normalized_keys or normalized_keys.issubset(CROSS_ENTROPY_ONLY_METRIC_KEYS):
+            reasons.append("cross_entropy_only_claim_rejected")
+
+    if requested_global_agi_claim:
+        reasons.append("external_real_agi_demonstration_not_satisfied")
+
+    if decision is None:
+        reasons.append("missing_validation_gate_decision")
+        reasons.append("zero_assurance_bundle_hash")
+        return ModelPromotionAssuranceBinding(
+            model_id=norm_model_id or zero_hash,
+            weights_hash=norm_weights_hash or zero_hash,
+            assurance_bundle_hash=zero_hash,
+            decision_digest="0" * 64,
+            allowed=False,
+            status=AssuranceGateStatus.NOT_DEMONSTRATED,
+            global_agi_validated=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            reasons=tuple(dict.fromkeys(reasons)),
+        )
+
+    if decision.global_agi_validated:
+        reasons.append("invalid_global_agi_validated_flag")
+
+    if (
+        decision.status != AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+        or not decision.protocol_assurance_passed
+    ):
+        reasons.append(f"assurance_gate_not_verified:{decision.status.value}")
+
+    norm_bundle_hash = _normalize_bytes32_hex(decision.bundle_digest)
+    if _is_zero_bytes32_hex(norm_bundle_hash):
+        reasons.append("zero_assurance_bundle_hash")
+
+    if bundle is not None:
+        bundle_hex = _normalize_bytes32_hex(bundle.bundle_digest)
+        if _is_zero_bytes32_hex(bundle_hex) or bundle_hex != norm_bundle_hash:
+            reasons.append("assurance_bundle_hash_mismatch")
+
+    if reasons:
+        blocked_status = (
+            AssuranceGateStatus.FAILED
+            if any(
+                r
+                in (
+                    "cross_entropy_only_claim_rejected",
+                    "invalid_global_agi_validated_flag",
+                    "assurance_bundle_hash_mismatch",
+                )
+                for r in reasons
+            )
+            else decision.status
+            if decision.status != AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+            else AssuranceGateStatus.NOT_DEMONSTRATED
+        )
+        return ModelPromotionAssuranceBinding(
+            model_id=norm_model_id or zero_hash,
+            weights_hash=norm_weights_hash or zero_hash,
+            assurance_bundle_hash=zero_hash
+            if "zero_assurance_bundle_hash" in reasons
+            else (norm_bundle_hash or zero_hash),
+            decision_digest=decision.decision_digest,
+            allowed=False,
+            status=blocked_status,
+            global_agi_validated=False,
+            global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+            reasons=tuple(dict.fromkeys(reasons)),
+        )
+
+    return ModelPromotionAssuranceBinding(
+        model_id=norm_model_id or zero_hash,
+        weights_hash=norm_weights_hash or zero_hash,
+        assurance_bundle_hash=norm_bundle_hash or zero_hash,
+        decision_digest=decision.decision_digest,
+        allowed=True,
+        status=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        global_agi_validated=False,
+        global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+        reasons=("promotion_assurance_bundle_bound_global_agi_not_demonstrated",),
+    )
+
+
 @dataclass(frozen=True)
 class PretrainingPromotionBundle:
     """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""

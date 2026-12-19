@@ -1196,3 +1196,81 @@ def test_promotion_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_fal
     assert dec_ok.global_agi_validated is False
     assert dec_ok.weights_sha256 == weights_sha256
     assert dec_ok.external_replication_count == 1
+
+
+# (i) Gate de promoção off-chain (`evaluate_model_promotion_assurance_gate`) bloqueia claim só de
+#     cross-entropy e mantém global_agi_validated=False
+def test_model_promotion_assurance_gate_blocks_cross_entropy_only_claim_and_keeps_global_agi_false():
+    from arkhe_runtime.independent_assurance import evaluate_model_promotion_assurance_gate
+
+    fx = _make_full_f1_to_f5_fixture()
+    atts, reps = _sign_convergent_external_set(fx)
+    model_id = "0x" + _hex64("1")
+    weights_hash = "0x" + _hex64("2")
+
+    # 1. Claim baseado apenas em cross-entropy / perplexity sem decisão F6 -> bloqueado fail-closed
+    ce_only_no_decision = evaluate_model_promotion_assurance_gate(
+        model_id=model_id,
+        weights_hash=weights_hash,
+        decision=None,
+        claimed_metrics={"cross_entropy_loss": 1.12, "perplexity": 3.06},
+    )
+    assert ce_only_no_decision.allowed is False
+    assert ce_only_no_decision.assurance_bundle_hash == "0x" + ("0" * 64)
+    assert ce_only_no_decision.global_agi_validated is False
+    assert ce_only_no_decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert "cross_entropy_only_claim_rejected" in ce_only_no_decision.reasons
+    assert "zero_assurance_bundle_hash" in ce_only_no_decision.reasons
+
+    # 2. Mesmo com decisão F6 verificada, submeter claim apenas de cross-entropy é rejeitado
+    verified_decision = fx["instrument"].evaluate_independent_assurance(
+        gate_id="gate-f6-promotion-binding",
+        bundle=fx["bundle"],
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        external_attestations=atts,
+        blind_replications=reps,
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert verified_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+
+    ce_only_with_decision = evaluate_model_promotion_assurance_gate(
+        model_id=model_id,
+        weights_hash=weights_hash,
+        decision=verified_decision,
+        bundle=fx["bundle"],
+        claimed_metrics={"cross_entropy": 1.05},
+    )
+    assert ce_only_with_decision.allowed is False
+    assert ce_only_with_decision.status == AssuranceGateStatus.FAILED
+    assert ce_only_with_decision.global_agi_validated is False
+    assert "cross_entropy_only_claim_rejected" in ce_only_with_decision.reasons
+
+    # 3. Decisão F6 verificada no escopo de protocolo libera vínculo de assuranceBundleHash não-zero,
+    #    preservando estritamente global_agi_validated=False e NOT_DEMONSTRATED
+    approved_binding = evaluate_model_promotion_assurance_gate(
+        model_id=model_id,
+        weights_hash=weights_hash,
+        decision=verified_decision,
+        bundle=fx["bundle"],
+        claimed_metrics=dict(fx["bundle"].summary_metrics),
+    )
+    assert approved_binding.allowed is True
+    assert approved_binding.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert approved_binding.assurance_bundle_hash == "0x" + fx["bundle"].bundle_digest
+    assert approved_binding.global_agi_validated is False
+    assert approved_binding.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+    # 4. Tentativa de promover reivindicando AGI global é bloqueada mesmo com bundle válido
+    global_claim_binding = evaluate_model_promotion_assurance_gate(
+        model_id=model_id,
+        weights_hash=weights_hash,
+        decision=verified_decision,
+        bundle=fx["bundle"],
+        claimed_metrics=dict(fx["bundle"].summary_metrics),
+        requested_global_agi_claim=True,
+    )
+    assert global_claim_binding.allowed is False
+    assert global_claim_binding.global_agi_validated is False
+    assert "external_real_agi_demonstration_not_satisfied" in global_claim_binding.reasons

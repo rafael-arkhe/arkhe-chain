@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IModelVersionPromotionTarget} from "../src/IModelVersionPromotionTarget.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -282,5 +283,72 @@ contract ModelRegistryVersionLockTest is Test {
         );
         vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelProofSchemeAlreadyBound.selector, v2Id));
         registry.bindModelProofScheme(v2Id, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+    }
+
+    function test_promote_reverts_when_assurance_bundle_hash_is_zero() public {
+        bytes32 v1Id = registry.registerModelVersion("arkhe-assurance", "1.0.0", address(modelV1));
+        bytes32 weightsHash = keccak256("weights-arkhe-assurance-1.0.0");
+        bytes32 wrongWeightsHash = keccak256("weights-arkhe-assurance-mismatch");
+        bytes32 assuranceBundleHash = keccak256("f6-assurance-bundle-arkhe-1.0.0");
+        bytes32 otherAssuranceHash = keccak256("f6-assurance-bundle-arkhe-overwrite");
+
+        // Vincula o weightsHash canônico antes da promoção.
+        registry.bindModelWeightsHash(v1Id, weightsHash);
+
+        // Governança rejeita bindModelAssuranceBundleHash com hash zero.
+        vm.expectRevert(ModelRegistry.InvalidAssuranceBundleHash.selector);
+        registry.bindModelAssuranceBundleHash(v1Id, weightsHash, bytes32(0));
+
+        // Governança rejeita bindModelAssuranceBundleHash com weightsHash divergente.
+        vm.expectRevert(
+            abi.encodeWithSelector(ModelRegistry.ModelWeightsHashMismatch.selector, v1Id, weightsHash, wrongWeightsHash)
+        );
+        registry.bindModelAssuranceBundleHash(v1Id, wrongWeightsHash, assuranceBundleHash);
+
+        registry.setRequireAssuranceBundleBeforePromote(true);
+        registry.setGateAdapter(address(this));
+
+        // 1. promoteWithAssurance com assuranceBundleHash == bytes32(0) reverte fail-closed.
+        vm.expectRevert(ModelRegistry.InvalidAssuranceBundleHash.selector);
+        registry.promoteWithAssurance("arkhe-assurance", "1.0.0", weightsHash, bytes32(0));
+        assertEq(registry.activeModelId(), bytes32(0));
+        assertFalse(registry.getVersionRecord("arkhe-assurance", "1.0.0").promoted);
+
+        // 2. promote() com requireAssuranceBundleBeforePromote ativo reverte quando hash está ausente (bytes32(0)).
+        vm.expectRevert(ModelRegistry.InvalidAssuranceBundleHash.selector);
+        registry.promote("arkhe-assurance", "1.0.0");
+        assertEq(registry.activeModelId(), bytes32(0));
+
+        // 3. promoteWithAssurance com weightsHash divergente reverte com ModelWeightsHashMismatch.
+        vm.expectRevert(
+            abi.encodeWithSelector(ModelRegistry.ModelWeightsHashMismatch.selector, v1Id, weightsHash, wrongWeightsHash)
+        );
+        registry.promoteWithAssurance("arkhe-assurance", "1.0.0", wrongWeightsHash, assuranceBundleHash);
+
+        // 4. promoteWithAssurance com (modelId, weightsHash, assuranceBundleHash) válidos vincula append-only e promove.
+        vm.expectEmit(true, true, true, true, address(registry));
+        emit IModelVersionPromotionTarget.ModelAssuranceBundleHashBound(v1Id, weightsHash, assuranceBundleHash);
+        registry.promoteWithAssurance("arkhe-assurance", "1.0.0", weightsHash, assuranceBundleHash);
+
+        assertEq(registry.activeModelId(), v1Id);
+        assertEq(registry.modelAssuranceBundleHash(v1Id), assuranceBundleHash);
+        assertEq(registry.assuranceBundleHashFor(v1Id, weightsHash), assuranceBundleHash);
+        assertEq(registry.assuranceBundleHashFor(v1Id, wrongWeightsHash), bytes32(0));
+        assertTrue(registry.getVersionRecord("arkhe-assurance", "1.0.0").promoted);
+
+        // 5. Mapeamento append-only bloqueia sobrescrita de assuranceBundleHash por outro hash.
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelAssuranceBundleHashAlreadyBound.selector, v1Id));
+        registry.bindModelAssuranceBundleHash(v1Id, weightsHash, otherAssuranceHash);
+
+        vm.expectRevert(abi.encodeWithSelector(ModelRegistry.ModelAssuranceBundleHashAlreadyBound.selector, v1Id));
+        registry.promoteWithAssurance("arkhe-assurance", "1.0.0", weightsHash, otherAssuranceHash);
+
+        // 6. Após vinculação via governança, promote() padrão também passa com requireAssuranceBundleBeforePromote ativo.
+        bytes32 v2Id = registry.computeModelId("arkhe-assurance", "2.0.0");
+        registry.registerModel(v2Id, address(modelV2));
+        registry.bindModelWeightsHash(v2Id, wrongWeightsHash);
+        registry.bindModelAssuranceBundleHash(v2Id, wrongWeightsHash, otherAssuranceHash);
+        assertEq(registry.modelAssuranceBundleHash(v2Id), otherAssuranceHash);
+        assertEq(registry.assuranceBundleHashFor(v2Id, wrongWeightsHash), otherAssuranceHash);
     }
 }
