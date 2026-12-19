@@ -331,7 +331,11 @@ def _parse_yaml_stdlib(raw_text: str) -> Any:
                 nxt = _next_meaningful(idx + 1)
                 if nxt < n and _indent_of(lines[nxt]) > map_indent:
                     val, idx = _parse_node(nxt, map_indent + 1)
-                elif nxt < n and _indent_of(lines[nxt]) == map_indent and lines[nxt].lstrip(" ").startswith("-"):
+                elif (
+                    nxt < n
+                    and _indent_of(lines[nxt]) == map_indent
+                    and lines[nxt].lstrip(" ").startswith("-")
+                ):
                     val, idx = _parse_sequence(nxt, map_indent)
                 else:
                     val = None
@@ -354,7 +358,54 @@ def _load_yaml_document(raw_text: str) -> Any:
         return yaml.safe_load(raw_text)
     return _parse_yaml_stdlib(raw_text)
 
+
 PR_TRIGGERS = ("pull_request", "pull_request_target")
+
+CI_WORKFLOW_FILENAME = "ci.yml"
+CI_AGGREGATOR_JOB_ID = "ci-evidence-gate"
+CI_ALLOWED_AGGREGATOR_RESULT = "success"
+CI_FORBIDDEN_AGGREGATOR_RESULTS: tuple[str, ...] = (
+    "skipped",
+    "neutral",
+    "cancelled",
+    "failure",
+)
+# Jobs obrigatórios de evidência em .github/workflows/ci.yml que devem concluir
+# estritamente com result == 'success' no job agregador fail-closed.
+CI_REQUIRED_EVIDENCE_JOBS: tuple[str, ...] = (
+    "workspace-metadata-gate",
+    "cognition-compile-gate",
+    "kernel-and-contracts",
+    "surfaces-and-wasm",
+    "playwright-e2e",
+    "p2p-acquisition",
+    "pix-integration",
+    "persistent-runtime",
+    "cognition-gates",
+    "cognition-evidence",
+    "adversarial-harness",
+    "ai-security",
+    "ptbr-localization",
+    "repo-hygiene",
+    "postgres-wormgraph-runtime",
+    "ask-postgres-kafka",
+    "postgres-migration-matrix",
+    "pre-commit-validate",
+    "workflow-permissions-audit",
+    "pnpm-lockfile-guard",
+)
+# Jobs de atestação OIDC com permissões de escrita excluídos de pull_request.
+CI_EXCLUDED_NON_PR_JOBS: tuple[str, ...] = (
+    "cognition-attestation",
+    "adversarial-attest",
+)
+
+_NEEDS_RESULT_EXPR_RE = re.compile(r"^\$\{\{\s*needs\.([A-Za-z0-9_-]+)\.result\s*\}\}$")
+_PERMISSIVE_SKIP_OR_NEUTRAL_RE = re.compile(
+    r"""(?:\bskipped\b|\bneutral\b)\s*["']?\s*(?:\)|\]|&&|\|\|)"""
+    r"""|(?:==|!=)\s*["'](?:skipped|neutral)["']""",
+    re.IGNORECASE,
+)
 
 _EVENT_EQ_RE = re.compile(
     r"""^(?:
@@ -701,6 +752,244 @@ def audit_workflow_file(path: Path, display_path: str | None = None) -> list[Vio
     return violations
 
 
+def evaluate_ci_aggregator_results(
+    needs_results: dict[str, str],
+    required_jobs: tuple[str, ...] = CI_REQUIRED_EVIDENCE_JOBS,
+) -> tuple[bool, list[str]]:
+    """Avalia de forma fail-closed os resultados de ``needs`` contra o contrato do CI.
+
+    Aceita exclusivamente ``result == 'success'`` para todos os jobs obrigatórios.
+    Qualquer status ``skipped``, ``neutral``, ``cancelled``, ``failure``, vazio ou
+    ausente reprova a agregação.
+    """
+    failures: list[str] = []
+    for job_id in required_jobs:
+        result = needs_results.get(job_id)
+        if result != CI_ALLOWED_AGGREGATOR_RESULT:
+            actual = result if result else "<missing>"
+            failures.append(
+                f"FAIL_CLOSED: required evidence job '{job_id}' returned '{actual}' "
+                f"(expected '{CI_ALLOWED_AGGREGATOR_RESULT}'; "
+                f"forbidden: {', '.join(CI_FORBIDDEN_AGGREGATOR_RESULTS)})"
+            )
+    return (len(failures) == 0), failures
+
+
+def _normalize_needs(needs_value: Any) -> list[str]:
+    if isinstance(needs_value, str):
+        return [needs_value]
+    if isinstance(needs_value, list):
+        return [str(item) for item in needs_value]
+    return []
+
+
+def _extract_needs_env_mapping(step: dict[str, Any], job_env: Any) -> dict[str, str]:
+    """Extrai mapa ``job_id -> env_var`` de expressões ``${{ needs.<job>.result }}``."""
+    combined_env: dict[str, Any] = {}
+    if isinstance(job_env, dict):
+        combined_env.update(job_env)
+    step_env = step.get("env")
+    if isinstance(step_env, dict):
+        combined_env.update(step_env)
+
+    mapped: dict[str, str] = {}
+    for var_name, raw_val in combined_env.items():
+        if not isinstance(raw_val, str):
+            continue
+        match = _NEEDS_RESULT_EXPR_RE.match(raw_val.strip())
+        if match:
+            mapped[match.group(1)] = str(var_name)
+    return mapped
+
+
+def audit_ci_aggregator_fail_closed(path: Path, display_path: str | None = None) -> list[Violation]:
+    """Audita o contrato fail-closed do job agregador em ``.github/workflows/ci.yml``."""
+    label = display_path or str(path)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [Violation(label, CI_AGGREGATOR_JOB_ID, f"Failed to read workflow file: {exc}")]
+
+    yaml_exc_types: tuple[type[BaseException], ...] = (
+        (_StdlibYamlError, yaml.YAMLError) if yaml is not None else (_StdlibYamlError,)
+    )
+    try:
+        data = _load_yaml_document(raw_text)
+    except yaml_exc_types as exc:
+        return [Violation(label, CI_AGGREGATOR_JOB_ID, f"YAML parse error (fail-closed): {exc}")]
+
+    if not isinstance(data, dict):
+        return [
+            Violation(
+                label,
+                CI_AGGREGATOR_JOB_ID,
+                "Workflow root document must be a YAML mapping (fail-closed)",
+            )
+        ]
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        return [
+            Violation(
+                label,
+                CI_AGGREGATOR_JOB_ID,
+                "Workflow 'jobs' field must be a YAML mapping (fail-closed)",
+            )
+        ]
+
+    violations: list[Violation] = []
+    declared_jobs = {str(job_name) for job_name in jobs}
+    known_jobs = (
+        set(CI_REQUIRED_EVIDENCE_JOBS) | set(CI_EXCLUDED_NON_PR_JOBS) | {CI_AGGREGATOR_JOB_ID}
+    )
+    unaccounted_jobs = sorted(declared_jobs - known_jobs)
+    if unaccounted_jobs:
+        violations.append(
+            Violation(
+                label,
+                CI_AGGREGATOR_JOB_ID,
+                "Unaccounted CI job(s) missing from fail-closed aggregator contract: "
+                + ", ".join(unaccounted_jobs),
+            )
+        )
+
+    missing_required_defs = [j for j in CI_REQUIRED_EVIDENCE_JOBS if j not in declared_jobs]
+    if missing_required_defs:
+        violations.append(
+            Violation(
+                label,
+                CI_AGGREGATOR_JOB_ID,
+                "Contract required evidence job(s) not declared in workflow: "
+                + ", ".join(missing_required_defs),
+            )
+        )
+
+    agg_job = jobs.get(CI_AGGREGATOR_JOB_ID)
+    if not isinstance(agg_job, dict):
+        violations.append(
+            Violation(
+                label,
+                CI_AGGREGATOR_JOB_ID,
+                f"Missing required fail-closed aggregator job '{CI_AGGREGATOR_JOB_ID}'",
+            )
+        )
+    else:
+        agg_writes = find_write_permissions(agg_job.get("permissions"))
+        if agg_writes:
+            violations.append(
+                Violation(
+                    label,
+                    CI_AGGREGATOR_JOB_ID,
+                    f"Aggregator job must use least-privilege permissions (found: {', '.join(agg_writes)})",
+                )
+            )
+
+        agg_if = strip_gha_expression_wrapper(str(agg_job.get("if") or ""))
+        if agg_if != "always()":
+            violations.append(
+                Violation(
+                    label,
+                    CI_AGGREGATOR_JOB_ID,
+                    "Aggregator job must declare `if: always()` so skipped/neutral/failed "
+                    f"upstream gates execute the fail-closed guard instead of skipping (got: {agg_job.get('if')!r})",
+                )
+            )
+
+        agg_needs = _normalize_needs(agg_job.get("needs"))
+        missing_needs = [j for j in CI_REQUIRED_EVIDENCE_JOBS if j not in agg_needs]
+        if missing_needs:
+            violations.append(
+                Violation(
+                    label,
+                    CI_AGGREGATOR_JOB_ID,
+                    "Aggregator job 'needs' is missing required evidence job(s): "
+                    + ", ".join(missing_needs),
+                )
+            )
+
+        forbidden_needs = [j for j in CI_EXCLUDED_NON_PR_JOBS if j in agg_needs]
+        if forbidden_needs:
+            violations.append(
+                Violation(
+                    label,
+                    CI_AGGREGATOR_JOB_ID,
+                    "Aggregator job 'needs' must not depend on non-PR OIDC attestation job(s): "
+                    + ", ".join(forbidden_needs),
+                )
+            )
+
+        steps = agg_job.get("steps")
+        guard_found = False
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                run_script = str(step.get("run") or "")
+                if not run_script:
+                    continue
+                mapped_env = _extract_needs_env_mapping(step, agg_job.get("env"))
+                if all(job_id in mapped_env for job_id in CI_REQUIRED_EVIDENCE_JOBS):
+                    if _PERMISSIVE_SKIP_OR_NEUTRAL_RE.search(run_script):
+                        violations.append(
+                            Violation(
+                                label,
+                                CI_AGGREGATOR_JOB_ID,
+                                "Aggregator guard script must not accept 'skipped' or 'neutral' statuses",
+                            )
+                        )
+                    elif '!= "success"' in run_script or "!= 'success'" in run_script:
+                        guard_found = True
+                    break
+
+        if not guard_found:
+            violations.append(
+                Violation(
+                    label,
+                    CI_AGGREGATOR_JOB_ID,
+                    "Aggregator job must contain a fail-closed guard step mapping every required "
+                    "job's `${{ needs.<job>.result }}` via env and rejecting any status != 'success'",
+                )
+            )
+
+    cog_job = jobs.get("cognition-evidence")
+    if isinstance(cog_job, dict):
+        cog_steps = cog_job.get("steps")
+        cog_guard_found = False
+        if isinstance(cog_steps, list):
+            for step in cog_steps:
+                if not isinstance(step, dict):
+                    continue
+                run_script = str(step.get("run") or "")
+                if not run_script:
+                    continue
+                mapped_env = _extract_needs_env_mapping(step, cog_job.get("env"))
+                if "cognition-gates" in mapped_env and (
+                    '!= "success"' in run_script or "!= 'success'" in run_script
+                ):
+                    if _PERMISSIVE_SKIP_OR_NEUTRAL_RE.search(run_script):
+                        violations.append(
+                            Violation(
+                                label,
+                                "cognition-evidence",
+                                "cognition-evidence guard step must not accept 'skipped' or 'neutral'",
+                            )
+                        )
+                    else:
+                        cog_guard_found = True
+                    break
+        if not cog_guard_found:
+            violations.append(
+                Violation(
+                    label,
+                    "cognition-evidence",
+                    "cognition-evidence job uses `if: always()` and must include an explicit "
+                    "fail-closed guard step enforcing `needs.cognition-gates.result == 'success'`",
+                )
+            )
+
+    return violations
+
+
 def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> list[Violation]:
     if not workflows_dir.is_dir():
         return [
@@ -732,6 +1021,8 @@ def audit_workflows_dir(workflows_dir: Path, repo_root: Path | None = None) -> l
             except ValueError:
                 display = str(wf_path)
         violations.extend(audit_workflow_file(wf_path, display_path=display))
+        if wf_path.name == CI_WORKFLOW_FILENAME:
+            violations.extend(audit_ci_aggregator_fail_closed(wf_path, display_path=display))
     return violations
 
 
@@ -739,7 +1030,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Audit GitHub Actions workflows to verify no pull_request-triggered job "
-            "declares write permissions without a job-level pull_request exclusion."
+            "declares write permissions without a job-level pull_request exclusion "
+            "and that ci.yml enforces a fail-closed evidence aggregator contract."
         )
     )
     parser.add_argument(
@@ -761,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
         violations: list[Violation] = []
         for file_path in args.files:
             violations.extend(audit_workflow_file(file_path))
+            if file_path.name == CI_WORKFLOW_FILENAME:
+                violations.extend(audit_ci_aggregator_fail_closed(file_path))
         checked_desc = f"{len(args.files)} workflow file(s)"
     else:
         violations = audit_workflows_dir(args.workflows_dir, repo_root=repo_root)
