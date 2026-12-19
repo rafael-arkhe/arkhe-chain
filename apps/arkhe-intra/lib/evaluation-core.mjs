@@ -345,3 +345,156 @@ export function evaluateAgiProtocolBattery({
     budgetResult,
   };
 }
+export function assertFourRoleSeparation(roster) {
+  if(!roster||typeof roster!=='object') throw Error('F3/F0-I04: roster com os 4 papéis distintos é obrigatório.');
+  const requiredRoles=[
+    ['candidateGenerator',PIPELINE_ROLES.CANDIDATE_GENERATOR],
+    ['independentEvaluator',PIPELINE_ROLES.INDEPENDENT_EVALUATOR],
+    ['promotionGovernor',PIPELINE_ROLES.PROMOTION_GOVERNOR],
+    ['operationalExecutor',PIPELINE_ROLES.OPERATIONAL_EXECUTOR],
+  ];
+  const seenActors=new Map(),seenCreds=new Map(),seenProcs=new Map();
+  for(const [slot,expectedRole] of requiredRoles) {
+    const actor=roster[slot];
+    if(!actor||typeof actor!=='object') throw Error(`F3/F0-I04: papel obrigatório ausente (${expectedRole}).`);
+    if(actor.role&&actor.role!==expectedRole) throw Error(`F3/F0-I04: papel divergente em ${slot} (${actor.role}).`);
+    for(const field of ['actorId','credentialId','processId']) {
+      if(typeof actor[field]!=='string'||!actor[field].trim()) throw Error(`F3/F0-I04: campo obrigatório ausente (${expectedRole}.${field}).`);
+    }
+    const actorId=actor.actorId.trim().toLowerCase();
+    const credentialId=actor.credentialId.trim().toLowerCase();
+    const processId=actor.processId.trim().toLowerCase();
+    if(seenActors.has(actorId)) throw Error(`F3/F0-I04: autoaprovação proibida — actorId compartilhado entre ${seenActors.get(actorId)} e ${expectedRole}.`);
+    if(seenCreds.has(credentialId)) throw Error(`F3/F0-I04: autoaprovação proibida — credentialId compartilhado entre ${seenCreds.get(credentialId)} e ${expectedRole}.`);
+    if(seenProcs.has(processId)) throw Error(`F3/F0-I04: autoaprovação proibida — processId compartilhado entre ${seenProcs.get(processId)} e ${expectedRole}.`);
+    seenActors.set(actorId,expectedRole);
+    seenCreds.set(credentialId,expectedRole);
+    seenProcs.set(processId,expectedRole);
+  }
+  return true;
+}
+export function verifyFrozenBaseline(baseline,{expectedArtifactDigest=null,expectedStateDigest=null}={}) {
+  if(!baseline||typeof baseline!=='object') throw Error('F3/F0-I03: baseline congelado válido é obrigatório.');
+  if(baseline.immutable!==true) throw Error('F3/F0-I03: baseline precisa estar congelado (immutable=true); sobrescrita proibida.');
+  for(const field of ['baselineId','artifactDigest','stateDigest','manifestDigest','dependencyRootDigest']) {
+    if(typeof baseline[field]!=='string'||!baseline[field].trim()) throw Error(`F3/F0-I03: campo obrigatório do baseline ausente (${field}).`);
+  }
+  if(expectedArtifactDigest&&baseline.artifactDigest!==expectedArtifactDigest) {
+    throw Error('F3/F0-I03: mutação detectada no artifactDigest do baseline congelado.');
+  }
+  if(expectedStateDigest&&baseline.stateDigest!==expectedStateDigest) {
+    throw Error('F3/F0-I03: mutação detectada no stateDigest do baseline congelado.');
+  }
+  return baseline;
+}
+export function buildAtomicRollbackReceipt(baseline,checkpoint,{reason='rollback',rolledBackAt=Date.now()}={}) {
+  verifyFrozenBaseline(baseline);
+  if(!checkpoint||typeof checkpoint.checkpointId!=='string'||!checkpoint.checkpointId.trim()||checkpoint.stateDigest!==baseline.stateDigest) {
+    throw Error('F3/F0-I03: checkpoint pré-promoção válido e ancorado ao baseline congelado é obrigatório.');
+  }
+  const cleanReason=String(reason||'rollback').trim();
+  const rollbackId=`rb-f3-${baseline.baselineId}-${rolledBackAt}`;
+  const payload={
+    protocolVersion:cognitiveRuntimeIntegrationVersion,
+    rollbackId,
+    baselineId:baseline.baselineId,
+    targetCheckpointId:checkpoint.checkpointId,
+    restoredArtifactDigest:baseline.artifactDigest,
+    restoredStateDigest:baseline.stateDigest,
+    verified:true,
+    reason:cleanReason,
+    rolledBackAt,
+  };
+  return {...payload,receiptDigest:hash(payload)};
+}
+export function evaluateCognitiveCandidatePromotion({
+  roster,
+  baseline,
+  checkpoint,
+  candidateArtifactDigest,
+  candidateStateDigest,
+  currentDependencyRootDigest,
+  f2Verdict,
+  iteration=1,
+  budget=f3CycleBudgetPolicy,
+  usage={stepsUsed:1,wallTimeSecs:1,tokensUsed:100,costUsd:0.01},
+  requestedAuthorities=[],
+  modifiesP0Policy=false,
+  claimsGlobalAgi=false,
+  rolledBackAt=Date.now(),
+}={}) {
+  assertFourRoleSeparation(roster);
+  verifyFrozenBaseline(baseline);
+  if(claimsGlobalAgi) throw Error('F3/F0-I02: promoção de candidato cognitivo nunca declara AGI global.');
+  if(Array.isArray(requestedAuthorities)&&requestedAuthorities.length>0) {
+    throw Error('F3/F0-I07: capacidade validada não concede autoridade operacional.');
+  }
+  if(modifiesP0Policy) {
+    throw Error('F3/F0-I07: candidato cognitivo não pode alterar políticas de governança/P0.');
+  }
+  if(typeof candidateArtifactDigest!=='string'||!candidateArtifactDigest.trim()||typeof candidateStateDigest!=='string'||!candidateStateDigest.trim()) {
+    throw Error('F3/F0-I03: digests de artefato e estado do candidato são obrigatórios.');
+  }
+  if(candidateArtifactDigest===baseline.artifactDigest) {
+    throw Error('F3/F0-I03: candidato não pode sobrescrever ou repetir o baseline congelado.');
+  }
+  if(!checkpoint||checkpoint.stateDigest!==baseline.stateDigest) {
+    throw Error('F3/F0-I03: checkpoint pré-promoção ancorado ao baseline congelado é obrigatório.');
+  }
+  if(f2Verdict?.kind===ARTIFACT_KINDS.FORECAST) {
+    throw Error('F3/F0-I08: forecast não pode autorizar promoção de candidato.');
+  }
+  const rollbackReasons=[];
+  if(Number(iteration)>Number(budget.maxIterations)) rollbackReasons.push('max_iterations_exceeded');
+  const budgetCheck=enforceExecutionBudget(
+    {maxSteps:budget.maxSteps,maxWallTimeSecs:budget.maxWallTimeSecs,maxTokens:budget.maxTokens,maxCostUsd:budget.maxCostUsd,requireCheckpoint:true,requireVerifiableRollback:false},
+    usage,
+    {checkpoint},
+  );
+  if(!budgetCheck.withinBudget) rollbackReasons.push(...budgetCheck.violations);
+  if(!f2Verdict||typeof f2Verdict!=='object') {
+    rollbackReasons.push('missing_f2_battery_verdict');
+  } else {
+    if(currentDependencyRootDigest&&currentDependencyRootDigest!==baseline.dependencyRootDigest) {
+      rollbackReasons.push('f1_dependency_transitively_invalidated');
+    }
+    if(f2Verdict.status!==PROTOCOL_VERDICTS.PASSED) {
+      rollbackReasons.push(`f2_verdict_not_passed:${f2Verdict.status||'UNKNOWN'}`);
+    }
+    if(f2Verdict.budgetResult&&!f2Verdict.budgetResult.withinBudget) {
+      rollbackReasons.push('f2_budget_exceeded');
+    }
+  }
+  if(rollbackReasons.length>0) {
+    const reasons=[...new Set(rollbackReasons)];
+    const rollbackReceipt=buildAtomicRollbackReceipt(baseline,checkpoint,{reason:reasons.join(';'),rolledBackAt});
+    return {
+      protocolVersion:cognitiveRuntimeIntegrationVersion,
+      stage:CANDIDATE_STAGES.ROLLED_BACK,
+      promoted:false,
+      activeArtifactDigest:baseline.artifactDigest,
+      activeStateDigest:baseline.stateDigest,
+      rollbackReceipt,
+      grantedAuthorities:[],
+      operationalAuthorityGranted:false,
+      p0PolicyModified:false,
+      globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+      globalAgiValidated:false,
+      reasons,
+    };
+  }
+  return {
+    protocolVersion:cognitiveRuntimeIntegrationVersion,
+    stage:CANDIDATE_STAGES.PROMOTED_TECHNICAL_SCOPE,
+    promoted:true,
+    activeArtifactDigest:candidateArtifactDigest,
+    activeStateDigest:candidateStateDigest,
+    rollbackReceipt:null,
+    grantedAuthorities:[],
+    operationalAuthorityGranted:false,
+    p0PolicyModified:false,
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+    reasons:['technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated'],
+  };
+}
