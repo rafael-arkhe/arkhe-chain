@@ -8,6 +8,7 @@ import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISeamS6} from "../src/ISeamS6.sol";
+import {ISeamS7} from "../src/ISeamS7.sol";
 import {MockChatModel} from "../src/MockChatModel.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
@@ -261,12 +262,15 @@ contract DeployLocalSeamTest is Test {
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, anvilPubkey));
         vm.prank(anvilDeployer);
         bytes32 authorityDigest = seamS7.registerAuthorityToken(
-            PROPOSAL_OK,
-            modelId,
-            messageHash,
-            signerKey,
-            keccak256("commit-cert-deploy-local-1"),
-            uint64(block.timestamp + 1 hours)
+            ISeamS7.AuthorityGrant({
+                proposalHash: PROPOSAL_OK,
+                modelId: modelId,
+                messageHash: messageHash,
+                signerKey: signerKey,
+                tokenDigest: keccak256("commit-cert-deploy-local-1"),
+                expiresAt: uint64(block.timestamp + 1 hours),
+                preregRefutationHash: keccak256("prereg-refutation-deploy-local-1")
+            })
         );
 
         ActionGate.GateResult memory res =
