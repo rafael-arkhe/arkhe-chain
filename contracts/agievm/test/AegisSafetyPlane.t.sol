@@ -80,14 +80,13 @@ contract AegisSafetyPlaneTest is Test {
         verifier = new ECDSAVerifier();
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, 1, true, false));
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN_ALPHA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.BETA, GUARDIAN_BETA);
         safetyPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         safetyPlane.setWindowConfig(60, 3);
         safetyPlane.setModelWindowBudget(MODEL_ID, 2);
-        safetyPlane.setRequireRegisteredClaim(true);
 
         registry = new ModelRegistry();
         mockModel = new MockChatModel("mock-chatevm-stage3", DEFAULT_REPLY, keccak256("salt-s3"));

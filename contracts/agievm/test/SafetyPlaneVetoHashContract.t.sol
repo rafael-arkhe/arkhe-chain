@@ -53,7 +53,7 @@ contract SafetyPlaneVetoHashContractTest is Test {
         );
         ECDSAVerifier ecdsaVerifier = new ECDSAVerifier();
         prodPlane = new SafetyPlane(policyRegistry);
-        prodPlane.setActivePolicy(POLICY_ID, 1);
+        prodPlane.activatePolicyEpoch(prodPlane.stagePolicyEpoch(POLICY_ID, 1, false, false));
         prodPlane.setModelAllowed(MODEL_ID, true);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);
         prodPlane.setSignatureVerifier(ecdsaVerifier);

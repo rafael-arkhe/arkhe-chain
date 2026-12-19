@@ -642,7 +642,7 @@ contract ActionGateTest is Test {
         );
 
         SafetyPlane prodSafetyPlane = new SafetyPlane(policyReg);
-        prodSafetyPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodSafetyPlane.activatePolicyEpoch(prodSafetyPlane.stagePolicyEpoch(POLICY_ID, policyVersion, false, false));
         prodSafetyPlane.setModelAllowed(MODEL_ID, true);
 
         ActionGate skillGate = new ActionGate(prodSafetyPlane, verifier, registry, GATE_VERSION, POLICY_ID);

@@ -111,7 +111,7 @@ contract DeployStage3 {
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(router);
         safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(DEFAULT_POLICY_ID, policyVersion, false, false));
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
         safetyPlane.setDefaultMaxGas(DEFAULT_MAX_GAS);

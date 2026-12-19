@@ -200,7 +200,7 @@ contract Stage3IntegrationTest {
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, activePolicyVersion, false, false));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(3600, 10);
 
@@ -478,7 +478,7 @@ contract Stage3IntegrationTest {
 
         // Caso A: SafetyPlane recém-implantado com authorizedGate == address(0) falha fechado.
         SafetyPlane freshPlane = new SafetyPlane(policyRegistry);
-        freshPlane.setActivePolicy(POLICY_ID, activePolicyVersion);
+        freshPlane.activatePolicyEpoch(freshPlane.stagePolicyEpoch(POLICY_ID, activePolicyVersion, false, false));
         freshPlane.setModelAllowed(MODEL_ID, true);
         freshPlane.setWindowConfig(3600, 1);
 
@@ -517,7 +517,7 @@ contract Stage3IntegrationTest {
             uint64(1_700_000_000 + 60),
             keccak256("aegis-policy-doc-v2")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, v2);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, v2, false, false));
         vm.warp(1_700_000_000 + 60);
 
         bytes32 digest = gate.computeMessageHash(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
@@ -836,7 +836,7 @@ contract Stage3IntegrationTest {
         assert(gate.lastNonce(signerKey) == 0);
 
         // Modo estrito de actionScope rejeita bytes32(0) fail-closed.
-        safetyPlane.setRequireActionScope(true);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, activePolicyVersion, false, true));
         ActionGate.ActionRequestV2 memory emptyScopeReq =
             _buildSignedV2Request(1, bytes32(0), 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory emptyRes = gate.executeRequestV2(emptyScopeReq);
@@ -873,7 +873,7 @@ contract Stage3IntegrationTest {
             uint64(block.timestamp + 1 days),
             keccak256("aegis-policy-doc-heavy")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, heavyPolicyVer);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, heavyPolicyVer, false, false));
 
         // Teto restrito de gás (modelMaxGas) faz chat{gas: maxGas} exceder o orçamento e falhar fechado.
         safetyPlane.setDefaultMaxGas(500_000);

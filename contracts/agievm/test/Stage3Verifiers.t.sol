@@ -179,7 +179,7 @@ contract Stage3VerifiersTest {
         );
         aegis = new SafetyPlane(policyRegistry);
         aegis.setGuardianAi(IGuardianHierarchy.GuardianRole.ALPHA, GUARDIAN);
-        aegis.setActivePolicy(POLICY_ID, 1);
+        aegis.activatePolicyEpoch(aegis.stagePolicyEpoch(POLICY_ID, 1, false, false));
         aegis.setWindowConfig(60, 100);
         aegis.setModelWindowBudget(MODEL_ID, 100);
         ecdsaVerifier = new ECDSAVerifier();

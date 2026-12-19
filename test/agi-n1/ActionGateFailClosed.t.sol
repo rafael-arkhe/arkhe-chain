@@ -222,7 +222,7 @@ contract ActionGateFailClosedTest is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, policyVersionNum, false, false));
         safetyPlane.setModelAllowed(modelId, true);
 
         gate = new AgiN1GateFacade(

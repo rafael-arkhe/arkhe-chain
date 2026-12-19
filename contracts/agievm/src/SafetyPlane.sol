@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IGuardianHierarchy} from "./IGuardianHierarchy.sol";
-import {ISafetyPlane, ISafetyPlaneV2} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2, ISafetyPlaneV3} from "./ISafetyPlane.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
@@ -13,10 +13,11 @@ import {ReasonCodes} from "./ReasonCodes.sol";
 ///      Avalia vetos assinados irreversíveis (SAFETY_VETO), disjuntor global, estado ternário HOLD,
 ///      Guardian AIs tipados (ALPHA/BETA/GAMMA), quórum 2-de-3 do Warden Triumvirate,
 ///      versão ativa de política Aegis, lista de permissão de modelos e orçamento de ações por janela.
-contract SafetyPlane is ISafetyPlaneV2 {
+contract SafetyPlane is ISafetyPlaneV3 {
     error Unauthorized();
     error ZeroAddress();
     error PolicyNotActive(bytes32 reasonCode);
+    error PolicyEpochNotFound(uint256 epochId);
     error SignatureVerifierNotSet();
     error InvalidVetoSignature();
     error SignedVetoIrreversible(bytes32 proposalHash);
@@ -35,7 +36,6 @@ contract SafetyPlane is ISafetyPlaneV2 {
 
     event AuthorizedGateUpdated(address indexed gate);
     event SignatureVerifierUpdated(address indexed verifier);
-    event ActivePolicyUpdated(bytes32 indexed policyId, uint256 indexed version);
     event CircuitBreakerUpdated(bool tripped, address indexed guardian);
     event ModelPausedUpdated(bytes32 indexed modelId, bool paused, address indexed guardian);
     event ProposalVetoUpdated(bytes32 indexed proposalHash, bool vetoed, address indexed guardian);
@@ -44,7 +44,6 @@ contract SafetyPlane is ISafetyPlaneV2 {
     event ModelWindowBudgetUpdated(bytes32 indexed modelId, uint256 budget);
     event DefaultMaxGasUpdated(uint256 defaultMaxGas);
     event ModelMaxGasUpdated(bytes32 indexed modelId, uint256 maxGas);
-    event RequireActionScopeUpdated(bool required);
     event HeartbeatConfigUpdated(bool enforced, uint64 ttlSeconds);
     event HeartbeatRelayerUpdated(address indexed previousRelayer, address indexed newRelayer);
     event HeartbeatRecorded(
@@ -54,7 +53,6 @@ contract SafetyPlane is ISafetyPlaneV2 {
         bytes32 indexed proofHash,
         address indexed relayer
     );
-    event RequireRegisteredClaimUpdated(bool required);
 
     event ConsentScopeRegistered(
         bytes32 indexed scope, bool active, bool allowsPii, uint64 expiresAt, bytes32 purposeHash
@@ -124,10 +122,9 @@ contract SafetyPlane is ISafetyPlaneV2 {
     address public authorizedGate;
     ISignatureVerifier public signatureVerifier;
 
-    bytes32 public activePolicyId;
-    uint256 public activePolicyVersion;
-    bool public requireRegisteredClaim;
-    bool public requireActionScope;
+    uint256 public override activeEpochId;
+    uint256 public nextEpochId = 1;
+    mapping(uint256 => AtomicPolicyEpoch) private _policyEpochs;
 
     bool public circuitBreakerTripped;
     mapping(bytes32 => bool) public pausedModel;
@@ -301,27 +298,82 @@ contract SafetyPlane is ISafetyPlaneV2 {
         emit SignatureVerifierUpdated(address(verifier));
     }
 
-    /// @notice Define a versão ativa de política Aegis exigida para aprovar ações.
-    function setActivePolicy(bytes32 policyId, uint256 version) external onlyAdmin {
-        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(policyId, version);
+    /// @inheritdoc ISafetyPlaneV3
+    /// @notice Grava um bundle imutável `AtomicPolicyEpoch` candidato sem alterar o epoch ativo.
+    function stagePolicyEpoch(
+        bytes32 policyId,
+        uint256 policyVersion,
+        bool requireRegisteredClaim_,
+        bool requireActionScope_
+    ) external override onlyAdmin returns (uint256 epochId) {
+        epochId = nextEpochId;
+        nextEpochId = epochId + 1;
+        _policyEpochs[epochId] = AtomicPolicyEpoch({
+            policyId: policyId,
+            policyVersion: policyVersion,
+            requireRegisteredClaim: requireRegisteredClaim_,
+            requireActionScope: requireActionScope_,
+            exists: true,
+            // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
+            // forge-lint: disable-next-line(unsafe-typecast)
+            stagedAt: uint64(block.timestamp)
+        });
+        emit PolicyEpochStaged(epochId, policyId, policyVersion, requireRegisteredClaim_, requireActionScope_);
+    }
+
+    /// @inheritdoc ISafetyPlaneV3
+    /// @notice Promove atomicamente um `epochId` staged para `activeEpochId` em uma única escrita de storage.
+    /// @dev Reverte com `PolicyNotActive` se `policyRegistry.isPolicyVersionActive` falhar e nunca altera
+    ///      vetos assinados, vetos de proposta, estados `HOLD`, disjuntor global ou modelos pausados.
+    function activatePolicyEpoch(uint256 epochId) external override onlyAdmin {
+        AtomicPolicyEpoch memory epoch = _policyEpochs[epochId];
+        if (!epoch.exists) {
+            revert PolicyEpochNotFound(epochId);
+        }
+        (bool active, bytes32 reasonCode) = policyRegistry.isPolicyVersionActive(epoch.policyId, epoch.policyVersion);
         if (!active) {
             revert PolicyNotActive(reasonCode);
         }
-        activePolicyId = policyId;
-        activePolicyVersion = version;
-        emit ActivePolicyUpdated(policyId, version);
+        uint256 previousEpochId = activeEpochId;
+        activeEpochId = epochId;
+        emit PolicyEpochActivated(
+            previousEpochId,
+            epochId,
+            epoch.policyId,
+            epoch.policyVersion,
+            epoch.requireRegisteredClaim,
+            epoch.requireActionScope
+        );
     }
 
-    /// @notice Ativa ou desativa o gancho opcional de verificação de alegação tipada AEGIS em `policyRegistry`.
-    function setRequireRegisteredClaim(bool required) external onlyAdmin {
-        requireRegisteredClaim = required;
-        emit RequireRegisteredClaimUpdated(required);
+    /// @inheritdoc ISafetyPlaneV3
+    function getPolicyEpoch(uint256 epochId) external view override returns (AtomicPolicyEpoch memory) {
+        return _policyEpochs[epochId];
     }
 
-    /// @notice Ativa ou desativa a exigência estrita de `actionScope != bytes32(0)` quando a política ativa define escopo.
-    function setRequireActionScope(bool required) external onlyAdmin {
-        requireActionScope = required;
-        emit RequireActionScopeUpdated(required);
+    /// @inheritdoc ISafetyPlaneV3
+    function getActivePolicyEpoch() external view override returns (AtomicPolicyEpoch memory) {
+        return _policyEpochs[activeEpochId];
+    }
+
+    /// @notice Retorna o `policyId` do bundle `AtomicPolicyEpoch` atualmente ativo.
+    function activePolicyId() public view returns (bytes32) {
+        return _policyEpochs[activeEpochId].policyId;
+    }
+
+    /// @notice Retorna a versão de política do bundle `AtomicPolicyEpoch` atualmente ativo.
+    function activePolicyVersion() public view returns (uint256) {
+        return _policyEpochs[activeEpochId].policyVersion;
+    }
+
+    /// @notice Retorna se o bundle `AtomicPolicyEpoch` atualmente ativo exige alegação registrada.
+    function requireRegisteredClaim() public view returns (bool) {
+        return _policyEpochs[activeEpochId].requireRegisteredClaim;
+    }
+
+    /// @notice Retorna se o bundle `AtomicPolicyEpoch` atualmente ativo exige `actionScope` estrito.
+    function requireActionScope() public view returns (bool) {
+        return _policyEpochs[activeEpochId].requireActionScope;
     }
 
     /// @inheritdoc IGuardianHierarchy
@@ -688,8 +740,9 @@ contract SafetyPlane is ISafetyPlaneV2 {
         }
 
         // 4. Política Aegis ativa, não expirada, não revogada e compatível com modelId e actionScope
-        bytes32 policyId = activePolicyId;
-        uint256 policyVersion = activePolicyVersion;
+        AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+        bytes32 policyId = epoch.policyId;
+        uint256 policyVersion = epoch.policyVersion;
         (bool policyActive, bytes32 policyReason) = policyRegistry.isPolicyVersionActive(policyId, policyVersion);
         if (!policyActive) {
             return (false, policyReason);
@@ -703,12 +756,12 @@ contract SafetyPlane is ISafetyPlaneV2 {
             if (actionScope == bytes32(0) || record.actionScope != actionScope) {
                 return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
             }
-        } else if (requireActionScope && record.actionScope != bytes32(0)) {
+        } else if (epoch.requireActionScope && record.actionScope != bytes32(0)) {
             return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         }
 
         // 5. Gancho opcional de alegações tipadas AEGIS (fail-closed quando habilitado)
-        if (requireRegisteredClaim) {
+        if (epoch.requireRegisteredClaim) {
             try policyRegistry.getClaim(proposalHash) returns (AegisPolicyRegistry.TypedClaim memory claim) {
                 if (claim.recordedAt == 0 || claim.policyId != policyId) {
                     return (false, ReasonCodes.REJECTED_UNREGISTERED_CLAIM);
@@ -761,7 +814,8 @@ contract SafetyPlane is ISafetyPlaneV2 {
     {
         (allowed, reasonCode) = _isActionAllowed(proposalHash, modelId, actionScope, enforceScope);
         if (!allowed) {
-            emit SafetyVetoRecorded(proposalHash, modelId, activePolicyId, activePolicyVersion, reasonCode);
+            AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
+            emit SafetyVetoRecorded(proposalHash, modelId, epoch.policyId, epoch.policyVersion, reasonCode);
             return (false, reasonCode);
         }
 
@@ -783,8 +837,9 @@ contract SafetyPlane is ISafetyPlaneV2 {
         if (windowDuration > 0 && budget > 0) {
             uint256 windowId = block.timestamp / windowDuration;
             if (windowActionCount[modelId][windowId] >= budget) {
+                AtomicPolicyEpoch memory epoch = _policyEpochs[activeEpochId];
                 emit SafetyVetoRecorded(
-                    proposalHash, modelId, activePolicyId, activePolicyVersion, ReasonCodes.REJECTED_RATE_LIMIT
+                    proposalHash, modelId, epoch.policyId, epoch.policyVersion, ReasonCodes.REJECTED_RATE_LIMIT
                 );
                 return (false, ReasonCodes.REJECTED_RATE_LIMIT);
             }

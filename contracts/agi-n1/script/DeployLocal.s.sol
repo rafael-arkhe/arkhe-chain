@@ -67,7 +67,7 @@ contract DeployLocal is Script {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(ANVIL_SAFETY_SIGNER, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersionNum);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(DEFAULT_POLICY_ID, policyVersionNum, false, false));
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(DEFAULT_CONSENT_SCOPE, true, uint64(block.timestamp + 365 days), bytes32(0));
 

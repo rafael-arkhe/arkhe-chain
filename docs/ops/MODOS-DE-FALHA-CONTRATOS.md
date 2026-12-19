@@ -116,7 +116,8 @@ Plano de segurança de produção acoplado a `ActionGate` (`evaluateAction`) e `
 | --- | --- | --- | --- |
 | Chamador sem permissão (`onlyAdmin`, `onlyGuardian`, signatário de veto não guardião ou chamador diferente de `heartbeatRelayer`) | Transação reverte sem alterar estado | Revert `Unauthorized()` | `SafetyPlane.sol` |
 | Endereço zero no `constructor`, `setGuardian`, `setSignatureVerifier` ou `setHeartbeatRelayer` | Transação reverte sem alterar estado | Revert `ZeroAddress()` | `SafetyPlane.sol` |
-| `setActivePolicy` para política desconhecida, revogada ou expirada | Transação reverte mantendo política ativa anterior | Revert `PolicyNotActive(bytes32 reasonCode)` | `SafetyPlane.sol` (`setActivePolicy`) |
+| `activatePolicyEpoch` para política desconhecida, revogada ou expirada | Transação reverte mantendo `activeEpochId` anterior | Revert `PolicyNotActive(bytes32 reasonCode)` | `SafetyPlane.sol` (`activatePolicyEpoch`) |
+| `activatePolicyEpoch` para `epochId` não registrado em staging (`0` ou inexistente) | Transação reverte mantendo `activeEpochId` anterior | Revert `PolicyEpochNotFound(uint256 epochId)` | `SafetyPlane.sol` (`activatePolicyEpoch`) |
 | `recordSignedSafetyVeto` quando `signatureVerifier == address(0)` | Transação reverte sem gravar veto | Revert `SignatureVerifierNotSet()` | `SafetyPlane.sol` (`recordSignedSafetyVeto`) |
 | `recordSignedSafetyVeto` com `proposalHash == 0`, `signature`/`pubkey` vazios ou `signatureVerifier.verify` retorna inválido/`!= APPROVED` | Transação reverte sem gravar veto | Revert `InvalidVetoSignature()` | `SafetyPlane.sol` (`recordSignedSafetyVeto`) |
 | Tentativa de remover veto permanente em `setProposalVeto(proposalHash, false)` ou sobrescrever em `recordSignedSafetyVeto` | Transação reverte garantindo imutabilidade append-only do `SAFETY_VETO` | Revert `SignedVetoIrreversible(bytes32 proposalHash)` | `SafetyPlane.sol` (`setProposalVeto`, `recordSignedSafetyVeto`) |

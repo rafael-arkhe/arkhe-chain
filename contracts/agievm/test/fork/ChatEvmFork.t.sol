@@ -98,7 +98,7 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(policyId, policyVersion, false, false));
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
@@ -193,7 +193,7 @@ contract ChatEvmForkTest is Test {
 
         ECDSAVerifier verifier = new ECDSAVerifier();
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(policyId, policyVersion);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(policyId, policyVersion, false, false));
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);

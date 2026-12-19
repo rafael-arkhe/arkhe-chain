@@ -215,7 +215,7 @@ contract AgiN1GateFacadeTest is Test {
         );
 
         safetyPlane = new SafetyPlane(policyRegistry);
-        safetyPlane.setActivePolicy(POLICY_ID, policyVer);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, policyVer, false, false));
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.setWindowConfig(3600, 100);
         safetyPlane.setSignatureVerifier(verifier);
@@ -729,7 +729,7 @@ contract AgiN1GateFacadeTest is Test {
             uint64(block.timestamp + 1 days),
             keccak256("agi-n1-policy-doc-versioned")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, v1PolicyVer);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, v1PolicyVer, false, false));
 
         // A. Versão pinada com modelId correspondente aprova.
         AgiN1GateFacade.Proposal memory pValid = _defaultProposal();
@@ -1246,7 +1246,7 @@ contract AgiN1GateFacadeTest is Test {
         vm.setNonce(safetyDeployer, 0);
         vm.startPrank(safetyDeployer);
         SafetyPlane goldenSafetyPlane = new SafetyPlane(policyRegistry);
-        goldenSafetyPlane.setActivePolicy(POLICY_ID, 1);
+        goldenSafetyPlane.activatePolicyEpoch(goldenSafetyPlane.stagePolicyEpoch(POLICY_ID, 1, false, false));
         goldenSafetyPlane.setModelAllowed(modelId, true);
         goldenSafetyPlane.setWindowConfig(3600, 100);
         goldenSafetyPlane.setSignatureVerifier(verifier);

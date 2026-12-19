@@ -68,7 +68,7 @@ contract ActionGateTrustDecayTest is Test {
 
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
-        safetyPlane.setActivePolicy(POLICY_ID, 1);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, 1, false, false));
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
         safetyPlane.setModelAllowed(MODEL_ID, true);
         safetyPlane.setWindowConfig(1 hours, 10);
@@ -231,7 +231,7 @@ contract ActionGateTrustDecayTest is Test {
             uint64(block.timestamp + 30 days),
             keccak256("policy-doc-2")
         );
-        safetyPlane.setActivePolicy(POLICY_ID, 2);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, 2, false, false));
 
         bytes memory sigUnlisted = _signAction(propUnlisted, UNLISTED_MODEL_ID, 1);
         ActionGate.GateResult memory rUnlisted = gate.executeAction(

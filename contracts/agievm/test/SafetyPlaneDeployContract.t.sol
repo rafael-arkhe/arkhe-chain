@@ -82,7 +82,7 @@ contract SafetyPlaneDeployContractTest is Test {
         );
         prodPlane = new SafetyPlane(policyRegistry);
         prodPlane.setSignatureVerifier(verifier);
-        prodPlane.setActivePolicy(POLICY_ID, policyVersion);
+        prodPlane.activatePolicyEpoch(prodPlane.stagePolicyEpoch(POLICY_ID, policyVersion, false, false));
         prodPlane.setModelAllowed(MODEL_ID, true);
         prodPlane.setGuardianAi(IGuardianHierarchy.GuardianRole.GAMMA, GUARDIAN_GAMMA);
         prodPlane.configureWardenTriumvirate(guardian, warden2, warden3);

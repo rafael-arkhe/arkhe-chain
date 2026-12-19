@@ -210,7 +210,7 @@ contract AgiN1Stage0Test is Test {
         safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(safetySigner, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, policyVersionNum, false, false));
         safetyPlane.setModelAllowed(modelId, true);
         safetyPlane.registerConsentScope(CONSENT_SCOPE, true, uint64(block.timestamp + 1 days), bytes32(0));
 

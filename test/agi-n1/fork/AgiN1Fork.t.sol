@@ -73,7 +73,7 @@ contract AgiN1ForkTest is Test {
         SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(guardian, address(0x2002), address(0x2003));
-        safetyPlane.setActivePolicy(POLICY_ID, policyVersionNum);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(POLICY_ID, policyVersionNum, false, false));
         safetyPlane.setModelAllowed(modelId, true);
 
         AgiN1GateFacade gate =

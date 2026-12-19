@@ -63,7 +63,7 @@ contract DeployLocal is Script {
         verifier = new ECDSAVerifier();
         safetyPlane.setSignatureVerifier(verifier);
         safetyPlane.configureWardenTriumvirate(deployer, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
-        safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
+        safetyPlane.activatePolicyEpoch(safetyPlane.stagePolicyEpoch(DEFAULT_POLICY_ID, policyVersion, false, false));
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
         registry = new ModelRegistry();
