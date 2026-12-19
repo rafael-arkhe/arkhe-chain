@@ -430,48 +430,95 @@ def _lesion_membrane_params(params: tuple[jnp.ndarray, ...]) -> tuple[jnp.ndarra
     )
 
 
+def _compute_calibration_error_threshold(
+    baseline_params: tuple[jnp.ndarray, ...],
+    benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+) -> float:
+    """Calcula limiar determinístico de erro (mediana no split ``base_eval``)."""
+    base_ev_xs, base_ev_ctxs, base_ev_ys = benchmarks["base_eval"]
+    base_ev_preds = np.asarray(
+        _predict_batch(baseline_params, base_ev_xs, base_ev_ctxs), dtype=np.float64
+    )
+    base_ev_err = np.mean((base_ev_preds - np.asarray(base_ev_ys, dtype=np.float64)) ** 2, axis=-1)
+    return max(float(np.median(base_ev_err)), 1e-6)
+
+
+def _compute_ablation_delta_e6(
+    params: tuple[jnp.ndarray, ...],
+    benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+) -> int:
+    """Calcula delta de ablação pareada (``lesioned_mse - full_mse``) em ponto fixo e6."""
+    xs, ctxs, ys = benchmarks["heldout_eval"]
+    preds_np = np.asarray(_predict_batch(params, xs, ctxs), dtype=np.float64)
+    lesioned_np = np.asarray(
+        _predict_batch(_lesion_membrane_params(params), xs, ctxs), dtype=np.float64
+    )
+    ys_np = np.asarray(ys, dtype=np.float64)
+    full_mse = float(np.mean((preds_np - ys_np) ** 2))
+    lesioned_mse = float(np.mean((lesioned_np - ys_np) ** 2))
+    return rsi_evidence.scale_metric(lesioned_mse - full_mse)
+
+
+def _build_stage_probe_acal_ipc(
+    *,
+    stage_losses: Mapping[str, float],
+    provenance: str = DEFAULT_ACAL_PROVENANCE,
+    tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+) -> dict[str, Any]:
+    """Constrói envelope mínimo ``acal-ipc/v2`` para medição determinística por etapa."""
+    heldout_loss = float(stage_losses.get("heldout_loss", 0.0))
+    return _build_dream_acal_telemetry_ipc(
+        step_index=1,
+        consolidated_metrics={"retention_recovery": 0.0, "heldout_loss": heldout_loss},
+        baseline_metrics={"heldout_loss": heldout_loss},
+        hist={"V": [], "P": []},
+        ece_bps=None,
+        provenance=provenance,
+        tau_status=tau_status,
+    )
+
+
 def _evaluate_acal_calibration(
     params: tuple[jnp.ndarray, ...],
     benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
     *,
+    train_split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    error_threshold: float,
+    cohort_label: str,
+    stage_losses: Mapping[str, float],
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
-) -> rsi_evidence.AcalCalibrationMetrics:
-    """Calcula ECE (bps), Brier (ppm) e delta de ablação pareada no split held-out."""
-    xs, ctxs, ys = benchmarks["heldout_eval"]
-    preds = _predict_batch(params, xs, ctxs)
-    lesioned_preds = _predict_batch(_lesion_membrane_params(params), xs, ctxs)
-
-    preds_np = np.asarray(preds, dtype=np.float64)
-    lesioned_np = np.asarray(lesioned_preds, dtype=np.float64)
-    ys_np = np.asarray(ys, dtype=np.float64)
-
-    full_mse = float(np.mean((preds_np - ys_np) ** 2))
-    lesioned_mse = float(np.mean((lesioned_np - ys_np) ** 2))
-    ablation_delta_e6 = rsi_evidence.scale_metric(lesioned_mse - full_mse)
-
-    per_ex_mse = np.mean((preds_np - ys_np) ** 2, axis=-1)
-    target_energy = float(np.mean(ys_np**2))
-    err_threshold = max(0.25 * target_energy, 1e-6)
-    observed = [bool(err <= err_threshold) for err in per_ex_mse]
-
-    disagreement = np.mean((preds_np - lesioned_np) ** 2, axis=-1)
-    pred_scale = np.mean(preds_np**2, axis=-1)
-    conf = 1.0 / (1.0 + disagreement / np.maximum(pred_scale + 1e-6, 1e-6))
-    predicted_bps = [max(0, min(10_000, int(round(float(c) * 10_000.0)))) for c in conf]
-
-    ece_bps, brier_ppm = rsi_evidence.compute_ece_brier_fixed_point(predicted_bps, observed)
+) -> tuple[rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]]]:
+    """Deriva ECE (bps) e Brier (ppm) via verificador Rust ACAL e delta de ablação pareada."""
+    cal_preds = _stage_calibration_predictions(
+        params,
+        train_split,
+        benchmarks["heldout_eval"],
+        error_threshold=error_threshold,
+    )
+    probe_ipc = _build_stage_probe_acal_ipc(
+        stage_losses=stage_losses,
+        provenance=provenance,
+        tau_status=tau_status,
+    )
+    cal_report = rsi_evidence.verify_acal_rsi_calibration(
+        probe_ipc,
+        cal_preds,
+        cohort_label=cohort_label,
+        minimum_samples=min(16, len(cal_preds)),
+    )
+    ablation_delta_e6 = _compute_ablation_delta_e6(params, benchmarks)
     metrics = rsi_evidence.AcalCalibrationMetrics(
-        ece_bps=ece_bps,
-        brier_ppm=brier_ppm,
+        ece_bps=int(cal_report["ece_bps"]),
+        brier_ppm=int(cal_report["brier_ppm"]),
         ablation_delta_e6=ablation_delta_e6,
         seed_count=int(seed_count),
         provenance=provenance,
         tau_status=tau_status,
     )
     metrics.validate()
-    return metrics
+    return metrics, cal_preds
 
 
 def _resolve_stage_calibration(
@@ -480,6 +527,9 @@ def _resolve_stage_calibration(
     benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
     stage_losses: Mapping[str, float],
     *,
+    train_split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    error_threshold: float,
+    cohort_label: str,
     calibration_evaluator: (
         Callable[
             [
@@ -495,13 +545,17 @@ def _resolve_stage_calibration(
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
-) -> rsi_evidence.AcalCalibrationMetrics:
+) -> tuple[rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]] | None]:
     if calibration_evaluator is not None:
         raw = calibration_evaluator(stage_name, params, benchmarks, stage_losses)
-        return rsi_evidence.AcalCalibrationMetrics.coerce(raw)
+        return rsi_evidence.AcalCalibrationMetrics.coerce(raw), None
     return _evaluate_acal_calibration(
         params,
         benchmarks,
+        train_split=train_split,
+        error_threshold=error_threshold,
+        cohort_label=cohort_label,
+        stage_losses=stage_losses,
         seed_count=seed_count,
         provenance=provenance,
         tau_status=tau_status,
@@ -513,6 +567,9 @@ def _evaluate_stage(
     benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
     *,
     stage_name: str = "stage",
+    train_split: tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    error_threshold: float,
+    cohort_label: str,
     calibration_evaluator: (
         Callable[
             [
@@ -528,17 +585,22 @@ def _evaluate_stage(
     seed_count: int = 1,
     provenance: str = DEFAULT_ACAL_PROVENANCE,
     tau_status: str = DEFAULT_ACAL_TAU_STATUS,
-) -> tuple[dict[str, float | int], rsi_evidence.AcalCalibrationMetrics]:
+) -> tuple[
+    dict[str, float | int], rsi_evidence.AcalCalibrationMetrics, list[tuple[int, bool]] | None
+]:
     losses: dict[str, float] = {
         "base_loss": float(_mse_loss(params, *benchmarks["base_eval"])),
         "shift_loss": float(_mse_loss(params, *benchmarks["shift_eval"])),
         "heldout_loss": float(_mse_loss(params, *benchmarks["heldout_eval"])),
     }
-    cal = _resolve_stage_calibration(
+    cal, cal_preds = _resolve_stage_calibration(
         stage_name,
         params,
         benchmarks,
         losses,
+        train_split=train_split,
+        error_threshold=error_threshold,
+        cohort_label=cohort_label,
         calibration_evaluator=calibration_evaluator,
         seed_count=seed_count,
         provenance=provenance,
@@ -550,7 +612,7 @@ def _evaluate_stage(
         "brier_ppm": cal.brier_ppm,
         "ablation_delta_e6": cal.ablation_delta_e6,
     }
-    return metrics, cal
+    return metrics, cal, cal_preds
 
 
 def _sample_perturbation_uncertainty(
@@ -840,10 +902,15 @@ def run_dream_rsi_evaluation(
 
     baseline_state = _unpack_params(params, init_state)
     baseline_params = params
-    baseline_metrics, baseline_acal = _evaluate_stage(
+    cohort_label = f"arkhe-rsi-jax/dream-rsi/dim{int(dim)}-seed{int(seed)}"
+    error_threshold = _compute_calibration_error_threshold(baseline_params, benchmarks)
+    baseline_metrics, baseline_acal, _baseline_cal_preds = _evaluate_stage(
         baseline_params,
         benchmarks,
         stage_name="baseline",
+        train_split=benchmarks["base_train"],
+        error_threshold=error_threshold,
+        cohort_label=f"{cohort_label}/baseline",
         calibration_evaluator=calibration_evaluator,
         seed_count=seed_count,
         provenance=acal_provenance,
@@ -868,10 +935,13 @@ def run_dream_rsi_evaluation(
         )
 
     adapted_state = _unpack_params(adapted_params, init_state)
-    adapted_raw, _adapted_acal = _evaluate_stage(
+    adapted_raw, _adapted_acal, _adapted_cal_preds = _evaluate_stage(
         adapted_params,
         benchmarks,
         stage_name="adapt",
+        train_split=benchmarks["shift_train"],
+        error_threshold=error_threshold,
+        cohort_label=f"{cohort_label}/adapt",
         calibration_evaluator=calibration_evaluator,
         seed_count=seed_count,
         provenance=acal_provenance,
@@ -948,10 +1018,18 @@ def run_dream_rsi_evaluation(
         hist["states"].append(step_state)
 
     consolidated_state = hist["states"][-1]
-    consolidated_raw, consolidated_acal = _evaluate_stage(
+    combined_train = (
+        jnp.concatenate([benchmarks["base_train"][0], benchmarks["shift_train"][0]], axis=0),
+        jnp.concatenate([benchmarks["base_train"][1], benchmarks["shift_train"][1]], axis=0),
+        jnp.concatenate([benchmarks["base_train"][2], benchmarks["shift_train"][2]], axis=0),
+    )
+    consolidated_raw, consolidated_acal, consolidated_cal_preds = _evaluate_stage(
         dream_params,
         benchmarks,
         stage_name="consolidated",
+        train_split=combined_train,
+        error_threshold=error_threshold,
+        cohort_label=cohort_label,
         calibration_evaluator=calibration_evaluator,
         seed_count=seed_count,
         provenance=acal_provenance,
@@ -1009,68 +1087,52 @@ def run_dream_rsi_evaluation(
         hist, mode="dream_rsi"
     )
 
-    # 4b. Calibração metacognitiva ACAL via validador Rust (`acal-ipc/v2` + `calibrate_history`)
-    base_ev_xs, base_ev_ctxs, base_ev_ys = benchmarks["base_eval"]
-    base_ev_preds = np.asarray(
-        _predict_batch(baseline_params, base_ev_xs, base_ev_ctxs), dtype=np.float64
-    )
-    base_ev_err = np.mean((base_ev_preds - np.asarray(base_ev_ys, dtype=np.float64)) ** 2, axis=-1)
-    error_threshold = max(float(np.median(base_ev_err)), 1e-6)
-
-    baseline_cal_preds = _stage_calibration_predictions(
-        baseline_params,
-        benchmarks["base_train"],
-        benchmarks["heldout_eval"],
-        error_threshold=error_threshold,
-    )
-    combined_train = (
-        jnp.concatenate([benchmarks["base_train"][0], benchmarks["shift_train"][0]], axis=0),
-        jnp.concatenate([benchmarks["base_train"][1], benchmarks["shift_train"][1]], axis=0),
-        jnp.concatenate([benchmarks["base_train"][2], benchmarks["shift_train"][2]], axis=0),
-    )
-    consolidated_cal_preds = _stage_calibration_predictions(
-        dream_params,
-        combined_train,
-        benchmarks["heldout_eval"],
-        error_threshold=error_threshold,
-    )
-    cohort_label = f"arkhe-rsi-jax/dream-rsi/dim{int(dim)}-seed{int(seed)}"
+    # 4b. Assinatura do bloco ACAL ``acal-ipc/v2`` a partir da fonte única de calibração.
+    # Quando ``acal_gate.aborted`` for True, o bloco é assinado em modo de auditoria
+    # (``baseline_ece_bps=None``) para preservar o retorno fail-closed sem exceção não tratada;
+    # quando aceito, aplica defesa em profundidade com ``baseline_ece_bps`` e ``max_ece_regression_bps``.
+    if consolidated_cal_preds is None:
+        consolidated_cal_preds = _stage_calibration_predictions(
+            dream_params,
+            combined_train,
+            benchmarks["heldout_eval"],
+            error_threshold=error_threshold,
+        )
     min_cal_samples = min(16, len(consolidated_cal_preds))
-    probe_ipc = _build_dream_acal_telemetry_ipc(
-        step_index=len(hist["states"]),
-        consolidated_metrics=consolidated_metrics,
-        baseline_metrics=baseline_metrics,
-        hist=hist,
-        ece_bps=None,
-    )
-    baseline_cal_report = rsi_evidence.verify_acal_rsi_calibration(
-        probe_ipc,
-        baseline_cal_preds,
-        cohort_label=f"{cohort_label}/baseline",
-        minimum_samples=min_cal_samples,
-    )
-    baseline_ece_bps = baseline_cal_report["ece_bps"]
-    consolidated_probe = rsi_evidence.verify_acal_rsi_calibration(
-        probe_ipc,
-        consolidated_cal_preds,
-        cohort_label=cohort_label,
-        minimum_samples=min_cal_samples,
-        baseline_ece_bps=baseline_ece_bps,
-        max_ece_regression_bps=max_ece_regression_bps,
-    )
     acal_ipc = _build_dream_acal_telemetry_ipc(
         step_index=len(hist["states"]),
         consolidated_metrics=consolidated_metrics,
         baseline_metrics=baseline_metrics,
         hist=hist,
-        ece_bps=consolidated_probe["ece_bps"],
+        ece_bps=consolidated_acal.ece_bps,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
     )
-    acal_calibration = rsi_evidence.build_acal_calibration_block(
+    if acal_gate.aborted:
+        ipc_baseline_ece_bps: int | None = None
+    elif calibration_evaluator is None:
+        ipc_baseline_ece_bps = baseline_acal.ece_bps
+    else:
+        baseline_cal_preds_fallback = _stage_calibration_predictions(
+            baseline_params,
+            benchmarks["base_train"],
+            benchmarks["heldout_eval"],
+            error_threshold=error_threshold,
+        )
+        baseline_cal_report = rsi_evidence.verify_acal_rsi_calibration(
+            acal_ipc,
+            baseline_cal_preds_fallback,
+            cohort_label=f"{cohort_label}/baseline",
+            minimum_samples=min(16, len(baseline_cal_preds_fallback)),
+        )
+        ipc_baseline_ece_bps = int(baseline_cal_report["ece_bps"])
+
+    acal_ipc_calibration = rsi_evidence.build_acal_calibration_block(
         acal_ipc=acal_ipc,
         predictions=consolidated_cal_preds,
         cohort_label=cohort_label,
         minimum_samples=min_cal_samples,
-        baseline_ece_bps=baseline_ece_bps,
+        baseline_ece_bps=ipc_baseline_ece_bps,
         max_ece_regression_bps=max_ece_regression_bps,
         nostr_private_key_hex=privkey,
         aux_rand=explicit_aux_rand,
@@ -1078,7 +1140,7 @@ def run_dream_rsi_evaluation(
 
     extensions = rsi_evidence.build_extensions_attachment(
         acal_calibration=consolidated_acal,
-        acal_ipc_calibration=acal_calibration,
+        acal_ipc_calibration=acal_ipc_calibration,
         alignment_metrics=alignment_metrics,
         coupled_trajectory=coupled_trajectory,
     )
@@ -1113,6 +1175,7 @@ def run_dream_rsi_evaluation(
             rollback_ref=rollback_ref,
         )
 
+    acal_calibration_dict = consolidated_acal.to_dict()
     report = {
         "script_version": SCRIPT_VERSION,
         "seed": int(seed),
@@ -1123,7 +1186,7 @@ def run_dream_rsi_evaluation(
         "dream_steps": int(dream_steps),
         "aborted": acal_gate.aborted,
         "abort_reason": acal_gate.reason,
-        "acal_calibration": consolidated_acal.to_dict(),
+        "acal_calibration": acal_calibration_dict,
         "acal_gate": acal_gate.to_dict(),
         "metrics": {
             "baseline": baseline_metrics,
@@ -1137,7 +1200,7 @@ def run_dream_rsi_evaluation(
             "rollback_ref": rollback_ref,
         },
         "worker_execution_id": worker_record["execution_id"] if worker_record is not None else None,
-        "acal_ipc_calibration": acal_calibration["calibration_report"],
+        "acal_ipc_calibration": acal_ipc_calibration["calibration_report"],
     }
 
     return {
@@ -1148,7 +1211,8 @@ def run_dream_rsi_evaluation(
         "evidence_bundle": evidence_bundle,
         "extensions": extensions,
         "worker_record": worker_record,
-        "acal_calibration": acal_calibration,
+        DREAM_RSI_ACAL_METRICS_KEY: acal_calibration_dict,
+        DREAM_RSI_ACAL_IPC_KEY: acal_ipc_calibration,
     }
 
 

@@ -1191,6 +1191,7 @@ def validate_artifact_bundle(
                     ext_path,
                     bundle=bundle,
                     require_lean_kernel=require_lean_kernel,
+                    require_acal_calibration=require_acal_calibration,
                     require_acal_ipc_calibration=require_acal_calibration,
                 )
             except Exception as exc:
@@ -1247,15 +1248,21 @@ def validate_artifact_bundle(
                 "alignment_metrics": alignment_check,
                 "coupled_trajectory": coupled_check,
                 "acal_calibration": (
+                    extensions_data.get("acal_calibration")
+                    if isinstance(extensions_data, dict)
+                    and isinstance(extensions_data.get("acal_calibration"), dict)
+                    else (
+                        extensions_data.get("acal_ipc_calibration", {}).get("calibration_report")
+                        if isinstance(extensions_data, dict)
+                        and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
+                        else None
+                    )
+                ),
+                "acal_ipc_calibration": (
                     extensions_data.get("acal_ipc_calibration", {}).get("calibration_report")
                     if isinstance(extensions_data, dict)
                     and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
-                    else (
-                        extensions_data.get("acal_calibration")
-                        if isinstance(extensions_data, dict)
-                        and isinstance(extensions_data.get("acal_calibration"), dict)
-                        else None
-                    )
+                    else None
                 ),
                 "agi_trajectory_compliance": trajectory_compliance,
             }
