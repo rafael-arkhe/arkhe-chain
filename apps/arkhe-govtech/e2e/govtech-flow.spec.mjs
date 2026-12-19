@@ -449,4 +449,60 @@ test.describe('Arkhe GovTech approval and simulator flow', () => {
     await ownerContext.close();
     await reviewerContext.close();
   });
+
+  test('e2e_govtech_deep_link_and_browser_back', async ({ page, browserName }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await loginAs(page, 'owner');
+    await expect(page.locator('.gov-app')).toBeVisible();
+
+    // 1. Direct deep link to a valid tab renders the requested section immediately
+    await page.goto('/?tab=policies');
+    await expect(page).toHaveURL(/\/\?tab=policies$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Regras antes do/i);
+    await expect(page.getByRole('button', { name: 'Políticas & alçadas', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/e2e-govtech-deeplink-policies.png', fullPage: true });
+    }
+
+    // 2. Reload preserves the active tab from the URL
+    await page.reload();
+    await expect(page).toHaveURL(/\/\?tab=policies$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Regras antes do/i);
+    await expect(page.getByRole('button', { name: 'Políticas & alçadas', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    // 3. Navigating between tabs updates URL history
+    await page.getByRole('button', { name: 'Evidências', exact: true }).click();
+    await expect(page).toHaveURL(/\/\?tab=evidence$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Cada transição/i);
+    await expect(page.getByRole('button', { name: 'Evidências', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    await page.getByRole('button', { name: 'Processos', exact: true }).click();
+    await expect(page).toHaveURL(/\/\?tab=cases$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Da proposta ao/i);
+
+    // 4. Browser Back and Forward restore previous/next tabs cleanly
+    await page.goBack();
+    await expect(page).toHaveURL(/\/\?tab=evidence$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Cada transição/i);
+    await expect(page.getByRole('button', { name: 'Evidências', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/\?tab=policies$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Regras antes do/i);
+    await expect(page.getByRole('button', { name: 'Políticas & alçadas', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    await page.goForward();
+    await expect(page).toHaveURL(/\/\?tab=evidence$/);
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/Cada transição/i);
+
+    // 5. Unknown tab parameter falls back cleanly to default overview without hydration errors
+    await page.goto('/?tab=invalida');
+    await expect(page.locator('.gov-pagehead h1')).toContainText(/O público exige/i);
+    await expect(page.getByRole('button', { name: 'Visão geral', exact: true })).toHaveAttribute('aria-current', 'page');
+
+    expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
+  });
 });

@@ -171,12 +171,6 @@ pub struct L4GovernanceGate {
     evaluator_keys: EvaluatorKeyRegistry,
 }
 
-/// Deprecated alias retained during migration from `MetacognitiveGate` to `L4GovernanceGate`.
-#[deprecated(
-    note = "Renamed to L4GovernanceGate to separate L4 governance from arkhe-metacognition::MetacognitiveGate"
-)]
-pub type MetacognitiveGate = L4GovernanceGate;
-
 impl Default for L4GovernanceGate {
     fn default() -> Self {
         Self::new()

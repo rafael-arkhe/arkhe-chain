@@ -155,6 +155,81 @@ test('credential registration: invitation, proof of possession and signed activa
     assert.equal(audit.data.events.some(entry => entry.event.action === 'credential-invitation-revoked' && entry.event.documentId === 'credential:' + revocable.id), true);
     assert.equal(auditIntegrity(), true);
   });
+  await t.test('caller tokens listing enforces auth, degrades honestly on 501/unconfigured, and never leaks secrets', async () => {
+    const http = await import('node:http');
+    assert.equal((await request('credentials/tokens')).status, 401);
+
+    const prevUrl = process.env.ARKHE_PROVENANCE_API_URL;
+    const prevAuth = process.env.ARKHE_PROVENANCE_AUTH_TOKEN;
+    delete process.env.ARKHE_PROVENANCE_API_URL;
+    delete process.env.ARKHE_PROVENANCE_AUTH_TOKEN;
+    try {
+      const unconfigured = await request('credentials/tokens', { user: 'owner' });
+      assert.equal(unconfigured.status, 503);
+      assert.equal(unconfigured.data.status, 'unavailable');
+      assert.match(unconfigured.data.error, /ARKHE_PROVENANCE_API_URL/i);
+
+      let mode = 'not_implemented';
+      const now = Math.floor(Date.now() / 1000);
+      const mockServer = http.createServer((req, res) => {
+        if (req.method === 'GET' && req.url === '/v1/auth/tokens') {
+          if (mode === 'not_implemented') {
+            res.writeHead(501, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ code: 'TOKEN_LIST_UNSUPPORTED' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              tokens: [
+                {
+                  token_id: 'nc_cred_preexisting_01',
+                  label: 'ci-auditor',
+                  seat: 'prod-core-01',
+                  subject: 'ci-auditor',
+                  scopes: ['verify:read'],
+                  created_at: now - 120,
+                  expires_at: now + 3480,
+                  revoked_at: null,
+                  token: 'arkhe_ct_never_expose_in_list',
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Not found' }));
+      });
+
+      await new Promise(resolve => mockServer.listen(0, '127.0.0.1', resolve));
+      const { port } = mockServer.address();
+      process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${port}`;
+      try {
+        const unavailable = await request('credentials/tokens', { user: 'owner' });
+        assert.equal(unavailable.status, 501);
+        assert.equal(unavailable.data.status, 'unavailable');
+        assert.match(unavailable.data.error, /não está disponível/i);
+
+        mode = 'ok';
+        const listed = await request('credentials/tokens', { user: 'owner' });
+        assert.equal(listed.status, 200);
+        assert.equal(listed.data.status, 'ok');
+        assert.equal(listed.data.tokens.length, 1);
+        assert.equal(listed.data.tokens[0].token_id, 'nc_cred_preexisting_01');
+        assert.equal(listed.data.tokens[0].label, 'ci-auditor');
+        assert.equal(listed.data.tokens[0].revoked_at, null);
+        assert.equal(JSON.stringify(listed.data).includes('arkhe_ct_never_expose_in_list'), false);
+      } finally {
+        mockServer.close();
+      }
+    } finally {
+      if (prevUrl === undefined) delete process.env.ARKHE_PROVENANCE_API_URL;
+      else process.env.ARKHE_PROVENANCE_API_URL = prevUrl;
+      if (prevAuth === undefined) delete process.env.ARKHE_PROVENANCE_AUTH_TOKEN;
+      else process.env.ARKHE_PROVENANCE_AUTH_TOKEN = prevAuth;
+    }
+  });
   await t.test('public invitation lookup is rate limited', async () => {
     let limited = false;
     for (let index = 0; index < 65; index++) {

@@ -449,4 +449,99 @@ body.light .btn.evidence:hover {background:#bae6fd;color:#0c5266;border-color:#0
 body.light .chain-badge.valid {background:#dcfce7;color:#14532d;border-color:#14532d}
 body.light .chain-badge.invalid {background:#fee2e2;color:#991b1b;border-color:#991b1b}
 body.light #identityHwBadge {background:var(--bg-deep);color:#334155;border-color:#475569}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.event-log-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.event-log-header h3 {
+  margin-bottom: 0;
+}
+.event-log-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.event-filter-input,
+.event-filter-select {
+  background: var(--bg-deep);
+  color: var(--text);
+  border: 1px solid var(--border-hi);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-family: monospace;
+  font-size: 0.78em;
+  min-height: 30px;
+}
+.event-filter-input {
+  flex: 1 1 130px;
+  min-width: 110px;
+}
+.event-filter-input::placeholder {
+  color: var(--text-faint);
+}
+.event-filter-select {
+  flex: 0 1 auto;
+}
+.event-pause-btn {
+  margin: 0;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.event-pause-btn.paused {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+.event-buffered-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warning);
+  color: #050510;
+  font-weight: bold;
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
+}
+.event-buffered-badge[hidden] {
+  display: none;
+}
+.event-log-empty {
+  color: var(--text-faint);
+  font-style: italic;
+}
+input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+body.light .event-filter-input,
+body.light .event-filter-select {
+  background: #ffffff;
+  color: #1a2a3a;
+  border-color: #94a9bc;
+}
+body.light .event-pause-btn.paused {
+  background: #fef3c7;
+  color: #78350f;
+  border-color: #b45309;
+}
+body.light .event-buffered-badge {
+  background: #805000;
+  color: #ffffff;
+}
 body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}
