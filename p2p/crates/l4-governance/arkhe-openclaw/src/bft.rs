@@ -1333,6 +1333,8 @@ pub struct BftConsensusSimulator {
     rsi_verifier: Option<Box<dyn RsiEvidenceVerifier>>,
     require_rsi_admission: bool,
     admitted_proposals: HashMap<Digest32, AdmittedProposalRecord>,
+    operational_envelope: BftOperationalEnvelope,
+    round_latencies_ms: HashMap<RoundKey, u64>,
 }
 
 fn map_rsi_verifier_error(err: RsiVerifierError) -> BftError {
@@ -1388,6 +1390,7 @@ impl BftConsensusSimulator {
         min_reputation_bps: u32,
     ) -> Result<Self, BftError> {
         validator_set.validate()?;
+        let operational_envelope = BftOperationalEnvelope::for_validator_set(&validator_set);
         Ok(Self {
             validator_set,
             votes: HashMap::new(),
@@ -1399,6 +1402,8 @@ impl BftConsensusSimulator {
             rsi_verifier: None,
             require_rsi_admission: false,
             admitted_proposals: HashMap::new(),
+            operational_envelope,
+            round_latencies_ms: HashMap::new(),
         })
     }
 
@@ -1481,7 +1486,39 @@ impl BftConsensusSimulator {
         self.jailed_validators.clear();
         self.equivocation_proofs.clear();
         self.admitted_proposals.clear();
+        self.round_latencies_ms.clear();
+        self.operational_envelope.min_active_validators =
+            BftOperationalEnvelope::for_validator_set(&self.validator_set).min_active_validators;
         Ok(&self.validator_set)
+    }
+
+    /// Retorna o [`BftOperationalEnvelope`] atualmente configurado no simulador.
+    pub fn operational_envelope(&self) -> &BftOperationalEnvelope {
+        &self.operational_envelope
+    }
+
+    /// Substitui o [`BftOperationalEnvelope`] utilizado nas avaliações de rodada e emissão de recibos.
+    pub fn set_operational_envelope(&mut self, envelope: BftOperationalEnvelope) {
+        self.operational_envelope = envelope;
+    }
+
+    /// Registra a latência observada (em milissegundos) para `(proposal_id, round)`.
+    pub fn record_round_latency(
+        &mut self,
+        proposal_id: Digest32,
+        round: u64,
+        observed_latency_ms: u64,
+    ) {
+        self.round_latencies_ms
+            .insert((proposal_id, round), observed_latency_ms);
+    }
+
+    /// Retorna a latência observada (em milissegundos) registrada para `(proposal_id, round)`.
+    pub fn observed_round_latency_ms(&self, proposal_id: &Digest32, round: u64) -> u64 {
+        self.round_latencies_ms
+            .get(&(*proposal_id, round))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Verifica e admite uma [`SelfImprovementProposal`] respaldada por um [`RsiEvidenceBundle`],
@@ -1571,6 +1608,13 @@ impl BftConsensusSimulator {
         pqc_key: &MlDsa65KeyPair,
         ed_key: &SigningKey,
     ) -> Result<BftApprovalReceipt, BftError> {
+        if let BftRoundState::Hold { reason } = self.evaluate_proposal(proposal_id, round) {
+            return Err(BftError::RoundInHold {
+                proposal_id: *proposal_id,
+                round,
+                reason,
+            });
+        }
         let admitted = self
             .admitted_proposals
             .get(proposal_id)
@@ -1810,6 +1854,9 @@ impl BftConsensusSimulator {
     #[cfg(test)]
     pub fn advance_epoch(self, byzantine_nodes: usize) -> Result<Self, BftError> {
         let next_validator_set = self.next_epoch_validator_set(byzantine_nodes)?;
+        let mut operational_envelope = self.operational_envelope;
+        operational_envelope.min_active_validators =
+            BftOperationalEnvelope::for_validator_set(&next_validator_set).min_active_validators;
         Ok(Self {
             validator_set: next_validator_set,
             votes: HashMap::new(),
@@ -1821,6 +1868,8 @@ impl BftConsensusSimulator {
             rsi_verifier: self.rsi_verifier,
             require_rsi_admission: self.require_rsi_admission,
             admitted_proposals: HashMap::new(),
+            operational_envelope,
+            round_latencies_ms: HashMap::new(),
         })
     }
 
@@ -1980,10 +2029,11 @@ impl BftConsensusSimulator {
         let round_key = (proposal_id, round);
         if !self.certificates.contains_key(&round_key) {
             let active_validators = self.eligible_validator_count();
+            let observed_latency_ms = self.observed_round_latency_ms(&proposal_id, round);
             if self
-                .validator_set
-                .check_active_byzantine_safety(active_validators)
-                .is_ok()
+                .operational_envelope
+                .check_hold(&self.validator_set, active_validators, observed_latency_ms)
+                .is_none()
             {
                 let matching_votes: Vec<BftVote> = self
                     .votes
@@ -2019,23 +2069,41 @@ impl BftConsensusSimulator {
         Ok(())
     }
 
-    /// Evaluates BFT 2/3+ quorum for a specific `(proposal_id, round)`.
-    ///
-    /// Once a `QuorumCertificate` is sealed for `(proposal_id, round)`, its verdict is immutable.
-    /// Otherwise, if active eligible validators fall below the `3f + 1` Byzantine safety bound
-    /// or remaining eligible validators are insufficient to reach `quorum`, returns `BftRoundState::Timeout`.
+    /// Avalia o quórum BFT de 2/3+ para `(proposal_id, round)` sob o
+    /// [`BftOperationalEnvelope`] configurado e a latência observada da rodada.
     pub fn evaluate_proposal(&self, proposal_id: &Digest32, round: u64) -> BftRoundState {
-        if let Some(cert) = self.certificates.get(&(*proposal_id, round)) {
-            return cert.verdict();
+        let observed_latency_ms = self.observed_round_latency_ms(proposal_id, round);
+        self.evaluate_proposal_in_envelope(
+            proposal_id,
+            round,
+            &self.operational_envelope,
+            observed_latency_ms,
+        )
+    }
+
+    /// Avalia a rodada `(proposal_id, round)` sob um [`BftOperationalEnvelope`] explícito
+    /// e a latência observada `observed_latency_ms`.
+    ///
+    /// Se o envelope operacional for violado (partição detectada, validadores ativos
+    /// elegíveis abaixo de `max(min_active_validators, 3f + 1, quorum)` ou
+    /// `observed_latency_ms > max_round_latency_ms`), retorna determinístico
+    /// [`BftRoundState::Hold`] em modo fail-closed.
+    pub fn evaluate_proposal_in_envelope(
+        &self,
+        proposal_id: &Digest32,
+        round: u64,
+        envelope: &BftOperationalEnvelope,
+        observed_latency_ms: u64,
+    ) -> BftRoundState {
+        let eligible_count = self.eligible_validator_count();
+        if let Some(reason) =
+            envelope.check_hold(&self.validator_set, eligible_count, observed_latency_ms)
+        {
+            return BftRoundState::Hold { reason };
         }
 
-        let eligible_count = self.eligible_validator_count();
-        if self
-            .validator_set
-            .check_active_byzantine_safety(eligible_count)
-            .is_err()
-        {
-            return BftRoundState::Timeout;
+        if let Some(cert) = self.certificates.get(&(*proposal_id, round)) {
+            return cert.verdict();
         }
 
         let mut approves = 0usize;
@@ -2066,19 +2134,6 @@ impl BftConsensusSimulator {
         } else {
             BftRoundState::InProgress
         }
-    }
-
-    /// Avalia a rodada `(proposal_id, round)` sob um [`BftOperationalEnvelope`] explícito
-    /// e a latência observada `observed_latency_ms`.
-    pub fn evaluate_proposal_in_envelope(
-        &self,
-        proposal_id: &Digest32,
-        round: u64,
-        envelope: &BftOperationalEnvelope,
-        observed_latency_ms: u64,
-    ) -> BftRoundState {
-        let _ = (envelope, observed_latency_ms);
-        self.evaluate_proposal(proposal_id, round)
     }
 }
 
@@ -2512,8 +2567,33 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::InProgress);
 
-        // Node 2 equivocates -> jailed! Now approves=1, rejects=1, jailed=1, remaining=1
-        // max approves = 2 < 3, max rejects = 2 < 3 -> Timeout immediately!
+        // 2 approves, 2 rejects com todos os 4 validadores elegíveis (>= 3f+1):
+        // max approves = 2 < 3, max rejects = 2 < 3 -> Timeout dentro do envelope!
+        sim.cast_vote(
+            BftVote::new_signed(&vset, keys[2].0.clone(), prop, true, 1, &keys[2].1).unwrap(),
+        )
+        .unwrap();
+        sim.cast_vote(
+            BftVote::new_signed(&vset, keys[3].0.clone(), prop, false, 1, &keys[3].1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::Timeout);
+    }
+
+    #[test]
+    fn test_evaluate_proposal_enters_hold_when_active_validators_below_3f_plus_1() {
+        // n = 4, f = 1 -> 3f + 1 = 4
+        let (vset, keys) = make_validator_swarm("arkhe-hold-subquorum", 1, 4, 1);
+        let mut sim = make_enrolled_sim(&vset);
+        let prop = arkhe_core::hash_blake3(b"proposal_hold_subquorum");
+
+        sim.cast_vote(
+            BftVote::new_signed(&vset, keys[0].0.clone(), prop, true, 1, &keys[0].1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::InProgress);
+
+        // Equivocação de keys[2] reduz validadores elegíveis de 4 para 3 (< 3f + 1 = 4) -> Hold!
         sim.cast_vote(
             BftVote::new_signed(&vset, keys[2].0.clone(), prop, true, 1, &keys[2].1).unwrap(),
         )
@@ -2521,7 +2601,78 @@ pub(crate) mod tests {
         let _ = sim.cast_vote(
             BftVote::new_signed(&vset, keys[2].0.clone(), prop, false, 1, &keys[2].1).unwrap(),
         );
-        assert_eq!(sim.evaluate_proposal(&prop, 1), BftRoundState::Timeout);
+        assert!(matches!(
+            sim.evaluate_proposal(&prop, 1),
+            BftRoundState::Hold { .. }
+        ));
+    }
+
+    #[test]
+    fn test_evaluate_proposal_enters_hold_on_latency_and_partition_and_blocks_receipt() {
+        let trusted_privkey = [0x61u8; 32];
+        let (valid_bundle, acc_hash) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy = RsiVerificationPolicy::with_training_defaults(vec![valid_bundle
+            .nostr_event
+            .pubkey
+            .clone()]);
+        let prop = SelfImprovementProposal::new(
+            "agent-hold-envelope".into(),
+            "test operational envelope hold".into(),
+            "bafk2-hold-envelope".into(),
+            acc_hash,
+            1_770_000_500,
+            ProposalScope::Standard,
+        );
+        let pqc_key = MlDsa65KeyPair::generate();
+        let ed_key = SigningKey::from_bytes(&[0x72u8; 32]);
+
+        let (vset, keys) = make_validator_swarm("arkhe-hold-latency", 1, 4, 1);
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        *sim.reputation_tracker_mut() = make_enrolled_tracker(&vset);
+        sim.admit_proposal(&prop, &valid_bundle).unwrap();
+
+        for (voter_id, signing_key) in &keys[0..3] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        // Latência acima do orçamento operacional -> Hold determinístico e bloqueio de recibo.
+        let max_latency = sim.operational_envelope().max_round_latency_ms;
+        sim.record_round_latency(prop.proposal_id, 1, max_latency + 1);
+        assert!(matches!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+        assert!(matches!(
+            sim.issue_approval_receipt(&prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::RoundInHold { .. })
+        ));
+
+        // Latência restaurada dentro do envelope, mas partição detectada -> permanece em Hold.
+        sim.record_round_latency(prop.proposal_id, 1, max_latency);
+        let mut partitioned_envelope = sim.operational_envelope().clone();
+        partitioned_envelope.partition_detected = true;
+        sim.set_operational_envelope(partitioned_envelope);
+        assert!(matches!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::Hold { .. }
+        ));
+        assert!(matches!(
+            sim.issue_approval_receipt(&prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::RoundInHold { .. })
+        ));
     }
 
     #[test]
