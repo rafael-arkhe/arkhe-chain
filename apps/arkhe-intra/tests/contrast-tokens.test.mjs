@@ -549,3 +549,57 @@ test('WCAG 2.2 SC 1.4.11: API keys input and directory modal button borders meet
     }
   }
 });
+
+test('WCAG 2.2 SC 1.4.11: .draft-template-pill and .billing-segmented borders use var(--border-control) and meet >= 3:1', () => {
+  const editorDraftsRules = parseTopLevelRules(
+    readFileSync(join(root, 'app/editor-drafts.css'), 'utf8'),
+  );
+
+  const cases = [
+    {
+      file: 'editor-drafts.css',
+      rules: editorDraftsRules,
+      selector: '.draft-template-pill',
+      lightSurfaces: ['#ffffff'],
+    },
+    {
+      file: 'billing.css',
+      rules: billingRules,
+      selector: '.billing-segmented',
+      lightSurfaces: ['#ffffff', '#f8fafc'],
+    },
+  ];
+
+  for (const item of cases) {
+    const rule = item.rules.get(item.selector);
+    assert.ok(rule, `${item.file} must define ${item.selector}`);
+
+    const rawBorder = rule.get('border');
+    assert.ok(rawBorder, `${item.selector} must declare border`);
+
+    const borderColorDecl = extractBorderColor(rawBorder);
+    assert.equal(
+      borderColorDecl,
+      'var(--border-control)',
+      `${item.selector} border must use var(--border-control), got "${rawBorder}"`,
+    );
+
+    const lightBorderHex = resolveColor(borderColorDecl, lightTokens);
+    for (const surface of item.lightSurfaces) {
+      const surfaceHex = resolveColor(surface, lightTokens);
+      const ratio = contrastRatio(lightBorderHex, surfaceHex);
+      assert.ok(
+        ratio >= 3.0,
+        `${item.selector} (light) border ${lightBorderHex} vs ${surface} (${surfaceHex}) must be >= 3:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    const darkBorderHex = resolveColor(borderColorDecl, darkTokens);
+    const darkSurfaceHex = resolveColor('var(--arkhe-surface-lowest)', darkTokens);
+    const darkRatio = contrastRatio(darkBorderHex, darkSurfaceHex);
+    assert.ok(
+      darkRatio >= 3.0,
+      `${item.selector} (dark) border ${darkBorderHex} vs var(--arkhe-surface-lowest) (${darkSurfaceHex}) must be >= 3:1, got ${darkRatio.toFixed(2)}:1`,
+    );
+  }
+});
