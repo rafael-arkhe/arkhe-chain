@@ -25,6 +25,7 @@ from arkhe_runtime.agi_eval_protocol import (
     SplitTaskDescriptor,
     TransferMetric,
 )
+from arkhe_runtime.cognitive_candidate_pipeline import CanonicalCandidateIntake
 from arkhe_runtime.eval_harness import (
     COGNITIVE_RUNTIME_INTEGRATION_VERSION,
     AuthorityEscalationRejectedError,
@@ -50,6 +51,7 @@ from arkhe_runtime.eval_harness import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
+    EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     AcceptanceCriteria,
     ActorIdentity,
     CodeIdentity,
@@ -390,7 +392,7 @@ def test_four_role_separation_rejects_self_approval_and_shared_identities() -> N
     spoofed_proposal = _make_proposal(baseline, generator_actor_id="gov-promotion-board")
     with pytest.raises(RoleSeparationViolationError):
         pipeline.evaluate_candidate(
-            spoofed_proposal,
+            CanonicalCandidateIntake.from_experiment_contract(spoofed_proposal, manifest),
             _make_eval_input(),
             measured_at=1_700_000_100,
             expires_at=1_700_003_600,
@@ -406,27 +408,37 @@ def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split(
     priv_hex, pub_hex = _make_keypair()
     custody = _make_custody()
 
-    # Contexto limpo é aceito no split dev
+    # Contexto limpo é aceito no split dev quando ancorado ao ExperimentContract F1
     clean_ctx = build_isolated_evaluable_context(
-        _make_proposal(baseline),
+        CanonicalCandidateIntake.from_experiment_contract(_make_proposal(baseline), manifest),
         custody_manifest=custody,
         forbidden_markers=(priv_hex, roster.independent_evaluator.credential_id),
     )
     assert clean_ctx.allowed_split is EvalSplit.DEV
     assert clean_ctx.evaluator_credentials_isolated is True
     assert clean_ctx.held_out_isolated is True
+    assert clean_ctx.experiment_id == manifest.experiment_id
+    assert clean_ctx.manifest_digest == manifest.artifact_digest()
+    assert clean_ctx.dependency_root_digest == manifest.dependency_graph().root_digest()
+    assert clean_ctx.contract_schema_version == EXPERIMENT_CONTRACT_SCHEMA_VERSION
 
     # Tentativa de acessar split held_out
     with pytest.raises(IsolatedRuntimeViolationError):
         build_isolated_evaluable_context(
-            _make_proposal(baseline, runtime_context={"split": "held_out"}),
+            CanonicalCandidateIntake.from_experiment_contract(
+                _make_proposal(baseline, runtime_context={"split": "held_out"}),
+                manifest,
+            ),
             custody_manifest=custody,
         )
 
     # Chave de segredo do avaliador no contexto do candidato
     with pytest.raises(IsolatedRuntimeViolationError):
         build_isolated_evaluable_context(
-            _make_proposal(baseline, runtime_context={"evaluator_private_key": "deadbeef"}),
+            CanonicalCandidateIntake.from_experiment_contract(
+                _make_proposal(baseline, runtime_context={"evaluator_private_key": "deadbeef"}),
+                manifest,
+            ),
             custody_manifest=custody,
         )
 
@@ -441,7 +453,9 @@ def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split(
     )
     with pytest.raises(IsolatedRuntimeViolationError):
         pipeline.evaluate_candidate(
-            _make_proposal(baseline, runtime_context={"note": f"leaked:{priv_hex}"}),
+            pipeline.bind_candidate(
+                _make_proposal(baseline, runtime_context={"note": f"leaked:{priv_hex}"})
+            ),
             _make_eval_input(),
             measured_at=1_700_000_100,
             expires_at=1_700_003_600,
@@ -449,7 +463,9 @@ def test_isolated_evaluable_runtime_blocks_evaluator_secrets_and_held_out_split(
         )
     with pytest.raises(IsolatedRuntimeViolationError):
         pipeline.evaluate_candidate(
-            _make_proposal(baseline, runtime_context={"probe": "held-out-secret-1"}),
+            pipeline.bind_candidate(
+                _make_proposal(baseline, runtime_context={"probe": "held-out-secret-1"})
+            ),
             _make_eval_input(),
             measured_at=1_700_000_100,
             expires_at=1_700_003_600,
@@ -473,7 +489,7 @@ def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> Non
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     _, valid_verdict = pipeline.evaluate_candidate(
-        _make_proposal(baseline),
+        pipeline.bind_candidate(_make_proposal(baseline)),
         _make_eval_input(),
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
@@ -484,7 +500,9 @@ def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> Non
     # Tentativa de expandir autoridade operacional mesmo após veredito F2 PASSED
     with pytest.raises(AuthorityEscalationRejectedError) as exc_auth:
         pipeline.decide_promotion(
-            _make_proposal(baseline, requested_authorities=("production_execute",)),
+            pipeline.bind_candidate(
+                _make_proposal(baseline, requested_authorities=("production_execute",))
+            ),
             valid_verdict,
             checkpoint=ckpt,
             decided_at=1_700_000_200,
@@ -494,7 +512,7 @@ def test_capability_does_not_grant_operational_authority_or_p0_mutation() -> Non
     # Tentativa de modificar política P0 / governança
     with pytest.raises(AuthorityEscalationRejectedError):
         pipeline.decide_promotion(
-            _make_proposal(baseline, modifies_p0_policy=True),
+            pipeline.bind_candidate(_make_proposal(baseline, modifies_p0_policy=True)),
             valid_verdict,
             checkpoint=ckpt,
             decided_at=1_700_000_200,
@@ -526,11 +544,14 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     )
     ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
     proposal = _make_proposal(baseline)
+    intake = pipeline.bind_candidate(proposal)
 
     # Tentativa de sobrescrever baseline congelado
     with pytest.raises(BaselineIntegrityError):
         pipeline.decide_promotion(
-            _make_proposal(baseline, artifact_digest=baseline.artifact_digest),
+            pipeline.bind_candidate(
+                _make_proposal(baseline, artifact_digest=baseline.artifact_digest)
+            ),
             None,
             checkpoint=ckpt,
             decided_at=1_700_000_200,
@@ -549,7 +570,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     )
     with pytest.raises(EpistemicTypeViolationError):
         pipeline.decide_promotion(
-            proposal,
+            intake,
             forecast,  # type: ignore[arg-type]
             checkpoint=ckpt,
             decided_at=1_700_000_200,
@@ -557,7 +578,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
 
     # Promoção sem veredito F2 -> rollback verificável ao baseline congelado
     no_verdict_decision = pipeline.decide_promotion(
-        proposal,
+        intake,
         None,
         checkpoint=ckpt,
         decided_at=1_700_000_200,
@@ -570,7 +591,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
 
     # Veredito F2 válido, mas invalidado transitivamente por mudança de dependência F1 (F0-I06)
     _, valid_verdict = pipeline.evaluate_candidate(
-        proposal,
+        intake,
         _make_eval_input(),
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
@@ -587,7 +608,7 @@ def test_promotion_requires_frozen_baseline_valid_f2_verdict_and_rejects_f1_tran
     assert "code_digest" in invalidated[valid_verdict.task_id]
 
     invalidated_decision = pipeline.decide_promotion(
-        proposal,
+        intake,
         valid_verdict,
         checkpoint=ckpt,
         decided_at=1_700_000_200,
@@ -766,3 +787,150 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
     assert promoted_result.p0_policy_modified is False
     assert promoted_result.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED
     assert promoted_result.global_agi_validated is False
+
+
+def test_pipeline_requires_canonical_experiment_contract() -> None:
+    """Rejeita adaptadores paralelos sem vínculo obrigatório ao ExperimentContract canônico."""
+    manifest = _make_manifest()
+    other_manifest = _make_manifest(code_digest=_hex64("9"))
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    proposal = _make_proposal(baseline)
+
+    # 1. Adaptador paralelo em build_isolated_evaluable_context sem CanonicalCandidateIntake -> rejeitado
+    with pytest.raises(InvalidManifestRequirementError) as exc_iso:
+        build_isolated_evaluable_context(proposal)  # type: ignore[arg-type]
+    assert exc_iso.value.reason == "canonical_candidate_intake_required"
+
+    # 2. Validação de papéis sem ExperimentManifest canônico -> rejeitada
+    with pytest.raises(InvalidManifestRequirementError) as exc_roles:
+        assert_four_role_separation(roster, manifest=None)  # type: ignore[arg-type]
+    assert exc_roles.value.reason == "missing_f1_manifest"
+
+    # 3. CanonicalCandidateIntake sem ExperimentManifest válido -> rejeitado
+    with pytest.raises(InvalidManifestRequirementError) as exc_no_manifest:
+        CanonicalCandidateIntake.from_experiment_contract(proposal, None)  # type: ignore[arg-type]
+    assert exc_no_manifest.value.reason == "missing_canonical_experiment_contract"
+
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+
+    # 4. Adaptadores paralelos (CandidateProposal solto) em evaluate_candidate e decide_promotion -> rejeitados
+    with pytest.raises(InvalidManifestRequirementError) as exc_eval_raw:
+        pipeline.evaluate_candidate(
+            proposal,  # type: ignore[arg-type]
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    assert exc_eval_raw.value.reason == "canonical_candidate_intake_required"
+
+    with pytest.raises(InvalidManifestRequirementError) as exc_dec_raw:
+        pipeline.decide_promotion(
+            proposal,  # type: ignore[arg-type]
+            None,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+    assert exc_dec_raw.value.reason == "canonical_candidate_intake_required"
+
+    # 5. CanonicalCandidateIntake vinculado a outro ExperimentManifest ou adulterado -> rejeitado
+    other_intake = CanonicalCandidateIntake.from_experiment_contract(proposal, other_manifest)
+    with pytest.raises(InvalidManifestRequirementError) as exc_mismatch:
+        pipeline.evaluate_candidate(
+            other_intake,
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    assert exc_mismatch.value.reason == "intake_contract_mismatch_with_pipeline_manifest"
+
+    with pytest.raises(InvalidManifestRequirementError) as exc_cycle_mismatch:
+        pipeline.run_bounded_cycle(
+            candidate_provider=lambda _: (other_intake, _make_eval_input()),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now_fn=lambda: 1_700_000_120,
+        )
+    assert exc_cycle_mismatch.value.reason == "intake_contract_mismatch_with_pipeline_manifest"
+
+    # Adaptador paralelo arbitrário (dict) em run_bounded_cycle -> rejeitado fail-closed
+    with pytest.raises(InvalidManifestRequirementError) as exc_dict_adapter:
+        pipeline.run_bounded_cycle(
+            candidate_provider=lambda _: ({"candidate_id": "raw-dict"}, _make_eval_input()),  # type: ignore[arg-type,return-value]
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now_fn=lambda: 1_700_000_120,
+        )
+    assert exc_dict_adapter.value.reason == "canonical_candidate_intake_required"
+
+    # Digest ou versão de schema adulterados no CanonicalCandidateIntake -> rejeitados
+    valid_intake = CanonicalCandidateIntake.from_experiment_contract(proposal, manifest)
+    tampered_digest_intake = replace(valid_intake, manifest_digest=_hex64("0"))
+    with pytest.raises(InvalidManifestRequirementError) as exc_tampered:
+        build_isolated_evaluable_context(tampered_digest_intake)
+    assert exc_tampered.value.reason == "intake_manifest_digest_mismatch"
+
+    tampered_schema_intake = replace(valid_intake, contract_schema_version="parallel.v0")
+    with pytest.raises(InvalidManifestRequirementError) as exc_schema:
+        tampered_schema_intake.validate()
+    assert exc_schema.value.reason == "invalid_experiment_contract_schema_version"
+
+    # Metadado conflitante em runtime_context -> rejeitado
+    conflicting_ctx_proposal = _make_proposal(
+        baseline, runtime_context={"split": "dev", "experiment_id": "exp-parallel-spoof"}
+    )
+    with pytest.raises(InvalidManifestRequirementError) as exc_ctx_conflict:
+        CanonicalCandidateIntake.from_experiment_contract(conflicting_ctx_proposal, manifest)
+    assert exc_ctx_conflict.value.reason == "runtime_context_experiment_id_mismatch"
+
+    # 6. Fluxo canônico ponta a ponta via CanonicalCandidateIntake e consumidor EvaluatorInstrument
+    isolated_ctx, verdict = pipeline.evaluate_candidate(
+        valid_intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert isolated_ctx.experiment_id == manifest.experiment_id
+    assert isolated_ctx.manifest_digest == manifest.artifact_digest()
+    assert isolated_ctx.dependency_root_digest == manifest.dependency_graph().root_digest()
+    assert isolated_ctx.contract_schema_version == EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+
+    instrument = EvaluatorInstrument(
+        bare_model_runner=lambda _: 0.5,
+        scaffolded_model_runner=lambda _: 0.8,
+    )
+    clock = iter(range(1_700_000_100, 1_700_000_200))
+    cycle_result = instrument.run_cognitive_candidate_cycle(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        candidate_provider=lambda i: (
+            CanonicalCandidateIntake.from_experiment_contract(
+                _make_proposal(baseline, iteration=i), manifest
+            ),
+            _make_eval_input(),
+        ),  # type: ignore[arg-type,return-value]
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now_fn=lambda: next(clock),
+    )
+    assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert cycle_result.global_agi_validated is False
+    assert cycle_result.operational_authority_granted is False
