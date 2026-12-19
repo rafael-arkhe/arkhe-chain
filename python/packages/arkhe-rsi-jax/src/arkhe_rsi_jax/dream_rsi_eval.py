@@ -86,7 +86,7 @@ class DreamRSIEvaluationResult(TypedDict):
     extensions: dict[str, Any]
     worker_record: dict[str, Any] | None
     acal_calibration: dict[str, int | str]
-    acal_ipc_calibration: dict[str, Any]
+    acal_ipc_calibration: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -826,6 +826,11 @@ def _prepare_dream_nostr_event(
     )
 
 
+_ACAL_IPC_ABORT_REASONS = frozenset(
+    {"ece_regression", "ece_ceiling_exceeded", "brier_ceiling_exceeded"}
+)
+
+
 def run_dream_rsi_evaluation(
     *,
     seed: int = DEFAULT_SEED,
@@ -863,7 +868,19 @@ def run_dream_rsi_evaluation(
         | None
     ) = None,
 ) -> DreamRSIEvaluationResult:
-    """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed."""
+    """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed.
+
+    Contrato de retorno estruturado:
+    - ``aborted`` (``bool``) e ``abort_reason`` (``str | None``): refletem aborto fail-closed
+      tanto do gate ``evaluate_acal_calibration_gate`` quanto do verificador ``acal-ipc/v2``
+      (``ece_regression``, ``ece_ceiling_exceeded`` e ``brier_ceiling_exceeded``).
+    - Em caso de aborto, ``worker_record`` é ``None`` e
+      ``report["handoff_refs"]["candidate_ref"] == report["handoff_refs"]["baseline_ref"]``.
+    - ``acal_calibration`` (no retorno de topo, em ``report`` e em ``extensions``) guarda
+      ``AcalCalibrationMetrics``, enquanto ``acal_ipc_calibration`` guarda o bloco assinado
+      ``acal-ipc/v2`` (ou ``None`` se abortado por erro de teto no verificador ``acal-ipc/v2``),
+      eliminando colisão de esquema sob ``acal_calibration``.
+    """
     if not math.isfinite(lr) or lr <= 0.0:
         raise ValueError(f"lr deve ser finito e positivo, recebido: {lr!r}")
     if not math.isfinite(dream_lr) or dream_lr <= 0.0:
@@ -1108,35 +1125,47 @@ def run_dream_rsi_evaluation(
         provenance=acal_provenance,
         tau_status=acal_tau_status,
     )
-    if acal_gate.aborted:
-        ipc_baseline_ece_bps: int | None = None
-    elif calibration_evaluator is None:
-        ipc_baseline_ece_bps = baseline_acal.ece_bps
-    else:
-        baseline_cal_preds_fallback = _stage_calibration_predictions(
-            baseline_params,
-            benchmarks["base_train"],
-            benchmarks["heldout_eval"],
-            error_threshold=error_threshold,
-        )
-        baseline_cal_report = rsi_evidence.verify_acal_rsi_calibration(
-            acal_ipc,
-            baseline_cal_preds_fallback,
-            cohort_label=f"{cohort_label}/baseline",
-            minimum_samples=min(16, len(baseline_cal_preds_fallback)),
-        )
-        ipc_baseline_ece_bps = int(baseline_cal_report["ece_bps"])
+    acal_ipc_calibration: dict[str, Any] | None = None
+    ipc_abort_reason: str | None = None
+    try:
+        if acal_gate.aborted:
+            ipc_baseline_ece_bps: int | None = None
+        elif calibration_evaluator is None:
+            ipc_baseline_ece_bps = baseline_acal.ece_bps
+        else:
+            baseline_cal_preds_fallback = _stage_calibration_predictions(
+                baseline_params,
+                benchmarks["base_train"],
+                benchmarks["heldout_eval"],
+                error_threshold=error_threshold,
+            )
+            baseline_cal_report = rsi_evidence.verify_acal_rsi_calibration(
+                acal_ipc,
+                baseline_cal_preds_fallback,
+                cohort_label=f"{cohort_label}/baseline",
+                minimum_samples=min(16, len(baseline_cal_preds_fallback)),
+            )
+            ipc_baseline_ece_bps = int(baseline_cal_report["ece_bps"])
 
-    acal_ipc_calibration = rsi_evidence.build_acal_calibration_block(
-        acal_ipc=acal_ipc,
-        predictions=consolidated_cal_preds,
-        cohort_label=cohort_label,
-        minimum_samples=min_cal_samples,
-        baseline_ece_bps=ipc_baseline_ece_bps,
-        max_ece_regression_bps=max_ece_regression_bps,
-        nostr_private_key_hex=privkey,
-        aux_rand=explicit_aux_rand,
-    )
+        acal_ipc_calibration = rsi_evidence.build_acal_calibration_block(
+            acal_ipc=acal_ipc,
+            predictions=consolidated_cal_preds,
+            cohort_label=cohort_label,
+            minimum_samples=min_cal_samples,
+            baseline_ece_bps=ipc_baseline_ece_bps,
+            max_ece_regression_bps=max_ece_regression_bps,
+            nostr_private_key_hex=privkey,
+            aux_rand=explicit_aux_rand,
+        )
+    except rsi_evidence.SchemaValidationError as exc:
+        if exc.reason not in _ACAL_IPC_ABORT_REASONS:
+            raise
+        ipc_abort_reason = exc.reason
+
+    aborted = bool(acal_gate.aborted or ipc_abort_reason is not None)
+    abort_reason = acal_gate.reason if acal_gate.aborted else ipc_abort_reason
+    if aborted:
+        candidate_ref = baseline_ref
 
     extensions = rsi_evidence.build_extensions_attachment(
         acal_calibration=consolidated_acal,
@@ -1167,7 +1196,7 @@ def run_dream_rsi_evaluation(
         trusted_pubkeys={evidence_bundle["nostr_event"]["pubkey"]},
     )
     worker_record: dict[str, Any] | None = None
-    if not acal_gate.aborted:
+    if not aborted:
         worker_record = arkhe_chain_handoff.build_worker_execution_record(
             baseline_ref=baseline_ref,
             candidate_ref=candidate_ref,
@@ -1184,8 +1213,8 @@ def run_dream_rsi_evaluation(
         "base_steps": int(base_steps),
         "adapt_steps": int(adapt_steps),
         "dream_steps": int(dream_steps),
-        "aborted": acal_gate.aborted,
-        "abort_reason": acal_gate.reason,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
         "acal_calibration": acal_calibration_dict,
         "acal_gate": acal_gate.to_dict(),
         "metrics": {
@@ -1200,12 +1229,14 @@ def run_dream_rsi_evaluation(
             "rollback_ref": rollback_ref,
         },
         "worker_execution_id": worker_record["execution_id"] if worker_record is not None else None,
-        "acal_ipc_calibration": acal_ipc_calibration["calibration_report"],
+        "acal_ipc_calibration": (
+            acal_ipc_calibration["calibration_report"] if acal_ipc_calibration is not None else None
+        ),
     }
 
     return {
-        "aborted": acal_gate.aborted,
-        "abort_reason": acal_gate.reason,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
         "acal_gate": acal_gate.to_dict(),
         "report": report,
         "evidence_bundle": evidence_bundle,

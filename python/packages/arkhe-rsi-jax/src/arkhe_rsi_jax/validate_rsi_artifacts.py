@@ -1383,7 +1383,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--require-acal-calibration",
         action="store_true",
-        help="Exige bloco acal_calibration (acal-ipc/v2) validado em cada anexo rsi_extensions.v1.",
+        help=(
+            "Exige blocos acal_calibration e acal_ipc_calibration (acal-ipc/v2) "
+            "validados e consistentes em cada anexo rsi_extensions.v1."
+        ),
     )
     parser.add_argument(
         "--split-ablation-reports",

@@ -352,3 +352,181 @@ def test_rsi_core_records_deterministic_windowed_calibration_summary_and_aborts_
     assert hist_aborted["aborted"] is True
     assert hist_aborted["abort_reason"] == "acal_ece_regression_exceeded"
     assert len(hist_aborted["acal_calibration"]) == 2
+
+
+def test_dream_rsi_aborts_fail_closed_on_acal_ipc_ece_regression_without_mock(tmp_path):
+    """Regressão real de ECE no caminho verify_acal_rsi_calibration aborta fail-closed sem mock."""
+    res = dream_rsi_eval.run_dream_rsi_evaluation(
+        seed=1,
+        dim=8,
+        out_dim=2,
+        base_steps=10,
+        adapt_steps=8,
+        dream_steps=4,
+        nostr_private_key_hex=TEST_PRIVKEY_HEX,
+        created_at=1770000700,
+        max_ece_regression_bps=0,
+    )
+
+    # Fonte única ACAL: o próprio gate detecta a regressão real de ECE sem mock
+    assert res["acal_gate"]["aborted"] is True
+    assert res["aborted"] is True
+    assert res["abort_reason"] == "acal_ece_regression_exceeded"
+    assert res["report"]["aborted"] is True
+    assert res["report"]["abort_reason"] == "acal_ece_regression_exceeded"
+
+    # Fail-closed: sem promoção nem WorkerExecutionRecord, candidate_ref == baseline_ref
+    assert res["worker_record"] is None
+    assert res["report"]["worker_execution_id"] is None
+    assert (
+        res["report"]["handoff_refs"]["candidate_ref"]
+        == res["report"]["handoff_refs"]["baseline_ref"]
+    )
+
+    # Contrato unificado sem colisão de esquema sob acal_calibration
+    assert res["acal_calibration"] == res["report"]["acal_calibration"]
+    assert res["acal_calibration"] == res["extensions"]["acal_calibration"]
+    assert isinstance(res["acal_ipc_calibration"], dict)
+    assert res["acal_ipc_calibration"] == res["extensions"]["acal_ipc_calibration"]
+    assert (
+        res["report"]["acal_ipc_calibration"] == res["acal_ipc_calibration"]["calibration_report"]
+    )
+    assert (
+        res["report"]["acal_calibration"]["ece_bps"]
+        == res["report"]["acal_ipc_calibration"]["ece_bps"]
+    )
+    assert (
+        res["report"]["acal_calibration"]["brier_ppm"]
+        == res["report"]["acal_ipc_calibration"]["brier_ppm"]
+    )
+
+    # validate_rsi_artifacts com --require-acal-calibration aceita anexo com acal_calibration
+    artifact_dir = tmp_path / "aborted_acal_only"
+    ev_path = artifact_dir / "evidence" / "dream_rsi.json"
+    ext_path = rsi_evidence.default_extensions_path(ev_path)
+    rsi_evidence.write_evidence_bundle(ev_path, res["evidence_bundle"])
+    rsi_evidence.write_extensions_attachment(ext_path, res["extensions"])
+
+    summary = validate_rsi_artifacts.validate_artifact_bundle(
+        artifact_dir,
+        require_checkpoints=False,
+        require_evidence=False,
+        require_ablation=False,
+        require_acal_calibration=True,
+        trusted_pubkeys=[TEST_PUBKEY_HEX],
+    )
+    assert len(summary["evidence_bundles"]) == 1
+    assert (
+        summary["evidence_bundles"][0]["acal_calibration"]["ece_bps"]
+        == res["report"]["acal_calibration"]["ece_bps"]
+    )
+
+    # Anexo sem acal_calibration nem acal_ipc_calibration continua sendo rejeitado fail-closed
+    empty_dir = tmp_path / "missing_both_acal"
+    empty_ev_path = empty_dir / "evidence" / "dream_rsi.json"
+    empty_ext_path = rsi_evidence.default_extensions_path(empty_ev_path)
+    stripped_ext = {
+        k: v
+        for k, v in res["extensions"].items()
+        if k not in ("acal_calibration", "acal_ipc_calibration")
+    }
+    stripped_digest = rsi_evidence.compute_extensions_digest(stripped_ext)
+    stripped_bundle = dict(res["evidence_bundle"])
+    stripped_content = rsi_evidence.parse_nostr_content(stripped_bundle["nostr_event"])
+    stripped_tags = [
+        t for t in stripped_bundle["nostr_event"]["tags"] if not (t and t[0] == "ext_digest")
+    ]
+    stripped_tags.append(["ext_digest", stripped_digest])
+    stripped_bundle["nostr_event"] = rsi_evidence.sign_nostr_event(
+        stripped_content,
+        TEST_PRIVKEY_HEX,
+        created_at=stripped_bundle["nostr_event"]["created_at"],
+        kind=stripped_bundle["nostr_event"]["kind"],
+        tags=stripped_tags,
+        aux_rand=b"\x09" * 32,
+    )
+    rsi_evidence.write_evidence_bundle(empty_ev_path, stripped_bundle)
+    rsi_evidence.write_extensions_attachment(empty_ext_path, stripped_ext)
+
+    with pytest.raises(validate_rsi_artifacts.ArtifactValidationError):
+        validate_rsi_artifacts.validate_artifact_bundle(
+            empty_dir,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_acal_calibration=True,
+            trusted_pubkeys=[TEST_PUBKEY_HEX],
+        )
+
+
+@pytest.mark.parametrize("ceiling_reason", ["ece_ceiling_exceeded", "brier_ceiling_exceeded"])
+def test_dream_rsi_converts_acal_ipc_ceiling_errors_to_structured_abort(
+    monkeypatch, ceiling_reason
+):
+    """Erros de teto ECE/Brier em verify_acal_rsi_calibration viram aborto fail-closed estruturado."""
+    real_verify = rsi_evidence.verify_acal_rsi_calibration
+
+    def _verify_with_ceiling(*args, **kwargs):
+        if kwargs.get("baseline_ece_bps") is not None:
+            raise rsi_evidence.SchemaValidationError(
+                f"{ceiling_reason}: simulado para teste de teto",
+                reason=ceiling_reason,
+            )
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(rsi_evidence, "verify_acal_rsi_calibration", _verify_with_ceiling)
+
+    res = dream_rsi_eval.run_dream_rsi_evaluation(
+        seed=0,
+        dim=8,
+        out_dim=2,
+        base_steps=6,
+        adapt_steps=4,
+        dream_steps=2,
+        nostr_private_key_hex=TEST_PRIVKEY_HEX,
+        created_at=1770000701,
+        max_ece_regression_bps=10_000,
+    )
+    assert res["aborted"] is True
+    assert res["abort_reason"] == ceiling_reason
+    assert res["report"]["aborted"] is True
+    assert res["report"]["abort_reason"] == ceiling_reason
+    assert res["worker_record"] is None
+    assert res["acal_ipc_calibration"] is None
+    assert res["acal_calibration"] == res["report"]["acal_calibration"]
+    assert (
+        res["report"]["handoff_refs"]["candidate_ref"]
+        == res["report"]["handoff_refs"]["baseline_ref"]
+    )
+
+
+def test_dream_rsi_reraises_non_calibration_schema_validation_errors(monkeypatch):
+    """Erros de integridade/proveniência em verify_acal_rsi_calibration continuam falhando fechado."""
+    real_verify = rsi_evidence.verify_acal_rsi_calibration
+    call_count = 0
+
+    def _verify_with_integrity_error(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return real_verify(*args, **kwargs)
+        raise rsi_evidence.SchemaValidationError(
+            "invalid_provenance_tau: forjado",
+            reason="invalid_provenance_tau",
+        )
+
+    monkeypatch.setattr(rsi_evidence, "verify_acal_rsi_calibration", _verify_with_integrity_error)
+
+    with pytest.raises(rsi_evidence.SchemaValidationError) as exc_info:
+        dream_rsi_eval.run_dream_rsi_evaluation(
+            seed=0,
+            dim=8,
+            out_dim=2,
+            base_steps=6,
+            adapt_steps=4,
+            dream_steps=2,
+            nostr_private_key_hex=TEST_PRIVKEY_HEX,
+            created_at=1770000702,
+            max_ece_regression_bps=10_000,
+        )
+    assert exc_info.value.reason == "invalid_provenance_tau"
