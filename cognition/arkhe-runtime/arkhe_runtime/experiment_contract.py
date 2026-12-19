@@ -12,7 +12,6 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import time
@@ -36,6 +35,7 @@ from arkhe_runtime.eval_receipt import (
     EvaluationReceipt,
     EvaluatorKeyRegistry,
     canonical_json_bytes,
+    sha256_canonical,
 )
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
@@ -192,10 +192,6 @@ class InvalidStateTransitionError(ExperimentContractError):
 
     def __init__(self, message: str, *, reason: str = "invalid_state_transition") -> None:
         super().__init__(message, reason=reason, invariant="F0-I09")
-
-
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -378,7 +374,7 @@ class PromptConfigIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -408,7 +404,7 @@ class DatasetIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -718,7 +714,7 @@ class PretrainingDataTokenizerContract:
         }
 
     def canonical_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 def validate_pretraining_data_contract(
@@ -876,7 +872,7 @@ class EnvironmentIdentity:
         }
 
     def combined_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -905,7 +901,7 @@ class ActorIdentity:
         }
 
     def identity_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -987,7 +983,7 @@ class DependencyGraph:
         }
 
     def root_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
     def diff(self, other: DependencyGraph) -> tuple[str, ...]:
         left = self.to_canonical_dict()
@@ -1055,7 +1051,7 @@ class ExperimentManifest:
         self.validate()
         dataset_seed_digest = self.dataset.combined_digest()
         if self.pretraining_data_contract is not None:
-            dataset_seed_digest = _sha256_canonical(
+            dataset_seed_digest = sha256_canonical(
                 {
                     "dataset_seed_digest": dataset_seed_digest,
                     "pretraining_data_contract_digest": (
@@ -1105,7 +1101,7 @@ class ExperimentManifest:
         return canonical
 
     def artifact_digest(self) -> str:
-        return _sha256_canonical(self.to_canonical_dict())
+        return sha256_canonical(self.to_canonical_dict())
 
     def experiment_hash(self) -> str:
         """Retorna o digest SHA-256 canônico do contrato F1 de experimento (inclui subcontratos de pré-treino)."""
@@ -1186,7 +1182,7 @@ class MeasurementRecord:
     def digest(self) -> str:
         payload = self.signing_payload()
         payload["signature_hex"] = _require_hex(self.signature_hex, 128, "signature_hex")
-        return _sha256_canonical(payload)
+        return sha256_canonical(payload)
 
 
 @dataclass(frozen=True)

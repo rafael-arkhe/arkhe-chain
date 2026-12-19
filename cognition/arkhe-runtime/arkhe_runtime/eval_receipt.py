@@ -459,7 +459,7 @@ class EvaluationReceipt:
 
     def receipt_hash(self) -> str:
         """Retorna o digest SHA-256 canônico (64 hex) do recibo assinado."""
-        return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
+        return sha256_canonical(self.to_dict())
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> EvaluationReceipt:

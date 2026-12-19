@@ -22,7 +22,6 @@ aos contratos F1 (`experiment_contract.py`), F2 (`agi_eval_protocol.py`) e F3
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -47,7 +46,11 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     FrozenBaseline,
     verify_frozen_baseline,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
@@ -2076,7 +2079,7 @@ class IsoFlopLadderSpec:
 
     def canonical_digest(self) -> str:
         """Calcula o digest SHA-256 canônico da especificação IsoFLOP pré-registrada."""
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -2158,7 +2161,7 @@ def validate_isoflop_preregistration(
     launch_ts = _require_isoflop_non_neg_int(launch_at, "launch_at")
 
     canonical_spec = spec.to_canonical_dict()
-    spec_digest = hashlib.sha256(canonical_json_bytes(canonical_spec)).hexdigest()
+    spec_digest = sha256_canonical(canonical_spec)
 
     if canonical_spec["forecast_id"] != valid_forecast.forecast_id:
         raise IsoFlopPreregistrationError(
