@@ -128,6 +128,7 @@ fn query_heartbeat_state(deps: Deps) -> StdResult<HeartbeatStateResponse> {
         unjail_count: state.unjail_count,
         last_unjail_height: state.last_unjail_height,
         last_unjail_time: state.last_unjail_time,
+        partition_guard: state.partition_guard,
     })
 }
 
@@ -167,6 +168,7 @@ mod tests {
             InstantiateMsg {
                 admin: None,
                 max_endblocker_gas: None,
+                ..InstantiateMsg::default()
             },
         )
         .unwrap();
@@ -203,6 +205,7 @@ mod tests {
             InstantiateMsg {
                 admin: None,
                 max_endblocker_gas: Some(100_001),
+                ..InstantiateMsg::default()
             },
         )
         .unwrap_err();
@@ -227,6 +230,7 @@ mod tests {
             InstantiateMsg {
                 admin: None,
                 max_endblocker_gas: None,
+                ..InstantiateMsg::default()
             },
         )
         .unwrap();
@@ -289,6 +293,7 @@ mod tests {
             InstantiateMsg {
                 admin: None,
                 max_endblocker_gas: None,
+                ..InstantiateMsg::default()
             },
         )
         .unwrap();
@@ -345,6 +350,7 @@ mod tests {
                 &InstantiateMsg {
                     admin: Some(admin.to_string()),
                     max_endblocker_gas: Some(JUNO_XCLOCK_V2_MAX_GAS),
+                    ..InstantiateMsg::default()
                 },
                 &[],
                 "xclock-heartbeat-supervisor",
