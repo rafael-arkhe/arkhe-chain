@@ -416,6 +416,120 @@ def load_registry(registry_path: Path) -> dict:
                     "lista não vazia de nomes de módulos"
                 )
 
+    if "tcb_graph" in data:
+        tcb_graph = data.get("tcb_graph")
+        if not isinstance(tcb_graph, dict):
+            raise ValueError("Seção [tcb_graph] inválida em architecture-registry.toml")
+        schema_ver = tcb_graph.get("schema_version")
+        if isinstance(schema_ver, bool) or not isinstance(schema_ver, int) or schema_ver < 1:
+            raise ValueError("Campo obrigatório [tcb_graph].schema_version deve ser inteiro >= 1")
+        tcb_workspaces = tcb_graph.get("workspaces")
+        if not isinstance(tcb_workspaces, dict) or not tcb_workspaces:
+            raise ValueError(
+                "Seção [tcb_graph.workspaces] ausente ou vazia em architecture-registry.toml"
+            )
+        for ws_id, ws_entry in tcb_workspaces.items():
+            if not isinstance(ws_entry, dict):
+                raise ValueError(f"Entrada inválida em [tcb_graph.workspaces.{ws_id}]")
+            for field in ("repo", "manifest_path", "role", "license_boundary"):
+                if not isinstance(ws_entry.get(field), str) or not ws_entry[field].strip():
+                    raise ValueError(
+                        f"Nó [tcb_graph.workspaces.{ws_id}] sem campo obrigatório {field!r}"
+                    )
+            manifest_path_str = ws_entry["manifest_path"].strip()
+            if not (manifest_path_str == "Cargo.toml" or manifest_path_str.endswith("/Cargo.toml")):
+                raise ValueError(
+                    f"Nó [tcb_graph.workspaces.{ws_id}] com manifest_path inválido "
+                    f"(deve terminar em Cargo.toml): {manifest_path_str!r}"
+                )
+            if not isinstance(ws_entry.get("isolated"), bool):
+                raise ValueError(
+                    f"Nó [tcb_graph.workspaces.{ws_id}] deve declarar 'isolated' booleano"
+                )
+            ci_wfs = ws_entry.get("ci_workflows")
+            if (
+                not isinstance(ci_wfs, list)
+                or not ci_wfs
+                or not all(isinstance(wf, str) and wf.strip() for wf in ci_wfs)
+            ):
+                raise ValueError(
+                    f"Nó [tcb_graph.workspaces.{ws_id}] deve declarar lista não vazia 'ci_workflows'"
+                )
+
+        tcb_verifiers = tcb_graph.get("verifiers")
+        if not isinstance(tcb_verifiers, dict) or not tcb_verifiers:
+            raise ValueError(
+                "Seção [tcb_graph.verifiers] ausente ou vazia em architecture-registry.toml"
+            )
+        for ver_id, ver_entry in tcb_verifiers.items():
+            if not isinstance(ver_entry, dict):
+                raise ValueError(f"Entrada inválida em [tcb_graph.verifiers.{ver_id}]")
+            for field in ("repo", "workspace", "crate", "canonical_path", "trust_tier"):
+                if not isinstance(ver_entry.get(field), str) or not ver_entry[field].strip():
+                    raise ValueError(
+                        f"Nó [tcb_graph.verifiers.{ver_id}] sem campo obrigatório {field!r}"
+                    )
+            ws_ref = ver_entry["workspace"].strip()
+            if ws_ref not in tcb_workspaces:
+                raise ValueError(
+                    f"Nó [tcb_graph.verifiers.{ver_id}] referencia workspace desconhecido {ws_ref!r}"
+                )
+            if tcb_workspaces[ws_ref]["repo"].strip() != ver_entry["repo"].strip():
+                raise ValueError(
+                    f"Nó [tcb_graph.verifiers.{ver_id}] com repo={ver_entry['repo']!r} "
+                    f"incompatível com workspace {ws_ref!r} ({tcb_workspaces[ws_ref]['repo']!r})"
+                )
+            if "standalone_program" in ver_entry and not isinstance(
+                ver_entry.get("standalone_program"), bool
+            ):
+                raise ValueError(
+                    f"Nó [tcb_graph.verifiers.{ver_id}] com 'standalone_program' inválido (esperado booleano)"
+                )
+
+        tcb_provers = tcb_graph.get("provers", {})
+        if not isinstance(tcb_provers, dict):
+            raise ValueError("Seção [tcb_graph.provers] inválida em architecture-registry.toml")
+        for prover_id, prover_entry in tcb_provers.items():
+            if not isinstance(prover_entry, dict):
+                raise ValueError(f"Entrada inválida em [tcb_graph.provers.{prover_id}]")
+            for field in (
+                "repo",
+                "workspace",
+                "crate",
+                "canonical_path",
+                "license_boundary",
+                "ci_workflow",
+            ):
+                if not isinstance(prover_entry.get(field), str) or not prover_entry[field].strip():
+                    raise ValueError(
+                        f"Nó [tcb_graph.provers.{prover_id}] sem campo obrigatório {field!r}"
+                    )
+            ws_ref = prover_entry["workspace"].strip()
+            if ws_ref not in tcb_workspaces:
+                raise ValueError(
+                    f"Nó [tcb_graph.provers.{prover_id}] referencia workspace desconhecido {ws_ref!r}"
+                )
+            if tcb_workspaces[ws_ref]["repo"].strip() != prover_entry["repo"].strip():
+                raise ValueError(
+                    f"Nó [tcb_graph.provers.{prover_id}] com repo={prover_entry['repo']!r} "
+                    f"incompatível com workspace {ws_ref!r} ({tcb_workspaces[ws_ref]['repo']!r})"
+                )
+            ver_refs = prover_entry.get("verifiers")
+            if (
+                not isinstance(ver_refs, list)
+                or not ver_refs
+                or not all(isinstance(v, str) and v.strip() for v in ver_refs)
+            ):
+                raise ValueError(
+                    f"Nó [tcb_graph.provers.{prover_id}] deve declarar lista não vazia 'verifiers'"
+                )
+            for vref in ver_refs:
+                if vref.strip() not in tcb_verifiers:
+                    raise ValueError(
+                        f"Nó [tcb_graph.provers.{prover_id}] referencia verificador "
+                        f"desconhecido {vref!r} em [tcb_graph.verifiers]"
+                    )
+
     return data
 
 
@@ -561,6 +675,269 @@ def _read_workspace_excludes(repo_root: Path, root_rel: str) -> set[str]:
         rel_path = Path(cleaned) if root_rel in ("", ".") else Path(root_rel) / cleaned
         normalized.add(rel_path.as_posix())
     return normalized
+
+
+def _read_workspace_members(repo_root: Path, manifest_rel: str) -> set[str]:
+    """Retorna caminhos relativos normalizados declarados em [workspace].members do manifesto."""
+    manifest_path = repo_root / manifest_rel
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return set()
+    workspace_table = manifest.get("workspace")
+    if not isinstance(workspace_table, dict):
+        return set()
+    members = workspace_table.get("members")
+    if not isinstance(members, list):
+        return set()
+    ws_dir = manifest_path.parent
+    resolved_root = repo_root.resolve()
+    normalized: set[str] = set()
+    for item in members:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        if any(ch in cleaned for ch in "*?["):
+            for candidate in ws_dir.glob(cleaned):
+                if candidate.is_dir():
+                    try:
+                        normalized.add(candidate.resolve().relative_to(resolved_root).as_posix())
+                    except ValueError:
+                        continue
+        else:
+            candidate = (ws_dir / cleaned).resolve()
+            try:
+                normalized.add(candidate.relative_to(resolved_root).as_posix())
+            except ValueError:
+                continue
+    return normalized
+
+
+def validate_tcb_graph(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+    require_all_nodes: bool = True,
+) -> list[str]:
+    """Valida em modo fail-closed os nós de workspaces, provers e verificadores em [tcb_graph]."""
+    errors: list[str] = []
+    discovered_ws_dirs = set(scan_cargo_workspaces(repo_root, skip_top_dirs=skip_top_dirs))
+
+    # Em fixtures sintéticos mínimos de testes unitários (sem .git, sem .github e sem
+    # nenhum manifesto [workspace]), não exigir a árvore completa do grafo TCB.
+    if (
+        not discovered_ws_dirs
+        and not (repo_root / ".git").exists()
+        and not (repo_root / ".github").is_dir()
+    ):
+        return errors
+
+    tcb_graph = registry.get("tcb_graph")
+    if not isinstance(tcb_graph, dict):
+        return ["Seção [tcb_graph] ausente em architecture-registry.toml"]
+
+    tcb_workspaces: dict[str, dict] = tcb_graph.get("workspaces", {})
+    tcb_provers: dict[str, dict] = tcb_graph.get("provers", {})
+    tcb_verifiers: dict[str, dict] = tcb_graph.get("verifiers", {})
+
+    ws_exceptions_by_path: dict[str, dict] = {}
+    ws_spec = registry.get("workspaces", {}).get(repo_name, {})
+    for exc in ws_spec.get("exceptions", []):
+        if isinstance(exc, dict) and isinstance(exc.get("path"), str):
+            ws_exceptions_by_path[exc["path"].strip().strip("/")] = exc
+
+    repo_tcb_workspaces: dict[str, dict] = {
+        ws_id: entry
+        for ws_id, entry in sorted(tcb_workspaces.items())
+        if entry.get("repo", "").strip() == repo_name
+    }
+
+    registered_manifest_paths: dict[str, str] = {}
+    workspace_members_cache: dict[str, set[str]] = {}
+    workspace_excludes_cache: dict[str, set[str]] = {}
+
+    for ws_id, entry in repo_tcb_workspaces.items():
+        manifest_rel = entry["manifest_path"].strip().lstrip("./")
+        ws_dir = "." if manifest_rel == "Cargo.toml" else Path(manifest_rel).parent.as_posix()
+        registered_manifest_paths[ws_dir] = ws_id
+
+        manifest_path = repo_root / manifest_rel
+        if not manifest_path.is_file():
+            errors.append(
+                f"Nó [tcb_graph.workspaces.{ws_id}] ausente em disco: {repo_name}:{manifest_rel}"
+            )
+            continue
+        if ws_dir not in discovered_ws_dirs:
+            errors.append(
+                f"Nó [tcb_graph.workspaces.{ws_id}] sem tabela [workspace] em {repo_name}:{manifest_rel}"
+            )
+            continue
+
+        workspace_members_cache[ws_id] = _read_workspace_members(repo_root, manifest_rel)
+        workspace_excludes_cache[ws_id] = _read_workspace_excludes(repo_root, ws_dir)
+
+        for wf_rel in entry.get("ci_workflows", []):
+            wf_path = repo_root / wf_rel
+            if not wf_path.is_file():
+                errors.append(
+                    f"Workflow de CI ausente para nó [tcb_graph.workspaces.{ws_id}]: {wf_rel}"
+                )
+            elif entry.get("isolated") is True:
+                wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+                if manifest_rel not in wf_text and ws_dir not in wf_text:
+                    errors.append(
+                        f"Workflow {wf_rel} não referencia o workspace isolado "
+                        f"[tcb_graph.workspaces.{ws_id}] ({manifest_rel!r})"
+                    )
+
+        if entry.get("isolated") is True:
+            if ws_dir not in ws_exceptions_by_path:
+                errors.append(
+                    f"Workspace isolado [tcb_graph.workspaces.{ws_id}] ({manifest_rel}) não "
+                    f'está registrado em [workspaces."{repo_name}".exceptions]'
+                )
+            elif not entry.get("license_boundary", "").strip():
+                errors.append(
+                    f"Workspace isolado [tcb_graph.workspaces.{ws_id}] sem 'license_boundary'"
+                )
+
+    for ws_dir in sorted(discovered_ws_dirs):
+        if ws_dir not in registered_manifest_paths:
+            manifest_rel = "Cargo.toml" if ws_dir == "." else f"{ws_dir}/Cargo.toml"
+            errors.append(
+                f"Workspace Cargo {manifest_rel} em {repo_name} ausente do grafo TCB "
+                f"([tcb_graph.workspaces])"
+            )
+
+    root_ws_id = registered_manifest_paths.get(".")
+    root_members = workspace_members_cache.get(root_ws_id, set()) if root_ws_id else set()
+    root_excludes = workspace_excludes_cache.get(root_ws_id, set()) if root_ws_id else set()
+
+    for prover_id, entry in sorted(tcb_provers.items()):
+        if entry.get("repo", "").strip() != repo_name:
+            continue
+        canonical_path = entry["canonical_path"].strip().strip("/")
+        expected_crate = entry["crate"].strip()
+        ws_id = entry["workspace"].strip()
+        ws_entry = repo_tcb_workspaces.get(ws_id)
+        manifest_path = repo_root / canonical_path / "Cargo.toml"
+
+        if not manifest_path.is_file():
+            if require_all_nodes:
+                errors.append(
+                    f"Nó prover [tcb_graph.provers.{prover_id}] ausente em disco: "
+                    f"{repo_name}:{canonical_path}/Cargo.toml"
+                )
+            continue
+        try:
+            parsed = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(
+                f"Manifesto inválido para nó [tcb_graph.provers.{prover_id}] em "
+                f"{canonical_path}/Cargo.toml: {exc}"
+            )
+            continue
+        actual_crate = (
+            parsed.get("package", {}).get("name")
+            if isinstance(parsed.get("package"), dict)
+            else None
+        )
+        if actual_crate != expected_crate:
+            errors.append(
+                f"Nó [tcb_graph.provers.{prover_id}] espera crate {expected_crate!r}, "
+                f"mas {canonical_path}/Cargo.toml declara {actual_crate!r}"
+            )
+
+        if (
+            ws_id in workspace_members_cache
+            and canonical_path not in workspace_members_cache[ws_id]
+        ):
+            errors.append(
+                f"Nó prover [tcb_graph.provers.{prover_id}] ({canonical_path}) não pertence "
+                f"aos membros do workspace TCB {ws_id!r}"
+            )
+
+        if ws_entry and ws_entry.get("isolated") is True and root_ws_id is not None:
+            if canonical_path in root_members:
+                errors.append(
+                    f"Prover isolado [tcb_graph.provers.{prover_id}] ({canonical_path}) "
+                    f"não pode pertencer ao workspace raiz ({ws_entry['license_boundary']})"
+                )
+            if canonical_path not in root_excludes:
+                errors.append(
+                    f"Prover isolado [tcb_graph.provers.{prover_id}] ({canonical_path}) "
+                    f"deve estar em [workspace].exclude do Cargo.toml raiz"
+                )
+
+        wf_rel = entry["ci_workflow"].strip()
+        wf_path = repo_root / wf_rel
+        if not wf_path.is_file():
+            errors.append(
+                f"Workflow de CI ausente para prover [tcb_graph.provers.{prover_id}]: {wf_rel}"
+            )
+        else:
+            wf_text = wf_path.read_text(encoding="utf-8", errors="replace")
+            ws_manifest = ws_entry["manifest_path"].strip() if ws_entry else ""
+            if expected_crate not in wf_text and (not ws_manifest or ws_manifest not in wf_text):
+                errors.append(
+                    f"Workflow {wf_rel} não referencia o prover {expected_crate!r} nem "
+                    f"seu workspace {ws_manifest!r}"
+                )
+
+    for ver_id, entry in sorted(tcb_verifiers.items()):
+        if entry.get("repo", "").strip() != repo_name:
+            continue
+        canonical_path = entry["canonical_path"].strip().strip("/")
+        expected_crate = entry["crate"].strip()
+        ws_id = entry["workspace"].strip()
+        standalone = bool(entry.get("standalone_program", False))
+        manifest_path = repo_root / canonical_path / "Cargo.toml"
+
+        if not manifest_path.is_file():
+            if require_all_nodes:
+                errors.append(
+                    f"Nó verificador [tcb_graph.verifiers.{ver_id}] ausente em disco: "
+                    f"{repo_name}:{canonical_path}/Cargo.toml"
+                )
+            continue
+        try:
+            parsed = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(
+                f"Manifesto inválido para nó [tcb_graph.verifiers.{ver_id}] em "
+                f"{canonical_path}/Cargo.toml: {exc}"
+            )
+            continue
+        actual_crate = (
+            parsed.get("package", {}).get("name")
+            if isinstance(parsed.get("package"), dict)
+            else None
+        )
+        if actual_crate != expected_crate:
+            errors.append(
+                f"Nó [tcb_graph.verifiers.{ver_id}] espera crate {expected_crate!r}, "
+                f"mas {canonical_path}/Cargo.toml declara {actual_crate!r}"
+            )
+
+        if ws_id in workspace_members_cache:
+            if standalone:
+                if canonical_path in workspace_members_cache[ws_id]:
+                    errors.append(
+                        f"Verificador standalone [tcb_graph.verifiers.{ver_id}] ({canonical_path}) "
+                        f"não deve pertencer aos membros do workspace {ws_id!r}"
+                    )
+            elif canonical_path not in workspace_members_cache[ws_id]:
+                errors.append(
+                    f"Nó verificador [tcb_graph.verifiers.{ver_id}] ({canonical_path}) não "
+                    f"pertence aos membros do workspace TCB {ws_id!r}"
+                )
+
+    return errors
 
 
 def validate_workspaces(
@@ -1704,6 +2081,17 @@ def validate_repository(
     # 7. Validar workspaces Cargo registrados e cobertos por CI.
     errors.extend(validate_workspaces(repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs))
 
+    # 7b. Validar grafo TCB (workspaces, provers isolados e verificadores canônicos).
+    errors.extend(
+        validate_tcb_graph(
+            repo_root,
+            repo_name,
+            registry,
+            skip_top_dirs=skip_top_dirs,
+            require_all_nodes=(repo_root / ".git").exists(),
+        )
+    )
+
     # 8. Validar ausência de declarações duplicadas de enums constitucionais canônicos.
     errors.extend(
         validate_canonical_invariant_enums(
@@ -2690,6 +3078,46 @@ def validate_ecosystem(
                         f"Caminho legado inexistente em [deprecated_duplicates.{crate_name}]: "
                         f"{legacy_repo}:{legacy_path}/{marker_file}"
                     )
+
+    # Validar cobertura global do grafo TCB nos repositórios avaliados.
+    tcb_graph = registry.get("tcb_graph")
+    if not isinstance(tcb_graph, dict):
+        errors.append("Seção [tcb_graph] ausente em architecture-registry.toml")
+    else:
+        tcb_workspaces = tcb_graph.get("workspaces", {})
+        tcb_verifiers = tcb_graph.get("verifiers", {})
+        tcb_provers = tcb_graph.get("provers", {})
+        ws_repos = {entry.get("repo", "").strip() for entry in tcb_workspaces.values()}
+        ver_repos = {entry.get("repo", "").strip() for entry in tcb_verifiers.values()}
+        for repo_name in sorted(repo_roots):
+            if repo_name not in ws_repos:
+                errors.append(
+                    f"Repositório {repo_name} sem nó de workspace em [tcb_graph.workspaces]"
+                )
+            if repo_name not in ver_repos:
+                errors.append(
+                    f"Repositório {repo_name} sem nó de verificador canônico em [tcb_graph.verifiers]"
+                )
+        for prover_id, prover_entry in sorted(tcb_provers.items()):
+            if prover_entry.get("repo", "").strip() not in repo_roots:
+                continue
+            for ver_id in prover_entry.get("verifiers", []):
+                ver_entry = tcb_verifiers.get(ver_id)
+                if not isinstance(ver_entry, dict):
+                    errors.append(
+                        f"Aresta TCB quebrada: prover [tcb_graph.provers.{prover_id}] "
+                        f"referencia verificador ausente {ver_id!r}"
+                    )
+                    continue
+                ver_repo = ver_entry.get("repo", "").strip()
+                ver_path = ver_entry.get("canonical_path", "").strip().strip("/")
+                if ver_repo in repo_roots:
+                    ver_manifest = repo_roots[ver_repo] / ver_path / "Cargo.toml"
+                    if not ver_manifest.is_file():
+                        errors.append(
+                            f"Aresta TCB quebrada: prover [tcb_graph.provers.{prover_id}] -> "
+                            f"verificador {ver_id!r} ausente em {ver_repo}:{ver_path}/Cargo.toml"
+                        )
 
     return errors
 
