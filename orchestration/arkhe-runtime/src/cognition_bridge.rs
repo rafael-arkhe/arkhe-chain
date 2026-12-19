@@ -9,17 +9,17 @@
 //!   into [`arkhe_metacognition::MetacognitiveGate`] via [`MetacognitiveAcalAdapter`],
 //!   without granting execution authority outside `ContainmentGate`.
 
+use std::time::Duration;
+
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::AcalTelemetryIpc;
 use arkhe_cognition_bridge::{
-    AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, CognitiveProposal,
-    PythonCognitionBridge, TelemetryInput,
+    AcalBridgeAdapter, AcalBridgeIngestReport, AcalLesionMode, AcalSchemaError, BridgeError,
+    CognitiveProposal, PythonCognitionBridge, TelemetryInput,
 };
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_sdk::Digest32 as CognitionDigest32;
-#[cfg(feature = "cognition-full")]
-use arkhe_core::Digest32;
-use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord};
+use arkhe_core::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use arkhe_governance::{PolicyBinding, PolicyResolver};
 use arkhe_kernel::AuthorizationDecision;
 #[cfg(feature = "cognition-full")]
@@ -30,9 +30,101 @@ use arkhe_metacognition::{
     LiveAcalTelemetryAdapter, LiveTelemetrySignal, MetacognitiveGate, NoiseThresholdBaselineReport,
     ProcessSelfReport, SelfModelScope, TauEpistemicStatus, MIN_BASELINE_SEEDS,
 };
+use thiserror::Error;
 
 use crate::acal_monitor::AcalMonitorService;
 use crate::Runtime;
+
+/// Erro tipado de transporte e protocolo na fronteira fail-closed entre
+/// `arkhe-runtime` e `arkhe-cognition-bridge`.
+///
+/// Falhas de serialização, timeout de parede ou violações `acal-ipc/v2` nunca
+/// devem ser mascaradas por fallback silencioso nem promovidas a `CONFIRMADO`.
+#[derive(Debug, Error)]
+pub enum CognitionBridgeTransportError {
+    /// Falha de serialização ou desserialização JSON/IPC (ex.: payload truncado,
+    /// resposta vazia ou campos obrigatórios ausentes/não-finitos).
+    #[error("falha de serialização IPC da ponte cognitiva (fail-closed): {0}")]
+    Serialization(String),
+    /// Processo worker ou sidecar excedeu o timeout de parede (`wall_timeout`) configurado.
+    #[error("timeout de transporte na ponte cognitiva após {0:?} (fail-closed)")]
+    Timeout(Duration),
+    /// Violação do contrato de esquema `acal-ipc/v2` ou disciplina epistêmica `τ`.
+    #[error("violação de protocolo acal-ipc/v2 (fail-closed): {0}")]
+    ProtocolViolation(#[from] AcalSchemaError),
+    /// Transporte indisponível (falha de spawn, saída anômala, socket sidecar,
+    /// circuit breaker aberto ou falha de tarefa bloqueante).
+    #[error("transporte da ponte cognitiva indisponível (fail-closed): {0}")]
+    Unavailable(String),
+}
+
+impl CognitionBridgeTransportError {
+    /// Retorna a referência ao [`AcalSchemaError`] interno quando a falha for uma
+    /// violação de protocolo `acal-ipc/v2`.
+    pub fn as_acal_schema_error(&self) -> Option<&AcalSchemaError> {
+        match self {
+            Self::ProtocolViolation(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Indica se o erro decorreu de timeout de transporte.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    /// Indica se o erro decorreu de falha de serialização/desserialização IPC.
+    pub fn is_serialization(&self) -> bool {
+        matches!(self, Self::Serialization(_))
+    }
+}
+
+impl From<BridgeError> for CognitionBridgeTransportError {
+    fn from(err: BridgeError) -> Self {
+        match err {
+            BridgeError::InvalidResponse(msg) => Self::Serialization(msg),
+            BridgeError::Timeout(duration) => Self::Timeout(duration),
+            BridgeError::AcalSchema(schema_err) => Self::ProtocolViolation(schema_err),
+            BridgeError::SpawnFailed(msg)
+            | BridgeError::WorkerFailed(msg)
+            | BridgeError::SidecarTransport(msg) => Self::Unavailable(msg),
+            BridgeError::CircuitOpen { remaining } => Self::Unavailable(format!(
+                "circuit breaker do sidecar aberto (cooldown restante: {remaining:?})"
+            )),
+            BridgeError::DigestMismatch { expected, observed } => {
+                Self::ProtocolViolation(AcalSchemaError::MalformedField(format!(
+                    "divergência de digest pós-restauração: esperado {expected:?}, observado {observed:?}"
+                )))
+            }
+        }
+    }
+}
+
+/// Contrato de transporte fail-closed para solicitação de propostas cognitivas
+/// entre `arkhe-runtime` e `arkhe-cognition-bridge`.
+///
+/// Implementações devem propagar erros reais de serialização, timeout e violação
+/// de protocolo sem conceder autorização nem degradar silenciosamente.
+pub trait CognitionBridgeTransport: Send + Sync {
+    fn propose_fail_closed(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), CognitionBridgeTransportError>;
+}
+
+impl CognitionBridgeTransport for PythonCognitionBridge {
+    fn propose_fail_closed(
+        &self,
+        intent: &WorkIntent,
+        telemetry: &TelemetryInput,
+        acal_lesion: Option<AcalLesionMode>,
+    ) -> Result<(CognitiveProposal, WorkerExecutionRecord), CognitionBridgeTransportError> {
+        self.propose_with_lesion(intent, telemetry, acal_lesion)
+            .map_err(CognitionBridgeTransportError::from)
+    }
+}
 
 /// Adaptador Rust que conecta a telemetria ACAL recebida da ponte IPC ao
 /// [`MetacognitiveGate`] canônico, executando `BroadcastToMetacognition` e
