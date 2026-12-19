@@ -2235,6 +2235,9 @@ mod tests {
         assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(fetched.resolved_tau_label(), Some("DERIVADO"));
+        assert!(fetched.is_degraded());
+        assert_eq!(fetched.degraded_modules(), vec!["metacognition"]);
         assert_eq!(fetched, simple_snap);
 
         server.abort();
