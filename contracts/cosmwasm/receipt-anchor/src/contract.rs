@@ -13,12 +13,13 @@ use sha3::Keccak256;
 use crate::error::ContractError;
 use crate::msg::{
     AnchorStateResponse, AxelarGmpConfigMsg, AxelarReceiptPayload, ConfigResponse, ExecuteMsg,
-    InstantiateMsg, IssuerRateLimitResponse, QueryMsg, ReceiptResponse, TrustDeclarationResponse,
+    InstantiateMsg, IssuerRateLimitResponse, PreregCommitmentResponse, QueryMsg, ReceiptResponse,
+    TrustDeclarationResponse,
 };
 use crate::state::{
     AnchorState, AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, Config,
     FunctionalEvidenceRef, RateLimitConfig, ANCHOR_STATE, CONFIG, ISSUER_EPOCH_COUNTS, MMR_PEAKS,
-    RECEIPTS, RECEIPTS_BY_SEQUENCE, REQUIRED_AXELAR_QUORUM_DENOMINATOR,
+    PREREG_COMMITMENTS, RECEIPTS, RECEIPTS_BY_SEQUENCE, REQUIRED_AXELAR_QUORUM_DENOMINATOR,
     REQUIRED_AXELAR_QUORUM_NUMERATOR, REQUIRED_AXELAR_VALIDATOR_SET_SIZE,
     REQUIRED_AXELAR_VOTING_MODEL,
 };
@@ -64,7 +65,10 @@ fn reject_phenomenal_metadata(field: &str, value: &str) -> Result<(), ContractEr
 /// Valida em modo fail-closed a referência estruturada de evidência funcional ACAL e disciplina `τ`
 /// (alinhada ao contrato `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).
 pub fn validate_functional_evidence(evidence: &FunctionalEvidenceRef) -> Result<(), ContractError> {
-    reject_phenomenal_metadata("functional_evidence.evidence_digest", &evidence.evidence_digest)?;
+    reject_phenomenal_metadata(
+        "functional_evidence.evidence_digest",
+        &evidence.evidence_digest,
+    )?;
     reject_phenomenal_metadata("functional_evidence.provenance", &evidence.provenance)?;
     reject_phenomenal_metadata("functional_evidence.tau_label", &evidence.tau_label)?;
 
@@ -97,11 +101,10 @@ pub fn validate_functional_evidence(evidence: &FunctionalEvidenceRef) -> Result<
             ),
         });
     }
-    let decoded = decode_hex(&normalized_digest).map_err(|reason| {
-        ContractError::UnverifiedEvidence {
+    let decoded =
+        decode_hex(&normalized_digest).map_err(|reason| ContractError::UnverifiedEvidence {
             reason: format!("evidence_digest hexadecimal inválido: {reason}"),
-        }
-    })?;
+        })?;
     if decoded.len() != 32 || decoded.iter().all(|&b| b == 0) {
         return Err(ContractError::UnverifiedEvidence {
             reason: "evidence_digest não pode ser nulo (32 bytes zero)".to_string(),
@@ -554,6 +557,9 @@ pub fn execute(
             source_address,
             payload,
         } => execute_axelar_gmp(deps, env, info, source_chain, source_address, payload),
+        ExecuteMsg::CommitPrereg { .. } => Err(ContractError::InvalidPreregCommitment {
+            reason: "CommitPrereg pendente de implementação".to_string(),
+        }),
         ExecuteMsg::UpdateAllowedRelayers { allowed_relayers } => {
             execute_update_allowed_relayers(deps, info, allowed_relayers)
         }
@@ -928,6 +934,9 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             epoch,
         )?),
         QueryMsg::GetTrustDeclaration {} => to_json_binary(&query_get_trust_declaration(deps)?),
+        QueryMsg::PreregCommitment { prereg_id } => {
+            to_json_binary(&query_prereg_commitment(deps, prereg_id)?)
+        }
     }
 }
 
@@ -992,6 +1001,11 @@ fn query_get_trust_declaration(deps: Deps) -> StdResult<TrustDeclarationResponse
     Ok(TrustDeclarationResponse {
         trust_declaration: config.axelar_gmp.map(|cfg| cfg.trust_declaration),
     })
+}
+
+fn query_prereg_commitment(deps: Deps, prereg_id: String) -> StdResult<PreregCommitmentResponse> {
+    let commitment = PREREG_COMMITMENTS.may_load(deps.storage, prereg_id.trim())?;
+    Ok(PreregCommitmentResponse { commitment })
 }
 
 #[cfg(test)]
@@ -2472,6 +2486,7 @@ mod tests {
                     evidence_digest: valid_digest.clone(),
                     provenance: "in_memory_simulation".to_string(),
                     tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: "prereg-acal-v1".to_string(),
                 }),
             },
         )
@@ -2498,11 +2513,14 @@ mod tests {
                     evidence_digest: ZERO_BYTES32_HEX.to_string(),
                     provenance: "hardware_attested".to_string(),
                     tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: "prereg-acal-v1".to_string(),
                 }),
             },
         )
         .unwrap_err();
-        assert!(err_zero.to_string().contains("REJECTED_UNVERIFIED_EVIDENCE"));
+        assert!(err_zero
+            .to_string()
+            .contains("REJECTED_UNVERIFIED_EVIDENCE"));
 
         // 3. Alegação fenomenal em metadados deve falhar fechado com REJECTED_UNVERIFIED_EVIDENCE.
         let err_phenom = execute(
@@ -2521,6 +2539,7 @@ mod tests {
                     evidence_digest: valid_digest.clone(),
                     provenance: "hardware_attested".to_string(),
                     tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: "prereg-acal-v1".to_string(),
                 }),
             },
         )
@@ -2546,6 +2565,7 @@ mod tests {
                     evidence_digest: valid_digest.clone(),
                     provenance: "hardware_attested".to_string(),
                     tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: "prereg-acal-v1".to_string(),
                 }),
             },
         )
@@ -2565,6 +2585,7 @@ mod tests {
                 evidence_digest: valid_digest,
                 provenance: "hardware_attested".to_string(),
                 tau_label: "CONFIRMADO".to_string(),
+                prereg_id: "prereg-acal-v1".to_string(),
             })
         );
     }
