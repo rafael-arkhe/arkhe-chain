@@ -32,6 +32,7 @@ impl AttestationPersistence for FailingLedgerPersistence {
     fn persist_durable_attestation(
         &self,
         _attestation: &SignedConstitutionalAttestation,
+        _policy_version_digest: Digest32,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(AttestationPersistenceError::LedgerIo(IoError::new(
@@ -49,6 +50,7 @@ impl AttestationPersistence for FailingMmrPersistence {
     fn persist_durable_attestation(
         &self,
         _attestation: &SignedConstitutionalAttestation,
+        _policy_version_digest: Digest32,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(AttestationPersistenceError::MmrIo(IoError::new(
@@ -78,6 +80,7 @@ impl AttestationPersistence for RecordingPersistence {
     fn persist_durable_attestation(
         &self,
         attestation: &SignedConstitutionalAttestation,
+        policy_version_digest: Digest32,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         let op_hex = attestation.payload.operation_id.to_hex();
         let mut guard = self.recorded_ops.lock().expect("lock");
@@ -88,6 +91,7 @@ impl AttestationPersistence for RecordingPersistence {
             operation_id_hex: op_hex,
             mmr_root_hex: root.to_hex(),
             leaf_index,
+            policy_version_digest,
         })
     }
 }
@@ -228,10 +232,12 @@ async fn ipc_aborts_fail_closed_on_ledger_io_error_without_emitting_receipt() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-ledger-io-fail-1", 1_000, 1_010);
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
@@ -295,10 +301,12 @@ async fn ipc_aborts_fail_closed_on_mmr_io_error_without_emitting_receipt() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-mmr-io-fail-1", 1_000, 1_010);
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
@@ -363,10 +371,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
 
     let req = build_valid_request(b"req-healthy-recorded-1", 1_000, 1_010);
     let expected_op = req.intent.operation_id().to_hex();
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &sock_recorded,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
+            policy_version_digest,
         },
     )
     .await
@@ -432,10 +442,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
     wait_for_socket(&sock_default).await;
 
     let req_a = build_valid_request(b"req-healthy-default-a", 1_000, 1_010);
+    let policy_version_digest_a = req_a.policy.policy_digest;
     let resp_a = send_ipc_command(
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_a.clone()),
+            policy_version_digest: policy_version_digest_a,
         },
     )
     .await
@@ -456,10 +468,12 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
     assert_eq!(proof_a.leaf_index, 0);
 
     let req_b = build_valid_request(b"req-healthy-default-b", 1_020, 1_030);
+    let policy_version_digest_b = req_b.policy.policy_digest;
     let resp_b = send_ipc_command(
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_b.clone()),
+            policy_version_digest: policy_version_digest_b,
         },
     )
     .await
@@ -521,10 +535,12 @@ async fn ipc_aborts_fail_closed_when_sqlite_ledger_write_fails() {
     wait_for_socket(&socket_path).await;
 
     let req = build_valid_request(b"req-sqlite-locked-1", 1_000, 1_010);
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
