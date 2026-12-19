@@ -177,18 +177,23 @@ impl KillSwitchShm {
         if path.as_os_str().is_empty() {
             return Err("caminho da página compartilhada do kill switch vazio".into());
         }
-        let file = OpenOptions::new()
+        let mut open_opts = OpenOptions::new();
+        open_opts
             .read(true)
             .write(true)
             .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| {
-                format!(
-                    "falha ao abrir página compartilhada do kill switch em {}: {e}",
-                    path.display()
-                )
-            })?;
+            .truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        let file = open_opts.open(&path).map_err(|e| {
+            format!(
+                "falha ao abrir página compartilhada do kill switch em {}: {e}",
+                path.display()
+            )
+        })?;
 
         let shm = Self { path, file };
         {
