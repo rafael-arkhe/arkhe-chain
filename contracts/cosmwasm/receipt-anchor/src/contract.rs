@@ -18,10 +18,10 @@ use crate::msg::{
 };
 use crate::state::{
     AnchorState, AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, Config,
-    FunctionalEvidenceRef, RateLimitConfig, ANCHOR_STATE, CONFIG, ISSUER_EPOCH_COUNTS, MMR_PEAKS,
-    PREREG_COMMITMENTS, RECEIPTS, RECEIPTS_BY_SEQUENCE, REQUIRED_AXELAR_QUORUM_DENOMINATOR,
-    REQUIRED_AXELAR_QUORUM_NUMERATOR, REQUIRED_AXELAR_VALIDATOR_SET_SIZE,
-    REQUIRED_AXELAR_VOTING_MODEL,
+    FunctionalEvidenceRef, PreregCommitment, RateLimitConfig, ANCHOR_STATE, CONFIG,
+    ISSUER_EPOCH_COUNTS, MMR_PEAKS, PREREG_COMMITMENTS, RECEIPTS, RECEIPTS_BY_SEQUENCE,
+    REQUIRED_AXELAR_QUORUM_DENOMINATOR, REQUIRED_AXELAR_QUORUM_NUMERATOR,
+    REQUIRED_AXELAR_VALIDATOR_SET_SIZE, REQUIRED_AXELAR_VOTING_MODEL,
 };
 
 const CONTRACT_NAME: &str = "crates.io:receipt-anchor";
@@ -71,6 +71,7 @@ pub fn validate_functional_evidence(evidence: &FunctionalEvidenceRef) -> Result<
     )?;
     reject_phenomenal_metadata("functional_evidence.provenance", &evidence.provenance)?;
     reject_phenomenal_metadata("functional_evidence.tau_label", &evidence.tau_label)?;
+    reject_phenomenal_metadata("functional_evidence.prereg_id", &evidence.prereg_id)?;
 
     let provenance = evidence.provenance.trim();
     if provenance != "hardware_attested" && provenance != "in_memory_simulation" {
@@ -128,6 +129,42 @@ pub fn validate_functional_evidence(evidence: &FunctionalEvidenceRef) -> Result<
     }
 
     Ok(())
+}
+
+/// Valida em modo fail-closed que o recibo de avaliação/benchmark ACAL referencia um compromisso
+/// `CommitPrereg` previamente persistido on-chain e com monotonicidade temporal estrita
+/// (`committed_at < receipt_timestamp`).
+fn validate_prereg_commitment(
+    storage: &dyn Storage,
+    evidence: &FunctionalEvidenceRef,
+    receipt_timestamp: u64,
+) -> Result<PreregCommitment, ContractError> {
+    let prereg_id = evidence.prereg_id.trim();
+    if prereg_id.is_empty() {
+        return Err(ContractError::MissingPreregCommitment {
+            prereg_id: evidence.prereg_id.clone(),
+            reason: "prereg_id não pode ser vazio".to_string(),
+        });
+    }
+
+    let commitment = PREREG_COMMITMENTS
+        .may_load(storage, prereg_id)?
+        .ok_or_else(|| ContractError::MissingPreregCommitment {
+            prereg_id: prereg_id.to_string(),
+            reason: "compromisso CommitPrereg não encontrado on-chain".to_string(),
+        })?;
+
+    if commitment.committed_at >= receipt_timestamp {
+        return Err(ContractError::MissingPreregCommitment {
+            prereg_id: prereg_id.to_string(),
+            reason: format!(
+                "committed_at ({}) deve ser estritamente anterior a receipt_timestamp ({receipt_timestamp})",
+                commitment.committed_at
+            ),
+        });
+    }
+
+    Ok(commitment)
 }
 
 struct AnchorReceiptInput {
@@ -557,9 +594,11 @@ pub fn execute(
             source_address,
             payload,
         } => execute_axelar_gmp(deps, env, info, source_chain, source_address, payload),
-        ExecuteMsg::CommitPrereg { .. } => Err(ContractError::InvalidPreregCommitment {
-            reason: "CommitPrereg pendente de implementação".to_string(),
-        }),
+        ExecuteMsg::CommitPrereg {
+            prereg_id,
+            protocol_hash,
+            seed_count,
+        } => execute_commit_prereg(deps, env, info, prereg_id, protocol_hash, seed_count),
         ExecuteMsg::UpdateAllowedRelayers { allowed_relayers } => {
             execute_update_allowed_relayers(deps, info, allowed_relayers)
         }
@@ -582,6 +621,94 @@ fn ensure_admin(config: &Config, sender: &Addr) -> Result<(), ContractError> {
         });
     }
     Ok(())
+}
+
+/// Registra um compromisso imutável pré-registrado de protocolo ACAL (`CommitPrereg`).
+///
+/// Falha em modo fail-closed caso o remetente não seja `admin` nem relayer autorizado,
+/// caso os parâmetros sejam inválidos ou caso `prereg_id` já tenha sido comprometido.
+fn execute_commit_prereg(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    prereg_id: String,
+    protocol_hash: String,
+    seed_count: u32,
+) -> Result<Response, ContractError> {
+    let config = CONFIG.load(deps.storage)?;
+
+    if info.sender != config.admin && !config.allowed_relayers.contains(&info.sender) {
+        return Err(ContractError::UnauthorizedRelayer {
+            sender: info.sender.into_string(),
+        });
+    }
+
+    if !info.funds.is_empty() {
+        return Err(ContractError::UnexpectedFunds {});
+    }
+
+    let prereg_id = prereg_id.trim().to_string();
+    if prereg_id.is_empty() {
+        return Err(ContractError::EmptyField {
+            field: "prereg_id".to_string(),
+        });
+    }
+    reject_phenomenal_metadata("prereg_id", &prereg_id)?;
+
+    if protocol_hash.trim().is_empty() {
+        return Err(ContractError::EmptyField {
+            field: "protocol_hash".to_string(),
+        });
+    }
+    reject_phenomenal_metadata("protocol_hash", &protocol_hash)?;
+
+    let normalized_hash = normalize_hex(&protocol_hash);
+    if normalized_hash.len() != 64 {
+        return Err(ContractError::InvalidPreregCommitment {
+            reason: format!(
+                "protocol_hash deve conter exatamente 32 bytes em hex (64 dígitos); obtido {}",
+                normalized_hash.len()
+            ),
+        });
+    }
+    let decoded_hash =
+        decode_hex(&normalized_hash).map_err(|reason| ContractError::InvalidPreregCommitment {
+            reason: format!("protocol_hash hexadecimal inválido: {reason}"),
+        })?;
+    if decoded_hash.len() != 32 || decoded_hash.iter().all(|&b| b == 0) {
+        return Err(ContractError::InvalidPreregCommitment {
+            reason: "protocol_hash não pode ser nulo (32 bytes zero)".to_string(),
+        });
+    }
+    let canonical_protocol_hash = format!("0x{normalized_hash}");
+
+    if seed_count == 0 {
+        return Err(ContractError::InvalidPreregCommitment {
+            reason: "seed_count deve ser >= 1".to_string(),
+        });
+    }
+
+    if PREREG_COMMITMENTS.has(deps.storage, prereg_id.as_str()) {
+        return Err(ContractError::DuplicatePreregCommitment { prereg_id });
+    }
+
+    let committed_at = env.block.time.seconds();
+    let commitment = PreregCommitment {
+        prereg_id: prereg_id.clone(),
+        protocol_hash: canonical_protocol_hash.clone(),
+        seed_count,
+        committed_by: info.sender.clone(),
+        committed_at,
+    };
+    PREREG_COMMITMENTS.save(deps.storage, prereg_id.as_str(), &commitment)?;
+
+    Ok(Response::new()
+        .add_attribute("action", "commit_prereg")
+        .add_attribute("prereg_id", prereg_id)
+        .add_attribute("protocol_hash", canonical_protocol_hash)
+        .add_attribute("seed_count", seed_count.to_string())
+        .add_attribute("committed_by", info.sender)
+        .add_attribute("committed_at", committed_at.to_string()))
 }
 
 fn execute_update_allowed_relayers(
@@ -780,6 +907,7 @@ fn execute_anchor(
     }
     if let Some(ref evidence) = input.functional_evidence {
         validate_functional_evidence(evidence)?;
+        validate_prereg_commitment(deps.storage, evidence, input.timestamp)?;
     }
 
     // 3. Verificar limite de taxa por emissor na época atual (fail-closed).
@@ -906,7 +1034,8 @@ fn execute_anchor(
         resp = resp
             .add_attribute("evidence_digest", normalize_hex(&evidence.evidence_digest))
             .add_attribute("evidence_provenance", evidence.provenance)
-            .add_attribute("tau_label", evidence.tau_label);
+            .add_attribute("tau_label", evidence.tau_label)
+            .add_attribute("prereg_id", evidence.prereg_id.trim());
     }
 
     Ok(resp)
@@ -2548,7 +2677,20 @@ mod tests {
             .to_string()
             .contains("REJECTED_UNVERIFIED_EVIDENCE"));
 
-        // 4. CONFIRMADO com hardware_attested e digest 32 bytes não nulo deve ancorar e persistir.
+        // 4. CONFIRMADO com hardware_attested, digest 32 bytes não nulo e CommitPrereg prévio deve ancorar e persistir.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::CommitPrereg {
+                prereg_id: "prereg-acal-v1".to_string(),
+                protocol_hash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_string(),
+                seed_count: 5,
+            },
+        )
+        .unwrap();
+
         let ok_resp = execute(
             deps.as_mut(),
             env.clone(),
@@ -2586,6 +2728,305 @@ mod tests {
                 provenance: "hardware_attested".to_string(),
                 tau_label: "CONFIRMADO".to_string(),
                 prereg_id: "prereg-acal-v1".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rejects_eval_receipt_without_prior_prereg_commitment() {
+        let mut deps = mock_dependencies();
+        let admin = deps.api.addr_make("admin");
+        let relayer = deps.api.addr_make("relayer");
+        let ibc_receiver = deps.api.addr_make("axelar_ibc_receiver");
+        let outsider = deps.api.addr_make("outsider");
+        let mut env = mock_env();
+        env.block.time = cosmwasm_std::Timestamp::from_seconds(1_765_000_000);
+
+        let source_chain = "arbitrum".to_string();
+        let action_gate_addr = "0x1234567890abcdef1234567890abcdef12345678".to_string();
+        let receipt_hash =
+            "0x2222222222222222222222222222222222222222222222222222222222222222".to_string();
+        let evidence_digest =
+            "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string();
+        let protocol_hash =
+            "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string();
+        let prereg_id = "acal-ablation-2026-01".to_string();
+
+        let receipt_ts_valid = 1_765_000_100u64;
+        let (emitter_hex, sig_valid) =
+            sign_canonical_payload(31, &source_chain, &receipt_hash, receipt_ts_valid);
+
+        instantiate(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            InstantiateMsg {
+                admin: admin.to_string(),
+                allowed_relayers: vec![relayer.to_string(), ibc_receiver.to_string()],
+                emitter_addresses: vec![emitter_hex.clone()],
+                rate_limit: None,
+                axelar_gmp: Some(AxelarGmpConfigMsg {
+                    ibc_receiver: ibc_receiver.to_string(),
+                    allowed_source_chains: vec![source_chain.clone()],
+                    allowed_source_addresses: vec![action_gate_addr.clone()],
+                    trust_declaration: valid_trust_declaration(),
+                }),
+            },
+        )
+        .unwrap();
+
+        // 1. Ancoragem de recibo de avaliação sem CommitPrereg prévio -> REJECTED_MISSING_PREREG_COMMITMENT.
+        let missing_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp: receipt_ts_valid,
+                emitter_address: emitter_hex.clone(),
+                signature: sig_valid.clone(),
+                model_id: Some("arkhe-acal-eval-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: evidence_digest.clone(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: prereg_id.clone(),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("REJECTED_MISSING_PREREG_COMMITMENT"),
+            "erro esperado REJECTED_MISSING_PREREG_COMMITMENT, obtido: {missing_err}"
+        );
+
+        // 2. Recibo com prereg_id vazio -> REJECTED_MISSING_PREREG_COMMITMENT.
+        let empty_prereg_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain: source_chain.clone(),
+                receipt_hash: receipt_hash.clone(),
+                timestamp: receipt_ts_valid,
+                emitter_address: emitter_hex.clone(),
+                signature: sig_valid.clone(),
+                model_id: Some("arkhe-acal-eval-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: evidence_digest.clone(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: "   ".to_string(),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            empty_prereg_err
+                .to_string()
+                .contains("REJECTED_MISSING_PREREG_COMMITMENT"),
+            "erro esperado REJECTED_MISSING_PREREG_COMMITMENT, obtido: {empty_prereg_err}"
+        );
+
+        // 3. Via Axelar GMP também exige CommitPrereg prévio (sem rota de contorno).
+        let gmp_payload = to_json_binary(&AxelarReceiptPayload {
+            receipt_hash: receipt_hash.clone(),
+            timestamp: receipt_ts_valid,
+            emitter_address: emitter_hex.clone(),
+            signature: sig_valid.clone(),
+            model_id: Some("arkhe-acal-eval-v1".to_string()),
+            chat_seed: None,
+            functional_evidence: Some(FunctionalEvidenceRef {
+                evidence_digest: evidence_digest.clone(),
+                provenance: "hardware_attested".to_string(),
+                tau_label: "CONFIRMADO".to_string(),
+                prereg_id: prereg_id.clone(),
+            }),
+        })
+        .unwrap();
+        let gmp_missing_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&ibc_receiver, &[]),
+            ExecuteMsg::ExecuteAxelarGmp {
+                source_chain: source_chain.clone(),
+                source_address: action_gate_addr,
+                payload: gmp_payload,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            gmp_missing_err
+                .to_string()
+                .contains("REJECTED_MISSING_PREREG_COMMITMENT"),
+            "erro esperado REJECTED_MISSING_PREREG_COMMITMENT via Axelar GMP, obtido: {gmp_missing_err}"
+        );
+
+        // Estado on-chain não sofreu mutação após rejeições.
+        let state_before: AnchorStateResponse =
+            from_json(query(deps.as_ref(), env.clone(), QueryMsg::GetAnchorState {}).unwrap())
+                .unwrap();
+        assert_eq!(state_before.sequence, 0);
+
+        // 4. Remetente não autorizado e parâmetros inválidos são rejeitados em CommitPrereg.
+        let unauth_commit_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&outsider, &[]),
+            ExecuteMsg::CommitPrereg {
+                prereg_id: prereg_id.clone(),
+                protocol_hash: protocol_hash.clone(),
+                seed_count: 5,
+            },
+        )
+        .unwrap_err();
+        assert!(unauth_commit_err
+            .to_string()
+            .contains("REJECTED_UNAUTHORIZED_RELAYER"));
+
+        let zero_seeds_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::CommitPrereg {
+                prereg_id: prereg_id.clone(),
+                protocol_hash: protocol_hash.clone(),
+                seed_count: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(zero_seeds_err
+            .to_string()
+            .contains("REJECTED_INVALID_PREREG_COMMITMENT"));
+
+        // 5. CommitPrereg válido persiste compromisso imutável e pode ser consultado via QueryMsg::PreregCommitment.
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::CommitPrereg {
+                prereg_id: prereg_id.clone(),
+                protocol_hash: protocol_hash.clone(),
+                seed_count: 5,
+            },
+        )
+        .unwrap();
+
+        let queried: PreregCommitmentResponse = from_json(
+            query(
+                deps.as_ref(),
+                env.clone(),
+                QueryMsg::PreregCommitment {
+                    prereg_id: prereg_id.clone(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let commitment = queried
+            .commitment
+            .expect("compromisso CommitPrereg deve estar persistido");
+        assert_eq!(commitment.prereg_id, prereg_id);
+        assert_eq!(commitment.protocol_hash, protocol_hash);
+        assert_eq!(commitment.seed_count, 5);
+        assert_eq!(commitment.committed_by, relayer);
+        assert_eq!(commitment.committed_at, 1_765_000_000);
+
+        // 6. Imutabilidade WORM: tentativa de sobrescrever prereg_id já comprometido falha fechado.
+        let dup_commit_err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&admin, &[]),
+            ExecuteMsg::CommitPrereg {
+                prereg_id: prereg_id.clone(),
+                protocol_hash: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    .to_string(),
+                seed_count: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(dup_commit_err
+            .to_string()
+            .contains("REJECTED_DUPLICATE_PREREG_COMMITMENT"));
+
+        // 7. Monotonicidade temporal estrita (committed_at < receipt_timestamp):
+        //    timestamp == committed_at e timestamp < committed_at devem falhar fechado.
+        for bad_ts in [1_765_000_000u64, 1_764_999_999u64] {
+            let bad_hash = format!("0x{:064x}", bad_ts);
+            let (_, bad_sig) = sign_canonical_payload(31, &source_chain, &bad_hash, bad_ts);
+            let ts_err = execute(
+                deps.as_mut(),
+                env.clone(),
+                message_info(&relayer, &[]),
+                ExecuteMsg::AnchorReceipt {
+                    source_chain: source_chain.clone(),
+                    receipt_hash: bad_hash,
+                    timestamp: bad_ts,
+                    emitter_address: emitter_hex.clone(),
+                    signature: bad_sig,
+                    model_id: Some("arkhe-acal-eval-v1".to_string()),
+                    chat_seed: None,
+                    functional_evidence: Some(FunctionalEvidenceRef {
+                        evidence_digest: evidence_digest.clone(),
+                        provenance: "hardware_attested".to_string(),
+                        tau_label: "CONFIRMADO".to_string(),
+                        prereg_id: prereg_id.clone(),
+                    }),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                ts_err
+                    .to_string()
+                    .contains("REJECTED_MISSING_PREREG_COMMITMENT"),
+                "timestamp {bad_ts} <= committed_at deve falhar com REJECTED_MISSING_PREREG_COMMITMENT, obtido: {ts_err}"
+            );
+        }
+
+        // 8. Recibo de avaliação com CommitPrereg prévio e committed_at < receipt_timestamp ancora com sucesso.
+        let ok_resp = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&relayer, &[]),
+            ExecuteMsg::AnchorReceipt {
+                source_chain,
+                receipt_hash: receipt_hash.clone(),
+                timestamp: receipt_ts_valid,
+                emitter_address: emitter_hex,
+                signature: sig_valid,
+                model_id: Some("arkhe-acal-eval-v1".to_string()),
+                chat_seed: None,
+                functional_evidence: Some(FunctionalEvidenceRef {
+                    evidence_digest: evidence_digest.clone(),
+                    provenance: "hardware_attested".to_string(),
+                    tau_label: "CONFIRMADO".to_string(),
+                    prereg_id: prereg_id.clone(),
+                }),
+            },
+        )
+        .unwrap();
+        assert!(ok_resp
+            .attributes
+            .iter()
+            .any(|a| a.key == "prereg_id" && a.value == prereg_id));
+
+        let stored = query_get_receipt(deps.as_ref(), receipt_hash)
+            .unwrap()
+            .receipt
+            .expect("recibo de avaliação ancorado deve existir");
+        assert_eq!(stored.sequence, 1);
+        assert_eq!(
+            stored.functional_evidence,
+            Some(FunctionalEvidenceRef {
+                evidence_digest,
+                provenance: "hardware_attested".to_string(),
+                tau_label: "CONFIRMADO".to_string(),
+                prereg_id,
             })
         );
     }
