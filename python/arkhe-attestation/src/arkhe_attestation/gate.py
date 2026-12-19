@@ -7,7 +7,7 @@ autorização determinística e assinada criptograficamente com verificação fa
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 try:
     from arkhe_native import (
@@ -26,6 +26,29 @@ except ImportError:
 
 DEFAULT_ALLOWED_INTENTS: frozenset[str] = frozenset({"Simulate", "Read", "Verify"})
 MAX_AUTHORIZATION_REQUEST_BYTES = 65536
+_OBSERVATIONAL_TELEMETRY_KINDS: frozenset[str] = frozenset(
+    {
+        "telemetry",
+        "observational_telemetry",
+        "observational",
+        "metrics",
+        "metric",
+        "trace",
+        "log",
+        "logs",
+        "self_report",
+        "unattested_telemetry",
+    }
+)
+_TELEMETRY_KIND_KEYS: tuple[str, ...] = (
+    "evidence_kind",
+    "record_kind",
+    "payload_kind",
+    "kind",
+    "source",
+    "attestation_kind",
+    "proof_kind",
+)
 
 
 def _require_native_gate() -> None:
@@ -112,6 +135,17 @@ class SignedAttestationGate:
         request_id: str,
         receipt: dict[str, str],
     ) -> bool:
+        if not isinstance(receipt, Mapping):
+            return False
+        if receipt.get("telemetry_only") is True or receipt.get("observational_only") is True:
+            return False
+        for key in _TELEMETRY_KIND_KEYS:
+            raw_kind = receipt.get(key)
+            if (
+                isinstance(raw_kind, str)
+                and raw_kind.strip().lower() in _OBSERVATIONAL_TELEMETRY_KINDS
+            ):
+                return False
         if receipt.get("decision") != "Allow":
             return False
         payload = self._canonical_payload(
@@ -123,7 +157,9 @@ class SignedAttestationGate:
         try:
             sig = bytes.fromhex(receipt["signature_hex"])
             pk = bytes.fromhex(receipt["public_key_hex"])
-        except (KeyError, ValueError):
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not sig or all(b == 0 for b in sig) or not pk or all(b == 0 for b in pk):
             return False
         _require_native_gate()
         return verify_ed25519(pk, payload, sig, [self.public_key])
