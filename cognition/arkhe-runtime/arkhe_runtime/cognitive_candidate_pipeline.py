@@ -58,12 +58,54 @@ from arkhe_runtime.experiment_contract import (
 )
 
 COGNITIVE_RUNTIME_INTEGRATION_VERSION = "arkhe.f3.cognitive-runtime-integration.v1"
+UNIFIED_OOD_HARNESS_CONTRACT_VERSION = "arkhe.f3.unified-ood-harness.v1"
 
 DEFAULT_MAX_CANDIDATE_ITERATIONS = 5
 DEFAULT_MAX_CYCLE_STEPS = 64
 DEFAULT_MAX_CYCLE_WALL_TIME_S = 240.0
 DEFAULT_MAX_CYCLE_TOKENS = 32768
 DEFAULT_MAX_CYCLE_COST_USD = 5.0
+
+FORBIDDEN_DOMAIN_PLUGIN_KEYS: frozenset[str] = frozenset(
+    {
+        "benchmark_hook",
+        "benchmark_hooks",
+        "benchmark_overrides",
+        "benchmark_plugin",
+        "benchmark_plugins",
+        "benchmark_scaffold",
+        "benchmark_scaffolding",
+        "custom_harness",
+        "domain_adapter",
+        "domain_adapters",
+        "domain_hook",
+        "domain_hooks",
+        "domain_overrides",
+        "domain_plugin",
+        "domain_plugins",
+        "domain_scaffold",
+        "domain_scaffolding",
+        "harness_override",
+        "harness_plugin",
+        "harness_plugins",
+        "per_benchmark_plugin",
+        "per_benchmark_plugins",
+        "per_domain_hook",
+        "per_domain_hooks",
+        "per_domain_plugin",
+        "per_domain_plugins",
+        "plugin",
+        "plugin_overrides",
+        "plugins",
+        "scaffold",
+        "scaffolding",
+        "scaffolding_overrides",
+        "scaffolding_plugin",
+        "scaffolding_plugins",
+        "task_specific_scaffold",
+        "task_specific_scaffolding",
+    }
+)
 
 FORBIDDEN_CANDIDATE_RUNTIME_KEYS: frozenset[str] = FORBIDDEN_EXECUTOR_PAYLOAD_KEYS | frozenset(
     {
@@ -147,6 +189,13 @@ class IsolatedRuntimeViolationError(CognitivePipelineError):
 
     def __init__(self, message: str, *, reason: str = "isolated_runtime_violation") -> None:
         super().__init__(message, reason=reason, invariant="F0-I04")
+
+
+class OodHarnessContractError(CognitivePipelineError):
+    """Violação fail-closed do contrato único `UnifiedOodHarnessRunner` (`F0-I05`)."""
+
+    def __init__(self, message: str, *, reason: str = "ood_harness_contract_violation") -> None:
+        super().__init__(message, reason=reason, invariant="F0-I05")
 
 
 @dataclass(frozen=True)
@@ -350,6 +399,98 @@ class CanonicalCandidateIntake:
                 )
 
         return self
+
+
+@dataclass(frozen=True)
+class OodHarnessExecutionRecord:
+    """Registro imutável de execução sob o contrato único `UnifiedOodHarnessRunner`."""
+
+    contract_version: str
+    runner_id: str
+    harness_code_hash: str
+    domains_evaluated: tuple[str, ...]
+    domain_harness_hashes: Mapping[str, str]
+    plugins_enabled: tuple[str, ...] = ()
+    domain_scaffolding_overrides: Mapping[str, Any] = field(default_factory=dict)
+    execution_digest: str = ""
+
+
+@dataclass(frozen=True)
+class UnifiedOodHarnessRunner:
+    """Contrato único e imutável de harness OOD compartilhado entre todos os domínios.
+
+    Impõe um único `harness_code_hash` (SHA-256 hexadecimal de 64 caracteres) compartilhado
+    entre todos os domínios OOD avaliados e bloqueia plugins, ganchos ou scaffolding
+    específicos por domínio ou benchmark durante a avaliação e promoção.
+    """
+
+    runner_id: str
+    harness_code_hash: str
+    allowed_domains: tuple[str, ...] = ()
+    contract_version: str = UNIFIED_OOD_HARNESS_CONTRACT_VERSION
+    domain_plugins: tuple[str, ...] = ()
+    domain_scaffolding_hooks: Mapping[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_harness_source(
+        cls,
+        *,
+        runner_id: str,
+        harness_source: str | bytes,
+        allowed_domains: Sequence[str] = (),
+    ) -> UnifiedOodHarnessRunner:
+        """Constrói um `UnifiedOodHarnessRunner` a partir do código-fonte compartilhado do harness."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
+    @classmethod
+    def canonical_default(cls) -> UnifiedOodHarnessRunner:
+        """Retorna o executor OOD unificado canônico padrão com hash imutável compartilhado."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
+    def validate(self) -> UnifiedOodHarnessRunner:
+        """Valida em modo fail-closed a imutabilidade do hash e ausência de plugins por domínio."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
+    def verify_payload_no_domain_plugins(
+        self,
+        payload: Mapping[str, Any] | None,
+        *,
+        context_name: str = "runtime_context",
+    ) -> None:
+        """Rejeita fail-closed plugins/scaffolding por domínio ou hash de harness divergente no payload."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
+    def run_battery(
+        self,
+        *,
+        harness: AgiEvaluationHarness,
+        evaluation_input: BatteryEvaluationInput,
+        intake: CanonicalCandidateIntake,
+        measured_at: int,
+        expires_at: int,
+        now: int | None = None,
+    ) -> tuple[BatteryVerdict, OodHarnessExecutionRecord]:
+        """Executa a bateria F2 sob o harness OOD único e emite `OodHarnessExecutionRecord`."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
+    def verify_execution_record(
+        self,
+        record: OodHarnessExecutionRecord,
+    ) -> OodHarnessExecutionRecord:
+        """Verifica em modo fail-closed que o registro de execução pertence a este harness único."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
 
 
 @dataclass(frozen=True)
@@ -973,6 +1114,13 @@ class CognitiveCandidatePipeline:
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
 
+    @property
+    def ood_harness_runner(self) -> UnifiedOodHarnessRunner:
+        """Retorna o contrato único `UnifiedOodHarnessRunner` vinculado a este pipeline."""
+        raise NotImplementedError(
+            "Interface UnifiedOodHarnessRunner definida; implementação pendente no Commit 2."
+        )
+
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
         return CanonicalCandidateIntake.from_experiment_contract(proposal, self._manifest)
@@ -1420,6 +1568,8 @@ __all__ = [
     "DEFAULT_MAX_CYCLE_TOKENS",
     "DEFAULT_MAX_CYCLE_WALL_TIME_S",
     "FORBIDDEN_CANDIDATE_RUNTIME_KEYS",
+    "FORBIDDEN_DOMAIN_PLUGIN_KEYS",
+    "UNIFIED_OOD_HARNESS_CONTRACT_VERSION",
     "AtomicRollbackReceipt",
     "AuthorityEscalationRejectedError",
     "BaselineIntegrityError",
@@ -1433,11 +1583,14 @@ __all__ = [
     "FrozenBaseline",
     "IsolatedEvaluableContext",
     "IsolatedRuntimeViolationError",
+    "OodHarnessContractError",
+    "OodHarnessExecutionRecord",
     "PipelineActor",
     "PipelineRole",
     "PromotionDecisionRecord",
     "RoleSeparationRoster",
     "RoleSeparationViolationError",
+    "UnifiedOodHarnessRunner",
     "assert_four_role_separation",
     "build_isolated_evaluable_context",
     "execute_atomic_rollback",
