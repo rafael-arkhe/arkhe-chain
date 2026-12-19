@@ -1098,3 +1098,126 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert decision.global_agi_validated is False
     assert decision.operational_authority_granted is False
+
+
+def test_pretraining_mup_runner_emits_verified_coordinate_check_for_pipeline() -> None:
+    """Teste consumidor: runner PyTorch μP reduz loss, separa Muon/AdamW e emite MuPCoordinateCheckSpec aceito pelo pipeline."""
+    from arkhe_runtime.pretraining_mup_runner import (
+        PretrainingDependencyError,
+        WSDSchedule,
+        build_scale_config,
+        build_verified_pretraining_contract,
+        run_mup_coordinate_check,
+        run_pretraining_steps,
+    )
+
+    # Verifica presets e schedule WSD puros mesmo antes do guard de PyTorch (isolamento de [pretrain])
+    cpu_cfg = build_scale_config("cpu_1m")
+    assert cpu_cfg.qk_norm is True
+    assert cpu_cfg.mup_enabled is True
+    assert cpu_cfg.n_heads % cpu_cfg.n_kv_heads == 0
+
+    schedule = WSDSchedule(peak_lr=3e-3, warmup_steps=2, stable_steps=4, decay_steps=2)
+    assert schedule.lr_at(0) < schedule.lr_at(1) == schedule.lr_at(2)
+    assert schedule.lr_at(schedule.total_steps - 1) < schedule.peak_lr
+
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        with pytest.raises(PretrainingDependencyError):
+            run_pretraining_steps(cpu_cfg, schedule, device="cpu")
+        pytest.skip("Extra opcional [pretrain] (PyTorch) não instalado neste ambiente.")
+
+    # 1. Smoke test real em CPU (mini-modelo ~1M): queda de loss + partição disjunta Muon/AdamW + QAT/BitLLM
+    smoke = run_pretraining_steps(
+        cpu_cfg,
+        schedule,
+        device="cpu",
+        batch_size=4,
+        seq_len=16,
+        seed=17,
+    )
+    assert smoke.final_loss < smoke.initial_loss
+    assert smoke.muon_param_count > 0
+    assert smoke.adamw_param_count > 0
+    assert smoke.total_params == smoke.muon_param_count + smoke.adamw_param_count
+    assert set(smoke.optimizer_partition.muon_param_groups).isdisjoint(
+        set(smoke.optimizer_partition.adamw_param_groups)
+    )
+    assert smoke.qat_export.quantized_layer_count > 0
+    assert len(smoke.qat_export.export_digest) == 64
+
+    # 2. Coordinate check μP multi-largura em CPU emitindo MuPCoordinateCheckSpec com evidence_digest real
+    coord = run_mup_coordinate_check(
+        cpu_cfg,
+        measured_widths=(64, 128, 256),
+        lr_grid=(2e-3, 5e-3),
+        warmup_steps=2,
+        stable_steps=4,
+        decay_steps=2,
+        batch_size=4,
+        seq_len=16,
+        device="cpu",
+        seed=17,
+    )
+    assert coord.spec.coordinate_check_passed is True
+    assert coord.spec.hyperparams_exported is True
+    assert coord.spec.measured_widths == (64, 128, 256)
+    assert coord.spec.evidence_digest is not None
+    assert len(coord.spec.evidence_digest) == 64
+
+    contract = build_verified_pretraining_contract(coord)
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    manifest = replace(_make_manifest(), pretraining_arch_contract=contract)
+    baseline = _make_baseline(manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    intake = pipeline.bind_candidate(_make_proposal(baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    decision = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert decision.promoted is True
+    assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+
+    # 3. Adulteração de evidence_digest ou measured_widths é rejeitada fail-closed pelo consumidor
+    tampered_manifest = replace(
+        manifest,
+        pretraining_arch_contract=replace(
+            contract,
+            mup_coordinate_check=replace(
+                coord.spec,
+                evidence_digest="not-a-sha256",
+            ),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_tampered:
+        pipeline.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            current_manifest=tampered_manifest,
+        )
+    assert exc_tampered.value.reason == "invalid_evidence_digest"
