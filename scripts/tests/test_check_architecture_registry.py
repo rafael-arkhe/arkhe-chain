@@ -844,6 +844,139 @@ class CheckArchitectureRegistryTests(unittest.TestCase):
                 check_architecture_registry.load_registry(bad_reg)
             self.assertIn("sunset_date", str(ctx.exception))
 
+    def test_f1_f6_empirical_eval_modules_registered_canonically(self) -> None:
+        expected_modules = [
+            "experiment_contract.py",
+            "agi_eval_protocol.py",
+            "cognitive_candidate_pipeline.py",
+            "isoflop_scaling_fitter.py",
+            "independent_assurance.py",
+            "pretraining_arch_contract.py",
+        ]
+        canonical_dir = "cognition/arkhe-runtime/arkhe_runtime"
+
+        registry = check_architecture_registry.load_registry(REGISTRY_PATH)
+        reserved_modules = registry.get("reserved_python_modules", {})
+        entry = reserved_modules.get("empirical_eval_f1_f6")
+        self.assertIsNotNone(
+            entry,
+            msg="Seção [reserved_python_modules.empirical_eval_f1_f6] ausente em architecture-registry.toml",
+        )
+        assert entry is not None
+        self.assertEqual(entry.get("owner_repo"), "rafael-arkhe/arkhe-chain")
+        self.assertEqual(entry.get("canonical_path"), canonical_dir)
+        self.assertEqual(entry.get("kind"), "python")
+        self.assertEqual(entry.get("modules"), expected_modules)
+
+        # Todos os 6 módulos F1–F6 devem existir no caminho canônico em arkhe-chain.
+        for mod_file in expected_modules:
+            self.assertTrue(
+                (ROOT / canonical_dir / mod_file).is_file(),
+                msg=f"Módulo canônico ausente em disco: {canonical_dir}/{mod_file}",
+            )
+
+        # 1. Proprietário canônico aceita os 6 módulos no caminho canônico.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            target_dir = root / canonical_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for mod_file in expected_modules:
+                (target_dir / mod_file).write_text("# canonical\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_reserved_python_modules(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertEqual(errors, [], msg=errors)
+
+        # 2. Cópia duplicada fora do caminho canônico dentro de arkhe-chain deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_minimal_arkhe_chain(root)
+            rogue_copy = root / "python/mirrors/experiment_contract.py"
+            rogue_copy.parent.mkdir(parents=True, exist_ok=True)
+            rogue_copy.write_text("# duplicate\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_repository(
+                root, "rafael-arkhe/arkhe-chain", REGISTRY_PATH
+            )
+            self.assertTrue(
+                any(
+                    "experiment_contract.py" in err
+                    and "fora do caminho canônico" in err
+                    and f"{canonical_dir}/experiment_contract.py" in err
+                    for err in errors
+                ),
+                msg=errors,
+            )
+
+        # 3. Cópias duplicadas nos 4 repositórios satélites devem ser bloqueadas fail-closed.
+        satellite_repos = (
+            "rafael-arkhe/arkhe",
+            "rafael-arkhe/quadratic-agi",
+            "rafael-arkhe/arkhe-os",
+            "rafael-arkhe/arkhe-solana",
+        )
+        for foreign_repo in satellite_repos:
+            for mod_file in expected_modules:
+                with self.subTest(repo=foreign_repo, module=mod_file):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        mirror = root / "src/empirical_eval" / mod_file
+                        mirror.parent.mkdir(parents=True, exist_ok=True)
+                        mirror.write_text("# forbidden mirror\n", encoding="utf-8")
+                        errors = check_architecture_registry.validate_repository(
+                            root, foreign_repo, REGISTRY_PATH
+                        )
+                        self.assertTrue(
+                            any(
+                                mod_file in err
+                                and foreign_repo in err
+                                and f"rafael-arkhe/arkhe-chain:{canonical_dir}/{mod_file}" in err
+                                for err in errors
+                            ),
+                            msg=errors,
+                        )
+
+            # Também bloquear pacote espelho <stem>/__init__.py em repositório satélite.
+            with self.subTest(repo=foreign_repo, package="isoflop_scaling_fitter"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    mirror_pkg = root / "packages/isoflop_scaling_fitter"
+                    mirror_pkg.mkdir(parents=True, exist_ok=True)
+                    (mirror_pkg / "__init__.py").write_text("# forbidden pkg\n", encoding="utf-8")
+                    errors = check_architecture_registry.validate_repository(
+                        root, foreign_repo, REGISTRY_PATH
+                    )
+                    self.assertTrue(
+                        any(
+                            "isoflop_scaling_fitter" in err
+                            and foreign_repo in err
+                            and "rafael-arkhe/arkhe-chain" in err
+                            for err in errors
+                        ),
+                        msg=errors,
+                    )
+
+        # 4. Checkout git real de arkhe-chain sem um dos módulos F1–F6 deve falhar fechado.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            target_dir = root / canonical_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for mod_file in expected_modules[:-1]:
+                (target_dir / mod_file).write_text("# present\n", encoding="utf-8")
+            errors = check_architecture_registry.validate_reserved_python_modules(
+                root, "rafael-arkhe/arkhe-chain", registry
+            )
+            self.assertTrue(
+                any("pretraining_arch_contract.py" in err and "ausente" in err for err in errors),
+                msg=errors,
+            )
+
+
+def test_f1_f6_empirical_eval_modules_registered_canonically() -> None:
+    """Ponto de entrada pytest para validação canônica dos módulos F1–F6."""
+    CheckArchitectureRegistryTests().test_f1_f6_empirical_eval_modules_registered_canonically()
+
 
 if __name__ == "__main__":
     unittest.main()

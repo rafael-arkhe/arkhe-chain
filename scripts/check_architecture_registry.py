@@ -379,6 +379,52 @@ def load_registry(registry_path: Path) -> dict:
                     f"(esperada lista não vazia de strings)"
                 )
 
+    reserved_python_modules = data.get("reserved_python_modules", {})
+    if not isinstance(reserved_python_modules, dict):
+        raise ValueError("Seção [reserved_python_modules] inválida em architecture-registry.toml")
+    seen_reserved_py_modules: dict[str, str] = {}
+    for group_name, entry in reserved_python_modules.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"Entrada inválida em [reserved_python_modules.{group_name}]")
+        for field in ("owner_repo", "canonical_path"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise ValueError(
+                    f"Grupo de módulos Python reservados {group_name!r} sem campo obrigatório {field!r}"
+                )
+        if entry.get("kind") != "python":
+            raise ValueError(
+                f"Grupo de módulos Python reservados {group_name!r} deve declarar kind = 'python'"
+            )
+        modules = entry.get("modules")
+        if (
+            not isinstance(modules, list)
+            or not modules
+            or not all(isinstance(m, str) and m.strip() for m in modules)
+        ):
+            raise ValueError(
+                f"Grupo de módulos Python reservados {group_name!r} deve declarar lista não vazia 'modules'"
+            )
+        for mod in modules:
+            mod_clean = mod.strip()
+            if (
+                not mod_clean.endswith(".py")
+                or "/" in mod_clean
+                or "\\" in mod_clean
+                or ".." in mod_clean
+                or mod_clean == ".py"
+            ):
+                raise ValueError(
+                    f"Grupo de módulos Python reservados {group_name!r} contém nome de módulo "
+                    f"inválido {mod!r} (esperado nome de arquivo .py sem separadores de caminho)"
+                )
+            prev_group = seen_reserved_py_modules.get(mod_clean)
+            if prev_group is not None:
+                raise ValueError(
+                    f"Módulo Python reservado {mod_clean!r} duplicado em [reserved_python_modules]: "
+                    f"já declarado em {prev_group!r} e repetido em {group_name!r}"
+                )
+            seen_reserved_py_modules[mod_clean] = group_name
+
     excluded_integrations = data.get("excluded_integrations", {})
     if not isinstance(excluded_integrations, dict):
         raise ValueError("Seção [excluded_integrations] inválida em architecture-registry.toml")
@@ -1750,6 +1796,13 @@ def validate_repository(
         )
     )
 
+    # 13d. Validar módulos Python reservados (ex.: camada canônica de avaliação empírica F1–F6).
+    errors.extend(
+        validate_reserved_python_modules(
+            repo_root, repo_name, registry, skip_top_dirs=skip_top_dirs
+        )
+    )
+
     # 14. Validar que toda dependência externa git + rev em Cargo.toml é ancestral do HEAD alvo.
     errors.extend(
         validate_git_dependency_ancestry(
@@ -2606,6 +2659,112 @@ def validate_reserved_python_packages(
                     errors.append(
                         f"Pacote Python canônico {pkg_name!r} ausente em "
                         f"{repo_name}:{canonical_path}/pyproject.toml"
+                    )
+
+    return errors
+
+
+def validate_reserved_python_modules(
+    repo_root: Path,
+    repo_name: str,
+    registry: dict,
+    skip_top_dirs: set[str] | None = None,
+) -> list[str]:
+    """Valida propriedade canônica e bloqueia espelhos de módulos em [reserved_python_modules] (fail-closed)."""
+    errors: list[str] = []
+    reserved_modules = registry.get("reserved_python_modules", {})
+    if not isinstance(reserved_modules, dict) or not reserved_modules:
+        return errors
+
+    file_to_spec: dict[str, tuple[str, str, str]] = {}
+    stem_to_spec: dict[str, tuple[str, str, str]] = {}
+    for group_name, entry in sorted(reserved_modules.items()):
+        if not isinstance(entry, dict):
+            continue
+        owner_repo = str(entry.get("owner_repo", "")).strip()
+        canonical_path = str(entry.get("canonical_path", "")).strip().strip("/")
+        modules = entry.get("modules", [])
+        if not owner_repo or not canonical_path or not isinstance(modules, list):
+            continue
+        for mod in modules:
+            if not isinstance(mod, str) or not mod.strip():
+                continue
+            mod_file = mod.strip()
+            canonical_file = f"{canonical_path}/{mod_file}"
+            spec_tuple = (group_name, owner_repo, canonical_file)
+            file_to_spec[mod_file] = spec_tuple
+            stem_to_spec[Path(mod_file).stem] = spec_tuple
+
+    if not file_to_spec:
+        return errors
+
+    skip_top = skip_top_dirs or set()
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        current_dir = Path(dirpath)
+        is_root = current_dir == repo_root
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in IGNORED_DIRS or (is_root and dirname in skip_top):
+                continue
+            if dirname in stem_to_spec and (current_dir / dirname / "__init__.py").is_file():
+                group_name, owner_repo, canonical_file = stem_to_spec[dirname]
+                rel_dir = (current_dir / dirname).relative_to(repo_root).as_posix()
+                if repo_name != owner_repo:
+                    errors.append(
+                        f"Módulo Python reservado {dirname!r} "
+                        f"([reserved_python_modules.{group_name}]) proibido em {repo_name} "
+                        f"({rel_dir}/__init__.py); proprietário canônico único: "
+                        f"{owner_repo}:{canonical_file}"
+                    )
+                    continue
+                errors.append(
+                    f"Módulo Python reservado {dirname!r} "
+                    f"([reserved_python_modules.{group_name}]) fora do caminho canônico em "
+                    f"{repo_name}: encontrado em {rel_dir}/__init__.py, esperado em "
+                    f"{canonical_file}"
+                )
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if filename not in file_to_spec:
+                continue
+            group_name, owner_repo, canonical_file = file_to_spec[filename]
+            rel_file = (current_dir / filename).relative_to(repo_root).as_posix()
+            if repo_name != owner_repo:
+                errors.append(
+                    f"Módulo Python reservado {filename!r} "
+                    f"([reserved_python_modules.{group_name}]) proibido em {repo_name} "
+                    f"({rel_file}); proprietário canônico único: "
+                    f"{owner_repo}:{canonical_file}"
+                )
+            elif rel_file != canonical_file:
+                errors.append(
+                    f"Módulo Python reservado {filename!r} "
+                    f"([reserved_python_modules.{group_name}]) fora do caminho canônico em "
+                    f"{repo_name}: encontrado em {rel_file}, esperado em {canonical_file}"
+                )
+
+    if (repo_root / ".git").exists():
+        for group_name, entry in sorted(reserved_modules.items()):
+            if not isinstance(entry, dict):
+                continue
+            owner_repo = str(entry.get("owner_repo", "")).strip()
+            canonical_path = str(entry.get("canonical_path", "")).strip().strip("/")
+            modules = entry.get("modules", [])
+            if owner_repo != repo_name or not canonical_path or not isinstance(modules, list):
+                continue
+            for mod in modules:
+                if not isinstance(mod, str) or not mod.strip():
+                    continue
+                mod_file = mod.strip()
+                expected_file = repo_root / canonical_path / mod_file
+                if not expected_file.is_file():
+                    errors.append(
+                        f"Módulo Python canônico {mod_file!r} "
+                        f"([reserved_python_modules.{group_name}]) ausente em "
+                        f"{repo_name}:{canonical_path}/{mod_file}"
                     )
 
     return errors
