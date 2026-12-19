@@ -88,6 +88,18 @@ pub struct AnchorState {
     pub max_peak_height: u8,
 }
 
+/// Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ`
+/// (alinhada ao envelope `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).
+#[cw_serde]
+pub struct FunctionalEvidenceRef {
+    /// Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.
+    pub evidence_digest: String,
+    /// Proveniência estrutural da evidência (`"hardware_attested"` ou `"in_memory_simulation"`).
+    pub provenance: String,
+    /// Rótulo epistêmico explícito `τ` (`"CONFIRMADO"`, `"REPORTADO"`, `"DERIVADO"`, `"HIPÓTESE"` ou `"NÃO ENCONTRADO"`).
+    pub tau_label: String,
+}
+
 /// Registro persistido de um recibo ancorado on-chain.
 #[cw_serde]
 pub struct AnchoredReceipt {
@@ -115,6 +127,9 @@ pub struct AnchoredReceipt {
     pub chat_seed: Option<String>,
     /// Endereço do contrato `ActionGate` de origem quando entregue via Axelar GMP.
     pub axelar_source_address: Option<String>,
+    /// Evidência funcional ACAL estruturada e rótulo epistêmico `τ` ancorados ao recibo.
+    #[serde(default)]
+    pub functional_evidence: Option<FunctionalEvidenceRef>,
 }
 
 /// Armazenamento da configuração do contrato.

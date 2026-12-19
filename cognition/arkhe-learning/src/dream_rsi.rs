@@ -179,6 +179,56 @@ pub struct ShadowRunReport {
     pub formal_invariant_proof: Option<FormalInvariantProofRef>,
 }
 
+impl ShadowRunReport {
+    /// Serializa o relatório em JSON canônico exigindo a presença de `formal_invariant_proof`
+    /// para assinatura e verificação criptográfica de atestação pelo avaliador de host.
+    pub fn to_canonical_attestation_bytes(&self) -> Result<Vec<u8>, DreamRsiError> {
+        if self.formal_invariant_proof.is_none() {
+            return Err(DreamRsiError::FormalInvariantViolation(
+                InvariantError::AttestationPinMismatch {
+                    reason: "shadow report is missing formal_invariant_proof",
+                },
+            ));
+        }
+        serde_json::to_vec(self).map_err(|_| {
+            DreamRsiError::MalformedAttestationPayload(
+                "failed to serialize ShadowRunReport attestation payload JSON",
+            )
+        })
+    }
+
+    /// Calcula o digest BLAKE3 canônico do payload de atestação do relatório sob
+    /// [`SHADOW_REPORT_PAYLOAD_DOMAIN`].
+    pub fn attestation_payload_digest(&self) -> Result<Digest32, DreamRsiError> {
+        let bytes = self.to_canonical_attestation_bytes()?;
+        Ok(Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, &bytes))
+    }
+
+    /// Constrói a mensagem separada por domínio ([`SHADOW_REPORT_SIG_DOMAIN`]) que deve
+    /// ser assinada e verificada em Ed25519 sobre o relatório com `formal_invariant_proof`.
+    pub fn signing_message(&self) -> Result<Vec<u8>, DreamRsiError> {
+        let bytes = self.to_canonical_attestation_bytes()?;
+        Ok(host_eval_signing_message(SHADOW_REPORT_SIG_DOMAIN, &bytes))
+    }
+
+    /// Verifica em modo fail-closed a assinatura Ed25519 do avaliador de host sobre os bytes
+    /// canônicos do relatório (incluindo `formal_invariant_proof`).
+    pub fn verify_attestation_signature(
+        &self,
+        evaluator_public_key: &[u8; 32],
+        signature_bytes: &[u8],
+    ) -> Result<(), DreamRsiError> {
+        let bytes = self.to_canonical_attestation_bytes()?;
+        verify_evaluator_signature(
+            evaluator_public_key,
+            SHADOW_REPORT_SIG_DOMAIN,
+            &bytes,
+            signature_bytes,
+        )
+        .map_err(DreamRsiError::InvalidEvaluatorSignature)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DreamRsiError {
     InvalidReference(&'static str),

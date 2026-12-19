@@ -5,8 +5,8 @@
 //! `FederatedWorkRequest`, `AgiPipelineReceiptBundle`, `WorkExecutionResponse`),
 //! autenticação delegada HMAC-SHA256 (`RuntimeCredentialProvider`) e o cliente
 //! assíncrono `ArkheRuntimeClient` para `/v1/work`, `/v1/work/simple`,
-//! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}` e
-//! `/v1/objects/{kind}/{digest}`.
+//! `/v1/cognition/handoff`, `/v1/federated/work`, `/v1/evidence/{digest}`,
+//! `/v1/objects/{kind}/{digest}` e `/v1/acal/snapshot`.
 
 #![deny(unsafe_code)]
 
@@ -763,13 +763,19 @@ impl AcalSummary {
     }
 }
 
-/// Snapshot observacional do monitor ACAL retornado em `acal_snapshot`.
+/// Snapshot observacional do monitor ACAL retornado por `GET /v1/acal/snapshot` e em `acal_snapshot`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_focus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitored_evaluations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_derived_noise_level: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_tau_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +807,34 @@ impl AcalSnapshot {
                     .filter(|s| !s.is_empty())
             })
     }
+
+    /// Retorna `true` quando qualquer módulo ACAL monitorado (AST, self-model, GWT ou HOT) está ablatado.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        !(self.schema_active.unwrap_or(false)
+            && self.process_model_active.unwrap_or(false)
+            && self.broadcast_active.unwrap_or(false)
+            && self.metacognition_active.unwrap_or(false))
+    }
+
+    /// Lista os nomes dos módulos ACAL atualmente inativos/ablatados.
+    #[must_use]
+    pub fn degraded_modules(&self) -> Vec<&'static str> {
+        let mut degraded = Vec::new();
+        if !self.schema_active.unwrap_or(false) {
+            degraded.push("schema");
+        }
+        if !self.process_model_active.unwrap_or(false) {
+            degraded.push("process_model");
+        }
+        if !self.broadcast_active.unwrap_or(false) {
+            degraded.push("broadcast");
+        }
+        if !self.metacognition_active.unwrap_or(false) {
+            degraded.push("metacognition");
+        }
+        degraded
+    }
 }
 
 /// Resposta tipada retornada por `POST /v1/work/simple`.
@@ -825,6 +859,8 @@ pub struct SimpleWorkResponse {
     pub input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_evaluation: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acal_summary: Option<AcalSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -950,10 +986,142 @@ pub struct WorkExecutionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_evaluation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acal_summary: Option<AcalSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acal_snapshot: Option<AcalSnapshot>,
 }
+
+/// Rótulo epistemológico explícito (`τ`) canônico do protocolo ACAL.
+///
+/// Sincronizado com `arkhe_cognition_bridge::acal::AcalTauLabel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcalTauLabel {
+    #[serde(rename = "CONFIRMADO")]
+    Confirmado,
+    #[serde(rename = "REPORTADO")]
+    Reportado,
+    #[serde(rename = "DERIVADO")]
+    Derivado,
+    #[serde(rename = "HIPÓTESE")]
+    Hipotese,
+    #[serde(rename = "NÃO ENCONTRADO")]
+    NaoEncontrado,
+}
+
+impl AcalTauLabel {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmado => "CONFIRMADO",
+            Self::Reportado => "REPORTADO",
+            Self::Derivado => "DERIVADO",
+            Self::Hipotese => "HIPÓTESE",
+            Self::NaoEncontrado => "NÃO ENCONTRADO",
+        }
+    }
+}
+
+impl std::fmt::Display for AcalTauLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Proveniência estrutural da telemetria ACAL (`acal-ipc/v2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "provenance", rename_all = "snake_case")]
+pub enum AcalProvenance {
+    InMemorySimulation,
+    HardwareAttested {
+        #[serde(default)]
+        attestation_digest: String,
+    },
+}
+
+/// Resumo determinístico do último relatório ACAL ingerido pelo `arkhe-runtime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalBridgeIngestReport {
+    pub provenance: AcalProvenance,
+    pub tau_status: AcalTauLabel,
+    pub modeling_scope: String,
+    pub broadcast_attended: bool,
+    pub effective_noise: f64,
+    pub calibrated_confidence_bps: Option<u16>,
+    pub exceeds_noise_threshold: bool,
+    #[serde(default)]
+    pub actual_focus_share_bps: u16,
+    pub reported_focus_share_bps: u16,
+    pub reported_competition_bps: u16,
+    pub reported_transition: String,
+    pub process_confidence_bps: Option<u16>,
+    pub schema_active: bool,
+    pub process_model_active: bool,
+    pub focus_dwell_steps: u64,
+    pub focus_transitions_tracked: u64,
+}
+
+/// Snapshot observacional retornado por `GET /v1/acal/snapshot` no `arkhe-runtime`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalMonitorSnapshot {
+    pub step_index: u64,
+    pub previous_focus: Option<String>,
+    pub monitored_evaluations: u64,
+    pub last_report: Option<AcalBridgeIngestReport>,
+    pub last_derived_noise_level: Option<f64>,
+    pub last_tau_label: Option<String>,
+    pub schema_active: bool,
+    pub process_model_active: bool,
+    pub broadcast_active: bool,
+    pub metacognition_active: bool,
+    pub monitoring_authority: String,
+}
+
+impl AcalMonitorSnapshot {
+    /// Valida invariantes mínimos de integridade e disciplina `τ` em modo fail-closed.
+    pub fn validate(&self) -> Result<(), RuntimeClientError> {
+        if self.monitoring_authority.trim().is_empty() {
+            return Err(RuntimeClientError::InvalidResponse(
+                "snapshot ACAL com monitoring_authority vazio".into(),
+            ));
+        }
+        if let Some(noise) = self.last_derived_noise_level {
+            if !noise.is_finite() || noise < 0.0 {
+                return Err(RuntimeClientError::InvalidResponse(
+                    "snapshot ACAL com last_derived_noise_level inválido".into(),
+                ));
+            }
+        }
+        if let Some(report) = &self.last_report {
+            match &report.provenance {
+                AcalProvenance::InMemorySimulation => {
+                    if !matches!(
+                        report.tau_status,
+                        AcalTauLabel::Derivado | AcalTauLabel::Hipotese
+                    ) {
+                        return Err(RuntimeClientError::InvalidResponse(format!(
+                            "snapshot ACAL inválido: simulação em memória não pode declarar τ={}",
+                            report.tau_status
+                        )));
+                    }
+                }
+                AcalProvenance::HardwareAttested { attestation_digest } => {
+                    if attestation_digest.trim().is_empty() {
+                        return Err(RuntimeClientError::InvalidResponse(
+                            "snapshot ACAL inválido: hardware_attested exige attestation_digest"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Alias compatível para o snapshot observacional retornado por `GET /v1/acal/snapshot`.
+pub type AcalSnapshotResponse = AcalMonitorSnapshot;
 
 /// Erros retornados pelo `ArkheRuntimeClient`.
 #[derive(Debug, Error)]
@@ -1350,6 +1518,31 @@ impl ArkheRuntimeClient {
             })?;
         parse_json_response(resp).await
     }
+
+    /// Consulta o snapshot observacional ACAL em `GET /v1/acal/snapshot` no `arkhe-runtime`.
+    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        self.get_acal_snapshot_for_actor(&self.default_actor).await
+    }
+
+    /// Consulta `GET /v1/acal/snapshot` autenticando como `actor` e validando o payload fail-closed.
+    pub async fn get_acal_snapshot_for_actor(
+        &self,
+        actor: &str,
+    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
+        let url = format!("{}/v1/acal/snapshot", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url), actor)
+            .await?
+            .send()
+            .await
+            .map_err(|source| RuntimeClientError::Transport {
+                url: url.clone(),
+                source,
+            })?;
+        let snapshot: AcalMonitorSnapshot = parse_json_response(resp).await?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, RuntimeClientError> {
@@ -1565,6 +1758,7 @@ mod tests {
                             cost: None,
                             input_tokens: None,
                             output_tokens: None,
+                            acal_evaluation: None,
                             acal_summary: None,
                             acal_snapshot: None,
                         })
@@ -1579,6 +1773,28 @@ mod tests {
                 "/v1/objects/{kind}/{digest}",
                 get(|Path((kind, _digest)): Path<(String, String)>| async move {
                     format!("canonical:{kind}").into_bytes()
+                }),
+            )
+            .route(
+                "/v1/acal/snapshot",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer secret-token")
+                    );
+                    Json(AcalMonitorSnapshot {
+                        step_index: 3,
+                        previous_focus: Some("cc".repeat(32)),
+                        monitored_evaluations: 3,
+                        last_report: None,
+                        last_derived_noise_level: Some(0.12),
+                        last_tau_label: Some("DERIVADO".into()),
+                        schema_active: true,
+                        process_model_active: true,
+                        broadcast_active: true,
+                        metacognition_active: true,
+                        monitoring_authority: "observational_only".into(),
+                    })
                 }),
             );
 
@@ -1603,6 +1819,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(obj_bytes, b"canonical:WorkIntent");
+
+        let acal_snap = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(acal_snap.step_index, 3);
+        assert_eq!(acal_snap.monitored_evaluations, 3);
+        assert_eq!(acal_snap.last_tau_label.as_deref(), Some("DERIVADO"));
+        assert!(acal_snap.schema_active);
+        assert_eq!(acal_snap.monitoring_authority, "observational_only");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_calls_acal_snapshot_endpoint() {
+        let delegation_key = b"delegation-secret-key-for-acal-snapshot".to_vec();
+        let key_acal = delegation_key.clone();
+
+        let app = Router::new().route(
+            "/v1/acal/snapshot",
+            get(move |headers: HeaderMap| {
+                let key = key_acal.clone();
+                async move {
+                    let Some(tok) = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                    else {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"error": "unauth"})),
+                        );
+                    };
+                    let ok = verify_delegated_runtime_token(tok, &key, Utc::now().timestamp())
+                        .map(|c| c.tenant_id == "acal-auditor")
+                        .unwrap_or(false);
+                    if !ok {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"error": "invalid"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "step_index": 3,
+                            "previous_focus": "bb".repeat(32),
+                            "monitored_evaluations": 3,
+                            "last_report": {
+                                "provenance": { "provenance": "in_memory_simulation" },
+                                "tau_status": "HIPÓTESE",
+                                "modeling_scope": "ProcessDynamics",
+                                "broadcast_attended": true,
+                                "effective_noise": 0.125,
+                                "calibrated_confidence_bps": 7500,
+                                "exceeds_noise_threshold": false,
+                                "actual_focus_share_bps": 8000,
+                                "reported_focus_share_bps": 8000,
+                                "reported_competition_bps": 2000,
+                                "reported_transition": "Maintain",
+                                "process_confidence_bps": 7500,
+                                "schema_active": true,
+                                "process_model_active": true,
+                                "focus_dwell_steps": 2,
+                                "focus_transitions_tracked": 1
+                            },
+                            "last_derived_noise_level": 0.125,
+                            "last_tau_label": "HIPÓTESE",
+                            "schema_active": true,
+                            "process_model_active": true,
+                            "broadcast_active": true,
+                            "metacognition_active": false,
+                            "monitoring_authority": "observational_only"
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds = RuntimeCredentialProvider::signed_delegation(delegation_key).unwrap();
+        let client =
+            ArkheRuntimeClient::with_credentials(format!("http://{addr}"), creds, "acal-auditor")
+                .unwrap();
+
+        let snap = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(snap.step_index, 3);
+        assert_eq!(snap.monitored_evaluations, 3);
+        assert_eq!(
+            snap.previous_focus.as_deref(),
+            Some("bb".repeat(32).as_str())
+        );
+        assert_eq!(snap.last_tau_label.as_deref(), Some("HIPÓTESE"));
+        assert!(!snap.metacognition_active);
+        assert!(snap.schema_active);
+        assert_eq!(snap.monitoring_authority, "observational_only");
+        assert!(snap.last_report.is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_get_acal_snapshot_fails_closed_on_invalid_payload_or_forged_tau() {
+        let app = Router::new().route(
+            "/v1/acal/snapshot",
+            get(|| async {
+                Json(serde_json::json!({
+                    "step_index": 1,
+                    "previous_focus": null,
+                    "monitored_evaluations": 1,
+                    "last_report": {
+                        "provenance": "in_memory_simulation",
+                        "tau_status": "CONFIRMADO",
+                        "modeling_scope": "ProcessDynamics",
+                        "broadcast_attended": true,
+                        "effective_noise": 0.1,
+                        "calibrated_confidence_bps": 9000,
+                        "exceeds_noise_threshold": false,
+                        "actual_focus_share_bps": 8000,
+                        "reported_focus_share_bps": 8000,
+                        "reported_competition_bps": 2000,
+                        "reported_transition": "Maintain",
+                        "process_confidence_bps": 8500,
+                        "schema_active": true,
+                        "process_model_active": true,
+                        "focus_dwell_steps": 1,
+                        "focus_transitions_tracked": 1
+                    },
+                    "last_derived_noise_level": 0.1,
+                    "last_tau_label": "CONFIRMADO",
+                    "schema_active": true,
+                    "process_model_active": true,
+                    "broadcast_active": true,
+                    "metacognition_active": true,
+                    "monitoring_authority": "observational_only"
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
+        let err = client
+            .get_acal_snapshot()
+            .await
+            .expect_err("simulação em memória com CONFIRMADO deve falhar fechado");
+        assert!(
+            matches!(err, RuntimeClientError::InvalidResponse(_)),
+            "esperado InvalidResponse, obtido {err:?}"
+        );
 
         server.abort();
     }
@@ -1767,6 +2140,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fed["status"], "EXECUTED");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn simple_work_response_and_get_acal_snapshot_preserve_acal_fields_and_degradation() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use tokio::net::TcpListener;
+
+        let snapshot_payload = serde_json::json!({
+            "step_index": 7,
+            "previous_focus": "aa".repeat(32),
+            "monitored_evaluations": 7,
+            "last_report": null,
+            "last_derived_noise_level": 0.125,
+            "last_tau_label": "DERIVADO",
+            "schema_active": true,
+            "process_model_active": true,
+            "broadcast_active": true,
+            "metacognition_active": false,
+            "monitoring_authority": "observational_only"
+        });
+        let snap_for_simple = snapshot_payload.clone();
+        let snap_for_get = snapshot_payload.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/work/simple",
+                post(move |Json(_req): Json<SimpleWorkRequest>| {
+                    let snap = snap_for_simple.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "record_hash": "11".repeat(32),
+                                "output": "ok",
+                                "acal_evaluation": { "status": "ok" },
+                                "acal_snapshot": snap,
+                                "acal_summary": {
+                                    "acal_monitoring": { "tau_label": "DERIVADO" },
+                                    "authority": "observational_only"
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/acal/snapshot",
+                get(move || {
+                    let snap = snap_for_get.clone();
+                    async move { (StatusCode::OK, Json(snap)) }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = ArkheRuntimeClient::new(format!("http://{addr}"), None).unwrap();
+
+        let simple = client
+            .submit_simple_work(&SimpleWorkRequest {
+                prompt: "auditar acal".into(),
+                capability: "simulate".into(),
+                trust_anchor: None,
+                telemetry: None,
+                telemetry_attestation: None,
+                worker_record: None,
+                review_decision: None,
+                human_review: None,
+            })
+            .await
+            .unwrap();
+        assert!(simple.acal_evaluation.is_some());
+        assert_eq!(
+            simple
+                .acal_summary
+                .as_ref()
+                .and_then(AcalSummary::resolved_tau_label),
+            Some("DERIVADO")
+        );
+        let simple_snap = simple
+            .acal_snapshot
+            .expect("acal_snapshot deve ser preservado");
+        assert_eq!(simple_snap.resolved_tau_label(), Some("DERIVADO"));
+        assert!(simple_snap.is_degraded());
+        assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
+
+        let fetched = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(Some(fetched.step_index), simple_snap.step_index);
+        assert_eq!(fetched.previous_focus, simple_snap.previous_focus);
+        assert_eq!(
+            Some(fetched.monitored_evaluations),
+            simple_snap.monitored_evaluations
+        );
+        assert_eq!(
+            fetched.last_derived_noise_level,
+            simple_snap.last_derived_noise_level
+        );
+        assert_eq!(fetched.last_tau_label, simple_snap.last_tau_label);
+        assert_eq!(Some(fetched.schema_active), simple_snap.schema_active);
+        assert_eq!(
+            Some(fetched.process_model_active),
+            simple_snap.process_model_active
+        );
+        assert_eq!(Some(fetched.broadcast_active), simple_snap.broadcast_active);
+        assert_eq!(
+            Some(fetched.metacognition_active),
+            simple_snap.metacognition_active
+        );
+        assert_eq!(
+            Some(fetched.monitoring_authority),
+            simple_snap.monitoring_authority
+        );
 
         server.abort();
     }

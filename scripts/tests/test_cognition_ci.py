@@ -131,6 +131,42 @@ class CognitionEvidenceTests(unittest.TestCase):
         (self.inputs / "conformance/COGNITION-SDK.md").write_text("changed")
         self.assertEqual(self.collect()[0], 1)
 
+    def test_ci_workflow_cognition_gates_uses_uv_sync_and_venv_for_conformance(self):
+        workflow_text = (ci.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        marker = "\n  cognition-gates:\n"
+        start = workflow_text.find(marker)
+        self.assertNotEqual(start, -1, "cognition-gates job not found in .github/workflows/ci.yml")
+        next_job = workflow_text.find("\n  cognition-evidence:\n", start + len(marker))
+        self.assertNotEqual(next_job, -1, "cognition-evidence job not found after cognition-gates")
+        job_block = workflow_text[start:next_job]
+
+        self.assertIn("matrix.gate == 'conformance'", job_block)
+        self.assertIn("~/.cache/uv", job_block)
+        sync_pos = job_block.find("uv sync --frozen")
+        self.assertNotEqual(
+            sync_pos, -1, "cognition-gates must run `uv sync --frozen` for conformance"
+        )
+        run_pos = job_block.find("uv run --frozen --no-sync python scripts/cognition_ci.py gate")
+        self.assertNotEqual(
+            run_pos,
+            -1,
+            "cognition-gates must invoke `uv run --frozen --no-sync python scripts/cognition_ci.py gate`",
+        )
+        self.assertLess(
+            sync_pos,
+            run_pos,
+            "`uv sync --frozen` must execute before `uv run --frozen --no-sync python`",
+        )
+
+    def test_cognition_conformance_runs_feedback_ablation_suite(self):
+        conformance_text = (ci.ROOT / "scripts/cognition_conformance.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("work/arc-agi-3", conformance_text)
+        self.assertIn("test_feedback_ablation.py", conformance_text)
+        self.assertIn("unittest", conformance_text)
+        self.assertIn("discover", conformance_text)
+
 
 if __name__ == "__main__":
     unittest.main()

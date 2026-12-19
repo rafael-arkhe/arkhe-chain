@@ -132,6 +132,18 @@ mod tests {
         bus.invalidate_local("local_hardware_estop").unwrap();
         assert!(matches!(
             verifier.verify_from_bus(),
+            Err(SafetyLeaseError::InvalidSignature { .. })
+        ));
+
+        let mut signed_revoked = lease.clone();
+        signed_revoked.local_estop_revoked = true;
+        signed_revoked.global_estop = true;
+        signed_revoked.revocation_reason = Some("local_hardware_estop".into());
+        signed_revoked.signatures.clear();
+        signed_revoked.sign_with("signer-v1", &k1);
+        bus.write_lease(&signed_revoked).unwrap();
+        assert!(matches!(
+            verifier.verify_from_bus(),
             Err(SafetyLeaseError::LocalEStopRevoked(msg)) if msg == "local_hardware_estop"
         ));
 

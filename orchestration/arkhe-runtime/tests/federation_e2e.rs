@@ -3711,6 +3711,233 @@ async fn federated_work_reuses_mtls_channels_across_requests() {
 }
 
 #[tokio::test]
+async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
+    use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
+    use arkhe_federation_proto::verify_correlated_audit_record;
+    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService, AcalMonitorSnapshot};
+    use arkhe_runtime::emergent_aggregator::InMemoryCorrelatedAuditSink;
+
+    // 1. Lesiona AcalMonitorService via lesion_metacognition() e comprova bloqueio fail-closed.
+    let (cfg, gateway_key, _, _, rt_key, _) = spawn_mesh(false, false).await;
+    let monitor = Arc::new(AcalMonitorService::new());
+    assert!(
+        monitor.lesion_metacognition(),
+        "lesion_metacognition deve aplicar ablação no AcalMonitorService"
+    );
+    assert!(
+        monitor.is_epistemically_healthy().is_err(),
+        "monitor lesionado deve falhar fechado em is_epistemically_healthy"
+    );
+
+    let audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_acal_monitor(monitor)
+        .with_audit_sink(audit_sink.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let intent = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+    let telemetry = signed_host_telemetry(&intent, &telemetry_sk);
+
+    let err = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent.clone(),
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("lesão ACAL deve recusar emissão de AuthorityToken em modo fail-closed");
+
+    match err {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("metacognition"),
+                "motivo deve identificar o módulo lesionado: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected em acal_monitor, obteve {other:?}"),
+    }
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "executor não pode ser acionado quando o monitor ACAL está lesionado"
+    );
+    assert_eq!(store.kinds(), vec!["federation-blocked"]);
+
+    let audit_records = audit_sink.snapshot();
+    assert_eq!(audit_records.len(), 1);
+    assert_eq!(audit_records[0].stage, "acal_monitor");
+    assert_eq!(audit_records[0].error_code, "CONTRACT_REJECTED");
+    verify_correlated_audit_record(&audit_records[0], &rt_key.verifying_key())
+        .expect("CorrelatedAuditRecord emitido pelo portão ACAL deve estar assinado");
+
+    // 2. Falha ACAL crítica propaga para quarantine_state local e bloqueia despachos subsequentes.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let active_order = coordinator
+        .active_quarantine(now_unix)
+        .expect("falha ACAL crítica deve ativar quarantine_state local");
+    assert!(
+        active_order.order_id.starts_with("acal-q-"),
+        "ordem de quarentena ACAL deve usar prefixo acal-q-: {}",
+        active_order.order_id
+    );
+
+    assert!(
+        matches!(
+            coordinator.clear_acal_quarantine_if_recovered(),
+            Err(FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            })
+        ),
+        "recuperação de quarentena deve falhar fechado enquanto monitor permanecer lesionado"
+    );
+
+    let err_subsequent = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent,
+            &telemetry,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("despacho subsequente deve ser bloqueado pela quarentena ACAL local");
+    assert!(
+        matches!(err_subsequent, FederationError::NetworkQuarantined { .. }),
+        "esperava NetworkQuarantined no despacho subsequente, obteve {err_subsequent:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Violação de disciplina epistêmica τ em last_tau_label bloqueia até recuperação verificada.
+    struct TauOverrideMonitor {
+        inner: AcalMonitorService,
+        tau_label: Mutex<Option<String>>,
+    }
+
+    impl AcalMonitor for TauOverrideMonitor {
+        fn ingest_acal_telemetry(
+            &self,
+            telemetry: &AcalTelemetryIpc,
+        ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+            self.inner.ingest_acal_telemetry(telemetry)
+        }
+
+        fn snapshot(&self) -> AcalMonitorSnapshot {
+            let mut snap = self.inner.snapshot();
+            snap.last_tau_label = self.tau_label.lock().unwrap().clone();
+            snap
+        }
+
+        fn lesion_metacognition(&self) -> bool {
+            self.inner.lesion_metacognition()
+        }
+
+        fn lesion_broadcast(&self) -> bool {
+            self.inner.lesion_broadcast()
+        }
+
+        fn lesion_attention_schema(&self) -> bool {
+            self.inner.lesion_attention_schema()
+        }
+
+        fn lesion_process_self_model(&self) -> bool {
+            self.inner.lesion_process_self_model()
+        }
+    }
+
+    let tau_monitor = Arc::new(TauOverrideMonitor {
+        inner: AcalMonitorService::new(),
+        tau_label: Mutex::new(Some("CONSCIENTE".into())),
+    });
+    let tau_audit_sink = Arc::new(InMemoryCorrelatedAuditSink::new());
+    let tau_coordinator = FederationCoordinator::try_new(cfg)
+        .unwrap()
+        .with_acal_monitor(tau_monitor.clone())
+        .with_audit_sink(tau_audit_sink.clone());
+
+    let mut intent_tau = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_tau.request_identity = vec![0x42u8; 32];
+    sign_work_intent(&mut intent_tau, &gateway_key);
+    let telemetry_tau = signed_host_telemetry(&intent_tau, &telemetry_sk);
+
+    let err_tau = tau_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_tau.clone(),
+            &telemetry_tau,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("rótulo τ inválido deve bloquear emissão de AuthorityToken");
+    match err_tau {
+        FederationError::ContractRejected { stage, reason } => {
+            assert_eq!(stage, "acal_monitor");
+            assert!(
+                reason.contains("last_tau_label"),
+                "motivo deve apontar violação de last_tau_label: {reason}"
+            );
+        }
+        other => panic!("esperava ContractRejected por violação τ, obteve {other:?}"),
+    }
+    assert_eq!(tau_audit_sink.snapshot().len(), 1);
+    assert!(tau_coordinator.active_quarantine(now_unix).is_some());
+
+    // Após restaurar disciplina τ válida e verificar recuperação, a quarentena ACAL é liberada.
+    *tau_monitor.tau_label.lock().unwrap() = Some("DERIVADO".into());
+    assert!(
+        tau_coordinator
+            .clear_acal_quarantine_if_recovered()
+            .expect("recuperação verificada deve limpar quarentena ACAL"),
+        "esperava limpeza efetiva da quarentena ACAL"
+    );
+    assert!(tau_coordinator.active_quarantine(now_unix).is_none());
+
+    let outcome = tau_coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_tau,
+            &telemetry_tau,
+            &telemetry_vk,
+        )
+        .await
+        .expect("execução federada deve voltar a suceder após recuperação verificada");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        outcome.authority_token.kernel_mode,
+        REQUIRED_LEAN_KERNEL_MODE
+    );
+}
+
+#[tokio::test]
 async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_tau_violation() {
     use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
     use arkhe_federation_proto::{
@@ -3784,8 +4011,14 @@ async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_ta
         .await
         .expect_err("lesioned ACAL monitor MUST fail closed and never emit AuthorityToken");
     assert!(
-        matches!(err_lesioned, FederationError::AcalEpistemicViolation { .. }),
-        "expected AcalEpistemicViolation on metacognition lesion, got: {err_lesioned:?}"
+        matches!(
+            err_lesioned,
+            FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            } | FederationError::AcalEpistemicViolation { .. }
+        ),
+        "expected fail-closed ACAL rejection on metacognition lesion, got: {err_lesioned:?}"
     );
     assert_eq!(
         exec_calls.load(Ordering::SeqCst),
