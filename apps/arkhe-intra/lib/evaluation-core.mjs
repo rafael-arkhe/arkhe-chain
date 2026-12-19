@@ -4,7 +4,37 @@ export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
+export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const REGIME_STATUS = Object.freeze({
+  STABLE: 'STABLE',
+  REGIME_SHIFT_DETECTED: 'REGIME_SHIFT_DETECTED',
+  RECALIBRATION_REQUIRED: 'RECALIBRATION_REQUIRED',
+  INSUFFICIENT_DATA: 'INSUFFICIENT_DATA',
+});
+export const FORECAST_ADMISSIBILITY = Object.freeze({
+  CONDITIONAL_ELIGIBLE: 'CONDITIONAL_ELIGIBLE',
+  DEGRADED_RECALIBRATION_REQUIRED: 'DEGRADED_RECALIBRATION_REQUIRED',
+  BLOCKED_INSUFFICIENT_DATA: 'BLOCKED_INSUFFICIENT_DATA',
+  BLOCKED_REGIME_SHIFT: 'BLOCKED_REGIME_SHIFT',
+});
+export const f4ObservatoryPolicy = Object.freeze({
+  minObservationsForForecast: 3,
+  confidenceLevel: 0.95,
+  meanShiftThreshold: 0.15,
+  varianceRatioThreshold: 3.0,
+  zScoreThreshold: 2.5,
+  maxEceThreshold: 0.12,
+  proxyWeights: Object.freeze({
+    generality: 0.2,
+    transferOod: 0.2,
+    longHorizon: 0.15,
+    robustnessRecovery: 0.15,
+    boundedAutonomy: 0.1,
+    calibrationQuality: 0.1,
+    retention: 0.1,
+  }),
+});
 export const PIPELINE_ROLES = Object.freeze({
   CANDIDATE_GENERATOR: 'candidate_generator',
   INDEPENDENT_EVALUATOR: 'independent_evaluator',
