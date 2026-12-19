@@ -1317,6 +1317,7 @@ class CognitiveCandidatePipeline:
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
         require_pretraining_arch_contract: bool = False,
+        replication_gate: ThirdPartyReplicationGate | None = None,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -1332,6 +1333,14 @@ class CognitiveCandidatePipeline:
                 "validado no ExperimentManifest F1.",
                 reason="missing_pretraining_arch_contract",
             )
+        if replication_gate is not None and not isinstance(
+            replication_gate, ThirdPartyReplicationGate
+        ):
+            raise CognitivePipelineError(
+                "replication_gate deve ser uma instância válida de ThirdPartyReplicationGate.",
+                reason="invalid_third_party_replication_gate",
+                invariant="F0-I04",
+            )
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
@@ -1340,6 +1349,8 @@ class CognitiveCandidatePipeline:
         self._roster = roster
         self._baseline = valid_baseline
         self._budget = valid_budget
+        self._key_registry = key_registry
+        self._replication_gate = replication_gate or ThirdPartyReplicationGate()
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
@@ -1369,6 +1380,10 @@ class CognitiveCandidatePipeline:
     @property
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
+
+    @property
+    def replication_gate(self) -> ThirdPartyReplicationGate:
+        return self._replication_gate
 
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
@@ -1488,8 +1503,9 @@ class CognitiveCandidatePipeline:
         current_manifest: ExperimentManifest | None = None,
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
     ) -> PromotionDecisionRecord:
-        """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
+        """Decide promoção técnica sob `ThirdPartyReplicationGate` ou executa rollback atômico fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
         valid_intake = self._validate_intake(intake)
@@ -1527,6 +1543,7 @@ class CognitiveCandidatePipeline:
                 rollback_reasons.append("cycle_max_cost_exceeded")
 
         verdict_status: ProtocolVerdictStatus | None = None
+        target_manifest = self._manifest
         if verdict is None or not isinstance(verdict, BatteryVerdict):
             rollback_reasons.append("missing_f2_battery_verdict")
         else:
@@ -1584,6 +1601,18 @@ class CognitiveCandidatePipeline:
                 rollback_reasons.append("f1_verdict_not_validated")
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
+
+        # Portão obrigatório ThirdPartyReplicationGate: remove promoção direta pós-rodada interna
+        replication_decision = self._replication_gate.evaluate(
+            manifest=target_manifest,
+            verdict=verdict if isinstance(verdict, BatteryVerdict) else None,
+            roster=self._roster,
+            evidence=replication_evidence,
+            internal_key_registry=self._key_registry,
+            now=ts,
+        )
+        if not replication_decision.passed:
+            rollback_reasons.extend(replication_decision.reasons)
 
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
@@ -1649,6 +1678,11 @@ class CognitiveCandidatePipeline:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        replication_provider: Callable[
+            [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
+        ]
+        | None = None,
     ) -> CandidateCycleResult:
         """Executa ciclo limitado de candidatos com orçamento, checkpoint e rollback atômico."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -1732,12 +1766,18 @@ class CognitiveCandidatePipeline:
             )
 
             decided_ts = _require_int(now_fn(), "now_fn", min_value=0)
+            effective_replication = (
+                replication_provider(iteration, intake, verdict)
+                if replication_provider is not None
+                else replication_evidence
+            )
             decision = self.decide_promotion(
                 intake,
                 verdict,
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
                 cumulative_usage=cumulative,
+                replication_evidence=effective_replication,
             )
             decisions.append(decision)
 

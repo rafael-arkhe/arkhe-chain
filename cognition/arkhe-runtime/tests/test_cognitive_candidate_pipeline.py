@@ -25,9 +25,15 @@ from arkhe_runtime.agi_eval_protocol import (
     SplitTaskDescriptor,
     TransferMetric,
 )
-from arkhe_runtime.cognitive_candidate_pipeline import CanonicalCandidateIntake
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    CanonicalCandidateIntake,
+    ThirdPartyReplicationEvidence,
+    compute_replication_cost_hash,
+    compute_replication_seeds_hash,
+)
 from arkhe_runtime.eval_harness import (
     COGNITIVE_RUNTIME_INTEGRATION_VERSION,
+    AssuranceGateStatus,
     AuthorityEscalationRejectedError,
     BaselineIntegrityError,
     CandidateCycleBudget,
@@ -35,17 +41,21 @@ from arkhe_runtime.eval_harness import (
     CandidateStage,
     CognitiveCandidatePipeline,
     EvaluatorInstrument,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
     ForecastRecord,
     FrozenBaseline,
     IsolatedRuntimeViolationError,
     PipelineActor,
     PipelineRole,
+    ReplicationMode,
     RoleSeparationRoster,
     RoleSeparationViolationError,
     assert_four_role_separation,
     build_isolated_evaluable_context,
     execute_atomic_rollback,
     invalidate_on_dependency_change,
+    sign_blind_replication_attestation,
     verify_atomic_rollback_receipt,
     verify_frozen_baseline,
 )
@@ -320,6 +330,51 @@ def _make_eval_input(
         executor_visible_hashes=(_hex64("d"),),
         executor_visible_seeds=(),
         executor_context_payload={"split": "dev", "mode": "isolated"},
+    )
+
+
+def _make_clean_third_party_replication(
+    manifest: ExperimentManifest,
+    usage: BudgetUsage,
+    *,
+    replicated_at: int = 1_700_000_090,
+    expires_at: int = 1_700_003_600,
+) -> ThirdPartyReplicationEvidence:
+    rep_priv, rep_pub = _make_keypair()
+    ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    ext_eval = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-replicator-f3",
+        organization="Independent Verification Lab",
+        credential_id="ext-cred-rep-f3",
+        process_id="ext-proc-rep-f3",
+        pubkey_hex=rep_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+    attestation = sign_blind_replication_attestation(
+        replication_id="rep-f3-clean-001",
+        evaluator=ext_eval,
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=_hex64("8"),
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.78, "retention_score": 0.98, "ece": 0.04},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=replicated_at,
+        expires_at=expires_at,
+        evaluator_private_key_hex=rep_priv,
+    )
+    return ThirdPartyReplicationEvidence(
+        attestation=attestation,
+        external_key_registry=ext_registry,
+        coi_zero_certified=True,
+        coi_disclosures=(),
+        isolated_environment=True,
+        model_hash=manifest.model.model_digest,
+        harness_hash=manifest.code.code_digest,
+        seeds_hash=compute_replication_seeds_hash(manifest),
+        cost_hash=compute_replication_cost_hash(usage),
     )
 
 
@@ -772,7 +827,7 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
             now_fn=lambda: 1_700_000_120,
         )
 
-    # Promoção técnica válida no escopo do runtime cognitivo
+    # Promoção técnica válida no escopo do runtime cognitivo com replicação externa verificada
     clock = iter(range(1_700_000_100, 1_700_000_200))
     promoted_result = instrument.run_cognitive_candidate_cycle(
         manifest=manifest,
@@ -785,6 +840,9 @@ def test_consumer_evaluator_instrument_technical_promotion_preserves_non_agi_and
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        replication_provider=lambda _i, _intake, v: _make_clean_third_party_replication(
+            manifest, v.budget_result.usage
+        ),
     )
     assert promoted_result.protocol_version == COGNITIVE_RUNTIME_INTEGRATION_VERSION
     assert promoted_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
@@ -939,6 +997,9 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
         measured_at=1_700_000_100,
         expires_at=1_700_003_600,
         now_fn=lambda: next(clock),
+        replication_provider=lambda _i, _intake, v: _make_clean_third_party_replication(
+            manifest, v.budget_result.usage
+        ),
     )
     assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert cycle_result.global_agi_validated is False
@@ -1093,6 +1154,9 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
         verdict,
         checkpoint=ckpt,
         decided_at=1_700_000_200,
+        replication_evidence=_make_clean_third_party_replication(
+            valid_manifest, verdict.budget_result.usage
+        ),
     )
     assert decision.promoted is True
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE

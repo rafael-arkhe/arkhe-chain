@@ -508,12 +508,60 @@ def test_f4_admissibility_couples_with_f3_candidate_cycle_and_rejects_authority_
             battery_in,
         )
 
+    from arkhe_runtime.cognitive_candidate_pipeline import (
+        ThirdPartyReplicationEvidence,
+        compute_replication_cost_hash,
+        compute_replication_seeds_hash,
+    )
+    from arkhe_runtime.independent_assurance import (
+        AssuranceGateStatus,
+        ExternalEvaluatorIdentity,
+        ExternalEvaluatorRole,
+        ReplicationMode,
+        sign_blind_replication_attestation,
+    )
+
+    rep_priv, rep_pub = _make_keypair()
+    ext_registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({rep_pub}))
+    rep_attestation = sign_blind_replication_attestation(
+        replication_id="rep-f4-f3-001",
+        evaluator=ExternalEvaluatorIdentity(
+            evaluator_id="third-party-replicator-f4",
+            organization="Independent Verification Lab",
+            credential_id="ext-cred-f4",
+            process_id="ext-proc-f4",
+            pubkey_hex=rep_pub,
+            role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+        ),
+        replication_mode=ReplicationMode.BLIND,
+        replicated_bundle_digest=_hex64("8"),
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        environment_digest=_hex64("9"),
+        replicated_metrics={"ood_score": 0.76},
+        replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+        criteria_satisfied=True,
+        replicated_at=1_700_000_100,
+        expires_at=1_700_010_000,
+        evaluator_private_key_hex=rep_priv,
+    )
     cycle_result = pipeline.run_bounded_cycle(
         candidate_provider=_provider,
         measured_at=1_700_000_100,
         expires_at=1_700_010_000,
         now_fn=lambda: 1_700_000_120,
         max_attempts=1,
+        replication_provider=lambda _i, _intake, v: ThirdPartyReplicationEvidence(
+            attestation=rep_attestation,
+            external_key_registry=ext_registry,
+            coi_zero_certified=True,
+            coi_disclosures=(),
+            isolated_environment=True,
+            model_hash=manifest.model.model_digest,
+            harness_hash=manifest.code.code_digest,
+            seeds_hash=compute_replication_seeds_hash(manifest),
+            cost_hash=compute_replication_cost_hash(v.budget_result.usage),
+        ),
     )
     obs_input, _ = _make_observation(
         obs_id="obs-f3-valid",

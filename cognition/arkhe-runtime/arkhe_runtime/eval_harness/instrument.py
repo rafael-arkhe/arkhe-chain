@@ -15,9 +15,12 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateCycleBudget,
     CandidateCycleResult,
     CandidateProposal,
+    CanonicalCandidateIntake,
     CognitiveCandidatePipeline,
     FrozenBaseline,
     RoleSeparationRoster,
+    ThirdPartyReplicationEvidence,
+    ThirdPartyReplicationGate,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import ExperimentManifest
@@ -109,6 +112,12 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        replication_gate: ThirdPartyReplicationGate | None = None,
+        replication_evidence: ThirdPartyReplicationEvidence | None = None,
+        replication_provider: Callable[
+            [int, CanonicalCandidateIntake, BatteryVerdict], ThirdPartyReplicationEvidence | None
+        ]
+        | None = None,
     ) -> CandidateCycleResult:
         """Executa o ciclo F3 de candidatos cognitivos sobre F1/F2 em modo fail-closed."""
         if manifest is None or not isinstance(manifest, ExperimentManifest):
@@ -123,6 +132,7 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            replication_gate=replication_gate,
         )
         return pipeline.run_bounded_cycle(
             candidate_provider=candidate_provider,
@@ -130,6 +140,8 @@ class EvaluatorInstrument:
             expires_at=expires_at,
             now_fn=now_fn,
             max_attempts=max_attempts,
+            replication_evidence=replication_evidence,
+            replication_provider=replication_provider,
         )
 
     def evaluate_viability_observatory(
