@@ -219,18 +219,83 @@ impl AttentionRegimeShiftDetector for CalibratedAttentionRegimeDetector {
 
     fn evaluate_regime_shift(
         &self,
-        _observation: &AttentionProcessObservation,
-        _snapshot: &AttentionSchemaSnapshot,
+        observation: &AttentionProcessObservation,
+        snapshot: &AttentionSchemaSnapshot,
         base_tau: TauEpistemicStatus,
     ) -> AttentionRegimeVerdict {
+        let mut breach_reasons = Vec::new();
+        let mut max_observed_signal_noise = 0.0_f64;
+
+        if self.envelope.validate().is_err() {
+            breach_reasons.push(AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope);
+        }
+
+        if observation.competing_signals.len() > self.envelope.max_competing_signals {
+            breach_reasons.push(AttentionRegimeShiftReason::SignalCardinalityOutOfEnvelope);
+        }
+
+        let mut noise_breached = false;
+        let mut salience_breached = false;
+        for signal in &observation.competing_signals {
+            if !signal.noise_level.is_finite()
+                || signal.noise_level < 0.0
+                || signal.noise_level > self.envelope.max_signal_noise
+            {
+                noise_breached = true;
+            }
+            if signal.noise_level.is_finite() && signal.noise_level > max_observed_signal_noise {
+                max_observed_signal_noise = signal.noise_level;
+            }
+            if signal.salience_bps > 10_000 {
+                salience_breached = true;
+            }
+        }
+        if noise_breached
+            && !breach_reasons.contains(&AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope)
+        {
+            breach_reasons.push(AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope);
+        }
+
+        if salience_breached
+            || observation.actual_focus_share_bps > 10_000
+            || observation.actual_competition_bps > 10_000
+            || observation.actual_focus_share_bps < self.envelope.min_focus_share_bps
+        {
+            breach_reasons.push(AttentionRegimeShiftReason::FocusShareOutOfEnvelope);
+        }
+
+        let focus_share_drift_bps = observation
+            .actual_focus_share_bps
+            .min(10_000)
+            .abs_diff(snapshot.estimated_focus_share_bps);
+        let competition_drift_bps = observation
+            .actual_competition_bps
+            .min(10_000)
+            .abs_diff(snapshot.estimated_competition_bps);
+        if focus_share_drift_bps > self.envelope.max_focus_share_drift_bps
+            || competition_drift_bps > self.envelope.max_competition_drift_bps
+        {
+            breach_reasons.push(AttentionRegimeShiftReason::SchemaDriftExceeded);
+        }
+
+        if !snapshot.schema_active || !snapshot.process_model_active {
+            breach_reasons.push(AttentionRegimeShiftReason::SubsystemLesioned);
+        }
+
+        let within_envelope = breach_reasons.is_empty();
+        let effective_tau_status = if within_envelope {
+            base_tau
+        } else {
+            TauEpistemicStatus::Hold
+        };
         AttentionRegimeVerdict {
-            within_envelope: true,
-            effective_tau_status: base_tau,
-            effective_tau_label: base_tau.as_tau_label().to_string(),
-            breach_reasons: Vec::new(),
-            focus_share_drift_bps: 0,
-            competition_drift_bps: 0,
-            max_observed_signal_noise: 0.0,
+            within_envelope,
+            effective_tau_status,
+            effective_tau_label: effective_tau_status.as_tau_label().to_string(),
+            breach_reasons,
+            focus_share_drift_bps,
+            competition_drift_bps,
+            max_observed_signal_noise,
         }
     }
 }
@@ -989,5 +1054,183 @@ impl AstDissociationReport {
             tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
             criteria_tau_status: criteria.tau_status,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_signal(tag: &[u8], salience_bps: u16, noise_level: f64) -> CompetingSignal {
+        CompetingSignal {
+            signal_id: Digest32::blake3(b"TEST:AST:OOD:SIGNAL:v1\0", tag),
+            label: String::from_utf8_lossy(tag).into_owned(),
+            salience_bps,
+            noise_level,
+        }
+    }
+
+    fn sample_observation_and_snapshot(
+        signals: Vec<CompetingSignal>,
+        actual_focus_share_bps: u16,
+        estimated_focus_share_bps: u16,
+        actual_competition_bps: u16,
+        estimated_competition_bps: u16,
+        schema_active: bool,
+        process_model_active: bool,
+    ) -> (AttentionProcessObservation, AttentionSchemaSnapshot) {
+        let focus_id = signals
+            .first()
+            .map(|s| s.signal_id)
+            .unwrap_or_else(|| Digest32::blake3(b"TEST:AST:OOD:FOCUS:v1\0", b"default"));
+        let obs = AttentionProcessObservation {
+            step_index: 1,
+            competing_signals: signals.clone(),
+            attended_focus_id: focus_id,
+            actual_focus_share_bps,
+            actual_competition_bps,
+            actual_transition: ControlTransition::Maintain,
+            first_order_task_succeeded: true,
+        };
+        let snap = AttentionSchemaSnapshot {
+            step_index: 1,
+            modeling_scope: if schema_active && process_model_active {
+                SelfModelScope::ProcessDynamics
+            } else {
+                SelfModelScope::StaticParametersOnly
+            },
+            schema_focus_id: Some(focus_id),
+            estimated_focus_share_bps,
+            estimated_competition_bps,
+            tracked_competitors: signals.len(),
+            focus_dwell_steps: 2,
+            focus_transitions_tracked: 1,
+            estimated_transition: ControlTransition::Maintain,
+            schema_active,
+            process_model_active,
+        };
+        (obs, snap)
+    }
+
+    #[test]
+    fn attention_regime_detector_downgrades_tau_to_hold_on_ood_noise_drift_and_saturation() {
+        let detector = CalibratedAttentionRegimeDetector::default();
+
+        // 1. Dentro do envelope calibrado: preserva base_tau sem rebaixamento.
+        let (ok_obs, ok_snap) = sample_observation_and_snapshot(
+            vec![sample_signal(b"s1", 8_000, 0.12)],
+            7_500,
+            7_200,
+            2_000,
+            2_100,
+            true,
+            true,
+        );
+        let ok_verdict = detector.evaluate_regime_shift(
+            &ok_obs,
+            &ok_snap,
+            TauEpistemicStatus::ConfirmadoRuntimeVerificado,
+        );
+        assert!(ok_verdict.within_envelope);
+        assert!(ok_verdict.breach_reasons.is_empty());
+        assert_eq!(
+            ok_verdict.effective_tau_status,
+            TauEpistemicStatus::ConfirmadoRuntimeVerificado
+        );
+        assert_eq!(ok_verdict.effective_tau_label, "CONFIRMADO");
+
+        // 2. Ruído OOD (acima do envelope e não finito) -> rebaixa para HOLD.
+        for bad_noise in [PROVISIONAL_OOD_MAX_SIGNAL_NOISE + 0.15, f64::NAN, -0.05] {
+            let (obs, snap) = sample_observation_and_snapshot(
+                vec![sample_signal(b"ood-noise", 8_000, bad_noise)],
+                7_500,
+                7_500,
+                2_000,
+                2_000,
+                true,
+                true,
+            );
+            let verdict = detector.evaluate_regime_shift(
+                &obs,
+                &snap,
+                TauEpistemicStatus::ConfirmadoRuntimeVerificado,
+            );
+            assert!(!verdict.within_envelope);
+            assert_eq!(verdict.effective_tau_status, TauEpistemicStatus::Hold);
+            assert_eq!(verdict.effective_tau_label, "HOLD");
+            assert!(verdict
+                .breach_reasons
+                .contains(&AttentionRegimeShiftReason::SignalNoiseOutOfEnvelope));
+        }
+
+        // 3. Deriva excessiva entre observação real e estimativa do esquema -> HOLD.
+        let (drift_obs, drift_snap) = sample_observation_and_snapshot(
+            vec![sample_signal(b"drift", 8_000, 0.10)],
+            9_000,
+            4_000,
+            2_000,
+            2_000,
+            true,
+            true,
+        );
+        let drift_verdict = detector.evaluate_regime_shift(
+            &drift_obs,
+            &drift_snap,
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+        );
+        assert!(!drift_verdict.within_envelope);
+        assert_eq!(drift_verdict.effective_tau_status, TauEpistemicStatus::Hold);
+        assert_eq!(drift_verdict.effective_tau_label, "HOLD");
+        assert!(drift_verdict
+            .breach_reasons
+            .contains(&AttentionRegimeShiftReason::SchemaDriftExceeded));
+
+        // 4. Saturação de sinais concorrentes (> max_competing_signals) -> HOLD.
+        let saturated_signals: Vec<CompetingSignal> = (0..=PROVISIONAL_OOD_MAX_COMPETING_SIGNALS)
+            .map(|i| sample_signal(format!("sat-{i}").as_bytes(), 5_000, 0.05))
+            .collect();
+        let (sat_obs, sat_snap) = sample_observation_and_snapshot(
+            saturated_signals,
+            6_000,
+            6_000,
+            3_000,
+            3_000,
+            true,
+            true,
+        );
+        let sat_verdict = detector.evaluate_regime_shift(
+            &sat_obs,
+            &sat_snap,
+            TauEpistemicStatus::ConfirmadoRuntimeVerificado,
+        );
+        assert!(!sat_verdict.within_envelope);
+        assert_eq!(sat_verdict.effective_tau_status, TauEpistemicStatus::Hold);
+        assert!(sat_verdict
+            .breach_reasons
+            .contains(&AttentionRegimeShiftReason::SignalCardinalityOutOfEnvelope));
+
+        // 5. Subsistema lesionado -> HOLD (nunca aprovação silenciosa).
+        let (lesion_obs, lesion_snap) = sample_observation_and_snapshot(
+            vec![sample_signal(b"lesioned", 8_000, 0.05)],
+            7_500,
+            7_500,
+            2_000,
+            2_000,
+            false,
+            true,
+        );
+        let lesion_verdict = detector.evaluate_regime_shift(
+            &lesion_obs,
+            &lesion_snap,
+            TauEpistemicStatus::ConfirmadoRuntimeVerificado,
+        );
+        assert!(!lesion_verdict.within_envelope);
+        assert_eq!(
+            lesion_verdict.effective_tau_status,
+            TauEpistemicStatus::Hold
+        );
+        assert!(lesion_verdict
+            .breach_reasons
+            .contains(&AttentionRegimeShiftReason::SubsystemLesioned));
     }
 }
