@@ -28,6 +28,9 @@ REQUIRED_LR_SCHEDULE = "WSD"
 REQUIRED_LOCAL_FIRST_ATTENTION = "GQA"
 ALLOWED_FRONTIER_MOE_FAMILIES: frozenset[str] = frozenset({"moe", "hybrid_moe"})
 REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M: tuple[int, ...] = (50, 200, 500)
+MUP_COORDINATE_CHECK_MAX_DRIFT = 0.05
+MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO = 1.25
+ALLOWED_PARAMETERIZATION_MODES: frozenset[str] = frozenset({"mup", "sp"})
 
 DEBUG_MUP_MIN_PARAMS = 10_000_000
 DEBUG_MUP_MAX_PARAMS = 300_000_000
@@ -161,6 +164,66 @@ def _validate_strictly_increasing_ints(values: Any, field_name: str) -> tuple[in
     return cleaned
 
 
+def _require_hex64(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            reason=f"invalid_{field_name}",
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+        ) from exc
+    return value
+
+
+def _validate_strictly_increasing_floats(values: Any, field_name: str) -> tuple[float, ...]:
+    if not isinstance(values, (tuple, list)) or not values:
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve ser uma sequência não vazia de floats positivos.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned = tuple(_require_finite_float(v, field_name, strictly_positive=True) for v in values)
+    for prev, curr in zip(cleaned, cleaned[1:]):
+        if curr <= prev:
+            raise PretrainingArchContractError(
+                f"Progressão '{field_name}' deve ser estritamente crescente: {cleaned!r}.",
+                reason=f"unordered_{field_name}",
+            )
+    return cleaned
+
+
+def _validate_width_metric_pairs(
+    pairs: Any,
+    expected_widths: tuple[int, ...],
+    field_name: str,
+) -> tuple[tuple[int, float], ...]:
+    if not isinstance(pairs, (tuple, list)) or len(pairs) != len(expected_widths):
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve mapear exatamente cada largura de {expected_widths!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned: list[tuple[int, float]] = []
+    for item, expected_w in zip(pairs, expected_widths):
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise PretrainingArchContractError(
+                f"Entrada inválida em '{field_name}': esperado par (width, valor).",
+                reason=f"invalid_{field_name}",
+            )
+        w = _require_positive_int(item[0], f"{field_name}.width")
+        if w != expected_w:
+            raise PretrainingArchContractError(
+                f"Largura divergente em '{field_name}': esperado {expected_w}, recebido {w}.",
+                reason=f"mismatched_{field_name}_width",
+            )
+        val = _require_finite_float(item[1], f"{field_name}.value", strictly_positive=True)
+        cleaned.append((w, val))
+    return tuple(cleaned)
+
+
 @dataclass(frozen=True)
 class ArchitectureSpec:
     """Especificação imutável de arquitetura por faixa de escala."""
@@ -211,6 +274,94 @@ class ArchitectureSpec:
 
 
 @dataclass(frozen=True)
+class CoordinateCheckEvidence:
+    """Evidência empírica imutável medida pelo harness determinístico de coordinate check μP."""
+
+    parameterization: str
+    widths: tuple[int, ...]
+    lr_grid: tuple[float, ...]
+    optimal_lrs_by_width: tuple[tuple[int, float], ...]
+    act_norm_rms_by_width: tuple[tuple[int, float], ...]
+    optimal_lr_drift: float
+    max_act_norm_ratio: float
+    coordinate_check_passed: bool
+    seed: int
+    steps_per_trial: int
+    z_loss_coeff: float
+    muon_param_groups: tuple[str, ...]
+    adamw_param_groups: tuple[str, ...]
+    lr_schedule: str = REQUIRED_LR_SCHEDULE
+    master_accumulator_dtype: str = REQUIRED_MASTER_ACCUMULATOR_DTYPE
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Valida e serializa a evidência medida em formato canônico determinístico."""
+        param_mode = _require_non_empty_str(self.parameterization, "parameterization").lower()
+        if param_mode not in ALLOWED_PARAMETERIZATION_MODES:
+            raise PretrainingArchContractError(
+                f"parameterization deve estar em {sorted(ALLOWED_PARAMETERIZATION_MODES)}; "
+                f"recebido {param_mode!r}.",
+                reason="invalid_parameterization_mode",
+            )
+        widths = _validate_strictly_increasing_ints(self.widths, "widths")
+        if len(widths) < 3:
+            raise PretrainingArchContractError(
+                "CoordinateCheckEvidence exige ao menos 3 larguras crescentes.",
+                reason="insufficient_coordinate_check_widths",
+            )
+        lr_grid = _validate_strictly_increasing_floats(self.lr_grid, "lr_grid")
+        if len(lr_grid) < 3:
+            raise PretrainingArchContractError(
+                "CoordinateCheckEvidence exige grade de LR com ao menos 3 pontos.",
+                reason="insufficient_coordinate_check_lr_grid",
+            )
+        opt_lrs = _validate_width_metric_pairs(
+            self.optimal_lrs_by_width, widths, "optimal_lrs_by_width"
+        )
+        act_norms = _validate_width_metric_pairs(
+            self.act_norm_rms_by_width, widths, "act_norm_rms_by_width"
+        )
+        drift = _require_finite_float(self.optimal_lr_drift, "optimal_lr_drift", min_value=0.0)
+        act_ratio = _require_finite_float(
+            self.max_act_norm_ratio, "max_act_norm_ratio", min_value=1.0
+        )
+        passed = _require_bool(self.coordinate_check_passed, "coordinate_check_passed")
+        if isinstance(self.seed, bool) or not isinstance(self.seed, int) or self.seed < 0:
+            raise PretrainingArchContractError(
+                f"Campo 'seed' deve ser inteiro não negativo: {self.seed!r}.",
+                reason="invalid_seed",
+            )
+        steps = _require_positive_int(self.steps_per_trial, "steps_per_trial")
+        z_loss = _require_finite_float(self.z_loss_coeff, "z_loss_coeff", strictly_positive=True)
+        muon_groups = _normalize_param_groups(self.muon_param_groups, "muon_param_groups")
+        adamw_groups = _normalize_param_groups(self.adamw_param_groups, "adamw_param_groups")
+        schedule = _require_non_empty_str(self.lr_schedule, "lr_schedule")
+        master_dtype = _require_non_empty_str(
+            self.master_accumulator_dtype, "master_accumulator_dtype"
+        )
+        return {
+            "act_norm_rms_by_width": [[w, round(v, 9)] for w, v in act_norms],
+            "adamw_param_groups": list(adamw_groups),
+            "coordinate_check_passed": passed,
+            "lr_grid": [round(lr, 9) for lr in lr_grid],
+            "lr_schedule": schedule,
+            "master_accumulator_dtype": master_dtype,
+            "max_act_norm_ratio": round(act_ratio, 9),
+            "muon_param_groups": list(muon_groups),
+            "optimal_lr_drift": round(drift, 9),
+            "optimal_lrs_by_width": [[w, round(lr, 9)] for w, lr in opt_lrs],
+            "parameterization": param_mode,
+            "seed": int(self.seed),
+            "steps_per_trial": steps,
+            "widths": list(widths),
+            "z_loss_coeff": round(z_loss, 9),
+        }
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico da evidência empírica medida."""
+        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+
+
+@dataclass(frozen=True)
 class MuPCoordinateCheckSpec:
     """Evidência imutável do coordinate check μP e escada de transferência de LR."""
 
@@ -221,6 +372,47 @@ class MuPCoordinateCheckSpec:
     optimal_lr_drift: float = 0.0
     max_optimal_lr_drift: float = 0.15
     hyperparams_exported: bool = False
+    evidence: CoordinateCheckEvidence | None = None
+    evidence_digest: str | None = None
+
+    @classmethod
+    def from_measured_evidence(
+        cls,
+        evidence: CoordinateCheckEvidence,
+        *,
+        transfer_ladder_scales_m: tuple[int, ...] = (),
+        max_optimal_lr_drift: float = MUP_COORDINATE_CHECK_MAX_DRIFT,
+        hyperparams_exported: bool = False,
+    ) -> MuPCoordinateCheckSpec:
+        """Constrói `MuPCoordinateCheckSpec` assinado por digest a partir de evidência medida."""
+        if not isinstance(evidence, CoordinateCheckEvidence):
+            raise PretrainingArchContractError(
+                "from_measured_evidence exige instância válida de CoordinateCheckEvidence.",
+                reason="invalid_coordinate_check_evidence",
+            )
+        canonical_ev = evidence.to_canonical_dict()
+        digest = evidence.canonical_digest()
+        max_drift = _require_finite_float(
+            max_optimal_lr_drift, "max_optimal_lr_drift", strictly_positive=True
+        )
+        measured_drift = float(canonical_ev["optimal_lr_drift"])
+        measured_ratio = float(canonical_ev["max_act_norm_ratio"])
+        passed = bool(
+            canonical_ev["coordinate_check_passed"]
+            and measured_drift <= max_drift
+            and measured_ratio <= MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO
+        )
+        return cls(
+            mup_enabled=(canonical_ev["parameterization"] == "mup"),
+            coordinate_check_passed=passed,
+            transfer_ladder_scales_m=tuple(transfer_ladder_scales_m),
+            transfer_ladder_widths=tuple(canonical_ev["widths"]),
+            optimal_lr_drift=measured_drift,
+            max_optimal_lr_drift=max_drift,
+            hyperparams_exported=hyperparams_exported,
+            evidence=evidence,
+            evidence_digest=digest,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa a especificação de coordinate check μP em formato canônico."""
@@ -242,7 +434,7 @@ class MuPCoordinateCheckSpec:
             self.max_optimal_lr_drift, "max_optimal_lr_drift", strictly_positive=True
         )
         exported = _require_bool(self.hyperparams_exported, "hyperparams_exported")
-        return {
+        canonical: dict[str, Any] = {
             "coordinate_check_passed": coord_passed,
             "hyperparams_exported": exported,
             "max_optimal_lr_drift": round(max_drift, 9),
@@ -251,6 +443,39 @@ class MuPCoordinateCheckSpec:
             "transfer_ladder_scales_m": list(scales),
             "transfer_ladder_widths": list(widths),
         }
+        if self.evidence is not None or self.evidence_digest is not None:
+            if not isinstance(self.evidence, CoordinateCheckEvidence):
+                raise PretrainingArchContractError(
+                    "evidence_digest sem CoordinateCheckEvidence correspondente é rejeitado fail-closed.",
+                    reason="mup_evidence_missing_for_digest",
+                )
+            digest = _require_hex64(self.evidence_digest, "evidence_digest")
+            evidence_dict = self.evidence.to_canonical_dict()
+            expected_digest = self.evidence.canonical_digest()
+            if digest != expected_digest:
+                raise PretrainingArchContractError(
+                    "evidence_digest diverge do SHA-256 canônico da CoordinateCheckEvidence.",
+                    reason="mup_evidence_digest_mismatch",
+                )
+            if round(drift, 9) != round(float(evidence_dict["optimal_lr_drift"]), 9):
+                raise PretrainingArchContractError(
+                    "optimal_lr_drift declarado diverge da CoordinateCheckEvidence medida.",
+                    reason="mup_evidence_drift_mismatch",
+                )
+            expected_passed = bool(
+                evidence_dict["coordinate_check_passed"]
+                and float(evidence_dict["optimal_lr_drift"]) <= max_drift
+                and float(evidence_dict["max_act_norm_ratio"])
+                <= MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO
+            )
+            if coord_passed != expected_passed:
+                raise PretrainingArchContractError(
+                    "coordinate_check_passed declarado diverge da CoordinateCheckEvidence medida.",
+                    reason="mup_evidence_pass_flag_mismatch",
+                )
+            canonical["evidence"] = evidence_dict
+            canonical["evidence_digest"] = digest
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -313,6 +538,17 @@ class PretrainingArchitectureOptimizerContract:
     optimizer_partition: OptimizerPartitionSpec
     numeric_precision: NumericPrecisionSpec
     schema_version: str = PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION
+
+    def validate(
+        self,
+        *,
+        require_measured_mup_evidence: bool = False,
+    ) -> PretrainingArchitectureOptimizerContract:
+        """Valida em modo fail-closed o contrato completo, opcionalmente exigindo evidência medida."""
+        return validate_arch_optimizer_contract(
+            self,
+            require_measured_mup_evidence=require_measured_mup_evidence,
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Serializa o contrato completo em dicionário canônico determinístico."""
@@ -529,6 +765,8 @@ def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
 
 def validate_arch_optimizer_contract(
     contract: PretrainingArchitectureOptimizerContract,
+    *,
+    require_measured_mup_evidence: bool = False,
 ) -> PretrainingArchitectureOptimizerContract:
     """Valida em modo fail-closed o contrato de arquitetura, μP, WSD, Muon/AdamW e precisão."""
     if not isinstance(contract, PretrainingArchitectureOptimizerContract):
@@ -565,27 +803,62 @@ def validate_arch_optimizer_contract(
     _validate_scale_tier_and_architecture(contract.architecture, contract.mup_coordinate_check)
     _validate_optimizer_partition(contract.optimizer_partition)
     _validate_numeric_precision(contract.numeric_precision)
+
+    if require_measured_mup_evidence:
+        mup = contract.mup_coordinate_check
+        if mup.evidence is None or mup.evidence_digest is None:
+            raise PretrainingArchContractError(
+                "Contrato exige evidence_digest produzido por run_mup_coordinate_check() "
+                "(valores autodeclarados são rejeitados fail-closed).",
+                reason="missing_measured_mup_evidence_digest",
+            )
+        evidence_dict = mup.evidence.to_canonical_dict()
+        if evidence_dict["parameterization"] != "mup":
+            raise PretrainingArchContractError(
+                f"Parametrização '{evidence_dict['parameterization']}' rejeitada: "
+                "somente evidência medida de μP é aceita.",
+                reason="non_mup_parameterization_rejected",
+            )
+        if (
+            not mup.coordinate_check_passed
+            or float(evidence_dict["optimal_lr_drift"]) > MUP_COORDINATE_CHECK_MAX_DRIFT
+            or float(evidence_dict["max_act_norm_ratio"]) > MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO
+        ):
+            raise PretrainingArchContractError(
+                "Coordinate check μP medido falhou nos limiares fail-closed "
+                f"(drift={evidence_dict['optimal_lr_drift']}, "
+                f"max_act_norm_ratio={evidence_dict['max_act_norm_ratio']}).",
+                reason="measured_mup_coordinate_check_failed",
+            )
     return contract
+
+
+PretrainingArchContract = PretrainingArchitectureOptimizerContract
 
 
 __all__ = [
     "ALLOWED_COMPUTE_DTYPES",
     "ALLOWED_FRONTIER_MOE_FAMILIES",
+    "ALLOWED_PARAMETERIZATION_MODES",
     "DEBUG_MUP_MAX_PARAMS",
     "DEBUG_MUP_MIN_PARAMS",
     "FORBIDDEN_MUON_GROUP_TOKENS",
     "FRONTIER_MOE_MIN_PARAMS",
     "LOCAL_FIRST_MAX_PARAMS",
     "LOCAL_FIRST_MIN_PARAMS",
+    "MUP_COORDINATE_CHECK_MAX_ACT_NORM_RATIO",
+    "MUP_COORDINATE_CHECK_MAX_DRIFT",
     "PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION",
     "REQUIRED_LOCAL_FIRST_ATTENTION",
     "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
     "REQUIRED_LR_SCHEDULE",
     "REQUIRED_MASTER_ACCUMULATOR_DTYPE",
     "ArchitectureSpec",
+    "CoordinateCheckEvidence",
     "MuPCoordinateCheckSpec",
     "NumericPrecisionSpec",
     "OptimizerPartitionSpec",
+    "PretrainingArchContract",
     "PretrainingArchContractError",
     "PretrainingArchitectureOptimizerContract",
     "ScaleTier",
