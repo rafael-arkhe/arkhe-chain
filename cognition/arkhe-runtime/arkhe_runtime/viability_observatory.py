@@ -22,11 +22,18 @@ aos contratos F1 (`experiment_contract.py`), F2 (`agi_eval_protocol.py`) e F3
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Literal
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from arkhe_runtime.agi_eval_protocol import (
     AGI_EVAL_PROTOCOL_VERSION,
@@ -40,7 +47,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     FrozenBaseline,
     verify_frozen_baseline,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
@@ -1532,6 +1539,220 @@ class AvcViabilityObservatory:
         )
 
 
+def _require_isoflop_str(value: Any, field_name: str) -> str:
+    return _require_non_empty_str(value, field_name, error_cls=IsoFlopPreregistrationError)
+
+
+def _require_isoflop_hex(value: Any, length: int, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != length or value != value.lower():
+        raise IsoFlopPreregistrationError(
+            f"Campo '{field_name}' deve ser hexadecimal minúsculo de {length} caracteres.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise IsoFlopPreregistrationError(
+            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        ) from exc
+    return value
+
+
+def _require_isoflop_pos_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise IsoFlopPreregistrationError(
+            f"Campo inteiro '{field_name}' deve ser estritamente positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
+def _require_isoflop_non_neg_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise IsoFlopPreregistrationError(
+            f"Campo inteiro '{field_name}' deve ser >= 0: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
+def _require_isoflop_pos_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise IsoFlopPreregistrationError(
+            f"Campo numérico '{field_name}' inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise IsoFlopPreregistrationError(
+            f"Campo numérico '{field_name}' deve ser finito e estritamente positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return fval
+
+
+def _validate_isoflop_forecast_record(forecast: Any) -> ForecastRecord:
+    if not isinstance(forecast, ForecastRecord):
+        raise IsoFlopPreregistrationError(
+            "Escada IsoFLOP exige ForecastRecord F4 válido.",
+            reason="missing_forecast_record",
+            invariant="F0-I08",
+        )
+    if forecast.kind != ArtifactKind.FORECAST.value:
+        raise IsoFlopPreregistrationError(
+            f"ForecastRecord exige kind='forecast', recebido {forecast.kind!r}.",
+            reason="invalid_forecast_kind",
+            invariant="F0-I08",
+        )
+    _require_isoflop_str(forecast.forecast_id, "forecast_id")
+    _require_isoflop_str(forecast.experiment_id, "experiment_id")
+    _require_isoflop_hex(forecast.dependency_root_digest, 64, "dependency_root_digest")
+    _require_isoflop_str(forecast.predicted_metric, "predicted_metric")
+    _require_isoflop_str(forecast.horizon_label, "horizon_label")
+    _require_isoflop_non_neg_int(forecast.issued_at, "forecast.issued_at")
+    if (
+        isinstance(forecast.predicted_value, bool)
+        or not isinstance(forecast.predicted_value, (int, float))
+        or not math.isfinite(float(forecast.predicted_value))
+    ):
+        raise IsoFlopPreregistrationError(
+            f"predicted_value do ForecastRecord deve ser finito: {forecast.predicted_value!r}.",
+            reason="invalid_forecast_predicted_value",
+            invariant="F0-I08",
+        )
+    if (
+        not isinstance(forecast.confidence_interval, tuple)
+        or len(forecast.confidence_interval) != 2
+    ):
+        raise IsoFlopPreregistrationError(
+            "confidence_interval do ForecastRecord deve ser tupla (low, high).",
+            reason="invalid_forecast_confidence_interval",
+            invariant="F0-I08",
+        )
+    ci_low, ci_high = forecast.confidence_interval
+    if (
+        isinstance(ci_low, bool)
+        or isinstance(ci_high, bool)
+        or not isinstance(ci_low, (int, float))
+        or not isinstance(ci_high, (int, float))
+        or not math.isfinite(float(ci_low))
+        or not math.isfinite(float(ci_high))
+        or float(ci_low) > float(ci_high)
+    ):
+        raise IsoFlopPreregistrationError(
+            f"confidence_interval inválido no ForecastRecord: {forecast.confidence_interval!r}.",
+            reason="invalid_forecast_confidence_interval",
+            invariant="F0-I08",
+        )
+    return forecast
+
+
+def _verify_signed_isoflop_exception(
+    exception: SignedIsoFlopException,
+    *,
+    expected_experiment_hash: str,
+    expected_forecast_id: str,
+    key_registry: EvaluatorKeyRegistry | None,
+) -> SignedIsoFlopException:
+    if not isinstance(exception, SignedIsoFlopException):
+        raise IsoFlopPreregistrationError(
+            "Exceção IsoFLOP deve ser instância válida de SignedIsoFlopException.",
+            reason="invalid_signed_exception",
+            invariant="F0-I08",
+        )
+    payload = exception.canonical_signing_payload()
+    if payload["experiment_hash"] != expected_experiment_hash:
+        raise IsoFlopPreregistrationError(
+            "experiment_hash da exceção assinada diverge da especificação IsoFLOP.",
+            reason="signed_exception_experiment_hash_mismatch",
+            invariant="F0-I03",
+        )
+    if payload["forecast_id"] != expected_forecast_id:
+        raise IsoFlopPreregistrationError(
+            "forecast_id da exceção assinada diverge da especificação IsoFLOP.",
+            reason="signed_exception_forecast_id_mismatch",
+            invariant="F0-I03",
+        )
+    if not isinstance(key_registry, EvaluatorKeyRegistry) or not key_registry.trusted_pubkeys:
+        raise IsoFlopPreregistrationError(
+            "EvaluatorKeyRegistry com chaves confiáveis é obrigatório para validar exceção assinada.",
+            reason="missing_key_registry_for_signed_exception",
+            invariant="F0-I05",
+        )
+    sig_hex = _require_isoflop_hex(exception.signature_hex, 128, "signed_exception.signature_hex")
+    sig_bytes = bytes.fromhex(sig_hex)
+    message = ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN + canonical_json_bytes(payload)
+    for pub_hex in sorted(key_registry.trusted_pubkeys):
+        if key_registry.is_revoked(pub_hex):
+            continue
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+        try:
+            pub.verify(sig_bytes, message)
+            return exception
+        except InvalidSignature:
+            continue
+    raise IsoFlopPreregistrationError(
+        "Assinatura Ed25519 da exceção IsoFLOP inválida ou chave não confiável.",
+        reason="invalid_signed_exception_signature",
+        invariant="F0-I05",
+    )
+
+
+def _fit_isoflop_log_log_curve(
+    points: Sequence[IsoFlopPoint],
+    *,
+    target_flop_budget: float,
+) -> tuple[float, float, float, float]:
+    """Ajusta curva IsoFLOP log-log `log(loss) = a + b * log(flop_budget)` e extrapola para o alvo."""
+    ordered = sorted(points, key=lambda pt: (pt.param_count, pt.flop_budget))
+    xs = [math.log(float(pt.flop_budget)) for pt in ordered]
+    ys = [math.log(float(pt.validation_loss)) for pt in ordered]
+    x_bar = _mean(xs)
+    y_bar = _mean(ys)
+    sxx = sum((x - x_bar) ** 2 for x in xs)
+    if sxx <= 0.0:
+        raise IsoFlopPreregistrationError(
+            "Curva IsoFLOP degenerada: pontos devem cobrir orçamentos FLOP distintos.",
+            reason="degenerate_isoflop_curve",
+            invariant="F0-I08",
+        )
+    sxy = sum((x - x_bar) * (y - y_bar) for x, y in zip(xs, ys, strict=True))
+    slope = sxy / sxx
+    intercept = y_bar - slope * x_bar
+    sst = sum((y - y_bar) ** 2 for y in ys)
+    sse = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys, strict=True))
+    r_squared = 1.0 - (sse / sst) if sst > 0.0 else 1.0
+    r_squared = min(1.0, max(0.0, r_squared))
+
+    extrapolated_log_loss = intercept + slope * math.log(float(target_flop_budget))
+    if not math.isfinite(extrapolated_log_loss) or extrapolated_log_loss > 700.0:
+        raise IsoFlopPreregistrationError(
+            "Extrapolação IsoFLOP produziu perda não finita ou instável.",
+            reason="non_finite_isoflop_extrapolation",
+            invariant="F0-I08",
+        )
+    extrapolated_loss = math.exp(extrapolated_log_loss)
+    if not math.isfinite(extrapolated_loss) or extrapolated_loss <= 0.0:
+        raise IsoFlopPreregistrationError(
+            "Extrapolação IsoFLOP produziu perda inválida.",
+            reason="invalid_isoflop_extrapolation",
+            invariant="F0-I08",
+        )
+    return (
+        round(intercept, 6),
+        round(slope, 6),
+        round(r_squared, 6),
+        round(extrapolated_loss, 6),
+    )
+
+
 @dataclass(frozen=True)
 class IsoFlopPoint:
     """Ponto empírico pré-registrado na curva IsoFLOP para um degrau de referência."""
@@ -1548,11 +1769,38 @@ class IsoFlopPoint:
     @property
     def tokens_per_param(self) -> float:
         """Razão tokens/parâmetro observada neste ponto IsoFLOP."""
-        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopPoint.")
+        params = _require_isoflop_pos_int(self.param_count, "param_count")
+        tokens = _require_isoflop_pos_int(self.token_count, "token_count")
+        return tokens / float(params)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna representação canônica determinística deste ponto IsoFLOP."""
-        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopPoint.")
+        rung_label = _require_isoflop_str(self.rung_label, "rung_label")
+        param_count = _require_isoflop_pos_int(self.param_count, "param_count")
+        token_count = _require_isoflop_pos_int(self.token_count, "token_count")
+        flop_budget = _require_isoflop_pos_float(self.flop_budget, "flop_budget")
+        validation_loss = _require_isoflop_pos_float(self.validation_loss, "validation_loss")
+        experiment_hash = _require_isoflop_hex(self.experiment_hash, 64, "point.experiment_hash")
+        recorded_at = _require_isoflop_non_neg_int(self.recorded_at, "recorded_at")
+        active_params: int | None = None
+        if self.active_param_count is not None:
+            active_params = _require_isoflop_pos_int(self.active_param_count, "active_param_count")
+            if active_params > param_count:
+                raise IsoFlopPreregistrationError(
+                    f"active_param_count ({active_params}) não pode exceder param_count ({param_count}).",
+                    reason="invalid_point_active_param_count",
+                    invariant="F0-I03",
+                )
+        return {
+            "active_param_count": active_params,
+            "experiment_hash": experiment_hash,
+            "flop_budget": flop_budget,
+            "param_count": param_count,
+            "recorded_at": recorded_at,
+            "rung_label": rung_label,
+            "token_count": token_count,
+            "validation_loss": round(validation_loss, 6),
+        }
 
 
 @dataclass(frozen=True)
@@ -1569,7 +1817,16 @@ class SignedIsoFlopException:
 
     def canonical_signing_payload(self) -> dict[str, Any]:
         """Retorna o payload canônico assinado pela autoridade de exceção IsoFLOP."""
-        raise NotImplementedError("Implementação pendente do contrato F4 SignedIsoFlopException.")
+        return {
+            "approved_by": _require_isoflop_str(self.approved_by, "approved_by"),
+            "exception_id": _require_isoflop_str(self.exception_id, "exception_id"),
+            "experiment_hash": _require_isoflop_hex(
+                self.experiment_hash, 64, "signed_exception.experiment_hash"
+            ),
+            "forecast_id": _require_isoflop_str(self.forecast_id, "signed_exception.forecast_id"),
+            "issued_at": _require_isoflop_non_neg_int(self.issued_at, "signed_exception.issued_at"),
+            "justification": _require_isoflop_str(self.justification, "justification"),
+        }
 
 
 @dataclass(frozen=True)
@@ -1591,15 +1848,100 @@ class IsoFlopLadderSpec:
     @property
     def target_tokens_per_param(self) -> float:
         """Razão tokens/parâmetro planejada para o treino alvo."""
-        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+        params = _require_isoflop_pos_int(self.target_total_params, "target_total_params")
+        tokens = _require_isoflop_pos_int(self.target_tokens, "target_tokens")
+        return tokens / float(params)
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna representação canônica determinística da especificação IsoFLOP."""
-        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+        if self.schema_version != ISOFLOP_PREREGISTRATION_SCHEMA_VERSION:
+            raise IsoFlopPreregistrationError(
+                f"schema_version IsoFLOP incompatível: {self.schema_version!r}.",
+                reason="unsupported_isoflop_schema_version",
+                invariant="F0-I03",
+            )
+        ladder_id = _require_isoflop_str(self.ladder_id, "ladder_id")
+        experiment_hash = _require_isoflop_hex(self.experiment_hash, 64, "experiment_hash")
+        forecast_id = _require_isoflop_str(self.forecast_id, "forecast_id")
+        target_total_params = _require_isoflop_pos_int(
+            self.target_total_params, "target_total_params"
+        )
+        target_tokens = _require_isoflop_pos_int(self.target_tokens, "target_tokens")
+
+        target_flop_budget: float | None = None
+        if self.target_flop_budget is not None:
+            target_flop_budget = _require_isoflop_pos_float(
+                self.target_flop_budget, "target_flop_budget"
+            )
+
+        target_active_params: int | None = None
+        if self.target_active_params is not None:
+            target_active_params = _require_isoflop_pos_int(
+                self.target_active_params, "target_active_params"
+            )
+            if target_active_params > target_total_params:
+                raise IsoFlopPreregistrationError(
+                    f"target_active_params ({target_active_params}) não pode exceder "
+                    f"target_total_params ({target_total_params}).",
+                    reason="invalid_target_active_params",
+                    invariant="F0-I03",
+                )
+
+        forecast_frozen_at: int | None = None
+        if self.forecast_frozen_at is not None:
+            forecast_frozen_at = _require_isoflop_non_neg_int(
+                self.forecast_frozen_at, "forecast_frozen_at"
+            )
+
+        if isinstance(self.points, (str, bytes)) or not isinstance(self.points, Sequence):
+            raise IsoFlopPreregistrationError(
+                "points deve ser sequência de IsoFlopPoint.",
+                reason="invalid_isoflop_points",
+                invariant="F0-I03",
+            )
+        canonical_points: list[dict[str, Any]] = []
+        for pt in self.points:
+            if not isinstance(pt, IsoFlopPoint):
+                raise IsoFlopPreregistrationError(
+                    "Cada ponto da escada deve ser instância válida de IsoFlopPoint.",
+                    reason="invalid_isoflop_point_type",
+                    invariant="F0-I03",
+                )
+            canonical_points.append(pt.to_canonical_dict())
+        canonical_points.sort(
+            key=lambda item: (item["param_count"], item["flop_budget"], item["rung_label"])
+        )
+
+        signed_exc_dict: dict[str, Any] | None = None
+        if self.signed_exception is not None:
+            if not isinstance(self.signed_exception, SignedIsoFlopException):
+                raise IsoFlopPreregistrationError(
+                    "signed_exception deve ser SignedIsoFlopException válido.",
+                    reason="invalid_signed_exception",
+                    invariant="F0-I03",
+                )
+            signed_exc_dict = dict(self.signed_exception.canonical_signing_payload())
+            signed_exc_dict["signature_hex"] = _require_isoflop_hex(
+                self.signed_exception.signature_hex, 128, "signed_exception.signature_hex"
+            )
+
+        return {
+            "experiment_hash": experiment_hash,
+            "forecast_frozen_at": forecast_frozen_at,
+            "forecast_id": forecast_id,
+            "ladder_id": ladder_id,
+            "points": canonical_points,
+            "schema_version": self.schema_version,
+            "signed_exception": signed_exc_dict,
+            "target_active_params": target_active_params,
+            "target_flop_budget": target_flop_budget,
+            "target_tokens": target_tokens,
+            "target_total_params": target_total_params,
+        }
 
     def canonical_digest(self) -> str:
         """Calcula o digest SHA-256 canônico da especificação IsoFLOP pré-registrada."""
-        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1642,7 +1984,24 @@ def sign_isoflop_exception(
     signer_private_key_hex: str,
 ) -> SignedIsoFlopException:
     """Assina justificativa de exceção IsoFLOP com chave Ed25519."""
-    raise NotImplementedError("Implementação pendente do contrato F4 sign_isoflop_exception.")
+    priv_hex = _require_isoflop_hex(
+        signer_private_key_hex.strip().lower(), 64, "signer_private_key_hex"
+    )
+    unsigned = SignedIsoFlopException(
+        exception_id=_require_isoflop_str(exception_id, "exception_id"),
+        experiment_hash=_require_isoflop_hex(experiment_hash, 64, "experiment_hash"),
+        forecast_id=_require_isoflop_str(forecast_id, "forecast_id"),
+        justification=_require_isoflop_str(justification, "justification"),
+        approved_by=_require_isoflop_str(approved_by, "approved_by"),
+        issued_at=_require_isoflop_non_neg_int(issued_at, "issued_at"),
+        signature_hex="00" * 64,
+    )
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    message = ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN + canonical_json_bytes(
+        unsigned.canonical_signing_payload()
+    )
+    signature_hex = priv.sign(message).hex()
+    return replace(unsigned, signature_hex=signature_hex)
 
 
 def validate_isoflop_preregistration(
@@ -1654,8 +2013,203 @@ def validate_isoflop_preregistration(
     key_registry: EvaluatorKeyRegistry | None = None,
 ) -> IsoFlopPreregistrationGateResult:
     """Valida em modo fail-closed a escada IsoFLOP pré-registrada antes do treino alvo."""
-    raise NotImplementedError(
-        "Implementação pendente do contrato F4 validate_isoflop_preregistration."
+    if not isinstance(spec, IsoFlopLadderSpec):
+        raise IsoFlopPreregistrationError(
+            "Especificação IsoFLOP deve ser instância válida de IsoFlopLadderSpec.",
+            reason="invalid_isoflop_ladder_spec",
+            invariant="F0-I03",
+        )
+    valid_forecast = _validate_isoflop_forecast_record(forecast)
+    launch_ts = _require_isoflop_non_neg_int(launch_at, "launch_at")
+
+    canonical_spec = spec.to_canonical_dict()
+    spec_digest = hashlib.sha256(canonical_json_bytes(canonical_spec)).hexdigest()
+
+    if canonical_spec["forecast_id"] != valid_forecast.forecast_id:
+        raise IsoFlopPreregistrationError(
+            f"forecast_id da escada ({canonical_spec['forecast_id']!r}) diverge do "
+            f"ForecastRecord ({valid_forecast.forecast_id!r}).",
+            reason="forecast_id_mismatch",
+            invariant="F0-I08",
+        )
+
+    if manifest is not None:
+        if not isinstance(manifest, ExperimentManifest):
+            raise IsoFlopPreregistrationError(
+                "ExperimentManifest F1 válido é obrigatório quando informado.",
+                reason="invalid_f1_manifest",
+                invariant="F0-I03",
+            )
+        try:
+            manifest.validate()
+        except ExperimentContractError as exc:
+            raise IsoFlopPreregistrationError(
+                f"ExperimentManifest F1 inválido: {exc}",
+                reason=exc.reason,
+                invariant=exc.invariant or "F0-I03",
+            ) from exc
+        expected_exp_hash = manifest.experiment_hash()
+        if canonical_spec["experiment_hash"] != expected_exp_hash:
+            raise IsoFlopPreregistrationError(
+                "experiment_hash da escada IsoFLOP diverge do ExperimentManifest F1.",
+                reason="experiment_hash_mismatch",
+                invariant="F0-I06",
+            )
+        if valid_forecast.experiment_id != manifest.experiment_id:
+            raise IsoFlopPreregistrationError(
+                "ForecastRecord pertence a outro experiment_id F1.",
+                reason="forecast_experiment_id_mismatch",
+                invariant="F0-I06",
+            )
+        if valid_forecast.dependency_root_digest != manifest.dependency_graph().root_digest():
+            raise IsoFlopPreregistrationError(
+                "dependency_root_digest do ForecastRecord diverge do ExperimentManifest F1.",
+                reason="forecast_dependency_root_mismatch",
+                invariant="F0-I06",
+            )
+
+    frozen_at = canonical_spec["forecast_frozen_at"]
+    if frozen_at is None or frozen_at < valid_forecast.issued_at or frozen_at >= launch_ts:
+        raise IsoFlopPreregistrationError(
+            "ForecastRecord F4 deve estar congelado estritamente antes da execução do treino alvo "
+            f"(issued_at={valid_forecast.issued_at}, frozen_at={frozen_at}, launch_at={launch_ts}).",
+            reason="forecast_not_frozen_before_execution",
+            invariant="F0-I10",
+        )
+
+    for pt in spec.points:
+        if pt.recorded_at > frozen_at:
+            raise IsoFlopPreregistrationError(
+                f"Ponto IsoFLOP '{pt.rung_label}' registrado após o congelamento do forecast "
+                f"(recorded_at={pt.recorded_at} > frozen_at={frozen_at}).",
+                reason="isoflop_point_recorded_after_freeze",
+                invariant="F0-I10",
+            )
+
+    present_rung_params = {pt.param_count for pt in spec.points}
+    missing_rungs = [
+        rung for rung in ISOFLOP_REQUIRED_RUNG_PARAMS if rung not in present_rung_params
+    ]
+    if missing_rungs:
+        missing_labels = ", ".join(f"{rung // 1_000_000}M" for rung in missing_rungs)
+        raise IsoFlopPreregistrationError(
+            f"Escada IsoFLOP incompleta: faltam degraus de referência obrigatórios ({missing_labels}) "
+            "para progressão 50M -> 200M -> 500M antes do treino alvo.",
+            reason="missing_isoflop_reference_rungs",
+            invariant="F0-I08",
+        )
+
+    target_total_params = canonical_spec["target_total_params"]
+    target_tokens = canonical_spec["target_tokens"]
+    if target_total_params < ISOFLOP_LOCAL_FIRST_MIN_PARAMS:
+        raise IsoFlopPreregistrationError(
+            f"Treino alvo ({target_total_params} params) deve ser >= 1B após o degrau de 500M.",
+            reason="target_scale_below_1b_ladder",
+            invariant="F0-I03",
+        )
+
+    target_active_params = canonical_spec["target_active_params"]
+    target_flop_budget = canonical_spec["target_flop_budget"]
+    if target_total_params >= ISOFLOP_FRONTIER_MIN_PARAMS:
+        if target_active_params is None:
+            raise IsoFlopPreregistrationError(
+                "Alvos 30B–70B+ exigem declaração explícita de target_active_params vs. target_total_params.",
+                reason="missing_frontier_active_params",
+                invariant="F0-I03",
+            )
+        if target_flop_budget is None:
+            raise IsoFlopPreregistrationError(
+                "Alvos 30B–70B+ exigem orçamento FLOP pré-registrado (target_flop_budget) antes do treino.",
+                reason="missing_frontier_flop_budget",
+                invariant="F0-I03",
+            )
+    elif target_flop_budget is None:
+        raise IsoFlopPreregistrationError(
+            "Orçamento FLOP pré-registrado (target_flop_budget) é obrigatório para extrapolação IsoFLOP.",
+            reason="missing_target_flop_budget",
+            invariant="F0-I03",
+        )
+
+    max_rung_flop = max(pt.flop_budget for pt in spec.points)
+    if target_flop_budget <= max_rung_flop:
+        raise IsoFlopPreregistrationError(
+            f"target_flop_budget ({target_flop_budget:.3e}) deve exceder o maior orçamento FLOP "
+            f"dos degraus de referência ({max_rung_flop:.3e}).",
+            reason="target_flop_budget_not_above_rungs",
+            invariant="F0-I08",
+        )
+
+    curve_intercept, curve_slope, curve_r_squared, extrapolated_loss = _fit_isoflop_log_log_curve(
+        spec.points,
+        target_flop_budget=target_flop_budget,
+    )
+
+    tokens_per_param = round(target_tokens / float(target_total_params), 6)
+    signed_exception_id: str | None = None
+    reasons: list[str] = [
+        "isoflop_reference_ladder_50m_200m_500m_verified",
+        "forecast_frozen_before_execution",
+        "conditional_forecast_not_demonstrated_evidence",
+    ]
+
+    if ISOFLOP_LOCAL_FIRST_MIN_PARAMS <= target_total_params <= ISOFLOP_LOCAL_FIRST_MAX_PARAMS:
+        if tokens_per_param < ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM:
+            if spec.signed_exception is None:
+                raise IsoFlopPreregistrationError(
+                    f"Alvo 1B–8B com {tokens_per_param:.2f} tokens/parâmetro viola regime "
+                    f"inference-optimal obrigatório (>= {ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM:.1f} "
+                    "tokens/param; faixa alvo 100–250+); alvos puramente Chinchilla (~20 tok/param) "
+                    "exigem justificativa de exceção assinada.",
+                    reason="inference_optimal_tokens_per_param_violation",
+                    invariant="F0-I08",
+                )
+            verified_exc = _verify_signed_isoflop_exception(
+                spec.signed_exception,
+                expected_experiment_hash=canonical_spec["experiment_hash"],
+                expected_forecast_id=valid_forecast.forecast_id,
+                key_registry=key_registry,
+            )
+            regime = "chinchilla_signed_exception"
+            signed_exception_id = verified_exc.exception_id
+            reasons.append("chinchilla_exception_signature_verified")
+        else:
+            regime = "inference_optimal"
+            reasons.append("inference_optimal_regime_verified")
+    elif target_total_params >= ISOFLOP_FRONTIER_MIN_PARAMS:
+        regime = "frontier_moe_preregistered"
+        reasons.append("frontier_active_vs_total_and_flop_budget_verified")
+    else:
+        regime = "scaled_target_preregistered"
+
+    effective_active_params = (
+        target_active_params if target_active_params is not None else target_total_params
+    )
+    verified_rungs_m = tuple(sorted({pt.param_count // 1_000_000 for pt in spec.points}))
+
+    return IsoFlopPreregistrationGateResult(
+        approved=True,
+        ladder_id=canonical_spec["ladder_id"],
+        experiment_hash=canonical_spec["experiment_hash"],
+        forecast_id=valid_forecast.forecast_id,
+        forecast_record=valid_forecast,
+        forecast_frozen_at=frozen_at,
+        launch_at=launch_ts,
+        verified_rungs_m=verified_rungs_m,
+        target_total_params=target_total_params,
+        target_active_params=effective_active_params,
+        target_tokens=target_tokens,
+        target_tokens_per_param=tokens_per_param,
+        target_flop_budget=target_flop_budget,
+        regime=regime,
+        curve_intercept=curve_intercept,
+        curve_slope=curve_slope,
+        curve_r_squared=curve_r_squared,
+        extrapolated_target_loss=extrapolated_loss,
+        spec_digest=spec_digest,
+        signed_exception_id=signed_exception_id,
+        counts_as_evidence=False,
+        global_agi_validated=False,
+        reasons=tuple(reasons),
     )
 
 
@@ -1664,6 +2218,7 @@ class IsoFlopPreregistrationLadder:
 
     def __init__(self, *, key_registry: EvaluatorKeyRegistry | None = None) -> None:
         self._key_registry = key_registry
+        self._records: dict[str, tuple[IsoFlopLadderSpec, ForecastRecord, int, str]] = {}
 
     def register_preregistration(
         self,
@@ -1674,17 +2229,89 @@ class IsoFlopPreregistrationLadder:
         frozen_at: int | None = None,
     ) -> str:
         """Congela e registra uma previsão IsoFLOP F4 vinculada a `experiment_hash` F1."""
-        raise NotImplementedError(
-            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        if not isinstance(spec, IsoFlopLadderSpec):
+            raise IsoFlopPreregistrationError(
+                "Especificação IsoFLOP deve ser instância válida de IsoFlopLadderSpec.",
+                reason="invalid_isoflop_ladder_spec",
+                invariant="F0-I03",
+            )
+        valid_forecast = _validate_isoflop_forecast_record(forecast)
+        effective_frozen_at = frozen_at if frozen_at is not None else spec.forecast_frozen_at
+        if effective_frozen_at is None:
+            raise IsoFlopPreregistrationError(
+                "Timestamp de congelamento (frozen_at) é obrigatório para registrar a escada IsoFLOP.",
+                reason="missing_forecast_frozen_at",
+                invariant="F0-I10",
+            )
+        frozen_ts = _require_isoflop_non_neg_int(effective_frozen_at, "frozen_at")
+        if frozen_ts < valid_forecast.issued_at:
+            raise IsoFlopPreregistrationError(
+                "frozen_at não pode ser anterior a ForecastRecord.issued_at.",
+                reason="invalid_forecast_freeze_timestamp",
+                invariant="F0-I10",
+            )
+        frozen_spec = replace(spec, forecast_frozen_at=frozen_ts)
+        canonical_spec = frozen_spec.to_canonical_dict()
+        if canonical_spec["forecast_id"] != valid_forecast.forecast_id:
+            raise IsoFlopPreregistrationError(
+                "forecast_id da escada diverge do ForecastRecord fornecido.",
+                reason="forecast_id_mismatch",
+                invariant="F0-I08",
+            )
+        if manifest is not None:
+            if not isinstance(manifest, ExperimentManifest):
+                raise IsoFlopPreregistrationError(
+                    "ExperimentManifest F1 válido é obrigatório quando informado.",
+                    reason="invalid_f1_manifest",
+                    invariant="F0-I03",
+                )
+            manifest.validate()
+            if canonical_spec["experiment_hash"] != manifest.experiment_hash():
+                raise IsoFlopPreregistrationError(
+                    "experiment_hash da escada diverge do ExperimentManifest F1.",
+                    reason="experiment_hash_mismatch",
+                    invariant="F0-I06",
+                )
+            if valid_forecast.experiment_id != manifest.experiment_id:
+                raise IsoFlopPreregistrationError(
+                    "ForecastRecord pertence a outro experiment_id F1.",
+                    reason="forecast_experiment_id_mismatch",
+                    invariant="F0-I06",
+                )
+            if valid_forecast.dependency_root_digest != manifest.dependency_graph().root_digest():
+                raise IsoFlopPreregistrationError(
+                    "dependency_root_digest do ForecastRecord diverge do ExperimentManifest F1.",
+                    reason="forecast_dependency_root_mismatch",
+                    invariant="F0-I06",
+                )
+        if valid_forecast.forecast_id in self._records:
+            raise IsoFlopPreregistrationError(
+                f"ForecastRecord '{valid_forecast.forecast_id}' já está congelado no registro IsoFLOP.",
+                reason="duplicate_preregistered_forecast_id",
+                invariant="F0-I10",
+            )
+        spec_digest = frozen_spec.canonical_digest()
+        self._records[valid_forecast.forecast_id] = (
+            frozen_spec,
+            valid_forecast,
+            frozen_ts,
+            spec_digest,
         )
+        return spec_digest
 
     def get_preregistration(
         self, forecast_id: str
     ) -> tuple[IsoFlopLadderSpec, ForecastRecord, int]:
         """Recupera especificação, `ForecastRecord` F4 e timestamp de congelamento registrados."""
-        raise NotImplementedError(
-            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
-        )
+        clean_id = _require_isoflop_str(forecast_id, "forecast_id")
+        if clean_id not in self._records:
+            raise IsoFlopPreregistrationError(
+                f"Previsão IsoFLOP '{clean_id}' não encontrada no registro congelado.",
+                reason="unknown_preregistered_forecast",
+                invariant="F0-I08",
+            )
+        spec, forecast, frozen_ts, _digest = self._records[clean_id]
+        return spec, forecast, frozen_ts
 
     def authorize_target_launch(
         self,
@@ -1695,8 +2322,31 @@ class IsoFlopPreregistrationLadder:
         manifest: ExperimentManifest | None = None,
     ) -> IsoFlopPreregistrationGateResult:
         """Autoriza ou bloqueia em modo fail-closed o disparo do treino alvo."""
-        raise NotImplementedError(
-            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        valid_forecast = _validate_isoflop_forecast_record(forecast)
+        effective_spec = spec
+        if valid_forecast.forecast_id in self._records:
+            reg_spec, reg_forecast, _reg_frozen_at, reg_digest = self._records[
+                valid_forecast.forecast_id
+            ]
+            if not isinstance(spec, IsoFlopLadderSpec):
+                raise IsoFlopPreregistrationError(
+                    "Especificação IsoFLOP deve ser instância válida de IsoFlopLadderSpec.",
+                    reason="invalid_isoflop_ladder_spec",
+                    invariant="F0-I03",
+                )
+            if spec.canonical_digest() != reg_digest or valid_forecast != reg_forecast:
+                raise IsoFlopPreregistrationError(
+                    "Especificação ou ForecastRecord adulterado após congelamento pré-registrado.",
+                    reason="preregistered_forecast_tampered",
+                    invariant="F0-I10",
+                )
+            effective_spec = reg_spec
+        return validate_isoflop_preregistration(
+            effective_spec,
+            valid_forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+            key_registry=self._key_registry,
         )
 
     def score_extrapolation_error(
@@ -1706,9 +2356,19 @@ class IsoFlopPreregistrationLadder:
         observed_loss: float,
     ) -> dict[str, float]:
         """Pontua erro de extrapolação contra o `ForecastRecord` F4 congelado."""
-        raise NotImplementedError(
-            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
-        )
+        _spec, forecast, _frozen_ts = self.get_preregistration(forecast_id)
+        observed = _require_isoflop_pos_float(observed_loss, "observed_loss")
+        predicted = float(forecast.predicted_value)
+        abs_error = abs(observed - predicted)
+        rel_error = abs_error / max(abs(observed), 1e-12)
+        ci_low, ci_high = forecast.confidence_interval
+        return {
+            "absolute_error": round(abs_error, 6),
+            "observed_loss": round(observed, 6),
+            "predicted_loss": round(predicted, 6),
+            "relative_error": round(rel_error, 6),
+            "within_confidence_interval": 1.0 if ci_low <= observed <= ci_high else 0.0,
+        }
 
 
 __all__ = [

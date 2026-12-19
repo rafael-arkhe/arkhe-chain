@@ -55,7 +55,13 @@ from arkhe_runtime.operational_governance import (
     sign_recovery_evidence,
     validate_effect_ledger_transition,
 )
-from arkhe_runtime.viability_observatory import RegimeShiftReport, RegimeStatus
+from arkhe_runtime.viability_observatory import (
+    IsoFlopLadderSpec,
+    IsoFlopPoint,
+    IsoFlopPreregistrationLadder,
+    RegimeShiftReport,
+    RegimeStatus,
+)
 
 NOW = 1_760_000_000
 
@@ -762,4 +768,195 @@ def test_global_agi_declaration_strictly_blocked_f0_i02() -> None:
             effect_ledger_schema_digest=canonical_effect_ledger_schema_digest(),
             authority_status=AuthorityStatus.ACTIVE,
             global_agi_validated=True,  # type: ignore[arg-type]
+        )
+
+
+def test_governance_requires_preregistered_isoflop_forecast_before_target_launch() -> None:
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
+    root_policy = RootPolicy(
+        policy_id="root-policy-p0-pretrain-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("launch_target_training",),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest(experiment_id="exp-f5-target-launch-3b")
+    exp_hash = manifest.experiment_hash()
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-pretrain-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("launch_target_training",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-pretrain-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("launch_target_training",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-pretrain-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    ladder = IsoFlopPreregistrationLadder(key_registry=registry)
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+        isoflop_ladder=ladder,
+    )
+    fx = {
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+    }
+
+    # 1. Disparar treino alvo sem escada IsoFLOP / ForecastRecord F4 -> bloqueado fail-closed
+    req_without_forecast = _make_request(
+        fx,
+        op_char="a",
+        idem_key="idem-launch-no-fc",
+        action="launch_target_training",
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.prepare_action(req_without_forecast, now=NOW)
+    assert exc_info.value.reason == "missing_preregistered_isoflop_forecast"
+
+    points = (
+        IsoFlopPoint(
+            rung_label="50M",
+            param_count=50_000_000,
+            token_count=7_500_000_000,
+            flop_budget=2.25e18,
+            validation_loss=3.58,
+            experiment_hash=exp_hash,
+            recorded_at=NOW - 300,
+        ),
+        IsoFlopPoint(
+            rung_label="200M",
+            param_count=200_000_000,
+            token_count=30_000_000_000,
+            flop_budget=3.60e19,
+            validation_loss=3.12,
+            experiment_hash=exp_hash,
+            recorded_at=NOW - 200,
+        ),
+        IsoFlopPoint(
+            rung_label="500M",
+            param_count=500_000_000,
+            token_count=75_000_000_000,
+            flop_budget=2.25e20,
+            validation_loss=2.84,
+            experiment_hash=exp_hash,
+            recorded_at=NOW - 100,
+        ),
+    )
+    forecast = ForecastRecord(
+        forecast_id="fc-f5-isoflop-3b-001",
+        experiment_id=manifest.experiment_id,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        predicted_metric="isoflop_validation_loss",
+        predicted_value=2.41,
+        confidence_interval=(2.29, 2.53),
+        horizon_label="target-3b-inference-optimal",
+        issued_at=NOW - 80,
+    )
+    valid_spec = IsoFlopLadderSpec(
+        ladder_id="ladder-f5-3b-001",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        target_total_params=3_000_000_000,
+        target_tokens=450_000_000_000,
+        target_flop_budget=8.1e21,
+        points=points,
+        forecast_frozen_at=NOW - 50,
+    )
+
+    # 2. Sem os 3 degraus (faltando 500M) -> ActionGate bloqueia
+    req_missing_rung = _make_request(
+        fx,
+        op_char="b",
+        idem_key="idem-launch-missing-500m",
+        action="launch_target_training",
+        isoflop_ladder_spec=replace(valid_spec, points=points[:2]),
+        isoflop_forecast=forecast,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.prepare_action(req_missing_rung, now=NOW)
+    assert exc_info.value.reason == "missing_isoflop_reference_rungs"
+
+    # 3. Alvo 3B Chinchilla (~20 tok/param) sem exceção assinada -> ActionGate bloqueia
+    req_chinchilla = _make_request(
+        fx,
+        op_char="c",
+        idem_key="idem-launch-chinchilla",
+        action="launch_target_training",
+        isoflop_ladder_spec=replace(valid_spec, target_tokens=60_000_000_000),
+        isoflop_forecast=forecast,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.prepare_action(req_chinchilla, now=NOW)
+    assert exc_info.value.reason == "inference_optimal_tokens_per_param_violation"
+
+    # 4. Forecast não congelado antes da execução -> ActionGate bloqueia
+    req_unfrozen = _make_request(
+        fx,
+        op_char="d",
+        idem_key="idem-launch-unfrozen",
+        action="launch_target_training",
+        isoflop_ladder_spec=replace(valid_spec, forecast_frozen_at=None),
+        isoflop_forecast=forecast,
+    )
+    with pytest.raises(ActionGateRejectedError) as exc_info:
+        controller.prepare_action(req_unfrozen, now=NOW)
+    assert exc_info.value.reason == "forecast_not_frozen_before_execution"
+
+    # 5. ForecastRecord F4 congelado + escada 50M->200M->500M->3B inference-optimal -> Prepare aprovado
+    ladder.register_preregistration(
+        valid_spec,
+        forecast,
+        manifest=manifest,
+        frozen_at=NOW - 50,
+    )
+    req_valid = _make_request(
+        fx,
+        op_char="e",
+        idem_key="idem-launch-valid",
+        action="launch_target_training",
+        isoflop_ladder_spec=valid_spec,
+        isoflop_forecast=forecast,
+    )
+    decision = controller.prepare_action(req_valid, now=NOW)
+    assert decision.approved is True
+    assert decision.ledger_state == EffectLedgerState.PREPARE
+    assert decision.global_agi_validated is False
+
+    # F0-I07 preservado: ForecastRecord nunca pode emitir CapabilityToken
+    with pytest.raises(CapabilityViolationError):
+        issue_capability_token(
+            token_id="cap-tok-from-forecast",
+            root_policy=root_policy,
+            issuer_id="p0-governance-authority",
+            holder_id="ops-executor-1",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_actions=("launch_target_training",),
+            qualified_environment="sandbox-qualified",
+            issued_at=NOW,
+            expires_at=NOW + 600,
+            nonce="nonce-bad-fc",
+            issuer_private_key_hex=authority_priv,
+            source_artifact=forecast,
         )

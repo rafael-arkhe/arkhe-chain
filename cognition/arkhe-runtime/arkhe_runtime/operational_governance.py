@@ -58,6 +58,9 @@ from arkhe_runtime.experiment_contract import (
 from arkhe_runtime.viability_observatory import (
     AvcConditionalForecast,
     AvcTrendEstimate,
+    IsoFlopLadderSpec,
+    IsoFlopPreregistrationError,
+    IsoFlopPreregistrationLadder,
     RegimeShiftReport,
     RegimeStatus,
 )
@@ -96,6 +99,14 @@ DEFAULT_QUALIFIED_ENVIRONMENTS: frozenset[str] = frozenset(
         "sandbox-qualified",
         "staging-qualified",
         "isolated-qualified",
+    }
+)
+
+TARGET_TRAINING_LAUNCH_ACTIONS: frozenset[str] = frozenset(
+    {
+        "launch_target_training",
+        "start_pretraining_run",
+        "launch_pretraining_target",
     }
 )
 
@@ -662,6 +673,8 @@ class OperationalActionRequest:
     capability_token: CapabilityToken
     envelope: OperationalEnvelope
     claims_global_agi: bool = False
+    isoflop_ladder_spec: IsoFlopLadderSpec | None = None
+    isoflop_forecast: ForecastRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -1543,6 +1556,7 @@ class OperationalGovernanceController:
         root_policy: RootPolicy,
         key_registry: EvaluatorKeyRegistry,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
+        isoflop_ladder: IsoFlopPreregistrationLadder | None = None,
     ) -> None:
         if not isinstance(root_policy, RootPolicy):
             raise CapabilityViolationError(
@@ -1554,9 +1568,21 @@ class OperationalGovernanceController:
                 "EvaluatorKeyRegistry válido é obrigatório para OperationalGovernanceController.",
                 reason="missing_key_registry",
             )
+        if isoflop_ladder is not None and not isinstance(
+            isoflop_ladder, IsoFlopPreregistrationLadder
+        ):
+            raise OperationalGovernanceError(
+                "isoflop_ladder deve ser instância válida de IsoFlopPreregistrationLadder.",
+                reason="invalid_isoflop_ladder",
+            )
         self._root_policy = root_policy
         self._key_registry = key_registry
         self._active_manifests: dict[str, ExperimentManifest] = dict(active_manifests or {})
+        self._isoflop_ladder: IsoFlopPreregistrationLadder = (
+            isoflop_ladder
+            if isoflop_ladder is not None
+            else IsoFlopPreregistrationLadder(key_registry=key_registry)
+        )
         self._authority_status: AuthorityStatus = AuthorityStatus.ACTIVE
         self._revoked_token_ids: set[str] = set()
         self._idempotency_to_operation: dict[str, str] = {}
@@ -1820,6 +1846,34 @@ class OperationalGovernanceController:
 
         envelope_digest = self._validate_envelope_against_request(request, now=decided_at)
         self._validate_manifest(request.manifest, request.envelope)
+
+        requires_isoflop_gate = (
+            request.action in TARGET_TRAINING_LAUNCH_ACTIONS
+            or request.manifest.is_pretraining
+            or request.isoflop_ladder_spec is not None
+            or request.isoflop_forecast is not None
+        )
+        if requires_isoflop_gate:
+            if request.isoflop_ladder_spec is None or request.isoflop_forecast is None:
+                raise ActionGateRejectedError(
+                    "Lançamento de treino alvo exige escada IsoFLOP e ForecastRecord F4 "
+                    "pré-registrados e congelados antes da execução.",
+                    reason="missing_preregistered_isoflop_forecast",
+                    invariant="F0-I08",
+                )
+            try:
+                self._isoflop_ladder.authorize_target_launch(
+                    request.isoflop_ladder_spec,
+                    request.isoflop_forecast,
+                    launch_at=decided_at,
+                    manifest=request.manifest,
+                )
+            except IsoFlopPreregistrationError as exc:
+                raise ActionGateRejectedError(
+                    f"Gate IsoFLOP pré-registrado bloqueou o treino alvo: {exc}",
+                    reason=exc.reason,
+                    invariant=exc.invariant or "F0-I08",
+                ) from exc
 
         verify_capability_token(
             request.capability_token,

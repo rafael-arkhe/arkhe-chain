@@ -42,6 +42,10 @@ from arkhe_runtime.eval_harness import (
     ForecastRecord,
     FrozenBaseline,
     IneligibleObservationError,
+    IsoFlopLadderSpec,
+    IsoFlopPoint,
+    IsoFlopPreregistrationError,
+    IsoFlopPreregistrationLadder,
     PipelineActor,
     PipelineRole,
     RegimeStatus,
@@ -51,7 +55,9 @@ from arkhe_runtime.eval_harness import (
     guard_forecast_against_misuse,
     normalize_avc_proxies,
     run_causal_backtest,
+    sign_isoflop_exception,
     validate_eligible_observation,
+    validate_isoflop_preregistration,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import (
@@ -748,3 +754,358 @@ def test_f4_evaluator_instrument_integration_end_to_end() -> None:
     assert forecast.can_grant_authority is False
     assert forecast.operational_authority_granted is False
     assert forecast.global_agi_validated is False
+
+
+def _make_isoflop_points(
+    experiment_hash: str,
+    *,
+    recorded_at: int = 1_700_000_500,
+) -> tuple[IsoFlopPoint, ...]:
+    # Curva sintética estritamente decrescente em log-log: L(C) = 30.0 * C^(-0.05)
+    return (
+        IsoFlopPoint(
+            rung_label="50M",
+            param_count=50_000_000,
+            token_count=7_500_000_000,
+            flop_budget=2.25e18,
+            validation_loss=3.58,
+            experiment_hash=experiment_hash,
+            recorded_at=recorded_at - 200,
+        ),
+        IsoFlopPoint(
+            rung_label="200M",
+            param_count=200_000_000,
+            token_count=30_000_000_000,
+            flop_budget=3.60e19,
+            validation_loss=3.12,
+            experiment_hash=experiment_hash,
+            recorded_at=recorded_at - 100,
+        ),
+        IsoFlopPoint(
+            rung_label="500M",
+            param_count=500_000_000,
+            token_count=75_000_000_000,
+            flop_budget=2.25e20,
+            validation_loss=2.84,
+            experiment_hash=experiment_hash,
+            recorded_at=recorded_at,
+        ),
+    )
+
+
+def _make_isoflop_forecast(
+    manifest: ExperimentManifest,
+    *,
+    forecast_id: str = "fc-isoflop-3b-001",
+    predicted_loss: float = 2.41,
+    issued_at: int = 1_700_000_600,
+) -> ForecastRecord:
+    return ForecastRecord(
+        forecast_id=forecast_id,
+        experiment_id=manifest.experiment_id,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        predicted_metric="isoflop_validation_loss",
+        predicted_value=predicted_loss,
+        confidence_interval=(round(predicted_loss - 0.12, 6), round(predicted_loss + 0.12, 6)),
+        horizon_label="target-3b-inference-optimal",
+        issued_at=issued_at,
+        kind=ArtifactKind.FORECAST.value,
+    )
+
+
+def test_isoflop_gate_blocks_target_run_without_50m_200m_500m_ladder() -> None:
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-ladder")
+    exp_hash = manifest.experiment_hash()
+    points = _make_isoflop_points(exp_hash)
+    forecast = _make_isoflop_forecast(manifest)
+    frozen_at = 1_700_000_700
+    launch_at = 1_700_001_000
+
+    valid_spec = IsoFlopLadderSpec(
+        ladder_id="ladder-3b-001",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        target_total_params=3_000_000_000,
+        target_tokens=450_000_000_000,  # 150 tokens/param (inference-optimal)
+        target_flop_budget=8.1e21,
+        points=points,
+        forecast_frozen_at=frozen_at,
+    )
+
+    # 1. Faltando qualquer um dos 3 degraus (50M, 200M, 500M) -> bloqueio determinístico
+    for drop_idx in range(3):
+        incomplete_points = tuple(pt for idx, pt in enumerate(points) if idx != drop_idx)
+        incomplete_spec = replace(valid_spec, points=incomplete_points)
+        with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+            validate_isoflop_preregistration(
+                incomplete_spec,
+                forecast,
+                launch_at=launch_at,
+                manifest=manifest,
+            )
+        assert exc_info.value.reason == "missing_isoflop_reference_rungs"
+
+    # 2. Forecast não congelado ou congelado no/após o lançamento -> bloqueio fail-closed
+    unfrozen_spec = replace(valid_spec, forecast_frozen_at=None)
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            unfrozen_spec,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "forecast_not_frozen_before_execution"
+
+    late_freeze_spec = replace(valid_spec, forecast_frozen_at=launch_at)
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            late_freeze_spec,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "forecast_not_frozen_before_execution"
+
+    # 3. Ponto registrado após congelamento do forecast -> vazamento temporal bloqueado
+    post_freeze_points = (
+        points[0],
+        points[1],
+        replace(points[2], recorded_at=frozen_at + 1),
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            replace(valid_spec, points=post_freeze_points),
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "isoflop_point_recorded_after_freeze"
+
+    # 4. Divergência de experiment_hash F1 -> bloqueio fail-closed
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            replace(valid_spec, experiment_hash=_hex64("9")),
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "experiment_hash_mismatch"
+
+    # 5. Registro congelado no IsoFlopPreregistrationLadder + liberação auditável + pontuação de erro
+    ladder = IsoFlopPreregistrationLadder()
+    digest = ladder.register_preregistration(
+        valid_spec,
+        forecast,
+        manifest=manifest,
+        frozen_at=frozen_at,
+    )
+    assert len(digest) == 64
+
+    # Adulteração após congelamento -> bloqueio fail-closed
+    tampered_spec = replace(valid_spec, target_tokens=600_000_000_000)
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        ladder.authorize_target_launch(
+            tampered_spec,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "preregistered_forecast_tampered"
+
+    result = ladder.authorize_target_launch(
+        valid_spec,
+        forecast,
+        launch_at=launch_at,
+        manifest=manifest,
+    )
+    assert result.approved is True
+    assert result.verified_rungs_m == (50, 200, 500)
+    assert result.experiment_hash == exp_hash
+    assert result.forecast_id == forecast.forecast_id
+    assert result.forecast_record == forecast
+    assert result.regime == "inference_optimal"
+    assert result.curve_slope < 0.0
+    assert result.curve_r_squared > 0.99
+    assert result.extrapolated_target_loss > 0.0
+    assert result.counts_as_evidence is False
+    assert result.global_agi_validated is False
+
+    # Pontuação posterior de erro de extrapolação contra o ForecastRecord F4 ancorado
+    score = ladder.score_extrapolation_error(forecast.forecast_id, observed_loss=2.45)
+    assert score["predicted_loss"] == 2.41
+    assert score["observed_loss"] == 2.45
+    assert score["absolute_error"] == pytest.approx(0.04, abs=1e-6)
+    assert score["within_confidence_interval"] == 1.0
+
+
+def test_isoflop_gate_enforces_inference_optimal_tokens_per_param_for_1b_8b() -> None:
+    priv_hex, pub_hex = _make_keypair()
+    untrusted_priv, _untrusted_pub = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-1b-8b")
+    exp_hash = manifest.experiment_hash()
+    points = _make_isoflop_points(exp_hash)
+    forecast = _make_isoflop_forecast(manifest, forecast_id="fc-isoflop-chinchilla-001")
+    frozen_at = 1_700_000_700
+    launch_at = 1_700_001_000
+
+    # 1. Alvo 3B puramente Chinchilla (~20 tokens/param) sem exceção assinada -> rejeitado
+    chinchilla_spec = IsoFlopLadderSpec(
+        ladder_id="ladder-3b-chinchilla",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        target_total_params=3_000_000_000,
+        target_tokens=60_000_000_000,  # 20 tokens/param
+        target_flop_budget=1.08e21,
+        points=points,
+        forecast_frozen_at=frozen_at,
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            chinchilla_spec,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+            key_registry=registry,
+        )
+    assert exc_info.value.reason == "inference_optimal_tokens_per_param_violation"
+
+    # 2. Alvo 1B logo abaixo do piso (99 tokens/param) -> rejeitado
+    below_floor_1b = replace(
+        chinchilla_spec,
+        ladder_id="ladder-1b-99tpp",
+        target_total_params=1_000_000_000,
+        target_tokens=99_000_000_000,
+        target_flop_budget=5.94e20,
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            below_floor_1b,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+            key_registry=registry,
+        )
+    assert exc_info.value.reason == "inference_optimal_tokens_per_param_violation"
+
+    # 3. Alvo 8B na faixa inference-optimal (250 tokens/param) -> aprovado
+    inference_optimal_8b = replace(
+        chinchilla_spec,
+        ladder_id="ladder-8b-250tpp",
+        target_total_params=8_000_000_000,
+        target_tokens=2_000_000_000_000,  # 250 tokens/param
+        target_flop_budget=9.6e22,
+    )
+    ok_8b = validate_isoflop_preregistration(
+        inference_optimal_8b,
+        forecast,
+        launch_at=launch_at,
+        manifest=manifest,
+        key_registry=registry,
+    )
+    assert ok_8b.approved is True
+    assert ok_8b.regime == "inference_optimal"
+    assert ok_8b.target_tokens_per_param == 250.0
+
+    # 4. Exceção assinada por chave não confiável -> rejeitada em fail-closed
+    bad_exc = sign_isoflop_exception(
+        exception_id="exc-chinchilla-bad",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        justification="Estudo de ablação Chinchilla controlado.",
+        approved_by="governance-board",
+        issued_at=1_700_000_650,
+        signer_private_key_hex=untrusted_priv,
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            replace(chinchilla_spec, signed_exception=bad_exc),
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+            key_registry=registry,
+        )
+    assert exc_info.value.reason == "invalid_signed_exception_signature"
+
+    # 5. Exceção assinada válida (Ed25519 confiável) -> liberada com trilha auditável
+    valid_exc = sign_isoflop_exception(
+        exception_id="exc-chinchilla-001",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        justification="Estudo de ablação Chinchilla aprovado para comparação de referência.",
+        approved_by="governance-board",
+        issued_at=1_700_000_650,
+        signer_private_key_hex=priv_hex,
+    )
+    ok_exc = validate_isoflop_preregistration(
+        replace(chinchilla_spec, signed_exception=valid_exc),
+        forecast,
+        launch_at=launch_at,
+        manifest=manifest,
+        key_registry=registry,
+    )
+    assert ok_exc.approved is True
+    assert ok_exc.regime == "chinchilla_signed_exception"
+    assert ok_exc.signed_exception_id == "exc-chinchilla-001"
+
+
+def test_isoflop_gate_requires_active_vs_total_params_and_flop_budget_for_30b_70b_plus() -> None:
+    manifest = _make_manifest(experiment_id="exp-f4-isoflop-70b")
+    exp_hash = manifest.experiment_hash()
+    points = _make_isoflop_points(exp_hash)
+    forecast = _make_isoflop_forecast(
+        manifest, forecast_id="fc-isoflop-70b-001", predicted_loss=2.05
+    )
+    frozen_at = 1_700_000_700
+    launch_at = 1_700_001_000
+
+    # Sem declaração explícita de parâmetros ativos -> bloqueado
+    missing_active = IsoFlopLadderSpec(
+        ladder_id="ladder-70b-no-active",
+        experiment_hash=exp_hash,
+        forecast_id=forecast.forecast_id,
+        target_total_params=70_000_000_000,
+        target_active_params=None,
+        target_tokens=3_000_000_000_000,
+        target_flop_budget=1.44e23,
+        points=points,
+        forecast_frozen_at=frozen_at,
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            missing_active,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "missing_frontier_active_params"
+
+    # Sem orçamento FLOP pré-registrado -> bloqueado
+    missing_flop = replace(
+        missing_active,
+        target_active_params=8_000_000_000,
+        target_flop_budget=None,
+    )
+    with pytest.raises(IsoFlopPreregistrationError) as exc_info:
+        validate_isoflop_preregistration(
+            missing_flop,
+            forecast,
+            launch_at=launch_at,
+            manifest=manifest,
+        )
+    assert exc_info.value.reason == "missing_frontier_flop_budget"
+
+    # Com parâmetros ativos vs. totais e orçamento FLOP pré-registrado -> liberado
+    valid_70b = replace(missing_active, target_active_params=8_000_000_000)
+    result = validate_isoflop_preregistration(
+        valid_70b,
+        forecast,
+        launch_at=launch_at,
+        manifest=manifest,
+    )
+    assert result.approved is True
+    assert result.regime == "frontier_moe_preregistered"
+    assert result.target_total_params == 70_000_000_000
+    assert result.target_active_params == 8_000_000_000
+    assert result.target_flop_budget == 1.44e23
