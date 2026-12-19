@@ -426,21 +426,97 @@ class FrontierStabilityCertificate:
 
     def to_canonical_payload(self) -> dict[str, Any]:
         """Retorna payload canônico determinístico sem o campo `certificate_digest`."""
-        raise NotImplementedError(
-            "FrontierStabilityCertificate.to_canonical_payload ainda não implementado."
-        )
+        backtest_dict: dict[str, Any] | None = None
+        if self.backtest_summary is not None:
+            backtest_dict = {
+                "band_calibration_error": round(
+                    float(self.backtest_summary.band_calibration_error), 6
+                ),
+                "evaluated_steps": int(self.backtest_summary.evaluated_steps),
+                "interval_coverage": round(float(self.backtest_summary.interval_coverage), 6),
+                "mae": round(float(self.backtest_summary.mae), 6),
+                "rmse": round(float(self.backtest_summary.rmse), 6),
+                "steps": [
+                    {
+                        "absolute_error": round(float(step.absolute_error), 6),
+                        "actual_value": round(float(step.actual_value), 6),
+                        "causal_window_verified": bool(step.causal_window_verified),
+                        "covered": bool(step.covered),
+                        "lower_bound": round(float(step.lower_bound), 6),
+                        "predicted_value": round(float(step.predicted_value), 6),
+                        "step_index": int(step.step_index),
+                        "target_measured_at": int(step.target_measured_at),
+                        "train_sample_size": int(step.train_sample_size),
+                        "train_window_end_at": int(step.train_window_end_at),
+                        "upper_bound": round(float(step.upper_bound), 6),
+                    }
+                    for step in self.backtest_summary.steps
+                ],
+                "strictly_causal": bool(self.backtest_summary.strictly_causal),
+                "temporal_leakage_detected": bool(self.backtest_summary.temporal_leakage_detected),
+            }
+
+        return {
+            "artifact_digests": list(self.artifact_digests),
+            "backtest_summary": backtest_dict,
+            "blocking_reasons": list(self.blocking_reasons),
+            "can_grant_authority": bool(self.can_grant_authority),
+            "certificate_id": self.certificate_id,
+            "current_index": {
+                "confidence_level": round(float(self.current_index.confidence_level), 6),
+                "dispersion": round(float(self.current_index.dispersion), 6),
+                "effective_sample_size": int(self.current_index.effective_sample_size),
+                "estimate": round(float(self.current_index.estimate), 6),
+                "lower_bound": round(float(self.current_index.lower_bound), 6),
+                "provenance_digests": list(self.current_index.provenance_digests),
+                "std_error": round(float(self.current_index.std_error), 6),
+                "upper_bound": round(float(self.current_index.upper_bound), 6),
+                "window_end_at": int(self.current_index.window_end_at),
+                "window_start_at": int(self.current_index.window_start_at),
+            },
+            "custody_digests": list(self.custody_digests),
+            "dependency_root_digests": list(self.dependency_root_digests),
+            "experiment_ids": list(self.experiment_ids),
+            "global_agi_status": self.global_agi_status.value,
+            "global_agi_validated": bool(self.global_agi_validated),
+            "issued_at": int(self.issued_at),
+            "max_observed_ece": round(float(self.max_observed_ece), 6),
+            "measurement_digests": list(self.measurement_digests),
+            "observation_count": int(self.observation_count),
+            "observation_ids": list(self.observation_ids),
+            "observatory_version": self.observatory_version,
+            "operational_authority_granted": bool(self.operational_authority_granted),
+            "recalibration_required": bool(self.recalibration_required),
+            "regime_report": {
+                "affected_observation_ids": list(self.regime_report.affected_observation_ids),
+                "mean_shift_magnitude": round(float(self.regime_report.mean_shift_magnitude), 6),
+                "recalibration_required": bool(self.regime_report.recalibration_required),
+                "regime_shift_detected": bool(self.regime_report.regime_shift_detected),
+                "shift_index": self.regime_report.shift_index,
+                "shift_measured_at": self.regime_report.shift_measured_at,
+                "status": self.regime_report.status.value,
+                "triggers": list(self.regime_report.triggers),
+                "variance_ratio": round(float(self.regime_report.variance_ratio), 6),
+            },
+            "regime_status": self.regime_status.value,
+            "release_id": self.release_id,
+            "schema_version": self.schema_version,
+            "slope_per_step": round(float(self.slope_per_step), 6),
+            "slope_uncertainty": round(float(self.slope_uncertainty), 6),
+            "stable_for_release": bool(self.stable_for_release),
+            "window_end_at": int(self.window_end_at),
+            "window_start_at": int(self.window_start_at),
+        }
 
     def compute_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do certificado de estabilidade."""
-        raise NotImplementedError(
-            "FrontierStabilityCertificate.compute_digest ainda não implementado."
-        )
+        return hashlib.sha256(canonical_json_bytes(self.to_canonical_payload())).hexdigest()
 
     def to_canonical_dict(self) -> dict[str, Any]:
         """Retorna representação canônica completa incluindo `certificate_digest`."""
-        raise NotImplementedError(
-            "FrontierStabilityCertificate.to_canonical_dict ainda não implementado."
-        )
+        payload = self.to_canonical_payload()
+        payload["certificate_digest"] = self.certificate_digest
+        return payload
 
 
 def _clamp_unit(value: float) -> float:
@@ -1397,7 +1473,140 @@ def export_frontier_stability_certificate(
     require_stable: bool = False,
 ) -> FrontierStabilityCertificate:
     """Emite de forma determinística o `FrontierStabilityCertificate` completo com digest SHA-256."""
-    raise NotImplementedError("export_frontier_stability_certificate ainda não implementado.")
+    clean_cert_id = _require_non_empty_str(certificate_id, "certificate_id")
+    clean_release_id = _require_non_empty_str(release_id, "release_id")
+    if isinstance(issued_at, bool) or not isinstance(issued_at, int) or issued_at < 0:
+        raise AvcObservatoryError(
+            f"issued_at deve ser inteiro >= 0: {issued_at!r}.",
+            reason="invalid_issued_at",
+            invariant="F0-I03",
+        )
+    if (
+        isinstance(min_observations_for_stability, bool)
+        or not isinstance(min_observations_for_stability, int)
+        or min_observations_for_stability < 2
+    ):
+        raise AvcObservatoryError(
+            "min_observations_for_stability deve ser inteiro >= 2.",
+            reason="invalid_min_observations_for_stability",
+            invariant="F0-I10",
+        )
+    _z_multiplier(confidence_level)
+
+    series = tuple(observations)
+    if not series:
+        raise IneligibleObservationError(
+            "Nenhuma observação elegível disponível para emitir FrontierStabilityCertificate.",
+            reason="no_eligible_observations",
+            invariant="F0-I05",
+        )
+    _assert_strict_causal_order(series)
+
+    window_start_at = series[0].measured_at
+    window_end_at = series[-1].measured_at
+    if issued_at < window_end_at:
+        raise TemporalLeakageError(
+            "Timestamp de emissão do certificado anterior à última observação causal "
+            f"(issued_at={issued_at} < window_end_at={window_end_at}).",
+            reason="certificate_issued_before_latest_observation",
+            invariant="F0-I10",
+        )
+
+    values = [obs.proxies.composite_index for obs in series]
+    regime = detect_regime_shift(series)
+    intercept, slope, resid_std, slope_se = _fit_linear_trend(values)
+    latest_est = intercept + slope * float(len(values) - 1)
+    dispersion = _sample_std(values)
+    std_error = max(resid_std / math.sqrt(float(len(values))), _MIN_UNCERTAINTY_HALF_WIDTH)
+    extra_width = regime.mean_shift_magnitude if regime.regime_shift_detected else 0.0
+    band = _build_uncertainty_band(
+        estimate=latest_est,
+        std_error=std_error,
+        dispersion=dispersion,
+        confidence_level=confidence_level,
+        observations=series,
+        extra_half_width=extra_width,
+    )
+
+    backtest: RetrospectiveBacktestReport | None = None
+    if len(series) >= 3:
+        backtest = run_causal_backtest(
+            series,
+            min_train_size=2,
+            confidence_level=confidence_level,
+        )
+
+    reasons: list[str] = []
+    if len(series) < min_observations_for_stability:
+        reasons.extend(["insufficient_eligible_observations", "recalibration_required"])
+    if regime.regime_shift_detected:
+        reasons.extend(["regime_shift_detected", "recalibration_required", *regime.triggers])
+    elif regime.status is not RegimeStatus.STABLE:
+        if regime.status is RegimeStatus.INSUFFICIENT_DATA:
+            reasons.append("insufficient_eligible_observations")
+        else:
+            reasons.append(f"unstable_regime:{regime.status.value}")
+
+    if backtest is None:
+        reasons.append("missing_causal_backtest")
+    elif not backtest.strictly_causal or backtest.temporal_leakage_detected:
+        reasons.append("non_causal_backtest")
+
+    blocking_reasons = tuple(dict.fromkeys(reasons))
+    recalibration_required = bool(
+        regime.recalibration_required or len(series) < min_observations_for_stability
+    )
+    stable_for_release = (
+        not blocking_reasons
+        and regime.status is RegimeStatus.STABLE
+        and not regime.regime_shift_detected
+        and not recalibration_required
+        and backtest is not None
+        and backtest.strictly_causal
+        and not backtest.temporal_leakage_detected
+    )
+
+    if require_stable and not stable_for_release:
+        raise AvcObservatoryError(
+            f"Certificado de estabilidade da fronteira bloqueado para release '{clean_release_id}': "
+            f"{', '.join(blocking_reasons)}.",
+            reason="frontier_stability_certificate_not_stable",
+            invariant="F0-I05",
+        )
+
+    experiment_ids = tuple(dict.fromkeys(obs.experiment_id for obs in series))
+    unsigned = FrontierStabilityCertificate(
+        certificate_id=clean_cert_id,
+        release_id=clean_release_id,
+        schema_version=FRONTIER_STABILITY_CERTIFICATE_VERSION,
+        observatory_version=AVC_OBSERVATORY_VERSION,
+        issued_at=issued_at,
+        experiment_ids=experiment_ids,
+        observation_ids=tuple(obs.observation_id for obs in series),
+        observation_count=len(series),
+        window_start_at=window_start_at,
+        window_end_at=window_end_at,
+        regime_status=regime.status,
+        stable_for_release=stable_for_release,
+        recalibration_required=recalibration_required,
+        current_index=band,
+        slope_per_step=round(slope, 6),
+        slope_uncertainty=round(slope_se, 6),
+        regime_report=regime,
+        backtest_summary=backtest,
+        max_observed_ece=round(max(obs.ece for obs in series), 6),
+        artifact_digests=tuple(obs.artifact_digest for obs in series),
+        dependency_root_digests=tuple(obs.dependency_root_digest for obs in series),
+        measurement_digests=tuple(obs.measurement_digest for obs in series),
+        custody_digests=tuple(obs.custody_digest for obs in series),
+        blocking_reasons=blocking_reasons,
+        certificate_digest="",
+        can_grant_authority=False,
+        operational_authority_granted=False,
+        global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+        global_agi_validated=False,
+    )
+    return replace(unsigned, certificate_digest=unsigned.compute_digest())
 
 
 def verify_frontier_stability_certificate(
@@ -1406,7 +1615,113 @@ def verify_frontier_stability_certificate(
     require_stable: bool = False,
 ) -> FrontierStabilityCertificate:
     """Verifica em modo fail-closed o digest SHA-256 e os invariantes do `FrontierStabilityCertificate`."""
-    raise NotImplementedError("verify_frontier_stability_certificate ainda não implementado.")
+    if not isinstance(certificate, FrontierStabilityCertificate):
+        raise AvcObservatoryError(
+            "Artefato deve ser instância válida de FrontierStabilityCertificate.",
+            reason="invalid_frontier_stability_certificate",
+            invariant="F0-I03",
+        )
+    if certificate.schema_version != FRONTIER_STABILITY_CERTIFICATE_VERSION:
+        raise AvcObservatoryError(
+            f"schema_version incompatível no certificado: {certificate.schema_version!r}.",
+            reason="unsupported_certificate_schema_version",
+            invariant="F0-I03",
+        )
+    if certificate.observatory_version != AVC_OBSERVATORY_VERSION:
+        raise AvcObservatoryError(
+            f"observatory_version incompatível no certificado: {certificate.observatory_version!r}.",
+            reason="unsupported_observatory_version",
+            invariant="F0-I03",
+        )
+    _require_non_empty_str(certificate.certificate_id, "certificate_id")
+    _require_non_empty_str(certificate.release_id, "release_id")
+
+    if (
+        isinstance(certificate.observation_count, bool)
+        or not isinstance(certificate.observation_count, int)
+        or certificate.observation_count <= 0
+        or certificate.observation_count != len(certificate.observation_ids)
+    ):
+        raise AvcObservatoryError(
+            "Contagem de observações inconsistente no FrontierStabilityCertificate.",
+            reason="invalid_certificate_observation_count",
+            invariant="F0-I03",
+        )
+    if (
+        isinstance(certificate.issued_at, bool)
+        or not isinstance(certificate.issued_at, int)
+        or certificate.issued_at < certificate.window_end_at
+        or certificate.window_end_at < certificate.window_start_at
+        or certificate.window_start_at < 0
+    ):
+        raise TemporalLeakageError(
+            "Janela temporal ou timestamp de emissão inválido no FrontierStabilityCertificate.",
+            reason="invalid_certificate_temporal_window",
+            invariant="F0-I10",
+        )
+    if (
+        certificate.global_agi_validated
+        or certificate.global_agi_status is not ProtocolVerdictStatus.NOT_DEMONSTRATED
+    ):
+        raise AvcObservatoryError(
+            "FrontierStabilityCertificate não pode declarar validação global de AGI (F0-I02).",
+            reason="certificate_cannot_declare_global_agi",
+            invariant="F0-I02",
+        )
+    if certificate.can_grant_authority or certificate.operational_authority_granted:
+        raise AvcObservatoryError(
+            "FrontierStabilityCertificate não pode conceder autoridade operacional (F0-I07).",
+            reason="certificate_cannot_grant_authority",
+            invariant="F0-I07",
+        )
+
+    digest = certificate.certificate_digest
+    if not isinstance(digest, str) or len(digest) != 64 or digest != digest.lower():
+        raise AvcObservatoryError(
+            "certificate_digest deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            reason="invalid_certificate_digest_format",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(digest)
+    except ValueError as exc:
+        raise AvcObservatoryError(
+            "certificate_digest contém caracteres hexadecimais inválidos.",
+            reason="invalid_certificate_digest_format",
+            invariant="F0-I03",
+        ) from exc
+
+    expected_digest = certificate.compute_digest()
+    if digest != expected_digest:
+        raise AvcObservatoryError(
+            "Adulteração detectada: certificate_digest diverge do SHA-256 canônico recalculado.",
+            reason="frontier_stability_certificate_digest_mismatch",
+            invariant="F0-I03",
+        )
+
+    if certificate.stable_for_release and (
+        certificate.regime_status is not RegimeStatus.STABLE
+        or certificate.recalibration_required
+        or bool(certificate.blocking_reasons)
+        or certificate.backtest_summary is None
+        or not certificate.backtest_summary.strictly_causal
+        or certificate.backtest_summary.temporal_leakage_detected
+    ):
+        raise AvcObservatoryError(
+            "Estado stable_for_release=True inconsistente com regime ou backtest do certificado.",
+            reason="inconsistent_certificate_stability_state",
+            invariant="F0-I05",
+        )
+
+    if require_stable and not certificate.stable_for_release:
+        raise AvcObservatoryError(
+            f"Certificado '{certificate.certificate_id}' não está estável para release "
+            f"({', '.join(certificate.blocking_reasons)}).",
+            reason="frontier_stability_certificate_not_stable",
+            invariant="F0-I05",
+        )
+
+    return certificate
 
 
 class AvcViabilityObservatory:
@@ -1760,8 +2075,15 @@ class AvcViabilityObservatory:
         require_stable: bool = False,
     ) -> FrontierStabilityCertificate:
         """Emite `FrontierStabilityCertificate` determinístico com digest SHA-256 para gate de release."""
-        raise NotImplementedError(
-            "AvcViabilityObservatory.export_frontier_stability_certificate ainda não implementado."
+        series = self._resolve_observations(observations)
+        return export_frontier_stability_certificate(
+            series,
+            certificate_id=certificate_id,
+            release_id=release_id,
+            issued_at=issued_at,
+            confidence_level=self._confidence_level,
+            min_observations_for_stability=self._min_observations_for_forecast,
+            require_stable=require_stable,
         )
 
 
