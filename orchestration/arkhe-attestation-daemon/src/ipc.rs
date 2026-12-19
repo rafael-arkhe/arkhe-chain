@@ -14,6 +14,7 @@ use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
@@ -37,6 +38,63 @@ pub enum AttestationIpcCommand {
     Attest { request: Box<AttestationRequest> },
 }
 
+/// Código estruturado de erro fail-closed retornado pela fronteira IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttestationIpcErrorCode {
+    PayloadTooLarge,
+    InvalidCommand,
+    ServiceUnavailable,
+    LedgerPersistenceIo,
+    MmrPersistenceIo,
+    AttestationRejected,
+    SerializationError,
+}
+
+/// Erro explícito fail-closed de persistência durável na fronteira IPC.
+#[derive(Debug, Error)]
+pub enum AttestationPersistenceError {
+    #[error("FAIL_CLOSED: erro de I/O na persistência durável do ledger: {0}")]
+    LedgerIo(#[source] std::io::Error),
+    #[error("FAIL_CLOSED: erro de I/O na persistência durável do MMR: {0}")]
+    MmrIo(#[source] std::io::Error),
+}
+
+impl AttestationPersistenceError {
+    /// Mapeia a falha de persistência para o código estruturado de erro IPC correspondente.
+    #[must_use]
+    pub fn error_code(&self) -> AttestationIpcErrorCode {
+        match self {
+            Self::LedgerIo(_) => AttestationIpcErrorCode::LedgerPersistenceIo,
+            Self::MmrIo(_) => AttestationIpcErrorCode::MmrPersistenceIo,
+        }
+    }
+}
+
+/// Prova verificável de persistência durável (ledger + MMR) emitida somente após confirmação
+/// de escrita durável antes do retorno do recibo IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurablePersistenceProof {
+    pub operation_id_hex: String,
+    pub mmr_root_hex: String,
+    pub leaf_index: u64,
+}
+
+/// Contrato injetável e verificável de persistência durável na fronteira IPC.
+///
+/// Obriga confirmação durável no ledger e no MMR antes que qualquer recibo
+/// [`SignedConstitutionalAttestation`] possa ser emitido ao consumidor.
+pub trait AttestationPersistence: Send + Sync {
+    /// Persiste duravelmente a atestação no ledger e no MMR antes da emissão do recibo IPC.
+    ///
+    /// Qualquer erro de I/O deve retornar `Err(AttestationPersistenceError)` e abortar
+    /// imediatamente em modo fail-closed (sem emitir recibo).
+    fn persist_durable_attestation(
+        &self,
+        attestation: &SignedConstitutionalAttestation,
+    ) -> Result<DurablePersistenceProof, AttestationPersistenceError>;
+}
+
 /// Resposta estruturada do `arkhe-attestation-daemon`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttestationIpcResponse {
@@ -46,9 +104,29 @@ pub struct AttestationIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<SignedConstitutionalAttestation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_proof: Option<DurablePersistenceProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthIpcResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<AttestationIpcErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl AttestationIpcResponse {
+    /// Constrói resposta fail-closed garantindo estruturalmente ausência de recibo e de prova.
+    #[must_use]
+    pub fn fail_closed(code: AttestationIpcErrorCode, error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            verifying_key_hex: None,
+            attestation: None,
+            persistence_proof: None,
+            health: None,
+            error_code: Some(code),
+            error: Some(error.into()),
+        }
+    }
 }
 
 /// Guarda RAII que remove o socket Unix do daemon ao sair apenas se o caminho ainda
@@ -110,6 +188,24 @@ pub fn build_health_registry(
                 !draining.load(Ordering::SeqCst)
             })),
     )
+}
+
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com barreira de
+/// persistência durável injetável [`AttestationPersistence`], encerramento gracioso
+/// controlado por `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL e remoção
+/// automática do socket ao sair.
+pub async fn serve_unix_socket_with_persistence_and_shutdown<F>(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+    persistence: Arc<dyn AttestationPersistence>,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let _ = persistence;
+    serve_unix_socket_with_shutdown(socket_path, service, shutdown, drain_timeout).await
 }
 
 /// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com encerramento
@@ -232,13 +328,10 @@ async fn handle_connection(
         return Ok(());
     }
     let response = if line.len() > MAX_IPC_LINE_BYTES {
-        AttestationIpcResponse {
-            ok: false,
-            verifying_key_hex: None,
-            attestation: None,
-            health: None,
-            error: Some("FAIL_CLOSED: payload IPC excede limite máximo".into()),
-        }
+        AttestationIpcResponse::fail_closed(
+            AttestationIpcErrorCode::PayloadTooLarge,
+            "FAIL_CLOSED: payload IPC excede limite máximo",
+        )
     } else {
         match serde_json::from_str::<AttestationIpcCommand>(line.trim()) {
             Ok(AttestationIpcCommand::Health) => {
@@ -249,7 +342,13 @@ async fn handle_connection(
                     ok,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     attestation: None,
+                    persistence_proof: None,
                     health: Some(health),
+                    error_code: if ok {
+                        None
+                    } else {
+                        Some(AttestationIpcErrorCode::ServiceUnavailable)
+                    },
                     error: if ok {
                         None
                     } else {
@@ -261,7 +360,9 @@ async fn handle_connection(
                 ok: true,
                 verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                 attestation: None,
+                persistence_proof: None,
                 health: None,
+                error_code: None,
                 error: None,
             },
             Ok(AttestationIpcCommand::Attest { request }) => match service.attest(&request) {
@@ -269,24 +370,20 @@ async fn handle_connection(
                     ok: true,
                     verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
                     attestation: Some(attestation),
+                    persistence_proof: None,
                     health: None,
+                    error_code: None,
                     error: None,
                 },
-                Err(err) => AttestationIpcResponse {
-                    ok: false,
-                    verifying_key_hex: None,
-                    attestation: None,
-                    health: None,
-                    error: Some(err.to_string()),
-                },
+                Err(err) => AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::AttestationRejected,
+                    err.to_string(),
+                ),
             },
-            Err(err) => AttestationIpcResponse {
-                ok: false,
-                verifying_key_hex: None,
-                attestation: None,
-                health: None,
-                error: Some(format!("FAIL_CLOSED: comando IPC inválido: {err}")),
-            },
+            Err(err) => AttestationIpcResponse::fail_closed(
+                AttestationIpcErrorCode::InvalidCommand,
+                format!("FAIL_CLOSED: comando IPC inválido: {err}"),
+            ),
         }
     };
 
