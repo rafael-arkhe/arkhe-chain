@@ -286,7 +286,42 @@
       </div>
     </div>
     <div class="card">
-      <h3>📡 {{t "chladni.log.heading"}}</h3>
+      <div class="event-log-header">
+        <h3><span aria-hidden="true">📡</span> {{t "chladni.log.heading"}}</h3>
+        <div class="event-log-controls" role="toolbar" aria-label="{{t "chladni.log.toolbar_aria"}}">
+          <label class="sr-only" for="eventSearch">{{t "chladni.log.search_label"}}</label>
+          <input
+            id="eventSearch"
+            class="event-filter-input"
+            type="search"
+            placeholder="{{t "chladni.log.search_placeholder"}}"
+            aria-label="{{t "chladni.log.search_aria"}}"
+            autocomplete="off"
+          >
+          <label class="sr-only" for="eventTypeFilter">{{t "chladni.log.type_label"}}</label>
+          <select
+            id="eventTypeFilter"
+            class="event-filter-select"
+            aria-label="{{t "chladni.log.type_aria"}}"
+          >
+            <option value="all">{{t "chladni.log.type_all"}}</option>
+            <option value="info">{{t "chladni.log.type_info"}}</option>
+            <option value="success">{{t "chladni.log.type_success"}}</option>
+            <option value="warn">{{t "chladni.log.type_warn"}}</option>
+            <option value="error">{{t "chladni.log.type_error"}}</option>
+          </select>
+          <button
+            id="eventPauseToggle"
+            class="btn event-pause-btn"
+            type="button"
+            aria-pressed="false"
+            aria-label="{{t "chladni.log.pause_aria"}}"
+          >
+            <span id="eventPauseLabel">{{t "chladni.log.pause"}}</span>
+            <span id="eventBufferedBadge" class="event-buffered-badge" aria-live="polite" hidden>0</span>
+          </button>
+        </div>
+      </div>
       <div id="event-log" role="log" aria-live="polite"><i>{{t "chladni.log.connecting_telegraph"}}</i></div>
     </div>
   </div>
