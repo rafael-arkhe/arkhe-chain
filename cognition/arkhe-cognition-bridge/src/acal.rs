@@ -852,6 +852,449 @@ mod tests {
         assert_eq!(hw_decoded, hw);
     }
 
+    fn conservative_two_tailed_p_upper_bound(abs_t: f64, welch_df: f64) -> f64 {
+        if !abs_t.is_finite() || !welch_df.is_finite() || welch_df < 19.0 {
+            return 1.0;
+        }
+        if abs_t >= 6.0 {
+            1e-5
+        } else if abs_t >= 3.8834 {
+            0.001
+        } else if abs_t >= 2.8609 {
+            0.01
+        } else if abs_t >= 2.0930 {
+            0.05 - 1e-6
+        } else {
+            1.0
+        }
+    }
+
+    fn validate_calibration_config_vector(
+        input: &serde_json::Value,
+        min_baseline_seeds: usize,
+    ) -> Result<(), &'static str> {
+        let seed_count = input["seed_count"].as_u64().ok_or("invalid_config")? as usize;
+        let nominal_noise = input["nominal_noise"].as_f64().ok_or("invalid_config")?;
+        let half_width = input["perturbation_half_width"]
+            .as_f64()
+            .ok_or("invalid_config")?;
+        let salience_bps = input["salience_bps"].as_u64().ok_or("invalid_config")?;
+        let criteria = &input["criteria"];
+        let min_seeds = criteria["min_seeds"].as_u64().ok_or("invalid_config")? as usize;
+        let max_p_value = criteria["max_p_value"].as_f64().ok_or("invalid_config")?;
+
+        let required = min_seeds.max(min_baseline_seeds);
+        if seed_count < required {
+            return Err("insufficient_seeds");
+        }
+        if !nominal_noise.is_finite() || nominal_noise <= 0.0 {
+            return Err("invalid_config");
+        }
+        if !half_width.is_finite() || half_width <= 0.0 || half_width >= nominal_noise {
+            return Err("invalid_config");
+        }
+        if salience_bps > 10_000 {
+            return Err("invalid_config");
+        }
+        if !max_p_value.is_finite() || max_p_value <= 0.0 || max_p_value >= 1.0 {
+            return Err("invalid_config");
+        }
+        Ok(())
+    }
+
+    struct AblationEvalResult {
+        welch_t: f64,
+        welch_df: f64,
+        p_value_upper_bound: f64,
+        non_overlapping_margin: f64,
+        derived_threshold: f64,
+        tau_status: AcalTauLabel,
+    }
+
+    fn evaluate_ablation_vector(
+        input: &serde_json::Value,
+        min_baseline_seeds: usize,
+    ) -> Result<AblationEvalResult, &'static str> {
+        let coupled: Vec<f64> = input["coupled_samples"]
+            .as_array()
+            .ok_or("invalid_config")?
+            .iter()
+            .map(|v| v.as_f64().ok_or("invalid_config"))
+            .collect::<Result<_, _>>()?;
+        let lesioned: Vec<f64> = input["lesioned_samples"]
+            .as_array()
+            .ok_or("invalid_config")?
+            .iter()
+            .map(|v| v.as_f64().ok_or("invalid_config"))
+            .collect::<Result<_, _>>()?;
+        if coupled.len() != lesioned.len() {
+            return Err("invalid_config");
+        }
+        let criteria = &input["criteria"];
+        let min_seeds = criteria["min_seeds"].as_u64().ok_or("invalid_config")? as usize;
+        let max_p_value = criteria["max_p_value"].as_f64().ok_or("invalid_config")?;
+        let require_margin = criteria["require_non_overlapping_margin"]
+            .as_bool()
+            .unwrap_or(true);
+        let direction = input["direction"].as_str().unwrap_or("lesioned_gt_coupled");
+        let provenance = input["provenance"]
+            .as_str()
+            .unwrap_or("in_memory_simulation");
+
+        let required = min_seeds.max(min_baseline_seeds);
+        if coupled.len() < required {
+            return Err("insufficient_seeds");
+        }
+        if !max_p_value.is_finite() || max_p_value <= 0.0 || max_p_value >= 1.0 {
+            return Err("invalid_config");
+        }
+
+        let stats = |xs: &[f64]| -> Result<(f64, f64, f64, f64), &'static str> {
+            let n = xs.len() as f64;
+            let mut sum = 0.0;
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            for &v in xs {
+                if !v.is_finite() || v < 0.0 {
+                    return Err("invalid_config");
+                }
+                sum += v;
+                if v < min {
+                    min = v;
+                }
+                if v > max {
+                    max = v;
+                }
+            }
+            let mean = sum / n;
+            let var = xs
+                .iter()
+                .map(|&v| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (n - 1.0);
+            Ok((mean, var, min, max))
+        };
+
+        let (m_c, v_c, min_c, max_c) = stats(&coupled)?;
+        let (m_l, v_l, min_l, max_l) = stats(&lesioned)?;
+        let n_c = coupled.len() as f64;
+        let n_l = lesioned.len() as f64;
+
+        let diff = match direction {
+            "lesioned_gt_coupled" => m_l - m_c,
+            "coupled_gt_lesioned" => m_c - m_l,
+            _ => return Err("invalid_config"),
+        };
+        if !diff.is_finite() || diff <= 0.0 {
+            return Err("no_amplification_or_noop");
+        }
+
+        let var_c_over_n = v_c / n_c;
+        let var_l_over_n = v_l / n_l;
+        let se_diff = (var_c_over_n + var_l_over_n).sqrt();
+        if !se_diff.is_finite() || se_diff <= 0.0 {
+            return Err("no_amplification_or_noop");
+        }
+
+        let welch_t = diff / se_diff;
+        let df_num = (var_c_over_n + var_l_over_n).powi(2);
+        let df_den = (var_c_over_n.powi(2) / (n_c - 1.0)) + (var_l_over_n.powi(2) / (n_l - 1.0));
+        let welch_df = if df_den > 0.0 {
+            df_num / df_den
+        } else {
+            (n_c - 1.0).min(n_l - 1.0)
+        };
+        let p_value_upper_bound = conservative_two_tailed_p_upper_bound(welch_t, welch_df);
+        if !p_value_upper_bound.is_finite() || p_value_upper_bound >= max_p_value {
+            return Err("insufficient_statistical_separation");
+        }
+
+        let derived_threshold = (m_c + m_l) * 0.5;
+        let (non_overlapping_margin, margin_ok) = match direction {
+            "lesioned_gt_coupled" => {
+                let margin = min_l - max_c;
+                (
+                    margin,
+                    margin > 0.0 && max_c < derived_threshold && derived_threshold < min_l,
+                )
+            }
+            "coupled_gt_lesioned" => {
+                let margin = min_c - max_l;
+                (
+                    margin,
+                    margin > 0.0 && max_l < derived_threshold && derived_threshold < min_c,
+                )
+            }
+            _ => return Err("invalid_config"),
+        };
+        if require_margin && !margin_ok {
+            return Err("non_overlapping_margin_violated");
+        }
+
+        let tau_status = if provenance == "hardware_attested" {
+            AcalTauLabel::Confirmado
+        } else {
+            AcalTauLabel::Derivado
+        };
+
+        Ok(AblationEvalResult {
+            welch_t,
+            welch_df,
+            p_value_upper_bound,
+            non_overlapping_margin,
+            derived_threshold,
+            tau_status,
+        })
+    }
+
+    #[test]
+    fn acal_golden_vectors_conformance() {
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance/acal_conformance_vectors.v1.json");
+        let raw = std::fs::read_to_string(&manifest_path).expect(
+            "manifesto canônico cognition/conformance/acal_conformance_vectors.v1.json deve existir",
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_str(&raw).expect("JSON válido em acal_conformance_vectors.v1.json");
+
+        assert_eq!(manifest["schema_version"].as_u64(), Some(1));
+        assert_eq!(manifest["domain"].as_str(), Some("acal_conformance"));
+        assert_eq!(
+            manifest["constants"]["acal_ipc_schema_version"].as_str(),
+            Some(ACAL_IPC_SCHEMA_VERSION)
+        );
+        let min_baseline_seeds = manifest["constants"]["min_baseline_seeds"]
+            .as_u64()
+            .expect("min_baseline_seeds") as usize;
+        assert_eq!(min_baseline_seeds, 20);
+        assert_eq!(
+            manifest["constants"]["canonical_baseline_seeds"].as_u64(),
+            Some(32)
+        );
+        assert!(
+            (manifest["constants"]["noise_threshold"]
+                .as_f64()
+                .expect("noise_threshold")
+                - 0.177_479_194_022)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (manifest["constants"]["max_p_value"]
+                .as_f64()
+                .expect("max_p_value")
+                - 0.05)
+                .abs()
+                < 1e-12
+        );
+
+        let (mldsa_pk, mldsa_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+
+        let vectors = manifest["vectors"]
+            .as_array()
+            .expect("array 'vectors' obrigatório");
+        let mut tau_count = 0usize;
+        let mut prov_count = 0usize;
+        let mut cal_count = 0usize;
+        let mut abl_count = 0usize;
+
+        for vec in vectors {
+            let id = vec["id"].as_str().expect("id do vetor");
+            let kind = vec["kind"].as_str().expect("kind do vetor");
+            let input = &vec["input"];
+            let expected = &vec["expected_output"];
+
+            match kind {
+                "tau_label" => {
+                    tau_count += 1;
+                    let raw_label = input["raw_label"].as_str().expect("raw_label");
+                    let serialized = serde_json::to_string(raw_label).expect("serializar string");
+                    let parsed = serde_json::from_str::<AcalTauLabel>(&serialized);
+                    if expected["valid"].as_bool() == Some(true) {
+                        let label = parsed.unwrap_or_else(|e| {
+                            panic!("{id}: rótulo τ válido '{raw_label}' rejeitado: {e}")
+                        });
+                        let expected_canonical = expected["canonical_label"]
+                            .as_str()
+                            .expect("canonical_label");
+                        assert_eq!(label.as_str(), expected_canonical, "{id}: roundtrip τ");
+                        let actual_hex: String = label
+                            .as_str()
+                            .as_bytes()
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect();
+                        assert_eq!(
+                            actual_hex,
+                            expected["utf8_hex"].as_str().expect("utf8_hex"),
+                            "{id}: bytes UTF-8 NFC divergentes"
+                        );
+                    } else {
+                        assert!(
+                            parsed.is_err(),
+                            "{id}: rótulo τ inválido '{raw_label}' deveria falhar fechado"
+                        );
+                    }
+                }
+                "provenance_tau_matrix" => {
+                    prov_count += 1;
+                    let schema_version = input["schema_version"].as_str().expect("schema_version");
+                    let tau_str = input["tau_status"].as_str().expect("tau_status");
+                    let tau_label: AcalTauLabel = serde_json::from_str(
+                        &serde_json::to_string(tau_str).expect("serializar tau_status"),
+                    )
+                    .expect("tau_status canônico na matriz");
+                    let provenance = match input["provenance"].as_str().expect("provenance") {
+                        "in_memory_simulation" => AcalProvenance::InMemorySimulation,
+                        "hardware_attested" => AcalProvenance::HardwareAttested {
+                            attestation_digest: input["attestation_digest"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                        },
+                        other => panic!("{id}: proveniência desconhecida '{other}'"),
+                    };
+
+                    let mut payload =
+                        sample_telemetry(schema_version, provenance.clone(), tau_label);
+                    let expected_valid = expected["valid"].as_bool().expect("expected.valid");
+
+                    if expected_valid {
+                        provenance
+                            .validate_tau(tau_label)
+                            .unwrap_or_else(|e| panic!("{id}: validate_tau deveria aceitar: {e}"));
+                        if tau_label == AcalTauLabel::Confirmado {
+                            assert!(
+                                matches!(
+                                    payload.validate(),
+                                    Err(AcalSchemaError::InvalidAttestationSignature(_))
+                                ),
+                                "{id}: CONFIRMADO sem assinatura ML-DSA-65 deve falhar fechado"
+                            );
+                            payload
+                                .sign_mldsa65("hw-tee-signer-1", prov_count as u64, &mldsa_sk)
+                                .expect("assinatura ML-DSA-65 deve suceder");
+                            payload
+                                .verify_mldsa65(&mldsa_pk.to_bytes(), ContextPolicy::Strict)
+                                .unwrap_or_else(|e| {
+                                    panic!("{id}: verificação ML-DSA-65 deveria aceitar: {e}")
+                                });
+                        }
+                        payload.validate().unwrap_or_else(|e| {
+                            panic!("{id}: AcalTelemetryIpc::validate deveria aceitar: {e}")
+                        });
+                    } else {
+                        let err = payload
+                            .validate()
+                            .expect_err(&format!("{id}: caso negativo deveria falhar fechado"));
+                        match expected["error_code"].as_str().expect("error_code") {
+                            "invalid_provenance_tau" => {
+                                assert!(
+                                    matches!(err, AcalSchemaError::InvalidProvenanceTau { .. }),
+                                    "{id}: erro inesperado {err:?}"
+                                );
+                                assert!(
+                                    provenance.validate_tau(tau_label).is_err(),
+                                    "{id}: validate_tau também deve falhar fechado"
+                                );
+                            }
+                            "invalid_schema_version" => {
+                                assert!(
+                                    matches!(err, AcalSchemaError::InvalidSchemaVersion { .. }),
+                                    "{id}: erro inesperado {err:?}"
+                                );
+                            }
+                            other => panic!("{id}: error_code desconhecido '{other}'"),
+                        }
+                    }
+                }
+                "baseline_calibration_config" => {
+                    cal_count += 1;
+                    let res = validate_calibration_config_vector(input, min_baseline_seeds);
+                    if expected["valid"].as_bool() == Some(true) {
+                        res.unwrap_or_else(|e| panic!("{id}: config válida rejeitada: {e}"));
+                    } else {
+                        let err_code = res
+                            .expect_err(&format!("{id}: config inválida deveria falhar fechado"));
+                        assert_eq!(
+                            err_code,
+                            expected["error_code"].as_str().expect("error_code"),
+                            "{id}: código de erro de calibração divergente"
+                        );
+                    }
+                }
+                "ablation_verdict" => {
+                    abl_count += 1;
+                    let res = evaluate_ablation_vector(input, min_baseline_seeds);
+                    let expected_verdict = expected["verdict"].as_str().expect("verdict");
+                    if expected_verdict == "accepted" {
+                        let eval =
+                            res.unwrap_or_else(|e| panic!("{id}: ablação válida rejeitada: {e}"));
+                        assert_eq!(
+                            eval.tau_status.as_str(),
+                            expected["tau_status"].as_str().expect("tau_status"),
+                            "{id}: tau_status divergente"
+                        );
+                        assert!(
+                            (eval.welch_t - expected["welch_t_statistic"].as_f64().unwrap()).abs()
+                                < 1e-9,
+                            "{id}: welch_t divergente"
+                        );
+                        assert!(
+                            (eval.welch_df - expected["welch_df"].as_f64().unwrap()).abs() < 1e-9,
+                            "{id}: welch_df divergente"
+                        );
+                        assert!(
+                            (eval.p_value_upper_bound
+                                - expected["p_value_upper_bound"].as_f64().unwrap())
+                            .abs()
+                                < 1e-12,
+                            "{id}: p_value_upper_bound divergente"
+                        );
+                        assert!(
+                            (eval.non_overlapping_margin
+                                - expected["non_overlapping_margin"].as_f64().unwrap())
+                            .abs()
+                                < 1e-9,
+                            "{id}: non_overlapping_margin divergente"
+                        );
+                        assert!(
+                            (eval.derived_threshold
+                                - expected["derived_threshold"].as_f64().unwrap())
+                            .abs()
+                                < 1e-9,
+                            "{id}: derived_threshold divergente"
+                        );
+                    } else {
+                        let err_code = res.err().unwrap_or_else(|| {
+                            panic!("{id}: ablação inválida deveria ser rejeitada fail-closed")
+                        });
+                        assert_eq!(
+                            err_code,
+                            expected["error_code"].as_str().expect("error_code"),
+                            "{id}: error_code de ablação divergente"
+                        );
+                    }
+                }
+                other => panic!("{id}: categoria ACAL desconhecida '{other}'"),
+            }
+        }
+
+        assert!(tau_count >= 10, "cobertura mínima de rótulos τ violada");
+        assert!(
+            prov_count >= 11,
+            "cobertura mínima da matriz de proveniência violada"
+        );
+        assert!(cal_count >= 7, "cobertura mínima de calibração violada");
+        assert!(
+            abl_count >= 6,
+            "cobertura mínima de vereditos de ablação violada"
+        );
+    }
+
     #[test]
     fn runtime_http_observed_separates_from_in_memory_and_rejects_unattested_confirmado() {
         assert_ne!(
