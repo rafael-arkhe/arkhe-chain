@@ -1,4 +1,4 @@
-import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError} from './protocol.js';
+import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError,GoalShiftTimelineMarker,extractGoalShiftMarker} from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
@@ -57,6 +57,7 @@ const state = {
   dsaHistory: [],
   confHistory: [],
   latencyHistory: [],
+  goalShiftMarkers: [],
   evidence: {
     count: null,
     verified: null,
@@ -98,8 +99,9 @@ function toast(message, kind = 'info', duration = 3500) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// SPARKLINE RENDERING
+// EPISODE TIMELINE & GOAL-SHIFT MARKERS
 // ═══════════════════════════════════════════════════════════════
+const SVG_NS = 'http://www.w3.org/2000/svg';
 const SPARKLINE_META = {
   phiSparkline: { titleKey: 'chladni.a11y.sparkline_phi_title', fallbackTitle: 'Tendência de Φ_interop', decimals: 4, unit: '' },
   dsaSparkline: { titleKey: 'chladni.a11y.sparkline_dsa_title', fallbackTitle: 'Tendência de r_DSA', decimals: 4, unit: '' },
@@ -107,49 +109,221 @@ const SPARKLINE_META = {
   latencySparkline: { titleKey: 'chladni.a11y.sparkline_latency_title', fallbackTitle: 'Tendência de latência em milissegundos', decimals: 0, unit: 'ms' },
 };
 
-function renderSparkline(svgEl, values, options = {}) {
+function formatSingleGoalShift(marker) {
+  const latency = Math.round(marker.adaptationLatencyMs);
+  const status = marker.stabilized
+    ? `estabilizado em ${latency} ms`
+    : `em adaptação (${latency} ms)`;
+  return `Realinhamento de objetivo ${marker.previousGoalId} → ${marker.nextGoalId}: ${status}`;
+}
+
+export function formatGoalShiftSummary(markers = state.goalShiftMarkers) {
+  if (!Array.isArray(markers) || markers.length === 0) return '';
+  const valid = markers.map((m) => GoalShiftTimelineMarker.parse(m)).filter(Boolean);
+  if (valid.length === 0) return '';
+  const latest = valid[valid.length - 1];
+  const latestText = formatSingleGoalShift(latest);
+  if (valid.length === 1) return latestText;
+  return `${valid.length} realinhamentos de objetivo · Último: ${latestText}`;
+}
+
+function normalizeTimelineSamples(samples) {
+  if (!Array.isArray(samples)) return [];
+  return samples
+    .map((entry, index) => {
+      if (typeof entry === 'number' && Number.isFinite(entry)) {
+        return { value: entry, timestampMs: index };
+      }
+      if (entry && typeof entry === 'object' && typeof entry.value === 'number' && Number.isFinite(entry.value)) {
+        const ts = Number.isSafeInteger(entry.timestampMs) && entry.timestampMs >= 0 ? entry.timestampMs : index;
+        return { value: entry.value, timestampMs: ts };
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
+function computeMarkerX(marker, normalizedSamples, markerIndex, totalMarkers, w, pad) {
+  const usable = w - pad * 2;
+  if (normalizedSamples.length >= 2) {
+    const tMin = normalizedSamples[0].timestampMs;
+    const tMax = normalizedSamples[normalizedSamples.length - 1].timestampMs;
+    if (tMax > tMin) {
+      const clamped = Math.max(0, Math.min(1, (marker.timestampMs - tMin) / (tMax - tMin)));
+      return pad + clamped * usable;
+    }
+  }
+  if (totalMarkers <= 1) return w - pad;
+  return pad + (markerIndex / (totalMarkers - 1)) * usable;
+}
+
+function createSvgNode(doc, tag) {
+  if (typeof doc?.createElementNS === 'function') return doc.createElementNS(SVG_NS, tag);
+  if (typeof doc?.createElement === 'function') return doc.createElement(tag);
+  return null;
+}
+
+function syncGoalShiftSummaryElement(svgEl, summaryText, doc) {
+  const parent = svgEl?.parentElement;
+  if (!parent || !doc || typeof doc.createElement !== 'function') return;
+  let readout = typeof parent.querySelector === 'function' ? parent.querySelector('.goal-shift-summary') : null;
+  if (!summaryText) {
+    if (readout) {
+      readout.textContent = '';
+      readout.hidden = true;
+    }
+    return;
+  }
+  if (!readout) {
+    readout = doc.createElement('div');
+    readout.className = 'goal-shift-summary';
+    readout.setAttribute('role', 'status');
+    readout.setAttribute('aria-live', 'polite');
+    parent.appendChild(readout);
+  }
+  readout.hidden = false;
+  readout.textContent = summaryText;
+}
+
+export function renderEpisodeTimeline(svgEl, samples, options = {}) {
   if (!svgEl) return;
+  const doc = options.doc || svgEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const normalized = normalizeTimelineSamples(samples);
+  const values = normalized.map((s) => s.value);
+  const rawMarkers = options.markers !== undefined ? options.markers : state.goalShiftMarkers;
+  const markers = Array.isArray(rawMarkers)
+    ? rawMarkers.map((m) => GoalShiftTimelineMarker.parse(m)).filter(Boolean)
+    : [];
+
   const meta = SPARKLINE_META[svgEl.id] || { titleKey: '', fallbackTitle: svgEl.id || 'Tendência', decimals: 3, unit: '' };
   const title = (meta.titleKey && Object.prototype.hasOwnProperty.call(i18nMessages, meta.titleKey))
     ? t(meta.titleKey)
     : meta.fallbackTitle;
-  const summary = formatSparklineSummary(title, values, { decimals: meta.decimals, unit: meta.unit }, Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.sparkline_summary') ? t : null);
-  svgEl.setAttribute('aria-label', summary);
-  const titleEl = svgEl.querySelector('title');
-  if (titleEl) titleEl.textContent = summary;
+  const baseSummary = formatSparklineSummary(
+    title,
+    values,
+    { decimals: meta.decimals, unit: meta.unit },
+    Object.prototype.hasOwnProperty.call(i18nMessages, 'chladni.a11y.sparkline_summary') ? t : null,
+  );
+  const goalShiftSummary = formatGoalShiftSummary(markers);
+  const fullSummary = goalShiftSummary ? `${baseSummary}. ${goalShiftSummary}` : baseSummary;
 
-  if (!Array.isArray(values) || values.length < 2) return;
+  svgEl.setAttribute('aria-label', fullSummary);
+  const titleEl = typeof svgEl.querySelector === 'function' ? svgEl.querySelector('title') : null;
+  if (titleEl) titleEl.textContent = fullSummary;
+  syncGoalShiftSummaryElement(svgEl, goalShiftSummary, doc);
+
   const w = 100, h = 32, pad = 2;
-  const min = options.min !== undefined ? options.min : Math.min(...values);
-  const max = options.max !== undefined ? options.max : Math.max(...values);
-  const range = max - min || 1;
-  const step = (w - pad * 2) / (values.length - 1);
-  const points = values.map((v, i) => {
-    const x = pad + i * step;
-    const y = pad + (h - pad * 2) * (1 - (v - min) / range);
-    return [x, y];
-  });
-  const pathD = points.map((p, i) => (i === 0 ? 'M' : 'L') + p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(' ');
-  const areaD = pathD + ` L${w - pad},${h - pad} L${pad},${h - pad} Z`;
-  const paths = svgEl.querySelectorAll('path');
-  if (paths[0]) paths[0].setAttribute('d', areaD);
-  if (paths[1]) paths[1].setAttribute('d', pathD);
-  // Color class based on trend
-  const last = values[values.length - 1];
-  const first = values[0];
-  svgEl.classList.remove('warning', 'danger');
-  if (options.invertColor) {
-    if (last > first * 1.5) svgEl.classList.add('danger');
-    else if (last > first * 1.2) svgEl.classList.add('warning');
-  } else {
-    if (last < first * 0.5) svgEl.classList.add('danger');
-    else if (last < first * 0.8) svgEl.classList.add('warning');
+  if (values.length >= 2) {
+    const min = options.min !== undefined ? options.min : Math.min(...values);
+    const max = options.max !== undefined ? options.max : Math.max(...values);
+    const range = max - min || 1;
+    const step = (w - pad * 2) / (values.length - 1);
+    const points = values.map((v, i) => {
+      const x = pad + i * step;
+      const y = pad + (h - pad * 2) * (1 - (v - min) / range);
+      return [x, y];
+    });
+    const pathD = points.map((p, i) => (i === 0 ? 'M' : 'L') + p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(' ');
+    const areaD = pathD + ` L${w - pad},${h - pad} L${pad},${h - pad} Z`;
+    const paths = typeof svgEl.querySelectorAll === 'function' ? svgEl.querySelectorAll('path') : [];
+    if (paths[0]) paths[0].setAttribute('d', areaD);
+    if (paths[1]) paths[1].setAttribute('d', pathD);
+    const last = values[values.length - 1];
+    const first = values[0];
+    if (svgEl.classList) {
+      svgEl.classList.remove('warning', 'danger');
+      if (options.invertColor) {
+        if (last > first * 1.5) svgEl.classList.add('danger');
+        else if (last > first * 1.2) svgEl.classList.add('warning');
+      } else {
+        if (last < first * 0.5) svgEl.classList.add('danger');
+        else if (last < first * 0.8) svgEl.classList.add('warning');
+      }
+    }
+  }
+
+  const prevGroup = typeof svgEl.querySelector === 'function' ? svgEl.querySelector('g.goal-shift-markers') : null;
+  if (prevGroup && typeof prevGroup.remove === 'function') prevGroup.remove();
+  if (markers.length > 0 && doc) {
+    const group = createSvgNode(doc, 'g');
+    if (group) {
+      group.setAttribute('class', 'goal-shift-markers');
+      group.setAttribute('data-goal-shift-count', String(markers.length));
+      markers.forEach((marker, idx) => {
+        const x = computeMarkerX(marker, normalized, idx, markers.length, w, pad);
+        const xStr = x.toFixed(2);
+        const line = createSvgNode(doc, 'line');
+        if (line) {
+          line.setAttribute('class', marker.stabilized ? 'goal-shift-line stabilized' : 'goal-shift-line adapting');
+          line.setAttribute('data-goal-shift-marker', 'true');
+          line.setAttribute('data-timestamp-ms', String(marker.timestampMs));
+          line.setAttribute('data-previous-goal', marker.previousGoalId);
+          line.setAttribute('data-next-goal', marker.nextGoalId);
+          line.setAttribute('data-adaptation-latency-ms', String(marker.adaptationLatencyMs));
+          line.setAttribute('data-stabilized', marker.stabilized ? 'true' : 'false');
+          line.setAttribute('x1', xStr);
+          line.setAttribute('y1', String(pad));
+          line.setAttribute('x2', xStr);
+          line.setAttribute('y2', String(h - pad));
+          const markerTitle = createSvgNode(doc, 'title');
+          if (markerTitle) {
+            markerTitle.textContent = formatSingleGoalShift(marker);
+            line.appendChild(markerTitle);
+          }
+          group.appendChild(line);
+        }
+        const node = createSvgNode(doc, 'circle');
+        if (node) {
+          node.setAttribute('class', marker.stabilized ? 'goal-shift-node stabilized' : 'goal-shift-node adapting');
+          node.setAttribute('cx', xStr);
+          node.setAttribute('cy', '5');
+          node.setAttribute('r', '2.2');
+          group.appendChild(node);
+        }
+      });
+      svgEl.appendChild(group);
+    }
   }
 }
 
-function pushHistory(arr, value) {
-  arr.push(value);
+export function pushTimelineSample(arr, value, timestampMs = Date.now()) {
+  if (!Array.isArray(arr) || typeof value !== 'number' || !Number.isFinite(value)) return;
+  const ts = Number.isSafeInteger(timestampMs) && timestampMs >= 0 ? timestampMs : Date.now();
+  arr.push({ value, timestampMs: ts });
   if (arr.length > MAX_HISTORY) arr.shift();
+}
+
+function renderAllEpisodeTimelines(doc = typeof document !== 'undefined' ? document : null) {
+  if (!doc || typeof doc.getElementById !== 'function') return;
+  renderEpisodeTimeline(doc.getElementById('phiSparkline'), state.phiHistory, { min: 0, max: 1, doc });
+  renderEpisodeTimeline(doc.getElementById('dsaSparkline'), state.dsaHistory, { min: 0, max: 1, doc });
+  renderEpisodeTimeline(doc.getElementById('confSparkline'), state.confHistory, { min: 0, max: 1, doc });
+  renderEpisodeTimeline(doc.getElementById('latencySparkline'), state.latencyHistory, { invertColor: true, doc });
+}
+
+export function recordGoalShiftMarker(rawMarker, doc = typeof document !== 'undefined' ? document : null) {
+  const marker = GoalShiftTimelineMarker.parse(rawMarker);
+  if (!marker) return null;
+  state.goalShiftMarkers.push(marker);
+  if (state.goalShiftMarkers.length > MAX_HISTORY) state.goalShiftMarkers.shift();
+  if (log) {
+    addLog(formatSingleGoalShift(marker), marker.stabilized ? 'success' : 'warn', {
+      eventType: marker.stabilized ? 'success' : 'warn',
+      topic: '/cathedral/events',
+      metric: 'goal_shift',
+    });
+  }
+  renderAllEpisodeTimelines(doc);
+  return marker;
+}
+
+export function resetTimelineState() {
+  state.phiHistory.length = 0;
+  state.dsaHistory.length = 0;
+  state.confHistory.length = 0;
+  state.latencyHistory.length = 0;
+  state.goalShiftMarkers.length = 0;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -213,7 +387,8 @@ function drawTree(ctx, x0, x1, y, levelH, r) {
 // ═══════════════════════════════════════════════════════════════
 // CHLADNI VISUALIZER — Three.js with particle flow + 2D fallback
 // ═══════════════════════════════════════════════════════════════
-const canvas = document.getElementById('chladniCanvas');
+const HAS_BROWSER_DOM = typeof document !== 'undefined' && typeof window !== 'undefined';
+const canvas = HAS_BROWSER_DOM ? document.getElementById('chladniCanvas') : null;
 let ctx2d = null;
 let animFrame;
 const viz = { time: 0, r: 0.5, phi: 0.8, threat: 0, mode: '2d' };
@@ -470,9 +645,11 @@ function drawChladni(t, r) {
   ctx2d.putImageData(imageData, 0, 0);
 }
 
-initVisualizer();
-onResize();
-window.addEventListener('resize', onResize);
+if (HAS_BROWSER_DOM && canvas) {
+  initVisualizer();
+  onResize();
+  window.addEventListener('resize', onResize);
+}
 
 // ═══════════════════════════════════════════════════════════════
 // HOVER & KEYBOARD SUBSTRATE INSPECTOR (WCAG 2.2 SC 2.1.1 / G202)
@@ -565,8 +742,10 @@ function initSubstrateInspector() {
   }
 }
 
-initSubstrateInspector();
-if (viz.mode === 'three') initHover();
+if (HAS_BROWSER_DOM) {
+  initSubstrateInspector();
+  if (viz.mode === 'three') initHover();
+}
 function initHover() {
   if (!raycaster) return;
   const tip = document.getElementById('conceptTip');
@@ -604,7 +783,7 @@ let ws = null;
 let reconnectTimer = null;
 let intentionalClose=false, probeStartedAt=null, probeTimer=null, staleTimer=null, connectDeadline=null, openedAt=0;
 const replayedTopics=new Set();
-const log = document.getElementById('event-log');
+const log = HAS_BROWSER_DOM ? document.getElementById('event-log') : null;
 const MAX_LOG_ENTRIES = 100;
 const streamBuffer = new LiveStreamBuffer({ maxSize: MAX_LOG_ENTRIES });
 const streamFilterState = {
@@ -769,6 +948,29 @@ function sendControl(metric, value) {
   }
 }
 
+export function handleWebSocketFrame(raw, doc = typeof document !== 'undefined' ? document : null) {
+  try {
+    const msg = parseFrame(raw);
+    const marker = extractGoalShiftMarker(msg);
+    if (marker) {
+      recordGoalShiftMarker(marker, doc);
+      return { ok: true, type: msg.type, marker };
+    }
+    if (msg.type === 'status') updateStatus(msg);
+    else if (msg.type === 'signal') updateSignal(msg.data, doc);
+    else if (msg.type === 'history') updateHistory(msg);
+    else if (msg.type === 'error') {
+      const errText = localizeBusError(msg.message, translateIfLoaded);
+      if (log) addLog(errText, 'error');
+      if (HAS_BROWSER_DOM) toast(errText, 'error');
+    }
+    return { ok: true, type: msg.type, marker: null };
+  } catch (e) {
+    const errText = localizeFrameError(e, translateIfLoaded);
+    if (log) addLog(translateIfLoaded('chladni.runtime.log_malformed', { error: errText }) || `Mensagem malformada: ${errText}`, 'error');
+    return { ok: false, error: errText, marker: null };
+  }
+}
 function connect() {
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
   clearTimeout(reconnectTimer);
@@ -834,6 +1036,7 @@ function connect() {
         document.getElementById('connLatency').textContent=`· RTT ${Math.round(rtt)}ms`;
       }
       if (msg.type === 'status') updateStatus(msg);
+      else if (msg.type === 'goal_shift') recordGoalShiftMarker(msg.data);
       else if (msg.type === 'signal') updateSignal(msg.data);
       else if (msg.type === 'history') updateHistory(msg);
       else if(msg.type==='error'){const errText=localizeBusError(msg.message,translateIfLoaded);addLog(errText,'error');toast(errText,'error');}
@@ -912,43 +1115,59 @@ function updateStatus(msg) {
   chainStatus.className = 'value ' + (topicCount > 0 ? 'green' : 'yellow');
 }
 
-function updateSignal(data) {
+function updateSignal(data, doc = typeof document !== 'undefined' ? document : null) {
   if (!data || typeof data !== 'object' || !data.topic) return;
+  const signalTs = data.timestamp ? Date.parse(data.timestamp) : NaN;
+  const sampleTs = Number.isSafeInteger(signalTs) && signalTs >= 0 ? signalTs : Date.now();
+  if (data.metric === 'goal_shift') {
+    recordGoalShiftMarker(data.value, doc);
+    return;
+  }
   const val = typeof data.value === 'number' ? data.value.toFixed(4) :
     (typeof data.value === 'object' ? JSON.stringify(data.value) : String(data.value));
-  addLog(`${data.source || '?'} → ${data.topic}: ${data.metric}=${val}`, '', {
-    topic: data.topic,
-    source: data.source || '',
-    metric: data.metric || '',
-  });
+  if (log) {
+    addLog(`${data.source || '?'} → ${data.topic}: ${data.metric}=${val}`, '', {
+      topic: data.topic,
+      source: data.source || '',
+      metric: data.metric || '',
+    });
+  }
 
   switch (data.topic) {
     case '/cathedral/stats':
-      handleCathedralStats(data);
+      handleCathedralStats(data, doc, sampleTs);
       break;
     case '/coherence/dsa':
       if (data.metric === 'rTeam' || data.metric === 'r_dsa') {
         const r = typeof data.value === 'number' ? data.value : 0.5;
         viz.r = r;
-        document.getElementById('rDSA').textContent = r.toFixed(4);
-        document.getElementById('topicDSA').textContent = t('chladni.runtime.dsa_origin', {
-          value: r.toFixed(4),
-          origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
-        });
-        pushHistory(state.dsaHistory, r);
-        renderSparkline(document.getElementById('dsaSparkline'), state.dsaHistory, { min: 0, max: 1 });
+        const rDsaEl = doc?.getElementById?.('rDSA');
+        if (rDsaEl) rDsaEl.textContent = r.toFixed(4);
+        const topicDsaEl = doc?.getElementById?.('topicDSA');
+        if (topicDsaEl) {
+          topicDsaEl.textContent = t('chladni.runtime.dsa_origin', {
+            value: r.toFixed(4),
+            origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
+          });
+        }
+        pushTimelineSample(state.dsaHistory, r, sampleTs);
+        renderEpisodeTimeline(doc?.getElementById?.('dsaSparkline'), state.dsaHistory, { min: 0, max: 1, doc });
       }
       break;
     case '/signal/phi':
       if (data.metric === 'phiInterop' || data.metric === 'phi') {
         if (typeof data.value === 'number') {
           viz.phi = data.value;
-          document.getElementById('phiInterop').textContent = data.value.toFixed(4);
-          document.getElementById('phiUpdated').textContent = t('chladni.runtime.phi_origin', {
-            origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
-          });
-          pushHistory(state.phiHistory, data.value);
-          renderSparkline(document.getElementById('phiSparkline'), state.phiHistory, { min: 0, max: 1 });
+          const phiEl = doc?.getElementById?.('phiInterop');
+          if (phiEl) phiEl.textContent = data.value.toFixed(4);
+          const phiUpdEl = doc?.getElementById?.('phiUpdated');
+          if (phiUpdEl) {
+            phiUpdEl.textContent = t('chladni.runtime.phi_origin', {
+              origin: data.timestamp ? new Date(data.timestamp).toLocaleTimeString('pt-BR') : t('chladni.runtime.no_timestamp'),
+            });
+          }
+          pushTimelineSample(state.phiHistory, data.value, sampleTs);
+          renderEpisodeTimeline(doc?.getElementById?.('phiSparkline'), state.phiHistory, { min: 0, max: 1, doc });
         }
       }
       break;
@@ -959,7 +1178,7 @@ function updateSignal(data) {
       handleGateSignal(data);
       break;
     case '/cathedral/events':
-      handleCathedralEvent(data);
+      handleCathedralEvent(data, doc);
       break;
     case '/cathedral/control':
       if (data.metric && data.metric.endsWith('_response')) {
@@ -974,13 +1193,13 @@ function updateSignal(data) {
   }
 }
 
-function handleCathedralStats(data) {
+function handleCathedralStats(data, doc = typeof document !== 'undefined' ? document : null, sampleTs = Date.now()) {
   const m = data.metric, v = data.value;
-  const el = (id) => document.getElementById(id);
+  const el = (id) => doc?.getElementById?.(id);
 
   // Handle both individual metrics and bundled cycle_stats
   if (m === 'cycle_stats' && v && typeof v === 'object') {
-    renderStats(v);
+    renderStats(v, doc, sampleTs);
     return;
   }
 
@@ -1116,8 +1335,12 @@ function handleGateSignal(data) {
   renderGateObservation();
 }
 
-function handleCathedralEvent(data) {
+function handleCathedralEvent(data, doc = typeof document !== 'undefined' ? document : null) {
   const m = data.metric, v = data.value;
+  if (m === 'goal_shift') {
+    recordGoalShiftMarker(v, doc);
+    return;
+  }
   if (m === 'execution_attestation' && v) {
     if (v.id) document.getElementById('lastExecId').textContent = v.id;
     if (v.policy_compliant !== undefined) {
@@ -1183,9 +1406,9 @@ function updateHistory(msg) {
   });
 }
 
-function renderStats(s) {
+function renderStats(s, doc = typeof document !== 'undefined' ? document : null, sampleTs = Date.now()) {
   if (!s || typeof s !== 'object') return;
-  const el = (id) => document.getElementById(id);
+  const el = (id) => doc?.getElementById?.(id);
   if (s.cycle !== undefined && s.cycle !== null) {
     el('cathCycle').textContent = s.cycle;
     el('cathCycle').className = 'value green';
@@ -1200,14 +1423,16 @@ function renderStats(s) {
     el('cathConfidence').className = 'value ' + (s.confidence > 0.7 ? 'green' : s.confidence > 0.4 ? 'yellow' : 'red');
     el('confBar').style.width = (s.confidence * 100) + '%';
     el('confBar').style.background = s.confidence > 0.7 ? 'var(--success)' : s.confidence > 0.4 ? 'var(--warning)' : 'var(--danger)';
-    pushHistory(state.confHistory, s.confidence);
-    renderSparkline(el('confSparkline'), state.confHistory, { min: 0, max: 1 });
+    pushTimelineSample(state.confHistory, s.confidence, sampleTs);
+    renderEpisodeTimeline(el('confSparkline'), state.confHistory, { min: 0, max: 1, doc });
   }
   if (s.latency_ms !== undefined && s.latency_ms !== null) {
-    el('cathLatency').textContent = s.latency_ms + 'ms';
-    el('cathLatency').className = 'value ' + (s.latency_ms < 50 ? 'green' : s.latency_ms < 200 ? 'yellow' : 'red');
-    pushHistory(state.latencyHistory, s.latency_ms);
-    renderSparkline(el('latencySparkline'), state.latencyHistory, { invertColor: true });
+    if (el('cathLatency')) {
+      el('cathLatency').textContent = s.latency_ms + 'ms';
+      el('cathLatency').className = 'value ' + (s.latency_ms < 50 ? 'green' : s.latency_ms < 200 ? 'yellow' : 'red');
+    }
+    pushTimelineSample(state.latencyHistory, s.latency_ms, sampleTs);
+    renderEpisodeTimeline(el('latencySparkline'), state.latencyHistory, { invertColor: true, doc });
   }
   if (s.safety_approved !== undefined) {
     el('cathSafety').textContent = s.safety_approved ? t('chladni.runtime.safety_approved') : t('chladni.runtime.safety_blocked');
@@ -1218,8 +1443,8 @@ function renderStats(s) {
   if (s.phi_confidence !== undefined && s.phi_confidence !== null) {
     viz.phi = s.phi_confidence;
     el('phiInterop').textContent = s.phi_confidence.toFixed(4);
-    pushHistory(state.phiHistory, s.phi_confidence);
-    renderSparkline(el('phiSparkline'), state.phiHistory, { min: 0, max: 1 });
+    pushTimelineSample(state.phiHistory, s.phi_confidence, sampleTs);
+    renderEpisodeTimeline(el('phiSparkline'), state.phiHistory, { min: 0, max: 1, doc });
   }
   if (s.identity_confidence !== undefined && s.identity_confidence !== null) {
     const pct = (s.identity_confidence * 100).toFixed(1);
@@ -1271,8 +1496,8 @@ function renderStats(s) {
     viz.r = s.r_dsa;
     el('rDSA').textContent = s.r_dsa.toFixed(4);
     el('topicDSA').textContent = t('chladni.runtime.dsa_latest', { value: s.r_dsa.toFixed(4) });
-    pushHistory(state.dsaHistory, s.r_dsa);
-    renderSparkline(el('dsaSparkline'), state.dsaHistory, { min: 0, max: 1 });
+    pushTimelineSample(state.dsaHistory, s.r_dsa, sampleTs);
+    renderEpisodeTimeline(el('dsaSparkline'), state.dsaHistory, { min: 0, max: 1, doc });
   }
   if (s.threat_level) {
     viz.threat = s.threat_level === 'CRITICAL' ? 1 : s.threat_level === 'ELEVATED' ? 0.5 : 0;
@@ -1374,7 +1599,8 @@ function toggleShortcuts() {
   syncShortcutToggleUI();
 }
 
-document.addEventListener('keydown', (e) => {
+if (HAS_BROWSER_DOM) {
+  document.addEventListener('keydown', (e) => {
   // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
   if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
   const key = (e.key === ' ' || e.code === 'Space')
@@ -1417,6 +1643,7 @@ document.addEventListener('keydown', (e) => {
       break;
   }
 });
+}
 
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
@@ -1435,6 +1662,7 @@ function exportState() {
       dsa: state.dsaHistory,
       confidence: state.confHistory,
       latency: state.latencyHistory,
+      goalShifts: state.goalShiftMarkers,
     },
   };
   const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
@@ -1462,38 +1690,42 @@ function toggleTheme() {
 }
 
 // Restore theme preference
-try {
-  if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
-} catch (e) {}
+if (HAS_BROWSER_DOM) {
+  try {
+    if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
+  } catch (e) {}
 
-// ═══════════════════════════════════════════════════════════════
-// BOOT
-// ═══════════════════════════════════════════════════════════════
-renderSubstratesList();
-initEventStreamControls();
-document.getElementById('themeToggle').addEventListener('click', toggleTheme);
-document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
-const shortcutToggleEl = document.getElementById('shortcutToggle');
-if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
-syncShortcutToggleUI();
-document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
-document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
-window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
-async function refreshIntegration(){
-  try{
-    const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
-    const health=await response.json();
-    document.getElementById("deploymentNote").textContent=health.deployment==="installed"?t('chladni.runtime.deployment_installed'):t('chladni.runtime.deployment_preview_port');
-    document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
-  }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
-}
-loadI18nBundle().finally(() => {
+  // ═══════════════════════════════════════════════════════════════
+  // BOOT
+  // ═══════════════════════════════════════════════════════════════
+  renderSubstratesList();
+  initEventStreamControls();
+  document.getElementById('themeToggle').addEventListener('click', toggleTheme);
   document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+  const shortcutToggleEl = document.getElementById('shortcutToggle');
+  if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
   syncShortcutToggleUI();
-  syncEventStreamControls();
-  updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
-  refreshIntegration();
-  staleTimer=setInterval(refreshIntegration,15000);
-  connect();
-});
-animate();
+  document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
+  document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
+  window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
+  async function refreshIntegration(){
+    try{
+      const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
+      const health=await response.json();
+      document.getElementById("deploymentNote").textContent=health.deployment==="installed"?t('chladni.runtime.deployment_installed'):t('chladni.runtime.deployment_preview_port');
+      document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
+    }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
+  }
+  loadI18nBundle().finally(() => {
+    document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+    syncShortcutToggleUI();
+    syncEventStreamControls();
+    updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
+    refreshIntegration();
+    staleTimer=setInterval(refreshIntegration,15000);
+    connect();
+  });
+  animate();
+}
+
+export { state };

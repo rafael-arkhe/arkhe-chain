@@ -545,3 +545,38 @@ body.light .event-buffered-badge {
   color: #ffffff;
 }
 body.light #conceptTip {background:#ffffff;color:#0f4c64;border-color:#0f4c64}
+.sparkline .goal-shift-line {
+  stroke: var(--gold);
+  stroke-width: 1.4;
+  stroke-dasharray: 2 1.5;
+}
+.sparkline .goal-shift-line.stabilized {
+  stroke: var(--success);
+}
+.sparkline .goal-shift-line.adapting {
+  stroke: var(--warning);
+}
+.sparkline .goal-shift-node {
+  fill: var(--gold);
+  stroke: var(--bg-card);
+  stroke-width: 0.7;
+}
+.sparkline .goal-shift-node.stabilized {
+  fill: var(--success);
+}
+.sparkline .goal-shift-node.adapting {
+  fill: var(--warning);
+}
+.goal-shift-summary {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border-left: 3px solid var(--gold);
+  background: var(--bg-deep);
+  color: var(--text);
+  font-size: 0.72em;
+  line-height: 1.4;
+}
+.goal-shift-summary[hidden] {
+  display: none;
+}
