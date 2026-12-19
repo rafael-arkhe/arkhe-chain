@@ -870,8 +870,6 @@ contract ActionGateTest is Test {
         bytes memory pubkey = abi.encodePacked(signer);
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, pubkey));
         bytes memory proofEnvelope = abi.encode(bytes32(uint256(1)));
-        bytes32[] memory proofInputs = new bytes32[](1);
-        proofInputs[0] = bytes32(uint256(1));
         uint64 nowTs = uint64(block.timestamp);
 
         ActionGate.ActionRequestV2 memory v2Req;
@@ -884,8 +882,11 @@ contract ActionGateTest is Test {
         v2Req.capabilityFlags = gate.CAP_PROOF_ENVELOPE();
         v2Req.proofSchemeId = ReasonCodes.PROOF_SCHEME_BN254_GROTH16;
         v2Req.proofEnvelope = proofEnvelope;
-        v2Req.proofPublicInputs = proofInputs;
         bytes32 v2MsgHash = gate.computeRequestV2MessageHash(v2Req);
+        bytes32[] memory proofInputs =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, MODEL_ID_ALT);
+        v2Req.proofPublicInputs = proofInputs;
+        bytes32 proofDigest = keccak256(abi.encode(proofEnvelope, proofInputs));
         (uint8 v2v, bytes32 v2r, bytes32 v2s) = vm.sign(SIGNER_PK, v2MsgHash);
         v2Req.signature = abi.encodePacked(v2r, v2s, v2v);
         v2Req.teeAttestation = _makeV2CoAttestation(
@@ -895,7 +896,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             sampleQuote
@@ -915,9 +916,8 @@ contract ActionGateTest is Test {
         tee.setDcapQuoteVerifier(address(mockDcap), true);
 
         {
-            bytes32 rdLegacy = tee.computeReportDataDigest(
-                ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, keccak256(proofEnvelope)
-            );
+            bytes32 rdLegacy =
+                tee.computeReportDataDigest(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, v2MsgHash, proofDigest);
             bytes32 legacyDigest = tee.computeAttestationDigest(mrEnclave, rdLegacy, nowTs);
             (uint8 lv, bytes32 lr, bytes32 ls) = vm.sign(attestorPk, legacyDigest);
             v2Req.teeAttestation = abi.encode(mrEnclave, rdLegacy, nowTs, abi.encodePacked(lr, ls, lv));
@@ -936,7 +936,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             ""
@@ -954,7 +954,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbRevoked,
             sampleQuote
@@ -972,7 +972,7 @@ contract ActionGateTest is Test {
             mrSigner,
             ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
             v2MsgHash,
-            keccak256(proofEnvelope),
+            proofDigest,
             nowTs,
             tcbUpToDate,
             sampleQuote
