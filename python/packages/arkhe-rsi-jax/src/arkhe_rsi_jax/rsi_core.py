@@ -867,12 +867,12 @@ def run_training_loop(
     key,
     *,
     loss_fn,
+    prereg_protocol: RsiPreregProtocol | None = None,
+    protocol_now_unix: int | None = None,
     loss_extra_args=(),
     value_and_grad_fn=value_and_grad,
     sample_pair_fn=sample_pair,
     density_matrix_fn=density_matrix,
-    steps=DEFAULT_STEPS,
-    lr=DEFAULT_LR,
     mode=DEFAULT_MODE,
     optimizer=DEFAULT_OPTIMIZER,
     n_samples=DEFAULT_ENSEMBLE_N,
@@ -880,9 +880,6 @@ def run_training_loop(
     clip_norm=DEFAULT_CLIP_NORM,
     eig_jitter=DEFAULT_EIG_JITTER,
     weight_decay=DEFAULT_WEIGHT_DECAY,
-    max_weight_norm=DEFAULT_MAX_WEIGHT_NORM,
-    max_spectral_norm=DEFAULT_MAX_SPECTRAL_NORM,
-    max_1d_rms=DEFAULT_MAX_1D_RMS,
     warmup_steps=DEFAULT_WARMUP_STEPS,
     max_backtrack_steps=DEFAULT_MAX_BACKTRACK_STEPS,
     eval_key=None,
@@ -900,11 +897,24 @@ def run_training_loop(
     replay_capacity=0,
     calibration_evaluator=None,
     calibration_window=1,
-    max_ece_regression_bps=None,
 ):
-    """Executa o loop de treino RSI com guardas de NaN, rollback, clipping,
-    warmup, backtracking e hooks opcionais de EWC/replay e calibração ACAL.
+    """Executa o loop de treino RSI sob contrato RsiPreregProtocol travado e fail-closed.
+
+    Valida o ``prereg_protocol`` imutável (incluindo digest SHA-256/BLAKE3 e expiração)
+    antes do passo 0, abortando fail-closed sem mutar o estado em caso de ausência,
+    expiração ou adulteração.
     """
+    protocol = validate_prereg_protocol(prereg_protocol, now_unix=protocol_now_unix)
+    steps = protocol.steps
+    lr = protocol.lr
+    max_weight_norm = protocol.max_weight_norm
+    max_spectral_norm = protocol.max_spectral_norm
+    max_1d_rms = protocol.max_1d_rms
+    max_ece_regression_bps = protocol.max_ece_regression_bps
+    max_purity_delta = protocol.max_purity_delta
+    max_loss_delta = protocol.max_loss_delta
+    active_rules = frozenset(protocol.refutation_rules)
+
     params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     ewc_enabled = (
         float(ewc_lambda) > 0.0 and ewc_reference_params is not None and ewc_fisher_diag is not None
@@ -944,8 +954,11 @@ def run_training_loop(
     metric_keys.extend(["loss", grad_norm_key, "weight_norm", "states"])
 
     hist = {k: [] for k in metric_keys}
+    hist["prereg_protocol_digest"] = protocol.protocol_digest
+    hist["prereg_protocol_id"] = protocol.protocol_id
     hist["aborted"] = False
     hist["abort_reason"] = None
+    hist["abort_details"] = None
     if ewc_enabled:
         hist["ewc_penalty"] = []
     if replay_enabled:
@@ -955,8 +968,16 @@ def run_training_loop(
         hist["acal_calibration"] = []
         hist["acal_calibration_summary"] = None
 
-    max_purity_delta = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
-    max_loss_delta = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    def _record_abort(rule: str, reason: str, step_idx: int, **extra: Any) -> None:
+        hist["aborted"] = True
+        hist["abort_reason"] = reason
+        hist["abort_details"] = {
+            "protocol_digest": protocol.protocol_digest,
+            "reason": reason,
+            "rule": rule,
+            "step": int(step_idx),
+            **extra,
+        }
 
     for step in range(steps):
         if train_key_mode == "stochastic":
@@ -996,13 +1017,15 @@ def run_training_loop(
             )
 
         if not bool(jnp.isfinite(loss)):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite loss at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite loss at step {step}", step, metric="loss"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
         if not _all_finite(grads):
-            hist["aborted"] = True
-            hist["abort_reason"] = f"non-finite grads at step {step}"
+            _record_abort(
+                "non_finite_metric", f"non-finite grads at step {step}", step, metric="grads"
+            )
             print(f"    [!] Abortando treino: {hist['abort_reason']}")
             break
 
@@ -1032,8 +1055,12 @@ def run_training_loop(
             )
 
             if not _all_finite(cand_params):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite params at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite params at step {step}",
+                    step,
+                    metric="params",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
@@ -1054,8 +1081,12 @@ def run_training_loop(
                 density_matrix_fn=density_matrix_fn,
             )
             if not (bool(jnp.isfinite(S_val)) and bool(jnp.isfinite(P_val))):
-                hist["aborted"] = True
-                hist["abort_reason"] = f"non-finite S at step {step}"
+                _record_abort(
+                    "non_finite_metric",
+                    f"non-finite S at step {step}",
+                    step,
+                    metric="S",
+                )
                 print(f"    [!] Abortando treino: {hist['abort_reason']}")
                 aborted_step = True
                 break
@@ -1077,6 +1108,17 @@ def run_training_loop(
             break
 
         if not accepted:
+            if "backtrack_exhausted" in active_rules:
+                _record_abort(
+                    "backtrack_exhausted",
+                    "prereg_backtrack_exhausted",
+                    step,
+                    max_backtrack_steps=int(max_backtrack_steps),
+                    max_loss_delta=float(max_loss_delta),
+                    max_purity_delta=float(max_purity_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
             cand_params, cand_opt_state = params, opt_state
             S_val = hist["S"][-1]
             eval_loss = prev_loss
@@ -1120,6 +1162,49 @@ def run_training_loop(
             hist["ewc_penalty"].append(step_ewc_penalty)
         if replay_enabled:
             hist["replay_loss"].append(step_replay_loss)
+
+        if "weight_norm_exceeded" in active_rules and weight_norm > max_weight_norm + 1e-6:
+            _record_abort(
+                "weight_norm_exceeded",
+                "prereg_weight_norm_exceeded",
+                step,
+                observed_weight_norm=weight_norm,
+                max_weight_norm=float(max_weight_norm),
+            )
+            print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+            break
+
+        if "loss_delta_exceeded" in active_rules and prev_loss is not None:
+            observed_loss_delta = float(eval_loss) - float(prev_loss)
+            if observed_loss_delta > max_loss_delta + 1e-9:
+                _record_abort(
+                    "loss_delta_exceeded",
+                    "prereg_loss_delta_exceeded",
+                    step,
+                    observed_loss_delta=observed_loss_delta,
+                    max_loss_delta=float(max_loss_delta),
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
+        if "entropy_out_of_band" in active_rules:
+            observed_s = float(S_val)
+            below_min = observed_s < float(protocol.min_entropy) - 1e-6
+            above_max = protocol.max_entropy is not None and observed_s > float(
+                protocol.max_entropy
+            )
+            if below_min or above_max:
+                _record_abort(
+                    "entropy_out_of_band",
+                    "prereg_entropy_out_of_band",
+                    step,
+                    observed_entropy=observed_s,
+                    min_entropy=float(protocol.min_entropy),
+                    max_entropy=protocol.max_entropy,
+                )
+                print(f"    [!] Abortando treino (protocolo): {hist['abort_reason']}")
+                break
+
         if calibration_evaluator is not None and (
             (step + 1) % cal_window == 0 or step == steps - 1
         ):
@@ -1131,7 +1216,11 @@ def run_training_loop(
                 **cal_metrics.to_dict(),
             }
             hist["acal_calibration"].append(window_entry)
-            if max_ece_regression_bps is not None and len(hist["acal_calibration"]) >= 2:
+            if (
+                "ece_regression_exceeded" in active_rules
+                and max_ece_regression_bps is not None
+                and len(hist["acal_calibration"]) >= 2
+            ):
                 baseline_entry = {
                     k: hist["acal_calibration"][0][k]
                     for k in rsi_evidence.ACAL_CALIBRATION_KEYS_ORDERED
@@ -1143,8 +1232,14 @@ def run_training_loop(
                     max_ece_bps=10_000,
                 )
                 if verdict.aborted:
-                    hist["aborted"] = True
-                    hist["abort_reason"] = verdict.reason
+                    _record_abort(
+                        "ece_regression_exceeded",
+                        verdict.reason,
+                        step,
+                        max_ece_regression_bps=int(max_ece_regression_bps),
+                        observed_ece_bps=int(cal_metrics.ece_bps),
+                        baseline_ece_bps=int(baseline_entry["ece_bps"]),
+                    )
                     print(f"    [!] Abortando treino (gate ACAL): {hist['abort_reason']}")
                     break
 
