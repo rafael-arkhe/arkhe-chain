@@ -5,7 +5,10 @@ use arkhe_cognition_sdk::Digest32;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Versão canônica do esquema de checkpoint de convergência RSI.
 pub const RSI_CHECKPOINT_SCHEMA_VERSION: &str = "arkhe/rsi-convergence-checkpoint/v1";
@@ -379,4 +382,460 @@ pub trait AtomicCheckpointStore {
         target_path: &Path,
         checkpoint: &RsiConvergenceCheckpoint,
     ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError>;
+}
+
+static STAGE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize)]
+struct CanonicalRollbackPayload<'a> {
+    target_path: &'a str,
+    stage_path: &'a str,
+    preserved_digest: Option<Digest32>,
+    stage_cleaned: bool,
+    reason: &'a str,
+}
+
+/// Armazenamento em sistema de arquivos que aplica staging atômico,
+/// verificação criptográfica pós-escrita, promoção por `rename` + `fsync`
+/// e rollback verificável fail-closed.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FilesystemCheckpointStore;
+
+impl FilesystemCheckpointStore {
+    /// Cria uma nova instância do armazenamento atômico em sistema de arquivos.
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Executa `stage -> verificar -> promover` permitindo injetar a rotina de escrita
+    /// no arquivo de staging para testes determinísticos de falha de I/O / interrupção.
+    pub fn commit_atomic_with_writer<W>(
+        &self,
+        target_path: &Path,
+        checkpoint: &RsiConvergenceCheckpoint,
+        writer: W,
+    ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError>
+    where
+        W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    {
+        validate_target_path(target_path)?;
+        checkpoint.verify_integrity()?;
+
+        let active = self.load_verified(target_path)?;
+        let previous_digest = validate_lineage(active.as_ref(), checkpoint)?;
+
+        let staged =
+            self.stage_checkpoint_internal(target_path, checkpoint, previous_digest, writer)?;
+        self.promote_staged(staged, previous_digest)
+    }
+
+    fn stage_checkpoint_internal<W>(
+        &self,
+        target_path: &Path,
+        checkpoint: &RsiConvergenceCheckpoint,
+        expected_active_digest: Option<Digest32>,
+        writer: W,
+    ) -> Result<StagedCheckpoint, CheckpointCommitError>
+    where
+        W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    {
+        validate_target_path(target_path)?;
+        checkpoint.verify_integrity()?;
+
+        let parent_dir = target_parent_dir(target_path);
+        if !parent_dir.as_os_str().is_empty() {
+            fs::create_dir_all(parent_dir).map_err(|e| {
+                CheckpointCommitError::InvalidCheckpoint(format!(
+                    "falha ao preparar diretório pai '{}': {e}",
+                    parent_dir.display()
+                ))
+            })?;
+        }
+
+        let serialized = serde_json::to_vec(checkpoint).map_err(|e| {
+            CheckpointCommitError::InvalidCheckpoint(format!(
+                "falha ao serializar checkpoint RSI: {e}"
+            ))
+        })?;
+
+        let stage_path = allocate_stage_path(target_path)?;
+        let write_result = (|| -> io::Result<()> {
+            let mut stage_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage_path)?;
+            writer(&mut stage_file, &serialized)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let reason = format!("falha de I/O durante escrita em staging: {err}");
+            let rollback =
+                self.rollback_staged(target_path, &stage_path, expected_active_digest, &reason)?;
+            return Err(CheckpointCommitError::StagingFailed {
+                stage_path,
+                reason,
+                rollback: Box::new(rollback),
+            });
+        }
+
+        // Releitura e verificação criptográfica fail-closed do arquivo em staging
+        // antes de qualquer tentativa de promoção.
+        let verified_stage = match read_and_verify_checkpoint(&stage_path) {
+            Ok(loaded) if loaded == *checkpoint => loaded,
+            Ok(loaded) => {
+                let reason = format!(
+                    "payload em staging diverge do checkpoint candidato (esperado {}, lido {})",
+                    checkpoint.payload_digest.to_hex(),
+                    loaded.payload_digest.to_hex()
+                );
+                let rollback = self.rollback_staged(
+                    target_path,
+                    &stage_path,
+                    expected_active_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::StagingFailed {
+                    stage_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+            Err(err) => {
+                let reason = format!("verificação pós-escrita do staging falhou: {err}");
+                let rollback = self.rollback_staged(
+                    target_path,
+                    &stage_path,
+                    expected_active_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::StagingFailed {
+                    stage_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+        };
+
+        Ok(StagedCheckpoint {
+            stage_path,
+            target_path: target_path.to_path_buf(),
+            checkpoint_digest: verified_stage.payload_digest,
+            epoch: verified_stage.epoch,
+            bytes_written: serialized.len(),
+        })
+    }
+}
+
+impl AtomicCheckpointStore for FilesystemCheckpointStore {
+    fn load_verified(
+        &self,
+        target_path: &Path,
+    ) -> Result<Option<RsiConvergenceCheckpoint>, CheckpointCommitError> {
+        validate_target_path(target_path)?;
+        if !target_path.exists() {
+            return Ok(None);
+        }
+        let checkpoint = read_and_verify_checkpoint(target_path)
+            .map_err(CheckpointCommitError::CorruptedActiveCheckpoint)?;
+        Ok(Some(checkpoint))
+    }
+
+    fn stage_checkpoint(
+        &self,
+        target_path: &Path,
+        checkpoint: &RsiConvergenceCheckpoint,
+    ) -> Result<StagedCheckpoint, CheckpointCommitError> {
+        let expected_active_digest = if target_path.is_file() {
+            self.load_verified(target_path)?
+                .map(|active| active.payload_digest)
+        } else {
+            None
+        };
+        self.stage_checkpoint_internal(
+            target_path,
+            checkpoint,
+            expected_active_digest,
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+        )
+    }
+
+    fn promote_staged(
+        &self,
+        staged: StagedCheckpoint,
+        previous_digest: Option<Digest32>,
+    ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
+        // Defesa em profundidade: revalida o artefato em staging antes do `rename`.
+        match read_and_verify_checkpoint(&staged.stage_path) {
+            Ok(loaded) if loaded.payload_digest == staged.checkpoint_digest => {}
+            Ok(loaded) => {
+                let reason = format!(
+                    "digest em staging alterado antes da promoção: esperado {}, obtido {}",
+                    staged.checkpoint_digest.to_hex(),
+                    loaded.payload_digest.to_hex()
+                );
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+            Err(err) => {
+                let reason = format!("staging indisponível ou corrompido na promoção: {err}");
+                let rollback = self.rollback_staged(
+                    &staged.target_path,
+                    &staged.stage_path,
+                    previous_digest,
+                    &reason,
+                )?;
+                return Err(CheckpointCommitError::PromotionFailed {
+                    target_path: staged.target_path,
+                    reason,
+                    rollback: Box::new(rollback),
+                });
+            }
+        }
+
+        if let Err(err) = fs::rename(&staged.stage_path, &staged.target_path) {
+            let reason = format!("falha no rename atômico de promoção: {err}");
+            let rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                previous_digest,
+                &reason,
+            )?;
+            return Err(CheckpointCommitError::PromotionFailed {
+                target_path: staged.target_path,
+                reason,
+                rollback: Box::new(rollback),
+            });
+        }
+
+        if let Err(err) = sync_parent_dir(&staged.target_path) {
+            let reason = format!("falha ao sincronizar diretório pai após rename: {err}");
+            let rollback = self.rollback_staged(
+                &staged.target_path,
+                &staged.stage_path,
+                Some(staged.checkpoint_digest),
+                &reason,
+            )?;
+            return Err(CheckpointCommitError::PromotionFailed {
+                target_path: staged.target_path,
+                reason,
+                rollback: Box::new(rollback),
+            });
+        }
+
+        Ok(CheckpointPromotionReceipt {
+            target_path: staged.target_path,
+            previous_digest,
+            promoted_digest: staged.checkpoint_digest,
+            epoch: staged.epoch,
+        })
+    }
+
+    fn rollback_staged(
+        &self,
+        target_path: &Path,
+        stage_path: &Path,
+        expected_active_digest: Option<Digest32>,
+        reason: &str,
+    ) -> Result<CheckpointRollbackReceipt, CheckpointCommitError> {
+        let stage_cleaned = match fs::remove_file(stage_path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => {
+                return Err(CheckpointCommitError::RollbackVerificationFailed {
+                    target_path: target_path.to_path_buf(),
+                    reason: format!(
+                        "falha ao remover artefato de staging '{}': {err}",
+                        stage_path.display()
+                    ),
+                });
+            }
+        };
+
+        let preserved_digest = match expected_active_digest {
+            Some(expected) => {
+                let active = self.load_verified(target_path).map_err(|err| {
+                    CheckpointCommitError::RollbackVerificationFailed {
+                        target_path: target_path.to_path_buf(),
+                        reason: format!(
+                            "checkpoint ativo anterior não pôde ser revalidado após falha: {err}"
+                        ),
+                    }
+                })?;
+                let Some(active_ckpt) = active else {
+                    return Err(CheckpointCommitError::RollbackVerificationFailed {
+                        target_path: target_path.to_path_buf(),
+                        reason: "checkpoint ativo anterior desapareceu após falha".into(),
+                    });
+                };
+                if active_ckpt.payload_digest != expected {
+                    return Err(CheckpointCommitError::RollbackVerificationFailed {
+                        target_path: target_path.to_path_buf(),
+                        reason: format!(
+                            "digest do checkpoint ativo diverge após rollback: esperado {}, obtido {}",
+                            expected.to_hex(),
+                            active_ckpt.payload_digest.to_hex()
+                        ),
+                    });
+                }
+                Some(active_ckpt.payload_digest)
+            }
+            None => {
+                if target_path.is_file() {
+                    return Err(CheckpointCommitError::RollbackVerificationFailed {
+                        target_path: target_path.to_path_buf(),
+                        reason:
+                            "arquivo de checkpoint inesperado presente quando não havia checkpoint ativo"
+                                .into(),
+                    });
+                }
+                None
+            }
+        };
+
+        let receipt_payload = CanonicalRollbackPayload {
+            target_path: &target_path.to_string_lossy(),
+            stage_path: &stage_path.to_string_lossy(),
+            preserved_digest,
+            stage_cleaned,
+            reason,
+        };
+        let receipt_bytes = serde_json::to_vec(&receipt_payload).map_err(|err| {
+            CheckpointCommitError::RollbackVerificationFailed {
+                target_path: target_path.to_path_buf(),
+                reason: format!("falha ao serializar recibo de rollback: {err}"),
+            }
+        })?;
+        let receipt_digest = Digest32::blake3(RSI_CHECKPOINT_ROLLBACK_DOMAIN, &receipt_bytes);
+
+        Ok(CheckpointRollbackReceipt {
+            target_path: target_path.to_path_buf(),
+            stage_path: stage_path.to_path_buf(),
+            preserved_digest,
+            stage_cleaned,
+            reason: reason.to_owned(),
+            receipt_digest,
+        })
+    }
+
+    fn commit_atomic(
+        &self,
+        target_path: &Path,
+        checkpoint: &RsiConvergenceCheckpoint,
+    ) -> Result<CheckpointPromotionReceipt, CheckpointCommitError> {
+        self.commit_atomic_with_writer(target_path, checkpoint, |file, bytes| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+    }
+}
+
+fn validate_target_path(target_path: &Path) -> Result<(), CheckpointCommitError> {
+    if target_path.file_name().is_none() {
+        return Err(CheckpointCommitError::InvalidCheckpoint(format!(
+            "caminho de checkpoint sem nome de arquivo válido: '{}'",
+            target_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn target_parent_dir(target_path: &Path) -> &Path {
+    match target_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn allocate_stage_path(target_path: &Path) -> Result<PathBuf, CheckpointCommitError> {
+    let file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            CheckpointCommitError::InvalidCheckpoint(format!(
+                "nome de arquivo UTF-8 inválido para checkpoint: '{}'",
+                target_path.display()
+            ))
+        })?;
+    let seq = STAGE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".{file_name}.stage.{}.{seq}.tmp", std::process::id());
+    Ok(target_parent_dir(target_path).join(stage_name))
+}
+
+fn validate_lineage(
+    active: Option<&RsiConvergenceCheckpoint>,
+    candidate: &RsiConvergenceCheckpoint,
+) -> Result<Option<Digest32>, CheckpointCommitError> {
+    match active {
+        Some(current) => {
+            if candidate.epoch <= current.epoch {
+                return Err(CheckpointCommitError::StaleEpoch {
+                    active_epoch: current.epoch,
+                    candidate_epoch: candidate.epoch,
+                });
+            }
+            if candidate.parent_digest != Some(current.payload_digest) {
+                return Err(CheckpointCommitError::ParentDigestMismatch {
+                    expected: Some(current.payload_digest),
+                    actual: candidate.parent_digest,
+                });
+            }
+            Ok(Some(current.payload_digest))
+        }
+        None => {
+            if candidate.parent_digest.is_some() {
+                return Err(CheckpointCommitError::ParentDigestMismatch {
+                    expected: None,
+                    actual: candidate.parent_digest,
+                });
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn read_and_verify_checkpoint(path: &Path) -> Result<RsiConvergenceCheckpoint, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("falha ao abrir checkpoint '{}': {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("falha ao ler checkpoint '{}': {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!(
+            "arquivo de checkpoint '{}' está vazio",
+            path.display()
+        ));
+    }
+    let checkpoint: RsiConvergenceCheckpoint = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("JSON de checkpoint inválido em '{}': {e}", path.display()))?;
+    checkpoint
+        .verify_integrity()
+        .map_err(|e| format!("integridade inválida em '{}': {e}", path.display()))?;
+    Ok(checkpoint)
+}
+
+fn sync_parent_dir(target_path: &Path) -> io::Result<()> {
+    let parent = target_parent_dir(target_path);
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+    }
+    Ok(())
 }
