@@ -1346,7 +1346,16 @@ contract ActionGateTest is Test {
         );
 
         bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32)"))),
+            0
+        );
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32,bytes32)"))),
+            0
+        );
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         ActionGate.GateResult memory replayRes = gate.executeRequestV2WithIdentity(req2, proof2);
@@ -1375,7 +1384,16 @@ contract ActionGateTest is Test {
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
         bytes32[] memory emptySiblings = new bytes32[](0);
 
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32)"))),
+            0
+        );
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32,bytes32)"))),
+            0
+        );
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // Expirada (expiresAt < block.timestamp).
@@ -1487,7 +1505,16 @@ contract ActionGateTest is Test {
         bytes32[] memory sibB = new bytes32[](1);
         sibB[0] = hA;
 
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32)"))),
+            0
+        );
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32,bytes32)"))),
+            0
+        );
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // 13a. PolicyId divergente -> REJECTED_IDENTITY_POLICY_MISMATCH.
@@ -1640,7 +1667,16 @@ contract ActionGateTest is Test {
         (ActionGate.ActionRequestV2 memory reqV2, bytes32 hashV2) =
             _buildSignedBasicRequestV2(PROPOSAL_HASH, MODEL_ID, 1, PROMPT);
 
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32)"))),
+            0
+        );
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32,bytes32)"))),
+            0
+        );
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // Sem bypass em executeAction e executeRequestV2 quando G0 é obrigatório.
@@ -1832,7 +1868,16 @@ contract ActionGateTest is Test {
             proof: abi.encode(publicCommitment)
         });
 
-        vm.expectCall(address(safetyPlane), abi.encodeWithSelector(ISafetyPlane.evaluateAction.selector), 0);
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32)"))),
+            0
+        );
+        vm.expectCall(
+            address(safetyPlane),
+            abi.encodeWithSelector(bytes4(keccak256("evaluateAction(bytes32,bytes32,bytes32,bytes32)"))),
+            0
+        );
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 0);
 
         // 16a. Hash público Fase 0 (somente dados de CredentialLeafRegistered) -> REJECTED_INVALID_IDENTITY_PROOF.

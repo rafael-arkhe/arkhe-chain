@@ -67,7 +67,8 @@ _STRUCT_FIELD_RE = re.compile(
     r"\b(?:bytes\d*|uint\d*|int\d*|bool|address|string)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;"
 )
 _PREFLIGHT_FN_HEADER_RE = re.compile(r"\bfunction\s+_preflightAndExecute\s*\(")
-_IS_ACTION_ALLOWED_FN_HEADER_RE = re.compile(r"\bfunction\s+_isActionAllowed\s*\(")
+_IS_ACTION_ALLOWED_INTERNAL_FN_HEADER_RE = re.compile(r"\bfunction\s+_isActionAllowed\s*\(")
+_IS_ACTION_ALLOWED_FN_HEADER_RE = re.compile(r"\bfunction\s+isActionAllowed\s*\(")
 _NON_DECISION_PREFIXES = ("PROOF_SCHEME_", "SCHEME_")
 _ACTION_GATE_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("verify_identity_g0", re.compile(r"\b_verifyIdentityG0\s*\(")),
@@ -457,11 +458,18 @@ def build_seams_manifest(src_dir: Path = SRC_DIR) -> dict:
         _ACTION_GATE_STEP_PATTERNS,
         "ActionGate._preflightAndExecute",
     )
-    safety_body = extract_solidity_block(
-        texts["SafetyPlane.sol"],
-        _IS_ACTION_ALLOWED_FN_HEADER_RE,
-        "SafetyPlane.isActionAllowed",
-    )
+    if _IS_ACTION_ALLOWED_INTERNAL_FN_HEADER_RE.search(texts["SafetyPlane.sol"]):
+        safety_body = extract_solidity_block(
+            texts["SafetyPlane.sol"],
+            _IS_ACTION_ALLOWED_INTERNAL_FN_HEADER_RE,
+            "SafetyPlane._isActionAllowed",
+        )
+    else:
+        safety_body = extract_solidity_block(
+            texts["SafetyPlane.sol"],
+            _IS_ACTION_ALLOWED_FN_HEADER_RE,
+            "SafetyPlane.isActionAllowed",
+        )
     safety_plane_checks = extract_ordered_steps(
         safety_body,
         _SAFETY_PLANE_CHECK_PATTERNS,

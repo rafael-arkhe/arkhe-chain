@@ -111,7 +111,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 <!-- BEGIN:AGIEVM_ABI_HASHES -->
 | Contrato / Interface | Arquivo ABI | `abi_sha256` | `file_sha256` |
 | --- | --- | --- | --- |
-| `ActionGate` | `ActionGate.json` | `9f60e973a6497490943d0d6a4d9682eb16462528c509bc4af068d388333721ba` | `eb8da2889287831294df9ac47db69dcf42d3d09a9faadc43df4179bc7279b3da` |
+| `ActionGate` | `ActionGate.json` | `fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae` | `c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937` |
 | `AegisPolicyRegistry` | `AegisPolicyRegistry.json` | `183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece` | `45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1` |
 | `AgiN1GateFacade` | `AgiN1GateFacade.json` | `e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6` | `e055b8adcc1083b9beeabfe1645a0b6273b9b77ab63611b3a8d77d99e053c315` |
 | `AutomataDcapQuoteAdapter` | `AutomataDcapQuoteAdapter.json` | `054544b6d3c0b0235be75591ec4ca12bd541da74df45a833119b5021234784ba` | `36faff83a2f832c0bdfd086952f2719d5c0b260f167202f28a7a5e573b0be20c` |
@@ -126,7 +126,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 | `ModelRegistry` | `ModelRegistry.json` | `6956785b11161832c2bf6ac2e10754467e0a294fe5e6104f5e30449688c0347b` | `d1268900fa81392d741d85e41959575623afb4e577658ff10a29964d82e0457c` |
 | `PqStarkVerifierAdapter` | `PqStarkVerifierAdapter.json` | `1cf87a6cdf6705d213797492aed0b74c7374b2f07776075b53d35dd68a0525d7` | `a077f81e998b5cfba3c1c4f1b311b77ef65047f21daf6ae338d8264eff005610` |
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
-| `SafetyPlane` | `SafetyPlane.json` | `359ff862cce37e205cea9e36ef8db2d16cd1fc07d0c262eee29d6d48ddb6a037` | `9e37d0ef1e3e961aad3ea9fa77e55e2002a113d78338fedd8cd5406385d0b495` |
+| `SafetyPlane` | `SafetyPlane.json` | `b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320` | `21d4911409db07ac52e675c1444d2fe110ebeb38a6616100a0a88dd8fce8fe77` |
 | `SeamS6AxiomaticCore` | `SeamS6AxiomaticCore.json` | `52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48` | `7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120` |
 | `SeamS7AuthorityVerifier` | `SeamS7AuthorityVerifier.json` | `af5dda7b8d63659d3641e20c41ca0a7bd5eadf1c90f786f69028c795f4b22caa` | `34b45a75bc9e71e3bbfcbb5034c73b3341b6da08441370bac1a651d83d945733` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |

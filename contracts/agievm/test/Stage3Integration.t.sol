@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {DeployStage3} from "../script/DeployStage3.s.sol";
 import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
@@ -834,6 +835,15 @@ contract Stage3IntegrationTest {
         assert(badRes.reasonCode == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
         assert(gate.lastNonce(signerKey) == 0);
 
+        // Modo estrito de actionScope rejeita bytes32(0) fail-closed.
+        safetyPlane.setRequireActionScope(true);
+        ActionGate.ActionRequestV2 memory emptyScopeReq =
+            _buildSignedV2Request(1, bytes32(0), 0, bytes32(0), 0, bytes32(0));
+        ActionGate.GateResult memory emptyRes = gate.executeRequestV2(emptyScopeReq);
+        assert(!emptyRes.approved);
+        assert(emptyRes.reasonCode == ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+        assert(gate.lastNonce(signerKey) == 0);
+
         // Escopo compatível com PolicyRecord.actionScope aprova e avança o nonce.
         ActionGate.ActionRequestV2 memory okReq = _buildSignedV2Request(1, validScope, 0, bytes32(0), 0, bytes32(0));
         ActionGate.GateResult memory okRes = gate.executeRequestV2(okReq);
@@ -869,6 +879,7 @@ contract Stage3IntegrationTest {
         safetyPlane.setDefaultMaxGas(500_000);
         safetyPlane.setModelMaxGas(heavyModelId, 25_000);
         assert(safetyPlane.effectiveMaxGas(heavyModelId) == 25_000);
+        assert(safetyPlane.getEffectiveMaxGas(heavyModelId) == 25_000);
 
         ActionGate.ActionRequestV2 memory req;
         req.proposalHash = keccak256(abi.encode(PROPOSAL_HASH, heavyModelId, uint256(1)));
@@ -889,6 +900,7 @@ contract Stage3IntegrationTest {
 
         // Aumentar o teto acima do consumo real permite a execução com o mesmo nonce (que não foi consumido).
         safetyPlane.setModelMaxGas(heavyModelId, 1_500_000);
+        assert(safetyPlane.getEffectiveMaxGas(heavyModelId) == 1_500_000);
         ActionGate.GateResult memory okRes = gate.executeRequestV2(req);
         assert(okRes.approved);
         assert(okRes.reasonCode == ReasonCodes.APPROVED);
@@ -896,7 +908,132 @@ contract Stage3IntegrationTest {
         assert(anchor.sequence() == 1);
     }
 
-    /// 10. Enforcement on-chain de passos HTN (`CAP_HTN_STEP`): aprova cadeia causal válida e rejeita passo fora de ordem ou pai inexistente.
+    /// 10. ActionGate ancora metadados HTN (`planId`, `stepIndex`, `parentReceiptHash`) no recibo V2 e no WormGraphReceiptAnchor.
+    function testStage3AnchorsHtnReceiptMetadata() public {
+        WormGraphReceiptAnchor anchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(anchor);
+
+        bytes32 planId = keccak256("htn-plan-stage3-001");
+        bytes32 validScope = keccak256("scope:chat:governed");
+        bytes memory pubkey = abi.encodePacked(eoaSigner);
+
+        // Passo 0 (raiz do plano HTN)
+        ActionGate.ActionRequestV2 memory req0;
+        req0.proposalHash = keccak256("proposal-htn-step-0");
+        req0.modelId = MODEL_ID;
+        req0.nonce = 1;
+        req0.prompt = PROMPT;
+        req0.pubkey = pubkey;
+        req0.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req0.actionScope = validScope;
+        req0.planId = planId;
+        req0.stepIndex = 0;
+        req0.parentReceiptHash = bytes32(0);
+        req0.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req0));
+
+        vm.recordLogs();
+        ActionGate.GateResult memory res0 = gate.executeRequestV2(req0);
+        Vm.Log[] memory logs0 = vm.getRecordedLogs();
+        assert(res0.approved);
+        assert(res0.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 1);
+        assert(anchor.latestReceiptHash() == res0.receiptHash);
+
+        bytes32 v2Topic0 = keccak256(
+            "ActionReceiptV2Anchored(bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,uint8,string,bytes32,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32)"
+        );
+        bool foundV2Log0 = false;
+        for (uint256 i = 0; i < logs0.length; i++) {
+            if (logs0[i].emitter == address(gate) && logs0[i].topics[0] == v2Topic0) {
+                foundV2Log0 = true;
+                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash,,) = abi.decode(
+                    logs0[i].data,
+                    (
+                        uint256,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        uint256,
+                        uint8,
+                        string,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        uint256,
+                        bytes32,
+                        bytes32,
+                        bytes32
+                    )
+                );
+                assert(loggedPlanId == planId);
+                assert(loggedStepIndex == 0);
+                assert(loggedParentReceiptHash == bytes32(0));
+            }
+        }
+        assert(foundV2Log0);
+
+        // Passo 1 (encadeado causalmente ao recibo do passo 0)
+        ActionGate.ActionRequestV2 memory req1;
+        req1.proposalHash = keccak256("proposal-htn-step-1");
+        req1.modelId = MODEL_ID;
+        req1.nonce = 2;
+        req1.prompt = PROMPT;
+        req1.pubkey = pubkey;
+        req1.signatureScheme = ReasonCodes.SCHEME_ECDSA_SECP256K1;
+        req1.actionScope = validScope;
+        req1.planId = planId;
+        req1.stepIndex = 1;
+        req1.parentReceiptHash = res0.receiptHash;
+        req1.signature = _signEcdsa(EOA_PK, gate.computeRequestV2MessageHash(req1));
+
+        vm.recordLogs();
+        ActionGate.GateResult memory res1 = gate.executeRequestV2(req1);
+        Vm.Log[] memory logs1 = vm.getRecordedLogs();
+        assert(res1.approved);
+        assert(res1.reasonCode == ReasonCodes.APPROVED);
+        assert(anchor.sequence() == 2);
+        assert(anchor.getReceipt(2).parentHash == res0.receiptHash);
+
+        bool foundV2Log1 = false;
+        for (uint256 i = 0; i < logs1.length; i++) {
+            if (logs1[i].emitter == address(gate) && logs1[i].topics[0] == v2Topic0) {
+                foundV2Log1 = true;
+                (,,,,,,,,,,,,, bytes32 loggedPlanId, uint256 loggedStepIndex, bytes32 loggedParentReceiptHash,,) = abi.decode(
+                    logs1[i].data,
+                    (
+                        uint256,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        uint256,
+                        uint8,
+                        string,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        bytes32,
+                        uint256,
+                        bytes32,
+                        bytes32,
+                        bytes32
+                    )
+                );
+                assert(loggedPlanId == planId);
+                assert(loggedStepIndex == 1);
+                assert(loggedParentReceiptHash == res0.receiptHash);
+            }
+        }
+        assert(foundV2Log1);
+    }
+
+    /// 11. Enforcement on-chain de passos HTN (`CAP_HTN_STEP`): aprova cadeia causal válida e rejeita passo fora de ordem ou pai inexistente.
     function testStage3RejectsOutOfOrderHtnStep() public {
         bytes32 validScope = keccak256("scope:chat:governed");
         bytes32 planId = keccak256("htn-plan-stage3-001");
@@ -968,7 +1105,27 @@ contract Stage3IntegrationTest {
         assert(prog2.initialized && prog2.lastStepIndex == 2 && prog2.lastReceiptHash == step2Res.receiptHash);
     }
 
-    /// 11. Guardrail 1 (teste de consumidor Stage 3): bloqueia execução sem conjunção `S3 && S7`
+    /// 12. Costura de deploy: `DeployStage3.s.sol` conecta `SignatureVerifierRouter`, `WormGraphReceiptAnchor` e `IChatModel`.
+    function testStage3DeployScriptWiresRouterAnchorAndCustomChatModel() public {
+        DeployStage3 deployScript = new DeployStage3();
+        MockChatModel customModel =
+            new MockChatModel("custom-chatevm-stage3", bytes("custom-reply"), keccak256("custom-salt"));
+
+        DeployStage3.Deployment memory deployed =
+            deployScript.run(address(customModel), address(ed25519Verifier), address(0), false);
+
+        assert(address(deployed.gate.signatureVerifier()) == address(deployed.verifierRouter));
+        assert(address(deployed.safetyPlane.signatureVerifier()) == address(deployed.verifierRouter));
+        assert(address(deployed.gate.receiptAnchor()) == address(deployed.receiptAnchor));
+        assert(deployed.receiptAnchor.actionGate() == address(deployed.gate));
+        assert(deployed.safetyPlane.defaultMaxGas() == deployScript.DEFAULT_MAX_GAS());
+        assert(deployed.registry.resolve(deployScript.DEFAULT_MODEL_ID()) == address(customModel));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_EIP1271) != address(0));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_P256_SECP256R1) != address(0));
+        assert(deployed.verifierRouter.resolveVerifier(ReasonCodes.SCHEME_ED25519) == address(ed25519Verifier));
+    }
+
+    /// 13. Guardrail 1 (teste de consumidor Stage 3): bloqueia execução sem conjunção `S3 && S7`
     ///     e faz curto-circuito para `G_FAIL` com `chat_calls = 0` em falhas de G0-G4 ou S7.
     function test_seamS7_blocksExecutionWithoutConjunctionAndShortCircuitsToGFail() public {
         ActionGate ungatedS7 = new ActionGate(safetyPlane, router, modelRegistry, GATE_VERSION, POLICY_ID);

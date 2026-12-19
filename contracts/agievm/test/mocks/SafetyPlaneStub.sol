@@ -245,16 +245,6 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
     }
 
     /// @inheritdoc ISafetyPlane
-    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
-        external
-        view
-        override
-        returns (bool allowed, bytes32 reasonCode)
-    {
-        return isActionAllowed(proposalHash, modelId);
-    }
-
-    /// @inheritdoc ISafetyPlaneV2
     function isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32)
         external
         view
@@ -264,7 +254,17 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
         return isActionAllowed(proposalHash, modelId);
     }
 
-    /// @inheritdoc ISafetyPlaneV2
+    /// @inheritdoc ISafetyPlane
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32)
+        external
+        view
+        override
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        return isActionAllowed(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlane
     function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32, bytes32)
         external
         view
@@ -287,6 +287,11 @@ contract SafetyPlaneStub is ISafetyPlaneV2 {
         returns (bool allowed, bytes32 reasonCode)
     {
         return isActionAllowed(proposalHash, modelId);
+    }
+
+    /// @inheritdoc ISafetyPlane
+    function getEffectiveMaxGas(bytes32) external pure override returns (uint256) {
+        return 0;
     }
 
     /// @inheritdoc ISafetyPlane

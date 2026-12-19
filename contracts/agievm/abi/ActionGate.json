@@ -2247,6 +2247,24 @@
         {
           "indexed": false,
           "internalType": "bytes32",
+          "name": "planId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "stepIndex",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "parentReceiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
           "name": "constitutionalRoot",
           "type": "bytes32"
         },
@@ -2917,7 +2935,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "9f60e973a6497490943d0d6a4d9682eb16462528c509bc4af068d388333721ba",
+  "abi_sha256": "fb9512e7953c7f60cc8c0902b1e69f1c2b3dbc36f0c20d4c195941e84a3f9aae",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
