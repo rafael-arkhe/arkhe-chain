@@ -5,10 +5,11 @@
 
 use arkhe_ask::{
     custody::{
-        run_batch_sealer_worker, BatchSealer, BatchSealerConfig, CustodyBatchRecord,
-        CustodyReceiptResponse, CustodyReceiptStore, HttpOtsCalendarClient, InMemoryCustodyStore,
-        OtsCalendarClient, PendingCustodyReceipt, PendingOtsBatch, ReceiptStatus,
-        SealedReceiptUpdate, DEFAULT_OTS_CONCURRENCY,
+        run_batch_sealer_worker, run_ots_upgrader_worker, BatchSealer, BatchSealerConfig,
+        CustodyBatchRecord, CustodyReceiptResponse, CustodyReceiptStore, HttpOtsCalendarClient,
+        InMemoryCustodyStore, OtsCalendarClient, OtsProofUpgrader, OtsSubmission,
+        PendingCustodyReceipt, PendingOtsBatch, ReceiptStatus, SealedReceiptUpdate,
+        DEFAULT_OTS_CONCURRENCY,
     },
     events::{AskCustodyConfig, PgProofJournal, ProofJournal, SealedBatchSqlExecutor},
     pipeline::{AskResponse, CitationProof, StoredChunk},
@@ -575,16 +576,27 @@ async fn supervised_batch_sealer_worker_seals_upgrades_and_drains_cleanly() {
         Some(ots_client),
         sealer_cfg.batch_max_size,
     ));
+    let ots_upgrader = Arc::new(sealer.ots_upgrader());
+    let ots_upgrade_interval = sealer_cfg.ots_upgrade_interval;
 
     let mut supervisor = WorkerSupervisor::new(Duration::from_secs(2));
     supervisor.spawn("custody_batch_sealer", move |shutdown| async move {
         run_batch_sealer_worker(sealer, sealer_cfg, BackoffPolicy::default(), shutdown).await;
     });
+    supervisor.spawn("custody_ots_upgrader", move |shutdown| async move {
+        run_ots_upgrader_worker(
+            ots_upgrader,
+            ots_upgrade_interval,
+            BackoffPolicy::default(),
+            shutdown,
+        )
+        .await;
+    });
 
     let ask_resp = post_ask(&app, "tenant-alpha", "Australia").await;
     let receipt_id = ask_resp.custody_receipt_id.expect("receipt id");
 
-    // Wait briefly for the supervised background worker to seal and anchor the receipt.
+    // Wait briefly for the supervised background workers to seal and anchor the receipt.
     let mut anchored = false;
     for _ in 0..40 {
         let (status, body) = get_receipt(&app, "tenant-alpha", &receipt_id).await;
@@ -603,12 +615,269 @@ async fn supervised_batch_sealer_worker_seals_upgrades_and_drains_cleanly() {
     }
     assert!(
         anchored,
-        "supervised worker should seal and anchor pending receipt"
+        "supervised workers should seal and anchor pending receipt"
     );
     assert_eq!(tsa.calls.load(Ordering::SeqCst), 1);
 
     let report = supervisor.drain().await;
-    assert!(report.is_clean(), "worker must drain cleanly on shutdown");
+    assert!(report.is_clean(), "workers must drain cleanly on shutdown");
+    let _ = ots_shutdown.send(());
+}
+
+#[derive(Clone)]
+struct HangingUpgradeOtsState {
+    base_url: String,
+    upgrade_started: Arc<tokio::sync::Notify>,
+    upgrade_calls: Arc<AtomicUsize>,
+}
+
+async fn hanging_ots_post_digest(
+    State(state): State<HangingUpgradeOtsState>,
+    body: Bytes,
+) -> (StatusCode, Bytes) {
+    assert_eq!(body.len(), 32);
+    let mut response_ops = encode_ots_append_sha256(b"arkhe-hanging-ots-nonce");
+    response_ops.extend_from_slice(&encode_pending_attestation(&state.base_url));
+    (StatusCode::OK, Bytes::from(response_ops))
+}
+
+async fn hanging_ots_get_timestamp(
+    State(state): State<HangingUpgradeOtsState>,
+    Path(_commitment_hex): Path<String>,
+) -> (StatusCode, Bytes) {
+    state.upgrade_calls.fetch_add(1, Ordering::SeqCst);
+    state.upgrade_started.notify_waiters();
+    // Hang indefinitely to simulate an unresponsive OTS calendar upgrade endpoint.
+    std::future::pending::<()>().await;
+    unreachable!()
+}
+
+async fn spawn_hanging_ots_calendar() -> (
+    String,
+    HangingUpgradeOtsState,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let state = HangingUpgradeOtsState {
+        base_url: base_url.clone(),
+        upgrade_started: Arc::new(tokio::sync::Notify::new()),
+        upgrade_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/digest", post(hanging_ots_post_digest))
+        .route("/timestamp/{commitment}", get(hanging_ots_get_timestamp))
+        .with_state(state.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (base_url, state, tx)
+}
+
+#[tokio::test]
+async fn ask_sealer_local_seal_not_blocked_by_ots_timeout() {
+    let now_secs = current_unix_secs();
+    let (custody_cfg, _tsa) = build_custody_config(now_secs);
+    let store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
+    let app = router_with_custody(
+        corpus(),
+        Box::new(EchoProvider),
+        None,
+        store.clone(),
+        store.clone(),
+    );
+
+    let (ots_url, ots_state, ots_shutdown) = spawn_hanging_ots_calendar().await;
+    let ots_client: Arc<dyn OtsCalendarClient> =
+        Arc::new(HttpOtsCalendarClient::new(vec![ots_url]).unwrap());
+
+    let sealer_cfg = BatchSealerConfig {
+        batch_interval: Duration::from_millis(20),
+        batch_max_size: 16,
+        ots_upgrade_interval: Duration::from_millis(20),
+        ots_calendars: vec![],
+        ..BatchSealerConfig::default()
+    };
+    let sealer = Arc::new(BatchSealer::new(
+        store.clone(),
+        custody_cfg.clone(),
+        Some(ots_client),
+        sealer_cfg.batch_max_size,
+    ));
+    let ots_upgrader = Arc::new(sealer.ots_upgrader());
+    let ots_upgrade_interval = sealer_cfg.ots_upgrade_interval;
+
+    let mut supervisor = WorkerSupervisor::new(Duration::from_secs(2));
+    supervisor.spawn("custody_batch_sealer", move |shutdown| async move {
+        run_batch_sealer_worker(sealer, sealer_cfg, BackoffPolicy::default(), shutdown).await;
+    });
+    supervisor.spawn("custody_ots_upgrader", move |shutdown| async move {
+        run_ots_upgrader_worker(
+            ots_upgrader,
+            ots_upgrade_interval,
+            BackoffPolicy::default(),
+            shutdown,
+        )
+        .await;
+    });
+
+    // 1. Seed a first receipt so a sealed batch with a pending OTS commitment exists,
+    //    causing the OTS upgrader worker to enter the hanging GET /timestamp/{commitment}.
+    let first = post_ask(&app, "tenant-alpha", "Australia").await;
+    let first_id = first.custody_receipt_id.expect("first receipt id");
+
+    let mut first_sealed = false;
+    for _ in 0..40 {
+        let (status, body) = get_receipt(&app, "tenant-alpha", &first_id).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CustodyReceiptResponse = serde_json::from_slice(&body).unwrap();
+        if resp.status == ReceiptStatus::Sealed {
+            first_sealed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(first_sealed, "first receipt should be sealed locally");
+
+    // Wait until the OTS upgrader worker is actively hung inside GET /timestamp/{commitment}.
+    if ots_state.upgrade_calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::timeout(Duration::from_secs(2), ots_state.upgrade_started.notified())
+            .await
+            .expect("OTS upgrader worker must start polling the hanging calendar");
+    }
+    assert!(ots_state.upgrade_calls.load(Ordering::SeqCst) >= 1);
+
+    // 2. While the OTS upgrade HTTP poll is hung, submit a new receipt and assert that
+    //    local batch sealing still completes promptly without waiting for OTS timeout.
+    let second = post_ask(&app, "tenant-alpha", "Canada").await;
+    let second_id = second.custody_receipt_id.expect("second receipt id");
+    let start = std::time::Instant::now();
+    let mut second_sealed = false;
+    while start.elapsed() < Duration::from_millis(800) {
+        let (status, body) = get_receipt(&app, "tenant-alpha", &second_id).await;
+        assert_eq!(status, StatusCode::OK);
+        let resp: CustodyReceiptResponse = serde_json::from_slice(&body).unwrap();
+        if resp.status == ReceiptStatus::Sealed {
+            resp.bundle
+                .as_ref()
+                .expect("sealed bundle")
+                .verify_offline(&resp.envelope, &custody_cfg.trust)
+                .expect("second sealed bundle must verify offline");
+            second_sealed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        second_sealed,
+        "local batch sealing must not be blocked while OTS upgrade polling hangs"
+    );
+
+    // 3. Shutdown must drain cleanly even while the OTS mock server is still hanging.
+    let report = supervisor.drain().await;
+    assert!(
+        report.is_clean(),
+        "supervised sealer and OTS upgrader must drain cleanly on cancellation"
+    );
+    let _ = ots_shutdown.send(());
+}
+
+struct FlakyFirstBatchOtsClient {
+    inner: Arc<dyn OtsCalendarClient>,
+    fail_first_upgrade: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl OtsCalendarClient for FlakyFirstBatchOtsClient {
+    async fn submit_digest(&self, digest: &[u8; 32]) -> Result<OtsSubmission, String> {
+        self.inner.submit_digest(digest).await
+    }
+
+    async fn upgrade_commitment(
+        &self,
+        calendar_url: &str,
+        commitment: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if self.fail_first_upgrade.swap(false, Ordering::SeqCst) {
+            return Err("simulated calendar error on first batch".into());
+        }
+        self.inner
+            .upgrade_commitment(calendar_url, commitment)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn ots_upgrader_continues_past_failing_batch_and_upgrades_healthy_batch() {
+    let now_secs = current_unix_secs();
+    let (custody_cfg, _tsa) = build_custody_config(now_secs);
+    let store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
+    let app = router_with_custody(
+        corpus(),
+        Box::new(EchoProvider),
+        None,
+        store.clone(),
+        store.clone(),
+    );
+
+    let (ots_url, ots_state, ots_shutdown) = spawn_mock_ots_calendar(890_999).await;
+    let http_ots: Arc<dyn OtsCalendarClient> =
+        Arc::new(HttpOtsCalendarClient::new(vec![ots_url]).unwrap());
+    let flaky_ots: Arc<dyn OtsCalendarClient> = Arc::new(FlakyFirstBatchOtsClient {
+        inner: http_ots,
+        fail_first_upgrade: AtomicBool::new(true),
+    });
+
+    let sealer = BatchSealer::new(
+        store.clone(),
+        custody_cfg.clone(),
+        Some(flaky_ots.clone()),
+        1,
+    );
+
+    // Seal two separate batches while calendar is still pending.
+    let r1 = post_ask(&app, "tenant-alpha", "Australia").await;
+    let id1 = r1.custody_receipt_id.expect("r1 receipt id");
+    sealer
+        .seal_pending_batch(now_secs)
+        .await
+        .unwrap()
+        .expect("batch 1 sealed");
+
+    let r2 = post_ask(&app, "tenant-alpha", "Canada").await;
+    let id2 = r2.custody_receipt_id.expect("r2 receipt id");
+    sealer
+        .seal_pending_batch(now_secs + 1)
+        .await
+        .unwrap()
+        .expect("batch 2 sealed");
+
+    // Flip calendar to anchored. The first upgrade call returns Err, but the second batch
+    // must still be upgraded in the same pass instead of aborting on the first error.
+    ots_state.anchored.store(true, Ordering::SeqCst);
+    let upgrader = OtsProofUpgrader::new(store.clone(), Some(flaky_ots));
+    let upgraded_first_pass = upgrader.upgrade_pending_ots_proofs().await.unwrap();
+    assert_eq!(upgraded_first_pass, 1);
+
+    // Second pass upgrades the remaining batch.
+    let upgraded_second_pass = upgrader.upgrade_pending_ots_proofs().await.unwrap();
+    assert_eq!(upgraded_second_pass, 1);
+
+    for rid in [&id1, &id2] {
+        let resp = store
+            .get_receipt("tenant-alpha", rid)
+            .await
+            .unwrap()
+            .expect("receipt present");
+        assert_eq!(resp.status, ReceiptStatus::Anchored);
+    }
+
     let _ = ots_shutdown.send(());
 }
 

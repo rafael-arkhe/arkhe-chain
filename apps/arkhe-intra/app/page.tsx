@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '@/lib/client';
 import type { Dashboard, User } from '@/lib/types';
-import { stateNames } from '@/lib/types';
+import { canAccessRoute, stateNames } from '@/lib/types';
 import { Badge, Empty, LoadingCards, Notice } from '@/components/ui';
 import { DocumentCard } from '@/components/document-list';
 
@@ -343,9 +343,15 @@ export default function Home() {
                 <dd>Não disponível</dd>
               </div>
             </dl>
-            <Link className="button secondary full" href="/auditoria">
-              Abrir trilha de auditoria
-            </Link>
+            {canAccessRoute('/auditoria', user.data?.role) ? (
+              <Link className="button secondary full" href="/auditoria">
+                Abrir trilha de auditoria
+              </Link>
+            ) : (
+              <Link className="button secondary full" href="/verificar">
+                Verificar evidências offline
+              </Link>
+            )}
           </section>
 
           <section className="trust-note">

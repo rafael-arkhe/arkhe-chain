@@ -3241,6 +3241,7 @@ pub const MARK_EVENTS_SEALED_BATCH_SQL: &str = "UPDATE ask_custody_receipts AS r
          $7::jsonb[] \
      ) AS u(receipt_id, envelope, leaf_index, leaf_count, mmr_inclusion_steps) \
      WHERE r.receipt_id = u.receipt_id \
+       AND r.receipt_id = ANY($3::text[]) \
        AND r.status = 'pending'";
 
 /// Contrato de execução SQL para persistência em lote de recibos selados.
