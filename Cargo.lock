@@ -1207,6 +1207,9 @@ name = "arkhe-ann-py"
 version = "0.1.0"
 dependencies = [
  "arkhe-ann-spec",
+ "arkhe-cognition-bridge",
+ "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "arkhe-p2p-core",
  "arkhe-rsi-verifier",
  "blake3",
