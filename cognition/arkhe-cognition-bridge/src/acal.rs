@@ -112,6 +112,20 @@ impl AcalProvenance {
         }
     }
 
+    /// Converte a proveniência para os campos canônicos `(provenance_tag, has_attestation_digest)`
+    /// da fronteira Lean 4 / WASM (`AcalEpistemic.validateAcalTauC`).
+    /// Variantes fora da tabela canônica Lean 4 (`RuntimeHttpObserved`) retornam `(u8::MAX, 0)`
+    /// para falhar fechado com `CODE_ERR_ACAL_INVALID_PROVENANCE` na fronteira WASM.
+    pub fn to_abi_tags(&self) -> (u8, u8) {
+        match self {
+            Self::InMemorySimulation => (0, 0),
+            Self::RuntimeHttpObserved => (u8::MAX, 0),
+            Self::HardwareAttested {
+                attestation_digest, ..
+            } => (1, u8::from(!attestation_digest.trim().is_empty())),
+        }
+    }
+
     /// Retorna o status epistemológico `τ` canônico que separa explicitamente
     /// simulação em memória (`DerivadoSimulacaoEmMemoria`) de runtime HTTP
     /// observado sem atestação de hardware (`RuntimeObservadoNaoAtestado`).
@@ -253,6 +267,20 @@ impl AcalTauLabel {
             Self::NaoEncontrado => "NÃO ENCONTRADO",
         }
     }
+
+    /// Converte o rótulo `τ` para o tag canônico da fronteira Lean 4 / WASM (`0..=4`).
+    /// Rótulos fora da tabela canônica Lean 4 (`Indeterminado`) retornam `u8::MAX`
+    /// para falhar fechado com `CODE_ERR_ACAL_INVALID_TAU` na fronteira WASM.
+    pub const fn to_abi_tag(self) -> u8 {
+        match self {
+            Self::Confirmado => 0,
+            Self::Reportado => 1,
+            Self::Derivado => 2,
+            Self::Hipotese => 3,
+            Self::NaoEncontrado => 4,
+            Self::Indeterminado => u8::MAX,
+        }
+    }
 }
 
 /// Modo de lesão controlada solicitável via ponte IPC somente leitura.
@@ -275,6 +303,17 @@ impl AcalLesionMode {
             Self::Broadcast => "broadcast",
             Self::AttentionSchema => "attention_schema",
             Self::ProcessSelfModel => "process_self_model",
+        }
+    }
+
+    /// Converte o modo de lesão ACAL para o bit canônico da máscara Lean 4 / WASM (`0x00..=0x08`).
+    pub const fn to_lesion_mask(self) -> u8 {
+        match self {
+            Self::None => 0x00,
+            Self::Metacognition => 0x01,
+            Self::Broadcast => 0x02,
+            Self::AttentionSchema => 0x04,
+            Self::ProcessSelfModel => 0x08,
         }
     }
 
@@ -1498,6 +1537,108 @@ mod tests {
             lesioned_mimicry.validate(),
             Err(AcalSchemaError::UngroundedSelfReport(_))
         ));
+    }
+
+    #[test]
+    fn validate_tau_matches_wasm_core_validator_exhaustively() {
+        use arkhe_verify_core::agi_invariants::{
+            validate_acal_tau, CODE_ERR_ACAL_INVALID_PROVENANCE, CODE_ERR_ACAL_INVALID_TAU,
+            CODE_ERR_ACAL_LESION_ACTIVE, CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH, CODE_OK,
+        };
+
+        let all_taus = [
+            AcalTauLabel::Confirmado,
+            AcalTauLabel::Reportado,
+            AcalTauLabel::Derivado,
+            AcalTauLabel::Hipotese,
+            AcalTauLabel::NaoEncontrado,
+        ];
+        let all_provs = [
+            AcalProvenance::InMemorySimulation,
+            AcalProvenance::HardwareAttested {
+                attestation_digest: String::new(),
+                afir_receipt_digest: None,
+                mmr_leaf_digest: None,
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest: "   ".into(),
+                afir_receipt_digest: None,
+                mmr_leaf_digest: None,
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest: format!("sha256:{}", "ab".repeat(32)),
+                afir_receipt_digest: Some(format!("blake3:{}", "cd".repeat(32))),
+                mmr_leaf_digest: Some(format!("blake3:{}", "ef".repeat(32))),
+            },
+        ];
+        let all_lesions = [
+            AcalLesionMode::None,
+            AcalLesionMode::Metacognition,
+            AcalLesionMode::Broadcast,
+            AcalLesionMode::AttentionSchema,
+            AcalLesionMode::ProcessSelfModel,
+        ];
+
+        for prov in &all_provs {
+            let (prov_tag, has_digest) = prov.to_abi_tags();
+            assert_eq!(
+                validate_acal_tau(
+                    AcalTauLabel::Indeterminado.to_abi_tag(),
+                    prov_tag,
+                    has_digest,
+                    AcalLesionMode::None.to_lesion_mask(),
+                ),
+                CODE_ERR_ACAL_INVALID_TAU,
+                "INDETERMINADO deve falhar fechado na fronteira WASM para {prov:?}"
+            );
+            for &tau in &all_taus {
+                let rust_ok = prov.validate_tau(tau).is_ok();
+                let clean_code = validate_acal_tau(
+                    tau.to_abi_tag(),
+                    prov_tag,
+                    has_digest,
+                    AcalLesionMode::None.to_lesion_mask(),
+                );
+                assert_eq!(
+                    rust_ok,
+                    clean_code == CODE_OK,
+                    "divergência entre AcalProvenance::validate_tau e arkhe-verify-core para ({prov:?}, {tau:?})"
+                );
+                if !rust_ok {
+                    assert_eq!(clean_code, CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH);
+                }
+
+                for &lesion in &all_lesions {
+                    if lesion != AcalLesionMode::None {
+                        let lesioned_code = validate_acal_tau(
+                            tau.to_abi_tag(),
+                            prov_tag,
+                            has_digest,
+                            lesion.to_lesion_mask(),
+                        );
+                        assert_eq!(
+                            lesioned_code, CODE_ERR_ACAL_LESION_ACTIVE,
+                            "lesão ativa {lesion:?} deve bloquear fail-closed para ({prov:?}, {tau:?})"
+                        );
+                    }
+                }
+            }
+        }
+
+        let (runtime_prov_tag, runtime_has_digest) =
+            AcalProvenance::RuntimeHttpObserved.to_abi_tags();
+        for &tau in &all_taus {
+            assert_eq!(
+                validate_acal_tau(
+                    tau.to_abi_tag(),
+                    runtime_prov_tag,
+                    runtime_has_digest,
+                    AcalLesionMode::None.to_lesion_mask(),
+                ),
+                CODE_ERR_ACAL_INVALID_PROVENANCE,
+                "RuntimeHttpObserved deve falhar fechado na fronteira WASM para {tau:?}"
+            );
+        }
     }
 
     #[test]

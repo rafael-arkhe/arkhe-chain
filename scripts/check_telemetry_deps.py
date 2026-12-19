@@ -16,6 +16,10 @@ Checks:
    `local-observability`, while jobplan and solana-swap-firewall do not duplicate
    those services, and no Compose stack uses Compose v2 `include:` directives.
 7. Prometheus `file_sd_configs` JSON target files conform to the expected schema.
+8. Live `ops/prometheus/prometheus.yml` scrapes `runtime:8080/metrics` (`arkhe-runtime`)
+   and `mcp:8787/metrics` (`arkhe-provenance-mcp`) with `honor_labels: true` so all
+   `arkhe_acal_*` series referenced by `ops/prometheus/slo-rules.yml` (`arkhe_acal_slo_rules`)
+   reach Prometheus.
 """
 
 from __future__ import annotations
@@ -417,6 +421,94 @@ def check_grafana_datasource_contract(root: pathlib.Path = ROOT) -> list[str]:
     return errors
 
 
+def _parse_scrape_jobs(prometheus_text: str) -> dict[str, str]:
+    """Return mapping of job_name -> YAML text block under `scrape_configs:`."""
+    scrape_block = _extract_yaml_block(prometheus_text, "scrape_configs", indent=0)
+    if not scrape_block:
+        return {}
+    jobs: dict[str, list[str]] = {}
+    current_job: str | None = None
+    for raw_line in scrape_block.splitlines():
+        cleaned = _strip_yaml_comment(raw_line.rstrip("\r"))
+        if not cleaned.strip():
+            continue
+        match = re.match(r"^\s*-\s*job_name\s*:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", cleaned)
+        if match:
+            current_job = match.group(1)
+            jobs[current_job] = [cleaned]
+        elif current_job is not None:
+            jobs[current_job].append(cleaned)
+    return {name: "\n".join(lines) for name, lines in jobs.items()}
+
+
+def check_prometheus_live_scrape_contract(root: pathlib.Path = ROOT) -> list[str]:
+    """Verify live Prometheus scrapes runtime/mcp `/metrics` for `arkhe_acal_slo_rules`."""
+    errors: list[str] = []
+    prom_path = root / "ops/prometheus/prometheus.yml"
+    slo_path = root / "ops/prometheus/slo-rules.yml"
+
+    if not prom_path.is_file():
+        return ["missing ops/prometheus/prometheus.yml"]
+    if not slo_path.is_file():
+        return ["missing ops/prometheus/slo-rules.yml"]
+
+    prom_text = prom_path.read_text(encoding="utf-8")
+    jobs = _parse_scrape_jobs(prom_text)
+
+    required_jobs: tuple[tuple[str, str], ...] = (
+        ("arkhe-runtime", "runtime:8080"),
+        ("arkhe-provenance-mcp", "mcp:8787"),
+    )
+    for job_name, expected_target in required_jobs:
+        job_block = jobs.get(job_name)
+        if not job_block:
+            errors.append(
+                f"ops/prometheus/prometheus.yml: missing scrape job `{job_name}` targeting `{expected_target}`"
+            )
+            continue
+        if not re.search(rf"['\"]?{re.escape(expected_target)}['\"]?", job_block):
+            errors.append(
+                f"ops/prometheus/prometheus.yml: scrape job `{job_name}` must target `{expected_target}`"
+            )
+        if not re.search(r"^\s*honor_labels\s*:\s*true\s*$", job_block, flags=re.MULTILINE):
+            errors.append(
+                f"ops/prometheus/prometheus.yml: scrape job `{job_name}` must set `honor_labels: true`"
+            )
+        metrics_path_match = re.search(
+            r"^\s*metrics_path\s*:\s*['\"]?([^\s'\"]+)['\"]?\s*$",
+            job_block,
+            flags=re.MULTILINE,
+        )
+        if metrics_path_match and metrics_path_match.group(1) != "/metrics":
+            errors.append(
+                f"ops/prometheus/prometheus.yml: scrape job `{job_name}` must use `metrics_path: /metrics`"
+            )
+
+    slo_text = slo_path.read_text(encoding="utf-8")
+    acal_group_match = re.search(
+        r"-\s*name\s*:\s*arkhe_acal_slo_rules\b(.*?)(?=\n\s*-\s*name\s*:|\Z)",
+        slo_text,
+        flags=re.DOTALL,
+    )
+    if not acal_group_match:
+        errors.append("ops/prometheus/slo-rules.yml: missing `arkhe_acal_slo_rules` rule group")
+    else:
+        acal_metrics = sorted(
+            set(re.findall(r"\barkhe_acal_[a-z0-9_]+\b", acal_group_match.group(1)))
+        )
+        if not acal_metrics:
+            errors.append(
+                "ops/prometheus/slo-rules.yml: `arkhe_acal_slo_rules` must reference at least one `arkhe_acal_*` metric"
+            )
+        elif "arkhe-runtime" not in jobs:
+            errors.append(
+                "ops/prometheus/prometheus.yml: `arkhe_acal_slo_rules` references "
+                f"{', '.join(acal_metrics)} without an active `arkhe-runtime` scrape job"
+            )
+
+    return errors
+
+
 def check_compose_observability_contract(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     root_compose = root / "docker-compose.yml"
@@ -497,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(check_otel_collector_contract())
     errors.extend(check_alertmanager_config())
     errors.extend(check_prometheus_file_sd_contract())
+    errors.extend(check_prometheus_live_scrape_contract())
     errors.extend(check_grafana_datasource_contract())
     errors.extend(check_compose_observability_contract())
 
