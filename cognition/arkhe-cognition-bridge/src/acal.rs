@@ -684,6 +684,12 @@ pub enum AcalSchemaError {
     UngroundedSelfReport(String),
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
+    #[error("lesão ACAL '{target}' não aplicada (applied={applied}, active_now={active_now})")]
+    LesionNotApplied {
+        target: String,
+        applied: bool,
+        active_now: bool,
+    },
     #[error("assinatura ML-DSA-65 de atestação ACAL inválida: {0}")]
     InvalidAttestationSignature(String),
     #[error("replay de telemetria ACAL detectado para signer '{signer_key_id}': nonce {nonce} <= último nonce {last_nonce}")]

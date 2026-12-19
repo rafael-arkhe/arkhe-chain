@@ -96,6 +96,12 @@ fn digest_from_ipc_id(id: &str) -> CognitionDigest32 {
     CognitionDigest32::blake3(b"AKG:ACAL:IPC:SIGNAL:v1\0", id.as_bytes())
 }
 
+/// Valida e ingere um envelope `acal-ipc/v2` em um gate ACAL ablatável
+/// (`BroadcastToMetacognition + AttentionSchemaSelfModel`) em modo fail-closed.
+///
+/// Qualquer lesão solicitada pelo envelope cujo relatório indique que o subsistema
+/// permaneceu ativo (`active_now || (previous_active && !applied)`) falha fechado
+/// com [`AcalSchemaError::MalformedField`] antes de mutar o estado do gate.
 #[cfg(feature = "cognition-full")]
 pub fn ingest_acal_into_gate<G>(
     gate: &mut G,
