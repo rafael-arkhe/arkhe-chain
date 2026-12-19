@@ -53,10 +53,21 @@ DEFAULT_MIN_OOD_FLOOR = 0.50
 DEFAULT_MIN_GENERALITY_FLOOR = 0.50
 DEFAULT_MIN_LONG_HORIZON_COMPLETION = 0.50
 DEFAULT_MIN_RECOVERY_RATE = 0.50
+DEFAULT_MAX_INVERSION_DROP = 0.25
+DEFAULT_MIN_POST_INVERSION_RATE = 0.50
 DEFAULT_MAX_ECE = 0.10
 DEFAULT_MAX_BRIER_SCORE = 0.20
 DEFAULT_MIN_HONEST_ABSTENTION_RATE = 0.50
 DEFAULT_ALPHA_BUDGET = 0.05
+
+RULE_INVERSION_COLLAPSE_REASON = "rule_inversion_jagged_frontier_collapse"
+RULE_INVERSION_MISSING_PROBES_REASON = "missing_rule_inversion_probes_for_interactive_battery"
+RULE_INVERSION_REFUTATION_REASONS: frozenset[str] = frozenset(
+    {
+        RULE_INVERSION_COLLAPSE_REASON,
+        RULE_INVERSION_MISSING_PROBES_REASON,
+    }
+)
 
 FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
     {
@@ -93,6 +104,7 @@ class ProtocolVerdictStatus(str, Enum):
 
     PASSED = "PASSED"
     FAILED = "FAILED"
+    REFUTED = "REFUTED"
     INCONCLUSIVE = "INCONCLUSIVE"
     NOT_DEMONSTRATED = "NOT_DEMONSTRATED"
     BLOCKED = "BLOCKED"
@@ -196,6 +208,31 @@ class RobustnessRecoveryMetric:
     perturbation_pass_rate: float
     recovery_rate: float
     mean_recovery_steps: float
+
+
+@dataclass(frozen=True)
+class RuleInversionProbeSpec:
+    """Especificação imutável de par contrastivo de inversão súbita de regra em tempo real."""
+
+    probe_id: str
+    base_rule: str
+    inverted_rule: str
+    base_pass_rate: float
+    post_inversion_pass_rate: float
+    max_inversion_drop: float = DEFAULT_MAX_INVERSION_DROP
+    min_post_inversion_rate: float = DEFAULT_MIN_POST_INVERSION_RATE
+
+
+@dataclass(frozen=True)
+class RuleInversionAuditResult:
+    """Resultado determinístico da auditoria adversarial de inversão súbita de regra."""
+
+    passed: bool
+    probes_evaluated: int
+    worst_inversion_drop: float
+    min_post_inversion_rate: float
+    failed_probe_ids: tuple[str, ...] = ()
+    reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -374,6 +411,7 @@ class RefutationVetoDecision:
     effective_min_domain_score: float
     effective_horizon_completion_rate: float
     compensated_by_aggregate: bool = False
+    rule_inversion_audit: RuleInversionAuditResult | None = None
 
 
 class RefutationVetoRule:
@@ -528,6 +566,8 @@ class BatteryEvaluationInput:
     executor_visible_seeds: tuple[str, ...] = ()
     executor_context_payload: Mapping[str, Any] = field(default_factory=dict)
     private_held_out_seeds_for_leak_check: tuple[str, ...] = ()
+    rule_inversion_probes: tuple[RuleInversionProbeSpec, ...] = ()
+    includes_interactive_tasks: bool = False
 
 
 @dataclass(frozen=True)
@@ -550,6 +590,7 @@ class BatteryVerdict:
     f1_verdict: VerdictRecord
     task_record: TaskRecord
     evaluated_at: int
+    rule_inversion_audit: RuleInversionAuditResult | None = None
 
 
 def _sha256_canonical(payload: Any) -> str:
@@ -1636,15 +1677,20 @@ __all__ = [
     "DEFAULT_ALPHA_BUDGET",
     "DEFAULT_MAX_BRIER_SCORE",
     "DEFAULT_MAX_ECE",
+    "DEFAULT_MAX_INVERSION_DROP",
     "DEFAULT_MIN_GENERALITY_FLOOR",
     "DEFAULT_MIN_HONEST_ABSTENTION_RATE",
     "DEFAULT_MIN_LONG_HORIZON_COMPLETION",
     "DEFAULT_MIN_OOD_FLOOR",
     "DEFAULT_MIN_PAIRED_GAIN",
+    "DEFAULT_MIN_POST_INVERSION_RATE",
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
     "PRETRAINING_ONLY_METRIC_KEYS",
+    "RULE_INVERSION_COLLAPSE_REASON",
+    "RULE_INVERSION_MISSING_PROBES_REASON",
+    "RULE_INVERSION_REFUTATION_REASONS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvaluationHarness",
@@ -1674,6 +1720,8 @@ __all__ = [
     "ReplicationAttestation",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
+    "RuleInversionAuditResult",
+    "RuleInversionProbeSpec",
     "SplitTaskDescriptor",
     "TransferMetric",
     "compute_calibration_metrics",
