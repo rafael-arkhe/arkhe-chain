@@ -1744,7 +1744,226 @@ def format_human_parity_report_ptbr(
     e emite relatório estruturado integralmente em português do Brasil, preservando a disciplina
     epistêmica do protocolo F2 (nunca declarando AGI global validada).
     """
-    raise NotImplementedError("Formatação pt-BR de paridade humana ainda não implementada.")
+    if verdict is None and paired_summary is None:
+        raise AgiEvalProtocolError(
+            "Informe ao menos BatteryVerdict ou PairedComparisonSummary para gerar o "
+            "relatório em pt-BR.",
+            reason="missing_report_input",
+            invariant="F0-I03",
+        )
+
+    if verdict is not None:
+        if not isinstance(verdict, BatteryVerdict):
+            raise AgiEvalProtocolError(
+                "Parâmetro 'verdict' deve ser uma instância válida de BatteryVerdict.",
+                reason="invalid_battery_verdict",
+                invariant="F0-I03",
+            )
+        if verdict.global_agi_validated:
+            raise AgiEvalProtocolError(
+                "BatteryVerdict F2 não pode declarar global_agi_validated=True (F0-I02).",
+                reason="invalid_global_agi_claim_in_f2",
+                invariant="F0-I02",
+            )
+
+    if paired_summary is not None:
+        if not isinstance(paired_summary, PairedComparisonSummary):
+            raise AgiEvalProtocolError(
+                "Parâmetro 'paired_summary' deve ser uma instância válida de "
+                "PairedComparisonSummary.",
+                reason="invalid_paired_comparison_summary",
+                invariant="F0-I03",
+            )
+        _require_int(paired_summary.wins, "paired_summary.wins", min_value=0)
+        _require_int(paired_summary.losses, "paired_summary.losses", min_value=0)
+        _require_int(paired_summary.total_evaluated, "paired_summary.total_evaluated", min_value=1)
+        _require_int(paired_summary.regressions, "paired_summary.regressions", min_value=0)
+        _require_finite(paired_summary.paired_gain, "paired_summary.paired_gain")
+        _require_finite(
+            paired_summary.p_value,
+            "paired_summary.p_value",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        _require_finite(
+            paired_summary.alpha_spent,
+            "paired_summary.alpha_spent",
+            min_value=0.0,
+            max_value=1.0,
+            strictly_positive=True,
+        )
+
+    if capability_profile is not None:
+        _validate_capability_profile(capability_profile)
+
+    spread_threshold = _require_finite(
+        frontier_spread_threshold,
+        "frontier_spread_threshold",
+        min_value=0.0,
+        max_value=1.0,
+        strictly_positive=True,
+    )
+
+    lines: list[str] = [f"# {PTBR_REPORT_HEADERS['title']}"]
+
+    if verdict is not None:
+        status_label = PTBR_VERDICT_STATUS_LABELS[verdict.status]
+        global_agi_label = PTBR_VERDICT_STATUS_LABELS[verdict.global_agi_status]
+        lines.extend(
+            [
+                "",
+                f"## {PTBR_REPORT_HEADERS['verdict_section']}",
+                f"- {PTBR_METRIC_LABELS['protocol_version']}: {verdict.protocol_version}",
+                f"- {PTBR_METRIC_LABELS['experiment_id']}: {verdict.experiment_id}",
+                f"- {PTBR_METRIC_LABELS['task_id']}: {verdict.task_id}",
+                f"- {PTBR_METRIC_LABELS['battery_status']}: {status_label}",
+                f"- {PTBR_METRIC_LABELS['global_agi_status']}: {global_agi_label}",
+                f"- {PTBR_METRIC_LABELS['global_agi_validated']}: Não",
+            ]
+        )
+        if verdict.refuted_criteria:
+            lines.extend(["", f"### {PTBR_REPORT_HEADERS['refutations_section']}"])
+            for criterion in verdict.refuted_criteria:
+                label = PTBR_REFUTATION_LABELS.get(
+                    criterion,
+                    f"Critério de refutação acionado: {criterion}",
+                )
+                lines.append(f"- {label}")
+
+    metrics: Mapping[str, float] = verdict.measurement.metrics if verdict is not None else {}
+
+    lines.extend(["", f"## {PTBR_REPORT_HEADERS['paired_section']}"])
+    if paired_summary is not None:
+        ties = max(0, paired_summary.total_evaluated - paired_summary.wins - paired_summary.losses)
+        lines.extend(
+            [
+                f"- {PTBR_METRIC_LABELS['wins']}: {paired_summary.wins}",
+                f"- {PTBR_METRIC_LABELS['losses']}: {paired_summary.losses}",
+                f"- {PTBR_METRIC_LABELS['ties']}: {ties}",
+                f"- {PTBR_METRIC_LABELS['total_evaluated']}: {paired_summary.total_evaluated}",
+                f"- {PTBR_METRIC_LABELS['paired_gain']}: {paired_summary.paired_gain:+.4f}",
+                f"- {PTBR_METRIC_LABELS['p_value']}: {paired_summary.p_value:.6f}",
+                f"- {PTBR_METRIC_LABELS['alpha_spent']}: {paired_summary.alpha_spent:.6f}",
+                f"- {PTBR_METRIC_LABELS['regressions']}: {paired_summary.regressions}",
+            ]
+        )
+    else:
+        if "paired_gain" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['paired_gain']}: {metrics['paired_gain']:+.4f}")
+        if "paired_p_value" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['p_value']}: {metrics['paired_p_value']:.6f}")
+        if "alpha_spent" in metrics:
+            lines.append(f"- {PTBR_METRIC_LABELS['alpha_spent']}: {metrics['alpha_spent']:.6f}")
+
+    generality_mean: float | None = None
+    generality_min: float | None = None
+    worst_domain: str | None = None
+    ood_score: float | None = None
+    transfer_ratio: float | None = None
+    transfer_gap: float | None = None
+    long_horizon_completion: float | None = None
+    retention_score: float | None = None
+
+    if capability_profile is not None:
+        generality_mean = capability_profile.generality.mean_score
+        worst_domain, raw_min_score = min(
+            capability_profile.generality.domain_scores.items(),
+            key=lambda item: float(item[1]),
+        )
+        generality_min = min(capability_profile.generality.min_domain_score, float(raw_min_score))
+        ood_score = capability_profile.transfer.ood_score
+        transfer_ratio = capability_profile.transfer.transfer_ratio
+        transfer_gap = capability_profile.transfer.transfer_gap
+        computed_horizon_rate = min(
+            1.0,
+            capability_profile.long_horizon.completed_horizon_steps
+            / float(capability_profile.long_horizon.max_horizon_steps),
+        )
+        long_horizon_completion = min(
+            capability_profile.long_horizon.horizon_completion_rate,
+            computed_horizon_rate,
+        )
+        retention_score = capability_profile.retention_score
+    elif metrics:
+        generality_mean = metrics.get("generality_mean")
+        generality_min = metrics.get("generality_min")
+        ood_score = metrics.get("ood_score")
+        transfer_ratio = metrics.get("transfer_ratio")
+        long_horizon_completion = metrics.get("long_horizon_completion")
+        retention_score = metrics.get("retention_score")
+
+    frontier_spread: float | None = None
+    if generality_mean is not None and generality_min is not None:
+        frontier_spread = round(max(0.0, generality_mean - generality_min), 6)
+
+    lines.extend(["", f"## {PTBR_REPORT_HEADERS['frontier_section']}"])
+    if generality_mean is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['generality_mean']}: {generality_mean:.4f}")
+    if generality_min is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['generality_min']}: {generality_min:.4f}")
+    if frontier_spread is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['frontier_spread']}: {frontier_spread:.4f}")
+    if worst_domain is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['worst_domain']}: {worst_domain}")
+    if ood_score is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['ood_score']}: {ood_score:.4f}")
+    if transfer_ratio is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['transfer_ratio']}: {transfer_ratio:.4f}")
+    if long_horizon_completion is not None:
+        lines.append(
+            f"- {PTBR_METRIC_LABELS['long_horizon_completion']}: {long_horizon_completion:.4f}"
+        )
+    if retention_score is not None:
+        lines.append(f"- {PTBR_METRIC_LABELS['retention_score']}: {retention_score:.4f}")
+
+    refuted_set = set(verdict.refuted_criteria) if verdict is not None else set()
+    alerts: list[str] = []
+
+    if (
+        "generality_below_floor" in refuted_set
+        or (generality_min is not None and generality_min < DEFAULT_MIN_GENERALITY_FLOOR)
+        or (frontier_spread is not None and frontier_spread >= spread_threshold)
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["domain_collapse"])
+
+    if (
+        "ood_transfer_below_floor" in refuted_set
+        or (ood_score is not None and ood_score < DEFAULT_MIN_OOD_FLOOR)
+        or (transfer_gap is not None and transfer_gap >= spread_threshold)
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["ood_collapse"])
+
+    if "long_horizon_below_threshold" in refuted_set or (
+        long_horizon_completion is not None
+        and long_horizon_completion < DEFAULT_MIN_LONG_HORIZON_COMPLETION
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["horizon_collapse"])
+
+    if "retention_below_threshold" in refuted_set or (
+        retention_score is not None and retention_score < DEFAULT_MIN_RETENTION_SCORE
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["retention_collapse"])
+
+    if "capability_regression" in refuted_set or (
+        paired_summary is not None and paired_summary.regressions > 0
+    ):
+        alerts.append(PTBR_JAGGED_FRONTIER_ALERTS["regression_collapse"])
+
+    if alerts:
+        for alert in alerts:
+            lines.append(f"- {alert}")
+    else:
+        lines.append(f"- {PTBR_JAGGED_FRONTIER_ALERTS['ok']}")
+
+    lines.extend(
+        [
+            "",
+            f"## {PTBR_REPORT_HEADERS['epistemic_limits_section']}",
+            f"- {PTBR_JAGGED_FRONTIER_ALERTS['epistemic_disclaimer']}",
+        ]
+    )
+
+    return "\n".join(lines)
 
 
 __all__ = [
