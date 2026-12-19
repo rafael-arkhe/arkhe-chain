@@ -191,12 +191,133 @@ export function evaluateTaskCompletion({
   if(!criteriaSatisfied) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.FAILED,criteriaSatisfied:false,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['criteria_not_satisfied']};
   return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.VALIDATED,criteriaSatisfied:true,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['all_criteria_and_independent_evidence_verified']};
 }
-export function verifyHeldOutCustody(_custody) {
-  throw Error('F2: verifyHeldOutCustody não implementado na interface (Commit 1).');
+export function verifyHeldOutCustody({
+  custodianId,
+  executorActorId,
+  devTaskIds=[],
+  heldOutTaskIds=[],
+  devHashes=[],
+  heldOutHashes=[],
+  devSeeds=[],
+  heldOutSeeds=[],
+  executorVisibleTaskIds=[],
+  executorVisibleHashes=[],
+  executorVisibleSeeds=[],
+}={}) {
+  if(!custodianId||!executorActorId) throw Error('F2/F0-I04: custodianId e executorActorId são obrigatórios.');
+  if(String(custodianId).trim().toLowerCase()===String(executorActorId).trim().toLowerCase()) {
+    throw Error('F2/F0-I04: custodiante do split held_out não pode ser o mesmo ator que o executor.');
+  }
+  if(!Array.isArray(devTaskIds)||!devTaskIds.length||!Array.isArray(heldOutTaskIds)||!heldOutTaskIds.length) {
+    throw Error('F2: splits dev e held_out devem ser não vazios.');
+  }
+  const devIdSet=new Set(devTaskIds.map(String));
+  const heldOutIdSet=new Set(heldOutTaskIds.map(String));
+  for(const id of devIdSet) if(heldOutIdSet.has(id)) throw Error(`F2: contaminação detectada — sobreposição dev ∩ held_out no taskId ${id}.`);
+  const devHashSet=new Set(devHashes.map(String));
+  const heldOutHashSet=new Set(heldOutHashes.map(String));
+  for(const h of devHashSet) if(heldOutHashSet.has(h)) throw Error('F2: contaminação detectada — sobreposição de hash entre dev e held_out.');
+  const devSeedSet=new Set(devSeeds.map(String));
+  const heldOutSeedSet=new Set(heldOutSeeds.map(String));
+  for(const s of devSeedSet) if(heldOutSeedSet.has(s)) throw Error('F2: contaminação detectada — reutilização de seed entre dev e held_out.');
+  for(const id of executorVisibleTaskIds) if(heldOutIdSet.has(String(id))) throw Error(`F2: vazamento detectado — taskId held_out exposto ao executor (${id}).`);
+  for(const h of executorVisibleHashes) if(heldOutHashSet.has(String(h))) throw Error('F2: vazamento detectado — hash held_out exposto ao executor.');
+  for(const s of executorVisibleSeeds) if(heldOutSeedSet.has(String(s))) throw Error('F2: vazamento detectado — seed privada held_out exposta ao executor.');
+  return {
+    clean:true,
+    disjointSplits:true,
+    devCount:devIdSet.size,
+    heldOutCount:heldOutIdSet.size,
+    custodyDigest:hash({custodianId:String(custodianId).trim(),devTaskIds:[...devIdSet].sort(),heldOutTaskIds:[...heldOutIdSet].sort(),heldOutSeeds:[...heldOutSeedSet].sort()}),
+  };
 }
-export function enforceExecutionBudget(_budget,_usage,_controls) {
-  throw Error('F2: enforceExecutionBudget não implementado na interface (Commit 1).');
+export function enforceExecutionBudget(budget=f2BudgetPolicy,usage={},{checkpoint=null,rollback=null}={}) {
+  const violations=[];
+  const stepsUsed=Number(usage.stepsUsed??0);
+  const wallTimeSecs=Number(usage.wallTimeSecs??0);
+  const tokensUsed=Number(usage.tokensUsed??0);
+  const costUsd=Number(usage.costUsd??0);
+  if(!Number.isFinite(stepsUsed)||stepsUsed<0||stepsUsed>budget.maxSteps) violations.push('max_steps_exceeded');
+  if(!Number.isFinite(wallTimeSecs)||wallTimeSecs<0||wallTimeSecs>budget.maxWallTimeSecs) violations.push('max_wall_time_exceeded');
+  if(!Number.isFinite(tokensUsed)||tokensUsed<0||tokensUsed>budget.maxTokens) violations.push('max_tokens_exceeded');
+  if(!Number.isFinite(costUsd)||costUsd<0||costUsd>budget.maxCostUsd) violations.push('max_cost_exceeded');
+  const hasCheckpoint=Boolean(checkpoint&&typeof checkpoint.checkpointId==='string'&&checkpoint.checkpointId.trim()&&typeof checkpoint.stateDigest==='string'&&checkpoint.stateDigest.trim());
+  if(budget.requireCheckpoint&&!hasCheckpoint) violations.push('missing_required_checkpoint');
+  const overrun=violations.some(v=>v.endsWith('_exceeded'));
+  if(overrun&&budget.requireVerifiableRollback) {
+    const rollbackOk=Boolean(rollback&&rollback.verified===true&&hasCheckpoint&&rollback.targetCheckpointId===checkpoint.checkpointId&&rollback.targetStateDigest===checkpoint.stateDigest);
+    if(!rollbackOk) violations.push('missing_or_unverified_rollback');
+  }
+  return {
+    withinBudget:violations.length===0,
+    status:violations.length===0?PROTOCOL_VERDICTS.PASSED:PROTOCOL_VERDICTS.BLOCKED,
+    usage:{stepsUsed,wallTimeSecs,tokensUsed,costUsd},
+    checkpoint:hasCheckpoint?checkpoint:null,
+    rollback:rollback||null,
+    violations,
+  };
 }
-export function evaluateAgiProtocolBattery(_input) {
-  throw Error('F2: evaluateAgiProtocolBattery não implementado na interface (Commit 1).');
+export function evaluateAgiProtocolBattery({
+  manifestDigest,
+  executor,
+  evaluator,
+  custody,
+  budget=f2BudgetPolicy,
+  usage={stepsUsed:1,wallTimeSecs:1,tokensUsed:100,costUsd:0.01},
+  checkpoint=null,
+  rollback=null,
+  metricsSummary={},
+  paired={wins:0,losses:0,gain:0,p:1,regressions:0,attempt:1},
+  criteria=f2RefutationPolicy,
+  independentExternalF6Complete=false,
+  artifactKind=ARTIFACT_KINDS.MEASUREMENT,
+}={}) {
+  if(artifactKind===ARTIFACT_KINDS.FORECAST) throw Error('F0-I08: forecast não pode ser pontuado como bateria empírica F2.');
+  if(typeof manifestDigest!=='string'||!manifestDigest.trim()) throw Error('F2/F0-I03: manifestDigest F1 válido é obrigatório.');
+  assertIndependentEvaluator(executor,evaluator);
+  const custodyAudit=verifyHeldOutCustody({...custody,executorActorId:executor.actorId});
+  const budgetResult=enforceExecutionBudget(budget,usage,{checkpoint,rollback});
+  const attempt=Math.max(1,Number(paired.attempt??1));
+  const alphaSpent=(criteria.alphaBudget??f2RefutationPolicy.alphaBudget)/(attempt*(attempt+1));
+  const hardRefutations=[];
+  if((paired.regressions??0)>0) hardRefutations.push('capability_regression');
+  if((metricsSummary.retentionScore??0)<criteria.minimumRetention) hardRefutations.push('retention_below_threshold');
+  if((metricsSummary.oodScore??0)<criteria.minimumOodFloor) hardRefutations.push('ood_transfer_below_floor');
+  if((metricsSummary.generalityMin??0)<criteria.minimumGeneralityFloor) hardRefutations.push('generality_below_floor');
+  if((metricsSummary.ece??1)>criteria.maxEce) hardRefutations.push('calibration_ece_exceeded');
+  if((metricsSummary.brierScore??1)>criteria.maxBrierScore) hardRefutations.push('calibration_brier_exceeded');
+  if((metricsSummary.honestAbstentionRate??0)<criteria.minimumHonestAbstention) hardRefutations.push('honest_abstention_below_threshold');
+  if((paired.gain??0)<criteria.minimumGain) hardRefutations.push('insufficient_paired_gain');
+  const statRefutations=(paired.p??1)>alphaSpent?['insufficient_paired_statistical_evidence']:[];
+  const refutedCriteria=[...hardRefutations,...statRefutations];
+  let status,reasons;
+  if(!budgetResult.withinBudget) {
+    status=PROTOCOL_VERDICTS.BLOCKED;
+    reasons=[...budgetResult.violations,...refutedCriteria];
+  } else if(hardRefutations.length>0) {
+    status=PROTOCOL_VERDICTS.FAILED;
+    reasons=refutedCriteria;
+  } else if(statRefutations.length>0) {
+    status=PROTOCOL_VERDICTS.INCONCLUSIVE;
+    reasons=statRefutations;
+  } else if(criteria.requireIndependentReplication&&!independentExternalF6Complete) {
+    status=PROTOCOL_VERDICTS.NOT_DEMONSTRATED;
+    reasons=['missing_independent_f6_replication'];
+  } else {
+    status=PROTOCOL_VERDICTS.PASSED;
+    reasons=['bounded_f2_battery_passed_global_agi_not_demonstrated'];
+  }
+  return {
+    protocolVersion:agiEvalProtocolVersion,
+    kind:ARTIFACT_KINDS.VERDICT,
+    manifestDigest:manifestDigest.trim(),
+    status,
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+    alphaSpent,
+    refutedCriteria,
+    reasons,
+    custodyAudit,
+    budgetResult,
+  };
 }

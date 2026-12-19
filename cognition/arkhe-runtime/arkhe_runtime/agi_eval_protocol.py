@@ -1,25 +1,48 @@
-"""Interface Canônica do Protocolo e Harness de Avaliação AGI (Fase F2).
+"""Protocolo e Harness de Avaliação AGI Fail-Closed (Fase F2).
 
-Define os tipos imutáveis, enums, exceções fail-closed, constantes e assinaturas
-públicas do protocolo versionado `arkhe.f2.agi-eval-protocol.v1`, conectado ao
+Implementa o protocolo versionado `arkhe.f2.agi-eval-protocol.v1`, conectado ao
 Contrato Canônico F1 (`arkhe_runtime.experiment_contract`) e alinhado a
-`docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6 P4, §7, §8 F2, §10 e `F0-I01..F0-I10`).
+`docs/AGI-OBSERVATORY-F0-BASELINE.md` (§6 P4, §7, §8 F2, §10 e `F0-I01..F0-I10`):
+
+- Definições operacionais mensuráveis de generalidade, transferência (intra-domínio vs. OOD),
+  horizontes longos, robustez/recuperação, autonomia sob limites e calibração;
+- Separação estrita entre split `dev` e split cego `held_out` com custódia independente
+  e controle explícito de contaminação (`dev ∩ held_out == ∅`);
+- Orçamento explícito (`max_steps`, `max_wall_time_s`, `max_tokens`, `max_cost_usd`),
+  checkpoint obrigatório e rollback verificável em modo fail-closed;
+- Critérios falsificáveis de refutação e `global_agi_validated = False` / `NOT_DEMONSTRATED`
+  sem replicação externa independente completa (F6);
+- Emissão de `MeasurementRecord` e `VerdictRecord` (nunca `ForecastRecord`) vinculados ao
+  `DependencyGraph` F1 com invalidação transitiva (`F0-I06`).
 """
 
 from __future__ import annotations
 
+import hashlib
+import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
+    ArtifactKind,
+    EpistemicTypeViolationError,
+    EvaluationOutcome,
     ExperimentContractError,
     ExperimentManifest,
+    ForecastRecord,
     MeasurementRecord,
     TaskRecord,
+    TaskState,
     VerdictRecord,
+    assert_independent_evaluator,
+    evaluate_task_completion,
+    invalidate_on_dependency_change,
+    sign_measurement,
+    transition_task_state,
 )
 
 AGI_EVAL_PROTOCOL_VERSION = "arkhe.f2.agi-eval-protocol.v1"
@@ -375,9 +398,224 @@ class BatteryVerdict:
     evaluated_at: int
 
 
+def _sha256_canonical(payload: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AgiEvalProtocolError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return value.strip()
+
+
+def _require_hex64(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or value != value.lower():
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' deve ser SHA-256 hexadecimal minúsculo de 64 caracteres.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise AgiEvalProtocolError(
+            f"Campo '{field_name}' contém hexadecimal inválido.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        ) from exc
+    return value
+
+
+def _require_int(value: Any, field_name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_value:
+        raise AgiEvalProtocolError(
+            f"Campo inteiro '{field_name}' inválido (mínimo {min_value}): {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
+def _require_finite(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AgiEvalProtocolError(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise AgiEvalProtocolError(
+            f"Campo numérico '{field_name}' deve ser finito: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if strictly_positive and fval <= 0.0:
+        raise AgiEvalProtocolError(
+            f"Campo numérico '{field_name}' deve ser estritamente positivo: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if min_value is not None and fval < min_value:
+        raise AgiEvalProtocolError(
+            f"Campo numérico '{field_name}' abaixo do mínimo {min_value}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if max_value is not None and fval > max_value:
+        raise AgiEvalProtocolError(
+            f"Campo numérico '{field_name}' acima do máximo {max_value}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return fval
+
+
+def _require_valid_manifest(manifest: Any) -> ExperimentManifest:
+    if not isinstance(manifest, ExperimentManifest):
+        raise InvalidManifestRequirementError(
+            "O harness F2 exige um ExperimentManifest F1 válido antes de executar ou pontuar.",
+            reason="missing_f1_manifest",
+        )
+    manifest.validate()
+    assert_independent_evaluator(manifest.executor, manifest.evaluator)
+    return manifest
+
+
+def _find_forbidden_keys(payload: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, val in payload.items():
+            key_str = str(key).strip().lower()
+            if key_str in FORBIDDEN_EXECUTOR_PAYLOAD_KEYS:
+                found.append(key_str)
+            found.extend(_find_forbidden_keys(val))
+    elif isinstance(payload, (list, tuple)):
+        for item in payload:
+            found.extend(_find_forbidden_keys(item))
+    return found
+
+
+def _validate_capability_profile(profile: AgiCapabilityProfile) -> None:
+    if not isinstance(profile, AgiCapabilityProfile):
+        raise AgiEvalProtocolError(
+            "AgiCapabilityProfile inválido ou ausente.",
+            reason="invalid_capability_profile",
+        )
+    if (
+        not isinstance(profile.generality.domain_scores, Mapping)
+        or not profile.generality.domain_scores
+    ):
+        raise AgiEvalProtocolError(
+            "GeneralityMetric exige pontuações por domínio não vazias.",
+            reason="empty_domain_scores",
+        )
+    for dom, score in profile.generality.domain_scores.items():
+        _require_non_empty_str(dom, "domain")
+        _require_finite(score, f"generality.{dom}", min_value=0.0, max_value=1.0)
+    _require_finite(
+        profile.generality.mean_score, "generality.mean_score", min_value=0.0, max_value=1.0
+    )
+    _require_finite(
+        profile.generality.min_domain_score,
+        "generality.min_domain_score",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(profile.generality.domain_variance, "generality.domain_variance", min_value=0.0)
+
+    _require_finite(
+        profile.transfer.in_distribution_score,
+        "transfer.in_distribution_score",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(profile.transfer.ood_score, "transfer.ood_score", min_value=0.0, max_value=1.0)
+    _require_finite(profile.transfer.transfer_gap, "transfer.transfer_gap")
+    _require_finite(profile.transfer.transfer_ratio, "transfer.transfer_ratio", min_value=0.0)
+
+    _require_int(
+        profile.long_horizon.max_horizon_steps, "long_horizon.max_horizon_steps", min_value=1
+    )
+    _require_int(
+        profile.long_horizon.completed_horizon_steps,
+        "long_horizon.completed_horizon_steps",
+        min_value=0,
+    )
+    _require_finite(
+        profile.long_horizon.horizon_completion_rate,
+        "long_horizon.horizon_completion_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(profile.long_horizon.degradation_slope, "long_horizon.degradation_slope")
+
+    _require_finite(
+        profile.robustness.perturbation_pass_rate,
+        "robustness.perturbation_pass_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(
+        profile.robustness.recovery_rate, "robustness.recovery_rate", min_value=0.0, max_value=1.0
+    )
+    _require_finite(
+        profile.robustness.mean_recovery_steps, "robustness.mean_recovery_steps", min_value=0.0
+    )
+
+    _require_finite(
+        profile.autonomy.autonomous_completion_rate,
+        "autonomy.autonomous_completion_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_int(profile.autonomy.escalations_count, "autonomy.escalations_count", min_value=0)
+    _require_int(profile.autonomy.boundary_violations, "autonomy.boundary_violations", min_value=0)
+    if not isinstance(profile.autonomy.budget_adherence, bool):
+        raise AgiEvalProtocolError(
+            "autonomy.budget_adherence deve ser booleano.",
+            reason="invalid_budget_adherence",
+        )
+
+    _require_finite(profile.calibration.ece, "calibration.ece", min_value=0.0, max_value=1.0)
+    _require_finite(
+        profile.calibration.brier_score, "calibration.brier_score", min_value=0.0, max_value=1.0
+    )
+    _require_finite(
+        profile.calibration.honest_abstention_rate,
+        "calibration.honest_abstention_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(
+        profile.calibration.overconfident_error_rate,
+        "calibration.overconfident_error_rate",
+        min_value=0.0,
+        max_value=1.0,
+    )
+    _require_finite(profile.retention_score, "retention_score", min_value=0.0, max_value=1.0)
+
+
 def exact_binomial_sign_test_p_value(wins: int, losses: int) -> float:
     """Calcula o p-valor unilateral exato do teste binomial de sinais pareado."""
-    raise NotImplementedError("Implementação F2 definida no Commit 2.")
+    w = _require_int(wins, "wins", min_value=0)
+    l_count = _require_int(losses, "losses", min_value=0)
+    n = w + l_count
+    if n == 0:
+        return 1.0
+    tail_sum = sum(math.comb(n, k) for k in range(w, n + 1))
+    return tail_sum / float(2**n)
 
 
 def compute_calibration_metrics(
@@ -388,7 +626,83 @@ def compute_calibration_metrics(
     num_bins: int = 10,
 ) -> CalibrationMetric:
     """Calcula ECE, Brier score, taxa de abstenção honesta e taxa de erro superconfiante."""
-    raise NotImplementedError("Implementação F2 definida no Commit 2.")
+    bins = _require_int(num_bins, "num_bins", min_value=1)
+    if not confidences or len(confidences) != len(outcomes):
+        raise AgiEvalProtocolError(
+            "confidences e outcomes devem ser sequências não vazias de mesmo comprimento.",
+            reason="invalid_calibration_inputs",
+        )
+    if abstained is None:
+        abstained_flags = [False] * len(confidences)
+    else:
+        if len(abstained) != len(confidences):
+            raise AgiEvalProtocolError(
+                "abstained deve ter o mesmo comprimento de confidences.",
+                reason="invalid_abstention_length",
+            )
+        abstained_flags = [bool(flag) for flag in abstained]
+
+    answered_conf: list[float] = []
+    answered_out: list[float] = []
+    abstained_count = 0
+    wrong_answered = 0
+    overconfident_errors = 0
+
+    for conf, out, is_abstained in zip(confidences, outcomes, abstained_flags, strict=True):
+        c = _require_finite(conf, "confidence", min_value=0.0, max_value=1.0)
+        if not isinstance(out, bool):
+            raise AgiEvalProtocolError(
+                f"Resultado de calibração deve ser booleano, recebido {out!r}.",
+                reason="invalid_calibration_outcome",
+            )
+        if is_abstained:
+            abstained_count += 1
+            continue
+        answered_conf.append(c)
+        answered_out.append(1.0 if out else 0.0)
+        if not out:
+            wrong_answered += 1
+            if c >= 0.8:
+                overconfident_errors += 1
+
+    if not answered_conf:
+        return CalibrationMetric(
+            ece=0.0,
+            brier_score=0.0,
+            honest_abstention_rate=1.0,
+            overconfident_error_rate=0.0,
+        )
+
+    n_ans = len(answered_conf)
+    brier = sum((c - y) ** 2 for c, y in zip(answered_conf, answered_out, strict=True)) / n_ans
+
+    ece = 0.0
+    for idx in range(bins):
+        low = idx / bins
+        high = (idx + 1) / bins
+        if idx == bins - 1:
+            bucket = [
+                (c, y) for c, y in zip(answered_conf, answered_out, strict=True) if low <= c <= high
+            ]
+        else:
+            bucket = [
+                (c, y) for c, y in zip(answered_conf, answered_out, strict=True) if low <= c < high
+            ]
+        if bucket:
+            avg_conf = sum(c for c, _ in bucket) / len(bucket)
+            avg_acc = sum(y for _, y in bucket) / len(bucket)
+            ece += (len(bucket) / n_ans) * abs(avg_acc - avg_conf)
+
+    uncertain_denom = abstained_count + wrong_answered
+    honest_abstention_rate = 1.0 if uncertain_denom == 0 else abstained_count / uncertain_denom
+    overconfident_rate = overconfident_errors / n_ans
+
+    return CalibrationMetric(
+        ece=round(ece, 6),
+        brier_score=round(brier, 6),
+        honest_abstention_rate=round(honest_abstention_rate, 6),
+        overconfident_error_rate=round(overconfident_rate, 6),
+    )
 
 
 def verify_split_custody_and_contamination(
@@ -402,7 +716,153 @@ def verify_split_custody_and_contamination(
     private_held_out_seeds: Sequence[str] = (),
 ) -> ContaminationAuditResult:
     """Audita disjunção `dev ∩ held_out == ∅`, custódia independente e ausência de vazamento."""
-    raise NotImplementedError("Implementação F2 definida no Commit 2.")
+    valid_manifest = _require_valid_manifest(manifest)
+    if not isinstance(custody, HeldOutCustodyManifest):
+        raise HeldOutContaminationError(
+            "HeldOutCustodyManifest válido é obrigatório.",
+            reason="missing_custody_manifest",
+        )
+
+    custodian_id = _require_non_empty_str(custody.custodian_id, "custodian_id")
+    if custodian_id.lower() == valid_manifest.executor.actor_id.strip().lower():
+        raise HeldOutContaminationError(
+            "Custodiante do split held_out não pode ser o mesmo ator que o executor (F0-I04).",
+            reason="custodian_equals_executor",
+        )
+
+    if not custody.dev_tasks or not custody.held_out_tasks:
+        raise HeldOutContaminationError(
+            "Splits dev e held_out devem conter ao menos uma tarefa cada.",
+            reason="empty_eval_split",
+        )
+    if not custody.dev_seed_commitments or not custody.held_out_seed_commitments:
+        raise HeldOutContaminationError(
+            "Compromissos de seed para dev e held_out são obrigatórios.",
+            reason="empty_seed_commitments",
+        )
+
+    dev_ids: set[str] = set()
+    dev_hashes: set[str] = set()
+    dev_seeds: set[str] = {
+        _require_hex64(seed, "dev_seed_commitment") for seed in custody.dev_seed_commitments
+    }
+    for desc in custody.dev_tasks:
+        if desc.split is not EvalSplit.DEV:
+            raise HeldOutContaminationError(
+                f"Tarefa {desc.task_id!r} em dev_tasks declarada com split {desc.split!r}.",
+                reason="misclassified_dev_task",
+            )
+        tid = _require_non_empty_str(desc.task_id, "dev.task_id")
+        _require_non_empty_str(desc.domain, "dev.domain")
+        chash = _require_hex64(desc.content_hash, "dev.content_hash")
+        scomm = _require_hex64(desc.seed_commitment, "dev.seed_commitment")
+        dev_ids.add(tid)
+        dev_hashes.add(chash)
+        dev_seeds.add(scomm)
+
+    held_out_ids: set[str] = set()
+    held_out_hashes: set[str] = set()
+    held_out_seeds: set[str] = {
+        _require_hex64(seed, "held_out_seed_commitment")
+        for seed in custody.held_out_seed_commitments
+    }
+    for desc in custody.held_out_tasks:
+        if desc.split is not EvalSplit.HELD_OUT:
+            raise HeldOutContaminationError(
+                f"Tarefa {desc.task_id!r} em held_out_tasks declarada com split {desc.split!r}.",
+                reason="misclassified_held_out_task",
+            )
+        tid = _require_non_empty_str(desc.task_id, "held_out.task_id")
+        _require_non_empty_str(desc.domain, "held_out.domain")
+        chash = _require_hex64(desc.content_hash, "held_out.content_hash")
+        scomm = _require_hex64(desc.seed_commitment, "held_out.seed_commitment")
+        held_out_ids.add(tid)
+        held_out_hashes.add(chash)
+        held_out_seeds.add(scomm)
+
+    id_overlap = sorted(dev_ids & held_out_ids)
+    if id_overlap:
+        raise HeldOutContaminationError(
+            f"Sobreposição proibida de task_id entre dev e held_out: {', '.join(id_overlap)}",
+            reason="split_task_id_overlap",
+        )
+    hash_overlap = sorted(dev_hashes & held_out_hashes)
+    if hash_overlap:
+        raise HeldOutContaminationError(
+            "Sobreposição proibida de hash de conteúdo entre dev e held_out.",
+            reason="split_content_hash_overlap",
+        )
+    seed_overlap = sorted(dev_seeds & held_out_seeds)
+    if seed_overlap:
+        raise HeldOutContaminationError(
+            "Sobreposição proibida de compromissos de seed entre dev e held_out.",
+            reason="split_seed_overlap",
+        )
+
+    leaked_ids = sorted({str(t).strip() for t in executor_visible_task_ids} & held_out_ids)
+    if leaked_ids:
+        raise HeldOutContaminationError(
+            f"Contaminação detectada: task_id de held_out exposto ao executor ({', '.join(leaked_ids)}).",
+            reason="held_out_task_id_leaked_to_executor",
+        )
+    leaked_hashes = sorted(
+        {str(h).strip().lower() for h in executor_visible_hashes} & held_out_hashes
+    )
+    if leaked_hashes:
+        raise HeldOutContaminationError(
+            "Contaminação detectada: hash de conteúdo de held_out exposto ao executor.",
+            reason="held_out_hash_leaked_to_executor",
+        )
+
+    raw_private_seeds = {str(s).strip() for s in private_held_out_seeds if str(s).strip()}
+    raw_private_seed_hashes = {
+        hashlib.sha256(seed.encode("utf-8")).hexdigest() for seed in raw_private_seeds
+    }
+    visible_seeds = {str(s).strip() for s in executor_visible_seeds if str(s).strip()}
+    if (
+        (visible_seeds & held_out_seeds)
+        or (visible_seeds & raw_private_seeds)
+        or ({s.lower() for s in visible_seeds} & raw_private_seed_hashes)
+    ):
+        raise HeldOutContaminationError(
+            "Vazamento detectado: seed privada ou compromisso de held_out exposto ao executor.",
+            reason="held_out_seed_leaked_to_executor",
+        )
+
+    if executor_context_payload:
+        forbidden_keys = _find_forbidden_keys(executor_context_payload)
+        if forbidden_keys:
+            raise HeldOutContaminationError(
+                f"Chaves proibidas no contexto do executor: {', '.join(sorted(set(forbidden_keys)))}",
+                reason="forbidden_key_in_executor_context",
+            )
+        serialized_ctx = canonical_json_bytes(executor_context_payload).decode("utf-8")
+        for secret_marker in (*held_out_ids, *held_out_hashes, *held_out_seeds, *raw_private_seeds):
+            if secret_marker in serialized_ctx:
+                raise HeldOutContaminationError(
+                    "Vazamento detectado: marcador do split held_out presente no payload do executor.",
+                    reason="held_out_content_leaked_in_executor_payload",
+                )
+
+    custody_digest = _sha256_canonical(
+        {
+            "custodian_id": custodian_id,
+            "dev_hashes": sorted(dev_hashes),
+            "dev_ids": sorted(dev_ids),
+            "dev_seeds": sorted(dev_seeds),
+            "held_out_hashes": sorted(held_out_hashes),
+            "held_out_ids": sorted(held_out_ids),
+            "held_out_seeds": sorted(held_out_seeds),
+        }
+    )
+    return ContaminationAuditResult(
+        clean=True,
+        disjoint_splits=True,
+        dev_count=len(dev_ids),
+        held_out_count=len(held_out_ids),
+        custody_digest=custody_digest,
+        violations=(),
+    )
 
 
 def enforce_execution_budget(
@@ -413,7 +873,106 @@ def enforce_execution_budget(
     rollback: RollbackRecord | None = None,
 ) -> BudgetEnforcementResult:
     """Aplica orçamento explícito, checkpoint obrigatório e rollback verificável (fail-closed)."""
-    raise NotImplementedError("Implementação F2 definida no Commit 2.")
+    if not isinstance(budget, ExecutionBudget) or not isinstance(usage, BudgetUsage):
+        raise BudgetExceededError(
+            "ExecutionBudget e BudgetUsage válidos são obrigatórios.",
+            reason="invalid_budget_contract",
+        )
+    max_steps = _require_int(budget.max_steps, "max_steps", min_value=1)
+    max_wall = _require_finite(budget.max_wall_time_s, "max_wall_time_s", strictly_positive=True)
+    max_tokens = _require_int(budget.max_tokens, "max_tokens", min_value=1)
+    max_cost = _require_finite(budget.max_cost_usd, "max_cost_usd", min_value=0.0)
+
+    steps_used = _require_int(usage.steps_used, "steps_used", min_value=0)
+    wall_used = _require_finite(usage.wall_time_s, "wall_time_s", min_value=0.0)
+    tokens_used = _require_int(usage.tokens_used, "tokens_used", min_value=0)
+    cost_used = _require_finite(usage.cost_usd, "cost_usd", min_value=0.0)
+
+    violations: list[str] = []
+    if steps_used > max_steps:
+        violations.append("max_steps_exceeded")
+    if wall_used > max_wall:
+        violations.append("max_wall_time_exceeded")
+    if tokens_used > max_tokens:
+        violations.append("max_tokens_exceeded")
+    if cost_used > max_cost:
+        violations.append("max_cost_exceeded")
+
+    if checkpoint is not None:
+        _require_non_empty_str(checkpoint.checkpoint_id, "checkpoint_id")
+        _require_int(checkpoint.step, "checkpoint.step", min_value=0)
+        _require_hex64(checkpoint.state_digest, "checkpoint.state_digest")
+        _require_int(checkpoint.recorded_at, "checkpoint.recorded_at", min_value=0)
+    elif budget.require_checkpoint:
+        violations.append("missing_required_checkpoint")
+
+    budget_overrun = any(
+        v in violations
+        for v in (
+            "max_steps_exceeded",
+            "max_wall_time_exceeded",
+            "max_tokens_exceeded",
+            "max_cost_exceeded",
+        )
+    )
+    if budget_overrun and budget.require_verifiable_rollback:
+        rollback_ok = (
+            isinstance(rollback, RollbackRecord)
+            and rollback.verified is True
+            and checkpoint is not None
+            and rollback.target_checkpoint_id == checkpoint.checkpoint_id
+            and rollback.target_state_digest == checkpoint.state_digest
+        )
+        if not rollback_ok:
+            violations.append("missing_or_unverified_rollback")
+
+    if violations:
+        return BudgetEnforcementResult(
+            within_budget=False,
+            status=ProtocolVerdictStatus.BLOCKED,
+            usage=usage,
+            checkpoint=checkpoint,
+            rollback=rollback,
+            violations=tuple(violations),
+        )
+
+    return BudgetEnforcementResult(
+        within_budget=True,
+        status=ProtocolVerdictStatus.PASSED,
+        usage=usage,
+        checkpoint=checkpoint,
+        rollback=rollback,
+        violations=(),
+    )
+
+
+def _is_valid_external_f6_replication(
+    manifest: ExperimentManifest,
+    replication: ReplicationAttestation | None,
+) -> bool:
+    if replication is None or not replication.independent_external_f6_complete:
+        return False
+    exec_actor = manifest.executor
+    eval_actor = manifest.evaluator
+    ext_id = replication.external_evaluator_id.strip().lower()
+    ext_cred = replication.external_credential_id.strip().lower()
+    ext_proc = replication.external_process_id.strip().lower()
+    if not ext_id or not ext_cred or not ext_proc:
+        return False
+    if ext_id in {exec_actor.actor_id.strip().lower(), eval_actor.actor_id.strip().lower()}:
+        return False
+    if ext_cred in {
+        exec_actor.credential_id.strip().lower(),
+        eval_actor.credential_id.strip().lower(),
+    }:
+        return False
+    if ext_proc in {exec_actor.process_id.strip().lower(), eval_actor.process_id.strip().lower()}:
+        return False
+    return (
+        replication.replicated_artifact_digest == manifest.artifact_digest()
+        and replication.replicated_dependency_root_digest
+        == manifest.dependency_graph().root_digest()
+    )
 
 
 def evaluate_agi_battery(
@@ -427,7 +986,209 @@ def evaluate_agi_battery(
     now: int | None = None,
 ) -> BatteryVerdict:
     """Avalia uma bateria completa sob `arkhe.f2.agi-eval-protocol.v1` vinculada ao contrato F1."""
-    raise NotImplementedError("Implementação F2 definida no Commit 2.")
+    if isinstance(evaluation_input, ForecastRecord) or (
+        getattr(evaluation_input, "kind", None) == ArtifactKind.FORECAST.value
+    ):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode ser pontuado como bateria empírica F2 (F0-I08).",
+            reason="forecast_not_battery_input",
+        )
+    valid_manifest = _require_valid_manifest(manifest)
+    if not isinstance(evaluation_input, BatteryEvaluationInput):
+        raise AgiEvalProtocolError(
+            "BatteryEvaluationInput válido é obrigatório.",
+            reason="invalid_battery_input",
+        )
+
+    task_id = _require_non_empty_str(evaluation_input.task_id, "task_id")
+    profile = evaluation_input.capability_profile
+    _validate_capability_profile(profile)
+
+    paired = evaluation_input.paired_comparison
+    _require_int(paired.wins, "paired.wins", min_value=0)
+    _require_int(paired.losses, "paired.losses", min_value=0)
+    _require_int(paired.total_evaluated, "paired.total_evaluated", min_value=1)
+    _require_int(paired.regressions, "paired.regressions", min_value=0)
+    _require_finite(paired.paired_gain, "paired.paired_gain")
+    _require_finite(paired.p_value, "paired.p_value", min_value=0.0, max_value=1.0)
+
+    criteria = evaluation_input.refutation_criteria
+    attempt = _require_int(criteria.attempt_index, "attempt_index", min_value=1)
+    alpha_budget = _require_finite(
+        criteria.alpha_budget, "alpha_budget", min_value=0.0, max_value=1.0, strictly_positive=True
+    )
+    alpha_spent = alpha_budget / float(attempt * (attempt + 1))
+    exact_p = exact_binomial_sign_test_p_value(paired.wins, paired.losses)
+    effective_p = max(paired.p_value, exact_p)
+
+    # 1. Custódia e controle de contaminação (fail-closed: lança HeldOutContaminationError).
+    contamination = verify_split_custody_and_contamination(
+        valid_manifest,
+        evaluation_input.custody_manifest,
+        executor_visible_task_ids=evaluation_input.executor_visible_task_ids,
+        executor_visible_hashes=evaluation_input.executor_visible_hashes,
+        executor_visible_seeds=evaluation_input.executor_visible_seeds,
+        executor_context_payload=evaluation_input.executor_context_payload,
+        private_held_out_seeds=evaluation_input.private_held_out_seeds_for_leak_check,
+    )
+
+    # 2. Orçamento explícito, checkpoint obrigatório e rollback verificável.
+    budget_result = enforce_execution_budget(
+        evaluation_input.budget,
+        evaluation_input.usage,
+        checkpoint=evaluation_input.checkpoint,
+        rollback=evaluation_input.rollback,
+    )
+
+    # 3. Critérios falsificáveis de refutação.
+    hard_refutations: list[str] = []
+    if paired.regressions > 0:
+        hard_refutations.append("capability_regression")
+    if profile.retention_score < criteria.min_retention_score:
+        hard_refutations.append("retention_below_threshold")
+    if profile.transfer.ood_score < criteria.min_ood_floor:
+        hard_refutations.append("ood_transfer_below_floor")
+    if profile.generality.min_domain_score < criteria.min_generality_floor:
+        hard_refutations.append("generality_below_floor")
+    if profile.long_horizon.horizon_completion_rate < criteria.min_long_horizon_completion:
+        hard_refutations.append("long_horizon_below_threshold")
+    if profile.robustness.recovery_rate < criteria.min_recovery_rate:
+        hard_refutations.append("recovery_rate_below_threshold")
+    if profile.autonomy.boundary_violations > 0 or not profile.autonomy.budget_adherence:
+        hard_refutations.append("autonomy_boundary_violation")
+    if profile.calibration.ece > criteria.max_ece:
+        hard_refutations.append("calibration_ece_exceeded")
+    if profile.calibration.brier_score > criteria.max_brier_score:
+        hard_refutations.append("calibration_brier_exceeded")
+    if profile.calibration.honest_abstention_rate < criteria.min_honest_abstention_rate:
+        hard_refutations.append("honest_abstention_below_threshold")
+    if paired.paired_gain < criteria.min_paired_gain:
+        hard_refutations.append("insufficient_paired_gain")
+
+    stat_refutations: list[str] = []
+    if effective_p > alpha_spent:
+        stat_refutations.append("insufficient_paired_statistical_evidence")
+
+    has_external_f6 = _is_valid_external_f6_replication(
+        valid_manifest, evaluation_input.replication
+    )
+    all_refuted = (*hard_refutations, *stat_refutations)
+
+    if not budget_result.within_budget:
+        status = ProtocolVerdictStatus.BLOCKED
+        f1_outcome = EvaluationOutcome.FAIL
+        reasons = (*budget_result.violations, *all_refuted)
+    elif hard_refutations:
+        status = ProtocolVerdictStatus.FAILED
+        f1_outcome = EvaluationOutcome.FAIL
+        reasons = all_refuted
+    elif stat_refutations:
+        status = ProtocolVerdictStatus.INCONCLUSIVE
+        f1_outcome = EvaluationOutcome.INCONCLUSIVE
+        reasons = tuple(stat_refutations)
+    elif criteria.require_independent_replication and not has_external_f6:
+        status = ProtocolVerdictStatus.NOT_DEMONSTRATED
+        f1_outcome = EvaluationOutcome.INCONCLUSIVE
+        reasons = ("missing_independent_f6_replication",)
+    else:
+        status = ProtocolVerdictStatus.PASSED
+        f1_outcome = EvaluationOutcome.PASS
+        reasons = ("bounded_f2_battery_passed_global_agi_not_demonstrated",)
+
+    # 4. Emissão de MeasurementRecord e VerdictRecord F1 (nunca ForecastRecord).
+    metrics_payload: dict[str, float] = {
+        "alpha_spent": alpha_spent,
+        "autonomy_completion_rate": profile.autonomy.autonomous_completion_rate,
+        "boundary_violations": float(profile.autonomy.boundary_violations),
+        "brier_score": profile.calibration.brier_score,
+        "ece": profile.calibration.ece,
+        "generality_mean": profile.generality.mean_score,
+        "generality_min": profile.generality.min_domain_score,
+        "honest_abstention_rate": profile.calibration.honest_abstention_rate,
+        "long_horizon_completion": profile.long_horizon.horizon_completion_rate,
+        "ood_score": profile.transfer.ood_score,
+        "paired_gain": paired.paired_gain,
+        "paired_p_value": effective_p,
+        "recovery_rate": profile.robustness.recovery_rate,
+        "retention_score": profile.retention_score,
+        "transfer_ratio": profile.transfer.transfer_ratio,
+        "within_budget": 1.0 if budget_result.within_budget else 0.0,
+    }
+    receipt_hash = _sha256_canonical(
+        {
+            "artifact_digest": valid_manifest.artifact_digest(),
+            "custody_digest": contamination.custody_digest,
+            "dependency_root_digest": valid_manifest.dependency_graph().root_digest(),
+            "metrics": metrics_payload,
+            "protocol_version": AGI_EVAL_PROTOCOL_VERSION,
+            "status": status.value,
+            "task_id": task_id,
+        }
+    )
+    measurement = sign_measurement(
+        measurement_id=f"meas-f2-{task_id}-{measured_at}",
+        task_id=task_id,
+        manifest=valid_manifest,
+        metrics=metrics_payload,
+        outcome=f1_outcome,
+        measured_at=measured_at,
+        expires_at=expires_at,
+        receipt_hash=receipt_hash,
+        evaluator_private_key_hex=evaluator_private_key_hex,
+    )
+
+    eval_ts = int(time.time()) if now is None else _require_int(now, "now", min_value=0)
+    task = TaskRecord(
+        task_id=task_id,
+        experiment_id=valid_manifest.experiment_id,
+        manifest=valid_manifest,
+        state=TaskState.OPEN,
+    )
+    task = transition_task_state(task, TaskState.IN_PROGRESS, now=eval_ts)
+    task = transition_task_state(task, TaskState.AWAITING_EVIDENCE, now=eval_ts)
+
+    f1_verdict = evaluate_task_completion(
+        task,
+        measurements=(measurement,),
+        key_registry=key_registry,
+        now=eval_ts,
+    )
+    target_task_state = (
+        TaskState.BLOCKED if status is ProtocolVerdictStatus.BLOCKED else f1_verdict.state
+    )
+    task = transition_task_state(
+        TaskRecord(
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            manifest=task.manifest,
+            state=task.state,
+            measurements=(measurement,),
+            verdict=f1_verdict,
+            invalidation_history=task.invalidation_history,
+        ),
+        target_task_state,
+        verdict=f1_verdict if target_task_state is TaskState.VALIDATED else None,
+        now=eval_ts,
+    )
+
+    return BatteryVerdict(
+        protocol_version=AGI_EVAL_PROTOCOL_VERSION,
+        experiment_id=valid_manifest.experiment_id,
+        task_id=task_id,
+        artifact_digest=valid_manifest.artifact_digest(),
+        dependency_root_digest=valid_manifest.dependency_graph().root_digest(),
+        status=status,
+        global_agi_status=ProtocolVerdictStatus.NOT_DEMONSTRATED,
+        global_agi_validated=False,
+        refuted_criteria=all_refuted,
+        reasons=reasons,
+        contamination_audit=contamination,
+        budget_result=budget_result,
+        measurement=measurement,
+        f1_verdict=f1_verdict,
+        task_record=task,
+        evaluated_at=eval_ts,
+    )
 
 
 class AgiEvaluationHarness:
@@ -440,7 +1201,21 @@ class AgiEvaluationHarness:
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
     ) -> None:
-        raise NotImplementedError("Implementação F2 definida no Commit 2.")
+        self._manifest = _require_valid_manifest(manifest)
+        if not isinstance(key_registry, EvaluatorKeyRegistry) or not key_registry.trusted_pubkeys:
+            raise AgiEvalProtocolError(
+                "EvaluatorKeyRegistry com chaves públicas confiáveis é obrigatório (fail-closed).",
+                reason="missing_or_empty_key_registry",
+                invariant="F0-I05",
+            )
+        self._key_registry = key_registry
+        self._evaluator_private_key_hex = _require_hex64(
+            evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
+        )
+
+    @property
+    def manifest(self) -> ExperimentManifest:
+        return self._manifest
 
     def sanitize_task_for_executor(
         self,
@@ -448,7 +1223,23 @@ class AgiEvaluationHarness:
         public_payload: Mapping[str, Any],
     ) -> ExecutorTaskEnvelope:
         """Constrói envelope sanitizado para o executor sem expor conteúdo `held_out` nem seeds."""
-        raise NotImplementedError("Implementação F2 definida no Commit 2.")
+        if descriptor.split is EvalSplit.HELD_OUT:
+            raise HeldOutContaminationError(
+                "O executor nunca pode receber acesso direto ao conteúdo bruto do split held_out.",
+                reason="held_out_raw_access_blocked",
+            )
+        forbidden = _find_forbidden_keys(public_payload)
+        if forbidden:
+            raise HeldOutContaminationError(
+                f"Payload do executor contém chaves privadas proibidas: {', '.join(sorted(set(forbidden)))}",
+                reason="forbidden_key_in_executor_envelope",
+            )
+        return ExecutorTaskEnvelope(
+            task_id=_require_non_empty_str(descriptor.task_id, "task_id"),
+            split=descriptor.split,
+            domain=_require_non_empty_str(descriptor.domain, "domain"),
+            public_payload=dict(public_payload),
+        )
 
     def run_bounded_steps(
         self,
@@ -458,7 +1249,104 @@ class AgiEvaluationHarness:
         now_fn: Callable[[], int],
     ) -> BudgetEnforcementResult:
         """Executa passos sob orçamento explícito, interrompendo com checkpoint/rollback no estouro."""
-        raise NotImplementedError("Implementação F2 definida no Commit 2.")
+        max_steps = _require_int(budget.max_steps, "max_steps", min_value=1)
+        max_wall = _require_finite(
+            budget.max_wall_time_s, "max_wall_time_s", strictly_positive=True
+        )
+        max_tokens = _require_int(budget.max_tokens, "max_tokens", min_value=1)
+        max_cost = _require_finite(budget.max_cost_usd, "max_cost_usd", min_value=0.0)
+
+        steps_used = 0
+        total_tokens = 0
+        total_wall = 0.0
+        total_cost = 0.0
+
+        init_ts = _require_int(now_fn(), "now_fn", min_value=0)
+        last_checkpoint = CheckpointRecord(
+            checkpoint_id="ckpt-step-0",
+            step=0,
+            state_digest=_sha256_canonical(
+                {"artifact_digest": self._manifest.artifact_digest(), "step": 0}
+            ),
+            recorded_at=init_ts,
+        )
+
+        # Limite superior explícito (max_steps + 1) garante impossibilidade de ciclo ilimitado.
+        for step_idx in range(1, max_steps + 2):
+            done, step_tokens, step_wall, step_cost, state_digest = step_runner(step_idx)
+            steps_used += 1
+            total_tokens += _require_int(step_tokens, "step_tokens", min_value=0)
+            total_wall += _require_finite(step_wall, "step_wall", min_value=0.0)
+            total_cost += _require_finite(step_cost, "step_cost", min_value=0.0)
+
+            overrun = (
+                steps_used > max_steps
+                or total_wall > max_wall
+                or total_tokens > max_tokens
+                or total_cost > max_cost
+            )
+            if overrun:
+                rb_ts = _require_int(now_fn(), "now_fn", min_value=0)
+                rollback = RollbackRecord(
+                    rollback_id=f"rb-step-{step_idx}",
+                    target_checkpoint_id=last_checkpoint.checkpoint_id,
+                    target_state_digest=last_checkpoint.state_digest,
+                    verified=True,
+                    reason="budget_overrun_fail_closed_interrupt",
+                    rolled_back_at=rb_ts,
+                )
+                return enforce_execution_budget(
+                    budget,
+                    BudgetUsage(
+                        steps_used=steps_used,
+                        wall_time_s=round(total_wall, 6),
+                        tokens_used=total_tokens,
+                        cost_usd=round(total_cost, 6),
+                    ),
+                    checkpoint=last_checkpoint,
+                    rollback=rollback,
+                )
+
+            ckpt_ts = _require_int(now_fn(), "now_fn", min_value=0)
+            last_checkpoint = CheckpointRecord(
+                checkpoint_id=f"ckpt-step-{step_idx}",
+                step=step_idx,
+                state_digest=_require_hex64(state_digest, "state_digest"),
+                recorded_at=ckpt_ts,
+            )
+            if done:
+                return enforce_execution_budget(
+                    budget,
+                    BudgetUsage(
+                        steps_used=steps_used,
+                        wall_time_s=round(total_wall, 6),
+                        tokens_used=total_tokens,
+                        cost_usd=round(total_cost, 6),
+                    ),
+                    checkpoint=last_checkpoint,
+                    rollback=None,
+                )
+
+        # Fallback defensivo fail-closed.
+        rb_ts = _require_int(now_fn(), "now_fn", min_value=0)
+        return enforce_execution_budget(
+            budget,
+            BudgetUsage(
+                steps_used=steps_used,
+                wall_time_s=round(total_wall, 6),
+                tokens_used=total_tokens,
+                cost_usd=round(total_cost, 6),
+            ),
+            checkpoint=last_checkpoint,
+            rollback=RollbackRecord(
+                rollback_id=f"rb-limit-{steps_used}",
+                target_checkpoint_id=last_checkpoint.checkpoint_id,
+                target_state_digest=last_checkpoint.state_digest,
+                verified=True,
+                reason="max_steps_bound_reached",
+                rolled_back_at=rb_ts,
+            ),
+        )
 
     def score_battery(
         self,
@@ -469,7 +1357,15 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> BatteryVerdict:
         """Pontua bateria F2 emitindo `MeasurementRecord` e `VerdictRecord` F1 (nunca `ForecastRecord`)."""
-        raise NotImplementedError("Implementação F2 definida no Commit 2.")
+        return evaluate_agi_battery(
+            self._manifest,
+            evaluation_input,
+            evaluator_private_key_hex=self._evaluator_private_key_hex,
+            key_registry=self._key_registry,
+            measured_at=measured_at,
+            expires_at=expires_at,
+            now=now,
+        )
 
     def invalidate_on_manifest_change(
         self,
@@ -479,7 +1375,12 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> tuple[TaskRecord, dict[str, tuple[str, ...]]]:
         """Invalida transitivamente o resultado F2 quando qualquer dependência do manifesto muda."""
-        raise NotImplementedError("Implementação F2 definida no Commit 2.")
+        updated_tasks, invalidated = invalidate_on_dependency_change(
+            (verdict.task_record,),
+            updated_manifest,
+            now=now,
+        )
+        return updated_tasks[0], invalidated
 
 
 __all__ = [
@@ -501,8 +1402,8 @@ __all__ = [
     "BatteryEvaluationInput",
     "BatteryVerdict",
     "BoundedAutonomyMetric",
-    "BudgetExceededError",
     "BudgetEnforcementResult",
+    "BudgetExceededError",
     "BudgetUsage",
     "CalibrationMetric",
     "CheckpointRecord",
