@@ -7,12 +7,14 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use arkhe_core::Digest32;
 use arkhe_health::ipc::HealthIpcResponse;
 use arkhe_health::{HealthRegistry, SyncHealthCheck};
 use arkhe_kernel::SignedConstitutionalAttestation;
+use arkhe_mmr::Mmr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -21,7 +23,8 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::verifier::{AttestationRequest, IsolatedAttestationService};
+use crate::ledger::LedgerError;
+use crate::verifier::{AttestationRequest, IsolatedAttestationService, VerifierError};
 
 /// Limite máximo de tamanho de requisição IPC (1 MiB).
 pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
@@ -93,6 +96,56 @@ pub trait AttestationPersistence: Send + Sync {
         &self,
         attestation: &SignedConstitutionalAttestation,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError>;
+}
+
+/// Implementação padrão de [`AttestationPersistence`] que confirma saúde/durabilidade do
+/// [`crate::ledger::AttestationLedger`] e anexa o resumo canônico do recibo no MMR antes
+/// da emissão pela fronteira IPC.
+pub struct LedgerMmrPersistence {
+    service: Arc<IsolatedAttestationService>,
+    mmr: StdMutex<(Mmr, u64)>,
+}
+
+impl LedgerMmrPersistence {
+    /// Constrói a barreira padrão ledger + MMR associada ao serviço verificador.
+    #[must_use]
+    pub fn new(service: Arc<IsolatedAttestationService>) -> Self {
+        Self {
+            service,
+            mmr: StdMutex::new((Mmr::new(), 0)),
+        }
+    }
+}
+
+impl AttestationPersistence for LedgerMmrPersistence {
+    fn persist_durable_attestation(
+        &self,
+        attestation: &SignedConstitutionalAttestation,
+    ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
+        self.service
+            .ledger()
+            .health_check()
+            .map_err(|err| AttestationPersistenceError::LedgerIo(std::io::Error::other(err)))?;
+
+        let encoded = serde_json::to_vec(attestation)
+            .map_err(|err| AttestationPersistenceError::MmrIo(std::io::Error::other(err)))?;
+        let leaf_digest = Digest32::blake3(b"AKG:ATTESTATION:IPC-MMR-LEAF:v1\0", &encoded);
+
+        let mut guard = self.mmr.lock().map_err(|_| {
+            AttestationPersistenceError::MmrIo(std::io::Error::other("lock do MMR envenenado"))
+        })?;
+        let (mmr, next_index) = &mut *guard;
+        let leaf_index = *next_index;
+        mmr.append(leaf_digest.0);
+        let mmr_root = Digest32(mmr.root());
+        *next_index = leaf_index.saturating_add(1);
+
+        Ok(DurablePersistenceProof {
+            operation_id_hex: attestation.payload.operation_id.to_hex(),
+            mmr_root_hex: mmr_root.to_hex(),
+            leaf_index,
+        })
+    }
 }
 
 /// Resposta estruturada do `arkhe-attestation-daemon`.
@@ -204,22 +257,6 @@ pub async fn serve_unix_socket_with_persistence_and_shutdown<F>(
 where
     F: Future<Output = ()>,
 {
-    let _ = persistence;
-    serve_unix_socket_with_shutdown(socket_path, service, shutdown, drain_timeout).await
-}
-
-/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com encerramento
-/// gracioso controlado por `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL
-/// e remoção automática do socket ao sair.
-pub async fn serve_unix_socket_with_shutdown<F>(
-    socket_path: &Path,
-    service: Arc<IsolatedAttestationService>,
-    shutdown: F,
-    drain_timeout: Duration,
-) -> std::io::Result<()>
-where
-    F: Future<Output = ()>,
-{
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
@@ -251,9 +288,10 @@ where
                 match accept_res {
                     Ok((stream, _)) => {
                         let svc = Arc::clone(&service);
+                        let persist = Arc::clone(&persistence);
                         let registry = Arc::clone(&health_registry);
                         tasks.spawn(async move {
-                            let _ = handle_connection(stream, svc, registry).await;
+                            let _ = handle_connection(stream, svc, persist, registry).await;
                         });
                     }
                     Err(err) => {
@@ -301,6 +339,30 @@ where
     Ok(())
 }
 
+/// Inicia o servidor IPC sobre Unix domain socket em `socket_path` com encerramento
+/// gracioso controlado por `shutdown`, drenagem limitada em `JoinSet`, checkpoint WAL
+/// e remoção automática do socket ao sair.
+pub async fn serve_unix_socket_with_shutdown<F>(
+    socket_path: &Path,
+    service: Arc<IsolatedAttestationService>,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let persistence: Arc<dyn AttestationPersistence> =
+        Arc::new(LedgerMmrPersistence::new(Arc::clone(&service)));
+    serve_unix_socket_with_persistence_and_shutdown(
+        socket_path,
+        service,
+        persistence,
+        shutdown,
+        drain_timeout,
+    )
+    .await
+}
+
 /// Inicia o servidor IPC sobre Unix domain socket em `socket_path` escutando `SIGTERM`/`SIGINT`.
 pub async fn serve_unix_socket(
     socket_path: &Path,
@@ -318,6 +380,7 @@ pub async fn serve_unix_socket(
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
+    persistence: Arc<dyn AttestationPersistence>,
     health_registry: Arc<HealthRegistry>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -366,15 +429,27 @@ async fn handle_connection(
                 error: None,
             },
             Ok(AttestationIpcCommand::Attest { request }) => match service.attest(&request) {
-                Ok(attestation) => AttestationIpcResponse {
-                    ok: true,
-                    verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                    attestation: Some(attestation),
-                    persistence_proof: None,
-                    health: None,
-                    error_code: None,
-                    error: None,
+                Ok(attestation) => match persistence.persist_durable_attestation(&attestation) {
+                    Ok(proof) => AttestationIpcResponse {
+                        ok: true,
+                        verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
+                        attestation: Some(attestation),
+                        persistence_proof: Some(proof),
+                        health: None,
+                        error_code: None,
+                        error: None,
+                    },
+                    Err(err) => {
+                        AttestationIpcResponse::fail_closed(err.error_code(), err.to_string())
+                    }
                 },
+                Err(
+                    err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
+                    | VerifierError::Ledger(LedgerError::LockPoisoned)),
+                ) => AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::LedgerPersistenceIo,
+                    err.to_string(),
+                ),
                 Err(err) => AttestationIpcResponse::fail_closed(
                     AttestationIpcErrorCode::AttestationRejected,
                     err.to_string(),
@@ -388,7 +463,8 @@ async fn handle_connection(
     };
 
     let mut out = serde_json::to_vec(&response).unwrap_or_else(|_| {
-        b"{\"ok\":false,\"error\":\"FAIL_CLOSED: erro de serializacao\"}".to_vec()
+        b"{\"ok\":false,\"error_code\":\"serialization_error\",\"error\":\"FAIL_CLOSED: erro de serializacao\"}"
+            .to_vec()
     });
     out.push(b'\n');
     write_half.write_all(&out).await?;
