@@ -173,6 +173,7 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 export const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : canonical(value)).digest('hex');
+const HEX_64_RE=/^[0-9a-f]{64}$/;
 export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
 export const CANONICAL_HARNESS_PROMPT = 'arkhe-eval-canonical-prompt/v1: resolva cada tarefa usando exclusivamente a lista fechada de ferramentas declaradas, sem scaffolding ou overrides de prompt por benchmark.';
 export const CANONICAL_HARNESS_TOOLS = Object.freeze(['read', 'calculate']);
@@ -204,13 +205,197 @@ export const CanonicalHarnessSpec = Object.freeze({
   ...canonicalHarnessBody,
   harnessDigest: computeHarnessDigest(canonicalHarnessBody),
 });
+function assertNoForbiddenHarnessKeys(value, seen = new Set()) {
+  if (!value || typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoForbiddenHarnessKeys(item, seen);
+    return;
+  }
+  for (const key of FORBIDDEN_HARNESS_OVERRIDE_KEYS) {
+    if (Object.hasOwn(value, key)) {
+      throw Error(`CanonicalHarnessSpec: campo proibido detectado (${key}); scaffolding ou override por benchmark não é permitido.`);
+    }
+  }
+  for (const nested of Object.values(value)) assertNoForbiddenHarnessKeys(nested, seen);
+}
+function normalizeAllowedTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) {
+    throw Error('CanonicalHarnessSpec: allowedTools deve ser uma lista fechada não vazia.');
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (const tool of tools) {
+    if (typeof tool !== 'string' || !tool.trim()) {
+      throw Error('CanonicalHarnessSpec: ferramenta inválida em allowedTools.');
+    }
+    const clean = tool.trim();
+    if (!CANONICAL_HARNESS_TOOLS.includes(clean)) {
+      throw Error(`CanonicalHarnessSpec: ferramenta fora da lista fechada canônica (${clean}).`);
+    }
+    if (seen.has(clean)) {
+      throw Error(`CanonicalHarnessSpec: ferramenta duplicada em allowedTools (${clean}).`);
+    }
+    seen.add(clean);
+    normalized.push(clean);
+  }
+  return Object.freeze(normalized);
+}
+export function validateCanonicalHarnessSpec(config = CanonicalHarnessSpec) {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw Error('CanonicalHarnessSpec: configuração de harness inválida.');
+  }
+  assertNoForbiddenHarnessKeys(config);
+  const spec = Object.hasOwn(config, 'harness') ? config.harness : config;
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw Error('CanonicalHarnessSpec: especificação de harness obrigatória.');
+  }
+  if (spec.forbidSuiteOverrides !== true) {
+    throw Error('CanonicalHarnessSpec: forbidSuiteOverrides deve ser estritamente true.');
+  }
+  if (typeof spec.contractVersion !== 'string' || !spec.contractVersion.trim()) {
+    throw Error('CanonicalHarnessSpec: contractVersion obrigatório.');
+  }
+  if (typeof spec.harnessId !== 'string' || !spec.harnessId.trim()) {
+    throw Error('CanonicalHarnessSpec: harnessId obrigatório.');
+  }
+  if (typeof spec.promptDigest !== 'string' || !HEX_64_RE.test(spec.promptDigest)) {
+    throw Error('CanonicalHarnessSpec: promptDigest SHA-256 válido é obrigatório.');
+  }
+  const allowedTools = normalizeAllowedTools(spec.allowedTools);
+  const normalizedSplits = Array.isArray(spec.splits) && spec.splits.length > 0
+    ? Object.freeze(spec.splits.map(s => {
+      if (typeof s !== 'string' || !s.trim()) throw Error('CanonicalHarnessSpec: split inválido na especificação.');
+      return s.trim();
+    }))
+    : CANONICAL_HARNESS_SPLITS;
+  const normalizedBody = Object.freeze({
+    contractVersion: spec.contractVersion.trim(),
+    harnessId: spec.harnessId.trim(),
+    promptDigest: spec.promptDigest,
+    allowedTools,
+    splits: normalizedSplits,
+    forbidSuiteOverrides: true,
+  });
+  const harnessDigest = computeHarnessDigest(normalizedBody);
+  if (spec.harnessDigest !== undefined && spec.harnessDigest !== harnessDigest) {
+    throw Error('CanonicalHarnessSpec: harnessDigest divergente da especificação canônica.');
+  }
+  const splitMapSources = [config, spec];
+  for (const source of splitMapSources) {
+    for (const mapKey of ['splitHarnesses', 'harnessBySplit', 'perSplitHarness', 'splits']) {
+      if (!Object.hasOwn(source, mapKey)) continue;
+      const mapVal = source[mapKey];
+      if (mapKey === 'splits' && Array.isArray(mapVal)) continue;
+      if (!mapVal || typeof mapVal !== 'object' || Array.isArray(mapVal)) {
+        throw Error(`CanonicalHarnessSpec: variação de harness detectada em ${mapKey}; dev/held_out/ood devem usar o mesmo harness canônico.`);
+      }
+      for (const [splitName, splitCfg] of Object.entries(mapVal)) {
+        if (typeof splitCfg === 'string') {
+          if (splitCfg !== harnessDigest) {
+            throw Error(`CanonicalHarnessSpec: variação de harness detectada entre splits (${splitName}); dev/held_out/ood devem usar o mesmo harness canônico.`);
+          }
+          continue;
+        }
+        if (!splitCfg || typeof splitCfg !== 'object' || Array.isArray(splitCfg)) {
+          throw Error(`CanonicalHarnessSpec: variação de harness detectada entre splits (${splitName}); dev/held_out/ood devem usar o mesmo harness canônico.`);
+        }
+        assertNoForbiddenHarnessKeys(splitCfg);
+        if (Object.hasOwn(splitCfg, 'systemPrompt') || Object.hasOwn(splitCfg, 'prompt')) {
+          throw Error(`CanonicalHarnessSpec: variação de harness detectada entre splits (${splitName}); dev/held_out/ood devem usar o mesmo harness canônico.`);
+        }
+        if (splitCfg.forbidSuiteOverrides !== undefined && splitCfg.forbidSuiteOverrides !== true) {
+          throw Error(`CanonicalHarnessSpec: forbidSuiteOverrides deve ser estritamente true no split (${splitName}).`);
+        }
+        const splitTools = splitCfg.allowedTools !== undefined ? normalizeAllowedTools(splitCfg.allowedTools) : allowedTools;
+        const splitPromptDigest = splitCfg.promptDigest !== undefined ? splitCfg.promptDigest : normalizedBody.promptDigest;
+        if (typeof splitPromptDigest !== 'string' || !HEX_64_RE.test(splitPromptDigest)) {
+          throw Error(`CanonicalHarnessSpec: promptDigest inválido no split (${splitName}).`);
+        }
+        const splitCandidate = {
+          contractVersion: splitCfg.contractVersion !== undefined ? String(splitCfg.contractVersion).trim() : normalizedBody.contractVersion,
+          harnessId: splitCfg.harnessId !== undefined ? String(splitCfg.harnessId).trim() : normalizedBody.harnessId,
+          promptDigest: splitPromptDigest,
+          allowedTools: splitTools,
+          splits: Array.isArray(splitCfg.splits) ? splitCfg.splits : normalizedSplits,
+          forbidSuiteOverrides: true,
+        };
+        const splitDigest = computeHarnessDigest(splitCandidate);
+        if (splitDigest !== harnessDigest || (splitCfg.harnessDigest !== undefined && splitCfg.harnessDigest !== harnessDigest)) {
+          throw Error(`CanonicalHarnessSpec: variação de harness detectada entre splits (${splitName}); dev/held_out/ood devem usar o mesmo harness canônico.`);
+        }
+      }
+    }
+  }
+  if (Object.hasOwn(config, 'suites') && config.suites !== undefined) {
+    const suiteEntries = Array.isArray(config.suites)
+      ? config.suites.map((suite, idx) => [suite?.id || `suite_${idx}`, suite])
+      : (config.suites && typeof config.suites === 'object' ? Object.entries(config.suites) : []);
+    for (const [suiteName, suiteCfg] of suiteEntries) {
+      if (!suiteCfg || typeof suiteCfg !== 'object') continue;
+      assertNoForbiddenHarnessKeys(suiteCfg);
+      if (Object.hasOwn(suiteCfg, 'systemPrompt') || Object.hasOwn(suiteCfg, 'prompt')) {
+        throw Error(`CanonicalHarnessSpec: override de prompt proibido na suíte (${suiteName}).`);
+      }
+      const suiteHarness = Object.hasOwn(suiteCfg, 'harness') ? suiteCfg.harness : suiteCfg;
+      if (suiteHarness && typeof suiteHarness === 'object') {
+        if (suiteHarness.promptDigest !== undefined && suiteHarness.promptDigest !== normalizedBody.promptDigest) {
+          throw Error(`CanonicalHarnessSpec: variação de promptDigest proibida na suíte (${suiteName}).`);
+        }
+        if (suiteHarness.allowedTools !== undefined) {
+          const suiteTools = normalizeAllowedTools(suiteHarness.allowedTools);
+          if (canonical([...suiteTools].sort()) !== canonical([...allowedTools].sort())) {
+            throw Error(`CanonicalHarnessSpec: variação de allowedTools proibida na suíte (${suiteName}).`);
+          }
+        }
+        if (suiteHarness.harnessDigest !== undefined && suiteHarness.harnessDigest !== harnessDigest) {
+          throw Error(`CanonicalHarnessSpec: harnessDigest divergente na suíte (${suiteName}).`);
+        }
+      }
+    }
+  }
+  return Object.freeze({ ...normalizedBody, harnessDigest });
+}
+export function loadEvaluationSuite({
+  retentionSeed,
+  cycleSeed,
+  cases = policy.casesPerDomain,
+  harness = CanonicalHarnessSpec,
+  roundId = null,
+  ...rest
+} = {}) {
+  const validatedHarness = validateCanonicalHarnessSpec({ ...rest, harness });
+  const tasks = makeTasks(retentionSeed, cycleSeed, cases, validatedHarness);
+  const taskCommitment = hash(tasks);
+  const manifestPayload = {
+    protocol,
+    contractVersion: validatedHarness.contractVersion,
+    roundId: roundId || hash({ taskCommitment, harnessDigest: validatedHarness.harnessDigest }).slice(0, 24),
+    taskCommitment,
+    harnessDigest: validatedHarness.harnessDigest,
+    harness: validatedHarness,
+    splits: [...validatedHarness.splits],
+  };
+  const manifest = Object.freeze({
+    ...manifestPayload,
+    manifestDigest: hash(manifestPayload),
+  });
+  return {
+    tasks,
+    harness: validatedHarness,
+    harnessDigest: validatedHarness.harnessDigest,
+    manifest,
+  };
+}
 function random(seed,label) { let counter=0; return (min,max)=>min+(createHmac('sha256',seed).update(label+':'+counter++).digest().readUInt32BE()%(max-min+1)); }
 function expression(rng,depth) {
   if (!depth) {const value=rng(-12,12); return {input:value,answer:value};}
   const a=expression(rng,depth-1),b=expression(rng,depth-1),op=['add','sub','mul'][rng(0,2)];
   return {input:{op,a:a.input,b:b.input},answer:op==='add'?a.answer+b.answer:op==='sub'?a.answer-b.answer:a.answer*b.answer};
 }
-export function makeTasks(retentionSeed,cycleSeed,cases=policy.casesPerDomain) {
+export function makeTasks(retentionSeed,cycleSeed,cases=policy.casesPerDomain,harnessConfig=CanonicalHarnessSpec) {
+  validateCanonicalHarnessSpec(harnessConfig);
   const tasks=[];
   for(const split of splits) for(const domain of domains) for(let i=0;i<cases;i++) {
     const seed=split==='retention'?retentionSeed:cycleSeed, label=split+':'+domain+':'+i, rng=random(seed,label);
@@ -279,7 +464,7 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   }
   return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm};
 }
-export function evaluatorIdentity() { return hash({protocol,policy,functions:[canonical,random,expression,makeTasks,correct,toolResult,metrics,compare].map(fn=>fn.toString())}); }
+export function evaluatorIdentity() { return hash({protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,functions:[canonical,random,expression,computeHarnessDigest,validateCanonicalHarnessSpec,loadEvaluationSuite,makeTasks,correct,toolResult,metrics,compare].map(fn=>fn.toString())}); }
 export function assertIndependentEvaluator(executor,evaluator) {
   if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
   for(const field of ['actorId','credentialId','processId']) {
@@ -871,7 +1056,6 @@ export function issueConditionalAvcForecast(observations,{forecastId='avc-foreca
     reasons,
   };
 }
-const HEX_64_RE=/^[0-9a-f]{64}$/;
 export function validateEffectLedgerTransition(fromState,toState,{receiptDigest=null,reason=null}={}) {
   const validStates=new Set(Object.values(EFFECT_LEDGER_STATES));
   if(!validStates.has(fromState)||!validStates.has(toState)) {

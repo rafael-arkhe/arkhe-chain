@@ -7,7 +7,7 @@ import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { sourceSnapshot, sandboxReady, getRun, validateProposal, catalog } from './development.mjs';
 import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest } from './evaluation-artifacts.mjs';
-import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, hash, canonical, makeTasks, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
+import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, CanonicalHarnessSpec, loadEvaluationSuite, hash, canonical, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
@@ -36,7 +36,7 @@ export function evaluationOverview(user) {
   const cycles=db().prepare('SELECT value FROM evaluation_cycles ORDER BY rowid DESC LIMIT 100').all().map(row=>{
     const cycle=JSON.parse(row.value);if(cycle.state==='measuring'&&cycle.boot!==boot){cycle.state='interrupted';saveCycle(cycle);}return {...cycle,canonicalState:mapIntraStateToTaskState(cycle.state),globalAgiValidated:false};
   });
-  return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,forecastAdmissibility:FORECAST_ADMISSIBILITY,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  return {studies,cycles,busy:labBusy(),policy,protocol,canonicalHarnessSpec:CanonicalHarnessSpec,harnessDigest:CanonicalHarnessSpec.harnessDigest,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,forecastAdmissibility:FORECAST_ADMISSIBILITY,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
 }
 export function readEvaluation(user,id) {
   owner(user);const study=get('evaluation_studies',id);return {study,cycles:db().prepare('SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid').all(id).map(row=>JSON.parse(row.value)),history:history(id).map(row=>({...row,event:JSON.parse(row.value)}))};
@@ -58,14 +58,14 @@ export async function createStudy(user,input) {
   try {
     const image=await sandboxReady(),snapshot=mkdtempSync(join(tmpdir(),'arkhe-baseline-')),manifest=sourceSnapshot(snapshot),artifact=freezeArtifact(snapshot,manifest);
     demand(manifest['cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs'],409,'O workspace precisa conter o adaptador arkhe-eval-worker.');
-    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,evaluator:evaluator(),progress:'baseline',authority:false};
-    saveSecret(study.id,{retentionSeed:secret(),initialSeed:secret()});saveStudy(study);record(study.id,{action:'baseline-frozen',artifact,image,evaluator:study.evaluator});
-    appendEvent(user.id,'evaluation_baseline_frozen','evaluation:'+study.id,{artifact});started=true;
+    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,harnessDigest:CanonicalHarnessSpec.harnessDigest,evaluator:evaluator(),progress:'baseline',authority:false};
+    saveSecret(study.id,{retentionSeed:secret(),initialSeed:secret()});saveStudy(study);record(study.id,{action:'baseline-frozen',artifact,image,evaluator:study.evaluator,harnessDigest:CanonicalHarnessSpec.harnessDigest});
+    appendEvent(user.id,'evaluation_baseline_frozen','evaluation:'+study.id,{artifact,harnessDigest:CanonicalHarnessSpec.harnessDigest});started=true;
     void (async()=>{
       try {
-        const seeds=get('evaluation_secrets',study.id),tasks=makeTasks(seeds.retentionSeed,seeds.initialSeed);
+        const seeds=get('evaluation_secrets',study.id),suite=loadEvaluationSuite({retentionSeed:seeds.retentionSeed,cycleSeed:seeds.initialSeed,roundId:study.id}),tasks=suite.tasks;
         const result=await measured(artifact,image,tasks,count=>{study.progress='baseline '+count+'/'+policy.repetitions;saveStudy(study);});
-        study.baselineReport={taskCommitment:hash(tasks),metrics:metrics(tasks,result.outcomes),receipts:result.receipts,evaluator:study.evaluator,image,policy};
+        study.baselineReport={taskCommitment:hash(tasks),harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,metrics:metrics(tasks,result.outcomes),receipts:result.receipts,evaluator:study.evaluator,image,policy};
         study.baselineReportDigest=hash(study.baselineReport);study.state='ready';study.progress='baseline concluído';
       }catch{study.state='failed';study.failure='baseline-evaluation-failed';}
       finally{study.finishedAt=now();saveStudy(study);record(study.id,{action:'baseline-measured',state:study.state,reportDigest:study.baselineReportDigest||null});appendEvent(user.id,'evaluation_baseline_measured','evaluation:'+study.id,{state:study.state});}
@@ -85,8 +85,8 @@ export async function replayBaseline(user,input) {
   try {
     const image=await sandboxReady();demand(image===study.image,409,'A imagem difere do baseline.');
     record(study.id,{action:'baseline-replay-started',artifact:study.baseline});
-    const seeds=get('evaluation_secrets',study.id),tasks=makeTasks(seeds.retentionSeed,seeds.initialSeed);
-    demand(hash(tasks)===study.baselineReport.taskCommitment,409,'O conjunto reservado diverge do compromisso.');
+    const seeds=get('evaluation_secrets',study.id),suite=loadEvaluationSuite({retentionSeed:seeds.retentionSeed,cycleSeed:seeds.initialSeed,roundId:study.id}),tasks=suite.tasks;
+    demand(hash(tasks)===study.baselineReport.taskCommitment&&suite.harnessDigest===(study.baselineReport.harnessDigest??CanonicalHarnessSpec.harnessDigest),409,'O conjunto reservado diverge do compromisso.');
     const result=await measured(study.baseline,image,tasks);
     demand(result.receipts.every(receipt=>receipt.outcomesDigest===study.baselineReport.receipts[0].outcomesDigest)&&hash(metrics(tasks,result.outcomes))===hash(study.baselineReport.metrics),409,'O baseline não reproduziu o resultado congelado.');
     study.lastReplay={status:'PASS',at:now(),reportDigest:study.baselineReportDigest,receipts:result.receipts};saveStudy(study);record(study.id,{action:'baseline-replayed',...study.lastReplay});
@@ -111,17 +111,17 @@ export async function createCycle(user,input) {
     for(const file of proposal.files){mkdirSync(dirname(join(snapshot,file.path)),{recursive:true});writeFileSync(join(snapshot,file.path),file.content);manifest[file.path]=hash(file.content);}
     const artifact=freezeArtifact(snapshot,manifest);demand(artifact!==study.head,409,'O candidato é idêntico ao baseline ativo.');
     const attempt=db().prepare('SELECT COUNT(*) AS count FROM evaluation_cycles WHERE study_id=?').get(study.id).count+1;
-    const cycle={id:randomUUID(),studyId:study.id,runId:run.id,state:'measuring',boot,createdAt:now(),baseline:study.baseline,incumbent:study.head,revision:study.revision,candidate:artifact,image,evaluator:study.evaluator,attempt,alpha:policy.maximumP/(attempt*(attempt+1)),progress:'baseline',authority:false};
-    saveSecret(cycle.id,{seed:secret()});saveCycle(cycle);record(study.id,{action:'cycle-started',cycleId:cycle.id,parent:study.head,candidate:artifact});started=true;
+    const cycle={id:randomUUID(),studyId:study.id,runId:run.id,state:'measuring',boot,createdAt:now(),baseline:study.baseline,incumbent:study.head,revision:study.revision,candidate:artifact,image,harnessDigest:CanonicalHarnessSpec.harnessDigest,evaluator:study.evaluator,attempt,alpha:policy.maximumP/(attempt*(attempt+1)),progress:'baseline',authority:false};
+    saveSecret(cycle.id,{seed:secret()});saveCycle(cycle);record(study.id,{action:'cycle-started',cycleId:cycle.id,parent:study.head,candidate:artifact,harnessDigest:CanonicalHarnessSpec.harnessDigest});started=true;
     void (async()=>{
       try {
-        const seeds=get('evaluation_secrets',study.id),fresh=get('evaluation_secrets',cycle.id),tasks=makeTasks(seeds.retentionSeed,fresh.seed);
+        const seeds=get('evaluation_secrets',study.id),fresh=get('evaluation_secrets',cycle.id),suite=loadEvaluationSuite({retentionSeed:seeds.retentionSeed,cycleSeed:fresh.seed,roundId:cycle.id}),tasks=suite.tasks;
         const measuredArtifacts={};
         for(const [role,artifactId] of [['baseline',study.baseline],['incumbent',study.head],['candidate',artifact]]) {
           if(!measuredArtifacts[artifactId])measuredArtifacts[artifactId]=await measured(artifactId,image,tasks,count=>{cycle.progress=role+' '+count+'/'+policy.repetitions;saveCycle(cycle);});
         }
         const baseline=measuredArtifacts[study.baseline],incumbent=measuredArtifacts[study.head],candidate=measuredArtifacts[artifact];
-        cycle.report={protocol,evaluator:study.evaluator,policy,image,baseline:study.baseline,incumbent:study.head,candidate:artifact,taskCommitment:hash(tasks),comparison:compare(tasks,baseline.outcomes,incumbent.outcomes,candidate.outcomes,cycle.alpha),receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),reproducible:true};
+        cycle.report={protocol,evaluator:study.evaluator,policy,image,baseline:study.baseline,incumbent:study.head,candidate:artifact,taskCommitment:hash(tasks),harnessDigest:suite.harnessDigest,roundManifest:suite.manifest,comparison:compare(tasks,baseline.outcomes,incumbent.outcomes,candidate.outcomes,cycle.alpha),receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),reproducible:true};
         cycle.evidenceDigest=hash(cycle.report);cycle.state=cycle.report.comparison.eligible?'eligible':'blocked';cycle.progress='comparação concluída';
       }catch{cycle.state='failed';cycle.failure='independent-evaluation-failed';}
       finally{cycle.finishedAt=now();saveCycle(cycle);record(study.id,{action:'cycle-measured',cycleId:cycle.id,state:cycle.state,evidenceDigest:cycle.evidenceDigest||null});appendEvent(user.id,'evaluation_cycle_measured','evaluation:'+study.id,{cycleId:cycle.id,state:cycle.state});}
