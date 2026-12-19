@@ -20,7 +20,10 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from arkhe_runtime.pretraining_arch_contract import PretrainingArchitectureOptimizerContract
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -1009,6 +1012,7 @@ class ExperimentManifest:
     schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
     pretraining_data_contract: PretrainingDataTokenizerContract | None = None
     is_pretraining: bool = False
+    pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -1040,6 +1044,12 @@ class ExperimentManifest:
             )
         if self.pretraining_data_contract is not None:
             validate_pretraining_data_contract(self.pretraining_data_contract)
+        if self.pretraining_arch_contract is not None:
+            from arkhe_runtime.pretraining_arch_contract import (
+                validate_arch_optimizer_contract,
+            )
+
+            validate_arch_optimizer_contract(self.pretraining_arch_contract)
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -1088,13 +1098,17 @@ class ExperimentManifest:
             canonical["pretraining_data_contract_digest"] = (
                 self.pretraining_data_contract.canonical_digest()
             )
+        if self.pretraining_arch_contract is not None:
+            canonical["pretraining_arch_contract"] = (
+                self.pretraining_arch_contract.to_canonical_dict()
+            )
         return canonical
 
     def artifact_digest(self) -> str:
         return _sha256_canonical(self.to_canonical_dict())
 
     def experiment_hash(self) -> str:
-        """Retorna o digest canônico SHA-256 do contrato F1 de experimento."""
+        """Retorna o digest SHA-256 canônico do contrato F1 de experimento (inclui subcontratos de pré-treino)."""
         return self.artifact_digest()
 
 
