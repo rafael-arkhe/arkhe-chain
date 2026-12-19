@@ -60,6 +60,10 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
     error InvalidWeightsHash();
     error ModelWeightsHashAlreadyBound(bytes32 modelId);
+    error ModelWeightsHashNotBound(bytes32 modelId);
+    error ModelWeightsHashMismatch(bytes32 modelId, bytes32 expected, bytes32 actual);
+    error InvalidAssuranceBundleHash();
+    error ModelAssuranceBundleHashAlreadyBound(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
@@ -88,6 +92,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
     event ModelWeightsHashBound(bytes32 indexed modelId, bytes32 indexed weightsHash);
+    event RequireAssuranceBundleBeforePromoteUpdated(bool required);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
@@ -95,6 +100,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     address public gateAdapter;
     bool public uni7BridgeBound;
     bool public requirePinBeforePromote;
+    bool public requireAssuranceBundleBeforePromote;
     bytes32 public activeModelId;
 
     mapping(bytes32 => address) private _models;
@@ -109,6 +115,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => string) private _pinnedVersionByNameHash;
     mapping(bytes32 => string[]) private _versionHistoryByNameHash;
     mapping(bytes32 => bytes32) private _modelWeightsHashes;
+    mapping(bytes32 => bytes32) private _modelAssuranceBundleHashes;
+    mapping(bytes32 => bytes32) private _assuranceBundleByModelAndWeights;
 
     constructor() {
         deployer = msg.sender;
@@ -321,6 +329,16 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     /// @notice Retorna o hash canônico de pesos (`weightsHash`) registrado para `modelId` (ou `bytes32(0)` se ausente).
     function modelWeightsHash(bytes32 modelId) external view returns (bytes32) {
         return _modelWeightsHashes[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function modelAssuranceBundleHash(bytes32 modelId) external view override returns (bytes32) {
+        return _modelAssuranceBundleHashes[modelId];
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function assuranceBundleHashFor(bytes32 modelId, bytes32 weightsHash) external view override returns (bytes32) {
+        return _assuranceBundleByModelAndWeights[keccak256(abi.encode(modelId, weightsHash))];
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.
@@ -546,6 +564,15 @@ contract ModelRegistry is IModelVersionPromotionTarget {
         activeModelId = modelId;
         emit ActiveModelUpdated(previous, modelId, _models[modelId]);
         emit ModelVersionPromoted(modelId, modelName, modelVersion, _models[modelId]);
+    }
+
+    /// @inheritdoc IModelVersionPromotionTarget
+    function promoteWithAssurance(string calldata, string calldata, bytes32, bytes32)
+        external
+        override
+        onlyGateAdapter
+    {
+        revert InvalidAssuranceBundleHash();
     }
 
     /// @notice Registra uma versão exata `(modelName, modelVersion)` no bootstrap (antes do `gateAdapter`) sem promovê-la.

@@ -2656,3 +2656,46 @@ class AGIValidationGate:
             evaluated_at=effective_now,
             metadata={"declared_scope": self._criteria.declared_scope},
         )
+
+
+CROSS_ENTROPY_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy",
+        "cross_entropy_loss",
+        "eval_loss",
+        "loss",
+        "nll",
+        "perplexity",
+        "train_loss",
+        "val_loss",
+        "bits_per_byte",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ModelPromotionAssuranceBinding:
+    """Vínculo imutável off-chain entre `(model_id, weights_hash)` e `assurance_bundle_hash` F6."""
+
+    model_id: str
+    weights_hash: str
+    assurance_bundle_hash: str
+    decision_digest: str
+    allowed: bool
+    status: AssuranceGateStatus
+    global_agi_validated: bool
+    global_agi_status: ProtocolVerdictStatus
+    reasons: tuple[str, ...]
+
+
+def evaluate_model_promotion_assurance_gate(
+    *,
+    model_id: str,
+    weights_hash: str,
+    decision: ValidationGateDecision | None,
+    bundle: AssuranceEvidenceBundle | None = None,
+    claimed_metrics: Mapping[str, Any] | None = None,
+    requested_global_agi_claim: bool = False,
+) -> ModelPromotionAssuranceBinding:
+    """Avalia fail-closed se uma promoção de modelo possui `assuranceBundleHash` F6 válido."""
+    raise NotImplementedError("Implementação do gate de promoção F6 pendente no Commit 2.")
