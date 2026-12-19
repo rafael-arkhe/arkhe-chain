@@ -32,6 +32,12 @@ import numpy as np
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from arkhe_runtime.agievm_ablation_contract import (
+    AblationContract,
+    AblationGateRejectedError,
+    SignedAblationVerdict,
+    WormGraphCheckpointAnchorer,
+)
 from arkhe_runtime.attestation_bridge import (
     DEFAULT_MODEL_ADDRESS,
     GateTransitionAttestation,
@@ -47,6 +53,8 @@ from arkhe_runtime.gate import (
 )
 from arkhe_runtime.perception import l2_normalize
 from arkhe_runtime.stylus_gate import (
+    PreregisteredAblationGate,
+    SelfModelAblationTarget,
     StylusGateClient,
     StylusResponseIntegrityError,
     StylusSubmissionResult,
@@ -638,6 +646,9 @@ class LifelongProjector:
         stylus_client: StylusGateClient | None = None,
         stylus_signing_key: Ed25519PrivateKey | None = None,
         target_model_address: str = DEFAULT_MODEL_ADDRESS,
+        ablation_contract: AblationContract | None = None,
+        ablation_verdict: SignedAblationVerdict | None = None,
+        wormgraph_anchorer: WormGraphCheckpointAnchorer | None = None,
     ):
         if onchain_adapter is not None and attestation_client is not None:
             raise ValueError(
@@ -661,6 +672,9 @@ class LifelongProjector:
         self.stylus_client = stylus_client
         self.stylus_signing_key = stylus_signing_key
         self.target_model_address = target_model_address
+        self.ablation_contract = ablation_contract
+        self.ablation_verdict = ablation_verdict
+        self.wormgraph_anchorer = wormgraph_anchorer
         self._stylus_nonce = 0
         self.last_stylus_payload: StylusTransitionPayload | None = None
         self.last_stylus_result: StylusSubmissionResult | None = None
@@ -782,12 +796,18 @@ class LifelongProjector:
         target_model_address: str | None = None,
         target_scope: str = "lifelong_projector.encoder",
         nonce: int | None = None,
+        ablation_verdict: SignedAblationVerdict | None = None,
     ) -> StylusTransitionPayload:
         """Constrói e assina via Ed25519 uma transição em ponto fixo para `StylusMetacognitiveGate`."""
         if self.stylus_signing_key is None:
             raise ValueError(
                 "`stylus_signing_key` precisa estar configurada para assinar transições Stylus"
             )
+        resolved_verdict = ablation_verdict or self.ablation_verdict
+        if resolved_verdict is None:
+            contract = self.ablation_contract or PreregisteredAblationGate(SelfModelAblationTarget)
+            verdict = contract.evaluate_paired_ablation()
+            resolved_verdict = contract.sign_verdict(verdict, self.stylus_signing_key)
         effective_nonce = self._stylus_nonce + 1 if nonce is None else int(nonce)
         self._stylus_nonce = effective_nonce
         payload = build_signed_stylus_transition(
@@ -801,6 +821,8 @@ class LifelongProjector:
             forgetting_estimate=forgetting_estimate,
             nonce=effective_nonce,
             signing_key=self.stylus_signing_key,
+            ablation_verdict=resolved_verdict,
+            wormgraph_anchorer=self.wormgraph_anchorer,
         )
         self.last_stylus_payload = payload
         return payload
@@ -923,6 +945,10 @@ class LifelongProjector:
                         model_id_after=model_id_after,
                         target_model_address=target_model_address,
                     )
+                except AblationGateRejectedError:
+                    stylus_approved = False
+                    allowed = False
+                    status = "REJECTED_ACAL_ABLATION_GATE"
                 except StylusResponseIntegrityError:
                     stylus_approved = False
                     allowed = False
