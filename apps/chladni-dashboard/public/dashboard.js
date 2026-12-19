@@ -1,4 +1,4 @@
-import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError,OOD_RECOVERY_STATUS,normalizeOodRecoveryMetric} from './protocol.js';
+import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError,OOD_RECOVERY_STATUS,normalizeOodRecoveryMetric,ReplicationDiffPanelState,DEFAULT_MAX_METRIC_DIVERGENCE} from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
@@ -78,6 +78,7 @@ export function createDashboardState() {
       authority: 'none',
       updatedAt: 0,
     },
+    replicationDiff: new ReplicationDiffPanelState(),
   };
 }
 
@@ -564,7 +565,7 @@ function drawChladni(t, r) {
   ctx2d.putImageData(imageData, 0, 0);
 }
 
-if (hasDom) {
+if (hasDom && canvas) {
   initVisualizer();
   onResize();
   window.addEventListener('resize', onResize);
@@ -902,11 +903,13 @@ function connect() {
       { action: 'subscribe', topic: '/coherence/dsa' },
       { action: 'subscribe', topic: '/arkhe/evidence' },
       { action: 'subscribe', topic: '/arkhe/gate' },
+      { action: 'subscribe', topic: '/arkhe/replication' },
       // Replay history
       { action: 'history', topic: '/cathedral/stats', limit: 5 },
       { action: 'history', topic: '/coherence/dsa', limit: 3 },
       { action: 'history', topic: '/signal/phi', limit: 3 },
       { action: 'history', topic: '/arkhe/evidence', limit: 10 },
+      { action: 'history', topic: '/arkhe/replication', limit: 10 },
     ];
     subs.forEach(s => {
       try { socket.send(JSON.stringify(s)); } catch (e) {}
@@ -1001,13 +1004,18 @@ function updateStatus(msg) {
   `).join('');
   for(const topic of msg.topics){if(topic.lastSignal && !replayedTopics.has(topic.topic)){replayedTopics.add(topic.topic);if(replayedTopics.size>100)replayedTopics.delete(replayedTopics.values().next().value);updateSignal(topic.lastSignal);}}
   const chainBlocks = msg.topics.reduce((s, t) => s + (t.signalCount || 0), 0);
-  document.getElementById('chainBlocks').textContent = chainBlocks;
+  const chainBlocksEl = document.getElementById('chainBlocks');
+  if (chainBlocksEl) chainBlocksEl.textContent = chainBlocks;
   const chainValid = document.getElementById('chainValid');
-  chainValid.textContent = msg.chainValid ? t('chladni.runtime.chain_valid') : t('chladni.runtime.chain_invalid');
-  chainValid.style.color = msg.chainValid ? 'var(--success)' : 'var(--danger)';
+  if (chainValid) {
+    chainValid.textContent = msg.chainValid ? t('chladni.runtime.chain_valid') : t('chladni.runtime.chain_invalid');
+    chainValid.style.color = msg.chainValid ? 'var(--success)' : 'var(--danger)';
+  }
   const chainStatus = document.getElementById('chainStatus');
-  chainStatus.textContent = topicCount > 0 ? t('chladni.runtime.chain_active') : t('chladni.runtime.chain_standby');
-  chainStatus.className = 'value ' + (topicCount > 0 ? 'green' : 'yellow');
+  if (chainStatus) {
+    chainStatus.textContent = topicCount > 0 ? t('chladni.runtime.chain_active') : t('chladni.runtime.chain_standby');
+    chainStatus.style.color = topicCount > 0 ? 'var(--success)' : 'var(--warning)';
+  }
 }
 
 function updateSignal(data) {
@@ -1055,6 +1063,9 @@ function updateSignal(data) {
       break;
     case '/arkhe/gate':
       handleGateSignal(data);
+      break;
+    case '/arkhe/replication':
+      handleReplicationSignal(data);
       break;
     case '/cathedral/events':
       handleCathedralEvent(data);
@@ -1213,6 +1224,10 @@ function handleEvidenceSignal(data) {
     case 'mmr_profile':
       el('mmrProfile').textContent = v;
       break;
+    case 'replication_diff':
+    case 'replication_run':
+      handleReplicationSignal(data);
+      break;
   }
 }
 
@@ -1289,11 +1304,269 @@ function handleCathedralEvent(data) {
   }
 }
 
+// ═══════════════════════════════════════════════════════════════
+// COMPARADOR LADO A LADO DE REPLICAÇÃO INDEPENDENTE + NÃO-COI
+// ═══════════════════════════════════════════════════════════════
+function trReplication(key, fallback, params, lookup) {
+  const fn = typeof lookup === 'function' ? lookup : translateIfLoaded;
+  const found = fn ? fn(key, params) : null;
+  if (found) return found;
+  let out = fallback;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      out = out.replaceAll(`{${k}}`, String(v));
+    }
+  }
+  return out;
+}
+
+function formatUsd(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
+  return `${sign}US$ ${Math.abs(value).toFixed(4)}`;
+}
+
+function formatPlainUsd(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  return `US$ ${value.toFixed(4)}`;
+}
+
+function formatDurationMs(value, signed = false) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+  const sign = signed ? (value > 0 ? '+' : value < 0 ? '-' : '') : '';
+  return `${sign}${Math.round(Math.abs(value))} ms`;
+}
+
+export function formatReplicationDiffViewModel(inputState, lookup) {
+  const panelState = inputState instanceof ReplicationDiffPanelState
+    ? inputState
+    : new ReplicationDiffPanelState(inputState || {});
+  const threshold = panelState.maxMetricDivergence ?? DEFAULT_MAX_METRIC_DIVERGENCE;
+  const thresholdText = threshold.toFixed(4);
+
+  let coiStatus = 'missing';
+  let coiLabel = trReplication('chladni.replication.coi_missing', 'Declaração não-COI ausente (fail-closed)', null, lookup);
+  if (panelState.nonCoiAttested === true && panelState.nonCoiStatus === 'VERIFIED') {
+    coiStatus = 'verified';
+    coiLabel = trReplication('chladni.replication.coi_verified', 'Declaração não-COI verificada', null, lookup);
+  } else if (panelState.nonCoiReason === 'circular_evaluator') {
+    coiStatus = 'unverified';
+    coiLabel = trReplication('chladni.replication.coi_circular', 'Declaração não-COI rejeitada — mesmo avaliador (fail-closed)', null, lookup);
+  } else if (panelState.nonCoiStatus === 'UNVERIFIED') {
+    coiStatus = 'unverified';
+    coiLabel = trReplication('chladni.replication.coi_unverified', 'Declaração não-COI não verificada (fail-closed)', null, lookup);
+  }
+
+  const cd = panelState.costDelta || {};
+  const costLabel = trReplication('chladni.replication.cost_delta_label', 'Delta de custo computacional', null, lookup);
+  let costSummaryText = `${costLabel}: ${trReplication('chladni.replication.cost_unavailable', 'Custo indisponível', null, lookup)}`;
+  if (cd.deltaUsd !== null && cd.deltaUsd !== undefined) {
+    const pctPart = typeof cd.deltaRatio === 'number' && Number.isFinite(cd.deltaRatio)
+      ? ` (${cd.deltaRatio >= 0 ? '+' : ''}${(cd.deltaRatio * 100).toFixed(1)}%)`
+      : '';
+    const timePart = cd.deltaComputeMs !== null && cd.deltaComputeMs !== undefined
+      ? ` · Tempo: ${formatDurationMs(cd.originalComputeMs)} vs ${formatDurationMs(cd.independentComputeMs)} (${formatDurationMs(cd.deltaComputeMs, true)})`
+      : '';
+    costSummaryText = `${costLabel}: ${formatPlainUsd(cd.originalCostUsd)} → ${formatPlainUsd(cd.independentCostUsd)} (${formatUsd(cd.deltaUsd)}${pctPart})${timePart}`;
+  } else if (cd.deltaComputeMs !== null && cd.deltaComputeMs !== undefined) {
+    costSummaryText = `${costLabel}: Tempo ${formatDurationMs(cd.originalComputeMs)} → ${formatDurationMs(cd.independentComputeMs)} (${formatDurationMs(cd.deltaComputeMs, true)})`;
+  }
+
+  const missingText = trReplication('chladni.replication.missing_seed_value', 'ausente', null, lookup);
+  const rows = panelState.seedDivergences.map((entry) => ({
+    seed: entry.seed,
+    metric: entry.metric,
+    originalText: entry.originalValue !== null ? entry.originalValue.toFixed(4) : missingText,
+    independentText: entry.independentValue !== null ? entry.independentValue.toFixed(4) : missingText,
+    divergenceText: entry.divergence !== null ? entry.divergence.toFixed(4) : missingText,
+    exceedsPolicy: entry.exceedsPolicy,
+    policyText: entry.exceedsPolicy
+      ? trReplication('chladni.replication.policy_exceeded', `Acima do limiar (>${thresholdText})`, { threshold: thresholdText }, lookup)
+      : trReplication('chladni.replication.policy_ok', `Dentro da política (≤${thresholdText})`, { threshold: thresholdText }, lookup),
+  }));
+
+  const exceedingCount = rows.filter((r) => r.exceedsPolicy).length;
+  let policySummaryText = trReplication(
+    'chladni.replication.awaiting_runs',
+    'Aguardando execução original e replicação independente de terceiros para comparação por seed.',
+    null,
+    lookup,
+  );
+  let policySummaryClass = 'replication-policy-summary';
+  if (rows.length > 0) {
+    if (exceedingCount > 0) {
+      policySummaryText = trReplication(
+        'chladni.replication.policy_summary_fail',
+        `${exceedingCount} seed(s) acima do limiar maxMetricDivergence (${thresholdText})`,
+        { count: exceedingCount, threshold: thresholdText },
+        lookup,
+      );
+      policySummaryClass = 'replication-policy-summary policy-violation';
+    } else {
+      policySummaryText = trReplication(
+        'chladni.replication.policy_summary_ok',
+        `Todas as seeds dentro do limiar maxMetricDivergence (${thresholdText})`,
+        { threshold: thresholdText },
+        lookup,
+      );
+      policySummaryClass = 'replication-policy-summary policy-ok';
+    }
+  }
+
+  return {
+    state: panelState,
+    thresholdText,
+    coiStatus,
+    coiLabel,
+    nonCoiAttested: panelState.nonCoiAttested,
+    costSummaryText,
+    policySummaryText,
+    policySummaryClass,
+    exceedingCount,
+    rows,
+  };
+}
+
+export function renderReplicationDiffPanel(inputState = state.replicationDiff, rootEl = null, lookup = null) {
+  const vm = formatReplicationDiffViewModel(inputState, lookup);
+  const doc = rootEl?.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  const panel = rootEl || (doc ? doc.getElementById('replicationDiffPanel') : null);
+  if (!panel || !doc) return vm;
+
+  const badge = panel.querySelector ? panel.querySelector('#replicationCoiBadge') : doc.getElementById('replicationCoiBadge');
+  if (badge) {
+    badge.textContent = vm.coiLabel;
+    badge.className = `coi-badge ${vm.coiStatus}`;
+    badge.setAttribute('data-coi-status', vm.coiStatus);
+    badge.setAttribute('data-non-coi-attested', vm.nonCoiAttested ? 'true' : 'false');
+  }
+
+  const body = panel.querySelector ? panel.querySelector('#replicationDiffBody') : doc.getElementById('replicationDiffBody');
+  if (!body) return vm;
+
+  const create = (tag, className, textContent) => {
+    const el = doc.createElement(tag);
+    if (className) el.className = className;
+    if (textContent !== undefined) el.textContent = textContent;
+    return el;
+  };
+
+  const columns = create('div', 'replication-columns');
+  const buildRunColumn = (role, titleKey, titleFallback, run) => {
+    const box = create('div', 'replication-run-box');
+    box.setAttribute('data-run-role', role);
+    box.appendChild(create('h4', '', trReplication(titleKey, titleFallback, null, lookup)));
+    if (!run) {
+      box.appendChild(create('div', 'replication-run-meta', role === 'original'
+        ? 'Aguardando execução original…'
+        : 'Aguardando replicação independente…'));
+      return box;
+    }
+    const runLabel = trReplication('chladni.replication.run_id_label', 'Execução:', null, lookup);
+    const evalLabel = trReplication('chladni.replication.evaluator_label', 'Avaliador:', null, lookup);
+    const meta = create(
+      'div',
+      'replication-run-meta',
+      `${runLabel} ${run.runId} · ${evalLabel} ${run.evaluator || 'não informado'} · Custo: ${formatPlainUsd(run.totalCostUsd)} · Tempo: ${formatDurationMs(run.computeTimeMs)}`,
+    );
+    box.appendChild(meta);
+    return box;
+  };
+
+  columns.appendChild(buildRunColumn('original', 'chladni.replication.original_column', 'Execução Original (Local)', vm.state.originalRun));
+  columns.appendChild(buildRunColumn('independent', 'chladni.replication.independent_column', 'Replicação Independente (Terceiros)', vm.state.independentRun));
+
+  const costEl = create('div', 'replication-cost-summary', vm.costSummaryText);
+  costEl.id = 'replicationCostSummary';
+
+  const policyEl = create('div', vm.policySummaryClass, vm.policySummaryText);
+  policyEl.id = 'replicationPolicySummary';
+  policyEl.setAttribute('data-policy-violation', vm.exceedingCount > 0 ? 'true' : 'false');
+
+  const children = [columns, costEl, policyEl];
+
+  if (vm.rows.length > 0) {
+    const tableWrap = create('div', 'replication-seed-table-wrap');
+    const table = create('table', 'replication-seed-table');
+    const thead = create('thead');
+    const headerRow = create('tr');
+    const headers = [
+      trReplication('chladni.replication.col_seed', 'Seed', null, lookup),
+      trReplication('chladni.replication.col_metric', 'Métrica', null, lookup),
+      trReplication('chladni.replication.col_original', 'Original', null, lookup),
+      trReplication('chladni.replication.col_independent', 'Replicação independente', null, lookup),
+      trReplication('chladni.replication.col_divergence', 'Divergência', null, lookup),
+      trReplication('chladni.replication.col_policy', 'Política', null, lookup),
+    ];
+    for (const h of headers) headerRow.appendChild(create('th', '', h));
+    thead.appendChild(headerRow);
+    table.appendChild(thead);
+
+    const tbody = create('tbody');
+    for (const row of vm.rows) {
+      const tr = create('tr', row.exceedsPolicy ? 'divergence-exceeded' : 'divergence-ok');
+      tr.setAttribute('data-seed', row.seed);
+      tr.setAttribute('data-policy-violation', row.exceedsPolicy ? 'true' : 'false');
+      tr.appendChild(create('td', '', row.seed));
+      tr.appendChild(create('td', '', row.metric));
+      tr.appendChild(create('td', '', row.originalText));
+      tr.appendChild(create('td', '', row.independentText));
+      tr.appendChild(create('td', 'divergence-cell', row.divergenceText));
+      tr.appendChild(create('td', 'policy-cell', row.policyText));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+    children.push(tableWrap);
+  }
+
+  body.replaceChildren(...children);
+  return vm;
+}
+
+export function updateReplicationDiff(payload, rootEl = null, lookup = null) {
+  state.replicationDiff = payload instanceof ReplicationDiffPanelState
+    ? payload
+    : new ReplicationDiffPanelState(payload || {});
+  renderReplicationDiffPanel(state.replicationDiff, rootEl, lookup);
+  return state.replicationDiff;
+}
+
+export function getReplicationDiffState() {
+  return state.replicationDiff;
+}
+
+export function handleReplicationSignal(data) {
+  if (!data || typeof data !== 'object') return state.replicationDiff;
+  const { metric, value } = data;
+  if (metric === 'replication_diff' && value && typeof value === 'object') {
+    return updateReplicationDiff(value);
+  }
+  if (metric === 'replication_run' && value && typeof value === 'object') {
+    const role = value.role === 'independent' ? 'independent' : 'original';
+    const current = state.replicationDiff;
+    return updateReplicationDiff({
+      originalRun: role === 'original' ? value : current.originalRun,
+      independentRun: role === 'independent' ? value : current.independentRun,
+      maxMetricDivergence: value.maxMetricDivergence ?? current.maxMetricDivergence,
+    });
+  }
+  return state.replicationDiff;
+}
+
 function updateHistory(msg) {
   if (!msg || !Array.isArray(msg.signals)) return;
+  let updatedReplication = false;
   msg.signals.forEach(s => {
-    if (s && s.topic) updateSignal(s);
+    if (!s || !s.topic) return;
+    if (s.topic === '/arkhe/replication' || s.metric === 'replication_diff' || s.metric === 'replication_run') {
+      handleReplicationSignal(s);
+      updatedReplication = true;
+      return;
+    }
+    updateSignal(s);
   });
+  if (updatedReplication) renderReplicationDiffPanel(state.replicationDiff);
 }
 
 function renderStats(s) {
@@ -1550,6 +1823,7 @@ function exportState() {
     evidence: state.evidence,
     oodRecovery: state.oodRecovery,
     gate: state.gate,
+    replication_diff: state.replicationDiff.toJSON(),
     history: {
       phi: state.phiHistory,
       dsa: state.dsaHistory,
@@ -1581,43 +1855,51 @@ function toggleTheme() {
   try { localStorage.setItem('arkhe-theme', document.body.classList.contains('light') ? 'light' : 'dark'); } catch (e) {}
 }
 
+// Restore theme preference & boot dashboard in browser context
 if (hasDom) {
-// Restore theme preference
-try {
-  if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
-} catch (e) {}
+  try {
+    if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
+  } catch (e) {}
 
-// ═══════════════════════════════════════════════════════════════
-// BOOT
-// ═══════════════════════════════════════════════════════════════
-renderSubstratesList();
-initEventStreamControls();
-renderOodRecoveryPanel(state.oodRecovery);
-document.getElementById('themeToggle').addEventListener('click', toggleTheme);
-document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
-const shortcutToggleEl = document.getElementById('shortcutToggle');
-if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
-syncShortcutToggleUI();
-document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
-document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
-window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
-async function refreshIntegration(){
-  try{
-    const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
-    const health=await response.json();
-    document.getElementById("deploymentNote").textContent=health.deployment==="installed"?t('chladni.runtime.deployment_installed'):t('chladni.runtime.deployment_preview_port');
-    document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
-  }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
-}
-loadI18nBundle().finally(() => {
-  document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
-  syncShortcutToggleUI();
-  syncEventStreamControls();
+  // ═══════════════════════════════════════════════════════════════
+  // BOOT
+  // ═══════════════════════════════════════════════════════════════
+  renderSubstratesList();
+  renderReplicationDiffPanel(state.replicationDiff);
+  initEventStreamControls();
   renderOodRecoveryPanel(state.oodRecovery);
-  updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
-  refreshIntegration();
-  staleTimer=setInterval(refreshIntegration,15000);
-  connect();
-});
-animate();
+  window.__arkheReplicationDiff = {
+    updateReplicationDiff,
+    renderReplicationDiffPanel,
+    getReplicationDiffState,
+    ReplicationDiffPanelState,
+  };
+  document.getElementById('themeToggle').addEventListener('click', toggleTheme);
+  document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+  const shortcutToggleEl = document.getElementById('shortcutToggle');
+  if (shortcutToggleEl) shortcutToggleEl.addEventListener('click', toggleShortcuts);
+  syncShortcutToggleUI();
+  document.querySelectorAll('[data-control]').forEach(button=>button.addEventListener('click',()=>sendControl(button.dataset.control,JSON.parse(button.dataset.value))));
+  document.querySelectorAll('[data-ui]').forEach(button=>button.addEventListener('click',()=>({exportState,copyResponse})[button.dataset.ui]?.()));
+  window.addEventListener('pagehide',()=>{intentionalClose=true;clearTimeout(connectDeadline);clearTimeout(reconnectTimer);clearInterval(probeTimer);clearInterval(staleTimer);cancelAnimationFrame(animFrame);ws?.close();});
+  async function refreshIntegration(){
+    try{
+      const response=await fetch('/api/integration-health',{signal:AbortSignal.timeout(4000)});if(!response.ok)throw new Error();
+      const health=await response.json();
+      document.getElementById("deploymentNote").textContent=health.deployment==="installed"?t('chladni.runtime.deployment_installed'):t('chladni.runtime.deployment_preview_port');
+      document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_status', { deployment: health.deployment, legacy: health.legacy.status, kernel: health.kernel.status });
+    }catch{document.getElementById('integrationStatus').textContent=t('chladni.runtime.integration_unavailable');}
+  }
+  loadI18nBundle().finally(() => {
+    document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
+    syncShortcutToggleUI();
+    syncEventStreamControls();
+    renderOodRecoveryPanel(state.oodRecovery);
+    renderReplicationDiffPanel(state.replicationDiff);
+    updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
+    refreshIntegration();
+    staleTimer=setInterval(refreshIntegration,15000);
+    connect();
+  });
+  animate();
 }
