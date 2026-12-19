@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_cognition_bridge::{CognitiveProposal, PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{

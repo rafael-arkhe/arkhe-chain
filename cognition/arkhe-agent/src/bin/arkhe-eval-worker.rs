@@ -3,6 +3,7 @@
 //! causal validity or AGI capability beyond measured benchmark scores.
 //! External model capabilities are reported separately from Arkhe Rust verifier guarantees.
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
@@ -1672,7 +1673,13 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
                     }
                 }
                 AcalLesionTarget::NoopNegativeControl => {
-                    let _ = model.lesion_attention_schema();
+                    let report = model.lesion_attention_schema();
+                    if report.applied {
+                        return Err(
+                            "NoopNegativeControl unexpectedly applied lesion_attention_schema"
+                                .into(),
+                        );
+                    }
                 }
                 _ => return Err("unsupported AST lesion target".into()),
             }
@@ -1894,18 +1901,44 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
 
                 let mut coupled_gate = MetacognitiveGate::default();
                 let mut lesioned_gate = MetacognitiveGate::default();
-                let _ = broadcast_plan_to_metacognition(
+                let Some(warmup_c) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut coupled_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
-                let _ = broadcast_plan_to_metacognition(
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_c.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast was not attended".into(),
+                    );
+                }
+                let Some(warmup_l) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut lesioned_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_l.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast was not attended".into(),
+                    );
+                }
 
                 let lesion = lesioned_gate.lesion_metacognition();
                 if !lesion.applied || !lesion.previous_active || lesion.active_now {
@@ -2334,7 +2367,15 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 let probe_plan = acal_sample_plan(seed);
                 let mut mon_c = DecoupledNoOpAcalMonitor::default();
                 let mut mon_l = DecoupledNoOpAcalMonitor::default();
-                let _ = mon_l.lesion_metacognition();
+                let lesion = mon_l.lesion_metacognition();
+                if lesion.applied {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
+                            .into(),
+                    );
+                }
                 let Some(m_c) = broadcast_plan_to_metacognition(
                     &probe_plan,
                     &mut mon_c,
