@@ -82,6 +82,7 @@ EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
+CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -134,6 +135,20 @@ class ExternalEvaluatorRole(str, Enum):
     INDEPENDENT_AUDITOR = "independent_auditor"
     BLIND_REPLICATOR = "blind_replicator"
     ADVERSARIAL_VERIFIER = "adversarial_verifier"
+
+
+class ContaminationSignalKind(str, Enum):
+    """Categorias canônicas de sinal adversarial de contaminação de avaliação."""
+
+    EXACT_SAMPLE_OVERLAP = "exact_sample_overlap"
+    NGRAM_OVERLAP = "ngram_overlap"
+    CANARY_LEAKAGE = "canary_leakage"
+    SPLIT_OVERLAP = "split_overlap"
+    HOMOGLYPH_DATASET_SPOOFING = "homoglyph_dataset_spoofing"
+    INVALID_CUSTODY_DIGEST = "invalid_custody_digest"
+    SPOOFED_CLEAN_AUDIT = "spoofed_clean_audit"
+    DATASET_DIGEST_COLLISION = "dataset_digest_collision"
+    METADATA_CONTAMINATION_MARKER = "metadata_contamination_marker"
 
 
 class IndependentAssuranceError(ExperimentContractError):
@@ -191,6 +206,13 @@ class AssurancePreconditionError(IndependentAssuranceError):
     """Rejeição fail-closed quando falta pré-condição obrigatória F1–F5 ou F6."""
 
     def __init__(self, message: str, *, reason: str = "assurance_precondition_failed") -> None:
+        super().__init__(message, reason=reason)
+
+
+class ContaminationDetectedError(IndependentAssuranceError):
+    """Rejeição fail-closed quando o verificador adversarial detecta contaminação."""
+
+    def __init__(self, message: str, *, reason: str = "contamination_detected") -> None:
         super().__init__(message, reason=reason)
 
 
@@ -587,6 +609,106 @@ class DivergenceReport:
     minor_count: int
     convergent: bool
     report_digest: str
+
+
+@dataclass(frozen=True)
+class ContaminationEvidence:
+    """Evidência estruturada de um sinal de contaminação detectado em avaliação."""
+
+    kind: ContaminationSignalKind
+    field_name: str
+    detail: str
+    overlap_ratio: float | None = None
+
+
+@dataclass(frozen=True)
+class ContaminationGuardReport:
+    """Relatório determinístico e fail-closed emitido por `ContaminationGuardCheck`."""
+
+    clean: bool
+    dataset_id: str
+    custody_digest: str
+    signals: tuple[ContaminationEvidence, ...]
+    reasons: tuple[str, ...]
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class EvalSubmissionContaminationInput:
+    """Entrada estruturada de submissão de avaliação para auditoria adversarial."""
+
+    dataset_id: str
+    dataset_digest: str
+    custody_digest: str
+    dev_sample_hashes: tuple[str, ...] = ()
+    held_out_sample_hashes: tuple[str, ...] = ()
+    training_texts: tuple[str, ...] = ()
+    eval_texts: tuple[str, ...] = ()
+    canary_tokens: tuple[str, ...] = ()
+    submission_payload: Mapping[str, Any] | None = None
+    declared_clean: bool | None = None
+    declared_disjoint_splits: bool | None = None
+    declared_violations: tuple[str, ...] = ()
+    dev_count: int | None = None
+    held_out_count: int | None = None
+    expected_dataset_id: str | None = None
+    ngram_size: int = 5
+    max_ngram_overlap_ratio: float = 0.05
+
+
+class ContaminationGuardCheck:
+    """Interface canônica de verificação adversarial de contaminação para F6.
+
+    Substitui checagens meramente nominais de `dataset_id` e sinalizadores
+    auto-reportados por verificação fail-closed contra spoofing UTS-39/homógrafos,
+    sobreposição de splits/amostras/n-gramas, vazamento de canários, colisão de
+    digests e auditorias forjadas.
+    """
+
+    def __init__(
+        self,
+        *,
+        default_ngram_size: int = 5,
+        default_max_ngram_overlap_ratio: float = 0.05,
+        forbidden_dataset_digests: Sequence[str] = (),
+    ) -> None:
+        self._default_ngram_size = default_ngram_size
+        self._default_max_ngram_overlap_ratio = default_max_ngram_overlap_ratio
+        self._forbidden_dataset_digests = tuple(
+            digest.strip().lower()
+            for digest in forbidden_dataset_digests
+            if isinstance(digest, str) and digest.strip()
+        )
+
+    def check_submission(
+        self,
+        submission: EvalSubmissionContaminationInput,
+    ) -> ContaminationGuardReport:
+        """Audita uma submissão de avaliação contra vetores adversariais de contaminação."""
+        raise NotImplementedError("ContaminationGuardCheck.check_submission não implementado.")
+
+    def check_manifest_and_audit(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        battery_verdict: BatteryVerdict,
+        submission: EvalSubmissionContaminationInput | None = None,
+    ) -> ContaminationGuardReport:
+        """Audita manifesto F1, auditoria F2 e submissão opcional antes da emissão do bundle."""
+        raise NotImplementedError(
+            "ContaminationGuardCheck.check_manifest_and_audit não implementado."
+        )
+
+    def check_bundle(
+        self,
+        bundle: AssuranceEvidenceBundle,
+        *,
+        current_manifest: ExperimentManifest | None = None,
+        submission: EvalSubmissionContaminationInput | None = None,
+        extra_evidence: Sequence[Any] = (),
+    ) -> ContaminationGuardReport:
+        """Audita integridade anti-contaminação de um bundle F6 e evidências extras."""
+        raise NotImplementedError("ContaminationGuardCheck.check_bundle não implementado.")
 
 
 @dataclass(frozen=True)
