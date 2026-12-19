@@ -95,7 +95,7 @@ function VerificationPill({
         : ShieldQuestion;
 
   return (
-    <div className="comparator-verify-item">
+    <div className="comparator-verify-item" role="status" aria-live="polite">
       <span className="comparator-verify-label">
         {label}: <strong>v{entry.revision}</strong>
       </span>
@@ -295,7 +295,7 @@ export function RevisionComparator({ document }: { document: Document }) {
         </div>
       </div>
 
-      <div className="comparator-verify-bar" aria-label="Integridade BLAKE3 das revisões selecionadas">
+      <div className="comparator-verify-bar" role="group" aria-label="Integridade BLAKE3 das revisões selecionadas">
         <VerificationPill label="Base" entry={baseEntry} status={baseStatus} />
         <VerificationPill label="Alvo" entry={targetEntry} status={targetStatus} />
         {diff ? (
@@ -334,7 +334,7 @@ export function RevisionComparator({ document }: { document: Document }) {
           ) : null}
 
           {changedMeta.length > 0 ? (
-            <div className="comparator-meta-diffs" aria-label="Alterações de metadados">
+            <div className="comparator-meta-diffs" role="group" aria-label="Alterações de metadados">
               <h3>Metadados alterados</h3>
               <ul>
                 {changedMeta.map(item => (
@@ -342,11 +342,17 @@ export function RevisionComparator({ document }: { document: Document }) {
                     <strong>{item.label}</strong>
                     <div className="diff-line diff-removed">
                       <span className="diff-marker" aria-hidden="true">-</span>
-                      <span>{item.before}</span>
+                      <span>
+                        <span className="sr-only">Removido: </span>
+                        {item.before}
+                      </span>
                     </div>
                     <div className="diff-line diff-added">
                       <span className="diff-marker" aria-hidden="true">+</span>
-                      <span>{item.after}</span>
+                      <span>
+                        <span className="sr-only">Adicionado: </span>
+                        {item.after}
+                      </span>
                     </div>
                   </li>
                 ))}
@@ -372,6 +378,14 @@ export function RevisionComparator({ document }: { document: Document }) {
                       <caption className="sr-only">
                         Trecho {hunkIdx + 1} das diferenças entre v{baseEntry.revision} e v{targetEntry.revision}
                       </caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Linha base</th>
+                          <th scope="col">Linha alvo</th>
+                          <th scope="col">Alteração</th>
+                          <th scope="col">Conteúdo</th>
+                        </tr>
+                      </thead>
                       <tbody>
                         {hunk.lines.map((line, lineIdx) => (
                           <tr

@@ -687,6 +687,16 @@ fn acal_schema_error_to_py(err: AcalSchemaError) -> PyErr {
         AcalSchemaError::MalformedField(reason) => AnnVerificationError::new_err(format!(
             "[MalformedField] malformed_acal_field: {reason}"
         )),
+        AcalSchemaError::InvalidAttestationSignature(reason) => AnnVerificationError::new_err(
+            format!("[InvalidAttestationSignature] invalid_acal_attestation_signature: {reason}"),
+        ),
+        AcalSchemaError::ReplayDetected {
+            signer_key_id,
+            nonce,
+            last_nonce,
+        } => AnnVerificationError::new_err(format!(
+            "[ReplayDetected] acal_replay_detected: signer='{signer_key_id}', nonce={nonce}, last_nonce={last_nonce}"
+        )),
     }
 }
 

@@ -194,3 +194,24 @@ test('Vendored @arkhe/ui enterprise.css binds WCAG-compliant contrast tokens and
     'vendored enterprise.css must define .ent-fieldset > legend styling',
   );
 });
+
+test('Arkhe Enterprise onboarding and representation move focus instead of dropping to body on unmount (SC 2.4.3)', () => {
+  const onboarding = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
+  assert.match(
+    onboarding,
+    /setPreviewOnlyAccepted\(true\);\s*requestAnimationFrame\(\(\) => heading\.current\?\.focus\(\)\)/,
+    'enterprise-onboarding.tsx must focus heading.current when entering preview-only mode',
+  );
+
+  const representation = readFileSync(join(root, 'components/enterprise-representation.tsx'), 'utf8');
+  assert.match(
+    representation,
+    /useEffect\(\(\) => \{\s*if \(recorded\) \{\s*recordedStatusRef\.current\?\.focus\(\);\s*\}\s*\}, \[recorded\]\)/,
+    'enterprise-representation.tsx must focus recordedStatusRef.current after setRecorded(true)',
+  );
+  assert.match(
+    representation,
+    /<p\s+ref=\{recordedStatusRef\}\s+className="ent-info"\s+role="status"\s+tabIndex=\{-1\}>/,
+    'enterprise-representation.tsx recorded status paragraph must expose role="status" and tabIndex={-1}',
+  );
+});

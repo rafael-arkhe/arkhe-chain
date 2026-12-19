@@ -267,12 +267,31 @@ def test_verify_acal_rsi_calibration_and_fail_closed_invariants():
     assert report["ece_bps"] == 0
     assert report["ece_delta_bps"] == -500
 
-    # Hardware attested + CONFIRMADO com digest válido é aceito
+    # Hardware attested + CONFIRMADO sem signer_key_id/assinatura ML-DSA-65 deve falhar fechado
+    hw_unsigned_ipc = _sample_acal_ipc(
+        provenance="hardware_attested",
+        tau_status="CONFIRMADO",
+        attestation_digest="sha256:abcdef0123456789",
+    )
+    with pytest.raises(
+        arkhe_ann_py.AnnVerificationError, match="invalid_acal_attestation_signature"
+    ):
+        arkhe_ann_py.verify_acal_rsi_calibration(
+            json.dumps(hw_unsigned_ipc),
+            [(5_000, True), (5_000, False)],
+            minimum_samples=2,
+        )
+
+    # Hardware attested + CONFIRMADO com digest e metadados ML-DSA-65 completos é aceito
     hw_ipc = _sample_acal_ipc(
         provenance="hardware_attested",
         tau_status="CONFIRMADO",
         attestation_digest="sha256:abcdef0123456789",
     )
+    hw_ipc["signer_key_id"] = "tee-attestor-key-1"
+    hw_ipc["nonce"] = 1
+    hw_ipc["fips204_context"] = "arkhe.acal.telemetry.v1"
+    hw_ipc["signature_mldsa65"] = "aa" * 3309
     hw_report = arkhe_ann_py.verify_acal_rsi_calibration(
         json.dumps(hw_ipc),
         [(5_000, True), (5_000, False)],
