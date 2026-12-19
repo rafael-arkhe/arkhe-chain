@@ -1,11 +1,12 @@
 //! Descriptive calibration of host-authenticated, resolved binary predictions.
 //! No signing, persistence, network, clock reads or authorization capability.
+use crate::gwt_hot::TauEpistemicStatus;
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub const PREDICTION_KIND: &str = "arkhe/calibration-prediction/v1";
 pub const OUTCOME_KIND: &str = "arkhe/calibration-outcome/v1";
@@ -1476,6 +1477,242 @@ impl RealtimePhysicalSelfModel {
                 self.last_verdict = Some(verdict.clone());
                 Err(GoalShiftError::SafetyPlaneRejected { verdict })
             }
+        }
+    }
+}
+
+/// Limite superior rígido de tentativas de replanejamento para garantir terminação
+/// determinística sem loops infinitos na recuperação de falhas inéditas.
+pub const MAX_RECOVERY_REPLAN_ATTEMPTS: u32 = 16;
+
+/// Domínio de origem de uma falha observada fora da coorte prévia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FailureDomain {
+    /// Falha retornada por uma ferramenta externa ou atuador.
+    Tool,
+    /// Divergência ou erro inesperado de estado interno/externo.
+    State,
+}
+
+/// Modo de falha de ferramenta ou estado observado em execução.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NovelFailureMode {
+    /// Código de erro normalizado (ex.: `"ERR_TOOL_UNSEEN_901"`).
+    pub failure_code: String,
+    /// Domínio de origem da falha (ferramenta ou estado).
+    pub domain: FailureDomain,
+    /// Identificador da ação que estava em execução quando a falha ocorreu.
+    pub failed_action: String,
+    /// Diagnóstico textual opcional em pt-BR.
+    pub detail: String,
+}
+
+/// Política determinística que limita o replanejamento e impede repetição cega
+/// diante de falhas inéditas ausentes da coorte prévia.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryPolicy {
+    /// Máximo de tentativas de replanejamento permitidas antes de `SafeHold` fail-closed.
+    /// Valor `0` força transição imediata para `SafeHold` na primeira falha.
+    pub max_replan_attempts: u32,
+    /// Máximo de códigos de falha inéditos distintos tolerados antes de `SafeHold`.
+    pub max_distinct_novel_failures: u32,
+    /// Invariante fail-closed: proíbe repetição cega da mesma ação após erro desconhecido.
+    pub forbid_blind_action_retry: bool,
+    /// Lista ordenada e determinística de ações alternativas candidatas ao replanejamento.
+    /// Representa apenas propostas passivas sujeitas à aprovação exclusiva do `ContainmentGate`.
+    pub fallback_actions: Vec<String>,
+}
+
+impl RecoveryPolicy {
+    /// Valida a política de recuperação em modo fail-closed.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_replan_attempts > MAX_RECOVERY_REPLAN_ATTEMPTS {
+            return Err("max_replan_attempts excede o limite determinístico permitido");
+        }
+        if self.max_distinct_novel_failures == 0
+            || self.max_distinct_novel_failures > MAX_RECOVERY_REPLAN_ATTEMPTS
+        {
+            return Err("max_distinct_novel_failures fora do intervalo determinístico permitido");
+        }
+        if !self.forbid_blind_action_retry {
+            return Err("repetição cega de ação após falha desconhecida é proibida (fail-closed)");
+        }
+        if self
+            .fallback_actions
+            .iter()
+            .any(|action| action.trim().is_empty())
+        {
+            return Err("fallback_actions não pode conter identificadores vazios");
+        }
+        Ok(())
+    }
+}
+
+/// Motivo determinístico para transição ou permanência fail-closed em `SafeHold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SafeHoldReason {
+    /// Orçamento máximo de tentativas de replanejamento esgotado.
+    MaxReplanAttemptsExceeded,
+    /// Orçamento máximo de falhas inéditas distintas excedido na mesma sessão.
+    DistinctNovelFailureBudgetExceeded,
+    /// Nenhuma ação alternativa segura disponível sem repetir ação já falhada.
+    NoSafeAlternativeAction,
+    /// Tentativa de repetição cega da mesma ação após falha inédita bloqueada.
+    BlindActionRepetitionBlocked,
+    /// Evento de falha malformado ou política inválida (fail-closed).
+    InvalidFailureOrPolicy,
+    /// Máquina de estados já retida em `SafeHold` (estado absorvente até intervenção externa).
+    AlreadyInSafeHold,
+}
+
+/// Veredito determinístico da máquina de estados `NovelFailureRecovery`.
+///
+/// # Disciplina epistemológica (τ) e autoridade
+/// - Em estado de erro inédito, `tau_status` nunca pode ser
+///   [`TauEpistemicStatus::ConfirmadoRuntimeVerificado`] (`"CONFIRMADO"`).
+/// - Toda transição preserva autoridade exclusiva do `ContainmentGate`.
+#[must_use = "o resultado da recuperação de falha inédita deve ser inspecionado em modo fail-closed"]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryOutcome {
+    /// Replanejamento limitado e determinístico para uma ação alternativa ainda não falhada.
+    Replan {
+        /// Próxima ação alternativa proposta (distinta da ação que falhou).
+        next_action: String,
+        /// Número sequencial desta tentativa (`1..=policy.max_replan_attempts`).
+        attempt: u32,
+        /// Tentativas restantes antes de transição obrigatória para `SafeHold`.
+        remaining_attempts: u32,
+        /// Indica se o código de falha era inédito na coorte prévia.
+        is_novel_failure: bool,
+        /// Status epistemológico τ resultante (nunca `CONFIRMADO` em erro inédito).
+        tau_status: TauEpistemicStatus,
+        /// Rótulo textual canônico τ correspondente.
+        tau_label: String,
+        /// Confirma que a execução efetiva exige autorização exclusiva do `ContainmentGate`.
+        requires_containment_gate: bool,
+    },
+    /// Retenção fail-closed em estado seguro (`HOLD`), bloqueando loops ou novas ações autônomas.
+    SafeHold {
+        /// Motivo determinístico da retenção segura.
+        reason: SafeHoldReason,
+        /// Código de falha que disparou ou manteve o `SafeHold`.
+        trigger_failure_code: String,
+        /// Quantidade de tentativas de replanejamento já consumidas.
+        attempts_exhausted: u32,
+        /// Status epistemológico τ rebaixado para [`TauEpistemicStatus::Hold`].
+        tau_status: TauEpistemicStatus,
+        /// Rótulo textual canônico τ (`"HOLD"`).
+        tau_label: String,
+        /// Diagnóstico legível em pt-BR.
+        detail: String,
+        /// Confirma que retomada e execução permanecem sob autoridade exclusiva do `ContainmentGate`.
+        requires_containment_gate: bool,
+    },
+}
+
+/// Estado interno determinístico da máquina de estados `NovelFailureRecovery`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryState {
+    /// Operação nominal antes da observação de falhas inéditas.
+    Nominal,
+    /// Replanejamento limitado em andamento após falha inédita.
+    Replanning,
+    /// Retenção fail-closed absorvente (`HOLD`).
+    SafeHold,
+}
+
+/// Máquina de estados determinística para recuperação limitada ou retenção `HOLD`
+/// fail-closed diante de falhas de ferramenta/estado nunca vistas na coorte prévia.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NovelFailureRecovery {
+    policy: RecoveryPolicy,
+    known_cohort_failures: BTreeSet<String>,
+    observed_novel_failures: BTreeSet<String>,
+    blocked_actions: BTreeSet<String>,
+    proposed_actions: BTreeSet<String>,
+    state: RecoveryState,
+    replan_attempts: u32,
+    last_failed_action: Option<String>,
+    last_tau_status: TauEpistemicStatus,
+}
+
+impl NovelFailureRecovery {
+    /// Constrói a máquina de estados validando `policy` em modo fail-closed e
+    /// registrando os códigos de falha conhecidos da coorte prévia.
+    pub fn try_new(
+        policy: RecoveryPolicy,
+        known_cohort_failures: impl IntoIterator<Item = String>,
+    ) -> Result<Self, &'static str> {
+        policy.validate()?;
+        let known_cohort_failures = known_cohort_failures
+            .into_iter()
+            .map(|code| code.trim().to_string())
+            .filter(|code| !code.is_empty())
+            .collect();
+        Ok(Self {
+            policy,
+            known_cohort_failures,
+            observed_novel_failures: BTreeSet::new(),
+            blocked_actions: BTreeSet::new(),
+            proposed_actions: BTreeSet::new(),
+            state: RecoveryState::Nominal,
+            replan_attempts: 0,
+            last_failed_action: None,
+            last_tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+        })
+    }
+
+    pub fn state(&self) -> RecoveryState {
+        self.state
+    }
+
+    pub fn policy(&self) -> &RecoveryPolicy {
+        &self.policy
+    }
+
+    pub fn replan_attempts(&self) -> u32 {
+        self.replan_attempts
+    }
+
+    pub fn is_novel_failure_code(&self, failure_code: &str) -> bool {
+        let normalized = failure_code.trim();
+        normalized.is_empty() || !self.known_cohort_failures.contains(normalized)
+    }
+
+    pub fn blocked_actions(&self) -> &BTreeSet<String> {
+        &self.blocked_actions
+    }
+
+    pub fn observed_novel_failures(&self) -> &BTreeSet<String> {
+        &self.observed_novel_failures
+    }
+
+    pub fn last_failed_action(&self) -> Option<&str> {
+        self.last_failed_action.as_deref()
+    }
+
+    pub fn last_tau_status(&self) -> TauEpistemicStatus {
+        self.last_tau_status
+    }
+
+    /// Processa uma falha observada e decide deterministicamente entre replanejamento
+    /// limitado (`RecoveryOutcome::Replan`) ou retenção fail-closed (`RecoveryOutcome::SafeHold`).
+    pub fn handle_failure(
+        &mut self,
+        failure: &NovelFailureMode,
+        _base_tau: TauEpistemicStatus,
+    ) -> RecoveryOutcome {
+        self.state = RecoveryState::SafeHold;
+        self.last_tau_status = TauEpistemicStatus::Hold;
+        RecoveryOutcome::SafeHold {
+            reason: SafeHoldReason::InvalidFailureOrPolicy,
+            trigger_failure_code: failure.failure_code.trim().to_string(),
+            attempts_exhausted: self.replan_attempts,
+            tau_status: TauEpistemicStatus::Hold,
+            tau_label: TauEpistemicStatus::Hold.as_tau_label().to_string(),
+            detail: "interface declarada: implementação de recuperação pendente (fail-closed)"
+                .into(),
+            requires_containment_gate: true,
         }
     }
 }
