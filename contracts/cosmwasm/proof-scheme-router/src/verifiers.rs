@@ -128,12 +128,81 @@ pub fn derive_co_attestation_report_data(
     workload_id: &[u8; 32],
     proof_digest: &[u8; 32],
 ) -> [u8; 64] {
-    let _ = workload_id;
-    arkhe_tee::co_attestation::derive_co_attestation_report_data_bytes(
-        scheme_id.as_bytes(),
-        action_digest,
-        proof_digest,
-    )
+    let mut hasher = Sha256::new();
+    hasher.update(CO_ATTESTATION_DOMAIN);
+    hasher.update(scheme_id.as_bytes());
+    hasher.update(action_digest);
+    hasher.update(workload_id);
+    hasher.update(proof_digest);
+    let digest = hasher.finalize();
+
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(&digest);
+    out
+}
+
+/// Decodifica um `workload_id` canônico de 32 bytes (hex normalizado), rejeitando
+/// fail-closed valores vazios, malformados ou compostos apenas por zeros.
+pub fn decode_non_zero_workload_id(raw: &str) -> Result<[u8; 32], ContractError> {
+    let bytes = decode_hex32(raw).map_err(|reason| ContractError::WorkloadIdMismatch {
+        reason: format!("workload_id ausente ou inválido: {reason}"),
+    })?;
+    if bytes == [0u8; 32] {
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "workload_id ausente ou composto apenas por zeros".into(),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Valida que `public_inputs_hex[1]` da prova ZK/PQ compromete exatamente o mesmo
+/// `workload_id` da ação (mod `Fr` para Groth16 BN254/BLS12-381 e 32 bytes exatos para PQ STARK).
+pub fn verify_public_input_workload_id(
+    backend: &VerifierBackend,
+    public_inputs_hex: &[String],
+    expected_workload_id: &[u8; 32],
+) -> Result<(), ContractError> {
+    let raw_input1 = public_inputs_hex
+        .get(1)
+        .ok_or_else(|| ContractError::WorkloadIdMismatch {
+            reason: "public_inputs[1] ausente para vínculo criptográfico de workload_id".into(),
+        })?;
+    let input1_bytes =
+        decode_hex32(raw_input1).map_err(|reason| ContractError::WorkloadIdMismatch {
+            reason: format!("public_inputs[1] inválido para workload_id: {reason}"),
+        })?;
+
+    match backend {
+        VerifierBackend::Bn254Groth16 => {
+            let input1_fr = BnFr::from_be_bytes_mod_order(&input1_bytes);
+            let expected_fr = BnFr::from_be_bytes_mod_order(expected_workload_id);
+            if input1_fr != expected_fr {
+                return Err(ContractError::WorkloadIdMismatch {
+                    reason: "public_inputs[1] da prova BN254 diverge do workload_id da ação".into(),
+                });
+            }
+        }
+        VerifierBackend::Bls12381Groth16 => {
+            let input1_fr = BlsFr::from_be_bytes_mod_order(&input1_bytes);
+            let expected_fr = BlsFr::from_be_bytes_mod_order(expected_workload_id);
+            if input1_fr != expected_fr {
+                return Err(ContractError::WorkloadIdMismatch {
+                    reason: "public_inputs[1] da prova BLS12-381 diverge do workload_id da ação"
+                        .into(),
+                });
+            }
+        }
+        VerifierBackend::PqHashStark => {
+            if &input1_bytes != expected_workload_id {
+                return Err(ContractError::WorkloadIdMismatch {
+                    reason: "public_inputs[1] da prova PQ STARK diverge do workload_id da ação"
+                        .into(),
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
@@ -498,8 +567,9 @@ fn verify_pq_hash_stark(
     Ok(())
 }
 
-/// Verifica a co-atestação TEE WAVS/SGX obrigatória (medição fixada, frescor, `report_data`,
-/// forma canônica low-`s`, vínculo de `chain_id`/`contract_addr` e assinatura secp256k1).
+/// Verifica a co-atestação TEE WAVS/SGX obrigatória (vínculo de `workload_id`, medição fixada,
+/// frescor, `report_data`, forma canônica low-`s`, vínculo de `chain_id`/`contract_addr` e
+/// assinatura secp256k1).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_tee_co_attestation(
     api: &dyn Api,
@@ -509,9 +579,17 @@ pub fn verify_tee_co_attestation(
     now_secs: u64,
     proof_scheme_id: &str,
     action_digest: &[u8; 32],
+    workload_id: &[u8; 32],
     proof_digest: &[u8; 32],
     tee: &TeeAttestationEnvelope,
 ) -> Result<(), ContractError> {
+    let tee_workload_id = decode_non_zero_workload_id(&tee.workload_id)?;
+    if &tee_workload_id != workload_id {
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "workload_id da atestação TEE diverge do workload_id da ação/prova ZK".into(),
+        });
+    }
+
     let measurement_norm = tee.measurement_hex.trim().to_ascii_lowercase();
     if !config
         .pinned_tee_measurements_hex
@@ -550,11 +628,15 @@ pub fn verify_tee_co_attestation(
         });
     }
 
-    let expected_report_data =
-        derive_co_attestation_report_data(proof_scheme_id, action_digest, proof_digest);
+    let expected_report_data = derive_co_attestation_report_data(
+        proof_scheme_id,
+        action_digest,
+        workload_id,
+        proof_digest,
+    );
     if tee.report_data.as_slice() != expected_report_data.as_slice() {
-        return Err(ContractError::InvalidTeeAttestation {
-            reason: "report_data TEE não corresponde ao esquema e prova".into(),
+        return Err(ContractError::WorkloadIdMismatch {
+            reason: "report_data TEE não corresponde ao esquema, ação, workload_id e prova".into(),
         });
     }
 
@@ -594,17 +676,34 @@ mod tests {
     fn co_attestation_v2_matches_evm_and_arkhe_tee_golden_vector() {
         assert_eq!(CO_ATTESTATION_DOMAIN, b"ARKHE-TEE-COATTEST-V2");
         let action_digest = [0x11u8; 32];
+        let workload_a = [0x0au8; 32];
+        let workload_b = [0x0bu8; 32];
         let proof_digest = [0x22u8; 32];
-        let report_data = derive_co_attestation_report_data(
+
+        let report_data_a = derive_co_attestation_report_data(
             "PROOF_SCHEME_BN254_GROTH16",
             &action_digest,
+            &workload_a,
             &proof_digest,
         );
-        let expected_prefix =
-            decode_hex32("976a4f5b8f736171ce6fb33dbdf7863f66cc022dd589784b988029d074aa2049")
-                .expect("valid hex");
-        assert_eq!(&report_data[..32], &expected_prefix);
-        assert_eq!(&report_data[32..], &[0u8; 32]);
+        let report_data_b = derive_co_attestation_report_data(
+            "PROOF_SCHEME_BN254_GROTH16",
+            &action_digest,
+            &workload_b,
+            &proof_digest,
+        );
+
+        let mut expected_hasher = Sha256::new();
+        expected_hasher.update(CO_ATTESTATION_DOMAIN);
+        expected_hasher.update(b"PROOF_SCHEME_BN254_GROTH16");
+        expected_hasher.update(action_digest);
+        expected_hasher.update(workload_a);
+        expected_hasher.update(proof_digest);
+        let expected_prefix: [u8; 32] = expected_hasher.finalize().into();
+
+        assert_eq!(&report_data_a[..32], &expected_prefix);
+        assert_eq!(&report_data_a[32..], &[0u8; 32]);
+        assert_ne!(report_data_a, report_data_b);
     }
 
     #[test]
@@ -625,8 +724,8 @@ mod tests {
             verifying_key: None,
             stark_params: None,
         };
-        let err_bn = verify_proof_by_backend(&bn254_no_vk, &[1u8; 128], &["01".repeat(32)])
-            .unwrap_err();
+        let err_bn =
+            verify_proof_by_backend(&bn254_no_vk, &[1u8; 128], &["01".repeat(32)]).unwrap_err();
         assert!(matches!(err_bn, ContractError::InvalidProof { .. }));
 
         // 2. BLS12-381 sem VK fixada por governança deve falhar fechado.
@@ -640,8 +739,8 @@ mod tests {
             verifying_key: None,
             stark_params: None,
         };
-        let err_bls = verify_proof_by_backend(&bls_no_vk, &[1u8; 192], &["01".repeat(32)])
-            .unwrap_err();
+        let err_bls =
+            verify_proof_by_backend(&bls_no_vk, &[1u8; 192], &["01".repeat(32)]).unwrap_err();
         assert!(matches!(err_bls, ContractError::InvalidProof { .. }));
 
         // 3. Envelope vazio ou truncado com VK presente deve falhar fechado.
@@ -850,9 +949,15 @@ mod tests {
         let issued_at = now_secs - 10;
         let scheme_id = "PROOF_SCHEME_BN254_GROTH16";
         let action_digest = [0x11u8; 32];
+        let workload_id = [0x0au8; 32];
+        let workload_id_hex = "0a".repeat(32);
         let proof_digest = [0x22u8; 32];
-        let report_data =
-            derive_co_attestation_report_data(scheme_id, &action_digest, &proof_digest);
+        let report_data = derive_co_attestation_report_data(
+            scheme_id,
+            &action_digest,
+            &workload_id,
+            &proof_digest,
+        );
         let msg_hash = compute_tee_signing_hash(
             chain_id,
             contract_addr,
@@ -868,6 +973,7 @@ mod tests {
         assert!(!is_low_s(high_s_sig.as_slice()));
 
         let make_envelope = |signature: Binary| TeeAttestationEnvelope {
+            workload_id: workload_id_hex.clone(),
             measurement_hex: measurement_hex.clone(),
             report_data: Binary::from(report_data.to_vec()),
             issued_at,
@@ -883,6 +989,7 @@ mod tests {
             now_secs,
             scheme_id,
             &action_digest,
+            &workload_id,
             &proof_digest,
             &make_envelope(high_s_sig),
         )
@@ -898,6 +1005,7 @@ mod tests {
             now_secs,
             scheme_id,
             &action_digest,
+            &workload_id,
             &proof_digest,
             &make_envelope(low_s_sig),
         )
