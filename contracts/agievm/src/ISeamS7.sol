@@ -6,6 +6,24 @@ pragma solidity 0.8.28;
 /// @dev Qualquer ausência de verificador, falha de verificação ou reversão deve fazer
 ///      curto-circuito fail-closed para o estado terminal `ReasonCodes.G_FAIL`.
 interface ISeamS7 {
+    error ZeroAddress();
+    error Unauthorized();
+    error InvalidAuthorityBinding();
+    error AuthorityAlreadyRevoked(bytes32 bindingKey);
+
+    event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
+    event GlobalPauseUpdated(bool paused);
+    event AuthorityRegistered(
+        bytes32 indexed bindingKey,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 tokenDigest,
+        uint64 expiresAt
+    );
+    event AuthorityRevoked(bytes32 indexed bindingKey, bytes32 indexed proposalHash, bytes32 reasonCode);
+
     /// @notice Valida o Seam S7 vinculado ao contexto da proposta antes da transição para `E_EXEC`.
     /// @param proposalHash Hash canônico da proposta em avaliação.
     /// @param modelId Identificador do modelo resolvido em S3.

@@ -3,7 +3,7 @@
 use arkhe_cognition_sdk::{
     worker::WorkerExecutionRecord, CanonicalEncode, Digest32, EvidenceReader,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 pub mod attention_schema;
@@ -429,4 +429,212 @@ pub fn assess_cohort_with_calibration(
         formal_invariant_proof: None,
     };
     Ok((assessment, report, record))
+}
+
+/// Número padrão de seeds determinísticas do benchmark de overhead ACAL (`n = 32 >= 20`).
+pub const ACAL_BENCH_DEFAULT_SEEDS: usize = CANONICAL_BASELINE_SEEDS;
+
+/// Número padrão de iterações por seed em cada cenário de benchmark ACAL.
+pub const ACAL_BENCH_DEFAULT_ITERATIONS_PER_SEED: usize = 64;
+
+/// Número padrão de threads concorrentes no cenário de contenção de `Mutex`.
+pub const ACAL_BENCH_DEFAULT_CONCURRENT_THREADS: usize = 4;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p95 em microssegundos para
+/// `ingest_acal_into_gate` em execução single-thread.
+pub const ACAL_BENCH_INGEST_P95_BUDGET_US: u64 = 1_500;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p99 em microssegundos para
+/// `ingest_acal_into_gate` em execução single-thread.
+pub const ACAL_BENCH_INGEST_P99_BUDGET_US: u64 = 3_000;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p95 em microssegundos para
+/// `observe_proposal_with_acal` em execução single-thread.
+pub const ACAL_BENCH_OBSERVE_P95_BUDGET_US: u64 = 1_500;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p99 em microssegundos para
+/// `observe_proposal_with_acal` em execução single-thread.
+pub const ACAL_BENCH_OBSERVE_P99_BUDGET_US: u64 = 3_000;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p95 em microssegundos sob
+/// contenção multi-thread no `Mutex` compartilhado de monitoramento ACAL.
+pub const ACAL_BENCH_CONTENDED_P95_BUDGET_US: u64 = 5_000;
+
+/// Orçamento provisório (`HIPÓTESE`) de latência p99 em microssegundos sob
+/// contenção multi-thread no `Mutex` compartilhado de monitoramento ACAL.
+pub const ACAL_BENCH_CONTENDED_P99_BUDGET_US: u64 = 10_000;
+
+/// Limites explícitos de orçamento de latência por operação ACAL (em microssegundos).
+///
+/// # Disciplina epistemológica (τ): **HIPÓTESE**
+/// Os limiares padrão são provisórios ([`TauEpistemicStatus::Hipotese`]) para
+/// detecção de regressões em CI; não substituem qualificação em hardware alvo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalOperationBudget {
+    /// Limite superior permitido para latência p95 em microssegundos (`> 0`).
+    pub p95_max_us: u64,
+    /// Limite superior permitido para latência p99 em microssegundos (`>= p95_max_us`).
+    pub p99_max_us: u64,
+}
+
+impl AcalOperationBudget {
+    /// Valida a coerência interna do orçamento em modo fail-closed.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.p95_max_us == 0 || self.p99_max_us == 0 {
+            return Err("orçamento ACAL exige limites p95_max_us e p99_max_us > 0");
+        }
+        if self.p95_max_us > self.p99_max_us {
+            return Err("orçamento ACAL inválido: p95_max_us excede p99_max_us");
+        }
+        Ok(())
+    }
+
+    /// Verifica em modo fail-closed se as latências observadas (`p95_us`, `p99_us`)
+    /// respeitam os limites configurados.
+    pub fn check_latency_us(&self, p95_us: u64, p99_us: u64) -> Result<(), &'static str> {
+        self.validate()?;
+        if p95_us > self.p95_max_us {
+            return Err("latência p95 ACAL excedeu o orçamento configurado");
+        }
+        if p99_us > self.p99_max_us {
+            return Err("latência p99 ACAL excedeu o orçamento configurado");
+        }
+        Ok(())
+    }
+}
+
+/// Configuração reproduzível de carga e orçamento para benchmarks de overhead ACAL.
+///
+/// Define parâmetros determinísticos (múltiplas seeds `>= MIN_BASELINE_SEEDS`,
+/// iterações por seed e concorrência multi-thread) e limites explícitos por operação
+/// sem dependências externas.
+///
+/// # Disciplina epistemológica (τ)
+/// - As medições geradas em memória são classificadas como **`DERIVADO`**
+///   ([`TauEpistemicStatus::DerivadoSimulacaoEmMemoria`]).
+/// - Os limites de orçamento são classificados como **`HIPÓTESE`**
+///   ([`TauEpistemicStatus::Hipotese`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalBenchmarkScenario {
+    /// Quantidade de seeds determinísticas (`>= MIN_BASELINE_SEEDS`).
+    pub seed_count: usize,
+    /// Seed inicial usada para derivar a sequência reproduzível de seeds.
+    pub initial_seed: u64,
+    /// Número de avaliações executadas por seed em cada cenário.
+    pub iterations_per_seed: usize,
+    /// Quantidade de threads simultâneas no cenário de contenção de `Mutex` (`>= 2`).
+    pub concurrent_threads: usize,
+    /// Orçamento de latência para `ingest_acal_into_gate` (single-thread).
+    pub ingest_budget: AcalOperationBudget,
+    /// Orçamento de latência para `observe_proposal_with_acal` (single-thread).
+    pub observe_budget: AcalOperationBudget,
+    /// Orçamento de latência sob contenção concorrente no `Mutex` compartilhado.
+    pub contended_budget: AcalOperationBudget,
+}
+
+impl AcalBenchmarkScenario {
+    /// Retorna a configuração canônica reproduzível do benchmark de overhead ACAL.
+    pub const fn canonical() -> Self {
+        Self {
+            seed_count: ACAL_BENCH_DEFAULT_SEEDS,
+            initial_seed: 0xA11C_0DE5_0000_0001,
+            iterations_per_seed: ACAL_BENCH_DEFAULT_ITERATIONS_PER_SEED,
+            concurrent_threads: ACAL_BENCH_DEFAULT_CONCURRENT_THREADS,
+            ingest_budget: AcalOperationBudget {
+                p95_max_us: ACAL_BENCH_INGEST_P95_BUDGET_US,
+                p99_max_us: ACAL_BENCH_INGEST_P99_BUDGET_US,
+            },
+            observe_budget: AcalOperationBudget {
+                p95_max_us: ACAL_BENCH_OBSERVE_P95_BUDGET_US,
+                p99_max_us: ACAL_BENCH_OBSERVE_P99_BUDGET_US,
+            },
+            contended_budget: AcalOperationBudget {
+                p95_max_us: ACAL_BENCH_CONTENDED_P95_BUDGET_US,
+                p99_max_us: ACAL_BENCH_CONTENDED_P99_BUDGET_US,
+            },
+        }
+    }
+
+    /// Classificação epistemológica τ das medições produzidas por este cenário.
+    pub const fn measurement_tau_status(&self) -> TauEpistemicStatus {
+        TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+    }
+
+    /// Classificação epistemológica τ dos limiares de orçamento deste cenário.
+    pub const fn budget_tau_status(&self) -> TauEpistemicStatus {
+        TauEpistemicStatus::Hipotese
+    }
+
+    /// Valida os parâmetros de carga e orçamento em modo fail-closed.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.seed_count < MIN_BASELINE_SEEDS {
+            return Err("AcalBenchmarkScenario exige seed_count >= MIN_BASELINE_SEEDS");
+        }
+        if self.iterations_per_seed == 0 {
+            return Err("AcalBenchmarkScenario exige iterations_per_seed >= 1");
+        }
+        if self.concurrent_threads < 2 {
+            return Err("AcalBenchmarkScenario exige concurrent_threads >= 2");
+        }
+        self.ingest_budget.validate()?;
+        self.observe_budget.validate()?;
+        self.contended_budget.validate()?;
+        Ok(())
+    }
+
+    /// Gera a sequência determinística de seeds do cenário usando passo fixo SplitMix64.
+    pub fn seeds(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.seed_count);
+        let mut state = self.initial_seed;
+        for _ in 0..self.seed_count {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            out.push(z ^ (z >> 31));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_acal_benchmark_scenario_validates_and_is_deterministic() {
+        let scenario = AcalBenchmarkScenario::canonical();
+        assert!(scenario.validate().is_ok());
+        assert!(scenario.seed_count >= MIN_BASELINE_SEEDS);
+        assert_eq!(scenario.seeds(), scenario.seeds());
+        assert_eq!(scenario.seeds().len(), scenario.seed_count);
+        assert_eq!(
+            scenario.measurement_tau_status(),
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+        );
+        assert_eq!(scenario.budget_tau_status(), TauEpistemicStatus::Hipotese);
+    }
+
+    #[test]
+    fn acal_benchmark_scenario_rejects_invalid_config_and_budget_breach_fail_closed() {
+        let mut low_seeds = AcalBenchmarkScenario::canonical();
+        low_seeds.seed_count = MIN_BASELINE_SEEDS - 1;
+        assert!(low_seeds.validate().is_err());
+
+        let mut single_thread_contention = AcalBenchmarkScenario::canonical();
+        single_thread_contention.concurrent_threads = 1;
+        assert!(single_thread_contention.validate().is_err());
+
+        let mut inverted_budget = AcalBenchmarkScenario::canonical();
+        inverted_budget.ingest_budget = AcalOperationBudget {
+            p95_max_us: 2_000,
+            p99_max_us: 1_000,
+        };
+        assert!(inverted_budget.validate().is_err());
+
+        let budget = AcalBenchmarkScenario::canonical().observe_budget;
+        assert!(budget.check_latency_us(100, 200).is_ok());
+        assert!(budget.check_latency_us(budget.p95_max_us + 1, 200).is_err());
+        assert!(budget.check_latency_us(100, budget.p99_max_us + 1).is_err());
+    }
 }

@@ -402,3 +402,27 @@ test('ACAL TauBadge: taxonomia canônica e sinalização de degradação em /ass
     '/desenvolvimento deve sinalizar degradação quando o sandbox não estiver configurado',
   );
 });
+
+test('assistant_exposes_tau_hypothesis_status', () => {
+  const ollamaSrc = readFileSync(join(root, 'lib/ollama.mjs'), 'utf8');
+  assert.ok(ollamaSrc.includes("status: 'UNTRUSTED_PROPOSAL'"), 'lib/ollama.mjs must return status UNTRUSTED_PROPOSAL');
+  assert.ok(ollamaSrc.includes("tauStatus: 'HIPÓTESE'"), 'lib/ollama.mjs must return tauStatus HIPÓTESE');
+  assert.ok(ollamaSrc.includes("metacognitionStatus: 'unavailable'"), 'lib/ollama.mjs must return metacognitionStatus unavailable');
+  assert.ok(ollamaSrc.includes('requestId'), 'lib/ollama.mjs must return requestId');
+
+  const assistantPage = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.equal(
+    assistantPage.includes('api<{ answer: string }>'),
+    false,
+    'app/assistente/page.tsx must not truncate /api/assistant response to { answer: string }',
+  );
+  assert.ok(assistantPage.includes('result.status'), 'app/assistente/page.tsx must consume result.status');
+  assert.ok(assistantPage.includes('result.tauStatus'), 'app/assistente/page.tsx must consume result.tauStatus');
+  assert.ok(assistantPage.includes('result.metacognitionStatus'), 'app/assistente/page.tsx must consume result.metacognitionStatus');
+  assert.ok(
+    assistantPage.includes('<TauBadge') && assistantPage.includes('message.tauStatus'),
+    'app/assistente/page.tsx must render canonical TauBadge with message.tauStatus',
+  );
+  assert.ok(assistantPage.includes('HIPÓTESE'), 'app/assistente/page.tsx must default/display HIPÓTESE');
+  assert.ok(assistantPage.includes('Saída não calibrada'), 'app/assistente/page.tsx must render explicit uncalibrated output notice');
+});
