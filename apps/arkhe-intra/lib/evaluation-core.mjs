@@ -1,6 +1,22 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
 import { createHash, createHmac } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
+export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
+export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const TASK_STATES = Object.freeze({
+  OPEN: 'OPEN',
+  IN_PROGRESS: 'IN_PROGRESS',
+  AWAITING_EVIDENCE: 'AWAITING_EVIDENCE',
+  INCONCLUSIVE: 'INCONCLUSIVE',
+  FAILED: 'FAILED',
+  BLOCKED: 'BLOCKED',
+  VALIDATED: 'VALIDATED',
+});
+export const ARTIFACT_KINDS = Object.freeze({
+  FORECAST: 'forecast',
+  MEASUREMENT: 'measurement',
+  VERDICT: 'verdict',
+});
 export const domains = ['reasoning','planning','learning','tools'];
 export const splits = ['retention','fresh','generalization'];
 export const policy = Object.freeze({ casesPerDomain:16, minimumGain:0.05, maximumP:0.05, minimumGeneralization:0.5,
