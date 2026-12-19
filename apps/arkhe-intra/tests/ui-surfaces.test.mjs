@@ -359,6 +359,50 @@ test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy not
   );
 });
 
+test('ACAL TauBadge: taxonomia canônica e sinalização de degradação em /assistente, /avaliacoes e /desenvolvimento', () => {
+  const uiSrc = readFileSync(join(root, 'components/ui.tsx'), 'utf8');
+  assert.ok(uiSrc.includes('TauBadge'), 'components/ui.tsx deve reexportar TauBadge de @arkhe/ui');
+  assert.ok(uiSrc.includes('TAU'), 'components/ui.tsx deve reexportar TAU de @arkhe/ui');
+
+  const assistenteSrc = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  const avaliacoesSrc = readFileSync(join(root, 'app/avaliacoes/page.tsx'), 'utf8');
+  const devSrc = readFileSync(join(root, 'app/desenvolvimento/page.tsx'), 'utf8');
+
+  for (const [route, src] of [
+    ['/assistente', assistenteSrc],
+    ['/avaliacoes', avaliacoesSrc],
+    ['/desenvolvimento', devSrc],
+  ]) {
+    assert.ok(src.includes('<TauBadge'), `${route} deve renderizar o TauBadge canônico de @arkhe/ui`);
+    assert.ok(src.includes('tauStatus'), `${route} deve derivar tauStatus canônico ACAL`);
+    assert.ok(src.includes('degraded'), `${route} deve propagar sinalização de degradação ACAL`);
+    for (const legacy of ['LEMMA', 'CONJECTURE', 'REFUTED', 'PENDING']) {
+      assert.equal(
+        new RegExp(`['"]${legacy}['"]`).test(src),
+        false,
+        `${route} não deve usar taxonomia legada (${legacy})`,
+      );
+    }
+  }
+
+  assert.ok(
+    assistenteSrc.includes('UNTRUSTED_PROPOSAL'),
+    '/assistente deve preservar e exibir o estado UNTRUSTED_PROPOSAL retornado por lib/ollama.mjs',
+  );
+  assert.ok(
+    assistenteSrc.includes('requestId'),
+    '/assistente deve preservar requestId da resposta do assistente',
+  );
+  assert.ok(
+    avaliacoesSrc.includes('!study.compatible'),
+    '/avaliacoes deve sinalizar degradação quando o avaliador divergir (!study.compatible)',
+  );
+  assert.ok(
+    devSrc.includes('!sandboxConfigured'),
+    '/desenvolvimento deve sinalizar degradação quando o sandbox não estiver configurado',
+  );
+});
+
 test('assistant_exposes_tau_hypothesis_status', () => {
   const ollamaSrc = readFileSync(join(root, 'lib/ollama.mjs'), 'utf8');
   assert.ok(ollamaSrc.includes("status: 'UNTRUSTED_PROPOSAL'"), 'lib/ollama.mjs must return status UNTRUSTED_PROPOSAL');
@@ -375,7 +419,10 @@ test('assistant_exposes_tau_hypothesis_status', () => {
   assert.ok(assistantPage.includes('result.status'), 'app/assistente/page.tsx must consume result.status');
   assert.ok(assistantPage.includes('result.tauStatus'), 'app/assistente/page.tsx must consume result.tauStatus');
   assert.ok(assistantPage.includes('result.metacognitionStatus'), 'app/assistente/page.tsx must consume result.metacognitionStatus');
-  assert.ok(assistantPage.includes('τ: {message.tauStatus'), 'app/assistente/page.tsx must render τ badge');
+  assert.ok(
+    assistantPage.includes('<TauBadge') && assistantPage.includes('message.tauStatus'),
+    'app/assistente/page.tsx must render canonical TauBadge with message.tauStatus',
+  );
   assert.ok(assistantPage.includes('HIPÓTESE'), 'app/assistente/page.tsx must default/display HIPÓTESE');
   assert.ok(assistantPage.includes('Saída não calibrada'), 'app/assistente/page.tsx must render explicit uncalibrated output notice');
 });
