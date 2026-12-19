@@ -24,6 +24,20 @@ pub const GUARD_STATE_VERSION: u8 = 1;
 pub const GUARD_STATE_SIZE: usize = 160;
 pub const SPL_TOKEN_ACCOUNT_MIN_LEN: usize = 165;
 
+/// Canonical 32-byte pubkey for SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
+pub const SPL_TOKEN_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+/// Canonical 32-byte pubkey for SPL Token-2022 (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`).
+pub const SPL_TOKEN_2022_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+];
+
+pub const ERR_OWNER_MISMATCH: u32 = 6009;
+pub const ERR_AUTHORITY_MUTATED: u32 = 6010;
+
 /// Deterministic 8-byte discriminator for `ArkheSwapGuardV1::PreCheck`.
 pub const DEFAULT_PRE_CHECK_DISCRIMINATOR: [u8; 8] =
     [0x41, 0x52, 0x4b, 0x48, 0x50, 0x52, 0x45, 0x31]; // "ARKHPRE1"
@@ -43,7 +57,10 @@ pub enum GuardError {
     GuardStateMismatch,
     CrossSlotReplay,
     InvalidSplTokenAccount,
+    InvalidSplTokenProgram,
     TokenMintMismatch,
+    TokenOwnerMismatch,
+    TokenAuthorityMutated,
     InputDebitExceeded { actual: u64, max_allowed: u64 },
     OutputCreditBelowMinimum { actual: u64, min_required: u64 },
     TotalSolDebitExceeded { actual: u64, max_allowed: u64 },
@@ -78,8 +95,10 @@ pub struct GuardExecutionAccounts<'a> {
     pub guard_state_owner: &'a [u8; 32],
     pub guard_state_is_writable: bool,
     pub src_token_pubkey: &'a [u8; 32],
+    pub src_token_program_owner: &'a [u8; 32],
     pub src_token_data: &'a [u8],
     pub dst_token_pubkey: &'a [u8; 32],
+    pub dst_token_program_owner: &'a [u8; 32],
     pub dst_token_data: &'a [u8],
     pub input_mint_pubkey: &'a [u8; 32],
     pub output_mint_pubkey: &'a [u8; 32],
@@ -355,8 +374,10 @@ mod tests {
             guard_state_owner: &prog,
             guard_state_is_writable: true,
             src_token_pubkey: &src_pk,
+            src_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
             src_token_data: &src_pre,
             dst_token_pubkey: &dst_pk,
+            dst_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
             dst_token_data: &dst_pre,
             input_mint_pubkey: &in_mint,
             output_mint_pubkey: &out_mint,

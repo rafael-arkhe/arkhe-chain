@@ -39,7 +39,7 @@ use arkhe_verify_core::solana_swap::{
 use arkhe_verify_core::swap_guard_program::{
     execute_post_check, execute_pre_check, GuardError, GuardExecutionAccounts,
     DEFAULT_POST_CHECK_DISCRIMINATOR, DEFAULT_PRE_CHECK_DISCRIMINATOR, GUARD_STATE_SIZE,
-    SPL_TOKEN_ACCOUNT_MIN_LEN,
+    SPL_TOKEN_ACCOUNT_MIN_LEN, SPL_TOKEN_PROGRAM_ID,
 };
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -2871,8 +2871,10 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
         guard_state_owner: &guard_prog,
         guard_state_is_writable: true,
         src_token_pubkey: &sc.taker_in_ata,
+        src_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
         src_token_data: &src_pre,
         dst_token_pubkey: &sc.auth_dest_ata,
+        dst_token_program_owner: &SPL_TOKEN_PROGRAM_ID,
         dst_token_data: &dst_pre,
         input_mint_pubkey: &in_mint_b,
         output_mint_pubkey: &out_mint_b,
