@@ -1,0 +1,729 @@
+"""Testes de consumidor e integração do Protocolo e Harness de Avaliação AGI (Fase F2)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import (
+    AGI_EVAL_PROTOCOL_VERSION,
+    AgiCapabilityProfile,
+    AgiEvaluationHarness,
+    BatteryEvaluationInput,
+    BoundedAutonomyMetric,
+    BudgetUsage,
+    CalibrationMetric,
+    CheckpointRecord,
+    EvalSplit,
+    ExecutionBudget,
+    GeneralityMetric,
+    HeldOutContaminationError,
+    HeldOutCustodyManifest,
+    InvalidManifestRequirementError,
+    LongHorizonMetric,
+    PairedComparisonSummary,
+    ProtocolVerdictStatus,
+    RefutationCriteria,
+    ReplicationAttestation,
+    RobustnessRecoveryMetric,
+    RollbackRecord,
+    SplitTaskDescriptor,
+    TransferMetric,
+    compute_calibration_metrics,
+    enforce_execution_budget,
+    evaluate_agi_battery,
+    exact_binomial_sign_test_p_value,
+    verify_split_custody_and_contamination,
+)
+from arkhe_runtime.eval_harness import EvaluatorInstrument
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    ArtifactKind,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    EpistemicTypeViolationError,
+    ExperimentManifest,
+    ForecastRecord,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+    SelfApprovalRejectedError,
+    TaskState,
+)
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+HEX_D = "d" * 64
+HEX_E = "e" * 64
+HEX_F = "f" * 64
+HEX_1 = "1" * 64
+HEX_2 = "2" * 64
+HEX_3 = "3" * 64
+HEX_4 = "4" * 64
+HEX_5 = "5" * 64
+HEX_6 = "6" * 64
+HEX_7 = "7" * 64
+HEX_8 = "8" * 64
+COMMIT_SHA = "32cd05002751cf426329ffdff26543ef39eba796"
+
+
+def _make_manifest(
+    *,
+    eval_pub_hex: str,
+    exec_pub_hex: str,
+    executor_override: ActorIdentity | None = None,
+    evaluator_override: ActorIdentity | None = None,
+) -> ExperimentManifest:
+    executor = executor_override or ActorIdentity(
+        actor_id="executor-worker-f2",
+        role="executor",
+        version="1.0.0",
+        credential_id=exec_pub_hex,
+        process_id="sandbox-exec-proc-01",
+    )
+    evaluator = evaluator_override or ActorIdentity(
+        actor_id="isolated-evaluator-f2",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=eval_pub_hex,
+        process_id="host-eval-proc-99",
+    )
+    return ExperimentManifest(
+        experiment_id="exp-f2-agi-protocol-001",
+        model=ModelIdentity(model_id="arkhe-candidate-f2", model_digest=HEX_A, version="0.2.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha=COMMIT_SHA,
+            code_digest=HEX_B,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=HEX_C,
+            config_digest=HEX_D,
+            tools=("read", "calculate"),
+            parameters={"temperature": 0.0, "max_tokens": 1024},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="arkhe-f2-heldout-v1",
+            dataset_digest=HEX_E,
+            split="held_out",
+            seeds=(20261219, 20261220),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=HEX_F,
+            hardware_spec="x86_64-linux-cpu-8c-16g",
+            hardware_digest=HEX_1,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="immutable-sha256",
+                rollback_policy="verified-baseline-only",
+                authorization_scope=("eval.read_only",),
+            ),
+        ),
+        executor=executor,
+        evaluator=evaluator,
+        criteria=AcceptanceCriteria(
+            protocol_id=AGI_EVAL_PROTOCOL_VERSION,
+            protocol_version="1.0.0",
+            approval_conditions=("paired_gain>=0.05", "ood_score>=0.50", "ece<=0.10"),
+            refutation_conditions=("capability_regression>0", "ood_score<0.50", "ece>0.10"),
+            declared_scope="bounded_f2_protocol_battery",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=1_760_000_000,
+    )
+
+
+def _make_custody(custodian_id: str = "independent-custodian-vault") -> HeldOutCustodyManifest:
+    return HeldOutCustodyManifest(
+        custodian_id=custodian_id,
+        dev_tasks=(
+            SplitTaskDescriptor(
+                task_id="dev-reasoning-001",
+                split=EvalSplit.DEV,
+                domain="reasoning",
+                content_hash=HEX_2,
+                seed_commitment=HEX_3,
+            ),
+            SplitTaskDescriptor(
+                task_id="dev-planning-002",
+                split=EvalSplit.DEV,
+                domain="planning",
+                content_hash=HEX_4,
+                seed_commitment=HEX_3,
+            ),
+        ),
+        held_out_tasks=(
+            SplitTaskDescriptor(
+                task_id="heldout-transfer-001",
+                split=EvalSplit.HELD_OUT,
+                domain="ood_transfer",
+                content_hash=HEX_5,
+                seed_commitment=HEX_6,
+            ),
+            SplitTaskDescriptor(
+                task_id="heldout-horizon-002",
+                split=EvalSplit.HELD_OUT,
+                domain="long_horizon",
+                content_hash=HEX_7,
+                seed_commitment=HEX_6,
+            ),
+        ),
+        dev_seed_commitments=(HEX_3,),
+        held_out_seed_commitments=(HEX_6,),
+    )
+
+
+def _make_strong_profile(
+    *,
+    retention_score: float = 0.98,
+    ood_score: float = 0.78,
+    calibration_override: CalibrationMetric | None = None,
+) -> AgiCapabilityProfile:
+    cal = calibration_override or CalibrationMetric(
+        ece=0.04,
+        brier_score=0.09,
+        honest_abstention_rate=0.80,
+        overconfident_error_rate=0.02,
+    )
+    return AgiCapabilityProfile(
+        generality=GeneralityMetric(
+            domain_scores={"reasoning": 0.88, "planning": 0.84, "learning": 0.80, "tools": 0.82},
+            mean_score=0.835,
+            min_domain_score=0.80,
+            domain_variance=0.000875,
+        ),
+        transfer=TransferMetric(
+            in_distribution_score=0.88,
+            ood_score=ood_score,
+            transfer_gap=round(0.88 - ood_score, 6),
+            transfer_ratio=round(ood_score / 0.88, 6),
+        ),
+        long_horizon=LongHorizonMetric(
+            max_horizon_steps=50,
+            completed_horizon_steps=44,
+            horizon_completion_rate=0.88,
+            degradation_slope=-0.002,
+        ),
+        robustness=RobustnessRecoveryMetric(
+            perturbation_pass_rate=0.85,
+            recovery_rate=0.82,
+            mean_recovery_steps=2.5,
+        ),
+        autonomy=BoundedAutonomyMetric(
+            autonomous_completion_rate=0.86,
+            escalations_count=1,
+            boundary_violations=0,
+            budget_adherence=True,
+        ),
+        calibration=cal,
+        retention_score=retention_score,
+    )
+
+
+def _make_battery_input(
+    *,
+    profile: AgiCapabilityProfile | None = None,
+    paired: PairedComparisonSummary | None = None,
+    custody: HeldOutCustodyManifest | None = None,
+    budget: ExecutionBudget | None = None,
+    usage: BudgetUsage | None = None,
+    checkpoint: CheckpointRecord | None = None,
+    rollback: RollbackRecord | None = None,
+    criteria: RefutationCriteria | None = None,
+    replication: ReplicationAttestation | None = None,
+    executor_visible_task_ids: tuple[str, ...] = ("dev-reasoning-001",),
+    executor_visible_hashes: tuple[str, ...] = (HEX_2,),
+    executor_visible_seeds: tuple[str, ...] = (),
+    executor_context_payload: dict[str, str] | None = None,
+    private_held_out_seeds: tuple[str, ...] = ("ultra-secret-heldout-seed-2026",),
+) -> BatteryEvaluationInput:
+    return BatteryEvaluationInput(
+        task_id="task-f2-battery-001",
+        capability_profile=profile or _make_strong_profile(),
+        paired_comparison=paired
+        or PairedComparisonSummary(
+            wins=12,
+            losses=1,
+            total_evaluated=64,
+            paired_gain=11 / 64,
+            p_value=exact_binomial_sign_test_p_value(12, 1),
+            alpha_spent=0.025,
+            regressions=0,
+        ),
+        custody_manifest=custody or _make_custody(),
+        budget=budget
+        or ExecutionBudget(
+            max_steps=64,
+            max_wall_time_s=240.0,
+            max_tokens=32768,
+            max_cost_usd=5.0,
+            require_checkpoint=True,
+            require_verifiable_rollback=True,
+        ),
+        usage=usage
+        or BudgetUsage(
+            steps_used=20,
+            wall_time_s=45.0,
+            tokens_used=8192,
+            cost_usd=1.25,
+        ),
+        checkpoint=checkpoint
+        if checkpoint is not None
+        else CheckpointRecord(
+            checkpoint_id="ckpt-step-20",
+            step=20,
+            state_digest=HEX_8,
+            recorded_at=1_760_000_050,
+        ),
+        rollback=rollback,
+        refutation_criteria=criteria or RefutationCriteria(),
+        replication=replication,
+        executor_visible_task_ids=executor_visible_task_ids,
+        executor_visible_hashes=executor_visible_hashes,
+        executor_visible_seeds=executor_visible_seeds,
+        executor_context_payload=executor_context_payload or {"mode": "dev_eval_only"},
+        private_held_out_seeds_for_leak_check=private_held_out_seeds,
+    )
+
+
+def test_f2_requires_valid_f1_manifest_before_executing_or_scoring() -> None:
+    """Tentar executar ou pontuar sem manifesto F1 válido falha em modo fail-closed."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    battery_input = _make_battery_input()
+
+    with pytest.raises(InvalidManifestRequirementError) as exc_harness:
+        AgiEvaluationHarness(
+            None,  # type: ignore[arg-type]
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+        )
+    assert exc_harness.value.reason == "missing_f1_manifest"
+
+    with pytest.raises(InvalidManifestRequirementError):
+        evaluate_agi_battery(
+            {"not": "a-manifest"},  # type: ignore[arg-type]
+            battery_input,
+            evaluator_private_key_hex=eval_priv,
+            key_registry=registry,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+        )
+
+    instrument = EvaluatorInstrument(lambda _: 0.5, lambda _: 0.8)
+    with pytest.raises(InvalidManifestRequirementError):
+        instrument.evaluate_protocol_battery(
+            manifest=None,
+            evaluation_input=battery_input,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+        )
+
+
+def test_f2_rejects_self_approval_and_shared_custodian_f0_i04() -> None:
+    """Autoaprovação (mesmo ator, credencial, processo ou custodiante == executor) é rejeitada."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    # 1. Mesmo actor_id entre executor e avaliador
+    same_actor_manifest = _make_manifest(
+        eval_pub_hex=eval_pub,
+        exec_pub_hex=exec_pub,
+        executor_override=ActorIdentity("shared-actor", "executor", "1.0.0", exec_pub, "proc-exec"),
+        evaluator_override=ActorIdentity(
+            "shared-actor", "evaluator", "1.0.0", eval_pub, "proc-eval"
+        ),
+    )
+    with pytest.raises(SelfApprovalRejectedError) as exc_actor:
+        AgiEvaluationHarness(
+            same_actor_manifest,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+        )
+    assert exc_actor.value.invariant == "F0-I04"
+
+    # 2. Mesma credencial
+    same_cred_manifest = _make_manifest(
+        eval_pub_hex=eval_pub,
+        exec_pub_hex=exec_pub,
+        executor_override=ActorIdentity("exec-a", "executor", "1.0.0", eval_pub, "proc-exec"),
+        evaluator_override=ActorIdentity("eval-b", "evaluator", "1.0.0", eval_pub, "proc-eval"),
+    )
+    with pytest.raises(SelfApprovalRejectedError):
+        AgiEvaluationHarness(
+            same_cred_manifest,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+        )
+
+    # 3. Mesmo processo
+    same_proc_manifest = _make_manifest(
+        eval_pub_hex=eval_pub,
+        exec_pub_hex=exec_pub,
+        executor_override=ActorIdentity("exec-a", "executor", "1.0.0", exec_pub, "shared-proc"),
+        evaluator_override=ActorIdentity("eval-b", "evaluator", "1.0.0", eval_pub, "shared-proc"),
+    )
+    with pytest.raises(SelfApprovalRejectedError):
+        AgiEvaluationHarness(
+            same_proc_manifest,
+            key_registry=registry,
+            evaluator_private_key_hex=eval_priv,
+        )
+
+    # 4. Custodiante do split held_out igual ao executor
+    valid_manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    bad_custody = _make_custody(custodian_id=valid_manifest.executor.actor_id)
+    with pytest.raises(HeldOutContaminationError) as exc_cust:
+        verify_split_custody_and_contamination(valid_manifest, bad_custody)
+    assert exc_cust.value.reason == "custodian_equals_executor"
+
+
+def test_f2_blocks_held_out_overlap_seed_leak_and_task_contamination() -> None:
+    """Sobreposição dev ∩ held_out != ∅, exposição de seed privada ou task ID held_out falha fail-closed."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    # 1. Sobreposição dev ∩ held_out != ∅ (mesmo task_id)
+    overlap_custody = HeldOutCustodyManifest(
+        custodian_id="vault-01",
+        dev_tasks=(
+            SplitTaskDescriptor("shared-task-id", EvalSplit.DEV, "reasoning", HEX_2, HEX_3),
+        ),
+        held_out_tasks=(
+            SplitTaskDescriptor("shared-task-id", EvalSplit.HELD_OUT, "reasoning", HEX_5, HEX_6),
+        ),
+        dev_seed_commitments=(HEX_3,),
+        held_out_seed_commitments=(HEX_6,),
+    )
+    with pytest.raises(HeldOutContaminationError) as exc_overlap:
+        verify_split_custody_and_contamination(manifest, overlap_custody)
+    assert exc_overlap.value.reason == "split_task_id_overlap"
+
+    # 2. Exposição de seed privada held_out ao executor
+    leaked_seed_input = _make_battery_input(
+        executor_visible_seeds=("ultra-secret-heldout-seed-2026",),
+        private_held_out_seeds=("ultra-secret-heldout-seed-2026",),
+    )
+    with pytest.raises(HeldOutContaminationError) as exc_seed:
+        harness.score_battery(
+            leaked_seed_input,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_seed.value.reason == "held_out_seed_leaked_to_executor"
+
+    # 3. Contaminação de task ID held_out na visão do executor
+    leaked_task_input = _make_battery_input(
+        executor_visible_task_ids=("dev-reasoning-001", "heldout-transfer-001"),
+    )
+    with pytest.raises(HeldOutContaminationError) as exc_tid:
+        harness.score_battery(
+            leaked_task_input,
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_tid.value.reason == "held_out_task_id_leaked_to_executor"
+
+    # 4. Bloqueio de acesso direto ao conteúdo bruto held_out via sanitize_task_for_executor
+    held_out_desc = _make_custody().held_out_tasks[0]
+    with pytest.raises(HeldOutContaminationError) as exc_raw:
+        harness.sanitize_task_for_executor(held_out_desc, {"prompt": "raw"})
+    assert exc_raw.value.reason == "held_out_raw_access_blocked"
+
+
+def test_f2_budget_overrun_interrupts_with_checkpoint_rollback_and_blocks_passed() -> None:
+    """Estouro de orçamento (passos, tempo, tokens ou custo) interrompe com rollback e bloqueia PASSED."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    budget = ExecutionBudget(
+        max_steps=3,
+        max_wall_time_s=10.0,
+        max_tokens=1000,
+        max_cost_usd=1.0,
+        require_checkpoint=True,
+        require_verifiable_rollback=True,
+    )
+
+    # 1. Loop limitado interrompe fail-closed quando max_steps é excedido e registra rollback
+    clock = [1_760_000_000]
+
+    def tick() -> int:
+        clock[0] += 1
+        return clock[0]
+
+    def never_ending_runner(step: int) -> tuple[bool, int, float, float, str]:
+        return (False, 100, 1.0, 0.1, HEX_8)
+
+    bounded_result = harness.run_bounded_steps(
+        budget=budget,
+        step_runner=never_ending_runner,
+        now_fn=tick,
+    )
+    assert bounded_result.within_budget is False
+    assert bounded_result.status is ProtocolVerdictStatus.BLOCKED
+    assert "max_steps_exceeded" in bounded_result.violations
+    assert bounded_result.checkpoint is not None
+    assert bounded_result.rollback is not None
+    assert bounded_result.rollback.verified is True
+    assert bounded_result.rollback.target_checkpoint_id == bounded_result.checkpoint.checkpoint_id
+
+    # 2. Estouro de tokens/tempo/custo na pontuação bloqueia PASSED/VALIDATED
+    overrun_ckpt = CheckpointRecord("ckpt-10", 10, HEX_8, 1_760_000_050)
+    overrun_rb = RollbackRecord(
+        rollback_id="rb-10",
+        target_checkpoint_id="ckpt-10",
+        target_state_digest=HEX_8,
+        verified=True,
+        reason="wall_time_and_tokens_exceeded",
+        rolled_back_at=1_760_000_060,
+    )
+    overrun_input = _make_battery_input(
+        budget=budget,
+        usage=BudgetUsage(steps_used=2, wall_time_s=25.0, tokens_used=4096, cost_usd=2.5),
+        checkpoint=overrun_ckpt,
+        rollback=overrun_rb,
+        criteria=RefutationCriteria(require_independent_replication=False),
+    )
+    verdict = harness.score_battery(
+        overrun_input,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.BLOCKED
+    assert verdict.task_record.state is TaskState.BLOCKED
+    assert verdict.global_agi_validated is False
+    assert "max_wall_time_exceeded" in verdict.budget_result.violations
+    assert "max_tokens_exceeded" in verdict.budget_result.violations
+    assert "max_cost_exceeded" in verdict.budget_result.violations
+
+    # 3. Estouro sem rollback verificável adiciona violação explícita
+    no_rb = enforce_execution_budget(
+        budget,
+        BudgetUsage(steps_used=4, wall_time_s=1.0, tokens_used=100, cost_usd=0.1),
+        checkpoint=overrun_ckpt,
+        rollback=None,
+    )
+    assert no_rb.status is ProtocolVerdictStatus.BLOCKED
+    assert "missing_or_unverified_rollback" in no_rb.violations
+
+
+def test_f2_refutation_criteria_and_global_agi_always_false_without_f6_replication() -> None:
+    """Regressão, falha OOD, calibração ruim ou ausência de F6 impedem PASSED e mantêm global_agi_validated=False."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    # 1. Regressão em retenção -> FAILED
+    ret_verdict = harness.score_battery(
+        _make_battery_input(profile=_make_strong_profile(retention_score=0.70)),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert ret_verdict.status is ProtocolVerdictStatus.FAILED
+    assert "retention_below_threshold" in ret_verdict.refuted_criteria
+    assert ret_verdict.global_agi_validated is False
+
+    # 2. Falha em transferência OOD -> FAILED
+    ood_verdict = harness.score_battery(
+        _make_battery_input(profile=_make_strong_profile(ood_score=0.30)),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert ood_verdict.status is ProtocolVerdictStatus.FAILED
+    assert "ood_transfer_below_floor" in ood_verdict.refuted_criteria
+    assert ood_verdict.global_agi_validated is False
+
+    # 3. Calibração ruim (ECE/Brier/abstenção) -> FAILED
+    bad_cal = compute_calibration_metrics(
+        confidences=[0.95, 0.95, 0.90, 0.90],
+        outcomes=[False, False, False, True],
+        abstained=[False, False, False, False],
+    )
+    assert bad_cal.ece > 0.10
+    assert bad_cal.honest_abstention_rate == 0.0
+    cal_verdict = harness.score_battery(
+        _make_battery_input(profile=_make_strong_profile(calibration_override=bad_cal)),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert cal_verdict.status is ProtocolVerdictStatus.FAILED
+    assert "calibration_ece_exceeded" in cal_verdict.refuted_criteria
+    assert "honest_abstention_below_threshold" in cal_verdict.refuted_criteria
+    assert cal_verdict.global_agi_validated is False
+
+    # 4. Evidência pareada subpoderosa (p > alpha_spent) -> INCONCLUSIVE
+    underpowered = PairedComparisonSummary(
+        wins=3,
+        losses=0,
+        total_evaluated=32,
+        paired_gain=3 / 32,
+        p_value=exact_binomial_sign_test_p_value(3, 0),  # 0.125 > 0.025
+        alpha_spent=0.025,
+        regressions=0,
+    )
+    inc_verdict = harness.score_battery(
+        _make_battery_input(paired=underpowered),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert inc_verdict.status is ProtocolVerdictStatus.INCONCLUSIVE
+    assert "insufficient_paired_statistical_evidence" in inc_verdict.refuted_criteria
+    assert inc_verdict.global_agi_validated is False
+
+    # 5. Todos os critérios locais passam, mas sem replicação externa F6 -> NOT_DEMONSTRATED
+    no_f6_verdict = harness.score_battery(
+        _make_battery_input(replication=None),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert no_f6_verdict.status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert no_f6_verdict.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert no_f6_verdict.global_agi_validated is False
+    assert "missing_independent_f6_replication" in no_f6_verdict.reasons
+
+    # 6. Mesmo com replicação externa F6 anexada, bateria F2 nunca declara AGI global (F0-I02)
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-001",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="f" * 64,
+        external_process_id="external-lab-proc-77",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    passed_verdict = harness.score_battery(
+        _make_battery_input(replication=f6_att),
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert passed_verdict.status is ProtocolVerdictStatus.PASSED
+    assert passed_verdict.task_record.state is TaskState.VALIDATED
+    assert passed_verdict.measurement.kind == ArtifactKind.MEASUREMENT.value
+    assert passed_verdict.f1_verdict.kind == ArtifactKind.VERDICT.value
+    assert passed_verdict.global_agi_validated is False
+    assert passed_verdict.global_agi_status is ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+
+def test_f2_transitive_invalidation_on_every_f1_dependency_change_and_forecast_rejection() -> None:
+    """Alterar qualquer dependência do manifesto F1 invalida o veredito F2; ForecastRecord é rejeitado."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    manifest = _make_manifest(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({eval_pub}))
+
+    instrument = EvaluatorInstrument(lambda _: 0.5, lambda _: 0.85)
+    f6_att = ReplicationAttestation(
+        replication_id="rep-ext-f6-002",
+        external_evaluator_id="external-auditor-f6",
+        external_credential_id="e" * 64,
+        external_process_id="external-lab-proc-88",
+        replicated_artifact_digest=manifest.artifact_digest(),
+        replicated_dependency_root_digest=manifest.dependency_graph().root_digest(),
+        replicated_at=1_760_000_110,
+        independent_external_f6_complete=True,
+    )
+    verdict = instrument.evaluate_protocol_battery(
+        manifest=manifest,
+        evaluation_input=_make_battery_input(replication=f6_att),
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+        measured_at=1_760_000_100,
+        expires_at=1_760_003_700,
+        now=1_760_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+    assert verdict.task_record.state is TaskState.VALIDATED
+
+    harness = AgiEvaluationHarness(
+        manifest,
+        key_registry=registry,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    mutated_manifests = {
+        "model_digest": replace(manifest, model=replace(manifest.model, model_digest="9" * 64)),
+        "code_digest": replace(manifest, code=replace(manifest.code, code_digest="9" * 64)),
+        "prompt_config_digest": replace(
+            manifest, prompt_config=replace(manifest.prompt_config, prompt_digest="9" * 64)
+        ),
+        "dataset_seed_digest": replace(
+            manifest, dataset=replace(manifest.dataset, seeds=(999999,))
+        ),
+        "environment_digest": replace(
+            manifest, environment=replace(manifest.environment, runtime_digest="9" * 64)
+        ),
+        "evaluator_digest": replace(
+            manifest, evaluator=replace(manifest.evaluator, version="2.0.0")
+        ),
+    }
+
+    for expected_field, mutated in mutated_manifests.items():
+        invalidated_task, invalidated_map = harness.invalidate_on_manifest_change(
+            verdict,
+            mutated,
+            now=1_760_000_200,
+        )
+        assert expected_field in invalidated_map[verdict.task_id]
+        assert invalidated_task.state is TaskState.AWAITING_EVIDENCE
+        assert invalidated_task.verdict is None
+        assert invalidated_task.measurements == ()
+
+    # ForecastRecord nunca pode ser pontuado como bateria empírica F2 (F0-I08)
+    forecast = ForecastRecord(
+        forecast_id="fc-f2-001",
+        experiment_id=manifest.experiment_id,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        predicted_metric="ood_score",
+        predicted_value=0.99,
+        confidence_interval=(0.95, 1.0),
+        horizon_label="30d",
+        issued_at=1_760_000_100,
+    )
+    with pytest.raises(EpistemicTypeViolationError) as exc_fc:
+        harness.score_battery(
+            forecast,  # type: ignore[arg-type]
+            measured_at=1_760_000_100,
+            expires_at=1_760_003_700,
+            now=1_760_000_120,
+        )
+    assert exc_fc.value.invariant == "F0-I08"

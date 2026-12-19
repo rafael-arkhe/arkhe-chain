@@ -193,7 +193,7 @@ arkhe-pix-bcb = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb" }
 arkhe-pix-bcb-native = { path = "integration/arkhe-pix/crates/arkhe-pix-bcb-native" }
 arkhe-consensus-core = { path = "kernel/arkhe-consensus-core" }
 arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
-arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c" }
+arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "87a797ab8e59ee154ad3166c1c81bb6ead721e76", features = ["serde"] }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "bf934663c24a79a98a0cbae56f98b40165807dde", features = ["slh-dsa", "sign"] }
 arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b045f0b578a99c81bc2a41c76fe783a1ddc5bc76" }
