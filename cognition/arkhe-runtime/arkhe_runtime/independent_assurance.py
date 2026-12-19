@@ -728,6 +728,7 @@ class AssuranceEvidenceBundle:
     producer_pubkeys: tuple[str, ...]
     bundle_digest: str
     artifact_kind: ArtifactKind = ArtifactKind.MEASUREMENT
+    temporal_prereg_proof: TemporalPreregProof | None = None
 
     def canonical_payload(self) -> dict[str, Any]:
         return {
@@ -776,6 +777,11 @@ class AssuranceEvidenceBundle:
                 for k in sorted(self.summary_metrics.keys())
             },
             "task_id": self.task_id,
+            "temporal_prereg_proof": (
+                self.temporal_prereg_proof.to_canonical_dict()
+                if self.temporal_prereg_proof is not None
+                else None
+            ),
         }
 
     def compute_digest(self) -> str:
@@ -1515,6 +1521,7 @@ def build_assurance_evidence_bundle(
     extra_producer_pubkeys: Sequence[str] = (),
     contamination_guard: ContaminationGuardCheck | None = None,
     contamination_input: EvalSubmissionContaminationInput | None = None,
+    temporal_prereg_proof: TemporalPreregProof | None = None,
 ) -> AssuranceEvidenceBundle:
     """Constrói um `AssuranceEvidenceBundle` determinístico encadeando F1–F5."""
     clean_bundle_id = _require_non_empty_str(bundle_id, "bundle_id")
@@ -1526,6 +1533,14 @@ def build_assurance_evidence_bundle(
             reason="invalid_bundle_validity_window",
         )
     effective_now = created_ts if now is None else _require_non_neg_int(now, "now")
+
+    if temporal_prereg_proof is not None and not isinstance(
+        temporal_prereg_proof, TemporalPreregProof
+    ):
+        raise AssurancePreconditionError(
+            "F6: temporal_prereg_proof deve ser uma instância válida de TemporalPreregProof.",
+            reason="invalid_temporal_prereg_proof_type",
+        )
 
     # 1. F1 — Manifesto imutável e grafo de dependências
     if not isinstance(manifest, ExperimentManifest):
@@ -1824,6 +1839,7 @@ def build_assurance_evidence_bundle(
         producer_pubkeys=tuple(sorted(producer_pubkeys)),
         bundle_digest="0" * 64,
         artifact_kind=ArtifactKind.MEASUREMENT,
+        temporal_prereg_proof=temporal_prereg_proof,
     )
     computed_digest = draft_bundle.compute_digest()
     return AssuranceEvidenceBundle(
@@ -1832,6 +1848,154 @@ def build_assurance_evidence_bundle(
             "bundle_digest": computed_digest,
         }
     )
+
+
+def sign_temporal_prereg_proof(
+    *,
+    proof_id: str,
+    manifest_digest: str,
+    prereg_sealed_at: int,
+    execution_started_at: int,
+    witness_id: str,
+    witness_pubkey_hex: str,
+    witness_private_key_hex: str,
+) -> TemporalPreregProof:
+    """Assina em Ed25519 uma `TemporalPreregProof` vinculando selo de pré-registro e execução."""
+    clean_proof_id = _require_non_empty_str(proof_id, "proof_id")
+    clean_witness_id = _require_non_empty_str(witness_id, "witness_id")
+    norm_manifest_digest = manifest_digest.strip().lower()
+    if not _is_hex_len(norm_manifest_digest, 64):
+        raise AssurancePreconditionError(
+            "F6: manifest_digest da TemporalPreregProof deve ser SHA-256 (64 hex).",
+            reason="invalid_temporal_prereg_manifest_digest",
+        )
+    sealed_ts = _require_non_neg_int(prereg_sealed_at, "prereg_sealed_at")
+    started_ts = _require_non_neg_int(execution_started_at, "execution_started_at")
+    norm_pub = witness_pubkey_hex.strip().lower()
+    derived_pub = pubkey_hex_from_private_hex(witness_private_key_hex)
+    if derived_pub != norm_pub:
+        raise ExternalSignatureVerificationError(
+            "F6: chave privada Ed25519 não corresponde ao witness_pubkey_hex da TemporalPreregProof.",
+            reason="private_public_key_mismatch",
+        )
+    draft = TemporalPreregProof(
+        proof_id=clean_proof_id,
+        manifest_digest=norm_manifest_digest,
+        prereg_sealed_at=sealed_ts,
+        execution_started_at=started_ts,
+        witness_id=clean_witness_id,
+        witness_pubkey_hex=norm_pub,
+        signature_hex="0" * 128,
+        assurance_version=INDEPENDENT_ASSURANCE_VERSION,
+    )
+    signature_hex = _sign_ed25519(
+        TEMPORAL_PREREG_PROOF_SIGNATURE_DOMAIN,
+        draft.canonical_signing_payload(),
+        witness_private_key_hex,
+    )
+    return TemporalPreregProof(**{**draft.__dict__, "signature_hex": signature_hex})
+
+
+def verify_temporal_prereg_proof(
+    proof: TemporalPreregProof | None,
+    *,
+    bundle: AssuranceEvidenceBundle,
+    current_manifest: ExperimentManifest | None = None,
+    external_key_registry: EvaluatorKeyRegistry | None = None,
+    internal_key_registry: EvaluatorKeyRegistry | None = None,
+) -> None:
+    """Valida fail-closed a `TemporalPreregProof`: existência, ordem temporal estrita e assinatura."""
+    if proof is None:
+        raise AssurancePreconditionError(
+            "F6: TemporalPreregProof assinada é obrigatória para provar pré-registro anterior à execução.",
+            reason="missing_temporal_prereg_proof",
+        )
+    if not isinstance(proof, TemporalPreregProof):
+        raise AssurancePreconditionError(
+            "F6: TemporalPreregProof inválida.",
+            reason="invalid_temporal_prereg_proof_type",
+        )
+    _require_non_empty_str(proof.proof_id, "proof_id")
+    _require_non_empty_str(proof.witness_id, "witness_id")
+    if proof.assurance_version != INDEPENDENT_ASSURANCE_VERSION:
+        raise AssurancePreconditionError(
+            "F6: versão de assurance da TemporalPreregProof não suportada.",
+            reason="unsupported_temporal_prereg_version",
+        )
+
+    sealed_ts = _require_non_neg_int(proof.prereg_sealed_at, "prereg_sealed_at")
+    started_ts = _require_non_neg_int(proof.execution_started_at, "execution_started_at")
+
+    norm_manifest_digest = (
+        proof.manifest_digest.strip().lower() if isinstance(proof.manifest_digest, str) else ""
+    )
+    if not _is_hex_len(norm_manifest_digest, 64):
+        raise AssurancePreconditionError(
+            "F6: manifest_digest da TemporalPreregProof deve ser SHA-256 (64 hex).",
+            reason="invalid_temporal_prereg_manifest_digest",
+        )
+    if norm_manifest_digest != bundle.f1_artifact_digest:
+        raise TransitiveInvalidationError(
+            "F6/F0-I06: manifest_digest da TemporalPreregProof diverge do f1_artifact_digest do bundle.",
+            reason="temporal_prereg_manifest_digest_mismatch",
+        )
+    if current_manifest is not None and norm_manifest_digest != current_manifest.artifact_digest():
+        raise TransitiveInvalidationError(
+            "F6/F0-I06: manifest_digest da TemporalPreregProof diverge do ExperimentManifest atual.",
+            reason="temporal_prereg_manifest_digest_mismatch",
+        )
+
+    if sealed_ts >= started_ts or started_ts > bundle.created_at:
+        raise AssurancePreconditionError(
+            "F6: manifesto pré-registrado pós-datado — exige prereg_sealed_at < execution_started_at <= bundle.created_at.",
+            reason="postdated_prereg_manifest",
+        )
+
+    pub_hex = (
+        proof.witness_pubkey_hex.strip().lower()
+        if isinstance(proof.witness_pubkey_hex, str)
+        else ""
+    )
+    if not _is_hex_len(pub_hex, 64):
+        raise ExternalSignatureVerificationError(
+            "F6: witness_pubkey_hex da TemporalPreregProof deve ser chave pública Ed25519 (64 hex).",
+            reason="invalid_temporal_prereg_pubkey",
+        )
+    if pub_hex in set(bundle.producer_pubkeys):
+        raise CircularSelfApprovalError(
+            "F6/F0-I04: testemunha temporal não pode usar chave da cadeia produtora.",
+            reason="circular_self_approval_temporal_prereg_witness",
+        )
+    if internal_key_registry is not None and (
+        internal_key_registry.is_trusted(pub_hex)
+        or pub_hex in internal_key_registry.trusted_pubkeys
+    ):
+        raise CircularSelfApprovalError(
+            "F6/F0-I04: TCB não isolado — chave da testemunha temporal pertence ao registro interno.",
+            reason="tcb_temporal_prereg_key_registry_overlap",
+        )
+    if external_key_registry is not None:
+        if external_key_registry.is_revoked(pub_hex):
+            raise ExternalSignatureVerificationError(
+                "F6: chave Ed25519 da testemunha temporal está revogada.",
+                reason="revoked_temporal_prereg_witness_key",
+            )
+        if not external_key_registry.is_trusted(pub_hex):
+            raise ExternalSignatureVerificationError(
+                "F6: chave Ed25519 da testemunha temporal não pertence ao registro externo confiável.",
+                reason="untrusted_temporal_prereg_witness_key",
+            )
+
+    if not _verify_ed25519(
+        TEMPORAL_PREREG_PROOF_SIGNATURE_DOMAIN,
+        proof.canonical_signing_payload(),
+        pub_hex,
+        proof.signature_hex,
+    ):
+        raise ExternalSignatureVerificationError(
+            "F6: assinatura Ed25519 da TemporalPreregProof inválida.",
+            reason="invalid_temporal_prereg_signature",
+        )
 
 
 def verify_assurance_evidence_bundle(
@@ -1844,6 +2008,9 @@ def verify_assurance_evidence_bundle(
     contamination_guard: ContaminationGuardCheck | None = None,
     contamination_input: EvalSubmissionContaminationInput | None = None,
     extra_evidence: Sequence[Any] = (),
+    temporal_prereg_proof: TemporalPreregProof | None = None,
+    external_key_registry: EvaluatorKeyRegistry | None = None,
+    internal_key_registry: EvaluatorKeyRegistry | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     """Verifica integridade determinística e invalidação transitiva (`F0-I06`) do pacote."""
     reasons: list[str] = []
@@ -1877,7 +2044,7 @@ def verify_assurance_evidence_bundle(
     if bundle.f5_effect_ledger_schema_digest != canonical_effect_ledger_schema_digest():
         reasons.append("f5_effect_ledger_schema_mismatch")
 
-    # Invalidação transitiva F0-I06
+    # Invalidação transitiva F0-I06 e prova criptográfica temporal obrigatória de pré-registro
     if current_manifest is not None:
         current_manifest.validate()
         current_artifact = current_manifest.artifact_digest()
@@ -1891,6 +2058,29 @@ def verify_assurance_evidence_bundle(
         for key, cur_val in sorted(current_deps.items()):
             if bundle.f1_dependency_digests.get(key) != cur_val:
                 reasons.append(f"transitive_invalidation_changed:{key}")
+
+    if (
+        temporal_prereg_proof is not None
+        and bundle.temporal_prereg_proof is not None
+        and temporal_prereg_proof != bundle.temporal_prereg_proof
+    ):
+        reasons.append("temporal_prereg_proof_mismatch")
+    else:
+        effective_prereg_proof = (
+            temporal_prereg_proof
+            if temporal_prereg_proof is not None
+            else bundle.temporal_prereg_proof
+        )
+        try:
+            verify_temporal_prereg_proof(
+                effective_prereg_proof,
+                bundle=bundle,
+                current_manifest=current_manifest,
+                external_key_registry=external_key_registry,
+                internal_key_registry=internal_key_registry,
+            )
+        except IndependentAssuranceError as exc:
+            reasons.append(exc.reason)
 
     if (
         expected_dependency_root_digest is not None
@@ -2491,6 +2681,7 @@ class AGIValidationGate:
         requested_global_agi_claim: bool = False,
         now: int | None = None,
         contamination_input: EvalSubmissionContaminationInput | None = None,
+        temporal_prereg_proof: TemporalPreregProof | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
         effective_now = int(time.time()) if now is None else now
@@ -2523,7 +2714,7 @@ class AGIValidationGate:
                 evaluated_at=effective_now,
             )
 
-        # 2. Verificação de integridade, invalidação transitiva (F0-I06) e guarda adversarial de contaminação
+        # 2. Verificação de integridade, prova temporal de pré-registro, invalidação transitiva (F0-I06) e guarda adversarial de contaminação
         bundle_ok, bundle_reasons = verify_assurance_evidence_bundle(
             bundle,
             current_manifest=current_manifest,
@@ -2533,6 +2724,9 @@ class AGIValidationGate:
             contamination_guard=self._contamination_guard,
             contamination_input=contamination_input,
             extra_evidence=extra_evidence,
+            temporal_prereg_proof=temporal_prereg_proof,
+            external_key_registry=self._external_key_registry,
+            internal_key_registry=self._internal_key_registry,
         )
         if not bundle_ok:
             return self._build_decision(

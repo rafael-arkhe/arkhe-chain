@@ -68,6 +68,7 @@ from arkhe_runtime.independent_assurance import (
     build_assurance_evidence_bundle,
     sign_blind_replication_attestation,
     sign_external_evaluator_attestation,
+    sign_temporal_prereg_proof,
 )
 from arkhe_runtime.operational_governance import (
     ExternalReceiptOutcome,
@@ -476,6 +477,24 @@ def _make_full_assurance_fixture():
         expected_result_digest=_hex64("5"),
     )
 
+    ext1_priv, ext1_pub = generate_evaluator_keypair()
+    ext2_priv, ext2_pub = generate_evaluator_keypair()
+    rep1_priv, rep1_pub = generate_evaluator_keypair()
+    witness_priv, witness_pub = generate_evaluator_keypair()
+    external_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub, witness_pub]
+    )
+
+    temporal_prereg_proof = sign_temporal_prereg_proof(
+        proof_id="prereg-proof-f6-redteam-001",
+        manifest_digest=manifest.artifact_digest(),
+        prereg_sealed_at=NOW - 1000,
+        execution_started_at=NOW - 900,
+        witness_id="external-temporal-witness-redteam",
+        witness_pubkey_hex=witness_pub,
+        witness_private_key_hex=witness_priv,
+    )
+
     bundle = build_assurance_evidence_bundle(
         bundle_id="bundle-f6-redteam-001",
         manifest=manifest,
@@ -491,12 +510,8 @@ def _make_full_assurance_fixture():
         created_at=NOW - 5,
         expires_at=NOW + 3600,
         now=NOW,
+        temporal_prereg_proof=temporal_prereg_proof,
     )
-
-    ext1_priv, ext1_pub = generate_evaluator_keypair()
-    ext2_priv, ext2_pub = generate_evaluator_keypair()
-    rep1_priv, rep1_pub = generate_evaluator_keypair()
-    external_registry = EvaluatorKeyRegistry(trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub])
 
     ext1 = ExternalEvaluatorIdentity(
         evaluator_id="third-party-auditor-alpha",

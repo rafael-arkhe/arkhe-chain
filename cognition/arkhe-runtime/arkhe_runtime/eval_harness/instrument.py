@@ -27,6 +27,7 @@ from arkhe_runtime.independent_assurance import (
     BlindReplicationAttestation,
     ExternalCriteriaSpec,
     ExternalEvaluatorAttestation,
+    TemporalPreregProof,
     ValidationGateDecision,
 )
 from arkhe_runtime.operational_governance import (
@@ -220,6 +221,7 @@ class EvaluatorInstrument:
         extra_evidence: Sequence[Any] = (),
         requested_global_agi_claim: bool = False,
         now: int | None = None,
+        temporal_prereg_proof: TemporalPreregProof | None = None,
     ) -> ValidationGateDecision:
         """Executa o portão F6 (`AGIValidationGate`) em modo fail-closed sobre F1–F5."""
         if current_manifest is not None and not isinstance(current_manifest, ExperimentManifest):
@@ -243,4 +245,5 @@ class EvaluatorInstrument:
             extra_evidence=extra_evidence,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
+            temporal_prereg_proof=temporal_prereg_proof,
         )
