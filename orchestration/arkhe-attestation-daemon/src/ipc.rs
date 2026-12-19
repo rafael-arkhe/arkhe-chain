@@ -34,11 +34,39 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(
+    tag = "command",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    from = "AttestationIpcCommandWire"
+)]
 pub enum AttestationIpcCommand {
     Health,
     GetPublicKey,
     Attest { request: Box<AttestationRequest> },
+}
+
+/// Representação interna de desserialização estrita para `AttestationIpcCommand`.
+///
+/// No `serde`, variantes unitárias de enums com tag interna (`#[serde(tag = "...")]`)
+/// ignoram `deny_unknown_fields`; modelá-las como variantes struct vazias garante que
+/// campos extras sejam rejeitados em `health`, `get_public_key` e `attest`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+enum AttestationIpcCommandWire {
+    Health {},
+    GetPublicKey {},
+    Attest { request: Box<AttestationRequest> },
+}
+
+impl From<AttestationIpcCommandWire> for AttestationIpcCommand {
+    fn from(wire: AttestationIpcCommandWire) -> Self {
+        match wire {
+            AttestationIpcCommandWire::Health {} => Self::Health,
+            AttestationIpcCommandWire::GetPublicKey {} => Self::GetPublicKey,
+            AttestationIpcCommandWire::Attest { request } => Self::Attest { request },
+        }
+    }
 }
 
 /// Código estruturado de erro fail-closed retornado pela fronteira IPC.
