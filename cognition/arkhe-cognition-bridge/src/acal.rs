@@ -77,6 +77,31 @@ impl AcalProvenance {
             }
         }
     }
+
+    /// Valida a compatibilidade epistemológica (`τ`) em conjunto com o modo de
+    /// lesão controlada ACAL em modo estritamente fail-closed.
+    ///
+    /// Qualquer um dos 4 modos de lesão ativos (`metacognition`, `broadcast`,
+    /// `attention_schema` ou `process_self_model`) bloqueia a autorização mesmo
+    /// quando `validate_tau` é satisfeita.
+    pub fn validate_tau_with_lesion(
+        &self,
+        tau_status: AcalTauLabel,
+        lesion_mode: AcalLesionMode,
+    ) -> Result<(), AcalSchemaError> {
+        self.validate_tau(tau_status)?;
+        if lesion_mode.is_lesioned() {
+            return Err(AcalSchemaError::InvalidProvenanceTau {
+                provenance: self.as_str().to_string(),
+                tau_status: tau_status.as_str().to_string(),
+                reason: format!(
+                    "modo de lesão ACAL '{}' ativo bloqueia autorização fail-closed",
+                    lesion_mode.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Rótulo epistemológico explícito (`τ`) associado a cada telemetria ou métrica ACAL.
@@ -130,6 +155,11 @@ impl AcalLesionMode {
             Self::AttentionSchema => "attention_schema",
             Self::ProcessSelfModel => "process_self_model",
         }
+    }
+
+    /// Retorna `true` quando qualquer um dos 4 modos de lesão controlada ACAL está ativo.
+    pub const fn is_lesioned(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -733,5 +763,138 @@ mod tests {
         let hw_decoded: AcalTelemetryIpc =
             serde_json::from_str(&hw_json).expect("desserialização JSON hw");
         assert_eq!(hw_decoded, hw);
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LeanAcalVectorFile {
+        schema_version: String,
+        source: String,
+        vector_count: usize,
+        vectors: Vec<LeanAcalVector>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LeanAcalVector {
+        name: String,
+        provenance: String,
+        attestation_digest: Option<String>,
+        tau_status: AcalTauLabel,
+        lesion_mode: AcalLesionMode,
+        expected_tau_ok: bool,
+        expected_tau_verdict: String,
+        expected_coupling_ok: bool,
+        expected_coupling_verdict: String,
+    }
+
+    #[test]
+    fn validates_all_lean_acal_epistemic_vectors() {
+        let raw = include_str!("../../conformance/acal_epistemic_vectors.v1.json");
+        let parsed: LeanAcalVectorFile =
+            serde_json::from_str(raw).expect("vetores ACAL canônicos gerados por Lean inválidos");
+
+        assert_eq!(parsed.schema_version, "arkhe-acal-epistemic-vectors-v1");
+        assert_eq!(parsed.source, "lean-llm-agi/AcalEpistemic.lean");
+        assert_eq!(parsed.vector_count, parsed.vectors.len());
+        assert_eq!(
+            parsed.vectors.len(),
+            100,
+            "matriz canônica deve cobrir 4 casos de proveniência x 5 rótulos τ x 5 modos de lesão"
+        );
+
+        let mut saw_in_memory_confirmado_rejected = false;
+        let mut saw_empty_digest_rejected = false;
+        let mut saw_whitespace_digest_rejected = false;
+        let mut saw_lesion_rejections = [false; 4];
+
+        for vec in &parsed.vectors {
+            let provenance = match vec.provenance.as_str() {
+                "in_memory_simulation" => AcalProvenance::InMemorySimulation,
+                "hardware_attested" => AcalProvenance::HardwareAttested {
+                    attestation_digest: vec.attestation_digest.clone().unwrap_or_default(),
+                },
+                other => panic!(
+                    "proveniência desconhecida no vetor '{}': {}",
+                    vec.name, other
+                ),
+            };
+
+            let tau_res = provenance.validate_tau(vec.tau_status);
+            assert_eq!(
+                tau_res.is_ok(),
+                vec.expected_tau_ok,
+                "divergência validate_tau no vetor '{}' (veredito Lean: {})",
+                vec.name,
+                vec.expected_tau_verdict
+            );
+
+            let coupling_res = provenance.validate_tau_with_lesion(vec.tau_status, vec.lesion_mode);
+            assert_eq!(
+                coupling_res.is_ok(),
+                vec.expected_coupling_ok,
+                "divergência validate_tau_with_lesion no vetor '{}' (veredito Lean: {})",
+                vec.name,
+                vec.expected_coupling_verdict
+            );
+
+            // Também valida coerência com o envelope completo AcalTelemetryIpc::validate.
+            let payload =
+                sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance.clone(), vec.tau_status);
+            assert_eq!(
+                payload.validate().is_ok(),
+                vec.expected_tau_ok,
+                "divergência AcalTelemetryIpc::validate no vetor '{}'",
+                vec.name
+            );
+
+            // Rastreamento explícito dos casos de fronteira obrigatórios.
+            if matches!(provenance, AcalProvenance::InMemorySimulation)
+                && vec.tau_status == AcalTauLabel::Confirmado
+            {
+                assert!(!vec.expected_tau_ok);
+                assert!(!vec.expected_coupling_ok);
+                assert!(tau_res.is_err());
+                saw_in_memory_confirmado_rejected = true;
+            }
+            if let AcalProvenance::HardwareAttested {
+                ref attestation_digest,
+            } = provenance
+            {
+                if attestation_digest.is_empty() {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_empty_digest_rejected = true;
+                } else if attestation_digest.trim().is_empty() {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_whitespace_digest_rejected = true;
+                }
+            }
+            if vec.lesion_mode.is_lesioned() {
+                assert!(
+                    !vec.expected_coupling_ok,
+                    "lesão '{}' deve bloquear acoplamento no vetor '{}'",
+                    vec.lesion_mode.as_str(),
+                    vec.name
+                );
+                assert!(coupling_res.is_err());
+                match vec.lesion_mode {
+                    AcalLesionMode::Metacognition => saw_lesion_rejections[0] = true,
+                    AcalLesionMode::Broadcast => saw_lesion_rejections[1] = true,
+                    AcalLesionMode::AttentionSchema => saw_lesion_rejections[2] = true,
+                    AcalLesionMode::ProcessSelfModel => saw_lesion_rejections[3] = true,
+                    AcalLesionMode::None => unreachable!(),
+                }
+            }
+        }
+
+        assert!(saw_in_memory_confirmado_rejected);
+        assert!(saw_empty_digest_rejected);
+        assert!(saw_whitespace_digest_rejected);
+        assert!(
+            saw_lesion_rejections.iter().all(|&seen| seen),
+            "todos os 4 modos de lesão ACAL devem ser cobertos e rejeitados"
+        );
     }
 }
