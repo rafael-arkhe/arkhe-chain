@@ -11,6 +11,16 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Status epistemológico `τ` canônico para simulação determinística em memória.
+pub const ACAL_TAU_STATUS_IN_MEMORY: &str = "DerivadoSimulacaoEmMemoria";
+
+/// Status epistemológico `τ` canônico para execução observada em runtime HTTP
+/// sem atestação criptográfica de hardware (TEE/SGX).
+pub const ACAL_TAU_STATUS_RUNTIME_UNATTESTED: &str = "RuntimeObservadoNaoAtestado";
+
+/// Status epistemológico `τ` canônico para medição respaldada por atestação de hardware.
+pub const ACAL_TAU_STATUS_HARDWARE_ATTESTED: &str = "ConfirmadoHardwareAtestado";
+
 /// Contexto FIPS 204 canônico obrigatório para assinaturas ML-DSA-65 de telemetria ACAL.
 pub const ACAL_TELEMETRY_FIPS204_CONTEXT: &[u8] = b"arkhe.acal.telemetry.v1";
 
@@ -28,14 +38,19 @@ pub enum ContextPolicy {
 /// Proveniência estrutural obrigatória da telemetria ACAL no envelope `acal-ipc/v2`.
 ///
 /// Separa em tempo de compilação telemetria simulada em memória (restrita a
-/// `DERIVADO | HIPÓTESE`) de medições atestadas por hardware (obrigatórias
-/// para `CONFIRMADO`).
+/// `DERIVADO | HIPÓTESE`), telemetria observada em runtime HTTP real sem atestação
+/// TEE/SGX (`RuntimeObservadoNaoAtestado`, restrita a `DERIVADO | REPORTADO | HIPÓTESE`),
+/// e medições atestadas por hardware (obrigatórias para `CONFIRMADO`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provenance", rename_all = "snake_case")]
 pub enum AcalProvenance {
     /// Telemetria produzida por simulação determinística em memória.
     /// Nunca pode carregar `AcalTauLabel::Confirmado`.
     InMemorySimulation,
+    /// Telemetria observada via runtime HTTP real (`arkhe-runtime` em loopback),
+    /// distinta de simulação em memória, mas sem atestação criptográfica TEE/SGX.
+    /// Nunca pode promover a `AcalTauLabel::Confirmado` sem atestação de hardware.
+    RuntimeHttpObserved,
     /// Telemetria respaldada por atestação criptográfica de hardware.
     /// Obrigatória para emitir `AcalTauLabel::Confirmado`.
     HardwareAttested {
@@ -48,7 +63,19 @@ impl AcalProvenance {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::InMemorySimulation => "in_memory_simulation",
+            Self::RuntimeHttpObserved => "runtime_http_observed",
             Self::HardwareAttested { .. } => "hardware_attested",
+        }
+    }
+
+    /// Retorna o status epistemológico `τ` canônico que separa explicitamente
+    /// simulação em memória (`DerivadoSimulacaoEmMemoria`) de runtime HTTP
+    /// observado sem atestação de hardware (`RuntimeObservadoNaoAtestado`).
+    pub const fn canonical_tau_status(&self) -> &'static str {
+        match self {
+            Self::InMemorySimulation => ACAL_TAU_STATUS_IN_MEMORY,
+            Self::RuntimeHttpObserved => ACAL_TAU_STATUS_RUNTIME_UNATTESTED,
+            Self::HardwareAttested { .. } => ACAL_TAU_STATUS_HARDWARE_ATTESTED,
         }
     }
 
@@ -62,6 +89,14 @@ impl AcalProvenance {
                     provenance: self.as_str().to_string(),
                     tau_status: other.as_str().to_string(),
                     reason: "simulação em memória permite apenas DERIVADO ou HIPÓTESE".into(),
+                }),
+            },
+            Self::RuntimeHttpObserved => match tau_status {
+                AcalTauLabel::Derivado | AcalTauLabel::Reportado | AcalTauLabel::Hipotese => Ok(()),
+                other => Err(AcalSchemaError::InvalidProvenanceTau {
+                    provenance: self.as_str().to_string(),
+                    tau_status: other.as_str().to_string(),
+                    reason: "runtime HTTP observado sem atestação TEE/hardware não pode promover a CONFIRMADO (permite apenas DERIVADO, REPORTADO ou HIPÓTESE)".into(),
                 }),
             },
             Self::HardwareAttested { attestation_digest } => {
@@ -477,6 +512,56 @@ impl AcalTelemetryIpc {
                 ));
             }
         }
+
+        // Controles anti-mimetismo (fail-closed): bloqueia auto-relato sintético
+        // desacoplado da telemetria causal observada.
+        if (!self.self_report.schema_active || !self.self_report.process_model_active)
+            && self.self_report.process_confidence_bps.is_some()
+        {
+            return Err(AcalSchemaError::UngroundedSelfReport(
+                "auto-relato declarou process_confidence_bps com schema/process_model lesionado"
+                    .into(),
+            ));
+        }
+        if (!self.self_report.schema_active || !self.self_report.process_model_active)
+            && self.self_report.modeling_scope == "ProcessDynamics"
+        {
+            return Err(AcalSchemaError::UngroundedSelfReport(
+                "auto-relato declarou ProcessDynamics com schema/process_model lesionado".into(),
+            ));
+        }
+        if (!self.broadcast_event.broadcast_active || !self.broadcast_event.metacognition_active)
+            && self.broadcast_event.calibrated_confidence_bps.is_some()
+        {
+            return Err(AcalSchemaError::UngroundedSelfReport(
+                "broadcast declarou calibrated_confidence_bps com broadcast/metacognição lesionado"
+                    .into(),
+            ));
+        }
+        if self.self_report.schema_active && self.self_report.process_model_active {
+            match self.self_report.reported_focus_id.as_deref() {
+                None if self.self_report.process_confidence_bps.is_some() => {
+                    return Err(AcalSchemaError::UngroundedSelfReport(
+                        "auto-relato declarou process_confidence_bps sem reported_focus_id acoplado"
+                            .into(),
+                    ));
+                }
+                Some(focus_id) => {
+                    let grounded = focus_id == self.observation.attended_focus_id
+                        || self
+                            .observation
+                            .competing_signals
+                            .iter()
+                            .any(|sig| sig.signal_id == focus_id);
+                    if !grounded {
+                        return Err(AcalSchemaError::UngroundedSelfReport(format!(
+                            "reported_focus_id '{focus_id}' não corresponde a nenhum sinal observado na telemetria causal"
+                        )));
+                    }
+                }
+                None => {}
+            }
+        }
         Ok(())
     }
 
@@ -556,6 +641,8 @@ pub enum AcalSchemaError {
         tau_status: String,
         reason: String,
     },
+    #[error("auto-relato ACAL sintético sem acoplamento causal (anti-mimetismo): {0}")]
+    UngroundedSelfReport(String),
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
     #[error("assinatura ML-DSA-65 de atestação ACAL inválida: {0}")]
@@ -766,6 +853,72 @@ mod tests {
     }
 
     #[test]
+    fn runtime_http_observed_separates_from_in_memory_and_rejects_unattested_confirmado() {
+        assert_ne!(
+            AcalProvenance::InMemorySimulation,
+            AcalProvenance::RuntimeHttpObserved
+        );
+        assert_eq!(
+            AcalProvenance::InMemorySimulation.canonical_tau_status(),
+            ACAL_TAU_STATUS_IN_MEMORY
+        );
+        assert_eq!(
+            AcalProvenance::RuntimeHttpObserved.canonical_tau_status(),
+            ACAL_TAU_STATUS_RUNTIME_UNATTESTED
+        );
+
+        let runtime_reportado = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::RuntimeHttpObserved,
+            AcalTauLabel::Reportado,
+        );
+        runtime_reportado
+            .validate()
+            .expect("runtime_http_observed + REPORTADO deve ser válido");
+        let encoded = serde_json::to_string(&runtime_reportado).expect("serialização JSON");
+        assert!(encoded.contains("\"provenance\":\"runtime_http_observed\""));
+
+        let runtime_confirmado = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::RuntimeHttpObserved,
+            AcalTauLabel::Confirmado,
+        );
+        let err = runtime_confirmado
+            .validate()
+            .expect_err("runtime_http_observed nunca pode promover a CONFIRMADO sem TEE");
+        assert!(matches!(err, AcalSchemaError::InvalidProvenanceTau { .. }));
+    }
+
+    #[test]
+    fn rejects_ungrounded_synthetic_self_report_anti_mimicry_fail_closed() {
+        // 1. Foco reportado sintético ausente da telemetria observada.
+        let mut synthetic_focus = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::RuntimeHttpObserved,
+            AcalTauLabel::Reportado,
+        );
+        synthetic_focus.self_report.reported_focus_id = Some("synthetic-ungrounded-focus".into());
+        assert!(matches!(
+            synthetic_focus.validate(),
+            Err(AcalSchemaError::UngroundedSelfReport(_))
+        ));
+
+        // 2. Confiança processual sintética com Attention Schema lesionado.
+        let mut lesioned_mimicry = sample_telemetry(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalProvenance::RuntimeHttpObserved,
+            AcalTauLabel::Reportado,
+        );
+        lesioned_mimicry.self_report.schema_active = false;
+        lesioned_mimicry.self_report.modeling_scope = "StaticParametersOnly".into();
+        lesioned_mimicry.self_report.process_confidence_bps = Some(9_500);
+        assert!(matches!(
+            lesioned_mimicry.validate(),
+            Err(AcalSchemaError::UngroundedSelfReport(_))
+        ));
+    }
+
+    #[test]
     fn conformance_acal_vectors_v1_matches_tau_and_seed_contracts() {
         let vectors_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../conformance/acal_vectors.v1.json");
@@ -928,8 +1081,7 @@ mod tests {
         let mut saw_whitespace_digest_rejected = false;
         let mut saw_lesion_rejections = [false; 4];
         let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
-
-        for vec in &parsed.vectors {
+        for (idx, vec) in parsed.vectors.iter().enumerate() {
             let provenance = match vec.provenance.as_str() {
                 "in_memory_simulation" => AcalProvenance::InMemorySimulation,
                 "hardware_attested" => AcalProvenance::HardwareAttested {
@@ -964,7 +1116,7 @@ mod tests {
                 sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance.clone(), vec.tau_status);
             if vec.expected_tau_ok && vec.tau_status == AcalTauLabel::Confirmado {
                 payload
-                    .sign_mldsa65("hw-tee-signer-1", 1, &sk)
+                    .sign_mldsa65("hw-tee-signer-1", (idx as u64) + 1, &sk)
                     .expect("assinatura ML-DSA-65 de vetor CONFIRMADO válido");
             }
             assert_eq!(

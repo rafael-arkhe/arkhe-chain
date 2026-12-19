@@ -39,7 +39,8 @@ pub fn classify_acal_schema_error(err: &AcalSchemaError) -> AcalSchemaRejectionR
         }
         AcalSchemaError::MalformedField(_) => AcalSchemaRejectionReason::MalformedField,
         AcalSchemaError::InvalidAttestationSignature(_)
-        | AcalSchemaError::ReplayDetected { .. } => AcalSchemaRejectionReason::Other,
+        | AcalSchemaError::ReplayDetected { .. }
+        | AcalSchemaError::UngroundedSelfReport(_) => AcalSchemaRejectionReason::Other,
     }
 }
 
@@ -121,6 +122,7 @@ pub fn schema_error_reason_label(err: &AcalSchemaError) -> &'static str {
     match err {
         AcalSchemaError::InvalidSchemaVersion { .. } => "invalid_schema_version",
         AcalSchemaError::InvalidProvenanceTau { .. } => "invalid_provenance_tau",
+        AcalSchemaError::UngroundedSelfReport(_) => "ungrounded_self_report",
         AcalSchemaError::MalformedField(_) => "malformed_field",
         AcalSchemaError::InvalidAttestationSignature(_) => "invalid_attestation_signature",
         AcalSchemaError::ReplayDetected { .. } => "replay_detected",
