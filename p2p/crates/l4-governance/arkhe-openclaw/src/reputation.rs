@@ -467,6 +467,27 @@ impl AgentReputationTracker {
         self.reputations.get_mut(validator_pubkey)
     }
 
+    /// Aplica uma [`VerifiedReputationProof`] criptograficamente verificada ao registro
+    /// do validador inscrito, retornando referência imutável ao estado atualizado.
+    ///
+    /// Falha fechado se a prova falhar na revalidação ou se o validador não estiver inscrito.
+    pub fn apply_verified_proof(
+        &mut self,
+        proof: &VerifiedReputationProof,
+    ) -> Result<&AgentReputation, ReputationError> {
+        proof.verify()?;
+        let record = self
+            .reputations
+            .get_mut(proof.validator_pubkey())
+            .ok_or(ReputationError::ValidatorNotEnrolled)?;
+        match proof.kind() {
+            ReputationProofKind::InferenceSuccess { count } => record.record_successes(count),
+            ReputationProofKind::InferenceDispute { count } => record.record_disputes(count),
+            ReputationProofKind::EquivocationSlash => record.slash_equivocation(),
+        }
+        Ok(&*record)
+    }
+
     /// Retorna a reputação armazenada em bps ou `0` bps para chaves desconhecidas (fail-closed).
     pub fn reputation_bps_or_default(&self, validator_pubkey: &ValidatorPubkey) -> u32 {
         self.reputations
@@ -1310,5 +1331,94 @@ mod tests {
             tampered.validate(),
             Err(ReputationSnapshotError::ReputationStateRootMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn test_verified_reputation_proof_rejects_unsigned_forged_and_self_attested_claims() {
+        let validator_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let validator_pk = validator_sk.verifying_key().to_bytes();
+        let attestor_sk = SigningKey::from_bytes(&[0x22u8; 32]);
+        let evidence = arkhe_core::hash_blake3(b"inference-evidence-1");
+
+        // 1. Declaração sem assinatura (telemetria / assinatura vazia) falha fechado
+        let unsigned_claim = SignedReputationClaim {
+            chain_id: "arkhe-test".into(),
+            epoch: 1,
+            validator_pubkey: validator_pk,
+            attestor_pubkey: attestor_sk.verifying_key().to_bytes(),
+            kind: ReputationProofKind::InferenceSuccess { count: 1 },
+            evidence_digest: evidence,
+            nonce: 1,
+            signature: Vec::new(),
+        };
+        assert_eq!(
+            VerifiedReputationProof::verify_signed(unsigned_claim),
+            Err(ReputationError::InvalidProofSignature)
+        );
+
+        // 2. Assinatura adulterada falha fechado
+        let mut tampered = SignedReputationClaim::sign(
+            "arkhe-test",
+            1,
+            validator_pk,
+            ReputationProofKind::InferenceSuccess { count: 1 },
+            evidence,
+            2,
+            &attestor_sk,
+        )
+        .unwrap();
+        tampered.signature[0] ^= 0xFF;
+        assert_eq!(
+            VerifiedReputationProof::verify_signed(tampered),
+            Err(ReputationError::InvalidProofSignature)
+        );
+
+        // 3. Auto-atestação do próprio validador para elevar reputação é bloqueada
+        assert_eq!(
+            VerifiedReputationProof::sign_and_verify(
+                "arkhe-test",
+                1,
+                validator_pk,
+                ReputationProofKind::InferenceSuccess { count: 5 },
+                evidence,
+                3,
+                &validator_sk,
+            ),
+            Err(ReputationError::SelfAttestationForbidden)
+        );
+
+        // 4. Contagem zero é rejeitada
+        assert_eq!(
+            VerifiedReputationProof::sign_and_verify(
+                "arkhe-test",
+                1,
+                validator_pk,
+                ReputationProofKind::InferenceSuccess { count: 0 },
+                evidence,
+                4,
+                &attestor_sk,
+            ),
+            Err(ReputationError::ZeroProofCount)
+        );
+
+        // 5. Prova válida assinada por atestador aplica corretamente no rastreador
+        let valid_proof = VerifiedReputationProof::sign_and_verify(
+            "arkhe-test",
+            1,
+            validator_pk,
+            ReputationProofKind::InferenceSuccess { count: 2 },
+            evidence,
+            5,
+            &attestor_sk,
+        )
+        .unwrap();
+
+        let mut tracker = AgentReputationTracker::new();
+        tracker
+            .enroll_validator(validator_pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        let updated = tracker.apply_verified_proof(&valid_proof).unwrap();
+        assert_eq!(updated.successful_inferences(), 2);
+        assert_eq!(updated.reputation_bps(), MAX_REPUTATION_BPS);
     }
 }
