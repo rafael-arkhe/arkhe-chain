@@ -10,10 +10,10 @@ pub mod acal;
 pub mod invariant_gate;
 
 pub use acal::{
-    AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc, AcalCompetingSignalIpc,
-    AcalLesionMode, AcalProcessObservationIpc, AcalProvenance, AcalSchemaError, AcalSelfReportIpc,
-    AcalTauLabel, AcalTelemetryIpc, ContextPolicy, ACAL_IPC_SCHEMA_VERSION,
-    ACAL_TAU_STATUS_HARDWARE_ATTESTED, ACAL_TAU_STATUS_IN_MEMORY,
+    AcalAttestationRef, AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc,
+    AcalCompetingSignalIpc, AcalLesionMode, AcalProcessObservationIpc, AcalProvenance,
+    AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc, ContextPolicy,
+    ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED, ACAL_TAU_STATUS_IN_MEMORY,
     ACAL_TAU_STATUS_RUNTIME_UNATTESTED, ACAL_TELEMETRY_FIPS204_CONTEXT,
     ACAL_TELEMETRY_FIPS204_CONTEXT_STR,
 };

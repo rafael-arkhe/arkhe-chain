@@ -85,7 +85,7 @@
     {
       "name": "hardware_attested_confirmado_ok",
       "provenance": "hardware_attested",
-      "attestation_digest": "sha256:0123456789abcdef",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "tau_status": "CONFIRMADO",
       "expected_valid": true,
       "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
@@ -93,7 +93,7 @@
     {
       "name": "hardware_attested_derivado_ok",
       "provenance": "hardware_attested",
-      "attestation_digest": "sha256:0123456789abcdef",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "tau_status": "DERIVADO",
       "expected_valid": true,
       "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
@@ -101,7 +101,7 @@
     {
       "name": "hardware_attested_hipotese_ok",
       "provenance": "hardware_attested",
-      "attestation_digest": "sha256:0123456789abcdef",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "tau_status": "HIPÓTESE",
       "expected_valid": true,
       "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
@@ -109,7 +109,7 @@
     {
       "name": "hardware_attested_reportado_ok",
       "provenance": "hardware_attested",
-      "attestation_digest": "sha256:0123456789abcdef",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "tau_status": "REPORTADO",
       "expected_valid": true,
       "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
@@ -117,7 +117,7 @@
     {
       "name": "hardware_attested_nao_encontrado_ok",
       "provenance": "hardware_attested",
-      "attestation_digest": "sha256:0123456789abcdef",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "tau_status": "NÃO ENCONTRADO",
       "expected_valid": true,
       "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"

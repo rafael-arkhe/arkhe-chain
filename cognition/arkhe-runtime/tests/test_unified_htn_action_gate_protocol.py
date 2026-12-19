@@ -368,8 +368,8 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
     from arkhe_runtime import action_gate_client as agc_mod
     from arkhe_runtime import embodiment as emb_mod
     from arkhe_runtime.action_gate_client import (
-        _COMPUTE_MESSAGE_HASH_SELECTOR,
-        _EXECUTE_ACTION_SELECTOR,
+        _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR,
+        _EXECUTE_REQUEST_V2_SELECTOR,
         _RECEIPT_ANCHOR_SELECTOR,
         REASON_ANCHOR_ADDRESS_UNBOUND_HEX,
         REASON_APPROVED_HEX,
@@ -407,8 +407,8 @@ def test_agentic_cycle_rejects_unbound_mined_receipt_and_blocks_actuation() -> N
     )
 
     selector_anchor = "0x" + _RECEIPT_ANCHOR_SELECTOR.hex()
-    selector_msg_hash = "0x" + _COMPUTE_MESSAGE_HASH_SELECTOR.hex()
-    selector_exec = "0x" + _EXECUTE_ACTION_SELECTOR.hex()
+    selector_msg_hash = "0x" + _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR.hex()
+    selector_exec = "0x" + _EXECUTE_REQUEST_V2_SELECTOR.hex()
 
     def _abi_address_word(addr: str) -> str:
         clean = addr[2:] if addr.startswith("0x") else addr

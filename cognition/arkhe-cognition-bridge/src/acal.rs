@@ -11,6 +11,87 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Referência estruturada e validada de atestação criptográfica de hardware
+/// contendo um digest de 32 bytes (64 caracteres hexadecimais) garantidamente não-zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AcalAttestationRef {
+    pub digest: [u8; 32],
+}
+
+impl AcalAttestationRef {
+    /// Constrói uma referência de atestação a partir de 32 bytes brutos, rejeitando digest zerado.
+    pub fn from_digest(digest: [u8; 32]) -> Result<Self, AcalSchemaError> {
+        if digest == [0u8; 32] {
+            return Err(AcalSchemaError::MalformedField(
+                "attestation_digest não pode ser composto apenas por zeros".into(),
+            ));
+        }
+        Ok(Self { digest })
+    }
+
+    /// Faz o parse estrito de um digest hexadecimal de 32 bytes (64 caracteres hex),
+    /// aceitando opcionalmente os prefixos canônicos `0x`, `sha256:` ou `blake3:`.
+    /// Falha fechado para entradas vazias, não-hex, tamanho inválido ou totalmente zeradas.
+    pub fn parse_hex(raw: &str) -> Result<Self, AcalSchemaError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AcalSchemaError::MalformedField(
+                "attestation_digest não pode estar vazio".into(),
+            ));
+        }
+        let hex_part = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("blake3:"))
+            .or_else(|| trimmed.strip_prefix("0x"))
+            .unwrap_or(trimmed);
+        if hex_part.len() != 64 {
+            return Err(AcalSchemaError::MalformedField(format!(
+                "attestation_digest deve conter exatamente 64 caracteres hexadecimais (32 bytes), recebido {}",
+                hex_part.len()
+            )));
+        }
+        let mut digest = [0u8; 32];
+        let bytes = hex_part.as_bytes();
+        for i in 0..32 {
+            let hi = decode_hex_nibble(bytes[i * 2]).ok_or_else(|| {
+                AcalSchemaError::MalformedField(
+                    "attestation_digest contém caractere não hexadecimal".into(),
+                )
+            })?;
+            let lo = decode_hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
+                AcalSchemaError::MalformedField(
+                    "attestation_digest contém caractere não hexadecimal".into(),
+                )
+            })?;
+            digest[i] = (hi << 4) | lo;
+        }
+        Self::from_digest(digest)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in &self.digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Status epistemológico `τ` canônico para simulação determinística em memória.
 pub const ACAL_TAU_STATUS_IN_MEMORY: &str = "DerivadoSimulacaoEmMemoria";
 
@@ -68,6 +149,17 @@ impl AcalProvenance {
         }
     }
 
+    /// Extrai e valida a referência estruturada [`AcalAttestationRef`] quando a
+    /// proveniência é `HardwareAttested`.
+    pub fn attestation_ref(&self) -> Result<Option<AcalAttestationRef>, AcalSchemaError> {
+        match self {
+            Self::InMemorySimulation | Self::RuntimeHttpObserved => Ok(None),
+            Self::HardwareAttested { attestation_digest } => {
+                AcalAttestationRef::parse_hex(attestation_digest).map(Some)
+            }
+        }
+    }
+
     /// Converte a proveniência para os campos canônicos `(provenance_tag, has_attestation_digest)`
     /// da fronteira Lean 4 / WASM (`AcalEpistemic.validateAcalTauC`).
     /// Variantes fora da tabela canônica Lean 4 (`RuntimeHttpObserved`) retornam `(u8::MAX, 0)`
@@ -76,9 +168,10 @@ impl AcalProvenance {
         match self {
             Self::InMemorySimulation => (0, 0),
             Self::RuntimeHttpObserved => (u8::MAX, 0),
-            Self::HardwareAttested { attestation_digest } => {
-                (1, u8::from(!attestation_digest.trim().is_empty()))
-            }
+            Self::HardwareAttested { attestation_digest } => (
+                1,
+                u8::from(AcalAttestationRef::parse_hex(attestation_digest).is_ok()),
+            ),
         }
     }
 
@@ -114,15 +207,15 @@ impl AcalProvenance {
                 }),
             },
             Self::HardwareAttested { attestation_digest } => {
-                if attestation_digest.trim().is_empty() {
-                    return Err(AcalSchemaError::InvalidProvenanceTau {
+                AcalAttestationRef::parse_hex(attestation_digest)
+                    .map(|_| ())
+                    .map_err(|err| AcalSchemaError::InvalidProvenanceTau {
                         provenance: self.as_str().to_string(),
                         tau_status: tau_status.as_str().to_string(),
-                        reason: "proveniência hardware_attested exige attestation_digest não vazio"
-                            .into(),
-                    });
-                }
-                Ok(())
+                        reason: format!(
+                    "proveniência hardware_attested exige digest hex de 32 bytes não-zero: {err}"
+                ),
+                    })
             }
         }
     }
@@ -836,6 +929,28 @@ mod tests {
             empty_digest_confirmado.validate(),
             Err(AcalSchemaError::InvalidProvenanceTau { .. })
         ));
+
+        for invalid_digest in [
+            "sha256:abcdef0123456789",
+            "nao-e-hexadecimal-64-chars-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let invalid = sample_telemetry(
+                ACAL_IPC_SCHEMA_VERSION,
+                AcalProvenance::HardwareAttested {
+                    attestation_digest: invalid_digest.into(),
+                },
+                AcalTauLabel::Confirmado,
+            );
+            assert!(
+                matches!(
+                    invalid.validate(),
+                    Err(AcalSchemaError::InvalidProvenanceTau { .. })
+                ),
+                "digest inválido '{invalid_digest}' deve falhar fechado"
+            );
+        }
     }
 
     #[test]
@@ -853,10 +968,12 @@ mod tests {
         let decoded: AcalTelemetryIpc = serde_json::from_str(&json).expect("desserialização JSON");
         assert_eq!(decoded, in_mem);
 
+        let valid_digest =
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         let mut hw = sample_telemetry(
             ACAL_IPC_SCHEMA_VERSION,
             AcalProvenance::HardwareAttested {
-                attestation_digest: "sha256:abcdef0123456789".into(),
+                attestation_digest: valid_digest.into(),
             },
             AcalTauLabel::Confirmado,
         );
@@ -866,11 +983,22 @@ mod tests {
             Err(AcalSchemaError::InvalidAttestationSignature(_))
         ));
 
+        let att_ref = hw
+            .provenance
+            .attestation_ref()
+            .expect("referência estruturada deve ser válida")
+            .expect("hardware_attested deve produzir AcalAttestationRef");
+        assert_eq!(
+            att_ref.to_hex(),
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        );
+
         let (pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
         hw.sign_mldsa65("hw-tee-signer-1", 1, &sk)
             .expect("assinatura ML-DSA-65 deve suceder");
-        hw.validate()
-            .expect("hardware_attested assinado com ML-DSA-65 + CONFIRMADO deve ser válido");
+        hw.validate().expect(
+            "hardware_attested com digest hex de 32 bytes não-zero assinado com ML-DSA-65 + CONFIRMADO deve ser válido",
+        );
         hw.verify_mldsa65(&pk.to_bytes(), ContextPolicy::Strict)
             .expect("verificação ML-DSA-65 sob ContextPolicy::Strict deve suceder");
 
@@ -884,7 +1012,7 @@ mod tests {
 
         let hw_json = serde_json::to_string(&hw).expect("serialização JSON hw");
         assert!(hw_json.contains("\"provenance\":\"hardware_attested\""));
-        assert!(hw_json.contains("\"attestation_digest\":\"sha256:abcdef0123456789\""));
+        assert!(hw_json.contains(&format!("\"attestation_digest\":\"{valid_digest}\"")));
         assert!(hw_json.contains("\"fips204_context\":\"arkhe.acal.telemetry.v1\""));
         let hw_decoded: AcalTelemetryIpc =
             serde_json::from_str(&hw_json).expect("desserialização JSON hw");
@@ -1424,6 +1552,10 @@ mod tests {
             },
             AcalProvenance::HardwareAttested {
                 attestation_digest: "sha256:abcdef0123456789".into(),
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             },
         ];
         let all_lesions = [

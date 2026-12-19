@@ -1034,7 +1034,8 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     let unsigned_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
-            attestation_digest: "sha256:9f86d081884c7d659a2feaa0c55ad015".into(),
+            attestation_digest:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         },
         AcalTauLabel::Confirmado,
     );
@@ -1049,7 +1050,8 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     let mut attested_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
-            attestation_digest: "sha256:9f86d081884c7d659a2feaa0c55ad015".into(),
+            attestation_digest:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         },
         AcalTauLabel::Confirmado,
     );
