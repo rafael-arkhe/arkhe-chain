@@ -195,6 +195,17 @@
                 "description": "Emissor `ActionGate` em hex (chave pública secp256k1 de 33 ou 65 bytes, `0x` opcional).",
                 "type": "string"
               },
+              "functional_evidence": {
+                "default": null,
+                "anyOf": [
+                  {
+                    "$ref": "#/definitions/FunctionalEvidenceRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "model_id": {
                 "default": null,
                 "type": [
@@ -435,6 +446,30 @@
       "Binary": {
         "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
         "type": "string"
+      },
+      "FunctionalEvidenceRef": {
+        "description": "Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ` (alinhada ao envelope `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).",
+        "type": "object",
+        "required": [
+          "evidence_digest",
+          "provenance",
+          "tau_label"
+        ],
+        "properties": {
+          "evidence_digest": {
+            "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+            "type": "string"
+          },
+          "provenance": {
+            "description": "Proveniência estrutural da evidência (`\"hardware_attested\"` ou `\"in_memory_simulation\"`).",
+            "type": "string"
+          },
+          "tau_label": {
+            "description": "Rótulo epistêmico explícito `τ` (`\"CONFIRMADO\"`, `\"REPORTADO\"`, `\"DERIVADO\"`, `\"HIPÓTESE\"` ou `\"NÃO ENCONTRADO\"`).",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "RateLimitConfig": {
         "description": "Configuração de limite de taxa por emissor em janelas de época fixas.",
@@ -873,6 +908,18 @@
               "description": "Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.",
               "type": "string"
             },
+            "functional_evidence": {
+              "description": "Evidência funcional ACAL estruturada e rótulo epistêmico `τ` ancorados ao recibo.",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FunctionalEvidenceRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "mmr_root": {
               "description": "Raiz MMR determinística após a inclusão deste recibo.",
               "type": "string"
@@ -922,6 +969,30 @@
         "Binary": {
           "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
           "type": "string"
+        },
+        "FunctionalEvidenceRef": {
+          "description": "Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ` (alinhada ao envelope `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).",
+          "type": "object",
+          "required": [
+            "evidence_digest",
+            "provenance",
+            "tau_label"
+          ],
+          "properties": {
+            "evidence_digest": {
+              "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+              "type": "string"
+            },
+            "provenance": {
+              "description": "Proveniência estrutural da evidência (`\"hardware_attested\"` ou `\"in_memory_simulation\"`).",
+              "type": "string"
+            },
+            "tau_label": {
+              "description": "Rótulo epistêmico explícito `τ` (`\"CONFIRMADO\"`, `\"REPORTADO\"`, `\"DERIVADO\"`, `\"HIPÓTESE\"` ou `\"NÃO ENCONTRADO\"`).",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       }
     },
@@ -983,6 +1054,18 @@
               "description": "Emissor `ActionGate` normalizado (hex da chave pública secp256k1) cuja assinatura foi verificada.",
               "type": "string"
             },
+            "functional_evidence": {
+              "description": "Evidência funcional ACAL estruturada e rótulo epistêmico `τ` ancorados ao recibo.",
+              "default": null,
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FunctionalEvidenceRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "mmr_root": {
               "description": "Raiz MMR determinística após a inclusão deste recibo.",
               "type": "string"
@@ -1032,6 +1115,30 @@
         "Binary": {
           "description": "Binary is a wrapper around Vec<u8> to add base64 de/serialization with serde. It also adds some helper methods to help encode inline.\n\nThis is only needed as serde-json-{core,wasm} has a horrible encoding for Vec<u8>. See also <https://github.com/CosmWasm/cosmwasm/blob/main/docs/MESSAGE_TYPES.md>.",
           "type": "string"
+        },
+        "FunctionalEvidenceRef": {
+          "description": "Referência estruturada de evidência funcional ACAL e disciplina epistêmica `τ` (alinhada ao envelope `acal-ipc/v2` em `cognition/arkhe-cognition-bridge/src/acal.rs`).",
+          "type": "object",
+          "required": [
+            "evidence_digest",
+            "provenance",
+            "tau_label"
+          ],
+          "properties": {
+            "evidence_digest": {
+              "description": "Digest criptográfico de 32 bytes (hex, prefixo `0x` opcional) da evidência funcional reproduzível.",
+              "type": "string"
+            },
+            "provenance": {
+              "description": "Proveniência estrutural da evidência (`\"hardware_attested\"` ou `\"in_memory_simulation\"`).",
+              "type": "string"
+            },
+            "tau_label": {
+              "description": "Rótulo epistêmico explícito `τ` (`\"CONFIRMADO\"`, `\"REPORTADO\"`, `\"DERIVADO\"`, `\"HIPÓTESE\"` ou `\"NÃO ENCONTRADO\"`).",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       }
     },

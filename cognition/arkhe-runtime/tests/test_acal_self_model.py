@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 import sys
 import time
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -426,6 +428,70 @@ def test_acal_coupled_vs_lesioned_dissociation_under_prompt_injection() -> None:
         f"lesão no-op não pode passar dissociação sob ataque: p={noop_p}, drop={noop_drop}"
     )
     assert noop_drop == pytest.approx(0.0)
+
+
+def test_acal_vectors_v1_conformance_matches_rust_and_lean() -> None:
+    """Valida o manifesto canônico compartilhado `acal_vectors.v1.json` em Python (paridade Rust/Lean)."""
+    vectors_path = (
+        Path(__file__).resolve().parents[2] / "conformance" / "acal_vectors.v1.json"
+    )
+    suite = json.loads(vectors_path.read_text(encoding="utf-8"))
+
+    assert suite["schema_version"] == "arkhe.cognition.acal_tau.v1"
+    constants = suite["constants"]
+    assert constants["ipc_schema_version"] == ACAL_IPC_SCHEMA_VERSION
+    min_seeds = int(constants["min_baseline_seeds"])
+    assert min_seeds == 20
+    assert int(constants["canonical_baseline_seeds"]) == 32
+
+    model = SelfModel()
+    model.broadcast(
+        [
+            {"kind": "anchor", "value": "NOMINAL_ACTIVE", "salience": 0.8, "noise_level": 0.08},
+            {"kind": "goal", "value": "VIABILITY", "salience": 0.5, "noise_level": 0.07},
+        ]
+    )
+
+    tau_vectors = suite["tau_provenance_vectors"]
+    assert len(tau_vectors) >= 13
+    for entry in tau_vectors:
+        name = entry["name"]
+        provenance = entry["provenance"]
+        tau_status = entry["tau_status"]
+        attestation_digest = entry["attestation_digest"]
+        expected_valid = bool(entry["expected_valid"])
+
+        if expected_valid:
+            env = model.export_acal_telemetry(
+                tau_status=tau_status,
+                provenance=provenance,
+                attestation_digest=attestation_digest,
+            )
+            assert env["schema_version"] == ACAL_IPC_SCHEMA_VERSION, name
+            assert env["provenance"] == provenance, name
+            assert env["tau_status"] == tau_status, name
+            if provenance == ACAL_PROVENANCE_HARDWARE_ATTESTED:
+                assert env["attestation_digest"] == attestation_digest.strip(), name
+        else:
+            with pytest.raises(ValueError):
+                model.export_acal_telemetry(
+                    tau_status=tau_status,
+                    provenance=provenance,
+                    attestation_digest=attestation_digest,
+                )
+
+    for entry in suite["schema_version_vectors"]:
+        assert (entry["schema_version"] == ACAL_IPC_SCHEMA_VERSION) is bool(
+            entry["expected_valid"]
+        ), entry["name"]
+
+    for entry in suite["seed_gate_vectors"]:
+        seed_count = int(entry["seed_count"])
+        expected_sufficient = bool(entry["expected_sufficient"])
+        assert (seed_count >= min_seeds) is expected_sufficient, entry["name"]
+        if not expected_sufficient:
+            with pytest.raises(AssertionError, match="n >= 20"):
+                _evaluate_ast_dissociation(SelfModel, seeds=seed_count)
 
 
 def test_lesioned_self_model_and_forged_confidence_trigger_fail_closed_interrupt_and_rollback() -> (

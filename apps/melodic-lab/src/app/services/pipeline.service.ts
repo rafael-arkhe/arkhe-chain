@@ -34,6 +34,8 @@ export interface PresetCatalogEntry {
   name: string;
 }
 
+export type PipelineDecisionStatus = 'above_threshold' | 'below_threshold' | 'uncalibrated';
+
 @Injectable({
   providedIn: 'root',
 })
@@ -49,6 +51,7 @@ export class PipelineService {
   readonly presets = signal<CasePreset[]>(this.getInitialPresets());
   readonly presetsLoading = signal<boolean>(false);
   readonly allPresetsLoaded = signal<boolean>(false);
+  readonly presetsHydrated = this.allPresetsLoaded.asReadonly();
   readonly presetsLoadError = signal<string | null>(null);
   readonly activePresetId = signal<string>('benjor-stewart');
   readonly tolerance = signal<number>(1);
@@ -131,7 +134,7 @@ export class PipelineService {
     return this.calibrateThreshold(filteredPairs, fractionVal, alphaVal, seedVal);
   });
 
-  readonly decisionStatus = computed<'above_threshold' | 'below_threshold' | 'uncalibrated'>(() => {
+  readonly decisionStatus = computed<PipelineDecisionStatus>(() => {
     const cal = this.calibrationResult();
     const sim = this.similarityResult();
     if (!cal.calibration_valid) return 'uncalibrated';
