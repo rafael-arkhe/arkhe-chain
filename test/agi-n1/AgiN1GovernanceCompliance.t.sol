@@ -4,7 +4,9 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "@agievm/AegisPolicyRegistry.sol";
 import {AgiN1GateFacade} from "@agievm/AgiN1GateFacade.sol";
+import {BitLlmReceiptValidator} from "@agievm/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "@agievm/ECDSAVerifier.sol";
+import {IBitLlmReceiptValidator} from "@agievm/IBitLlmReceiptValidator.sol";
 import {IWormGraphN1Anchor} from "@agievm/IWormGraphN1Anchor.sol";
 import {ModelRegistry} from "@agievm/ModelRegistry.sol";
 import {ReasonCodes} from "@agievm/ReasonCodes.sol";
@@ -47,6 +49,7 @@ contract AgiN1GovernanceComplianceTest is Test {
     ModelRegistry private modelRegistry;
     SafetyPlane private safetyPlane;
     AgiN1GateFacade private gate;
+    SeamS7Stub private seamS7;
     WormGraphReceiptAnchor private baseAnchor;
     WormGraphN1Anchor private n1Anchor;
 
@@ -95,8 +98,9 @@ contract AgiN1GovernanceComplianceTest is Test {
         safetyPlane.setAuthorizedAttendant(attendant, true);
 
         gate = new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
+        seamS7 = new SeamS7Stub();
+        gate.setSeamS7(seamS7);
         safetyPlane.setAuthorizedGate(address(gate));
-        gate.setSeamS7(new SeamS7Stub());
         gate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
 
         baseAnchor = new WormGraphReceiptAnchor(address(0));
@@ -541,7 +545,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade atomicGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(atomicGate));
-        atomicGate.setSeamS7(new SeamS7Stub());
+        atomicGate.setSeamS7(seamS7);
         atomicGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor unlinkedN1Anchor =
             new WormGraphN1Anchor(unlinkedBaseAnchor, verifier, safetyPlane, atomicGate);
@@ -663,7 +667,7 @@ contract AgiN1GovernanceComplianceTest is Test {
         AgiN1GateFacade secondGate =
             new AgiN1GateFacade(verifier, modelRegistry, safetyPlane, POLICY_ID, POLICY_VERSION, 5000, 8000, 1);
         safetyPlane.setAuthorizedGate(address(secondGate));
-        secondGate.setSeamS7(new SeamS7Stub());
+        secondGate.setSeamS7(seamS7);
         secondGate.setAuthorizedSigner(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer), true);
         WormGraphN1Anchor secondN1Anchor = new WormGraphN1Anchor(secondBaseAnchor, verifier, safetyPlane, secondGate);
         secondBaseAnchor.setActionGate(address(secondN1Anchor));
@@ -756,5 +760,119 @@ contract AgiN1GovernanceComplianceTest is Test {
             d2.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 35_000, sig2
         );
         assertFalse(n1Anchor.hasHumanDecision(d2.receipt.receiptHash));
+    }
+
+    function _buildBitLlmReceipt(
+        BitLlmReceiptValidator bitLlmValidator,
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 weightsClaim,
+        bytes memory responseBytes,
+        uint64 promptTokens,
+        uint64 completionTokens
+    ) internal pure returns (IBitLlmReceiptValidator.BitLlmInferenceReceipt memory receipt) {
+        uint256 clientPk = 0xC11E17;
+        uint256 serverPk = 0x5E20E2;
+        address clientSigner = vm.addr(clientPk);
+        address serverSigner = vm.addr(serverPk);
+        bytes32 responseSha = sha256(responseBytes);
+        uint64 accountedTokens = uint64((uint256(promptTokens) / 4) + uint256(completionTokens));
+        bytes32 digest = bitLlmValidator.computeReceiptDigest(
+            proposalHash,
+            modelId,
+            weightsClaim,
+            responseSha,
+            promptTokens,
+            completionTokens,
+            accountedTokens,
+            clientSigner,
+            serverSigner
+        );
+        (uint8 cv, bytes32 cr, bytes32 cs) = vm.sign(clientPk, digest);
+        (uint8 sv, bytes32 sr, bytes32 ss) = vm.sign(serverPk, digest);
+
+        receipt = IBitLlmReceiptValidator.BitLlmInferenceReceipt({
+            weights: weightsClaim,
+            responseBytes: responseBytes,
+            responseSha256: responseSha,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            accountedTokens: accountedTokens,
+            clientSigner: clientSigner,
+            serverSigner: serverSigner,
+            clientSig: abi.encodePacked(cr, cs, cv),
+            serverSig: abi.encodePacked(sr, ss, sv)
+        });
+    }
+
+    /// 13. BitLLM Fase 0 E2E: recibo válido passa por G4 e ancora no WormGraphN1Anchor + HumanDecision;
+    ///     recibo inválido ou `weights` divergente do ModelRegistry rejeita fail-closed sem ancorar.
+    function test_bitllm_phase0_g4_receipt_anchors_in_wormgraph_n1_and_blocks_invalid_or_weights_mismatch() public {
+        BitLlmReceiptValidator bitLlmValidator = new BitLlmReceiptValidator();
+        bytes32 canonicalWeights = sha256("bitllm-agi-n1-v1.1.0-weights");
+        modelRegistry.bindModelWeightsHash(modelV1Id, canonicalWeights);
+        gate.setBitLlmReceiptValidator(bitLlmValidator);
+
+        AgiN1GateFacade.ComplianceContext memory ctx = _validCompliance();
+
+        // A. Recibo BitLLM válido passa por G1..G4 e ancora atomicamente no WormGraphN1Anchor.
+        AgiN1GateFacade.Proposal memory pValid = _baseProposal(keccak256("bitllm-n1-prop-valid"));
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory validReceipt = _buildBitLlmReceipt(
+            bitLlmValidator, pValid.proposalHash, modelV1Id, canonicalWeights, bytes("inferencia bitllm n1 ok"), 64, 18
+        );
+        (AgiN1GateFacade.FacadeDecision memory dValid, uint64 seq, bytes32 parentHash, bytes32 mmrRoot) = gate.evaluateWithBitLlmReceipt(
+            pValid, ctx, _signProposal(pValid, ctx), validReceipt, true, keccak256("bitllm-chat-seed-1")
+        );
+        assertTrue(dValid.approved);
+        assertEq(dValid.reasonCode, ReasonCodes.APPROVED);
+        assertEq(seq, 1);
+        assertEq(parentHash, bytes32(0));
+        assertTrue(mmrRoot != bytes32(0));
+        assertTrue(n1Anchor.getAnchoredProposal(dValid.receipt.receiptHash).anchored);
+        assertEq(baseAnchor.sequence(), 1);
+
+        // Decisão humana subsequente ancora normalmente sobre o episódio BitLLM aprovado.
+        bytes memory humanSig =
+            _signHumanDecision(dValid.receipt.receiptHash, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 4_200);
+        HumanDecisionRecord memory humanRec = n1Anchor.recordHumanDecision(
+            dValid.receipt.receiptHash, attendant, HUMAN_DECISION_APPROVED, FINAL_ACTION_HASH, 4_200, humanSig
+        );
+        assertEq(humanRec.sequence, 2);
+        assertEq(baseAnchor.sequence(), 2);
+
+        // B. Recibo BitLLM com SHA-256 adulterado rejeita com REJECTED_INVALID_INFERENCE_RECEIPT e não ancora.
+        AgiN1GateFacade.Proposal memory pTampered = _baseProposal(keccak256("bitllm-n1-prop-tampered"));
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory tamperedReceipt = _buildBitLlmReceipt(
+            bitLlmValidator, pTampered.proposalHash, modelV1Id, canonicalWeights, bytes("inferencia original"), 64, 18
+        );
+        tamperedReceipt.responseBytes = bytes("inferencia adulterada");
+        (AgiN1GateFacade.FacadeDecision memory dTampered, uint64 seqTampered,,) = gate.evaluateWithBitLlmReceipt(
+            pTampered, ctx, _signProposal(pTampered, ctx), tamperedReceipt, true, keccak256("bitllm-chat-seed-2")
+        );
+        assertFalse(dTampered.approved);
+        assertEq(dTampered.reasonCode, ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT);
+        assertEq(seqTampered, 0);
+        assertEq(baseAnchor.sequence(), 2);
+        assertFalse(n1Anchor.getAnchoredProposal(dTampered.receipt.receiptHash).anchored);
+
+        // C. Recibo BitLLM com `weights` (*claim, not a proof*) divergente rejeita com REJECTED_MODEL_WEIGHTS_MISMATCH.
+        AgiN1GateFacade.Proposal memory pMismatch = _baseProposal(keccak256("bitllm-n1-prop-weights-mismatch"));
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt memory mismatchReceipt = _buildBitLlmReceipt(
+            bitLlmValidator,
+            pMismatch.proposalHash,
+            modelV1Id,
+            sha256("bitllm-peer-claimed-wrong-weights"),
+            bytes("inferencia pesos divergentes"),
+            64,
+            18
+        );
+        (AgiN1GateFacade.FacadeDecision memory dMismatch, uint64 seqMismatch,,) = gate.evaluateWithBitLlmReceipt(
+            pMismatch, ctx, _signProposal(pMismatch, ctx), mismatchReceipt, true, keccak256("bitllm-chat-seed-3")
+        );
+        assertFalse(dMismatch.approved);
+        assertEq(dMismatch.reasonCode, ReasonCodes.REJECTED_MODEL_WEIGHTS_MISMATCH);
+        assertEq(seqMismatch, 0);
+        assertEq(baseAnchor.sequence(), 2);
+        assertFalse(n1Anchor.getAnchoredProposal(dMismatch.receipt.receiptHash).anchored);
     }
 }

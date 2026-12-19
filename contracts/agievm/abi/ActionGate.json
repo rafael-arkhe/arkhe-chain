@@ -214,6 +214,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "bitLlmReceiptValidator",
+      "outputs": [
+        {
+          "internalType": "contract IBitLlmReceiptValidator",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "uint256",
@@ -567,6 +580,144 @@
         }
       ],
       "name": "executeAction",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bool",
+              "name": "approved",
+              "type": "bool"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "reasonCode",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "receiptHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "chatSeed",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "replyHash",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "reply",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct ActionGate.GateResult",
+          "name": "result",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint256",
+          "name": "nonce",
+          "type": "uint256"
+        },
+        {
+          "internalType": "bytes",
+          "name": "prompt",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "signature",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes",
+          "name": "pubkey",
+          "type": "bytes"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signatureScheme",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "weights",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "bytes",
+              "name": "responseBytes",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "responseSha256",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint64",
+              "name": "promptTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "completionTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "uint64",
+              "name": "accountedTokens",
+              "type": "uint64"
+            },
+            {
+              "internalType": "address",
+              "name": "clientSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "address",
+              "name": "serverSigner",
+              "type": "address"
+            },
+            {
+              "internalType": "bytes",
+              "name": "clientSig",
+              "type": "bytes"
+            },
+            {
+              "internalType": "bytes",
+              "name": "serverSig",
+              "type": "bytes"
+            }
+          ],
+          "internalType": "struct IBitLlmReceiptValidator.BitLlmInferenceReceipt",
+          "name": "bitLlmReceipt",
+          "type": "tuple"
+        }
+      ],
+      "name": "executeActionWithBitLlmReceipt",
       "outputs": [
         {
           "components": [
@@ -1607,6 +1758,19 @@
     {
       "inputs": [
         {
+          "internalType": "contract IBitLlmReceiptValidator",
+          "name": "validator_",
+          "type": "address"
+        }
+      ],
+      "name": "setBitLlmReceiptValidator",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bytes32",
           "name": "scope",
           "type": "bytes32"
@@ -2131,6 +2295,68 @@
         }
       ],
       "name": "AgentTrustAttested",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "receiptHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "bitLlmReceiptDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "weightsClaim",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "accountedTokens",
+          "type": "uint64"
+        }
+      ],
+      "name": "BitLlmReceiptAnchored",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "previousValidator",
+          "type": "address"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "newValidator",
+          "type": "address"
+        }
+      ],
+      "name": "BitLlmReceiptValidatorUpdated",
       "type": "event"
     },
     {
@@ -2691,7 +2917,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "559e223d711b7d5c48d49e34a444d0dac0d8081f1c93b4a5c462dd364fac853a",
+  "abi_sha256": "9f60e973a6497490943d0d6a4d9682eb16462528c509bc4af068d388333721ba",
   "contract": "ActionGate",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
