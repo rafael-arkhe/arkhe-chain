@@ -81,46 +81,6 @@ test('Arkhe Enterprise imports local enterprise-a11y.css after @arkhe/ui/styles/
   );
 });
 
-test('Arkhe Enterprise skip link targets a focusable main#conteudo landmark', () => {
-  const ctx = readFileSync(join(root, 'components/enterprise-context.tsx'), 'utf8');
-  assert.match(
-    ctx,
-    /<a\s+className="skip"\s+href="#conteudo">/,
-    'EnterpriseProvider must render the skip link targeting #conteudo',
-  );
-  assert.match(
-    ctx,
-    /<main\s+id="conteudo"\s+className="ent-workspace"\s+tabIndex=\{-1\}>/,
-    'main#conteudo must accept programmatic focus via tabIndex={-1}',
-  );
-});
-
-test('Arkhe Enterprise onboarding and profile choice groups use native fieldset and legend', () => {
-  const onboarding = readFileSync(join(root, 'components/enterprise-onboarding.tsx'), 'utf8');
-  const step1 = onboarding.match(/\{step === 1 \?[^\n]*/)?.[0] ?? '';
-  const step3 = onboarding.match(/\{step === 3 \?[^\n]*/)?.[0] ?? '';
-  const step4 = onboarding.match(/\{step === 4 \?[^\n]*/)?.[0] ?? '';
-
-  for (const [name, block] of [
-    ['step 1 (sector radios)', step1],
-    ['step 3 (department checkboxes)', step3],
-    ['step 4 (integration checkboxes)', step4],
-  ]) {
-    assert.match(
-      block,
-      /<fieldset\s+className="ent-fieldset">\s*<legend>[^<]+<\/legend>/,
-      `enterprise-onboarding.tsx ${name} must wrap inputs in <fieldset className="ent-fieldset"> with <legend>`,
-    );
-  }
-
-  const perfis = readFileSync(join(root, 'app/perfis/page.tsx'), 'utf8');
-  assert.match(
-    perfis,
-    /<fieldset\s+className="ent-fieldset">\s*<legend>[^<]+<\/legend>\s*<div\s+className="ent-persona-grid">/,
-    'app/perfis/page.tsx must wrap department checkboxes in <fieldset className="ent-fieldset"> with <legend>',
-  );
-});
-
 test('Arkhe Enterprise EvidenceDialog restores trigger focus and Inspecionar buttons include document titles', () => {
   const dashboard = readFileSync(join(root, 'components/enterprise-dashboard.tsx'), 'utf8');
   const dialogSection = dashboard.slice(

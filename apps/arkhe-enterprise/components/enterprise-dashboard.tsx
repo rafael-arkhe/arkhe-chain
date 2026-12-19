@@ -168,6 +168,7 @@ export function EnterpriseDashboard() {
   const { data, persona } = useEnterprise();
   const vocab = useVocabulary();
   const urls = resolveSurfaceUrls();
+  const coreUrl = urls.core || 'http://127.0.0.1:3003';
   const dashboard = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => api<Dashboard>('dashboard'),
@@ -305,7 +306,7 @@ export function EnterpriseDashboard() {
         ))}
       </div>
 
-      {value ? <PersonaFocus dashboard={value} user={user.data} coreUrl={urls.core} /> : null}
+      {value ? <PersonaFocus dashboard={value} user={user.data} coreUrl={coreUrl} /> : null}
 
       <section className="ent-columns">
         <div className="ent-panel">
@@ -450,7 +451,7 @@ export function EnterpriseDashboard() {
       </section>
 
       {selected ? (
-        <EvidenceDialog document={selected} coreUrl={urls.core} close={() => setSelected(null)} />
+        <EvidenceDialog document={selected} coreUrl={coreUrl} close={() => setSelected(null)} />
       ) : null}
     </>
   );

@@ -44,7 +44,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   if (userQuery.isPending) {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="status">
+        <div className="gov-loading" role="status" aria-live="polite" aria-atomic="true">
           <ShieldCheck size={28} />
           <p>Verificando sessão Arkhe GovTech…</p>
         </div>
@@ -55,7 +55,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
   if (!userQuery.data) {
     return (
       <div className="gov-shell">
-        <div className="gov-loading" role="alert">
+        <div className="gov-loading" role="alert" aria-live="assertive" aria-atomic="true">
           <h1>Arkhe GovTech</h1>
           <p>Entre com sua conta Arkhe para acessar operações públicas verificáveis.</p>
           <a
@@ -101,7 +101,7 @@ export function GovtechShell({ children }: { children: ReactNode }) {
       />
       <main id="conteudo" className="gov-main" tabIndex={-1}>
         {logoutError ? (
-          <div className="gov-message error" role="alert">
+          <div className="gov-message error" role="alert" aria-live="assertive" aria-atomic="true">
             {logoutError}
           </div>
         ) : null}

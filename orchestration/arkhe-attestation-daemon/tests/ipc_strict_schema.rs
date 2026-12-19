@@ -239,12 +239,14 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
 
     // 3. Variante `attest` com campo extra no envelope `AttestationIpcCommand`.
     let valid_req = build_valid_request(b"strict-schema-req-1", 1_010, 1_015);
+    let policy_version_digest = valid_req.policy.policy_digest;
     let valid_req_value = serde_json::to_value(&valid_req).expect("serializar AttestationRequest");
     let bad_attest_envelope = send_raw_ipc_json(
         &socket_path,
         &json!({
             "command": "attest",
             "request": valid_req_value,
+            "policy_version_digest": policy_version_digest,
             "bypass_verification": true
         }),
     )
@@ -264,7 +266,8 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
         &socket_path,
         &json!({
             "command": "attest",
-            "request": polluted_req
+            "request": polluted_req,
+            "policy_version_digest": policy_version_digest
         }),
     )
     .await;
@@ -289,6 +292,7 @@ async fn rejects_unknown_fields_in_attestation_ipc_command() {
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(valid_req),
+            policy_version_digest,
         },
     )
     .await
