@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_GOVTECH_TAB,
+  GOVTECH_TABS,
+  buildGovTechUrl,
+  parseGovTechTab,
+} from '../lib/govtech-tabs.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -40,4 +46,49 @@ test('Arkhe GovTech ships App Router error, not-found, and loading boundaries wi
   assert.match(notFoundFile, /ArkheNotFoundView/);
   assert.match(notFoundFile, /homeHref="\/"/);
   assert.match(loadingFile, /ArkheLoadingSkeleton/);
+});
+
+test('test_govtech_shell_restores_tab_from_url_and_handles_invalid_param', () => {
+  for (const tab of GOVTECH_TABS) {
+    assert.equal(parseGovTechTab(new URLSearchParams(`tab=${tab}`)), tab);
+    assert.equal(parseGovTechTab({ tab }), tab);
+    assert.equal(parseGovTechTab({ tab: [tab, 'overview'] }), tab);
+    assert.equal(parseGovTechTab(`?tab=${tab}`), tab);
+  }
+
+  assert.equal(parseGovTechTab(undefined), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab(null), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab({}), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab({ tab: '' }), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab({ tab: 'invalida' }), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab(new URLSearchParams('tab=desconhecida')), DEFAULT_GOVTECH_TAB);
+  assert.equal(parseGovTechTab('?tab=invalida&orgao=secti'), DEFAULT_GOVTECH_TAB);
+
+  assert.equal(buildGovTechUrl('overview'), '/');
+  assert.equal(buildGovTechUrl('policies'), '/?tab=policies');
+  assert.equal(
+    buildGovTechUrl('evidence', new URLSearchParams('orgao=secti&tab=cases')),
+    '/?orgao=secti&tab=evidence',
+  );
+  assert.equal(
+    buildGovTechUrl('overview', new URLSearchParams('orgao=secti&tab=cases')),
+    '/?orgao=secti',
+  );
+  assert.equal(
+    buildGovTechUrl('invalida', new URLSearchParams('tab=cases')),
+    '/',
+  );
+
+  const pageSrc = readFileSync(resolve(root, 'app/page.tsx'), 'utf8');
+  const appSrc = readFileSync(resolve(root, 'components/govtech-app.tsx'), 'utf8');
+
+  assert.match(pageSrc, /parseGovTechTab/);
+  assert.match(pageSrc, /searchParams/);
+  assert.match(pageSrc, /initialTab=\{initialTab\}/);
+
+  assert.match(appSrc, /useSearchParams/);
+  assert.match(appSrc, /useRouter/);
+  assert.match(appSrc, /parseGovTechTab/);
+  assert.match(appSrc, /buildGovTechUrl/);
+  assert.doesNotMatch(appSrc, /useState\(\s*['"]overview['"]\s*\)/);
 });
