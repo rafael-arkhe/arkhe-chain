@@ -32,7 +32,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -64,6 +64,9 @@ from arkhe_runtime.viability_observatory import (
     RegimeShiftReport,
     RegimeStatus,
 )
+
+if TYPE_CHECKING:
+    from arkhe_runtime.independent_assurance import BlindReplicationAttestation
 
 OPERATIONAL_GOVERNANCE_VERSION = "arkhe.f5.operational-governance.v1"
 EFFECT_LEDGER_SCHEMA_VERSION = "arkhe.effect-ledger.v1"
@@ -107,6 +110,17 @@ TARGET_TRAINING_LAUNCH_ACTIONS: frozenset[str] = frozenset(
         "launch_target_training",
         "start_pretraining_run",
         "launch_pretraining_target",
+    }
+)
+
+AUTHORITY_PROMOTION_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_l8",
+        "promote_l9",
+        "promote_l8_authority",
+        "promote_l9_authority",
+        "promote_authority_l8",
+        "promote_authority_l9",
     }
 )
 
@@ -653,6 +667,123 @@ class EffectLedgerTransitionRecord:
         return hashlib.sha256(raw).hexdigest()
 
 
+def compute_key_fingerprint(pubkey_hex: str) -> str:
+    """Calcula o fingerprint SHA-256 determinístico de uma chave pública Ed25519 (64 hex)."""
+    if not isinstance(pubkey_hex, str):
+        raise CapabilityViolationError(
+            "Chave pública Ed25519 inválida para cálculo de fingerprint.",
+            reason="missing_independent_non_coi_replication",
+            invariant="F0-I04",
+        )
+    normalized = _require_lower_hex(
+        pubkey_hex.strip().lower(),
+        64,
+        "pubkey_hex",
+        error_cls=CapabilityViolationError,
+        invariant="F0-I04",
+    )
+    return hashlib.sha256(bytes.fromhex(normalized)).hexdigest()
+
+
+@dataclass(frozen=True)
+class IndependentReplicationQuorum:
+    """Quórum fail-closed de replicação independente sem conflito de interesse (COI).
+
+    Exige confirmação de replicação cega (`BlindReplicationAttestation`) por terceiros
+    em ambiente isolado com `min_independent_verifiers >= 1` e separação estrita:
+    `verifier_org_id != trainer_org_id` e
+    `verifier_key_fingerprint != trainer_key_fingerprint`.
+    """
+
+    trainer_org_id: str
+    trainer_key_fingerprint: str
+    attestations: Sequence[BlindReplicationAttestation]
+    min_independent_verifiers: int = 1
+    trainer_environment_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trainer_org_id, str) or not self.trainer_org_id.strip():
+            raise CapabilityViolationError(
+                "F0-I04: trainer_org_id é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            not isinstance(self.trainer_key_fingerprint, str)
+            or not self.trainer_key_fingerprint.strip()
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: trainer_key_fingerprint é obrigatório para verificação anti-COI.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if (
+            isinstance(self.min_independent_verifiers, bool)
+            or not isinstance(self.min_independent_verifiers, int)
+            or self.min_independent_verifiers < 1
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: min_independent_verifiers deve ser inteiro >= 1.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if isinstance(self.attestations, (str, bytes)) or not isinstance(
+            self.attestations, Sequence
+        ):
+            raise CapabilityViolationError(
+                "F0-I04: attestations deve ser uma sequência de BlindReplicationAttestation.",
+                reason="missing_independent_non_coi_replication",
+                invariant="F0-I04",
+            )
+        if self.trainer_environment_digest is not None:
+            _require_lower_hex(
+                self.trainer_environment_digest.strip().lower()
+                if isinstance(self.trainer_environment_digest, str)
+                else self.trainer_environment_digest,
+                64,
+                "trainer_environment_digest",
+                error_cls=CapabilityViolationError,
+                invariant="F0-I04",
+            )
+        object.__setattr__(self, "attestations", tuple(self.attestations))
+
+    def verify(
+        self,
+        *,
+        key_registry: EvaluatorKeyRegistry,
+        now: int,
+        expected_manifest_digest: str | None = None,
+        expected_dependency_root_digest: str | None = None,
+        executor_actor_id: str | None = None,
+    ) -> tuple[str, ...]:
+        """Valida em modo fail-closed o quórum de replicação independente sem COI."""
+        return verify_independent_replication_quorum(
+            self,
+            key_registry=key_registry,
+            now=now,
+            expected_manifest_digest=expected_manifest_digest,
+            expected_dependency_root_digest=expected_dependency_root_digest,
+            executor_actor_id=executor_actor_id,
+        )
+
+
+def verify_independent_replication_quorum(
+    quorum: IndependentReplicationQuorum | None,
+    *,
+    key_registry: EvaluatorKeyRegistry,
+    now: int,
+    expected_manifest_digest: str | None = None,
+    expected_dependency_root_digest: str | None = None,
+    executor_actor_id: str | None = None,
+) -> tuple[str, ...]:
+    """Verifica em modo fail-closed o quórum independente sem COI para promoção L8/L9."""
+    raise CapabilityViolationError(
+        "F0-I04: verificação fail-closed de IndependentReplicationQuorum ainda não integrada.",
+        reason="missing_independent_non_coi_replication",
+        invariant="F0-I04",
+    )
+
+
 @dataclass(frozen=True)
 class OperationalActionRequest:
     """Solicitação imutável de ação operacional submetida ao `ActionGate` F5."""
@@ -675,6 +806,7 @@ class OperationalActionRequest:
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
     isoflop_forecast: ForecastRecord | None = None
+    independent_replication_quorum: IndependentReplicationQuorum | None = None
 
 
 @dataclass(frozen=True)
