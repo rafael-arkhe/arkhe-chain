@@ -88,6 +88,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     });
     assert_eq!(
         res_ok.components["llm_output"], "PASS",
@@ -137,6 +138,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     });
     assert_eq!(verdict_alone.components["signature"], "PASS");
     assert_eq!(verdict_alone.components["signer"], "PASS");
@@ -167,6 +169,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     });
     assert_eq!(res_fail.components["llm_output"], "FAIL");
     assert_eq!(res_fail.overall, "FAIL");
@@ -200,6 +203,7 @@ fn p06_end_to_end_deterministic_invariant_passes_and_flipped_byte_fails() {
         anchor_inclusion: None,
         receipt_envelope: None,
         receipt_envelope_mmr_proof: None,
+        workload_identity: None,
     });
     assert_eq!(wrong_ver.components["llm_output"], "FAIL");
     assert_eq!(wrong_ver.overall, "FAIL");
