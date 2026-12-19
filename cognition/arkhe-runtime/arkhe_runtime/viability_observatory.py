@@ -57,6 +57,7 @@ from arkhe_runtime.experiment_contract import (
     ExperimentContractError,
     ExperimentManifest,
     ForecastRecord,
+    LatencyBudgetSpec,
     MeasurementRecord,
     verify_measurement,
 )
@@ -138,6 +139,7 @@ _DISQUALIFYING_F3_REASONS: frozenset[str] = frozenset(
         "max_steps_exceeded",
         "max_tokens_exceeded",
         "max_wall_time_exceeded",
+        "prereg_latency_budget_exceeded",
         "role_separation_violation",
     }
 )
@@ -287,6 +289,10 @@ class EligibleAvcObservation:
     protocol_tag: str
     f3_baseline_id: str | None = None
     f3_final_stage: CandidateStage | None = None
+    latency_p95_ms: float | None = None
+    latency_p99_ms: float | None = None
+    latency_budget_ms: LatencyBudgetSpec | None = None
+    latency_budget_exceeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -678,6 +684,48 @@ def normalize_avc_proxies(
     )
 
 
+def _require_non_negative_latency_ms(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise IneligibleObservationError(
+            f"Métrica de latência '{field_name}' inválida: {value!r}",
+            reason="invalid_latency_metric",
+            invariant="F0-I03",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise IneligibleObservationError(
+            f"Métrica de latência '{field_name}' deve ser finita e >= 0: {value!r}",
+            reason="invalid_latency_metric",
+            invariant="F0-I03",
+        )
+    return round(fval, 6)
+
+
+def _evaluate_prereg_latency_budget(
+    metrics: Mapping[str, float],
+    budget: LatencyBudgetSpec | None,
+) -> tuple[float | None, float | None, bool]:
+    """Avalia `p95_ms`/`p99_ms` exclusivamente contra `manifest.latency_budget_ms` (fail-closed)."""
+    if budget is None:
+        return None, None, False
+    budget.validate()
+    raw_p95 = metrics.get("p95_ms")
+    raw_p99 = metrics.get("p99_ms")
+    p95_ms = _require_non_negative_latency_ms(raw_p95, "p95_ms") if raw_p95 is not None else None
+    p99_ms = _require_non_negative_latency_ms(raw_p99, "p99_ms") if raw_p99 is not None else None
+    exceeded = (p95_ms is not None and p95_ms > budget.p95_ms) or (
+        p99_ms is not None and p99_ms > budget.p99_ms
+    )
+    if not exceeded and (p95_ms is None or p99_ms is None):
+        raise IneligibleObservationError(
+            "Manifesto F1 trava latency_budget_ms pré-registrado, mas a medição omitiu "
+            "p95_ms e/ou p99_ms (rejeição fail-closed).",
+            reason="missing_prereg_latency_metrics",
+            invariant="F0-I05",
+        )
+    return p95_ms, p99_ms, exceeded
+
+
 def validate_eligible_observation(
     obs: Any,
     *,
@@ -749,6 +797,13 @@ def validate_eligible_observation(
                 "Observação invalidada transitivamente por mudança de dependência F1 "
                 f"({', '.join(changed)}) (F0-I06).",
                 reason="f1_dependency_transitively_invalidated",
+                invariant="F0-I06",
+            )
+        if active_manifest.artifact_digest() != manifest_artifact_digest:
+            raise IneligibleObservationError(
+                "Observação invalidada: manifesto F1 diverge do hash canônico pré-registrado "
+                "ativo (F0-I06).",
+                reason="f1_manifest_prereg_digest_mismatch",
                 invariant="F0-I06",
             )
 
@@ -846,6 +901,11 @@ def validate_eligible_observation(
             invariant="F0-I05",
         )
 
+    latency_p95_ms, latency_p99_ms, latency_budget_exceeded = _evaluate_prereg_latency_budget(
+        verified_measurement.metrics,
+        obs.manifest.latency_budget_ms,
+    )
+
     # 3. Validação F3: FrozenBaseline e CandidateCycleResult (quando vinculados).
     f3_baseline_id: str | None = None
     f3_final_stage: CandidateStage | None = None
@@ -922,6 +982,13 @@ def validate_eligible_observation(
                 reason="f3_cycle_budget_or_role_violation",
                 invariant="F0-I05",
             )
+        if latency_budget_exceeded:
+            raise IneligibleObservationError(
+                "CandidateCycleResult F3 desqualificado: latência medida excede o "
+                "latency_budget_ms pré-registrado no manifesto F1.",
+                reason="prereg_latency_budget_exceeded",
+                invariant="F0-I05",
+            )
 
     proxies = normalize_avc_proxies(verified_measurement.metrics, weights=weights)
     ece = float(verified_measurement.metrics["ece"])
@@ -948,6 +1015,10 @@ def validate_eligible_observation(
         protocol_tag=protocol_tag,
         f3_baseline_id=f3_baseline_id,
         f3_final_stage=f3_final_stage,
+        latency_p95_ms=latency_p95_ms,
+        latency_p99_ms=latency_p99_ms,
+        latency_budget_ms=obs.manifest.latency_budget_ms,
+        latency_budget_exceeded=latency_budget_exceeded,
     )
 
 
@@ -975,6 +1046,18 @@ def detect_regime_shift(
     _assert_strict_causal_order(observations)
 
     if len(observations) < 2:
+        if observations[0].latency_budget_exceeded:
+            return RegimeShiftReport(
+                status=RegimeStatus.RECALIBRATION_REQUIRED,
+                regime_shift_detected=False,
+                recalibration_required=True,
+                shift_index=0,
+                shift_measured_at=observations[0].measured_at,
+                mean_shift_magnitude=0.0,
+                variance_ratio=1.0,
+                triggers=("latency_budget_exceeded",),
+                affected_observation_ids=(observations[0].observation_id,),
+            )
         return RegimeShiftReport(
             status=RegimeStatus.INSUFFICIENT_DATA,
             regime_shift_detected=False,
@@ -1073,14 +1156,32 @@ def detect_regime_shift(
                     if obs.observation_id not in affected_ids:
                         affected_ids.append(obs.observation_id)
 
-    detected = bool(triggers)
+    # 5. Violação do orçamento de latência pré-registrado no manifesto F1 (p95_ms / p99_ms).
+    for idx, obs in enumerate(observations):
+        if obs.latency_budget_exceeded:
+            if "latency_budget_exceeded" not in triggers:
+                triggers.append("latency_budget_exceeded")
+            if shift_index is None:
+                shift_index = idx
+            if obs.observation_id not in affected_ids:
+                affected_ids.append(obs.observation_id)
+
+    has_latency_breach = "latency_budget_exceeded" in triggers
+    has_regime_shift = any(trigger != "latency_budget_exceeded" for trigger in triggers)
+    if has_regime_shift:
+        status = RegimeStatus.REGIME_SHIFT_DETECTED
+    elif has_latency_breach:
+        status = RegimeStatus.RECALIBRATION_REQUIRED
+    else:
+        status = RegimeStatus.STABLE
+    needs_recalibration = has_regime_shift or has_latency_breach
     return RegimeShiftReport(
-        status=RegimeStatus.REGIME_SHIFT_DETECTED if detected else RegimeStatus.STABLE,
-        regime_shift_detected=detected,
-        recalibration_required=detected,
-        shift_index=shift_index if detected else None,
+        status=status,
+        regime_shift_detected=has_regime_shift,
+        recalibration_required=needs_recalibration,
+        shift_index=shift_index if needs_recalibration else None,
         shift_measured_at=observations[shift_index].measured_at
-        if detected and shift_index is not None
+        if needs_recalibration and shift_index is not None
         else None,
         mean_shift_magnitude=round(max_mean_shift, 6),
         variance_ratio=round(variance_ratio, 6),
@@ -1537,15 +1638,21 @@ class AvcViabilityObservatory:
                 observations=series,
                 extra_half_width=0.10,
             )
-            reasons.extend(["insufficient_eligible_observations", "recalibration_required"])
-        elif regime.regime_shift_detected:
+            reasons.extend(
+                [
+                    "insufficient_eligible_observations",
+                    "recalibration_required",
+                    *regime.triggers,
+                ]
+            )
+        elif regime.regime_shift_detected or regime.recalibration_required:
             admissibility = (
                 ForecastAdmissibility.DEGRADED_RECALIBRATION_REQUIRED
                 if allow_degraded_on_regime_shift
                 else ForecastAdmissibility.BLOCKED_REGIME_SHIFT
             )
             recalibration_required = True
-            # Proibido extrapolar silenciosamente sob regime shift: ancora no último valor com banda alargada.
+            # Proibido extrapolar silenciosamente sob regime shift ou violação de orçamento pré-registrado.
             estimate = latest.proxies.composite_index
             dispersion = _sample_std(values)
             se_wide = max(dispersion, regime.mean_shift_magnitude, 0.10)
@@ -1557,9 +1664,10 @@ class AvcViabilityObservatory:
                 observations=series,
                 extra_half_width=regime.mean_shift_magnitude,
             )
+            if regime.regime_shift_detected:
+                reasons.append("regime_shift_detected")
             reasons.extend(
                 [
-                    "regime_shift_detected",
                     "recalibration_required",
                     "silent_extrapolation_blocked",
                     *regime.triggers,
