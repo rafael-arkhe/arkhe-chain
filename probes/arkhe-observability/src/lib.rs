@@ -70,6 +70,70 @@ pub const ACAL_OTLP_REQUIRED_ATTRIBUTES: [&str; 4] = [
     ACAL_STATUS_ATTR,
 ];
 
+/// Atributo de span para o digest imutável SHA-256 (64 caracteres hexadecimais) do harness.
+pub const REPLICATION_HARNESS_DIGEST_ATTR: &str = "arkhe.replication.harness_digest";
+
+/// Atributo de span para a versão do modelo em execução.
+pub const REPLICATION_MODEL_VERSION_ATTR: &str = "arkhe.replication.model_version";
+
+/// Atributo de span para a seed determinística de execução.
+pub const REPLICATION_EXECUTION_SEED_ATTR: &str = "arkhe.replication.execution_seed";
+
+/// Contexto obrigatório de replicação determinística anexado aos spans de saúde e probes ACAL.
+///
+/// Mantido exclusivamente em atributos de span (nunca como label de métrica Prometheus) para
+/// permitir replicação determinística de incidentes por auditores externos independentes sem
+/// explodir a cardinalidade de séries temporais nem vazar PII/segredos.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplicationContext {
+    /// Digest imutável SHA-256 do harness em formato hexadecimal de 64 caracteres.
+    pub harness_digest: String,
+    /// Versão não vazia do modelo em execução.
+    pub model_version: String,
+    /// Seed determinística de execução.
+    pub execution_seed: u64,
+}
+
+impl ReplicationContext {
+    /// Constrói um [`ReplicationContext`] validado de forma fail-closed.
+    ///
+    /// Rejeita `harness_digest` vazio ou fora do formato SHA-256 hexadecimal (64 caracteres
+    /// ASCII hex) e `model_version` vazio, composto apenas por espaços ou com caracteres de
+    /// controle.
+    pub fn new(
+        harness_digest: impl Into<String>,
+        model_version: impl Into<String>,
+        execution_seed: u64,
+    ) -> Result<Self, &'static str> {
+        let ctx = Self {
+            harness_digest: harness_digest.into(),
+            model_version: model_version.into(),
+            execution_seed,
+        };
+        ctx.validate()?;
+        Ok(ctx)
+    }
+
+    /// Revalida os invariantes fail-closed do contexto de replicação.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.harness_digest.is_empty() {
+            return Err("harness_digest não pode ser vazio");
+        }
+        if self.harness_digest.len() != 64
+            || !self.harness_digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("harness_digest deve ser um SHA-256 hexadecimal válido de 64 caracteres");
+        }
+        if self.model_version.trim().is_empty() {
+            return Err("model_version não pode ser vazio");
+        }
+        if self.model_version.chars().any(char::is_control) {
+            return Err("model_version não pode conter caracteres de controle");
+        }
+        Ok(())
+    }
+}
+
 /// Contrato de instrumentos OpenTelemetry (`opentelemetry::metrics`) correspondente às
 /// cinco séries canônicas `arkhe_acal_*` exigidas por `ops/prometheus/slo-rules.yml`.
 #[derive(Debug, Clone)]
