@@ -65,6 +65,7 @@ fn make_engine(
     cmd_key: &SigningKey,
     lease_key: &SigningKey,
     bus: SharedMemoryLeaseBus,
+    revocation_signer: Option<(&str, SigningKey)>,
 ) -> (SafetyPlaneEngine, Arc<MockMonotonicClock>) {
     let mut limits = HashMap::new();
     limits.insert(
@@ -97,7 +98,7 @@ fn make_engine(
         DEFAULT_AUDIT_QUEUE_CAPACITY,
     )
     .expect("spawn audit journal");
-    let engine = common::build_test_engine(
+    let mut engine = common::build_test_engine(
         SafetyPlaneConfig {
             arkhe_uids: vec![1000],
             operator_uids: vec![2000],
@@ -115,6 +116,9 @@ fn make_engine(
     )
     .expect("construct safety plane engine")
     .with_lease_verifier(verifier);
+    if let Some((key_id, signing_key)) = revocation_signer {
+        engine = engine.with_lease_revocation_signer(key_id, signing_key);
+    }
     (engine, clock)
 }
 
@@ -142,7 +146,12 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
     ));
     let _ = std::fs::remove_file(&lease_path);
     let bus = SharedMemoryLeaseBus::new(&lease_path);
-    let (engine, clock) = make_engine(&cmd_key, &lease_key, bus.clone());
+    let (engine, clock) = make_engine(
+        &cmd_key,
+        &lease_key,
+        bus.clone(),
+        Some(("dist-v1", lease_key.clone())),
+    );
 
     // 1. Missing lease -> fail-closed (no release, no signed receipt)
     let resp_missing = engine.handle_command(
@@ -244,7 +253,8 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
         "monotonic watchdog must remain sovereign over valid lease"
     );
 
-    // 5. Local TriggerEStop immediately invalidates shared-memory lease for co-located runtimes
+    // 5. Local TriggerEStop com signer configurado grava revogação assinada Ed25519
+    //    preservando o erro semântico LocalEStopRevoked para runtimes co-localizados.
     let _ = engine.handle_command(
         1000,
         None,
@@ -257,8 +267,48 @@ fn daemon_enforces_safety_epoch_lease_and_invalidates_shared_bus_on_local_estop(
             .with_bus(bus.clone());
     assert!(matches!(
         peer_verifier.verify_from_bus(),
-        Err(SafetyLeaseError::LocalEStopRevoked(_))
+        Err(SafetyLeaseError::LocalEStopRevoked(ref reason))
+            if reason == "local_estop:operator_emergency"
     ));
 
+    // 6. Adulteração da revogação assinada em SHM (removendo flags sem re-assinar)
+    //    deve falhar fechado na validação Ed25519 (InvalidSignature).
+    let mut tampered = bus.read_lease().expect("read signed revoked lease");
+    tampered.local_estop_revoked = false;
+    tampered.revocation_reason = None;
+    bus.write_lease(&tampered).unwrap();
+    assert!(matches!(
+        peer_verifier.verify_from_bus(),
+        Err(SafetyLeaseError::InvalidSignature { .. })
+    ));
+
+    // 7. Sem signer configurado, TriggerEStop cai no fallback fail-closed invalidate_local
+    //    e processos co-localizados rejeitam o registro não assinado com InvalidSignature.
+    let unsigned_lease_path = std::env::temp_dir().join(format!(
+        "arkhe-safety-daemon-lease-unsigned-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&unsigned_lease_path);
+    let unsigned_bus = SharedMemoryLeaseBus::new(&unsigned_lease_path);
+    let (unsigned_engine, _unsigned_clock) =
+        make_engine(&cmd_key, &lease_key, unsigned_bus.clone(), None);
+    let nominal_unsigned = make_signed_lease(203, 4, t0, 30, false, &lease_key);
+    unsigned_bus.write_lease(&nominal_unsigned).unwrap();
+    let _ = unsigned_engine.handle_command(
+        1000,
+        None,
+        SafetyIpcCommand::TriggerEStop {
+            reason: "unsigned_fallback".into(),
+        },
+    );
+    let unsigned_peer_verifier =
+        SafetyEpochLeaseVerifier::with_single_key("dist-v1", lease_key.verifying_key())
+            .with_bus(unsigned_bus);
+    assert!(matches!(
+        unsigned_peer_verifier.verify_from_bus(),
+        Err(SafetyLeaseError::InvalidSignature { .. })
+    ));
+
+    let _ = std::fs::remove_file(&unsigned_lease_path);
     let _ = std::fs::remove_file(&lease_path);
 }
