@@ -27,6 +27,7 @@ contract ActionGateTrustDecayTest is Test {
     bytes32 private constant MODEL_ID_BN254 = keccak256("chatevm-trust-bn254-v1");
     bytes32 private constant UNLISTED_MODEL_ID = keccak256("chatevm-unlisted");
     bytes32 private constant PROPOSAL_HASH = keccak256("proposal-trust-001");
+    bytes32 private constant EVIDENCE_DIGEST = keccak256("acal-functional-evidence-v2-001");
     bytes private constant PROMPT = bytes("verificar decaimento de confianca");
 
     uint256 private constant WAD = 1e18;
@@ -175,7 +176,9 @@ contract ActionGateTrustDecayTest is Test {
     /// 4. Falsificador de não-relaxamento: confiança máxima com days == 0 NUNCA contorna SafetyPlane.
     function test_max_trust_days_zero_never_relaxes_safety_plane() public {
         gate.setTrustDecayConfig(LAMBDA_0_1, 500_000, true);
-        gate.setAgentTrustAttestation(signerKey, type(uint256).max, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, type(uint256).max, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         // 4a. SAFETY_VETO assinado permanente bloqueia mesmo com confiança máxima e days == 0.
         bytes32 vetoDigest = safetyPlane.computeSignedVetoDigest(PROPOSAL_HASH, ReasonCodes.SAFETY_VETO);
@@ -276,7 +279,7 @@ contract ActionGateTrustDecayTest is Test {
         // dia 6 -> 1_000_000 * exp(-0.6) ~= 548_811 (< 600_000, rejeita!)
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
         uint64 verifiedAt = uint64(block.timestamp);
-        gate.setAgentTrustAttestation(signerKey, initialTrust, verifiedAt);
+        gate.setAgentTrustAttestation(signerKey, initialTrust, verifiedAt, EVIDENCE_DIGEST, gate.TAU_CONFIRMADO());
 
         bytes32 propDay0 = keccak256("prop-day-0");
         ActionGate.GateResult memory okRes = gate.executeAction(
@@ -315,12 +318,13 @@ contract ActionGateTrustDecayTest is Test {
         gate.setTrustAttestor(trustAttestor);
 
         // Timestamp futuro ou nulo em setAgentTrustAttestation reverte com InvalidTrustAttestation.
+        uint8 tauConfirmado = gate.TAU_CONFIRMADO();
         uint64 futureTs = uint64(block.timestamp + 1 hours);
         vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, futureTs, EVIDENCE_DIGEST, tauConfirmado);
 
         vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, 0, EVIDENCE_DIGEST, tauConfirmado);
 
         // Signatário sem atestação on-chain rejeita fail-closed sem consumir nonce nem invocar chat().
         bytes32 propUnattested = keccak256("prop-unattested");
@@ -345,7 +349,9 @@ contract ActionGateTrustDecayTest is Test {
         policyRegistry.pinSkill(skillId, skillHash);
 
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, 1_000_000, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         ActionGate.ActionRequestV2 memory req0;
         req0.proposalHash = keccak256("prop-skill-day-0");
@@ -393,7 +399,9 @@ contract ActionGateTrustDecayTest is Test {
     function test_execute_typed_action_enforces_trust_decay() public {
         uint256 initialTrust = 1_000_000;
         gate.setTrustDecayConfig(LAMBDA_0_1, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, initialTrust, uint64(block.timestamp));
+        gate.setAgentTrustAttestation(
+            signerKey, initialTrust, uint64(block.timestamp), EVIDENCE_DIGEST, gate.TAU_CONFIRMADO()
+        );
 
         bytes32 propDay0 = keccak256("prop-typed-day-0");
         ActionGate.ActionRequestV2 memory reqDay0 = _buildSignedRequestV2(
@@ -494,5 +502,109 @@ contract ActionGateTrustDecayTest is Test {
             assertEq(resHvDf.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
             assertEq(gate.lastNonce(signerKey), 0);
         }
+    }
+
+    /// 9. Falsificador consumidor ACAL: confiança elevada sem `evidenceDigest` válido ou com `tauLabel`
+    ///    não verificável falha fechado com `REJECTED_LOW_TRUST` (e heartbeat expirado preserva `REJECTED_INDETERMINATE`).
+    function test_action_gate_rejects_high_trust_without_evidence_digest() public {
+        uint8 tauConfirmado = gate.TAU_CONFIRMADO();
+        uint8 tauHipotese = gate.TAU_HIPOTESE();
+        uint8 tauNaoEncontrado = gate.TAU_NAO_ENCONTRADO();
+        uint64 nowTs = uint64(block.timestamp);
+
+        // 9a. Atestação registrada antes de ativar enforcement com evidenceDigest nulo e confiança máxima.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, bytes32(0), tauConfirmado);
+        gate.setTrustDecayConfig(LAMBDA_0_1, 500_000, true);
+        assertEq(gate.getEffectiveTrust(signerKey), 0);
+
+        // Apenas a execução válida 9d pode invocar IChatModel.chat(); nenhuma rejeição (9a/9c/9e) pode invocá-lo.
+        vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+        bytes32 propZeroDigest = keccak256("prop-zero-evidence-digest");
+        bytes memory sigZeroDigest = _signAction(propZeroDigest, MODEL_ID, 1);
+        ActionGate.GateResult memory resZero = gate.executeAction(
+            propZeroDigest, MODEL_ID, 1, PROMPT, sigZeroDigest, signerPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resZero.approved);
+        assertEq(resZero.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 9b. Com trustEnforcementEnabled == true, setAgentTrustAttestation rejeita bytes32(0) e tauLabel fora do enum.
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, bytes32(0), tauConfirmado);
+
+        vm.expectRevert(ActionGate.InvalidTrustAttestation.selector);
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauNaoEncontrado + 1);
+
+        // 9c. Rótulos epistêmicos HIPÓTESE e NÃO ENCONTRADO falham fechado mesmo com evidenceDigest preenchido.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauHipotese);
+        ActionGate.GateResult memory resHyp = gate.executeAction(
+            keccak256("prop-tau-hipotese"),
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(keccak256("prop-tau-hipotese"), MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resHyp.approved);
+        assertEq(resHyp.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauNaoEncontrado);
+        ActionGate.GateResult memory resNotFound = gate.executeAction(
+            keccak256("prop-tau-nao-encontrado"),
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(keccak256("prop-tau-nao-encontrado"), MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resNotFound.approved);
+        assertEq(resNotFound.reasonCode, ReasonCodes.REJECTED_LOW_TRUST);
+        assertEq(gate.lastNonce(signerKey), 0);
+
+        // 9d. Com evidenceDigest válido e TAU_CONFIRMADO, aprova normalmente e computeTrustAttestationDigest vincula os novos campos.
+        gate.setAgentTrustAttestation(signerKey, 1_000_000, nowTs, EVIDENCE_DIGEST, tauConfirmado);
+        bytes32 digestA = gate.computeTrustAttestationDigest(
+            signerKey, 1_000_000, nowTs, nowTs + 1 days, EVIDENCE_DIGEST, tauConfirmado
+        );
+        bytes32 digestB = gate.computeTrustAttestationDigest(
+            signerKey, 1_000_000, nowTs, nowTs + 1 days, keccak256("other-evidence"), tauConfirmado
+        );
+        assertTrue(digestA != digestB);
+
+        bytes32 propOk = keccak256("prop-valid-evidence");
+        ActionGate.GateResult memory resOk = gate.executeAction(
+            propOk,
+            MODEL_ID,
+            1,
+            PROMPT,
+            _signAction(propOk, MODEL_ID, 1),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 9e. Heartbeat expirado no SafetyPlane continua curto-circuitando com REJECTED_INDETERMINATE antes do trust check.
+        safetyPlane.setHeartbeatRelayer(address(this));
+        safetyPlane.setHeartbeatConfig(true, 60);
+        safetyPlane.recordHeartbeat(1, uint64(block.timestamp), keccak256("juno-xclock-hb-1"));
+        vm.warp(block.timestamp + 120);
+        bytes32 propStaleHb = keccak256("prop-stale-heartbeat");
+        ActionGate.GateResult memory resStale = gate.executeAction(
+            propStaleHb,
+            MODEL_ID,
+            2,
+            PROMPT,
+            _signAction(propStaleHb, MODEL_ID, 2),
+            signerPubkey,
+            ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resStale.approved);
+        assertEq(resStale.reasonCode, ReasonCodes.REJECTED_INDETERMINATE);
+        assertEq(gate.lastNonce(signerKey), 1);
     }
 }

@@ -207,6 +207,8 @@ pub struct CalibrationReport {
     minimum_samples: u32,
     brier_score_ppm: Option<u32>,
     expected_calibration_error_bps: Option<u16>,
+    #[serde(default)]
+    selective_risk_bps: Option<u16>,
     mean_prediction_bps: Option<u16>,
     observed_success_bps: Option<u16>,
     bins: Vec<CalibrationBin>,
@@ -234,6 +236,24 @@ impl CalibrationReport {
     pub fn expected_calibration_error_bps(&self) -> Option<u16> {
         self.expected_calibration_error_bps
     }
+    /// Risco seletivo determinístico (AURC discreto em bps, 0..=10_000) sob
+    /// abstenção guiada por `predicted_bps` das faixas de maior para menor confiança.
+    pub fn selective_risk_bps(&self) -> Option<u16> {
+        self.selective_risk_bps
+    }
+    /// Risco residual determinístico (em bps, 0..=10_000) considerando apenas
+    /// previsões aceitas com `lower_bps >= min_confidence_bps` (abstenção abaixo do limiar).
+    pub fn selective_risk_at_threshold_bps(&self, min_confidence_bps: u16) -> Option<u16> {
+        let mut accepted: u64 = 0;
+        let mut errors: u64 = 0;
+        for bin in &self.bins {
+            if bin.lower_bps >= min_confidence_bps && bin.count > 0 {
+                accepted += u64::from(bin.count);
+                errors += u64::from(bin.count.saturating_sub(bin.successes));
+            }
+        }
+        (accepted > 0).then(|| ((errors * 10_000) / accepted).min(10_000) as u16)
+    }
     pub fn mean_prediction_bps(&self) -> Option<u16> {
         self.mean_prediction_bps
     }
@@ -254,6 +274,7 @@ impl CanonicalEncode for CalibrationReport {
             "status":self.status,"count":self.count,"minimum_samples":self.minimum_samples,
             "brier_score_ppm":self.brier_score_ppm,
             "expected_calibration_error_bps":self.expected_calibration_error_bps,
+            "selective_risk_bps":self.selective_risk_bps,
             "mean_prediction_bps":self.mean_prediction_bps,
             "observed_success_bps":self.observed_success_bps,"bins":self.bins})
     }
@@ -289,6 +310,34 @@ fn validate_sample_against_evidence(
     Ok(())
 }
 
+fn compute_selective_risk_bps(
+    count: u32,
+    counts: &[u32; 10],
+    successes: &[u32; 10],
+) -> Option<u16> {
+    if count == 0 {
+        return None;
+    }
+    let total_n = u128::from(count);
+    let mut cum_n: u128 = 0;
+    let mut cum_err: u128 = 0;
+    let mut weighted_risk_bps: u128 = 0;
+    // Percorre da faixa de maior confiança (9: 9000..=10000) até a menor (0: 0..=999),
+    // acumulando o AURC discreto ponderado pela fração de cobertura de cada faixa.
+    for i in (0..10).rev() {
+        if counts[i] == 0 {
+            continue;
+        }
+        let bin_n = u128::from(counts[i]);
+        let bin_err = u128::from(counts[i].saturating_sub(successes[i]));
+        cum_n += bin_n;
+        cum_err += bin_err;
+        let step_risk_bps = (cum_err * 10_000) / cum_n;
+        weighted_risk_bps += bin_n * step_risk_bps;
+    }
+    Some((weighted_risk_bps / total_n).min(10_000) as u16)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_calibration_report(
     cohort: Digest32,
@@ -319,6 +368,7 @@ fn build_calibration_report(
     let gap: u64 = (0..10)
         .map(|i| sums[i].abs_diff(u64::from(successes[i]) * 10_000))
         .sum();
+    let selective_risk_bps = compute_selective_risk_bps(count, counts, successes);
     CalibrationReport {
         status: if count < minimum_samples {
             HistoryStatus::InsufficientHistory
@@ -331,6 +381,7 @@ fn build_calibration_report(
         minimum_samples,
         brier_score_ppm: (n > 0).then(|| (squared_error / (n * 100)) as u32),
         expected_calibration_error_bps: (n > 0).then(|| (gap / n) as u16),
+        selective_risk_bps,
         mean_prediction_bps: (n > 0).then(|| (sums.iter().sum::<u64>() / n) as u16),
         observed_success_bps: (n > 0)
             .then(|| (u64::from(successes.iter().sum::<u32>()) * 10_000 / n) as u16),

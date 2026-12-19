@@ -10,6 +10,7 @@
 //! - 5. Execution dispatch (`AsyncCapabilityExecutor`) + optional multi-hub `EvidenceAnchorService`
 //! - 6. Offline verification (`arkhe-verify-core::federation`) + durable append-only `CorrelatedAuditSink`
 
+use crate::acal_monitor::{AcalMonitor, AcalMonitorService};
 use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
@@ -705,6 +706,7 @@ pub struct FederationCoordinator {
     round_counter: AtomicU64,
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
+    acal_monitor: Arc<dyn AcalMonitor>,
     effect_profile: EffectProfile,
     quarantine_state: RwLock<Option<NetworkQuarantineOrder>>,
     logical_clock: AtomicU64,
@@ -739,6 +741,7 @@ impl FederationCoordinator {
             emergent_aggregator: Arc::new(FleetEmergentEffectAggregator::new(
                 EmergentPolicyBudget::default(),
             )),
+            acal_monitor: Arc::new(AcalMonitorService::new()),
             effect_profile: EffectProfile::default(),
             quarantine_state: RwLock::new(None),
             logical_clock: AtomicU64::new(0),
@@ -877,6 +880,45 @@ impl FederationCoordinator {
     ) -> Self {
         self.emergent_aggregator = aggregator;
         self
+    }
+
+    /// Injeta um [`AcalMonitor`] avaliado em modo fail-closed antes de assinar `AuthorityToken`.
+    #[must_use]
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = monitor;
+        self
+    }
+
+    /// Retorna referência ao [`AcalMonitor`] conectado ao coordenador.
+    #[must_use]
+    pub fn acal_monitor(&self) -> &Arc<dyn AcalMonitor> {
+        &self.acal_monitor
+    }
+
+    /// Limpa a quarentena local disparada por falha ACAL somente após verificação
+    /// fail-closed de que `acal_monitor.is_epistemically_healthy()` voltou a ser `Ok(())`.
+    pub fn clear_acal_quarantine_if_recovered(&self) -> Result<bool, FederationError> {
+        self.acal_monitor
+            .is_epistemically_healthy()
+            .map_err(|reason| FederationError::ContractRejected {
+                stage: "acal_monitor",
+                reason,
+            })?;
+        let mut guard =
+            self.quarantine_state
+                .write()
+                .map_err(|_| FederationError::ContractRejected {
+                    stage: "acal_monitor",
+                    reason: "quarantine_state lock poisoned".into(),
+                })?;
+        if guard
+            .as_ref()
+            .is_some_and(|order| order.order_id.starts_with("acal-q-"))
+        {
+            *guard = None;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Configures the effect profile submitted to [`EmergentEffectAggregator`] for each intent.
@@ -1753,6 +1795,54 @@ impl FederationCoordinator {
             .collect();
         let (_, mut verdict, verdict_digest, _) = committed_list.remove(0);
         verdict.attestations = attestations.clone();
+
+        // Layer 4: Pré-condição fail-closed do AcalMonitorService antes de assinar AuthorityToken.
+        let acal_snapshot = self.acal_monitor.snapshot();
+        if let Err(reason) = self.acal_monitor.is_epistemically_healthy() {
+            let detail = format!(
+                "{reason} (schema_active={}, process_model_active={}, broadcast_active={}, metacognition_active={}, last_tau_label={:?})",
+                acal_snapshot.schema_active,
+                acal_snapshot.process_model_active,
+                acal_snapshot.broadcast_active,
+                acal_snapshot.metacognition_active,
+                acal_snapshot.last_tau_label,
+            );
+            let mut order = NetworkQuarantineOrder {
+                protocol_version: PROTOCOL_VERSION.into(),
+                order_id: format!("acal-q-{}", Uuid::new_v4()),
+                issuer_hub_id: self.config.instance_id.clone(),
+                region_id: self.config.region_id.clone(),
+                reason: format!("acal_epistemic_failure:{detail}"),
+                coherence_score_e6: 0,
+                threshold_e6: 1_000_000,
+                issued_at_unix: now_unix,
+                expires_at_unix: now_unix.saturating_add(300),
+                attestations: vec![],
+                canonical_digest: Vec::new(),
+                signer_public_key: Vec::new(),
+                signature: Vec::new(),
+            };
+            sign_quarantine_order(&mut order, &self.config.runtime_signing_key);
+            match self.quarantine_state.write() {
+                Ok(mut guard) => *guard = Some(order),
+                Err(poisoned) => *poisoned.into_inner() = Some(order),
+            }
+            let err = FederationError::ContractRejected {
+                stage: "acal_monitor",
+                reason: detail,
+            };
+            self.record_block(
+                store,
+                &correlation_id,
+                intent_digest,
+                policy.policy_digest,
+                "acal_monitor",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
 
         // Layer 4: Emit typed AuthorityToken conditioned on approved lean4-ffi FormalVerdict + CommitCertificate,
         // then authorize via ContainmentGate and commit provenance.

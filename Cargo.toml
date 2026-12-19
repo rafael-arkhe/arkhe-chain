@@ -169,6 +169,8 @@ exclude = [
   "contracts/agievm/stylus/p256-verifier",
   "contracts/agievm/stylus-ed25519",
   "contracts/agievm/stylus-metacognitive-gate",
+  "contracts/agievm/stylus-winterfell",
+  "ops/solana-swap-firewall/programs/arkhe-swap-guard",
 ]
 
 [workspace.package]
@@ -194,7 +196,7 @@ arkhe-agi-invariant-plane = { path = "cognition/arkhe-agi-invariant-plane" }
 arkhe-agi-lean-bridge = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b2008c4951b2ee343d20ad23ef2eeb3c287c8c2c" }
 arkhe-mmr = { git = "https://github.com/rafael-arkhe/arkhe", rev = "19278761d4f84f319fc48601d936894675e31edc" }
 arkhe-pqc-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "bf934663c24a79a98a0cbae56f98b40165807dde", features = ["slh-dsa", "sign"] }
-arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "7632fc86f5f66847baed3630a44571fc824dfe01" }
+arkhe-safety-lease-core = { git = "https://github.com/rafael-arkhe/arkhe", rev = "b045f0b578a99c81bc2a41c76fe783a1ddc5bc76" }
 arkhe-p2p = { path = "integration/arkhe-p2p" }
 arkhe-p2p-core = { path = "p2p/crates/common/arkhe-p2p-core" }
 arkhe-p2p-health = { path = "p2p/crates/common/arkhe-p2p-health" }
