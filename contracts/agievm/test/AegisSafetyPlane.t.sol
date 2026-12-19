@@ -470,9 +470,120 @@ contract AegisSafetyPlaneTest is Test {
 
     /// @notice Teste consumidor de deploy Stage 3 sem stubs de S7: valida fiação ativa de
     ///         `SeamS6AxiomaticCore` e `SeamS7AuthorityVerifier`, rejeição fail-closed para `G_FAIL`
-    ///         quando o atestado `AuthorityToken` L9 não está registrado ou foi revogado, e aprovação
+    ///         quando o atestado `AuthorityToken` L9 não está registrado, foi revogado ou expirou, e aprovação
     ///         com digest S7 ancorado após registro válido.
     function test_deploy_stage3_wires_s6_and_s7_and_rejects_unregistered_authority_to_g_fail() public {
+        uint256 deployerPk = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
+        address guardian = vm.addr(deployerPk);
+        bytes memory guardianPubkey = abi.encodePacked(guardian);
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, guardianPubkey));
+
+        DeployStage3 deployStage3 = new DeployStage3();
+        (,,, address deployedModel, ActionGate deployedGate,) = deployStage3.run(address(0), false);
+
+        assertTrue(address(deployedGate.seamS6()) != address(0), "DeployStage3 deve conectar SeamS6AxiomaticCore");
+        assertTrue(deployedGate.seamS6Required(), "DeployStage3 deve ativar seamS6Required");
+        SeamS6AxiomaticCore deployedS6 = SeamS6AxiomaticCore(address(deployedGate.seamS6()));
+        assertEq(
+            deployedGate.expectedConstitutionalRoot(),
+            deployedS6.CANONICAL_CONSTITUTIONAL_ROOT(),
+            "expectedConstitutionalRoot deve coincidir com a raiz canonica"
+        );
+        assertEq(deployedS6.governance(), guardian, "governanca do SeamS6 deve ser o guardian do Stage 3");
+
+        assertTrue(address(deployedGate.seamS7()) != address(0), "DeployStage3 deve conectar SeamS7AuthorityVerifier");
+        SeamS7AuthorityVerifier deployedS7 = SeamS7AuthorityVerifier(address(deployedGate.seamS7()));
+        assertEq(deployedS7.governance(), guardian, "governanca do SeamS7 deve ser o guardian do Stage 3");
+
+        bytes32 modelId = deployStage3.DEFAULT_MODEL_ID();
+        bytes32 proposalHash = keccak256("stage3-seam-s7-consumer-proposal");
+        bytes memory prompt = bytes("executar inferencia Stage3 com Seam S6 e S7 reais");
+
+        // Aprova decisão de quórum L7 no Seam S6 para isolar a validação do Seam S7.
+        bytes32 constitutionalRoot = deployedS6.constitutionalRoot();
+        vm.prank(guardian);
+        deployedS6.recordQuorumDecision(
+            proposalHash,
+            ISeamS6.Verdict.APPROVED,
+            constitutionalRoot,
+            keccak256("stage3-l7-quorum-digest"),
+            ReasonCodes.APPROVED
+        );
+
+        bytes32 msgHash1 = deployedGate.computeMessageHash(proposalHash, modelId, 1, prompt);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(deployerPk, msgHash1);
+        bytes memory sig1 = abi.encodePacked(r1, s1, v1);
+
+        // Ao longo dos 4 cenários (não registrado, válido, revogado, expirado), chat() deve ser chamado exatamente 1 vez.
+        vm.expectCall(address(deployedModel), abi.encodeWithSelector(IChatModel.chat.selector), 1);
+
+        // 1. Sem atestado AuthorityToken L9 registrado: falha fechado em G_FAIL (nunca REJECTED_SEAM_S7_MISSING).
+        ActionGate.GateResult memory resUnreg = deployedGate.executeAction(
+            proposalHash, modelId, 1, prompt, sig1, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resUnreg.approved);
+        assertEq(resUnreg.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertTrue(resUnreg.reasonCode != ReasonCodes.REJECTED_SEAM_S7_MISSING);
+        assertEq(deployedGate.lastTerminalState(), ReasonCodes.G_FAIL);
+        assertEq(deployedGate.lastFailureCause(), ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertEq(deployedGate.proposalTerminalState(proposalHash), ReasonCodes.G_FAIL);
+        assertEq(deployedGate.lastNonce(signerKey), 0);
+
+        // 2. Com AuthorityToken L9 válido registrado: aprova e ancora digest S7 no recibo.
+        uint64 expiresAt = uint64(vm.getBlockTimestamp() + 1 hours);
+        vm.prank(guardian);
+        bytes32 authorityDigest = deployedS7.registerAuthorityToken(
+            proposalHash, modelId, msgHash1, signerKey, keccak256("commit-cert-l9-001"), expiresAt
+        );
+
+        ActionGate.GateResult memory resOk = deployedGate.executeAction(
+            proposalHash, modelId, 1, prompt, sig1, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertTrue(resOk.approved);
+        assertEq(resOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(deployedGate.lastTerminalState(), ReasonCodes.APPROVED);
+        assertEq(deployedGate.receiptSeamS7Digest(resOk.receiptHash), authorityDigest);
+
+        // 3. Revogação explícita de AuthorityToken L9: falha fechado em G_FAIL com REJECTED_SEAM_S7_REVOKED.
+        bytes32 msgHash2 = deployedGate.computeMessageHash(proposalHash, modelId, 2, prompt);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(deployerPk, msgHash2);
+        bytes memory sig2 = abi.encodePacked(r2, s2, v2);
+
+        vm.startPrank(guardian);
+        deployedS7.registerAuthorityToken(
+            proposalHash, modelId, msgHash2, signerKey, keccak256("commit-cert-l9-002"), expiresAt
+        );
+        deployedS7.revokeAuthorityToken(proposalHash, modelId, msgHash2, signerKey);
+        vm.stopPrank();
+
+        ActionGate.GateResult memory resRevoked = deployedGate.executeAction(
+            proposalHash, modelId, 2, prompt, sig2, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resRevoked.approved);
+        assertEq(resRevoked.reasonCode, ReasonCodes.REJECTED_SEAM_S7_REVOKED);
+        assertEq(deployedGate.lastTerminalState(), ReasonCodes.G_FAIL);
+
+        // 4. Expiração do AuthorityToken L9: falha fechado em G_FAIL com REJECTED_SEAM_S7_FAILED.
+        bytes32 msgHash3 = deployedGate.computeMessageHash(proposalHash, modelId, 3, prompt);
+        (uint8 v3, bytes32 r3, bytes32 s3) = vm.sign(deployerPk, msgHash3);
+        bytes memory sig3 = abi.encodePacked(r3, s3, v3);
+
+        vm.prank(guardian);
+        deployedS7.registerAuthorityToken(
+            proposalHash, modelId, msgHash3, signerKey, keccak256("commit-cert-l9-003"), expiresAt
+        );
+        vm.warp(uint256(expiresAt) + 1);
+
+        ActionGate.GateResult memory resExpired = deployedGate.executeAction(
+            proposalHash, modelId, 3, prompt, sig3, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resExpired.approved);
+        assertEq(resExpired.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertEq(deployedGate.lastTerminalState(), ReasonCodes.G_FAIL);
+    }
+
+    /// @notice Valida também o caminho `registerAuthority` / `revokeAuthority` e quarentena global L10 no Stage 3.
+    function test_deploy_stage3_register_authority_and_global_pause_fail_closed() public {
         uint256 anvilDefaultPk = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
         address guardian = vm.addr(anvilDefaultPk);
         bytes memory pubkey = abi.encodePacked(guardian);
@@ -481,32 +592,19 @@ contract AegisSafetyPlaneTest is Test {
         DeployStage3 deployStage3 = new DeployStage3();
         (,,, address stage3Model, ActionGate stage3Gate,) = deployStage3.run(address(0), false);
 
-        // 1. Confirma fiação ativa de SeamS6AxiomaticCore e SeamS7AuthorityVerifier sem stubs.
-        assertTrue(address(stage3Gate.seamS6()) != address(0), "DeployStage3 deve configurar SeamS6");
-        assertTrue(stage3Gate.seamS6Required(), "DeployStage3 deve ativar seamS6Required");
         SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(stage3Gate.seamS6()));
-        assertEq(
-            stage3Gate.expectedConstitutionalRoot(),
-            seamS6.CANONICAL_CONSTITUTIONAL_ROOT(),
-            "expectedConstitutionalRoot deve coincidir com a raiz canonica"
-        );
-        assertEq(seamS6.governance(), guardian, "governanca do SeamS6 deve ser o guardian do Stage 3");
-
-        assertTrue(address(stage3Gate.seamS7()) != address(0), "DeployStage3 deve configurar SeamS7");
         SeamS7AuthorityVerifier seamS7 = SeamS7AuthorityVerifier(address(stage3Gate.seamS7()));
-        assertEq(seamS7.governance(), guardian, "governanca do SeamS7 deve ser o guardian do Stage 3");
 
         bytes32 modelId = deployStage3.DEFAULT_MODEL_ID();
-        bytes32 proposalHash = keccak256("stage3-s6-s7-authority-proposal-001");
+        bytes32 proposalHash = keccak256("stage3-s6-s7-authority-proposal-002");
 
-        // Aprova o quórum L7 no Seam S6 para isolar a validação fail-closed no Seam S7.
         bytes32 canonicalRoot = seamS6.CANONICAL_CONSTITUTIONAL_ROOT();
         vm.prank(guardian);
         seamS6.recordQuorumDecision(
             proposalHash,
             ISeamS6.Verdict.APPROVED,
             canonicalRoot,
-            keccak256("stage3-quorum-digest-001"),
+            keccak256("stage3-quorum-digest-002"),
             ReasonCodes.APPROVED
         );
 
@@ -514,39 +612,39 @@ contract AegisSafetyPlaneTest is Test {
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(anvilDefaultPk, messageHash1);
         bytes memory sig1 = abi.encodePacked(r1, s1, v1);
 
-        // Expectativa total de chamadas a IChatModel.chat(): 0 em não registrado, 1 em registrado, 0 em revogado.
         vm.expectCall(address(stage3Model), abi.encodeWithSelector(IChatModel.chat.selector), 1);
 
-        // 2. Sem AuthorityToken L9 registrado -> curto-circuito fail-closed em G_FAIL (REJECTED_SEAM_S7_FAILED).
-        ActionGate.GateResult memory resUnregistered = stage3Gate.executeAction(
-            proposalHash, modelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
-        );
-        assertFalse(resUnregistered.approved, "autoridade nao registrada deve ser rejeitada");
-        assertEq(resUnregistered.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
-        assertEq(stage3Gate.lastTerminalState(), ReasonCodes.G_FAIL);
-        assertEq(stage3Gate.proposalTerminalState(proposalHash), ReasonCodes.G_FAIL);
-        assertEq(stage3Gate.proposalFailureCause(proposalHash), ReasonCodes.REJECTED_SEAM_S7_FAILED);
-        assertEq(stage3Gate.lastNonce(signerKey), 0);
-
-        // 3. Com AuthorityToken L9 registrado para (proposalHash, modelId, messageHash1, signerKey) -> APPROVED.
-        bytes32 tokenDigest1 = keccak256("authority-token-l9-001");
         vm.prank(guardian);
         seamS7.registerAuthority(
-            proposalHash, modelId, messageHash1, signerKey, tokenDigest1, uint64(block.timestamp + 3600)
+            proposalHash,
+            modelId,
+            messageHash1,
+            signerKey,
+            keccak256("authority-token-l9-001"),
+            uint64(block.timestamp + 3600)
         );
 
+        // Pausa global L10 bloqueia mesmo com autoridade válida registrada.
+        vm.prank(guardian);
+        seamS7.setGlobalPaused(true);
+        ActionGate.GateResult memory resPaused = stage3Gate.executeAction(
+            proposalHash, modelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
+        );
+        assertFalse(resPaused.approved, "pausa global L10 deve bloquear execucao");
+        assertEq(resPaused.reasonCode, ReasonCodes.REJECTED_SEAM_S7_FAILED);
+        assertEq(stage3Gate.lastTerminalState(), ReasonCodes.G_FAIL);
+
+        // Retoma e aprova com autoridade registrada.
+        vm.prank(guardian);
+        seamS7.setGlobalPaused(false);
         ActionGate.GateResult memory resApproved = stage3Gate.executeAction(
             proposalHash, modelId, 1, PROMPT, sig1, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         assertTrue(resApproved.approved, "autoridade L9 registrada deve aprovar execucao");
         assertEq(resApproved.reasonCode, ReasonCodes.APPROVED);
-        assertEq(stage3Gate.lastTerminalState(), ReasonCodes.APPROVED);
-        assertTrue(
-            stage3Gate.receiptSeamS7Digest(resApproved.receiptHash) != bytes32(0),
-            "recibo aprovado deve ancorar digest S7 nao nulo"
-        );
+        assertTrue(stage3Gate.receiptSeamS7Digest(resApproved.receiptHash) != bytes32(0));
 
-        // 4. Após revogação fail-closed de um atestado L9 -> curto-circuito em G_FAIL sem chamar chat().
+        // Revogação via revokeAuthority bloqueia em G_FAIL.
         bytes32 messageHash2 = stage3Gate.computeMessageHash(proposalHash, modelId, 2, PROMPT);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(anvilDefaultPk, messageHash2);
         bytes memory sig2 = abi.encodePacked(r2, s2, v2);

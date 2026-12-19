@@ -176,6 +176,15 @@ message CommitCertificate {
   bytes canonical_digest = 9;
 }
 
+// ACAL epistemic discipline (τ) and ablation integrity attestation for L8-L10 fail-closed gating.
+message AcalEpistemicAttestation {
+  string tau_label = 1;
+  string provenance = 2;
+  bool ablation_integrity_ok = 3;
+  uint64 calibration_error_e6 = 4;
+  bytes attestation_digest = 5;
+}
+
 // Typed L8/L9 authority token conditioned on an approved lean4-ffi FormalVerdict and CommitCertificate.
 message AuthorityToken {
   string protocol_version = 1;
@@ -190,6 +199,7 @@ message AuthorityToken {
   bytes canonical_digest = 10;
   bytes signer_public_key = 11;
   bytes signature = 12;
+  AcalEpistemicAttestation acal_attestation = 13;
 }
 
 // Layer 3: Signed formal verification verdict emitted by `arkhe-agi-lean-bridge`.
@@ -361,6 +371,7 @@ message CoherenceReport {
   bytes canonical_digest = 10;
   bytes signer_public_key = 11;
   bytes signature = 12;
+  AcalEpistemicAttestation acal_attestation = 13;
 }
 
 // Layer L10: Signed collective network quarantine order propagated across peer hubs.
@@ -408,6 +419,7 @@ message CorrelatedAuditRecord {
   bytes canonical_digest = 12;
   bytes signer_public_key = 13;
   bytes signature = 14;
+  AcalEpistemicAttestation acal_attestation = 15;
 }
 
 // Layer L10: Per-intent effect vector submitted to the fail-closed emergent effect aggregator.

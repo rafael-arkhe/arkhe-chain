@@ -39,6 +39,8 @@ CONTRACTS = (
     "LeanIMTPlus",
     "ISeamS6",
     "SeamS6AxiomaticCore",
+    "ISeamS7",
+    "SeamS7AuthorityVerifier",
 )
 
 AGIEVM_ROOT = Path(__file__).resolve().parent.parent

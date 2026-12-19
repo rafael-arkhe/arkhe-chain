@@ -45,6 +45,9 @@ pub enum TauEpistemicStatus {
     Reportado,
     /// Evidência ou medição ausente (`NÃO ENCONTRADO`).
     NaoEncontrado,
+    /// Regime operacional fora do envelope calibrado (OOD / regime-shift):
+    /// rebaixamento fail-closed que bloqueia promoção silenciosa (`HOLD`).
+    Hold,
 }
 
 impl TauEpistemicStatus {
@@ -56,6 +59,7 @@ impl TauEpistemicStatus {
             Self::ConfirmadoRuntimeVerificado => "CONFIRMADO",
             Self::Reportado => "REPORTADO",
             Self::NaoEncontrado => "NÃO ENCONTRADO",
+            Self::Hold => "HOLD",
         }
     }
 
@@ -63,7 +67,7 @@ impl TauEpistemicStatus {
     pub fn is_valid_tau_label(label: &str) -> bool {
         matches!(
             label,
-            "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE" | "NÃO ENCONTRADO"
+            "CONFIRMADO" | "REPORTADO" | "DERIVADO" | "HIPÓTESE" | "NÃO ENCONTRADO" | "HOLD"
         )
     }
 }
