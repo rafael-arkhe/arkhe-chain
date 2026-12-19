@@ -295,7 +295,43 @@ fn license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, St
     (i, w, p, s)
 }
 
+#[derive(serde::Deserialize)]
+struct GoldenZkSpdxReceiptFixture {
+    guest_image_id: [u8; 32],
+    public_inputs: ZkSpdxPublicInputs,
+    journal_digest: Digest32,
+    journal_bytes_b64: String,
+    seal_bytes_b64: String,
+}
+
+/// Carrega o recibo ZK-SPDX determinístico (golden fixture) gerado pelo workspace `prover/`.
+fn load_golden_zk_spdx_receipt() -> ZkSpdxReceipt {
+    use base64::Engine as _;
+
+    let raw: GoldenZkSpdxReceiptFixture =
+        serde_json::from_str(include_str!("fixtures/spdx_zk_receipt_golden.json"))
+            .expect("golden fixture ZK-SPDX deve ser JSON válido");
+    let journal_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.journal_bytes_b64)
+        .expect("journal_bytes_b64 do golden fixture ZK-SPDX deve ser base64 válido");
+    let seal_bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.seal_bytes_b64)
+        .expect("seal_bytes_b64 do golden fixture ZK-SPDX deve ser base64 válido");
+
+    ZkSpdxReceipt {
+        guest_image_id: raw.guest_image_id,
+        public_inputs: raw.public_inputs,
+        journal_digest: raw.journal_digest,
+        journal_bytes,
+        seal_bytes,
+    }
+}
+
 fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy, Store) {
+    assert_eq!(
+        expr, "MIT AND BSD-2-Clause",
+        "o golden fixture ZK-SPDX corresponde à expressão determinística \"MIT AND BSD-2-Clause\""
+    );
     let artifact = b"confidential enterprise artifact".to_vec();
     let checksum: String = sha256(&artifact)
         .iter()
@@ -327,15 +363,16 @@ fn zk_license_fixture(expr: &str) -> (WorkIntent, WorkerExecutionRecord, Policy,
         tee_config: None,
         sigstore_oidc_policy: None,
     };
-    let sbom_sig = spdx_zk::sign_sbom_digest(input.sbom_digest(), &issuer_key);
-    let witness = arkhe_spdx_prover::SpdxZkGuestWitness {
-        input: input.clone(),
-        sbom_issuer_signature_hex: sbom_sig,
-        policy_registry: registry,
-        blinding_salt: [0xA5u8; 32],
-    };
-    let receipt = arkhe_spdx_prover::prove_spdx_zk(&witness, &spec).unwrap();
+    // Valida o recibo STARK determinístico contra arkhe-verify-core sem invocar arkhe-spdx-prover.
+    let receipt = load_golden_zk_spdx_receipt();
+    spdx_zk::verify_spdx_zk_receipt(&receipt, &spec)
+        .expect("recibo ZK-SPDX determinístico deve validar em arkhe-verify-core");
     let output = license_pco::propose_output(&input);
+    assert_eq!(receipt.public_inputs.sbom_digest, output.sbom_digest);
+    assert_eq!(
+        receipt.public_inputs.artifact_digest,
+        output.artifact_digest
+    );
     let (i, w) = base(
         receipt.journal_digest,
         output.digest(),
