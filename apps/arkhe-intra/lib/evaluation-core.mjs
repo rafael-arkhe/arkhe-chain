@@ -173,6 +173,37 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 export const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : canonical(value)).digest('hex');
+export const canonicalHarnessContractVersion = 'arkhe.canonical-harness-spec.v1';
+export const CANONICAL_HARNESS_PROMPT = 'arkhe-eval-canonical-prompt/v1: resolva cada tarefa usando exclusivamente a lista fechada de ferramentas declaradas, sem scaffolding ou overrides de prompt por benchmark.';
+export const CANONICAL_HARNESS_TOOLS = Object.freeze(['read', 'calculate']);
+export const CANONICAL_HARNESS_SPLITS = Object.freeze(['dev', 'held_out', 'ood']);
+export const FORBIDDEN_HARNESS_OVERRIDE_KEYS = Object.freeze([
+  'suitePromptOverrides',
+  'benchmarkScaffolding',
+  'perSuiteSystemPrompt',
+]);
+export function computeHarnessDigest(spec = CanonicalHarnessSpec) {
+  return hash({
+    contractVersion: spec.contractVersion,
+    harnessId: spec.harnessId,
+    promptDigest: spec.promptDigest,
+    allowedTools: [...spec.allowedTools].sort(),
+    splits: [...(spec.splits || CANONICAL_HARNESS_SPLITS)].sort(),
+    forbidSuiteOverrides: spec.forbidSuiteOverrides === true,
+  });
+}
+const canonicalHarnessBody = Object.freeze({
+  contractVersion: canonicalHarnessContractVersion,
+  harnessId: 'arkhe-canonical-harness/v1',
+  promptDigest: hash(CANONICAL_HARNESS_PROMPT),
+  allowedTools: CANONICAL_HARNESS_TOOLS,
+  splits: CANONICAL_HARNESS_SPLITS,
+  forbidSuiteOverrides: true,
+});
+export const CanonicalHarnessSpec = Object.freeze({
+  ...canonicalHarnessBody,
+  harnessDigest: computeHarnessDigest(canonicalHarnessBody),
+});
 function random(seed,label) { let counter=0; return (min,max)=>min+(createHmac('sha256',seed).update(label+':'+counter++).digest().readUInt32BE()%(max-min+1)); }
 function expression(rng,depth) {
   if (!depth) {const value=rng(-12,12); return {input:value,answer:value};}
