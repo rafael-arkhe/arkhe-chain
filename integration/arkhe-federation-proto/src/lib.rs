@@ -96,7 +96,7 @@ pub use pb::{
     MetaRegretStep, NetworkQuarantineOrder, PreferenceMetrics, PrepareVote, ProposeRequest,
     ProposeResponse, ProposeVerdictRequest, ProposeVerdictResponse, QuarantineAck,
     RegionalHubIdentity, VectorClockEntry, VerifyProposalRequest, VerifyProposalResponse,
-    WorkIntent,
+    WorkIntent, WorkloadIdentityBinding,
 };
 
 /// Erros fail-closed de contrato, criptografia, versão de protocolo e identidade mTLS.
@@ -169,6 +169,9 @@ pub enum ContractError {
     /// Violação de disciplina epistêmica `τ`, proveniência ACAL ou alegação de consciência fenomenal.
     #[error("ACAL epistemic discipline violation: {0}")]
     EpistemicDisciplineViolation(String),
+    /// Identidade de carga (`WorkloadIdentityBinding`) ausente, inválida ou divergente da lista confiável.
+    #[error("invalid or untrusted WorkloadIdentityBinding: {0}")]
+    InvalidWorkloadIdentity(String),
 }
 
 /// Rótulos epistemológicos canônicos (`τ`) aceitos pelo contrato ACAL.
@@ -262,6 +265,98 @@ fn push_acal_attestation(buf: &mut Vec<u8>, att: Option<&AcalEpistemicAttestatio
         push_bool(buf, a.ablation_integrity_ok);
         push_u64(buf, a.calibration_error_e6);
         push_len_prefixed(buf, &a.attestation_digest);
+    }
+}
+
+/// Valida em modo fail-closed que [`WorkloadIdentityBinding`] está presente e íntegro.
+///
+/// Rejeita ausência de vínculo, `workload_id` vazio, `binary_sha256` ou
+/// `trusted_base_manifest_digest` com comprimento diferente de 32 bytes ou zerado,
+/// e `compiler_version` vazio.
+pub fn validate_workload_identity_binding(
+    binding: Option<&WorkloadIdentityBinding>,
+) -> Result<&WorkloadIdentityBinding, ContractError> {
+    let binding = binding.ok_or_else(|| {
+        ContractError::InvalidWorkloadIdentity("missing WorkloadIdentityBinding".into())
+    })?;
+    if binding.workload_id.trim().is_empty() {
+        return Err(ContractError::InvalidWorkloadIdentity(
+            "workload_id must be non-empty".into(),
+        ));
+    }
+    if binding.binary_sha256.len() != 32 || binding.binary_sha256.iter().all(|&b| b == 0) {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "binary_sha256 must be 32 non-zero bytes, got {}",
+            binding.binary_sha256.len()
+        )));
+    }
+    if binding.trusted_base_manifest_digest.len() != 32
+        || binding.trusted_base_manifest_digest.iter().all(|&b| b == 0)
+    {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "trusted_base_manifest_digest must be 32 non-zero bytes, got {}",
+            binding.trusted_base_manifest_digest.len()
+        )));
+    }
+    if binding.compiler_version.trim().is_empty() {
+        return Err(ContractError::InvalidWorkloadIdentity(
+            "compiler_version must be non-empty".into(),
+        ));
+    }
+    Ok(binding)
+}
+
+/// Valida [`WorkloadIdentityBinding`] contra a lista de cargas confiáveis do hub em modo fail-closed.
+pub fn validate_workload_identity_against_trusted<'a>(
+    binding: Option<&'a WorkloadIdentityBinding>,
+    trusted_workloads: &[WorkloadIdentityBinding],
+) -> Result<&'a WorkloadIdentityBinding, ContractError> {
+    let binding = validate_workload_identity_binding(binding)?;
+    if trusted_workloads.is_empty() {
+        return Err(ContractError::InvalidWorkloadIdentity(
+            "hub trusted workload allowlist is empty".into(),
+        ));
+    }
+    let matched_id = trusted_workloads
+        .iter()
+        .find(|trusted| trusted.workload_id == binding.workload_id);
+    let Some(expected) = matched_id else {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "workload_id '{}' is not in hub trusted workloads",
+            binding.workload_id
+        )));
+    };
+    if expected.binary_sha256 != binding.binary_sha256 {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "binary_sha256 mismatch for workload_id '{}'",
+            binding.workload_id
+        )));
+    }
+    if expected.trusted_base_manifest_digest != binding.trusted_base_manifest_digest {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "trusted_base_manifest_digest mismatch for workload_id '{}'",
+            binding.workload_id
+        )));
+    }
+    if expected.compiler_version != binding.compiler_version {
+        return Err(ContractError::InvalidWorkloadIdentity(format!(
+            "compiler_version mismatch for workload_id '{}': expected '{}', got '{}'",
+            binding.workload_id, expected.compiler_version, binding.compiler_version
+        )));
+    }
+    Ok(binding)
+}
+
+fn push_workload_identity_binding(buf: &mut Vec<u8>, binding: Option<&WorkloadIdentityBinding>) {
+    match binding {
+        Some(b) => {
+            buf.push(1);
+            push_str(buf, &b.workload_id);
+            push_len_prefixed(buf, &b.binary_sha256);
+            push_len_prefixed(buf, &b.trusted_base_manifest_digest);
+            push_str(buf, &b.compiler_version);
+        }
+        None => buf.push(0),
     }
 }
 
@@ -780,16 +875,18 @@ pub fn canonical_commit_certificate_digest(msg: &CommitCertificate) -> [u8; 32] 
         push_len_prefixed(&mut buf, &vote.signer_public_key);
         push_len_prefixed(&mut buf, &vote.signature);
     }
+    push_workload_identity_binding(&mut buf, msg.workload_identity.as_ref());
     blake3_domain(DOMAIN_COMMIT_CERTIFICATE, &buf)
 }
 
-/// Verifica um [`CommitCertificate`] em modo fail-closed (quórum `k`-de-`n` distinto, `lean4-ffi`, relógios monotônicos).
+/// Verifica um [`CommitCertificate`] em modo fail-closed (quórum `k`-de-`n` distinto, `lean4-ffi`, relógios monotônicos e `WorkloadIdentityBinding`).
 pub fn verify_commit_certificate(
     cert: &CommitCertificate,
     trusted_verifiers: &[VerifyingKey],
     required_quorum: u32,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&cert.protocol_version)?;
+    validate_workload_identity_binding(cert.workload_identity.as_ref())?;
     let expected_digest = canonical_commit_certificate_digest(cert);
     if cert.canonical_digest.len() != 32 {
         return Err(ContractError::InvalidLength {
@@ -943,6 +1040,7 @@ pub fn canonical_attestation_digest(msg: &CrossValidationAttestation) -> [u8; 32
     push_bool(&mut buf, msg.approved);
     push_i64(&mut buf, i64::from(msg.verdict_code));
     push_i64(&mut buf, msg.attested_at_unix);
+    push_workload_identity_binding(&mut buf, msg.workload_identity.as_ref());
     blake3_domain(DOMAIN_CROSS_VALIDATION_ATTESTATION, &buf)
 }
 
@@ -957,12 +1055,13 @@ pub fn sign_attestation(msg: &mut CrossValidationAttestation, key: &SigningKey) 
     digest
 }
 
-/// Verifica versão de protocolo, digest BLAKE3 e assinatura Ed25519 de uma [`CrossValidationAttestation`].
+/// Verifica versão de protocolo, `WorkloadIdentityBinding`, digest BLAKE3 e assinatura Ed25519 de uma [`CrossValidationAttestation`].
 pub fn verify_attestation(
     msg: &CrossValidationAttestation,
     expected_key: &VerifyingKey,
 ) -> Result<[u8; 32], ContractError> {
     ensure_protocol_version(&msg.protocol_version)?;
+    validate_workload_identity_binding(msg.workload_identity.as_ref())?;
     let expected = canonical_attestation_digest(msg);
     verify_digest_and_signature(
         "CrossValidationAttestation",
@@ -1982,6 +2081,12 @@ mod tests {
             canonical_digest: vec![],
             signer_public_key: vec![],
             signature: vec![],
+            workload_identity: Some(WorkloadIdentityBinding {
+                workload_id: "spiffe://arkhe.local/ns/l9/sa/verifier-hub-us-east".into(),
+                binary_sha256: vec![0x11; 32],
+                trusted_base_manifest_digest: vec![0x22; 32],
+                compiler_version: "rustc-1.85.0".into(),
+            }),
         };
         let d_att = sign_attestation(&mut att, &k_hub);
         assert_eq!(
@@ -1991,6 +2096,13 @@ mod tests {
         assert!(matches!(
             verify_attestation(&att, &k_other.verifying_key()),
             Err(ContractError::UntrustedSigner { .. })
+        ));
+        let mut att_no_workload = att.clone();
+        att_no_workload.workload_identity = None;
+        sign_attestation(&mut att_no_workload, &k_hub);
+        assert!(matches!(
+            verify_attestation(&att_no_workload, &k_hub.verifying_key()),
+            Err(ContractError::InvalidWorkloadIdentity(_))
         ));
 
         let mut report = CoherenceReport {

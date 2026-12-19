@@ -60,6 +60,8 @@ pub enum FederationVerifyError {
     InvalidAuthorityToken(&'static str),
     #[error("FAIL_CLOSED: causal binding mismatch: {0}")]
     CausalBindingMismatch(&'static str),
+    #[error("FAIL_CLOSED: invalid WorkloadIdentityBinding: {0}")]
+    InvalidWorkloadIdentity(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +133,14 @@ pub struct PrepareVoteClaim {
     pub signature: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkloadIdentityBindingClaim {
+    pub workload_id: String,
+    pub binary_sha256: Vec<u8>,
+    pub trusted_base_manifest_digest: Vec<u8>,
+    pub compiler_version: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitCertificateClaim {
     pub protocol_version: String,
@@ -143,6 +153,8 @@ pub struct CommitCertificateClaim {
     pub commit_clock: Option<LogicalClockClaim>,
     pub votes: Vec<PrepareVoteClaim>,
     pub canonical_digest: Vec<u8>,
+    #[serde(default)]
+    pub workload_identity: Option<WorkloadIdentityBindingClaim>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +313,22 @@ fn push_logical_clock(buf: &mut Vec<u8>, clock: Option<&LogicalClockClaim>) {
                 push_str(buf, &entry.node_id);
                 push_u64(buf, entry.counter);
             }
+        }
+        None => buf.push(0),
+    }
+}
+
+fn push_workload_identity_binding(
+    buf: &mut Vec<u8>,
+    binding: Option<&WorkloadIdentityBindingClaim>,
+) {
+    match binding {
+        Some(b) => {
+            buf.push(1);
+            push_str(buf, &b.workload_id);
+            push_len_prefixed(buf, &b.binary_sha256);
+            push_len_prefixed(buf, &b.trusted_base_manifest_digest);
+            push_str(buf, &b.compiler_version);
         }
         None => buf.push(0),
     }
@@ -506,11 +534,43 @@ pub fn verify_federated_execution_receipt(
         });
     }
 
-    // 3b. CommitCertificate — k-of-n distinct pinned verifier signatures + monotonic logical clock.
+    // 3b. CommitCertificate — k-of-n distinct pinned verifier signatures + monotonic logical clock + WorkloadIdentityBinding.
     check_version(
         "CommitCertificate",
         &bundle.commit_certificate.protocol_version,
     )?;
+    let cert_workload = bundle.commit_certificate.workload_identity.as_ref().ok_or(
+        FederationVerifyError::InvalidWorkloadIdentity(
+            "missing commit_certificate.workload_identity",
+        ),
+    )?;
+    if cert_workload.workload_id.trim().is_empty() {
+        return Err(FederationVerifyError::InvalidWorkloadIdentity(
+            "empty commit_certificate.workload_identity.workload_id",
+        ));
+    }
+    if cert_workload.binary_sha256.len() != 32
+        || cert_workload.binary_sha256.iter().all(|&b| b == 0)
+    {
+        return Err(FederationVerifyError::InvalidWorkloadIdentity(
+            "invalid commit_certificate.workload_identity.binary_sha256",
+        ));
+    }
+    if cert_workload.trusted_base_manifest_digest.len() != 32
+        || cert_workload
+            .trusted_base_manifest_digest
+            .iter()
+            .all(|&b| b == 0)
+    {
+        return Err(FederationVerifyError::InvalidWorkloadIdentity(
+            "invalid commit_certificate.workload_identity.trusted_base_manifest_digest",
+        ));
+    }
+    if cert_workload.compiler_version.trim().is_empty() {
+        return Err(FederationVerifyError::InvalidWorkloadIdentity(
+            "empty commit_certificate.workload_identity.compiler_version",
+        ));
+    }
     let commit_clock = bundle.commit_certificate.commit_clock.as_ref().ok_or(
         FederationVerifyError::NonMonotonicLogicalClock("missing commit_certificate.commit_clock"),
     )?;
@@ -543,6 +603,10 @@ pub fn verify_federated_execution_receipt(
         push_len_prefixed(&mut cbuf, &vote.signer_public_key);
         push_len_prefixed(&mut cbuf, &vote.signature);
     }
+    push_workload_identity_binding(
+        &mut cbuf,
+        bundle.commit_certificate.workload_identity.as_ref(),
+    );
     let commit_certificate_digest = blake3_domain(DOMAIN_COMMIT_CERTIFICATE, &cbuf);
     if bundle.commit_certificate.canonical_digest.len() != 32 {
         return Err(FederationVerifyError::InvalidLength {
