@@ -534,7 +534,7 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
     use arkhe_federation_proto::{
         sign_coherence_report, sign_quarantine_ack, verify_quarantine_order, CoherenceReport,
         FederationQuarantineService, FederationQuarantineServiceServer, MtlsMaterials,
-        NetworkQuarantineOrder, QuarantineAck, PROTOCOL_VERSION,
+        NetworkQuarantineOrder, OodHoldState, QuarantineAck, PROTOCOL_VERSION,
     };
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -583,6 +583,7 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
                 acked_at_unix: 1_735_000_201,
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             sign_quarantine_ack(&mut ack, &self.peer_key);
             Ok(Response::new(ack))
@@ -777,6 +778,7 @@ async fn coherence_drop_triggers_network_quarantine_across_peers() {
         signer_public_key: Vec::new(),
         signature: Vec::new(),
         acal_attestation: None,
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report, &reporter_key);
 
@@ -967,8 +969,8 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
         sign_coherence_report, sign_quarantine_ack, validate_request_peer_identity,
         verify_quarantine_ack, verify_quarantine_order, CoherenceReport,
         FederationQuarantineService, FederationQuarantineServiceClient,
-        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, QuarantineAck,
-        PROTOCOL_VERSION,
+        FederationQuarantineServiceServer, MtlsMaterials, NetworkQuarantineOrder, OodHoldState,
+        QuarantineAck, PROTOCOL_VERSION,
     };
     use ed25519_dalek::VerifyingKey;
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
@@ -1016,6 +1018,7 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
                 acked_at_unix: 1_735_000_500,
                 signer_public_key: Vec::new(),
                 signature: Vec::new(),
+                ood_hold_state: OodHoldState::Quarantined as i32,
             };
             sign_quarantine_ack(&mut ack, &self.key);
             Ok(tonic::Response::new(ack))
@@ -1160,6 +1163,7 @@ async fn gateway_binary_relays_coherence_to_quarantine_mesh() {
         signer_public_key: Vec::new(),
         signature: Vec::new(),
         acal_attestation: None,
+        ood_hold_state: OodHoldState::OodHold as i32,
     };
     sign_coherence_report(&mut report, &reporter_key);
 
