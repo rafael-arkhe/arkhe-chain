@@ -104,6 +104,10 @@ DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD = 0.15
 DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD = 3.0
 DEFAULT_REGIME_Z_SCORE_THRESHOLD = 2.5
 DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD = 0.12
+DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY = 0.60
+DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP = 0.05
+DEFAULT_MAX_ADAPTATION_INTERACTIONS = 50
+DEFAULT_OOD_SHIFT_THRESHOLD = 0.10
 DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST = 3
 DEFAULT_CONFIDENCE_LEVEL = 0.95
 _MIN_UNCERTAINTY_HALF_WIDTH = 0.02
@@ -248,6 +252,24 @@ class AvcProxyVector:
     calibration_quality: float
     retention: float
     composite_index: float
+
+
+@dataclass(frozen=True)
+class ContinualEfficiencyMetric:
+    """Métrica falsificável de eficiência amostral contínua e anti-esquecimento sob shift OOD."""
+
+    adaptation_curve: tuple[tuple[int, float], ...]
+    prior_domain_retention_before: float
+    prior_domain_retention_after: float
+    ood_shift_magnitude: float
+    sample_efficiency_score: float
+    prior_domain_retention_delta: float
+    forgetting_magnitude: float
+    interactions_budget: int
+    passes_efficiency_gate: bool
+    passes_retention_gate: bool
+    gate_passed: bool
+    failure_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2511,7 +2533,11 @@ __all__ = [
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
     "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
+    "DEFAULT_MAX_ADAPTATION_INTERACTIONS",
+    "DEFAULT_MAX_PRIOR_DOMAIN_RETENTION_DROP",
+    "DEFAULT_MIN_CONTINUAL_SAMPLE_EFFICIENCY",
     "DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST",
+    "DEFAULT_OOD_SHIFT_THRESHOLD",
     "DEFAULT_PROXY_WEIGHTS",
     "DEFAULT_REGIME_MEAN_SHIFT_THRESHOLD",
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
@@ -2537,6 +2563,7 @@ __all__ = [
     "AvcTrendEstimate",
     "AvcViabilityObservatory",
     "BacktestStepResult",
+    "ContinualEfficiencyMetric",
     "EligibleAvcObservation",
     "ForecastAdmissibility",
     "ForecastMisuseError",
