@@ -1160,6 +1160,7 @@ dependencies = [
  "arkhe-rag",
  "arkhe-world-model",
  "llguidance",
+ "ring",
  "serde",
  "serde_json",
 ]
@@ -1487,6 +1488,8 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-lean-bridge",
  "arkhe-cognition-sdk",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
+ "hex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2369,6 +2372,7 @@ version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
  "arkhe-cognition-sdk",
+ "arkhe-metacognition",
  "arkhe-perception-posix",
  "llguidance",
  "serde",
@@ -2706,6 +2710,7 @@ dependencies = [
  "arkhe-observability",
  "arkhe-onchain-client",
  "arkhe-perception",
+ "arkhe-pqc-core 0.1.0 (git+https://github.com/rafael-arkhe/arkhe?rev=bf934663c24a79a98a0cbae56f98b40165807dde)",
  "arkhe-rag",
  "arkhe-runtime-client",
  "arkhe-safety-daemon",
@@ -2823,6 +2828,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "libc",
+ "metrics",
  "rcgen",
  "serde",
  "serde_json",

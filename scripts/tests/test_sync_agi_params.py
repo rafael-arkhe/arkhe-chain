@@ -86,6 +86,10 @@ class SyncAgiParamsTests(unittest.TestCase):
             for rel in (
                 "formal/bundle.lock.json",
                 lock["cache_path"],
+                "formal/lean-llm-agi/AGIKernel.lean",
+                "formal/lean-llm-agi/lakefile.toml",
+                "formal/lean-llm-agi/lean-toolchain",
+                "formal/lean-llm-agi/build-manifest.json",
                 "verification/artifacts/arkhe_verify_invariants.wasm",
                 "verification/artifacts/arkhe_verify_invariants.sha256.json",
             ):
@@ -105,6 +109,56 @@ class SyncAgiParamsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(sync_agi_params.main(["--check", "--root", str(tmp_root)]), 1)
+
+    def test_build_manifest_and_lean_headers_match_bundle(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import sync_agi_params
+        finally:
+            sys.path.pop(0)
+
+        lock = sync_agi_params.load_lockfile(ROOT / "formal" / "bundle.lock.json")
+        bundle_files = sync_agi_params.load_verified_bundle_files(ROOT, lock)
+        params = sync_agi_params.parse_agi_params(bundle_files["agi_params.json"])
+        abi = sync_agi_params.parse_abi_manifest(bundle_files["agi_kernel_abi.json"])
+
+        # Valida que os arquivos versionados no repositório correspondem ao bundle canônico
+        lean_params_text = (ROOT / sync_agi_params.LEAN_PARAMS_REL).read_text(encoding="utf-8")
+        self.assertEqual(lean_params_text, sync_agi_params.render_lean_params_module(params))
+        self.assertIn("def kernel_contraction_factor : ℝ := 0.9", lean_params_text)
+        self.assertIn("def kernel_max_safety_drop : ℝ := 0.05", lean_params_text)
+        self.assertIn("def kernel_max_utility_drop : ℝ := 0.05", lean_params_text)
+
+        c_header_text = (ROOT / sync_agi_params.C_HEADER_REL).read_text(encoding="utf-8")
+        self.assertEqual(c_header_text, sync_agi_params.render_c_header(params, abi))
+        self.assertIn("#define ARKHE_AGI_CONTRACTION_FACTOR_E6    900000ULL", c_header_text)
+        self.assertIn("#define ARKHE_AGI_MAX_SAFETY_DROP_E6       50000ULL", c_header_text)
+        self.assertIn("#define ARKHE_AGI_MAX_UTILITY_DROP_E6      50000ULL", c_header_text)
+
+        sync_agi_params.verify_build_manifest_parity(ROOT, abi)
+
+        # Valida detecção fail-closed de deriva de hash em build-manifest.json
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            for rel in (
+                "formal/lean-llm-agi/AGIKernel.lean",
+                "formal/lean-llm-agi/AGIKernelParams.lean",
+                "formal/lean-llm-agi/agi_validators.h",
+                "formal/lean-llm-agi/lakefile.toml",
+                "formal/lean-llm-agi/lean-toolchain",
+                "formal/lean-llm-agi/build-manifest.json",
+            ):
+                dst = tmp_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+
+            manifest_path = tmp_root / sync_agi_params.BUILD_MANIFEST_REL
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["sources"]["AGIKernelParams.lean"]["sha256"] = "0" * 64
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "FAIL_CLOSED: SHA-256 divergente"):
+                sync_agi_params.verify_build_manifest_parity(tmp_root, abi)
 
     def _base_valid_params(self) -> dict[str, float]:
         return {

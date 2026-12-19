@@ -339,12 +339,45 @@ describe('Melodic Lab WCAG 2.2 targeted remediation', () => {
     expect(curveBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(curveBtn!.className).not.toContain('border-slate-700');
 
+    curveBtn!.click();
+    contourFixture.detectChanges();
+    expect(curveBtn!.classList.contains('border-amber-500')).toBe(true);
+    expect(curveBtn!.className).not.toContain('border-amber-500/40');
+
     const tableToggleBtn = contourEl.querySelector<HTMLButtonElement>(
       'button[aria-controls="melodic-contour-data-table"]',
     );
     expect(tableToggleBtn).toBeTruthy();
     expect(tableToggleBtn!.classList.contains('melodic-control-border')).toBe(true);
     expect(tableToggleBtn!.className).not.toContain('border-slate-700');
+
+    tableToggleBtn!.click();
+    contourFixture.detectChanges();
+    expect(tableToggleBtn!.classList.contains('border-amber-500')).toBe(true);
+    expect(tableToggleBtn!.className).not.toContain('border-amber-500/40');
+
+    // ReportExportView and PreflightVerificationCard buttons
+    const reportFixture = TestBed.createComponent(ReportExportView);
+    reportFixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(reportFixture.componentInstance.loadingHistory()).toBe(false);
+    });
+    reportFixture.detectChanges();
+    const reportEl = reportFixture.nativeElement as HTMLElement;
+    for (const label of ['Copiar JSON', 'Salvar análise no servidor', 'Atualizar histórico', 'Copiar comando']) {
+      const btn = Array.from(reportEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes(label),
+      );
+      expect(btn, `Expected button "${label}"`).toBeTruthy();
+      expect(btn!.classList.contains('melodic-control-border')).toBe(true);
+      expect(btn!.className).not.toContain('border-slate-700');
+    }
+    const downloadJsonBtn = Array.from(reportEl.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Baixar arkhe_report.json'),
+    );
+    expect(downloadJsonBtn).toBeTruthy();
+    expect(downloadJsonBtn!.classList.contains('border-amber-500')).toBe(true);
+    expect(downloadJsonBtn!.className).not.toContain('border-amber-500/40');
 
     // ScriptViewerModal copy button
     const scriptFixture = TestBed.createComponent(ScriptViewerModal);

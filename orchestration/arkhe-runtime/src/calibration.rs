@@ -7,6 +7,7 @@
 //! unified assessments via `arkhe_metacognition::assess_with_snapshot`.
 
 use crate::{
+    http_auth::{AuthenticatedActor, SCOPE_CALIBRATION_READ, SCOPE_CALIBRATION_WRITE},
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -29,7 +30,7 @@ use arkhe_wormgraph::postgres::{
     PgWormGraph,
 };
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Extension, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -1415,11 +1416,11 @@ fn map_http_error(err: CalibrationError, locale: Locale) -> HttpApiError {
 
 async fn require_calibration_auth(
     State(ep): State<Arc<CalibrationEndpoint>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    crate::http_auth::authenticate_delegated_bearer(
+    let auth = crate::http_auth::authenticate_delegated_bearer(
         request.headers(),
         crate::http_auth::DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1430,15 +1431,18 @@ async fn require_calibration_auth(
         },
         locale,
     )?;
+    request.extensions_mut().insert(auth);
     Ok(next.run(request).await)
 }
 
 async fn submit_prediction(
     State(ep): State<Arc<CalibrationEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<PredictionSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_prediction(&req)
@@ -1453,10 +1457,12 @@ async fn submit_prediction(
 
 async fn submit_outcome(
     State(ep): State<Arc<CalibrationEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<OutcomeSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_outcome(&req)
@@ -1467,10 +1473,12 @@ async fn submit_outcome(
 
 async fn submit_pair(
     State(ep): State<Arc<CalibrationEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ResolvedPairSubmission>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_CALIBRATION_WRITE, locale)?;
     let receipt = ep
         .service
         .ingest_pair(&req)
@@ -1481,10 +1489,12 @@ async fn submit_pair(
 
 async fn get_cohort_snapshot(
     State(ep): State<Arc<CalibrationEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Path(cohort_hex): Path<String>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_CALIBRATION_READ, locale)?;
     let cohort_digest = parse_digest(&cohort_hex).map_err(|_| {
         HttpApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1521,10 +1531,12 @@ async fn get_cohort_snapshot(
 
 async fn assess_handler(
     State(ep): State<Arc<CalibrationEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<AssessRequest>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_CALIBRATION_READ, locale)?;
     let cohort_digest = cohort_digest_for_id(&req.cohort_id)
         .map_err(|e| map_http_error(CalibrationError::InvalidInput(e), locale))?;
     let input_digest = parse_digest(&req.input_digest).map_err(|_| {
