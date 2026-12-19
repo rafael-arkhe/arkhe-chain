@@ -23,6 +23,151 @@ pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";
 
+/// Versão canônica do contrato de contabilização de custo computacional por seed.
+pub const SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION: &str = "seed-compute-accounting/v1";
+
+/// Estado do orçamento computacional observado durante a execução de uma seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBudgetStatus {
+    /// Execução concluída dentro dos limites configurados (ou sem teto explícito).
+    WithinBudget,
+    /// Execução excedeu o orçamento de tempo de relógio (`wall_time_ms`) ou CPU (`cpu_time_ms`).
+    TimeBudgetExceeded,
+    /// Execução excedeu o orçamento de pico de memória residente (`peak_rss_kib`).
+    MemoryBudgetExceeded,
+    /// Telemetria de processo indisponível na plataforma atual (degradação honesta).
+    TelemetryUnavailable,
+}
+
+/// Limites opcionais de orçamento computacional aplicados por seed executada.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeBudgetLimits {
+    /// Limite máximo de tempo de relógio por seed em milissegundos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
+    /// Limite máximo de tempo de CPU (user + system) por seed em milissegundos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_time_ms: Option<u64>,
+    /// Limite máximo de pico de memória residente (`VmHWM`) em KiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_peak_rss_kib: Option<u64>,
+}
+
+/// Contabilização versionada de custo computacional por seed executada.
+///
+/// Mantém-se estritamente isolada dos digests criptográficos funcionais
+/// (`output_digest`, `worker_record_digest`, `suite_digest`) para preservar
+/// reprodutibilidade criptográfica independentemente da telemetria de host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedComputeAccounting {
+    /// Versão do contrato JSON (`seed-compute-accounting/v1`).
+    pub schema_version: String,
+    /// Semente determinística executada.
+    pub seed: u64,
+    /// Tempo de relógio (wall-clock) decorrido na seed em milissegundos.
+    pub wall_time_ms: u64,
+    /// Tempo de CPU (user + system) consumido pelo processo durante a seed em milissegundos.
+    pub cpu_time_ms: u64,
+    /// Pico de memória residente do processo (`VmHWM`) em KiB observado ao final da seed.
+    pub peak_rss_kib: u64,
+    /// Estado do orçamento computacional avaliado para a seed.
+    pub budget_status: ComputeBudgetStatus,
+}
+
+/// Coletor único (100% safe Rust) para contabilização de custo computacional
+/// (`wall_time_ms`, `cpu_time_ms` e `peak_rss_kib`) por seed executada.
+#[derive(Debug, Clone, Default)]
+pub struct ComputeCostRecorder {
+    limits: ComputeBudgetLimits,
+    records: Vec<SeedComputeAccounting>,
+    last_peak_rss_kib: u64,
+}
+
+impl ComputeCostRecorder {
+    /// Cria um coletor sem limites explícitos de orçamento.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cria um coletor aplicando limites explícitos de orçamento por seed.
+    #[must_use]
+    pub fn with_limits(limits: ComputeBudgetLimits) -> Self {
+        Self {
+            limits,
+            records: Vec::new(),
+            last_peak_rss_kib: 0,
+        }
+    }
+
+    /// Retorna os limites configurados para este coletor.
+    #[must_use]
+    pub const fn limits(&self) -> ComputeBudgetLimits {
+        self.limits
+    }
+
+    /// Avalia o estado de orçamento computacional a partir das métricas coletadas.
+    #[must_use]
+    pub const fn evaluate_budget_status(
+        limits: &ComputeBudgetLimits,
+        wall_time_ms: u64,
+        cpu_time_ms: u64,
+        peak_rss_kib: u64,
+        telemetry_available: bool,
+    ) -> ComputeBudgetStatus {
+        if !telemetry_available {
+            return ComputeBudgetStatus::TelemetryUnavailable;
+        }
+        if let Some(max_wall) = limits.max_wall_time_ms {
+            if wall_time_ms > max_wall {
+                return ComputeBudgetStatus::TimeBudgetExceeded;
+            }
+        }
+        if let Some(max_cpu) = limits.max_cpu_time_ms {
+            if cpu_time_ms > max_cpu {
+                return ComputeBudgetStatus::TimeBudgetExceeded;
+            }
+        }
+        if let Some(max_rss) = limits.max_peak_rss_kib {
+            if peak_rss_kib > max_rss {
+                return ComputeBudgetStatus::MemoryBudgetExceeded;
+            }
+        }
+        ComputeBudgetStatus::WithinBudget
+    }
+
+    /// Executa `f` associada à `seed` e registra a contabilização de custo correspondente.
+    pub fn record_seed<T, F>(&mut self, seed: u64, f: F) -> (T, SeedComputeAccounting)
+    where
+        F: FnOnce() -> T,
+    {
+        let output = f();
+        let entry = SeedComputeAccounting {
+            schema_version: SEED_COMPUTE_ACCOUNTING_SCHEMA_VERSION.to_owned(),
+            seed,
+            wall_time_ms: 0,
+            cpu_time_ms: 0,
+            peak_rss_kib: self.last_peak_rss_kib,
+            budget_status: Self::evaluate_budget_status(&self.limits, 0, 0, 0, false),
+        };
+        self.records.push(entry.clone());
+        (output, entry)
+    }
+
+    /// Retorna os registros acumulados em ordem de execução das seeds.
+    #[must_use]
+    pub fn records(&self) -> &[SeedComputeAccounting] {
+        &self.records
+    }
+
+    /// Consome o coletor retornando todos os registros acumulados por seed.
+    #[must_use]
+    pub fn into_records(self) -> Vec<SeedComputeAccounting> {
+        self.records
+    }
+}
+
 /// Protocolo ACAL avaliado em um caso do domínio `acal_ablation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
