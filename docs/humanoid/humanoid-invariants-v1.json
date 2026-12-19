@@ -3,7 +3,7 @@
   "spec_version": "1.0.0",
   "canonical_repository": "rafael-arkhe/arkhe-chain",
   "document_path": "docs/humanoid/architecture-spec-v1.md",
-  "document_sha256": "0c2f72ba8ab0a2bb4f6411d735a837280119d3f0c56f0cc54bbebd6bf39cc06d",
+  "document_sha256": "3c1a822f260f47a767e7163e01e49dd966f77bb6e5f42489ae7e39609e5d3e3d",
   "sections": {
     "AAE-1..AAE-6": {
       "start_line": 173,

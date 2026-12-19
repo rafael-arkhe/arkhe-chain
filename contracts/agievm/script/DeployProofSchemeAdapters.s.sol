@@ -6,11 +6,14 @@ import {Bls12381VerifierAdapter} from "../src/Bls12381VerifierAdapter.sol";
 import {PqStarkVerifierAdapter} from "../src/PqStarkVerifierAdapter.sol";
 import {ProofSchemeRouter} from "../src/ProofSchemeRouter.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
+import {WinterfellAttestationBridgeVerifier} from "../src/WinterfellAttestationBridgeVerifier.sol";
 
 /// @title DeployProofSchemeAdapters
 /// @notice Script Foundry para implantar e registrar `Bls12381VerifierAdapter` e `PqStarkVerifierAdapter`
 ///         com chaves de verificação imutáveis fixadas (fail-closed contra chaves zeradas, inválidas
 ///         ou verificadores mock em redes não-locais).
+///         Quando configurado com quórum cross-chain (`runWithAttestationBridge`), substitui o estado
+///         inativo (`externalVerifier == address(0)`) por `WinterfellAttestationBridgeVerifier`.
 contract DeployProofSchemeAdapters is Script {
     uint256 private constant ANVIL_CHAIN_ID = 31337;
     uint256 private constant HARDHAT_CHAIN_ID = 1337;
@@ -32,6 +35,16 @@ contract DeployProofSchemeAdapters is Script {
         bytes32 pinnedImageId;
         uint32 minSecurityBits;
         address externalVerifier;
+    }
+
+    struct WinterfellBridgeConfig {
+        address governance;
+        bytes32 pinnedImageId;
+        uint32 minSecurityBits;
+        bytes32 sourceChainId;
+        uint64 maxAttestationTtlSecs;
+        address[] attestors;
+        uint256 quorumThreshold;
     }
 
     function run(ProofSchemeRouter router, Bls12381VkConfig calldata blsVk, PqStarkConfig calldata pqCfg)
@@ -62,6 +75,47 @@ contract DeployProofSchemeAdapters is Script {
             if (!isLocalNetwork || pqCfg.externalVerifier != address(0)) {
                 router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
             }
+        }
+
+        vm.stopBroadcast();
+    }
+
+    /// @notice Implanta `Bls12381VerifierAdapter`, `WinterfellAttestationBridgeVerifier` e
+    ///         `PqStarkVerifierAdapter`, substituindo o estado inativo (`externalVerifier == address(0)`)
+    ///         e registrando ambos os esquemas no `ProofSchemeRouter`.
+    function runWithAttestationBridge(
+        ProofSchemeRouter router,
+        Bls12381VkConfig calldata blsVk,
+        WinterfellBridgeConfig calldata pqBridgeCfg
+    )
+        external
+        returns (
+            Bls12381VerifierAdapter blsAdapter,
+            WinterfellAttestationBridgeVerifier bridgeVerifier,
+            PqStarkVerifierAdapter pqAdapter
+        )
+    {
+        vm.startBroadcast();
+
+        blsAdapter = new Bls12381VerifierAdapter(
+            blsVk.pinnedImageId, blsVk.alpha1, blsVk.beta2, blsVk.gamma2, blsVk.delta2, blsVk.ic
+        );
+        bridgeVerifier = new WinterfellAttestationBridgeVerifier(
+            pqBridgeCfg.governance,
+            pqBridgeCfg.pinnedImageId,
+            pqBridgeCfg.minSecurityBits,
+            pqBridgeCfg.sourceChainId,
+            pqBridgeCfg.maxAttestationTtlSecs,
+            pqBridgeCfg.attestors,
+            pqBridgeCfg.quorumThreshold
+        );
+        pqAdapter = new PqStarkVerifierAdapter(
+            pqBridgeCfg.governance, pqBridgeCfg.pinnedImageId, pqBridgeCfg.minSecurityBits, address(bridgeVerifier)
+        );
+
+        if (address(router) != address(0)) {
+            router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+            router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
         }
 
         vm.stopBroadcast();

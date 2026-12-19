@@ -3,6 +3,7 @@
 //! causal validity or AGI capability beyond measured benchmark scores.
 //! External model capabilities are reported separately from Arkhe Rust verifier guarantees.
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
@@ -17,10 +18,11 @@ use arkhe_cognition_sdk::{
 };
 use arkhe_learning::{
     dream_rsi::{
-        evaluate_shadow_run, propose_with_shadow_evidence, HostShadowCaseAttestationPayload,
-        ShadowCase, ShadowComparisonConfig, SignedShadowReportAttestation,
-        HOST_EVAL_ATTESTATION_KIND, HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND,
-        SHADOW_EVAL_KIND, SHADOW_REPORT_PAYLOAD_DOMAIN,
+        evaluate_shadow_run, host_eval_signing_message, propose_with_shadow_evidence,
+        HostShadowCaseAttestationPayload, ShadowCase, ShadowComparisonConfig,
+        SignedShadowReportAttestation, HOST_EVAL_ATTESTATION_KIND,
+        HOST_EVAL_ATTESTATION_PAYLOAD_DOMAIN, ROLLBACK_PLAN_KIND, SHADOW_EVAL_KIND,
+        SHADOW_REPORT_PAYLOAD_DOMAIN, SHADOW_REPORT_SIG_DOMAIN,
     },
     Proposal,
 };
@@ -53,6 +55,7 @@ use arkhe_world_model::{
 use llguidance::api::TopLevelGrammar;
 use llguidance::toktrie::ApproximateTokEnv;
 use llguidance::{Matcher, ParserFactory};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -62,6 +65,103 @@ use std::path::PathBuf;
 
 const BENCH_SUITE_DOMAIN: &[u8] = b"AKG:BENCH:SUITE:v1\0";
 const BENCH_CASE_DOMAIN: &[u8] = b"AKG:BENCH:CASE:v1\0";
+
+/// Semente Ed25519 fixa e explícita usada exclusivamente pelo harness determinístico
+/// de benchmark (`arkhe-eval-worker`) para assinar payloads canônicos de `ShadowRunReport`.
+/// Corresponde à chave pública `2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12`.
+const BENCHMARK_EVALUATOR_SEED: [u8; 32] = [0x42u8; 32];
+
+/// Modo explícito de assinatura de `ShadowRunReport` nos casos `shadow_rsi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportSignatureMode {
+    ValidHostSigner,
+    TamperedSignature,
+}
+
+impl ReportSignatureMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidHostSigner => "valid_host_signer",
+            Self::TamperedSignature => "tampered_signature",
+        }
+    }
+}
+
+/// Interpreta o campo opcional `report_signature_mode` de um caso `shadow_rsi`.
+/// Falha de forma fail-closed para valores desconhecidos ou de tipo inválido.
+fn parse_report_signature_mode(case: &Value, case_id: &str) -> Result<ReportSignatureMode, String> {
+    match case.get("report_signature_mode") {
+        None | Some(Value::Null) => Ok(ReportSignatureMode::ValidHostSigner),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "valid_host_signer" => Ok(ReportSignatureMode::ValidHostSigner),
+            "tampered_signature" => Ok(ReportSignatureMode::TamperedSignature),
+            other => Err(format!(
+                "invalid report_signature_mode {other:?} in {case_id}"
+            )),
+        },
+        Some(_) => Err(format!(
+            "invalid report_signature_mode type in {case_id} (expected string)"
+        )),
+    }
+}
+
+/// Contrato isolado no binário de benchmark para derivar deterministicamente
+/// assinaturas Ed25519 sobre `ShadowRunReport` sem expor autoridade de assinatura
+/// na biblioteca de cognição.
+trait BenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String>;
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String>;
+
+    fn sign_for_mode(
+        &self,
+        report_payload_bytes: &[u8],
+        mode: ReportSignatureMode,
+    ) -> Result<Vec<u8>, String> {
+        let mut signature = self.sign_shadow_report(report_payload_bytes)?;
+        if matches!(mode, ReportSignatureMode::TamperedSignature) {
+            if let Some(first_byte) = signature.first_mut() {
+                *first_byte ^= 0xFF;
+            }
+        }
+        Ok(signature)
+    }
+}
+
+/// Implementação determinística de `BenchmarkHostSigner` com semente Ed25519 fixada.
+struct FixedBenchmarkHostSigner {
+    seed: [u8; 32],
+}
+
+impl Default for FixedBenchmarkHostSigner {
+    fn default() -> Self {
+        Self {
+            seed: BENCHMARK_EVALUATOR_SEED,
+        }
+    }
+}
+
+impl FixedBenchmarkHostSigner {
+    fn key_pair(&self) -> Result<Ed25519KeyPair, String> {
+        Ed25519KeyPair::from_seed_unchecked(&self.seed)
+            .map_err(|_| "failed to construct benchmark Ed25519 host key pair".to_owned())
+    }
+}
+
+impl BenchmarkHostSigner for FixedBenchmarkHostSigner {
+    fn public_key_bytes(&self) -> Result<[u8; 32], String> {
+        let kp = self.key_pair()?;
+        kp.public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| "unexpected benchmark Ed25519 public key length".to_owned())
+    }
+
+    fn sign_shadow_report(&self, report_payload_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let kp = self.key_pair()?;
+        let msg = host_eval_signing_message(SHADOW_REPORT_SIG_DOMAIN, report_payload_bytes);
+        Ok(kp.sign(&msg).as_ref().to_vec())
+    }
+}
 
 fn expression(value: &Value) -> Option<i64> {
     if let Some(number) = value.as_i64() {
@@ -1023,11 +1123,15 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                     .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
                     .collect()
             };
-            let evaluator_pubkey: [u8; 32] = case["evaluator_public_key_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .and_then(|b| b.try_into().ok())
-                .unwrap_or([0u8; 32]);
+            let host_signer = FixedBenchmarkHostSigner::default();
+            let sig_mode = parse_report_signature_mode(case, &case_id)?;
+            let evaluator_pubkey: [u8; 32] = match case.get("evaluator_public_key_hex") {
+                Some(Value::String(hex_str)) => decode_hex(hex_str)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0u8; 32]),
+                None | Some(Value::Null) => host_signer.public_key_bytes()?,
+                Some(_) => [0u8; 32],
+            };
             for (idx, row) in raw_cases.iter().enumerate() {
                 let cid = row["case_id"].as_str().unwrap_or("c").to_owned();
                 let b_ref = Digest32::blake3(
@@ -1100,10 +1204,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             .map_err(|e| e.to_string())?;
 
             let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
-            let report_sig = case["report_signature_hex"]
-                .as_str()
-                .and_then(decode_hex)
-                .unwrap_or_default();
+            let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
             let report_attestation = SignedShadowReportAttestation {
                 report_record_ref: report.report_digest,
                 payload_bytes: report_payload_bytes.clone(),
@@ -1177,6 +1278,7 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
                 details: json!({
                     "eligible_for_proposal": report.eligible_for_proposal,
                     "proposal_admitted": proposal_ok,
+                    "report_signature_mode": sig_mode.as_str(),
                     "score_delta_bps": report.score_delta_bps,
                     "regressions": report.regressions,
                     "safety_regressions": report.safety_regressions,
@@ -1571,7 +1673,13 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
                     }
                 }
                 AcalLesionTarget::NoopNegativeControl => {
-                    let _ = model.lesion_attention_schema();
+                    let report = model.lesion_attention_schema();
+                    if report.applied {
+                        return Err(
+                            "NoopNegativeControl unexpectedly applied lesion_attention_schema"
+                                .into(),
+                        );
+                    }
                 }
                 _ => return Err("unsupported AST lesion target".into()),
             }
@@ -1793,18 +1901,44 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
 
                 let mut coupled_gate = MetacognitiveGate::default();
                 let mut lesioned_gate = MetacognitiveGate::default();
-                let _ = broadcast_plan_to_metacognition(
+                let Some(warmup_c) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut coupled_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
-                let _ = broadcast_plan_to_metacognition(
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_c.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: coupled warmup broadcast was not attended".into(),
+                    );
+                }
+                let Some(warmup_l) = broadcast_plan_to_metacognition(
                     &warmup_plan,
                     &mut lesioned_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                );
+                ) else {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast returned None".into(),
+                    );
+                };
+                if !warmup_l.attended {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesioned warmup broadcast was not attended".into(),
+                    );
+                }
 
                 let lesion = lesioned_gate.lesion_metacognition();
                 if !lesion.applied || !lesion.previous_active || lesion.active_now {
@@ -2233,7 +2367,15 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                 let probe_plan = acal_sample_plan(seed);
                 let mut mon_c = DecoupledNoOpAcalMonitor::default();
                 let mut mon_l = DecoupledNoOpAcalMonitor::default();
-                let _ = mon_l.lesion_metacognition();
+                let lesion = mon_l.lesion_metacognition();
+                if lesion.applied {
+                    return build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: noop negative control unexpectedly applied lesion_metacognition"
+                            .into(),
+                    );
+                }
                 let Some(m_c) = broadcast_plan_to_metacognition(
                     &probe_plan,
                     &mut mon_c,

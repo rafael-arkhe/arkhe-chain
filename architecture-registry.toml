@@ -395,34 +395,6 @@ legacy_paths = [
     { repo = "rafael-arkhe/arkhe-os", path = "crates/arkhe-l10n", target_removal_version = "0.3.0-wave2" },
 ]
 
-[deprecated_duplicates.arkhe-memory]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "evidence/arkhe-memory"
-wave = 2
-frozen = true
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-02-28"
-sunset_owner = "rafael-arkhe/arkhe-chain"
-consolidation_status = "renomeio-em-andamento-em-arkhe"
-tracking_prs = ["rafael-arkhe/arkhe#502"]
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-memory", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-network]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "integration/arkhe-network"
-wave = 2
-frozen = true
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-02-28"
-sunset_owner = "rafael-arkhe/arkhe-chain"
-consolidation_status = "renomeio-em-andamento-em-arkhe"
-tracking_prs = ["rafael-arkhe/arkhe#502"]
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-network", target_removal_version = "0.3.0-wave2" },
-]
-
 [deprecated_duplicates.arkhe-p2p]
 owner_repo = "rafael-arkhe/arkhe-chain"
 canonical_path = "integration/arkhe-p2p"
@@ -440,20 +412,6 @@ wave = 2
 target_removal_version = "0.3.0-wave2"
 legacy_paths = [
     { repo = "rafael-arkhe/arkhe-solana", path = "crates/arkhe-provenance-mcp", target_removal_version = "0.3.0-wave2" },
-]
-
-[deprecated_duplicates.arkhe-storage]
-owner_repo = "rafael-arkhe/arkhe-chain"
-canonical_path = "packaging/core/crates/arkhe-storage"
-wave = 2
-frozen = true
-target_removal_version = "0.3.0-wave2"
-sunset_date = "2027-02-28"
-sunset_owner = "rafael-arkhe/arkhe-chain"
-consolidation_status = "renomeio-em-andamento-em-arkhe"
-tracking_prs = ["rafael-arkhe/arkhe#502"]
-legacy_paths = [
-    { repo = "rafael-arkhe/arkhe", path = "safe-core-monorepo/crates/arkhe-storage", target_removal_version = "0.3.0-wave2" },
 ]
 
 [deprecated_duplicates.arkhe-tee]

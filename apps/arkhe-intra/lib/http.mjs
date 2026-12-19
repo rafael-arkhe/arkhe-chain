@@ -138,11 +138,14 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
-    if (path === 'credentials/api-keys' && method === 'GET') return json({ keys: listApiKeys(user) });
-    if (path === 'credentials/api-keys' && method === 'POST') return json(createApiKey(user, await body(request)), 201);
-    if (segments[0] === 'credentials' && segments[1] === 'api-keys' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
-      if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
-      if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+    if (segments[0] === 'credentials' && segments[1] === 'api-keys') {
+      demand(user.role === 'owner', 403, 'Chaves de API exigem governança.');
+      if (segments.length === 2 && method === 'GET') return json({ keys: listApiKeys(user) });
+      if (segments.length === 2 && method === 'POST') return json(createApiKey(user, await body(request)), 201);
+      if (/^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+        if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
+        if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+      }
     }
     if (path === 'team/members' && method === 'GET') return json(listTeamMembers(user, new URL(request.url).searchParams));
     if (segments[0] === 'team' && segments[1] === 'members' && segments.length === 4 && method === 'POST') {
@@ -184,6 +187,34 @@ async function dispatch(request, segments = []) {
     }
     if (path === 'audit' && method === 'GET') return json(queryAudit(user, new URL(request.url).searchParams));
     if (path === 'audit/export' && method === 'GET') return exportAudit(user, new URL(request.url).searchParams);
+    if (path === 'audit/exports' && method === 'GET') {
+      const limit = new URL(request.url).searchParams.get('limit');
+      return json(listAuditExportJobs(user, limit ? { limit } : {}));
+    }
+    if (path === 'audit/exports' && method === 'POST') {
+      return json(createAuditExportJob(user, await body(request)), 202);
+    }
+    if (segments[0] === 'audit' && segments[1] === 'exports' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+      const id = segments[2];
+      if (segments.length === 3 && method === 'GET') return json(getAuditExportJob(user, id));
+      if (segments.length === 4 && segments[3] === 'sign' && method === 'POST') {
+        return json(signAuditExportJob(user, id, await body(request)));
+      }
+      if (segments.length === 4 && segments[3] === 'retry' && method === 'POST') {
+        return json(retryAuditExportJob(user, id), 202);
+      }
+      if (segments.length === 4 && segments[3] === 'download' && method === 'GET') {
+        const artifact = readAuditExportDownload(user, id);
+        return new Response(artifact.body, {
+          status: 200,
+          headers: {
+            'Content-Type': artifact.contentType,
+            'Content-Disposition': `attachment; filename="${artifact.fileName}"`,
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+    }
     if (path === 'assistant' && method === 'POST') return json(await askOllama((await body(request)).prompt));
     if (path === 'documents' && method === 'POST') return json(createDocument(user, await body(request)), 201);
     if (segments[0] === 'documents' && /^[a-f0-9-]{36}$/.test(segments[1] || '')) {
