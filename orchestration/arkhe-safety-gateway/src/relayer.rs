@@ -27,6 +27,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL: &str =
+    "arkhe_safety_gateway_relayer_estop_ipc_errors_total";
+const METRIC_RELAYER_QUARANTINE_ERRORS_TOTAL: &str =
+    "arkhe_safety_gateway_relayer_quarantine_errors_total";
+const METRIC_RELAYER_TICKS_TOTAL: &str = "arkhe_safety_gateway_relayer_ticks_total";
+
 /// Resultado de um ciclo do relayer de heartbeat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayerTickOutcome {
@@ -458,6 +464,103 @@ impl HeartbeatRelayer {
         self
     }
 
+    async fn trigger_e_stop_logged(&self, reason: &str) {
+        match self.daemon.trigger_e_stop(reason).await {
+            Ok(resp) if resp.ok => {
+                tracing::warn!(
+                    reason = %reason,
+                    code = %resp.code,
+                    "E-stop acionado no arkhe-safety-daemon pelo relayer"
+                );
+            }
+            Ok(resp) => {
+                metrics::counter!(
+                    METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+                    "kind" => "daemon_rejected",
+                )
+                .increment(1);
+                tracing::error!(
+                    reason = %reason,
+                    code = %resp.code,
+                    error = ?resp.error,
+                    "arkhe-safety-daemon rejeitou trigger_e_stop do relayer"
+                );
+            }
+            Err(err) => {
+                metrics::counter!(
+                    METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+                    "kind" => "transport_error",
+                )
+                .increment(1);
+                tracing::error!(
+                    reason = %reason,
+                    error = %err,
+                    "falha de IPC ao acionar trigger_e_stop no arkhe-safety-daemon"
+                );
+            }
+        }
+    }
+
+    async fn broadcast_network_quarantine_logged(
+        &self,
+        reason: &str,
+        coherence_score_e6: u64,
+        threshold_e6: u64,
+    ) {
+        if let Err(err) = self
+            .broadcast_network_quarantine(reason, coherence_score_e6, threshold_e6)
+            .await
+        {
+            tracing::warn!(
+                reason = %reason,
+                error = %err,
+                "propagação de quarentena em rede falhou durante acionamento fail-closed do relayer"
+            );
+        }
+    }
+
+    fn record_tick_outcome(outcome: &RelayerTickOutcome) {
+        match outcome {
+            RelayerTickOutcome::Synced {
+                juno_height,
+                ttl_secs,
+            } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "synced",
+                )
+                .increment(1);
+                tracing::info!(
+                    juno_height,
+                    ttl_secs,
+                    "ciclo do relayer sincronizou heartbeat on-chain com arkhe-safety-daemon"
+                );
+            }
+            RelayerTickOutcome::HeartbeatAlreadyCurrent { juno_height } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "heartbeat_already_current",
+                )
+                .increment(1);
+                tracing::debug!(
+                    juno_height,
+                    "ciclo do relayer manteve heartbeat atual no arkhe-safety-daemon"
+                );
+            }
+            RelayerTickOutcome::EStopTriggered { reason } => {
+                metrics::counter!(
+                    METRIC_RELAYER_TICKS_TOTAL,
+                    "outcome" => "e_stop_triggered",
+                )
+                .increment(1);
+                tracing::warn!(
+                    reason = %reason,
+                    "ciclo do relayer acionou E-stop fail-closed"
+                );
+            }
+        }
+    }
+
     /// Avalia um [`CoherenceReport`] assinado e propaga [`NetworkQuarantineOrder`] para todos
     /// os hubs pares caso a coerência caia abaixo do limiar ou `circuit_breaker_tripped` esteja ativo.
     pub async fn report_coherence(
@@ -483,7 +586,7 @@ impl HeartbeatRelayer {
                 report.circuit_breaker_tripped,
                 report.reason
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            self.trigger_e_stop_logged(&reason).await;
             return self
                 .broadcast_network_quarantine(
                     &reason,
@@ -555,10 +658,35 @@ impl HeartbeatRelayer {
             }
         }
         if !errors.is_empty() && acks.is_empty() {
+            let joined = errors.join("; ");
+            metrics::counter!(
+                METRIC_RELAYER_QUARANTINE_ERRORS_TOTAL,
+                "kind" => "propagation_failed",
+            )
+            .increment(1);
+            tracing::error!(
+                reason = %reason,
+                failed_peers = errors.len(),
+                errors = %joined,
+                "falha ao propagar NetworkQuarantineOrder para todos os hubs pares"
+            );
             return Err(format!(
-                "FAIL_CLOSED: failed to propagate quarantine to peers: {}",
-                errors.join("; ")
+                "FAIL_CLOSED: failed to propagate quarantine to peers: {joined}"
             ));
+        }
+        if !errors.is_empty() {
+            metrics::counter!(
+                METRIC_RELAYER_QUARANTINE_ERRORS_TOTAL,
+                "kind" => "partial_peer_failure",
+            )
+            .increment(errors.len() as u64);
+            tracing::warn!(
+                reason = %reason,
+                acks = acks.len(),
+                failed_peers = errors.len(),
+                errors = %errors.join("; "),
+                "propagação parcial de NetworkQuarantineOrder: alguns hubs pares falharam"
+            );
         }
         Ok(acks)
     }
@@ -578,7 +706,7 @@ impl HeartbeatRelayer {
             Ok(status) => status,
             Err(err) => {
                 let reason = format!("onchain_safety_plane_unreachable:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 return RelayerTickOutcome::EStopTriggered { reason };
             }
         };
@@ -589,9 +717,8 @@ impl HeartbeatRelayer {
             } else {
                 "onchain_circuit_breaker_tripped".to_string()
             };
-            let _ = self.daemon.trigger_e_stop(&reason).await;
-            let _ = self
-                .broadcast_network_quarantine(&reason, 0, 1_000_000)
+            self.trigger_e_stop_logged(&reason).await;
+            self.broadcast_network_quarantine_logged(&reason, 0, 1_000_000)
                 .await;
             return RelayerTickOutcome::EStopTriggered { reason };
         }
@@ -601,7 +728,7 @@ impl HeartbeatRelayer {
             Ok(state) => state,
             Err(err) => {
                 let reason = format!("xclock_supervisor_unreachable:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 return RelayerTickOutcome::EStopTriggered { reason };
             }
         };
@@ -616,13 +743,13 @@ impl HeartbeatRelayer {
 
         if hb.last_block_height == 0 || hb.last_block_time == 0 || ttl_secs == 0 {
             let reason = "xclock_heartbeat_uninitialized_or_zero_ttl".to_string();
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            self.trigger_e_stop_logged(&reason).await;
             return RelayerTickOutcome::EStopTriggered { reason };
         }
 
         if hb.last_hash.trim().is_empty() {
             let reason = "xclock_invalid_proof_hash:last_hash_empty".to_string();
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            self.trigger_e_stop_logged(&reason).await;
             return RelayerTickOutcome::EStopTriggered { reason };
         }
 
@@ -633,7 +760,7 @@ impl HeartbeatRelayer {
                 "xclock_heartbeat_ttl_expired:age={}s>ttl={}s",
                 age_secs, ttl_secs
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            self.trigger_e_stop_logged(&reason).await;
             return RelayerTickOutcome::EStopTriggered { reason };
         }
 
@@ -650,7 +777,7 @@ impl HeartbeatRelayer {
                 .await
             {
                 let reason = format!("safety_plane_record_heartbeat_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 return RelayerTickOutcome::EStopTriggered { reason };
             }
             self.last_relayed_height
@@ -662,7 +789,7 @@ impl HeartbeatRelayer {
             Ok(status) => status,
             Err(err) => {
                 let reason = format!("onchain_post_heartbeat_check_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 return RelayerTickOutcome::EStopTriggered { reason };
             }
         };
@@ -677,10 +804,9 @@ impl HeartbeatRelayer {
                 onchain_after.safety_veto_active,
                 onchain_after.is_heartbeat_fresh
             );
-            let _ = self.daemon.trigger_e_stop(&reason).await;
+            self.trigger_e_stop_logged(&reason).await;
             if onchain_after.circuit_breaker_tripped {
-                let _ = self
-                    .broadcast_network_quarantine(&reason, 0, 1_000_000)
+                self.broadcast_network_quarantine_logged(&reason, 0, 1_000_000)
                     .await;
             }
             return RelayerTickOutcome::EStopTriggered { reason };
@@ -713,12 +839,12 @@ impl HeartbeatRelayer {
             }
             Ok(resp) => {
                 let reason = format!("daemon_heartbeat_sync_rejected:{}", resp.code);
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 RelayerTickOutcome::EStopTriggered { reason }
             }
             Err(err) => {
                 let reason = format!("daemon_heartbeat_sync_failed:{err}");
-                let _ = self.daemon.trigger_e_stop(&reason).await;
+                self.trigger_e_stop_logged(&reason).await;
                 RelayerTickOutcome::EStopTriggered { reason }
             }
         }
@@ -731,7 +857,8 @@ impl HeartbeatRelayer {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                let _ = self.sync_once().await;
+                let outcome = self.sync_once().await;
+                Self::record_tick_outcome(&outcome);
             }
         })
     }
@@ -742,4 +869,131 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_prometheus_counter(
+        rendered: &str,
+        metric_name: &str,
+        label_key: &str,
+        label_val: &str,
+    ) -> u64 {
+        let prefix = format!("{metric_name}{{{label_key}=\"{label_val}\"}} ");
+        rendered
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&prefix)
+                    .and_then(|val| val.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn relayer_increments_estop_ipc_error_counter_on_daemon_failure() {
+        let _ = arkhe_observability::prometheus_handle();
+
+        let before = parse_prometheus_counter(
+            &arkhe_observability::render_metrics(),
+            METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+            "kind",
+            "transport_error",
+        );
+
+        let missing_socket = std::env::temp_dir().join(format!(
+            "arkhe-relayer-nonexistent-daemon-{}.sock",
+            std::process::id()
+        ));
+        let relayer = HeartbeatRelayer::new(
+            Arc::new(UnconfiguredXClockObserver),
+            Arc::new(UnconfiguredSafetyPlaneClient),
+            SafetyDaemonClient::new(missing_socket, Duration::from_millis(100)),
+            RelayerConfig::default(),
+        );
+
+        let outcome = relayer.sync_once_at(1_700_000_000).await;
+        assert!(
+            matches!(outcome, RelayerTickOutcome::EStopTriggered { .. }),
+            "expected EStopTriggered when on-chain client is unreachable, got {outcome:?}"
+        );
+
+        let after = parse_prometheus_counter(
+            &arkhe_observability::render_metrics(),
+            METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL,
+            "kind",
+            "transport_error",
+        );
+        assert_eq!(
+            after,
+            before + 1,
+            "expected {METRIC_RELAYER_ESTOP_IPC_ERRORS_TOTAL}{{kind=\"transport_error\"}} to increment by 1 when daemon.trigger_e_stop fails"
+        );
+    }
+
+    #[test]
+    fn record_tick_outcome_increments_relayer_tick_counters() {
+        let _ = arkhe_observability::prometheus_handle();
+
+        let rendered_before = arkhe_observability::render_metrics();
+        let synced_before = parse_prometheus_counter(
+            &rendered_before,
+            METRIC_RELAYER_TICKS_TOTAL,
+            "outcome",
+            "synced",
+        );
+        let current_before = parse_prometheus_counter(
+            &rendered_before,
+            METRIC_RELAYER_TICKS_TOTAL,
+            "outcome",
+            "heartbeat_already_current",
+        );
+        let estop_before = parse_prometheus_counter(
+            &rendered_before,
+            METRIC_RELAYER_TICKS_TOTAL,
+            "outcome",
+            "e_stop_triggered",
+        );
+
+        HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::Synced {
+            juno_height: 42,
+            ttl_secs: 30,
+        });
+        HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::HeartbeatAlreadyCurrent {
+            juno_height: 42,
+        });
+        HeartbeatRelayer::record_tick_outcome(&RelayerTickOutcome::EStopTriggered {
+            reason: "test_estop".into(),
+        });
+
+        let rendered_after = arkhe_observability::render_metrics();
+        assert_eq!(
+            parse_prometheus_counter(
+                &rendered_after,
+                METRIC_RELAYER_TICKS_TOTAL,
+                "outcome",
+                "synced",
+            ),
+            synced_before + 1
+        );
+        assert_eq!(
+            parse_prometheus_counter(
+                &rendered_after,
+                METRIC_RELAYER_TICKS_TOTAL,
+                "outcome",
+                "heartbeat_already_current",
+            ),
+            current_before + 1
+        );
+        assert_eq!(
+            parse_prometheus_counter(
+                &rendered_after,
+                METRIC_RELAYER_TICKS_TOTAL,
+                "outcome",
+                "e_stop_triggered",
+            ),
+            estop_before + 1
+        );
+    }
 }

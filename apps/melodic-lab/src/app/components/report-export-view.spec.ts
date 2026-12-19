@@ -372,4 +372,55 @@ describe('ReportExportView', () => {
     expect(preflightCard?.textContent).toContain('Ancoragem: verificada');
     expect(preflightCard?.textContent).toContain('C2PA: verificado');
   });
+
+  it('announces JSON clipboard copy success in polite status region and failure in alert region (SC 4.1.3)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const copyJsonBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Copiar JSON'),
+    );
+    expect(copyJsonBtn).toBeTruthy();
+
+    copyJsonBtn!.click();
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    fixture.detectChanges();
+
+    const statusBanner = el.querySelector<HTMLElement>('app-async-status-banner [role="status"][aria-live="polite"]');
+    expect(statusBanner).toBeTruthy();
+    expect(statusBanner?.textContent).toContain('JSON do relatório copiado');
+
+    writeText.mockRejectedValueOnce(new Error('clipboard blocked'));
+    copyJsonBtn!.click();
+    await vi.waitFor(() => {
+      expect(fixture.componentInstance.status()).toContain('Não foi possível copiar');
+    });
+    fixture.detectChanges();
+
+    const alertBanner = el.querySelector<HTMLElement>('app-async-status-banner [role="alert"]');
+    expect(alertBanner).toBeTruthy();
+    expect(alertBanner?.textContent).toContain('Não foi possível copiar');
+  });
 });

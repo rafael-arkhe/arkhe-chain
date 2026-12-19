@@ -8,9 +8,12 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
-    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
-    http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy},
+    http_auth::{
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        SCOPE_COGNITION_EXECUTE,
+    },
     http_error::{resolve_locale, HttpApiError},
     http_routes,
 };
@@ -37,7 +40,7 @@ use arkhe_rag::{
 };
 use arkhe_world_model::{CapabilityTier, CausalScenario, LinearScmBaselineSimulator};
 use axum::{
-    extract::{Request, State},
+    extract::{Extension, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::Response,
@@ -46,7 +49,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 
@@ -61,7 +64,7 @@ pub struct PerceptionObservationSummary {
 }
 
 /// Resumo serializável da avaliação metacognitiva produzida por `arkhe-metacognition`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetacognitiveAssessmentSummary {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
@@ -73,6 +76,8 @@ pub struct MetacognitiveAssessmentSummary {
     pub assessment_record_digest: Digest32,
     #[serde(default)]
     pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
@@ -195,6 +200,10 @@ pub struct CausalSimulationResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Passo resumido de um plano determinístico produzido pelo `arkhe-agent`.
@@ -330,6 +339,10 @@ pub struct RagGroundResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Trait de integração dos motores cognitivos determinísticos no `arkhe-runtime`.
@@ -385,7 +398,8 @@ async fn hydrate_from_core_reader<E: CoreEvidenceReader>(
     evidence_refs: &[Digest32],
 ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
     let mut snapshot = HydratedEvidenceSnapshot::default();
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::with_capacity(evidence_refs.len());
+    let mut unique_refs = Vec::with_capacity(evidence_refs.len());
     for &digest in evidence_refs {
         if !seen.insert(digest) {
             continue;
@@ -395,16 +409,22 @@ async fn hydrate_from_core_reader<E: CoreEvidenceReader>(
                 "referência de evidência não pode ser Digest32::ZERO".into(),
             ));
         }
-        let envelope = reader
-            .get(digest)
-            .await
-            .map_err(CognitiveOrchestrationError::Storage)?
-            .ok_or_else(|| {
-                CognitiveOrchestrationError::EvidenceNotFound(format!(
-                    "envelope {} ausente no armazenamento de evidências",
-                    digest.to_hex()
-                ))
-            })?;
+        unique_refs.push(digest);
+    }
+    if unique_refs.is_empty() {
+        return Ok(snapshot);
+    }
+    let mut fetched = reader
+        .get_batch(&unique_refs)
+        .await
+        .map_err(CognitiveOrchestrationError::Storage)?;
+    for digest in unique_refs {
+        let envelope = fetched.remove(&digest).ok_or_else(|| {
+            CognitiveOrchestrationError::EvidenceNotFound(format!(
+                "envelope {} ausente no armazenamento de evidências",
+                digest.to_hex()
+            ))
+        })?;
         snapshot.envelopes.insert(digest, envelope);
     }
     Ok(snapshot)
@@ -418,18 +438,25 @@ async fn persist_via_committer<E: CoreEvidenceReader + EvidenceCommitter>(
     policy_digest: Option<Digest32>,
 ) -> Result<Digest32, CognitiveOrchestrationError> {
     let payload_digest = record.digest();
-    let mut causal_parents = Vec::new();
-    for &parent in &record.evidence_refs {
-        if store
-            .get(parent)
+    let mut seen = HashSet::with_capacity(record.evidence_refs.len());
+    let unique_parents: Vec<Digest32> = record
+        .evidence_refs
+        .iter()
+        .copied()
+        .filter(|parent| seen.insert(*parent))
+        .collect();
+    let causal_parents = if unique_parents.is_empty() {
+        Vec::new()
+    } else {
+        let existing = store
+            .get_batch(&unique_parents)
             .await
-            .map_err(CognitiveOrchestrationError::Storage)?
-            .is_some()
-            && !causal_parents.contains(&parent)
-        {
-            causal_parents.push(parent);
-        }
-    }
+            .map_err(CognitiveOrchestrationError::Storage)?;
+        unique_parents
+            .into_iter()
+            .filter(|parent| existing.contains_key(parent))
+            .collect()
+    };
     let mut envelope = EvidenceEnvelope {
         record_hash: Digest32::ZERO,
         kind: kind.to_string(),
@@ -563,7 +590,7 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
-    acal_monitor: Arc<AcalMonitorService>,
+    acal_monitor: Option<Arc<dyn AcalMonitor>>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -588,7 +615,7 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
-            acal_monitor: Arc::new(AcalMonitorService::new()),
+            acal_monitor: None,
         }
     }
 
@@ -605,11 +632,14 @@ where
         self
     }
 
-    pub fn with_acal_monitor(mut self, acal_monitor: Arc<AcalMonitorService>) -> Self {
-        self.acal_monitor = acal_monitor;
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = Some(monitor);
         self
     }
 
+    fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
+        self.acal_monitor.as_ref().map(|m| m.snapshot())
+    }
     fn enforce_containment(
         &self,
         intent: &WorkIntent,
@@ -703,6 +733,9 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(outcome.calibration_status, acal_snapshot.as_ref());
+
         Ok(CausalSimulationResponse {
             target_variable: outcome.target_variable,
             predicted_value_bps: outcome.predicted_value_bps,
@@ -718,6 +751,8 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
     }
 
@@ -864,16 +899,8 @@ where
         }
         record.confidence_bps = assessment.confidence_bps;
         record.uncertainty_note = Some(assessment.uncertainty.clone());
-        let tau_label = match assessment.calibration_status {
-            HistoryStatus::DescriptiveMetricsAvailable => {
-                TauEpistemicStatus::DerivadoSimulacaoEmMemoria
-                    .as_tau_label()
-                    .to_string()
-            }
-            HistoryStatus::InsufficientHistory => {
-                TauEpistemicStatus::Hipotese.as_tau_label().to_string()
-            }
-        };
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(assessment.calibration_status, acal_snapshot.as_ref());
         let metacognitive_assessment = MetacognitiveAssessmentSummary {
             confidence_bps: assessment.confidence_bps,
             evidence_coverage_bps: assessment.evidence_coverage_bps,
@@ -884,8 +911,8 @@ where
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
             tau_label: tau_label.clone(),
+            acal_snapshot: acal_snapshot.clone(),
         };
-        let acal_snapshot = Some(self.acal_monitor.snapshot());
 
         let proposal_digest = record.output_digest;
         let policy_digest = request.policy.as_ref().map(|p| p.policy_digest);
@@ -1036,6 +1063,21 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = acal_snapshot
+            .as_ref()
+            .and_then(|s| s.last_tau_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if rag_response.grounded {
+                    "DERIVADO".to_string()
+                } else {
+                    "NÃO ENCONTRADO".to_string()
+                }
+            });
+
         Ok(RagGroundResponse {
             answer_digest: rag_response.answer_digest,
             grounded: rag_response.grounded,
@@ -1047,7 +1089,29 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
+    }
+}
+
+fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
+    if let Some(label) = acal_snapshot
+        .and_then(|s| s.last_tau_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
+    match status {
+        HistoryStatus::DescriptiveMetricsAvailable => {
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                .as_tau_label()
+                .to_string()
+        }
+        HistoryStatus::InsufficientHistory => {
+            TauEpistemicStatus::Hipotese.as_tau_label().to_string()
+        }
     }
 }
 
@@ -1112,13 +1176,31 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
     }
 }
 
+fn enforce_actor_binding(
+    auth: &AuthenticatedActor,
+    claimed_actor: &str,
+    field: &'static str,
+    locale: Locale,
+) -> Result<(), HttpApiError> {
+    if claimed_actor != auth.actor {
+        return Err(HttpApiError::new(
+            StatusCode::FORBIDDEN,
+            locale,
+            "ACTOR_MISMATCH",
+            "http.error.ACTOR_MISMATCH",
+        )
+        .with_field("field", serde_json::Value::String(field.to_string())));
+    }
+    Ok(())
+}
+
 async fn require_cognition_auth(
     State(ep): State<Arc<CognitiveEndpoint>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, HttpApiError> {
     let locale = resolve_locale(request.headers());
-    authenticate_delegated_bearer(
+    let auth = authenticate_delegated_bearer(
         request.headers(),
         DelegatedAuthPolicy {
             delegation_key: ep.delegation_key.as_deref(),
@@ -1129,15 +1211,27 @@ async fn require_cognition_auth(
         },
         locale,
     )?;
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    request.extensions_mut().insert(auth);
     Ok(next.run(request).await)
 }
 
 async fn simulate_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<CausalSimulationRequest>,
 ) -> Result<Json<CausalSimulationResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .simulate_causal(req)
@@ -1148,10 +1242,18 @@ async fn simulate_handler(
 
 async fn plan_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ConstrainedPlanRequest>,
 ) -> Result<Json<ConstrainedPlanResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(
+        &auth,
+        &req.intent.requested_by,
+        "intent.requested_by",
+        locale,
+    )?;
     let resp = ep
         .engine
         .plan_constrained(req)
@@ -1162,10 +1264,20 @@ async fn plan_handler(
 
 async fn shadow_rsi_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<ShadowRsiRequest>,
 ) -> Result<Json<ShadowRsiResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .evaluate_shadow_rsi(req)
@@ -1176,10 +1288,21 @@ async fn shadow_rsi_handler(
 
 async fn rag_ground_handler(
     State(ep): State<Arc<CognitiveEndpoint>>,
+    Extension(auth): Extension<AuthenticatedActor>,
     headers: HeaderMap,
     Json(req): Json<RagGroundRequest>,
 ) -> Result<Json<RagGroundResponse>, HttpApiError> {
     let locale = resolve_locale(&headers);
+    auth.require_scope(SCOPE_COGNITION_EXECUTE, locale)?;
+    enforce_actor_binding(&auth, &req.tenant, "tenant", locale)?;
+    if let Some(ref intent) = req.protected_intent {
+        enforce_actor_binding(
+            &auth,
+            &intent.requested_by,
+            "protected_intent.requested_by",
+            locale,
+        )?;
+    }
     let resp = ep
         .engine
         .ground_rag(req)
@@ -1215,4 +1338,226 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
         require_cognition_auth,
     ))
     .with_state(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, Method, Request, StatusCode},
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+    };
+    use tower::ServiceExt;
+
+    struct AllowAllAuthorizer;
+
+    impl ContainmentAuthorizer for AllowAllAuthorizer {
+        fn authorize_cognition(
+            &self,
+            _intent: &WorkIntent,
+            record: &WorkerExecutionRecord,
+            _policy: &PolicyBinding,
+        ) -> AuthorizationDecision {
+            AuthorizationDecision::Allow {
+                authorization_ref: record.digest(),
+            }
+        }
+    }
+
+    struct CountingEvidenceStore {
+        inner: arkhe_wormgraph::WormGraph,
+        get_calls: AtomicUsize,
+        get_batch_calls: AtomicUsize,
+        batch_inputs: Mutex<Vec<Vec<Digest32>>>,
+    }
+
+    impl CountingEvidenceStore {
+        fn new() -> Self {
+            Self {
+                inner: arkhe_wormgraph::WormGraph::new(),
+                get_calls: AtomicUsize::new(0),
+                get_batch_calls: AtomicUsize::new(0),
+                batch_inputs: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CoreEvidenceReader for CountingEvidenceStore {
+        async fn get(&self, record_hash: Digest32) -> Result<Option<EvidenceEnvelope>, String> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(record_hash).await
+        }
+
+        async fn get_batch(
+            &self,
+            hashes: &[Digest32],
+        ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+            self.get_batch_calls.fetch_add(1, Ordering::SeqCst);
+            self.batch_inputs.lock().unwrap().push(hashes.to_vec());
+            self.inner.get_batch(hashes).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EvidenceCommitter for CountingEvidenceStore {
+        async fn append_verified(&self, evidence: EvidenceEnvelope) -> Result<Digest32, String> {
+            self.inner.append_verified(evidence).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CognitiveEvidenceStore for CountingEvidenceStore {
+        async fn hydrate_snapshot(
+            &self,
+            evidence_refs: &[Digest32],
+        ) -> Result<HydratedEvidenceSnapshot, CognitiveOrchestrationError> {
+            hydrate_from_core_reader(self, evidence_refs).await
+        }
+
+        async fn persist_worker_record(
+            &self,
+            record: &WorkerExecutionRecord,
+            kind: &str,
+            subject: Digest32,
+            policy_digest: Option<Digest32>,
+        ) -> Result<Digest32, CognitiveOrchestrationError> {
+            persist_via_committer(self, record, kind, subject, policy_digest).await
+        }
+    }
+
+    #[tokio::test]
+    async fn cognition_route_lineage_uses_batched_wormgraph_query() {
+        let store = Arc::new(CountingEvidenceStore::new());
+
+        // Semeia 20 registros encadeados com pais compartilhados (4 raízes + 16 filhos).
+        let mut shared_roots = Vec::with_capacity(4);
+        let mut all_seeded = Vec::with_capacity(20);
+        for idx in 0..4u32 {
+            let env = arkhe_wormgraph::WormGraph::build_canonical_envelope(
+                "arkhe/test-root/v1",
+                Digest32::blake3(b"TEST:ROOT:SUBJ:v1\0", &idx.to_le_bytes()),
+                Digest32::blake3(b"TEST:ROOT:PAYL:v1\0", &idx.to_le_bytes()),
+                None,
+                vec![],
+            );
+            let hash = store.inner.append_verified(env).await.unwrap();
+            shared_roots.push(hash);
+            all_seeded.push(hash);
+        }
+        for idx in 0..16u32 {
+            let parent_a = shared_roots[(idx as usize) % shared_roots.len()];
+            let parent_b = shared_roots[((idx as usize) + 1) % shared_roots.len()];
+            let env = arkhe_wormgraph::WormGraph::build_canonical_envelope(
+                "arkhe/test-child/v1",
+                Digest32::blake3(b"TEST:CHILD:SUBJ:v1\0", &idx.to_le_bytes()),
+                Digest32::blake3(b"TEST:CHILD:PAYL:v1\0", &idx.to_le_bytes()),
+                None,
+                vec![parent_a, parent_b],
+            );
+            let hash = store.inner.append_verified(env).await.unwrap();
+            all_seeded.push(hash);
+        }
+        assert_eq!(all_seeded.len(), 20);
+
+        // Inclui os 20 registros semeados mais duplicatas de pais compartilhados na requisição.
+        let mut request_refs = all_seeded.clone();
+        request_refs.extend_from_slice(&shared_roots);
+        request_refs.extend_from_slice(&shared_roots);
+        assert_eq!(request_refs.len(), 28);
+
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::with_authorizer(
+            AllowAllAuthorizer,
+            Arc::clone(&store),
+        ));
+        let token = "tok-batch-lineage-test";
+        let app = router(Arc::new(CognitiveEndpoint::new(orchestrator, token)));
+
+        let body = serde_json::to_vec(&RagGroundRequest {
+            tenant: "cognition-static-dev".into(),
+            subject: "lineage-check".into(),
+            query: "auditoria causal em lote".into(),
+            answer: "evidencias auditadas em lote deterministico".into(),
+            documents: vec![RagDocumentInput {
+                id: "doc-1".into(),
+                tenant: "cognition-static-dev".into(),
+                text: "auditoria causal em lote com evidencias verificadas".into(),
+            }],
+            top_k: Some(1),
+            evidence_refs: request_refs,
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let parsed: RagGroundResponse =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(parsed.hydrated_evidence_refs.len(), 20);
+
+        // Deve usar get_batch (<= 2 chamadas: hidratação + persistência) e zero chamadas get individuais.
+        assert_eq!(
+            store.get_calls.load(Ordering::SeqCst),
+            0,
+            "rota cognitiva não deve executar consultas sequenciais CoreEvidenceReader::get"
+        );
+        let batch_calls = store.get_batch_calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&batch_calls),
+            "esperado 1..=2 chamadas get_batch, obtido {batch_calls}"
+        );
+
+        let recorded_batches = store.batch_inputs.lock().unwrap().clone();
+        assert_eq!(recorded_batches.len(), batch_calls);
+        assert_eq!(
+            recorded_batches[0].len(),
+            20,
+            "hidratação deve deduplicar os 28 hashes de entrada em exatamente 20 únicos"
+        );
+        for batch in &recorded_batches {
+            let unique: HashSet<Digest32> = batch.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                batch.len(),
+                "chamada get_batch recebeu hashes duplicados"
+            );
+        }
+
+        let persisted = store
+            .inner
+            .get(parsed.persisted_record_hash)
+            .await
+            .unwrap()
+            .expect("envelope persistido deve existir no WormGraph");
+        let persisted_parents: HashSet<Digest32> =
+            persisted.causal_parents.iter().copied().collect();
+        for seeded_hash in &all_seeded {
+            assert!(
+                persisted_parents.contains(seeded_hash),
+                "pai semeado {} deve constar em causal_parents",
+                seeded_hash.to_hex()
+            );
+        }
+    }
 }

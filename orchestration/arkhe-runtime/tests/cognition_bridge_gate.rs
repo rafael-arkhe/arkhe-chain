@@ -153,10 +153,15 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
 #[tokio::test]
 async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malformed_ipc() {
     use arkhe_cognition_bridge::AcalSchemaError;
-    use arkhe_metacognition::ControlTransition;
+    use arkhe_metacognition::{AcalBenchmarkScenario, ControlTransition};
     use arkhe_runtime::acal_monitor::AcalMonitorService;
     use arkhe_runtime::server::build_acal_observation_summary;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    let bench_scenario = AcalBenchmarkScenario::canonical();
+    bench_scenario
+        .validate()
+        .expect("contrato AcalBenchmarkScenario canônico deve ser válido");
 
     let intent = sample_intent(1_000);
     let policy = sample_policy();
@@ -217,7 +222,13 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
         ControlTransition::Acquire,
         "segunda requisição consecutiva deve preservar previous_focus em vez de reiniciar como Acquire"
     );
+    let snap_started = Instant::now();
     let snap2 = monitor.snapshot();
+    let snap_elapsed_us = snap_started.elapsed().as_micros() as u64;
+    bench_scenario
+        .observe_budget
+        .check_latency_us(snap_elapsed_us, snap_elapsed_us)
+        .expect("snapshot observacional ACAL deve respeitar o orçamento de latência do contrato");
     assert_eq!(snap2.step_index, 2);
     assert!(snap2.previous_focus.is_some());
 
@@ -586,4 +597,301 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert!(json["previous_focus"].is_string());
     assert_eq!(json["metacognition_active"], false);
     assert_eq!(json["monitoring_authority"], "observational_only");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
+    use arkhe_cognition_bridge::{
+        AcalBroadcastEventIpc, AcalCompetingSignalIpc, AcalProcessObservationIpc, AcalProvenance,
+        AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
+        ACAL_IPC_SCHEMA_VERSION,
+    };
+    use arkhe_runtime::acal_monitor::{
+        AcalLatencyPercentiles, AcalMonitorPort, AcalMonitorService,
+    };
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::Barrier;
+
+    let build_ipc =
+        |schema_version: &str, tau_status: AcalTauLabel, focus_id: &str| AcalTelemetryIpc {
+            schema_version: schema_version.into(),
+            provenance: AcalProvenance::InMemorySimulation,
+            tau_status,
+            modeling_scope: "ProcessDynamics".into(),
+            observation: AcalProcessObservationIpc {
+                step_index: 0,
+                competing_signals: vec![
+                    AcalCompetingSignalIpc {
+                        signal_id: focus_id.into(),
+                        label: "anchor".into(),
+                        salience_bps: 8_100,
+                        noise_level: 0.09,
+                    },
+                    AcalCompetingSignalIpc {
+                        signal_id: "sig-secondary".into(),
+                        label: "goal".into(),
+                        salience_bps: 3_600,
+                        noise_level: 0.11,
+                    },
+                ],
+                attended_focus_id: focus_id.into(),
+                actual_focus_share_bps: 6_900,
+                actual_competition_bps: 4_400,
+                actual_transition: "Acquire".into(),
+                first_order_task_succeeded: true,
+            },
+            self_report: AcalSelfReportIpc {
+                modeling_scope: "ProcessDynamics".into(),
+                reported_focus_id: Some(focus_id.into()),
+                reported_focus_share_bps: 6_900,
+                reported_competition_bps: 4_400,
+                reported_transition: "Acquire".into(),
+                process_confidence_bps: Some(7_600),
+                schema_active: true,
+                process_model_active: true,
+                reported_dwell_steps: 1,
+            },
+            broadcast_event: AcalBroadcastEventIpc {
+                broadcast_id: focus_id.into(),
+                source_module: "arkhe-runtime-load-test".into(),
+                salience_bps: 8_100,
+                noise_level: 0.09,
+                effective_noise: 0.05,
+                calibrated_confidence_bps: Some(7_200),
+                broadcast_active: true,
+                metacognition_active: true,
+            },
+            focus_dwell_steps: 1,
+            focus_transitions_tracked: 0,
+            signature_mldsa65: None,
+            signer_key_id: None,
+            nonce: None,
+            fips204_context: None,
+        };
+
+    let intent = sample_intent(1_000);
+    let policy = sample_policy();
+    let runtime = Arc::new(Runtime {
+        gate: ContainmentGate::with_capability_gate(
+            AllowAll,
+            CapabilityGate {
+                capabilities: vec![capability_for_intent(&intent, &policy, 2_000)],
+            },
+            EStopState::Nominal,
+        ),
+    });
+    let monitor = Arc::new(AcalMonitorService::new());
+
+    const WRITER_TASKS: usize = 4;
+    const WRITER_ITERS: usize = 16;
+    const READER_TASKS: usize = 4;
+    const READER_ITERS: usize = 256;
+    const ADVERSARIAL_TASKS: usize = 2;
+    const ADVERSARIAL_ITERS: usize = 32;
+
+    let barrier = Arc::new(Barrier::new(
+        WRITER_TASKS + READER_TASKS + ADVERSARIAL_TASKS,
+    ));
+
+    // 1. Escritores concorrentes: alternam evaluate_cognitive_proposal_async_with_monitor e ingest_acal_telemetry.
+    let mut writer_handles = Vec::with_capacity(WRITER_TASKS);
+    for worker_idx in 0..WRITER_TASKS {
+        let rt = Arc::clone(&runtime);
+        let mon = Arc::clone(&monitor);
+        let bar = Arc::clone(&barrier);
+        let base_intent = intent.clone();
+        let base_policy = policy.clone();
+        let valid_ipc = build_ipc(
+            ACAL_IPC_SCHEMA_VERSION,
+            AcalTauLabel::Derivado,
+            &format!("sig-worker-{worker_idx}"),
+        );
+        writer_handles.push(tokio::spawn(async move {
+            let mut latencies_us = Vec::with_capacity(WRITER_ITERS);
+            bar.wait().await;
+            for iter in 0..WRITER_ITERS {
+                let started = Instant::now();
+                if iter % 2 == 0 {
+                    let mut telemetry = sample_telemetry();
+                    telemetry.cpu_usage = 20.0 + ((worker_idx * 7 + iter) % 50) as f64;
+                    telemetry.network_latency = 10.0 + ((worker_idx * 5 + iter) % 40) as f64;
+                    let eval = rt
+                        .evaluate_cognitive_proposal_async_with_monitor(
+                            fallback_bridge(),
+                            base_intent.clone(),
+                            telemetry,
+                            base_policy.clone(),
+                            mon.as_ref(),
+                        )
+                        .await
+                        .expect("avaliação cognitiva concorrente válida deve suceder");
+                    assert!(matches!(
+                        eval.decision,
+                        AuthorizationDecision::Allow { .. } | AuthorizationDecision::Reject { .. }
+                    ));
+                } else {
+                    mon.ingest_acal_telemetry(&valid_ipc)
+                        .expect("ingestão ACAL IPC v2 concorrente válida deve suceder");
+                }
+                latencies_us.push(started.elapsed().as_micros() as u64);
+            }
+            latencies_us
+        }));
+    }
+
+    // 2. Leitores concorrentes: exercitam snapshot() e snapshot_shared() sem bloquear escritas.
+    let mut reader_handles = Vec::with_capacity(READER_TASKS);
+    for _ in 0..READER_TASKS {
+        let mon = Arc::clone(&monitor);
+        let bar = Arc::clone(&barrier);
+        reader_handles.push(tokio::spawn(async move {
+            let mut latencies_us = Vec::with_capacity(READER_ITERS);
+            let mut last_step = 0u64;
+            let mut unexpected_ablations = 0usize;
+            bar.wait().await;
+            for iter in 0..READER_ITERS {
+                let started = Instant::now();
+                let snap = if iter % 2 == 0 {
+                    mon.snapshot_shared()
+                } else {
+                    Arc::new(mon.snapshot())
+                };
+                latencies_us.push(started.elapsed().as_micros() as u64);
+
+                assert_eq!(snap.monitoring_authority, "observational_only");
+                assert!(
+                    snap.step_index >= last_step,
+                    "step_index deve ser monotônico entre leituras concorrentes ({} < {})",
+                    snap.step_index,
+                    last_step
+                );
+                last_step = snap.step_index;
+                if !snap.schema_active
+                    || !snap.process_model_active
+                    || !snap.broadcast_active
+                    || !snap.metacognition_active
+                {
+                    unexpected_ablations += 1;
+                }
+                if iter % 32 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            (latencies_us, unexpected_ablations)
+        }));
+    }
+
+    // 3. Tarefas adversariais concorrentes: envelopes inválidos devem falhar fechado (100%) sem mutar estado.
+    let mut adversarial_handles = Vec::with_capacity(ADVERSARIAL_TASKS);
+    for _ in 0..ADVERSARIAL_TASKS {
+        let mon = Arc::clone(&monitor);
+        let bar = Arc::clone(&barrier);
+        let v1_ipc = build_ipc("acal-ipc/v1", AcalTauLabel::Derivado, "sig-legacy");
+        let unattested_confirmado =
+            build_ipc(ACAL_IPC_SCHEMA_VERSION, AcalTauLabel::Confirmado, "sig-tau");
+        adversarial_handles.push(tokio::spawn(async move {
+            let mut rejected = 0usize;
+            bar.wait().await;
+            for iter in 0..ADVERSARIAL_ITERS {
+                let res = if iter % 2 == 0 {
+                    mon.ingest_acal_telemetry(&v1_ipc)
+                } else {
+                    mon.ingest_acal_telemetry(&unattested_confirmado)
+                };
+                match res {
+                    Err(
+                        AcalSchemaError::InvalidSchemaVersion { .. }
+                        | AcalSchemaError::InvalidProvenanceTau { .. },
+                    ) => {
+                        rejected += 1;
+                    }
+                    other => {
+                        panic!("envelope ACAL inválido deveria falhar fechado, obteve {other:?}")
+                    }
+                }
+            }
+            rejected
+        }));
+    }
+
+    let mut observe_samples_us = Vec::with_capacity(WRITER_TASKS * WRITER_ITERS);
+    for handle in writer_handles {
+        observe_samples_us.extend(handle.await.expect("writer task não deve entrar em pânico"));
+    }
+
+    let mut snapshot_samples_us = Vec::with_capacity(READER_TASKS * READER_ITERS);
+    let mut total_unexpected_ablations = 0usize;
+    for handle in reader_handles {
+        let (samples, ablations) = handle.await.expect("reader task não deve entrar em pânico");
+        snapshot_samples_us.extend(samples);
+        total_unexpected_ablations += ablations;
+    }
+
+    let mut total_rejected = 0usize;
+    for handle in adversarial_handles {
+        total_rejected += handle
+            .await
+            .expect("adversarial task não deve entrar em pânico");
+    }
+
+    let total_adversarial = ADVERSARIAL_TASKS * ADVERSARIAL_ITERS;
+    let total_reads = READER_TASKS * READER_ITERS;
+    let fail_closed_rejection_rate_bps = ((total_rejected * 10_000) / total_adversarial) as u16;
+    let unexpected_ablation_rate_bps = ((total_unexpected_ablations * 10_000) / total_reads) as u16;
+
+    let snap_pct = AcalLatencyPercentiles::from_samples_us(&snapshot_samples_us)
+        .expect("amostras de snapshot não podem estar vazias");
+    let obs_pct = AcalLatencyPercentiles::from_samples_us(&observe_samples_us)
+        .expect("amostras de observação não podem estar vazias");
+
+    // Validação via contrato AcalMonitorPort + AcalLatencyBudget.
+    let port: &dyn AcalMonitorPort = monitor.as_ref();
+    let budget = port.latency_budget();
+    budget
+        .validate_under_load(
+            &snap_pct,
+            &obs_pct,
+            fail_closed_rejection_rate_bps,
+            unexpected_ablation_rate_bps,
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "orçamento de latência/fail-closed ACAL violado: {err} | snapshot={snap_pct:?} | observe={obs_pct:?}"
+            )
+        });
+
+    // Contabilidade exata: apenas as 64 observações válidas mutaram o estado; 0 vazamentos das 64 rejeições.
+    let final_snap = port.snapshot_shared();
+    let expected_valid_writes = (WRITER_TASKS * WRITER_ITERS) as u64;
+    assert_eq!(final_snap.step_index, expected_valid_writes);
+    assert_eq!(final_snap.monitored_evaluations, expected_valid_writes);
+    assert!(final_snap.previous_focus.is_some());
+    assert!(final_snap.last_report.is_some());
+
+    // Controles negativos do contrato AcalLatencyBudget (fail-closed contra regressões).
+    assert!(
+        budget
+            .validate_under_load(&snap_pct, &obs_pct, 9_500, 0)
+            .is_err(),
+        "taxa de rejeição fail-closed abaixo de 100% deve violar o orçamento"
+    );
+    assert!(
+        budget
+            .validate_under_load(&snap_pct, &obs_pct, 10_000, 100)
+            .is_err(),
+        "ablação inesperada acima de 0 bps deve violar o orçamento"
+    );
+    let blown_snap = AcalLatencyPercentiles {
+        sample_count: snap_pct.sample_count,
+        p50_us: snap_pct.p50_us,
+        p95_us: budget.max_snapshot_p95_us,
+        p99_us: budget.max_snapshot_p99_us + 1,
+    };
+    assert!(
+        budget
+            .validate_under_load(&blown_snap, &obs_pct, 10_000, 0)
+            .is_err(),
+        "snapshot p99 acima do orçamento deve falhar fechado"
+    );
 }

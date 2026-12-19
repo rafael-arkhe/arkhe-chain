@@ -599,6 +599,7 @@ pub struct AttendedStatus {
 /// ([`BroadcastToMetacognition::lesion_metacognition`] e
 /// [`BroadcastToMetacognition::lesion_broadcast`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[must_use = "ACAL ablation/broadcast results must be verified fail-closed"]
 pub struct LesionReport {
     /// `true` se a chamada alterou o estado ativo do subsistema acoplado;
     /// `false` em caso de no-op ou subsistema já lesionado.

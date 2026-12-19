@@ -824,6 +824,12 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert_eq!(updated.state.utility_e6, 880_000);
     assert_eq!(updated.state.capability_e6, 720_000);
 
+    // Verify shared AcalMonitorService preserved state across the protected pipeline.
+    let acal_snapshot = acal_monitor.snapshot();
+    assert_eq!(acal_snapshot.monitored_evaluations, 1);
+    assert_eq!(acal_snapshot.step_index, 1);
+    assert!(acal_snapshot.previous_focus.is_some());
+
     // Verify all 4 causal envelopes exist in WormGraph.
     for key in [
         "cognitive_proposal_hash",

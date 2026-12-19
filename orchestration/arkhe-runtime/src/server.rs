@@ -3,7 +3,10 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    acal_monitor::{
+        record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
+        AcalMonitorService, AcalMonitorSnapshot,
+    },
     calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
     cognition_orchestrator::{
         self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
@@ -515,7 +518,7 @@ impl LiveState {
                     store,
                 )
                 .with_calibration_provider(calibration.clone())
-                .with_acal_monitor(Arc::clone(&self.acal_monitor)),
+                .with_acal_monitor(self.acal_monitor.clone()),
             );
             Self {
                 calibration: Some(calibration),
@@ -863,13 +866,16 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "COGNITION_BRIDGE_UNAVAILABLE",
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
-        GovernedPipelineError::AcalSchemaInvalid(err) => HttpApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            locale,
-            "ACAL_SCHEMA_INVALID",
-            "http.error.ACAL_SCHEMA_INVALID",
-        )
-        .with_field("reason", Value::String(err.to_string())),
+        GovernedPipelineError::AcalSchemaInvalid(err) => {
+            record_acal_schema_invalid(&err);
+            HttpApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                locale,
+                "ACAL_SCHEMA_INVALID",
+                "http.error.ACAL_SCHEMA_INVALID",
+            )
+            .with_field("reason", Value::String(err.to_string()))
+        }
         GovernedPipelineError::TelemetryAttestationRejected(reason) => HttpApiError::new(
             StatusCode::FORBIDDEN,
             locale,
@@ -1219,6 +1225,7 @@ async fn commit_proposed_work_inner(
             )
             .await
             .map_err(|err| {
+                record_acal_schema_invalid(&err);
                 tracing::warn!(
                     service = "arkhe-runtime",
                     error_code = "ACAL_SCHEMA_INVALID",
@@ -1236,21 +1243,37 @@ async fn commit_proposed_work_inner(
         let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
-        tracing::info!(
-            service = "arkhe-runtime",
-            acal_step_index = snapshot.step_index,
-            acal_tau_label = %eval.acal_monitoring.tau_label,
-            acal_derived_noise = eval.acal_monitoring.derived_noise_level,
-            acal_report_present = eval.acal_evaluation.is_some(),
-            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-        );
+        {
+            record_acal_telemetry(
+                &snapshot,
+                eval.acal_evaluation.as_ref(),
+                Some(eval.acal_monitoring.derived_noise_level),
+                Some(eval.acal_monitoring.tau_label.as_str()),
+            );
+            tracing::info!(
+                service = "arkhe-runtime",
+                acal_step_index = snapshot.step_index,
+                acal_tau_label = %eval.acal_monitoring.tau_label,
+                acal_derived_noise = eval.acal_monitoring.derived_noise_level,
+                acal_report_present = eval.acal_evaluation.is_some(),
+                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+            );
+        }
         #[cfg(not(feature = "cognition-full"))]
-        tracing::info!(
-            service = "arkhe-runtime",
-            acal_step_index = snapshot.step_index,
-            acal_report_present = eval.acal_evaluation.is_some(),
-            "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-        );
+        {
+            record_acal_telemetry(
+                &snapshot,
+                eval.acal_evaluation.as_ref(),
+                snapshot.last_derived_noise_level,
+                snapshot.last_tau_label.as_deref(),
+            );
+            tracing::info!(
+                service = "arkhe-runtime",
+                acal_step_index = snapshot.step_index,
+                acal_report_present = eval.acal_evaluation.is_some(),
+                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
+            );
+        }
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -1344,9 +1367,13 @@ async fn commit_proposed_work_inner(
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    Extension(_auth): Extension<AuthenticatedActor>,
+    Extension(auth): Extension<AuthenticatedActor>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    auth.require_scope(crate::http_auth::SCOPE_ACAL_READ, locale)?;
     let snapshot = s.acal_snapshot();
+    record_acal_ablation_flags(&snapshot);
     Ok(Json(json!(snapshot)))
 }
 
@@ -2289,7 +2316,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     state.store.clone(),
                 )
                 .with_calibration_provider(calibration_service.clone())
-                .with_acal_monitor(Arc::clone(&state.acal_monitor)),
+                .with_acal_monitor(state.acal_monitor.clone()),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
@@ -2304,11 +2331,21 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
         delegation_key: state.delegation_key.clone(),
         allow_static_dev_token: state.allow_static_dev_token,
     }));
-    let runs = run_report::router(Arc::new(RunEndpoint {
-        store: state.store.clone(),
-        token: state.token.clone(),
-        actor: state.actor.clone(),
-    }));
+    let auth_config = Arc::new(HttpAuthConfig {
+        static_token: state.token.clone(),
+        static_actor: state.actor.clone(),
+        allow_static_dev_token: state.allow_static_dev_token,
+        delegation_key: state.delegation_key.clone(),
+        jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+    });
+    let runs = run_report::router_with_auth(
+        Arc::new(RunEndpoint {
+            store: state.store.clone(),
+            token: state.token.clone(),
+            actor: state.actor.clone(),
+        }),
+        Arc::clone(&auth_config),
+    );
     let tasks = task_admission::router_with_config(
         Arc::new(TaskEndpoint {
             store: state.store.clone(),
@@ -2341,13 +2378,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             jti_replay_cache: Arc::clone(&state.jti_replay_cache),
         },
     );
-    let auth_config = Arc::new(HttpAuthConfig {
-        static_token: state.token.clone(),
-        static_actor: state.actor.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-        delegation_key: state.delegation_key.clone(),
-        jti_replay_cache: Arc::clone(&state.jti_replay_cache),
-    });
     let health_store = state.store.clone();
     let health_registry =
         Arc::new(
@@ -4277,5 +4307,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unauthorized_body["code"], "AUTHORIZATION_REJECTED");
+    }
+
+    #[tokio::test]
+    async fn build_router_enforces_delegated_auth_and_scope_on_run_report() {
+        let delegation_key = b"test-delegation-secret-key-32bytes".to_vec();
+        let mut state = super::probe_tests::build_test_live_state(None, None);
+        {
+            let s = Arc::get_mut(&mut state).expect("fresh Arc<LiveState>");
+            s.allow_static_dev_token = false;
+            s.delegation_key = Some(delegation_key.clone());
+        }
+
+        let app = build_router(state);
+        let payload = serde_json::json!({
+            "module_id": "billing-cron",
+            "module_version": "2026.12.18",
+            "execution_id": "run-router-delegated-001"
+        })
+        .to_string();
+
+        // 1. Com allow_static_dev_token = false, token estático é rejeitado com 401 em POST /v1/runs.
+        let static_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-bearer-token")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_resp.status(), StatusCode::UNAUTHORIZED);
+        let static_body: Value =
+            serde_json::from_slice(&to_bytes(static_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(static_body["code"], "AUTH_REQUIRED");
+
+        // 2. Token delegado sem escopo work:submit é rejeitado com 403 INSUFFICIENT_SCOPE.
+        let now = current_unix_secs(Locale::EnUs).unwrap();
+        let readonly_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: "delegated-tenant-01".into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: "jti-runs-router-readonly-01".into(),
+        };
+        let readonly_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&readonly_claims, &delegation_key)
+                .unwrap();
+        let forbidden_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {readonly_token}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+        let forbidden_body: Value =
+            serde_json::from_slice(&to_bytes(forbidden_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(forbidden_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(forbidden_body["required_scope"], "work:submit");
+
+        // 3. Token delegado com escopo work:submit passa autenticação e alcança a camada de storage
+        //    (sem 401/403); replay do mesmo jti é bloqueado com 401 AUTH_REQUIRED.
+        let submit_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT.into(),
+            jti: "jti-runs-router-submit-01".into(),
+            ..readonly_claims
+        };
+        let submit_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&submit_claims, &delegation_key)
+                .unwrap();
+        let first_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(first_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(first_resp.status(), StatusCode::FORBIDDEN);
+
+        let replay_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

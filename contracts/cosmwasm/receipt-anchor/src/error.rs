@@ -11,6 +11,8 @@ pub const CODE_REJECTED_UNAUTHORIZED_RELAYER: &str = "REJECTED_UNAUTHORIZED_RELA
 pub const CODE_REJECTED_UNAUTHORIZED_AXELAR_SOURCE: &str = "REJECTED_UNAUTHORIZED_AXELAR_SOURCE";
 /// Código canônico de rejeição para declaração de confiança Axelar inválida.
 pub const CODE_REJECTED_INVALID_TRUST_DECLARATION: &str = "REJECTED_INVALID_TRUST_DECLARATION";
+/// Código canônico de rejeição para evidência funcional ACAL ou disciplina epistêmica `τ` inválida.
+pub const CODE_REJECTED_UNVERIFIED_EVIDENCE: &str = "REJECTED_UNVERIFIED_EVIDENCE";
 
 /// Erros determinísticos do contrato `ReceiptAnchor`.
 #[derive(Error, Debug, PartialEq)]
@@ -104,4 +106,8 @@ pub enum ContractError {
     /// Rejeita anexação de fundos nativos em chamadas de ancoragem patrocinadas.
     #[error("REJECTED_UNEXPECTED_FUNDS: anchor_receipt não aceita fundos anexados")]
     UnexpectedFunds {},
+
+    /// Rejeita evidência funcional ACAL ausente/inválida, violação de disciplina `τ` ou alegação fenomenal.
+    #[error("REJECTED_UNVERIFIED_EVIDENCE: evidência funcional ACAL ou disciplina τ inválida ({reason})")]
+    UnverifiedEvidence { reason: String },
 }

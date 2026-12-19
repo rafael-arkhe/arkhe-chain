@@ -23,6 +23,7 @@ clap = { workspace = true, features = ["derive", "env"] }
 ed25519-dalek.workspace = true
 hex.workspace = true
 libc = "0.2"
+metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
