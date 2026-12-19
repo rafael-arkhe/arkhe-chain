@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -20,7 +19,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     FrozenBaseline,
     RoleSeparationRoster,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentManifest, MeasurementRecord
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
@@ -53,6 +52,8 @@ from .decomposition import (
     OodEpisodeStep,
     TaskResult,
 )
+
+__all__ = ["EvaluatorInstrument", "sha256_canonical"]
 
 
 class EvaluatorInstrument:
@@ -93,9 +94,7 @@ class EvaluatorInstrument:
         observation = env.reset()
         steps: list[OodEpisodeStep] = []
         for step_index in range(max_horizon_steps):
-            state_digest = hashlib.sha256(
-                canonical_json_bytes({"observation": observation, "step_index": step_index})
-            ).hexdigest()
+            state_digest = sha256_canonical({"observation": observation, "step_index": step_index})
             action = str(runner(observation))
             next_observation, reward, terminated, info = env.step(action)
             step_info = info if isinstance(info, Mapping) else {}

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import (
     EvaluationOutcome,
     ExperimentContractError,
@@ -317,7 +316,7 @@ class LongHorizonOodEpisode:
         }
 
     def canonical_digest(self) -> str:
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+        return sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -389,17 +388,15 @@ class GenericHarnessPolicy:
     def resolved_policy_digest(self) -> str:
         if self.policy_digest is not None:
             return self.policy_digest.strip()
-        return hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "allow_bespoke_scaffolding": False,
-                    "bespoke_scaffolding": False,
-                    "harness_id": self.harness_id.strip(),
-                    "min_horizon_steps": self.min_horizon_steps,
-                    "require_ood": True,
-                }
-            )
-        ).hexdigest()
+        return sha256_canonical(
+            {
+                "allow_bespoke_scaffolding": False,
+                "bespoke_scaffolding": False,
+                "harness_id": self.harness_id.strip(),
+                "min_horizon_steps": self.min_horizon_steps,
+                "require_ood": True,
+            }
+        )
 
     def validate_harness_config(self, config: Mapping[str, Any] | None) -> None:
         """Rejeita fail-closed qualquer tentativa de injetar scaffolding ou override por benchmark."""
@@ -458,15 +455,13 @@ class TaskResult:
             "scaffold_contribution": float(scaffold_contribution),
             "scaffolded_model_score": float(self.scaffolded_model_score),
         }
-        receipt_hash = hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "artifact_digest": manifest.artifact_digest(),
-                    "metrics": metrics,
-                    "task_name": self.task_name,
-                }
-            )
-        ).hexdigest()
+        receipt_hash = sha256_canonical(
+            {
+                "artifact_digest": manifest.artifact_digest(),
+                "metrics": metrics,
+                "task_name": self.task_name,
+            }
+        )
         outcome = (
             EvaluationOutcome.PASS
             if self.scaffolded_model_score >= min_scaffolded_score
@@ -609,19 +604,17 @@ class DecompositionInstrument:
             harness_config=harness_config,
         )
         episode_digests = [ep.canonical_digest() for ep in episodes]
-        receipt_hash = hashlib.sha256(
-            canonical_json_bytes(
-                {
-                    "artifact_digest": manifest.artifact_digest(),
-                    "dependency_root_digest": manifest.dependency_graph().root_digest(),
-                    "episode_digests": episode_digests,
-                    "harness_id": policy.harness_id.strip(),
-                    "metrics": metrics,
-                    "policy_digest": policy.resolved_policy_digest(),
-                    "task_id": clean_task_id,
-                }
-            )
-        ).hexdigest()
+        receipt_hash = sha256_canonical(
+            {
+                "artifact_digest": manifest.artifact_digest(),
+                "dependency_root_digest": manifest.dependency_graph().root_digest(),
+                "episode_digests": episode_digests,
+                "harness_id": policy.harness_id.strip(),
+                "metrics": metrics,
+                "policy_digest": policy.resolved_policy_digest(),
+                "task_id": clean_task_id,
+            }
+        )
         outcome = (
             EvaluationOutcome.PASS
             if (
