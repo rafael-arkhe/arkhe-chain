@@ -4,6 +4,128 @@ pragma solidity 0.8.28;
 import {ISeamS7} from "./ISeamS7.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
+/// @title ISeamS7OperationalEnvelope
+/// @notice Contrato de interface do envelope operacional (`OperationalEnvelope`) vinculado aos
+///         atestados `AuthorityToken` L8/L9 no Seam S7, com suporte a `REVOKE` e `HOLD` automáticos.
+interface ISeamS7OperationalEnvelope {
+    /// @notice Veredito determinístico da avaliação de contexto operacional do Seam S7.
+    enum EnvelopeVerdict {
+        APPROVED,
+        HOLD,
+        REVOKE
+    }
+
+    /// @notice Envelope operacional imutável declarado no registro de um atestado `AuthorityToken`.
+    struct OperationalEnvelope {
+        bytes32 modelId;
+        uint256 chainId;
+        uint64 maxLatencyMs;
+        bytes32 hardwareProfileHash;
+    }
+
+    /// @notice Contexto operacional observado no momento da apresentação do token L8/L9.
+    struct OperationalContext {
+        bytes32 modelId;
+        uint256 chainId;
+        uint64 observedLatencyMs;
+        bytes32 hardwareProfileHash;
+    }
+
+    error InvalidOperationalEnvelope();
+
+    event OperationalEnvelopeBound(
+        bytes32 indexed bindingKey,
+        bytes32 indexed envelopeDigest,
+        bytes32 indexed modelId,
+        uint256 chainId,
+        uint64 maxLatencyMs,
+        bytes32 hardwareProfileHash
+    );
+
+    event OperationalEnvelopeAutoAction(
+        bytes32 indexed bindingKey,
+        bytes32 indexed proposalHash,
+        EnvelopeVerdict indexed verdict,
+        bytes32 reasonCode,
+        bytes32 expectedEnvelopeDigest,
+        bytes32 observedContextDigest
+    );
+
+    event AuthorityHoldUpdated(
+        bytes32 indexed bindingKey, bytes32 indexed proposalHash, bool held, bytes32 reasonCode
+    );
+
+    event AuthorizedEnforcerUpdated(address indexed enforcer, bool allowed);
+
+    /// @notice Calcula o digest determinístico de um `OperationalEnvelope`.
+    function computeEnvelopeDigest(OperationalEnvelope calldata envelope) external pure returns (bytes32);
+
+    /// @notice Calcula o digest determinístico do atestado `AuthorityToken` vinculado ao `envelopeDigest`.
+    function computeAuthorityDigestWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt,
+        bytes32 envelopeDigest
+    ) external pure returns (bytes32);
+
+    /// @notice Autoriza ou remove um contrato/serviço enforcer apto a executar `enforceSeamS7WithEnvelope`.
+    function setAuthorizedEnforcer(address enforcer, bool allowed) external;
+
+    /// @notice Registra um atestado de autoridade vinculado explicitamente a um `OperationalEnvelope`.
+    function registerAuthorityWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 tokenDigest,
+        uint64 expiresAt,
+        OperationalEnvelope calldata envelope
+    ) external returns (bytes32 bindingKey);
+
+    /// @notice Registra um `AuthorityToken` com expiração obrigatória e `OperationalEnvelope` declarado.
+    function registerAuthorityTokenWithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 commitCertificateDigest,
+        uint64 expiresAt,
+        OperationalEnvelope calldata envelope
+    ) external returns (bytes32 authorityDigest);
+
+    /// @notice Avalia em modo `view` se o token e o contexto observado satisfazem o `OperationalEnvelope`.
+    function verifySeamS7WithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        OperationalContext calldata context
+    ) external view returns (bool approved, EnvelopeVerdict verdict, bytes32 reasonCode, bytes32 seamDigest);
+
+    /// @notice Avalia o contexto operacional e dispara `REVOKE` ou `HOLD` automático fail-closed fora do envelope.
+    function enforceSeamS7WithEnvelope(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        OperationalContext calldata context
+    ) external returns (bool approved, EnvelopeVerdict verdict, bytes32 reasonCode, bytes32 seamDigest);
+
+    /// @notice Consulta o `OperationalEnvelope` vinculado a uma `bindingKey`.
+    function getOperationalEnvelope(bytes32 bindingKey)
+        external
+        view
+        returns (OperationalEnvelope memory envelope, bytes32 envelopeDigest, bool bound);
+
+    /// @notice Libera um estado `HOLD` pela governança após remediação operacional (nunca desfaz `REVOKE`).
+    function releaseAuthorityHold(bytes32 proposalHash, bytes32 modelId, bytes32 messageHash, bytes32 signerKey)
+        external
+        returns (bytes32 bindingKey);
+}
+
 /// @title SeamS7AuthorityVerifier
 /// @notice Verificador on-chain canônico do Seam S7 (`ISeamS7`) para atestados `AuthorityToken` L9
 ///         vinculados à tupla `(proposalHash, modelId, messageHash, signerKey)`.
