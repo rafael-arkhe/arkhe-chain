@@ -2797,6 +2797,18 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
     .unwrap();
 
     // 2. POST /v1/solana/swap/wrap-with-guard wraps Settler in [PreCheck, Settler, PostCheck]
+    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
+        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
+        b[0..32].copy_from_slice(&mint);
+        b[32..64].copy_from_slice(&owner);
+        b[64..72].copy_from_slice(&amt.to_le_bytes());
+        b
+    };
+    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
+    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
+    let src_pre = mk_spl(in_mint_b, sc.taker, 200_000_000);
+    let dst_pre = mk_spl(out_mint_b, sc.taker, 10_000_000);
+
     let blockhash = base58_encode(&[77u8; 32]);
     let (w_st, w_json) = post_json(
         &app,
@@ -2806,6 +2818,18 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
             "recentBlockhash": blockhash,
             "responseBodyBase64": res_ev.body_base64,
             "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_pre),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_pre),
+                }
+            ],
         }),
         Some(TOKEN),
     )
@@ -2855,17 +2879,6 @@ async fn test_full_stack_guard_wrap_settler_evaluate_vm_and_confirm() {
     assert_eq!(sb_json["realSignaturesProduced"], 0);
 
     // 5. Simulate on-chain VM execution of ArkheSwapGuardV1 (honest vs skimming Settler CPI)
-    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
-        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
-        b[0..32].copy_from_slice(&mint);
-        b[32..64].copy_from_slice(&owner);
-        b[64..72].copy_from_slice(&amt.to_le_bytes());
-        b
-    };
-    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
-    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
-    let src_pre = mk_spl(in_mint_b, sc.taker, 200_000_000);
-    let dst_pre = mk_spl(out_mint_b, sc.taker, 10_000_000);
     let mut guard_state_buf = vec![0u8; GUARD_STATE_SIZE];
     let pre_accts = GuardExecutionAccounts {
         guard_program_id: &guard_prog,
@@ -3558,4 +3571,256 @@ async fn test_reconcile_pending_once_bounded_parallel_latency() {
     }
 
     rpc_task.abort();
+}
+
+#[tokio::test]
+async fn wrap_0x_swap_rejects_untrusted_spl_owner_and_delegate_before_signing() {
+    let sc = TestScenario::new();
+    let guard_prog = key_bytes(71);
+    let guard_pda = key_bytes(72);
+    let attacker = key_bytes(99);
+    let settler_data = hex::decode(
+        "002aa3c060be30ef0ae6d0094500e1f50500000000a3206e00000000000310221795fb0900ca9a3b024fae6e0000000000",
+    )
+    .unwrap();
+
+    let mut policy = sc.policy.clone();
+    policy.input_mint = "So11111111111111111111111111111111111111112".to_string();
+    policy.max_input_asset_debit = "150000000".to_string();
+    policy.max_total_sol_debit = Some("155000000".to_string());
+    policy.min_output_net_credit = "7000000".to_string();
+    policy.trusted_swap_guard_program = Some(SwapGuardProgramProfile {
+        program_id: base58_encode(&guard_prog),
+        pre_check_discriminator_hex: hex::encode(DEFAULT_PRE_CHECK_DISCRIMINATOR),
+        post_check_discriminator_hex: hex::encode(DEFAULT_POST_CHECK_DISCRIMINATOR),
+        guarantees: vec!["Atomic on-chain balance guard ArkheSwapGuardV1".to_string()],
+        allowed_token_programs: default_allowed_spl_token_programs(),
+        require_taker_authority: true,
+        forbid_token_delegate: true,
+        forbid_close_authority: true,
+    });
+
+    let tmp = TestTempDir::new("wrap-spl-precheck");
+    let clock = Arc::new(AtomicI64::new(FIXED_NOW));
+    let mut keys = BTreeMap::new();
+    keys.insert(
+        TEST_0X_KEY_ID.to_string(),
+        test_0x_signer().verifying_key().to_bytes(),
+    );
+    let state = open_gateway(&tmp.db_path(), policy.clone(), keys, clock);
+    let app = router(state.clone());
+
+    let settler_payload = Raw0xSwapPayload {
+        network: Some("solana-mainnet-beta".to_string()),
+        genesis_hash: Some(GENESIS.to_string()),
+        address_lookup_table_addresses: vec![],
+        instructions: vec![Raw0xInstruction {
+            program_id: ZEROX_SETTLER_PROGRAM_ID.to_string(),
+            accounts: vec![
+                Raw0xAccountMeta {
+                    pubkey: policy.taker_input_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.authorized_destination_token_account.clone(),
+                    is_signer: false,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: policy.taker.clone(),
+                    is_signer: true,
+                    is_writable: true,
+                },
+                Raw0xAccountMeta {
+                    pubkey: TOKEN_PROGRAM_ID.to_string(),
+                    is_signer: false,
+                    is_writable: false,
+                },
+            ],
+            data: base64_encode(&settler_data),
+        }],
+    };
+    let res_b64 = base64_encode(&serde_json::to_vec(&settler_payload).unwrap());
+    let blockhash = base58_encode(&[77u8; 32]);
+    let in_mint_b = base58_decode_32(&policy.input_mint).unwrap();
+    let out_mint_b = base58_decode_32(&policy.output_mint).unwrap();
+
+    let mk_spl = |mint: [u8; 32], owner: [u8; 32], amt: u64| {
+        let mut b = vec![0u8; SPL_TOKEN_ACCOUNT_MIN_LEN];
+        b[0..32].copy_from_slice(&mint);
+        b[32..64].copy_from_slice(&owner);
+        b[64..72].copy_from_slice(&amt.to_le_bytes());
+        b
+    };
+
+    let src_clean = mk_spl(in_mint_b, sc.taker, 200_000_000);
+    let dst_clean = mk_spl(out_mint_b, sc.taker, 10_000_000);
+
+    // 1. Missing splTokenAccounts -> fail-closed 403 before MessageV0 compilation
+    let (st_missing, json_missing) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_missing, StatusCode::FORBIDDEN);
+    assert_eq!(json_missing["code"], "SWAP_GUARD_SPL_ACCOUNT_MISSING");
+    assert!(json_missing.get("compiledMessageBase64").is_none());
+
+    // 2. Untrusted programOwner -> fail-closed 403
+    let (st_prog, json_prog) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": base58_encode(&attacker),
+                    "dataBase64": base64_encode(&src_clean),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_prog, StatusCode::FORBIDDEN);
+    assert_eq!(json_prog["code"], "SWAP_GUARD_UNTRUSTED_TOKEN_PROGRAM");
+
+    // 3. Untrusted SPL account authority (owner != taker) -> fail-closed 403
+    let src_wrong_owner = mk_spl(in_mint_b, attacker, 200_000_000);
+    let (st_owner, json_owner) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_wrong_owner),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_owner, StatusCode::FORBIDDEN);
+    assert_eq!(json_owner["code"], "SWAP_GUARD_UNTRUSTED_SPL_OWNER");
+
+    // 4. SPL account with delegate != None -> fail-closed 403
+    let mut dst_with_delegate = dst_clean.clone();
+    dst_with_delegate[72..76].copy_from_slice(&1u32.to_le_bytes());
+    dst_with_delegate[76..108].copy_from_slice(&attacker);
+    dst_with_delegate[121..129].copy_from_slice(&5_000_000u64.to_le_bytes());
+    let (st_del, json_del) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_clean),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_with_delegate),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::FORBIDDEN);
+    assert_eq!(json_del["code"], "SWAP_GUARD_UNTRUSTED_SPL_DELEGATE");
+
+    // 5. SPL account with close_authority != None -> fail-closed 403
+    let mut src_with_close = src_clean.clone();
+    src_with_close[129..133].copy_from_slice(&1u32.to_le_bytes());
+    src_with_close[133..165].copy_from_slice(&attacker);
+    let (st_close, json_close) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_with_close),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_close, StatusCode::FORBIDDEN);
+    assert_eq!(json_close["code"], "SWAP_GUARD_UNTRUSTED_CLOSE_AUTHORITY");
+
+    // 6. Clean SPL Token + Token-2022 accounts (owner == taker, delegate == None, close == None) -> 200 OK
+    let (st_ok, json_ok) = post_json(
+        &app,
+        "/v1/solana/swap/wrap-with-guard",
+        &json!({
+            "guardStatePda": base58_encode(&guard_pda),
+            "recentBlockhash": blockhash,
+            "responseBodyBase64": res_b64,
+            "addressLookupTables": [],
+            "splTokenAccounts": [
+                {
+                    "pubkey": policy.taker_input_token_account,
+                    "programOwner": TOKEN_PROGRAM_ID,
+                    "dataBase64": base64_encode(&src_clean),
+                },
+                {
+                    "pubkey": policy.authorized_destination_token_account,
+                    "programOwner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    "dataBase64": base64_encode(&dst_clean),
+                }
+            ],
+        }),
+        Some(TOKEN),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(json_ok["instructionCount"], 3);
+    assert!(json_ok["compiledMessageBase64"].as_str().is_some());
+    assert_eq!(state.real_signatures_produced.load(Ordering::SeqCst), 0);
 }

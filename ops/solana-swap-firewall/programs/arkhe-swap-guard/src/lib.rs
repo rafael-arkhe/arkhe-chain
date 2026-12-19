@@ -24,6 +24,15 @@ const SPL_TOKEN_ACCOUNT_MIN_LEN: usize = 165;
 const PRE_DISC: [u8; 8] = *b"ARKHPRE1";
 const POST_DISC: [u8; 8] = *b"ARKHPST1";
 
+const SPL_TOKEN_PROGRAM_ID: Pubkey = Pubkey::new_from_array([
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+]);
+const SPL_TOKEN_2022_PROGRAM_ID: Pubkey = Pubkey::new_from_array([
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+]);
+
 const ERR_ALREADY_ACTIVE: u32 = 6001;
 const ERR_NOT_ACTIVE: u32 = 6002;
 const ERR_STATE_MISMATCH: u32 = 6003;
@@ -32,17 +41,87 @@ const ERR_MINT_MISMATCH: u32 = 6005;
 const ERR_INPUT_DEBIT_EXCEEDED: u32 = 6006;
 const ERR_OUTPUT_CREDIT_BELOW_MIN: u32 = 6007;
 const ERR_TOTAL_SOL_EXCEEDED: u32 = 6008;
+const ERR_UNTRUSTED_TOKEN_PROGRAM: u32 = 6009;
+const ERR_TOKEN_AUTHORITY_MISMATCH: u32 = 6010;
+const ERR_UNEXPECTED_DELEGATE: u32 = 6011;
+const ERR_UNEXPECTED_CLOSE_AUTHORITY: u32 = 6012;
 
 entrypoint!(process_instruction);
 
-fn parse_spl_mint_and_amount(data: &[u8]) -> Result<([u8; 32], u64), ProgramError> {
+struct ParsedSplTokenAccount {
+    mint: [u8; 32],
+    owner: [u8; 32],
+    amount: u64,
+    delegate: Option<[u8; 32]>,
+    delegated_amount: u64,
+    close_authority: Option<[u8; 32]>,
+}
+
+fn is_trusted_spl_token_program(owner: &Pubkey) -> bool {
+    *owner == SPL_TOKEN_PROGRAM_ID || *owner == SPL_TOKEN_2022_PROGRAM_ID
+}
+
+fn parse_coption_pubkey(
+    option_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<[u8; 32]>, ProgramError> {
+    let disc = u32::from_le_bytes(option_bytes.try_into().unwrap());
+    match disc {
+        0 => Ok(None),
+        1 => {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(pubkey_bytes);
+            Ok(Some(pk))
+        }
+        _ => Err(ProgramError::InvalidAccountData),
+    }
+}
+
+fn parse_spl_token_account(data: &[u8]) -> Result<ParsedSplTokenAccount, ProgramError> {
     if data.len() < SPL_TOKEN_ACCOUNT_MIN_LEN {
         return Err(ProgramError::InvalidAccountData);
     }
     let mut mint = [0u8; 32];
+    let mut owner = [0u8; 32];
     mint.copy_from_slice(&data[0..32]);
+    owner.copy_from_slice(&data[32..64]);
     let amount = u64::from_le_bytes(data[64..72].try_into().unwrap());
-    Ok((mint, amount))
+    let delegate = parse_coption_pubkey(&data[72..76], &data[76..108])?;
+    let delegated_amount = u64::from_le_bytes(data[121..129].try_into().unwrap());
+    let close_authority = parse_coption_pubkey(&data[129..133], &data[133..165])?;
+    Ok(ParsedSplTokenAccount {
+        mint,
+        owner,
+        amount,
+        delegate,
+        delegated_amount,
+        close_authority,
+    })
+}
+
+fn validate_spl_token_account(
+    token_account: &AccountInfo,
+    expected_mint: &Pubkey,
+    expected_taker: &Pubkey,
+) -> Result<u64, ProgramError> {
+    if !is_trusted_spl_token_program(token_account.owner) {
+        return Err(ProgramError::Custom(ERR_UNTRUSTED_TOKEN_PROGRAM));
+    }
+    let data = token_account.try_borrow_data()?;
+    let parsed = parse_spl_token_account(&data)?;
+    if parsed.mint != expected_mint.to_bytes() {
+        return Err(ProgramError::Custom(ERR_MINT_MISMATCH));
+    }
+    if parsed.owner != expected_taker.to_bytes() {
+        return Err(ProgramError::Custom(ERR_TOKEN_AUTHORITY_MISMATCH));
+    }
+    if parsed.delegate.is_some() || parsed.delegated_amount != 0 {
+        return Err(ProgramError::Custom(ERR_UNEXPECTED_DELEGATE));
+    }
+    if parsed.close_authority.is_some() {
+        return Err(ProgramError::Custom(ERR_UNEXPECTED_CLOSE_AUTHORITY));
+    }
+    Ok(parsed.amount)
 }
 
 pub fn process_instruction(
@@ -75,13 +154,8 @@ pub fn process_instruction(
     if state.len() < GUARD_STATE_SIZE {
         return Err(ProgramError::AccountDataTooSmall);
     }
-    let src_data = src_token.try_borrow_data()?;
-    let dst_data = dst_token.try_borrow_data()?;
-    let (src_mint, src_amount) = parse_spl_mint_and_amount(&src_data)?;
-    let (dst_mint, dst_amount) = parse_spl_mint_and_amount(&dst_data)?;
-    if src_mint != input_mint.key.to_bytes() || dst_mint != output_mint.key.to_bytes() {
-        return Err(ProgramError::Custom(ERR_MINT_MISMATCH));
-    }
+    let src_amount = validate_spl_token_account(src_token, input_mint.key, taker.key)?;
+    let dst_amount = validate_spl_token_account(dst_token, output_mint.key, taker.key)?;
 
     let slot = Clock::get()?.slot;
     let taker_lamports = taker.lamports();

@@ -152,6 +152,31 @@ pub struct GuardExecutionAccounts<'a> {
     pub current_slot: u64,
 }
 
+fn validate_spl_token_account(
+    program_owner: &[u8; 32],
+    data: &[u8],
+    expected_mint: &[u8; 32],
+    expected_taker: &[u8; 32],
+) -> Result<u64, GuardError> {
+    if !is_trusted_spl_token_program(program_owner) {
+        return Err(GuardError::UntrustedTokenProgramOwner);
+    }
+    let parsed = parse_spl_token_account_full(data)?;
+    if &parsed.mint != expected_mint {
+        return Err(GuardError::TokenMintMismatch);
+    }
+    if &parsed.owner != expected_taker {
+        return Err(GuardError::TokenAuthorityMismatch);
+    }
+    if parsed.delegate.is_some() || parsed.delegated_amount != 0 {
+        return Err(GuardError::UnexpectedTokenDelegate);
+    }
+    if parsed.close_authority.is_some() {
+        return Err(GuardError::UnexpectedCloseAuthority);
+    }
+    Ok(parsed.amount)
+}
+
 /// Executes `ArkheSwapGuardV1::PreCheck` on the raw `guard_state_data` buffer (160 bytes).
 pub fn execute_pre_check(
     accounts: &GuardExecutionAccounts<'_>,
@@ -179,11 +204,18 @@ pub fn execute_pre_check(
         return Err(GuardError::GuardAlreadyActive);
     }
 
-    let (src_mint, _src_owner, src_amount) = parse_spl_token_account(accounts.src_token_data)?;
-    let (dst_mint, _dst_owner, dst_amount) = parse_spl_token_account(accounts.dst_token_data)?;
-    if &src_mint != accounts.input_mint_pubkey || &dst_mint != accounts.output_mint_pubkey {
-        return Err(GuardError::TokenMintMismatch);
-    }
+    let src_amount = validate_spl_token_account(
+        accounts.src_token_program_owner,
+        accounts.src_token_data,
+        accounts.input_mint_pubkey,
+        accounts.taker_pubkey,
+    )?;
+    let dst_amount = validate_spl_token_account(
+        accounts.dst_token_program_owner,
+        accounts.dst_token_data,
+        accounts.output_mint_pubkey,
+        accounts.taker_pubkey,
+    )?;
 
     guard_state_data[0..8].copy_from_slice(&GUARD_STATE_MAGIC);
     guard_state_data[8] = GUARD_STATE_VERSION;
@@ -241,11 +273,18 @@ pub fn execute_post_check(
         return Err(GuardError::CrossSlotReplay);
     }
 
-    let (src_mint, _src_owner, post_src_amount) = parse_spl_token_account(accounts.src_token_data)?;
-    let (dst_mint, _dst_owner, post_dst_amount) = parse_spl_token_account(accounts.dst_token_data)?;
-    if &src_mint != accounts.input_mint_pubkey || &dst_mint != accounts.output_mint_pubkey {
-        return Err(GuardError::TokenMintMismatch);
-    }
+    let post_src_amount = validate_spl_token_account(
+        accounts.src_token_program_owner,
+        accounts.src_token_data,
+        accounts.input_mint_pubkey,
+        accounts.taker_pubkey,
+    )?;
+    let post_dst_amount = validate_spl_token_account(
+        accounts.dst_token_program_owner,
+        accounts.dst_token_data,
+        accounts.output_mint_pubkey,
+        accounts.taker_pubkey,
+    )?;
 
     let pre_taker_lamports = u64::from_le_bytes(guard_state_data[112..120].try_into().unwrap());
     let pre_src_amount = u64::from_le_bytes(guard_state_data[120..128].try_into().unwrap());
@@ -539,5 +578,204 @@ mod tests {
             ),
             Err(GuardError::CrossSlotReplay)
         );
+    }
+
+    #[test]
+    fn guard_vm_rejects_untrusted_program_owner_authority_delegate_and_close_authority() {
+        let prog = [1u8; 32];
+        let taker = [2u8; 32];
+        let attacker = [99u8; 32];
+        let src_pk = [3u8; 32];
+        let dst_pk = [4u8; 32];
+        let in_mint = [5u8; 32];
+        let out_mint = [6u8; 32];
+        let slot = 310_000_050;
+
+        let src_clean = make_spl_token_account(in_mint, taker, 200_000_000);
+        let dst_clean = make_spl_token_account(out_mint, taker, 10_000_000);
+
+        let base_accts = GuardExecutionAccounts {
+            guard_program_id: &prog,
+            taker_pubkey: &taker,
+            taker_is_signer: true,
+            taker_lamports: 1_000_000_000,
+            guard_state_owner: &prog,
+            guard_state_is_writable: true,
+            src_token_pubkey: &src_pk,
+            src_token_program_owner: &SPL_TOKEN_PROGRAM_ID_BYTES,
+            src_token_data: &src_clean,
+            dst_token_pubkey: &dst_pk,
+            dst_token_program_owner: &SPL_TOKEN_2022_PROGRAM_ID_BYTES,
+            dst_token_data: &dst_clean,
+            input_mint_pubkey: &in_mint,
+            output_mint_pubkey: &out_mint,
+            current_slot: slot,
+        };
+
+        // 1. PreCheck rejects untrusted SPL token program owner
+        let mut state = vec![0u8; GUARD_STATE_SIZE];
+        let mut bad_prog = base_accts;
+        bad_prog.src_token_program_owner = &attacker;
+        assert_eq!(
+            execute_pre_check(
+                &bad_prog,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UntrustedTokenProgramOwner)
+        );
+
+        // 2. PreCheck rejects owner != taker
+        let src_wrong_owner = make_spl_token_account(in_mint, attacker, 200_000_000);
+        let mut bad_owner = base_accts;
+        bad_owner.src_token_data = &src_wrong_owner;
+        assert_eq!(
+            execute_pre_check(
+                &bad_owner,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::TokenAuthorityMismatch)
+        );
+
+        // 3. PreCheck rejects pre-existing delegate
+        let mut src_with_delegate = src_clean.clone();
+        src_with_delegate[72..76].copy_from_slice(&1u32.to_le_bytes());
+        src_with_delegate[76..108].copy_from_slice(&attacker);
+        src_with_delegate[121..129].copy_from_slice(&50_000_000u64.to_le_bytes());
+        let mut bad_delegate = base_accts;
+        bad_delegate.src_token_data = &src_with_delegate;
+        assert_eq!(
+            execute_pre_check(
+                &bad_delegate,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UnexpectedTokenDelegate)
+        );
+
+        // 4. PreCheck rejects non-zero delegated_amount even when delegate option is None
+        let mut src_orphan_delegated_amt = src_clean.clone();
+        src_orphan_delegated_amt[121..129].copy_from_slice(&1u64.to_le_bytes());
+        let mut bad_del_amt = base_accts;
+        bad_del_amt.src_token_data = &src_orphan_delegated_amt;
+        assert_eq!(
+            execute_pre_check(
+                &bad_del_amt,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UnexpectedTokenDelegate)
+        );
+
+        // 5. PreCheck rejects close_authority != None
+        let mut dst_with_close = dst_clean.clone();
+        dst_with_close[129..133].copy_from_slice(&1u32.to_le_bytes());
+        dst_with_close[133..165].copy_from_slice(&attacker);
+        let mut bad_close = base_accts;
+        bad_close.dst_token_data = &dst_with_close;
+        assert_eq!(
+            execute_pre_check(
+                &bad_close,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UnexpectedCloseAuthority)
+        );
+
+        // 6. PreCheck rejects invalid COption discriminant (> 1)
+        let mut dst_bad_copt = dst_clean.clone();
+        dst_bad_copt[72..76].copy_from_slice(&2u32.to_le_bytes());
+        let mut bad_copt = base_accts;
+        bad_copt.dst_token_data = &dst_bad_copt;
+        assert_eq!(
+            execute_pre_check(
+                &bad_copt,
+                &mut state,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+                &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::InvalidSplTokenAccount)
+        );
+
+        // 7. Clean PreCheck succeeds (including Token-2022 dst), then PostCheck catches CPI mutations
+        execute_pre_check(
+            &base_accts,
+            &mut state,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+            &DEFAULT_PRE_CHECK_DISCRIMINATOR,
+        )
+        .expect("clean SPL Token + Token-2022 accounts pass PreCheck");
+
+        let src_post_ok = make_spl_token_account(in_mint, taker, 120_000_000);
+        let dst_post_ok = make_spl_token_account(out_mint, taker, 107_000_000);
+        let mut post_base = base_accts;
+        post_base.taker_lamports = 999_995_000;
+        post_base.src_token_data = &src_post_ok;
+        post_base.dst_token_data = &dst_post_ok;
+
+        // 7a. CPI hijacks dst authority (SetAuthority AccountOwner -> attacker)
+        let dst_hijacked_owner = make_spl_token_account(out_mint, attacker, 107_000_000);
+        let mut post_hijack_owner = post_base;
+        post_hijack_owner.dst_token_data = &dst_hijacked_owner;
+        assert_eq!(
+            execute_post_check(
+                &post_hijack_owner,
+                &mut state,
+                &post_data(100_000_000, 95_000_000, 3_000_000),
+                &DEFAULT_POST_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::TokenAuthorityMismatch)
+        );
+
+        // 7b. CPI sets delegate (Approve -> attacker)
+        let mut src_post_delegate = src_post_ok.clone();
+        src_post_delegate[72..76].copy_from_slice(&1u32.to_le_bytes());
+        src_post_delegate[76..108].copy_from_slice(&attacker);
+        src_post_delegate[121..129].copy_from_slice(&10_000_000u64.to_le_bytes());
+        let mut post_hijack_del = post_base;
+        post_hijack_del.src_token_data = &src_post_delegate;
+        assert_eq!(
+            execute_post_check(
+                &post_hijack_del,
+                &mut state,
+                &post_data(100_000_000, 95_000_000, 3_000_000),
+                &DEFAULT_POST_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UnexpectedTokenDelegate)
+        );
+
+        // 7c. CPI sets close_authority (SetAuthority CloseAccount -> attacker)
+        let mut dst_post_close = dst_post_ok.clone();
+        dst_post_close[129..133].copy_from_slice(&1u32.to_le_bytes());
+        dst_post_close[133..165].copy_from_slice(&attacker);
+        let mut post_hijack_close = post_base;
+        post_hijack_close.dst_token_data = &dst_post_close;
+        assert_eq!(
+            execute_post_check(
+                &post_hijack_close,
+                &mut state,
+                &post_data(100_000_000, 95_000_000, 3_000_000),
+                &DEFAULT_POST_CHECK_DISCRIMINATOR,
+            ),
+            Err(GuardError::UnexpectedCloseAuthority)
+        );
+
+        // 7d. Clean PostCheck succeeds and clears active flag
+        let ok = execute_post_check(
+            &post_base,
+            &mut state,
+            &post_data(100_000_000, 95_000_000, 3_000_000),
+            &DEFAULT_POST_CHECK_DISCRIMINATOR,
+        )
+        .expect("clean PostCheck succeeds");
+        assert_eq!(ok.actual_input_debit, 80_000_000);
+        assert_eq!(ok.actual_output_credit, 97_000_000);
+        assert_eq!(state[9], 0);
     }
 }

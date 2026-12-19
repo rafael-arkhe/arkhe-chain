@@ -2024,7 +2024,22 @@ pub fn evaluate_message_v0(
     // Resolve bracketed atomic on-chain balance guard (ArkheSwapGuardV1) ONLY if strictly paired
     // around ALL opaque/Settler instructions with matching guard_state_pda and valid bounds.
     if let Some(guard_cfg) = &policy.trusted_swap_guard_program {
-        if guard_pre_checks.len() == 1 && guard_post_checks.len() == 1 {
+        let allowed_programs_valid = !guard_cfg.allowed_token_programs.is_empty()
+            && guard_cfg
+                .allowed_token_programs
+                .iter()
+                .all(|p| p == TOKEN_PROGRAM_ID || p == TOKEN_2022_PROGRAM_ID);
+        if !allowed_programs_valid
+            || !guard_cfg.require_taker_authority
+            || !guard_cfg.forbid_token_delegate
+            || !guard_cfg.forbid_close_authority
+        {
+            violations.push(PolicyViolation {
+                code: "SWAP_GUARD_POLICY_UNSAFE".to_string(),
+                instruction_index: None,
+                detail: "ArkheSwapGuardV1 policy must enforce canonical SPL Token/Token-2022 program ownership, taker authority, and forbid token delegate and closeAuthority.".to_string(),
+            });
+        } else if guard_pre_checks.len() == 1 && guard_post_checks.len() == 1 {
             let (pre_idx, ref pre_pda) = guard_pre_checks[0];
             let (post_idx, ref post_pda, _post_max_in, post_min_out, _post_max_total) =
                 guard_post_checks[0];
@@ -3540,9 +3555,9 @@ mod tests {
         let eval_bad = evaluate_message_v0(
             &compiled_broken.compiled_message_bytes,
             &EvaluationContext {
-                policy,
+                policy: policy.clone(),
                 address_lookup_tables: vec![],
-                swap_instructions_payload: zero_x_payload,
+                swap_instructions_payload: zero_x_payload.clone(),
             },
         )
         .unwrap();
@@ -3551,5 +3566,27 @@ mod tests {
             .violations
             .iter()
             .any(|v| v.code == "SWAP_GUARD_INCOMPLETE_BRACKET"));
+
+        // 3. Guard profile disabling delegate/authority checks -> BLOQUEADO (SWAP_GUARD_POLICY_UNSAFE)
+        let mut unsafe_policy = policy;
+        unsafe_policy
+            .trusted_swap_guard_program
+            .as_mut()
+            .unwrap()
+            .forbid_token_delegate = false;
+        let eval_unsafe = evaluate_message_v0(
+            &compiled_wrapped.compiled_message_bytes,
+            &EvaluationContext {
+                policy: unsafe_policy,
+                address_lookup_tables: vec![],
+                swap_instructions_payload: zero_x_payload,
+            },
+        )
+        .unwrap();
+        assert_eq!(eval_unsafe.verdict, VERDICT_BLOCKED);
+        assert!(eval_unsafe
+            .violations
+            .iter()
+            .any(|v| v.code == "SWAP_GUARD_POLICY_UNSAFE"));
     }
 }
