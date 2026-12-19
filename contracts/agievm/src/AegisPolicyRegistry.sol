@@ -456,18 +456,56 @@ contract AegisPolicyRegistry {
 
     /// @notice Submete atestação de replicação independente para um veredito de consenso.
     /// @dev Mantém o veredito em `HOLD` até atingir `minReplicatorQuorum` replicadores autorizados distintos.
+    ///      Bloqueia votos duplicados do mesmo replicador e exige consistência de `(policyId, policyVersion)`.
     function submitReplicationAttestation(bytes32 verdictHash, bytes32 policyId, uint256 policyVersion)
         external
         onlyAuthorizedIssuer
         returns (VerdictStatus status, uint256 attestationCount)
     {
-        if (verdictHash == bytes32(0)) {
+        if (verdictHash == bytes32(0) || policyId == bytes32(0)) {
             revert InvalidClaim();
         }
         if (policyVersion == 0 || policyVersion > latestVersion[policyId]) {
             revert PolicyVersionNotFound();
         }
-        revert InsufficientReplicatorQuorum();
+        if (minReplicatorQuorum < MIN_REPLICATOR_QUORUM_FLOOR) {
+            revert InsufficientReplicatorQuorum();
+        }
+        if (hasAttested[verdictHash][msg.sender]) {
+            revert DuplicateReplicatorAttestation();
+        }
+
+        ConsensusVerdict storage verdict = _verdicts[verdictHash];
+        if (verdict.firstAttestedAt == 0) {
+            verdict.verdictHash = verdictHash;
+            verdict.policyId = policyId;
+            verdict.policyVersion = policyVersion;
+            verdict.status = VerdictStatus.HOLD;
+            verdict.firstAttestedAt = uint64(block.timestamp);
+        } else if (verdict.policyId != policyId || verdict.policyVersion != policyVersion) {
+            revert InvalidClaim();
+        }
+
+        hasAttested[verdictHash][msg.sender] = true;
+        attestationCount = verdict.attestationCount + 1;
+        verdict.attestationCount = attestationCount;
+
+        if (attestationCount >= minReplicatorQuorum) {
+            if (verdict.status != VerdictStatus.ACTIVE) {
+                verdict.status = VerdictStatus.ACTIVE;
+                verdict.activatedAt = uint64(block.timestamp);
+                emit ConsensusVerdictActivated(
+                    verdictHash, policyId, policyVersion, attestationCount, verdict.activatedAt
+                );
+            }
+        } else {
+            verdict.status = VerdictStatus.HOLD;
+        }
+
+        status = verdict.status;
+        emit ReplicationAttestationSubmitted(
+            verdictHash, policyId, policyVersion, msg.sender, attestationCount, minReplicatorQuorum, status
+        );
     }
 
     /// @notice Exige em modo fail-closed que um veredito de consenso tenha atingido o quórum ativo.

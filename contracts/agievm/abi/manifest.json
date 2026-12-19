@@ -6,9 +6,9 @@
       "file_sha256": "c19d8c65b8454aeaa39c956998c7f42efffdf7cee5c1dd2fb93b7ced94657937"
     },
     "AegisPolicyRegistry": {
-      "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+      "abi_sha256": "6d6e670e6101e005c0bf8ea33e76af748b6bdecbdda1266fd6cea96448025f3c",
       "file": "AegisPolicyRegistry.json",
-      "file_sha256": "45a83519d17d435271643f3276d3d106967c52fbd50da5b4fadf7983c6ac7cf1"
+      "file_sha256": "92ad27864371390745eaeb3c7838bbbc25d5176b9bdc6197120d74cd3050bc15"
     },
     "AgiN1GateFacade": {
       "abi_sha256": "e183bd9e6b0726cf07a5f5f74dee14089bbf69f37fcae9eb5686774f07f15ea6",
