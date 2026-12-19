@@ -6,6 +6,7 @@ reexportações de módulo e trajetórias numéricas de ambos os scripts.
 """
 
 import datetime
+import math
 import os
 from dataclasses import dataclass
 from functools import partial
@@ -41,9 +42,8 @@ HIGH_DIM_SHARP_WARMUP_THRESHOLD = 64
 HIGH_DIM_SHARP_MIN_WARMUP_STEPS = 10
 STEP_BOUND_MARGIN = 1e-4
 DEFAULT_EIG_JITTER = 0.0
-DEFAULT_MAX_BACKTRACK_STEPS = 10
-HIGH_DIM_SHARP_WARMUP_THRESHOLD = 64
-HIGH_DIM_SHARP_MIN_WARMUP_STEPS = 10
+DEFAULT_OOD_PERT_SCALE = 1.5
+OOD_EVAL_KEY_SALT = 0x4F4F4401
 FIXED_ENSEMBLE_KEY = random.PRNGKey(2024)  # chave fixa p/ compatibilidade de testes
 
 
@@ -489,6 +489,240 @@ def _ewc_quadratic_penalty(params, anchor_params, fisher_diag, ewc_lambda: float
         diff = p - p_star
         total = total + jnp.sum(f * diff * diff)
     return 0.5 * float(ewc_lambda) * total
+
+
+# ==============================================================================
+# PORTÃO FAIL-CLOSED DE EFICIÊNCIA AMOSTRAL OOD
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class OodGateVerdict:
+    """Veredito estruturado e fail-closed do ``OodSampleEfficiencyGate`` para um passo RSI."""
+
+    accepted: bool
+    reason: str
+    purity_ok: bool
+    in_dist_loss_ok: bool
+    ood_ok: bool
+    budget_ok: bool
+    in_dist_loss: float
+    in_dist_delta: float
+    ood_loss: float
+    ood_delta: float
+    samples_used: int
+    sample_budget: int
+    efficiency_gain: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accepted": bool(self.accepted),
+            "reason": str(self.reason),
+            "purity_ok": bool(self.purity_ok),
+            "in_dist_loss_ok": bool(self.in_dist_loss_ok),
+            "ood_ok": bool(self.ood_ok),
+            "budget_ok": bool(self.budget_ok),
+            "in_dist_loss": float(self.in_dist_loss),
+            "in_dist_delta": float(self.in_dist_delta),
+            "ood_loss": float(self.ood_loss),
+            "ood_delta": float(self.ood_delta),
+            "samples_used": int(self.samples_used),
+            "sample_budget": int(self.sample_budget),
+            "efficiency_gain": float(self.efficiency_gain),
+        }
+
+
+def _parse_positive_int(value: Any) -> int | None:
+    """Converte inteiros estritos positivos rejeitando booleanos e floats."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _coerce_ood_eval_result(result: Any) -> tuple[float, Any]:
+    """Normaliza retorno ``(ood_loss, samples_used)`` ou dicionário de um avaliador OOD."""
+    if isinstance(result, dict):
+        if "ood_loss" not in result or "samples_used" not in result:
+            raise ValueError("Avaliador OOD deve retornar chaves 'ood_loss' e 'samples_used'")
+        return float(result["ood_loss"]), result["samples_used"]
+    if isinstance(result, (tuple, list)) and len(result) == 2:
+        return float(result[0]), result[1]
+    raise TypeError(
+        "Avaliador OOD deve retornar tupla (ood_loss, samples_used) ou dict equivalente"
+    )
+
+
+@dataclass(frozen=True)
+class OodSampleEfficiencyGate:
+    """Portão fail-closed de eficiência amostral OOD para aceitação de passos RSI.
+
+    Substitui a aprovação exclusivamente in-distribution exigindo simultaneamente:
+    1. Conformidade determinística com o orçamento fixo de amostras OOD
+       (``1 <= samples_used <= sample_budget``);
+    2. Finitude numérica de todas as métricas e limiares configurados;
+    3. Estabilidade de pureza (``|P - prev_P| <= max_purity_delta``) e da perda
+       in-distribution (``in_dist_loss - prev_in_dist_loss <= max_loss_delta``);
+    4. Preservação ou ganho OOD dentro da tolerância
+       (``ood_loss - prev_ood_loss <= max_ood_regression``) e piso opcional de
+       eficiência amostral ``min_efficiency_gain``.
+    """
+
+    sample_budget: int = DEFAULT_ENSEMBLE_N
+    max_purity_delta: float = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
+    max_loss_delta: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    max_ood_regression: float = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    min_efficiency_gain: float | None = None
+    ood_pert_scale: float = DEFAULT_OOD_PERT_SCALE
+
+    def evaluate(
+        self,
+        *,
+        purity_val: float,
+        prev_purity: float | None,
+        in_dist_loss: float,
+        prev_in_dist_loss: float | None,
+        ood_loss: float,
+        prev_ood_loss: float | None,
+        samples_used: int,
+    ) -> OodGateVerdict:
+        budget = _parse_positive_int(self.sample_budget)
+        used = _parse_positive_int(samples_used)
+
+        p_val = float(purity_val)
+        id_loss = float(in_dist_loss)
+        o_loss = float(ood_loss)
+        raw_budget = 0 if budget is None else budget
+        raw_used = 0 if used is None else used
+
+        if budget is None or used is None:
+            return OodGateVerdict(
+                accepted=False,
+                reason="invalid_sample_budget",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=False,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=raw_used,
+                sample_budget=raw_budget,
+                efficiency_gain=0.0,
+            )
+
+        if used > budget:
+            return OodGateVerdict(
+                accepted=False,
+                reason="ood_sample_budget_exceeded",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=False,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        thresholds = (
+            float(self.max_purity_delta),
+            float(self.max_loss_delta),
+            float(self.max_ood_regression),
+        )
+        thresholds_valid = all(math.isfinite(t) and t >= 0.0 for t in thresholds)
+        min_gain_valid = self.min_efficiency_gain is None or math.isfinite(
+            float(self.min_efficiency_gain)
+        )
+        metrics_to_check = [p_val, id_loss, o_loss]
+        if prev_purity is not None:
+            metrics_to_check.append(float(prev_purity))
+        if prev_in_dist_loss is not None:
+            metrics_to_check.append(float(prev_in_dist_loss))
+        if prev_ood_loss is not None:
+            metrics_to_check.append(float(prev_ood_loss))
+
+        if not (
+            thresholds_valid and min_gain_valid and all(math.isfinite(m) for m in metrics_to_check)
+        ):
+            return OodGateVerdict(
+                accepted=False,
+                reason="non_finite_metrics",
+                purity_ok=False,
+                in_dist_loss_ok=False,
+                ood_ok=False,
+                budget_ok=True,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        if prev_purity is None or prev_in_dist_loss is None or prev_ood_loss is None:
+            return OodGateVerdict(
+                accepted=True,
+                reason="accepted_baseline",
+                purity_ok=True,
+                in_dist_loss_ok=True,
+                ood_ok=True,
+                budget_ok=True,
+                in_dist_loss=id_loss,
+                in_dist_delta=0.0,
+                ood_loss=o_loss,
+                ood_delta=0.0,
+                samples_used=used,
+                sample_budget=budget,
+                efficiency_gain=0.0,
+            )
+
+        in_dist_delta = id_loss - float(prev_in_dist_loss)
+        ood_delta = o_loss - float(prev_ood_loss)
+        efficiency_gain = -ood_delta / float(used)
+
+        purity_ok = abs(p_val - float(prev_purity)) <= float(self.max_purity_delta)
+        in_dist_loss_ok = in_dist_delta <= float(self.max_loss_delta)
+        ood_regression_ok = ood_delta <= float(self.max_ood_regression)
+        eff_gain_ok = (
+            True
+            if self.min_efficiency_gain is None
+            else efficiency_gain >= float(self.min_efficiency_gain)
+        )
+        ood_ok = bool(ood_regression_ok and eff_gain_ok)
+        accepted = bool(purity_ok and in_dist_loss_ok and ood_ok)
+
+        if accepted:
+            reason = "accepted"
+        elif not ood_ok:
+            reason = "ood_sample_efficiency_regression"
+        elif not purity_ok:
+            reason = "purity_perturbation_exceeded"
+        else:
+            reason = "in_dist_loss_regression"
+
+        return OodGateVerdict(
+            accepted=accepted,
+            reason=reason,
+            purity_ok=purity_ok,
+            in_dist_loss_ok=in_dist_loss_ok,
+            ood_ok=ood_ok,
+            budget_ok=True,
+            in_dist_loss=id_loss,
+            in_dist_delta=in_dist_delta,
+            ood_loss=o_loss,
+            ood_delta=ood_delta,
+            samples_used=used,
+            sample_budget=budget,
+            efficiency_gain=efficiency_gain,
+        )
 
 
 # ==============================================================================
