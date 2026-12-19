@@ -86,9 +86,9 @@
       "file_sha256": "7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120"
     },
     "SeamS7AuthorityVerifier": {
-      "abi_sha256": "af5dda7b8d63659d3641e20c41ca0a7bd5eadf1c90f786f69028c795f4b22caa",
+      "abi_sha256": "897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455",
       "file": "SeamS7AuthorityVerifier.json",
-      "file_sha256": "34b45a75bc9e71e3bbfcbb5034c73b3341b6da08441370bac1a651d83d945733"
+      "file_sha256": "d0ce0ad5dc8a32a1b003d70d337b2ec6e9629cc5e56d6b8d27d8bf1acb29ae52"
     },
     "Uni7BridgeReceiver": {
       "abi_sha256": "a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce",

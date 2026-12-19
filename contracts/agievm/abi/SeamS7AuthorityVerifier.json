@@ -25,6 +25,110 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "DEFAULT_HARDWARE_PROFILE_HASH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "DEFAULT_MAX_LATENCY_MS",
+      "outputs": [
+        {
+          "internalType": "uint64",
+          "name": "",
+          "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "OPERATIONAL_ENVELOPE_DOMAIN",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_ENVELOPE_CHAIN_MISMATCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_ENVELOPE_HARDWARE_MISMATCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_ENVELOPE_LATENCY_EXCEEDED",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_ENVELOPE_MODEL_MISMATCH",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "REASON_ENVELOPE_UNBOUND",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -42,6 +146,16 @@
         {
           "internalType": "bool",
           "name": "revoked",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "held",
+          "type": "bool"
+        },
+        {
+          "internalType": "bool",
+          "name": "envelopeBound",
           "type": "bool"
         },
         {
@@ -68,6 +182,62 @@
           "internalType": "bytes32",
           "name": "revokeReason",
           "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "holdReason",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "maxLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalEnvelope",
+          "name": "envelope",
+          "type": "tuple"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "address",
+          "name": "",
+          "type": "address"
+        }
+      ],
+      "name": "authorizedEnforcers",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
         }
       ],
       "stateMutability": "view",
@@ -107,6 +277,55 @@
         }
       ],
       "name": "computeAuthorityDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "commitCertificateDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "computeAuthorityDigestWithEnvelope",
       "outputs": [
         {
           "internalType": "bytes32",
@@ -183,6 +402,174 @@
         }
       ],
       "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "maxLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalEnvelope",
+          "name": "envelope",
+          "type": "tuple"
+        }
+      ],
+      "name": "computeEnvelopeDigest",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "pure",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "observedLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalContext",
+          "name": "context",
+          "type": "tuple"
+        }
+      ],
+      "name": "enforceSeamS7WithEnvelope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "approved",
+          "type": "bool"
+        },
+        {
+          "internalType": "enum ISeamS7OperationalEnvelope.EnvelopeVerdict",
+          "name": "verdict",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "seamDigest",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getOperationalEnvelope",
+      "outputs": [
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "maxLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalEnvelope",
+          "name": "envelope",
+          "type": "tuple"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bool",
+          "name": "bound",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
       "type": "function"
     },
     {
@@ -323,6 +710,182 @@
         },
         {
           "internalType": "bytes32",
+          "name": "commitCertificateDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "maxLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalEnvelope",
+          "name": "envelope",
+          "type": "tuple"
+        }
+      ],
+      "name": "registerAuthorityTokenWithEnvelope",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "authorityDigest",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "tokenDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "expiresAt",
+          "type": "uint64"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "maxLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalEnvelope",
+          "name": "envelope",
+          "type": "tuple"
+        }
+      ],
+      "name": "registerAuthorityWithEnvelope",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        }
+      ],
+      "name": "releaseAuthorityHold",
+      "outputs": [
+        {
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
           "name": "reasonCode",
           "type": "bytes32"
         }
@@ -407,6 +970,24 @@
     {
       "inputs": [
         {
+          "internalType": "address",
+          "name": "enforcer",
+          "type": "address"
+        },
+        {
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "setAuthorizedEnforcer",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "bool",
           "name": "paused",
           "type": "bool"
@@ -473,6 +1054,113 @@
       ],
       "stateMutability": "view",
       "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "messageHash",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "signerKey",
+          "type": "bytes32"
+        },
+        {
+          "components": [
+            {
+              "internalType": "bytes32",
+              "name": "modelId",
+              "type": "bytes32"
+            },
+            {
+              "internalType": "uint256",
+              "name": "chainId",
+              "type": "uint256"
+            },
+            {
+              "internalType": "uint64",
+              "name": "observedLatencyMs",
+              "type": "uint64"
+            },
+            {
+              "internalType": "bytes32",
+              "name": "hardwareProfileHash",
+              "type": "bytes32"
+            }
+          ],
+          "internalType": "struct ISeamS7OperationalEnvelope.OperationalContext",
+          "name": "context",
+          "type": "tuple"
+        }
+      ],
+      "name": "verifySeamS7WithEnvelope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "approved",
+          "type": "bool"
+        },
+        {
+          "internalType": "enum ISeamS7OperationalEnvelope.EnvelopeVerdict",
+          "name": "verdict",
+          "type": "uint8"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "seamDigest",
+          "type": "bytes32"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "held",
+          "type": "bool"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        }
+      ],
+      "name": "AuthorityHoldUpdated",
+      "type": "event"
     },
     {
       "anonymous": false,
@@ -620,6 +1308,25 @@
       "anonymous": false,
       "inputs": [
         {
+          "indexed": true,
+          "internalType": "address",
+          "name": "enforcer",
+          "type": "address"
+        },
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "allowed",
+          "type": "bool"
+        }
+      ],
+      "name": "AuthorizedEnforcerUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
           "indexed": false,
           "internalType": "bool",
           "name": "paused",
@@ -649,6 +1356,92 @@
       "type": "event"
     },
     {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "proposalHash",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "enum ISeamS7OperationalEnvelope.EnvelopeVerdict",
+          "name": "verdict",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "reasonCode",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "expectedEnvelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "observedContextDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OperationalEnvelopeAutoAction",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "bindingKey",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "envelopeDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "chainId",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint64",
+          "name": "maxLatencyMs",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "hardwareProfileHash",
+          "type": "bytes32"
+        }
+      ],
+      "name": "OperationalEnvelopeBound",
+      "type": "event"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -667,6 +1460,11 @@
     {
       "inputs": [],
       "name": "InvalidExpiration",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidOperationalEnvelope",
       "type": "error"
     },
     {
@@ -695,7 +1493,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "af5dda7b8d63659d3641e20c41ca0a7bd5eadf1c90f786f69028c795f4b22caa",
+  "abi_sha256": "897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455",
   "contract": "SeamS7AuthorityVerifier",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",

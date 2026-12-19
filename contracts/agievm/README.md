@@ -128,7 +128,7 @@ Os hashes abaixo correspondem aos 20 contratos exportados em `contracts/agievm/a
 | `ProofSchemeRouter` | `ProofSchemeRouter.json` | `d3133ee5a48dc1d126e62daf13161d71c0978119fd836834cb1ac7fef3030cb5` | `dcfc6f960c27d0061d35ee0647da28551a322207d360a949d901701a7b6f6c96` |
 | `SafetyPlane` | `SafetyPlane.json` | `359ff862cce37e205cea9e36ef8db2d16cd1fc07d0c262eee29d6d48ddb6a037` | `9e37d0ef1e3e961aad3ea9fa77e55e2002a113d78338fedd8cd5406385d0b495` |
 | `SeamS6AxiomaticCore` | `SeamS6AxiomaticCore.json` | `52db74e301cf476dd04c0d1f96f22af5fcdc44f33007c1939e9680824efb5e48` | `7dadcd4eb0186d342836704bd125160fe50977c78dfda10e458e73dcde492120` |
-| `SeamS7AuthorityVerifier` | `SeamS7AuthorityVerifier.json` | `af5dda7b8d63659d3641e20c41ca0a7bd5eadf1c90f786f69028c795f4b22caa` | `34b45a75bc9e71e3bbfcbb5034c73b3341b6da08441370bac1a651d83d945733` |
+| `SeamS7AuthorityVerifier` | `SeamS7AuthorityVerifier.json` | `897ffaaaccbc51e9c3d328903972ce32ef4587d903fd31af2a2186fa64333455` | `d0ce0ad5dc8a32a1b003d70d337b2ec6e9629cc5e56d6b8d27d8bf1acb29ae52` |
 | `Uni7BridgeReceiver` | `Uni7BridgeReceiver.json` | `a3fb75bba8fc4c1ae2a7d045e07a202065b6c62b18e1ff017c075456a560f5ce` | `7ad077b1602b66cce581c2d4c611af22993cd967259b69aa7466207f21503a7f` |
 | `WavsSgxTeeVerifier` | `WavsSgxTeeVerifier.json` | `e16c8a3c6ad7f8a5404f30612cbbc2c0e85c56bbfc78322bbc54c85c724cdd19` | `bb64dd844f1e0b5b01d5dbb553fa47a249de2ed672c018817021257c580ee751` |
 <!-- END:AGIEVM_ABI_HASHES -->
