@@ -107,7 +107,17 @@ REQUIRED_ONPREM_REHEARSALS = (
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LEDGER_REL = "evidence/release-ledger"
+DEFAULT_SLO_RULES_REL = "ops/prometheus/slo-rules.yml"
+DEFAULT_RUNBOOKS_REL = "ops/runbooks"
 ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
+
+SLO_RULES_FILE_MISSING = "SLO_RULES_FILE_MISSING"
+SLO_RUNBOOKS_ROOT_MISSING = "SLO_RUNBOOKS_ROOT_MISSING"
+SLO_RULES_NO_ALERTS_FOUND = "SLO_RULES_NO_ALERTS_FOUND"
+SLO_ALERT_RUNBOOK_MISSING = "SLO_ALERT_RUNBOOK_MISSING"
+SLO_ALERT_RUNBOOK_INVALID_TARGET = "SLO_ALERT_RUNBOOK_INVALID_TARGET"
+SLO_ALERT_RUNBOOK_NOT_FOUND = "SLO_ALERT_RUNBOOK_NOT_FOUND"
+SLO_ALERT_RUNBOOK_ANCHOR_MISSING = "SLO_ALERT_RUNBOOK_ANCHOR_MISSING"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1840,6 +1850,23 @@ def _evaluate_gate_set(
         "missing_gates": missing_gates,
         "error_codes": error_codes,
     }
+
+
+def validate_alert_runbook_parity(
+    slo_rules_path: Path,
+    runbooks_root: Path,
+    errors: list[dict[str, Any]],
+) -> None:
+    """Valida em modo fail-closed a paridade entre alertas SLO e runbooks versionados.
+
+    Contrato:
+    - Extrai todos os alertas (`alert:`) definidos em `slo_rules_path`.
+    - Verifica se cada alerta declara `annotations.runbook_url` ou `annotations.runbook_id`.
+    - Resolve o arquivo de runbook dentro de `runbooks_root` (bloqueando path traversal e
+      URLs externas fora do repositório) e valida a existência do arquivo e da âncora `#...`.
+    - Registra violações determinísticas em `errors` via `_add_error(...)`.
+    """
+    raise NotImplementedError("validate_alert_runbook_parity ainda não implementada")
 
 
 def evaluate_release_train(
