@@ -33,8 +33,26 @@ impl WorkloadIdentity {
     }
 
     /// Valida a identidade do workload em modo fail-closed.
+    ///
+    /// Rejeita `workload_digest` zerado ou `commit_sha` vazio, com espaços,
+    /// fora da faixa de 7 a 64 caracteres hexadecimais ou composto apenas de zeros.
     pub fn validate(&self) -> Result<(), String> {
-        let _ = (&self.workload_digest, &self.commit_sha);
+        if self.workload_digest == Digest32::ZERO {
+            return Err("FAIL_CLOSED: workload_digest não pode ser zero".into());
+        }
+        if self.commit_sha.is_empty() || self.commit_sha.trim().len() != self.commit_sha.len() {
+            return Err("FAIL_CLOSED: commit_sha não pode ser vazio ou conter espaços".into());
+        }
+        if !(7..=64).contains(&self.commit_sha.len())
+            || !self.commit_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(
+                "FAIL_CLOSED: commit_sha deve ser hexadecimal com 7 a 64 caracteres".into(),
+            );
+        }
+        if self.commit_sha.bytes().all(|b| b == b'0') {
+            return Err("FAIL_CLOSED: commit_sha não pode ser composto apenas de zeros".into());
+        }
         Ok(())
     }
 
@@ -72,14 +90,14 @@ impl MmrWormGraph {
         }
     }
 
-    /// Calcula o hash causal BLAKE3 de um nó encadeado ao nó anterior.
+    /// Calcula o hash causal BLAKE3 de um nó encadeado ao nó anterior,
+    /// vinculando obrigatoriamente `workload_id` (`workload_digest` + `commit_sha`).
     pub fn compute_hash(
         parent: Option<[u8; 32]>,
         workload_id: &WorkloadIdentity,
         payload: &[u8],
         timestamp: u64,
     ) -> [u8; 32] {
-        let _ = workload_id;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"AKG-WORMGRAPH-NODE-v2:");
         match parent {
@@ -91,6 +109,9 @@ impl MmrWormGraph {
                 hasher.update(&[0u8]);
             }
         }
+        hasher.update(&workload_id.workload_digest.0);
+        hasher.update(&(workload_id.commit_sha.len() as u64).to_le_bytes());
+        hasher.update(workload_id.commit_sha.as_bytes());
         hasher.update(&timestamp.to_le_bytes());
         hasher.update(&(payload.len() as u64).to_le_bytes());
         hasher.update(payload);
@@ -98,12 +119,14 @@ impl MmrWormGraph {
     }
 
     /// Anexa um registro causal e insere seu `record_hash` BLAKE3 no `AKG-MMR-v2`.
+    /// Falha fechado quando `workload_id` é inválido.
     pub fn append(
         &mut self,
         workload_id: WorkloadIdentity,
         payload: Vec<u8>,
         timestamp: u64,
     ) -> Result<[u8; 32], String> {
+        workload_id.validate()?;
         let parent = self.nodes.last().map(|n| n.record_hash);
         let record_hash = Self::compute_hash(parent, &workload_id, &payload, timestamp);
         self.nodes.push(AuditNode {
@@ -162,6 +185,9 @@ impl MmrWormGraph {
         let root = self.root();
         let mut expected_parent: Option<[u8; 32]> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
+            node.workload_id
+                .validate()
+                .map_err(|e| format!("invalid workload_id at node {idx}: {e}"))?;
             if node.parent_hash != expected_parent {
                 return Err(format!("parent hash mismatch at node {idx}"));
             }
@@ -272,5 +298,112 @@ mod tests {
         wg2.nodes.push(extra);
         assert_ne!(wg2.nodes.len(), wg2.mmr.len());
         assert!(wg2.verify_chain().is_err());
+    }
+
+    #[test]
+    fn akg_mmr_v2_binds_workload_id_into_record_hash() {
+        let wid_a = WorkloadIdentity::new(
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            "7402f315e0000000000000000000000000000000",
+        );
+        let wid_b_digest = WorkloadIdentity::new(
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-b"),
+            "7402f315e0000000000000000000000000000000",
+        );
+        let wid_b_commit = WorkloadIdentity::new(
+            Digest32::blake3(b"AKG:TEST:WORKLOAD", b"binary-a"),
+            "32cd050020000000000000000000000000000000",
+        );
+
+        let mut wg_a = MmrWormGraph::new();
+        let h_a = wg_a
+            .append(wid_a.clone(), b"mesmo-payload".to_vec(), 4242)
+            .expect("append com workload A");
+
+        let mut wg_b_digest = MmrWormGraph::new();
+        let h_b_digest = wg_b_digest
+            .append(wid_b_digest, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com digest divergente");
+
+        let mut wg_b_commit = MmrWormGraph::new();
+        let h_b_commit = wg_b_commit
+            .append(wid_b_commit, b"mesmo-payload".to_vec(), 4242)
+            .expect("append com commit_sha divergente");
+
+        assert_ne!(
+            h_a, h_b_digest,
+            "workload_digest distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_digest.root(),
+            "workload_digest distinto deve alterar a raiz AKG-MMR-v2"
+        );
+        assert_ne!(
+            h_a, h_b_commit,
+            "commit_sha distinto deve alterar record_hash BLAKE3"
+        );
+        assert_ne!(
+            wg_a.root(),
+            wg_b_commit.root(),
+            "commit_sha distinto deve alterar a raiz AKG-MMR-v2"
+        );
+
+        // Adulterar workload_id após inserção deve falhar fechado na verificação da cadeia.
+        assert!(wg_a.verify_chain().is_ok());
+        wg_a.nodes[0].workload_id.workload_digest.0[0] ^= 0xFF;
+        assert!(
+            wg_a.verify_chain().is_err(),
+            "adulteração de workload_digest deve invalidar verify_chain()"
+        );
+
+        let mut wg_tamper_sha = MmrWormGraph::new();
+        wg_tamper_sha
+            .append(wid_a, b"mesmo-payload".to_vec(), 4242)
+            .expect("append válido");
+        wg_tamper_sha.nodes[0].workload_id.commit_sha =
+            "deadbeef00000000000000000000000000000000".to_string();
+        assert!(
+            wg_tamper_sha.verify_chain().is_err(),
+            "adulteração de commit_sha deve invalidar verify_chain()"
+        );
+
+        // Identidades inválidas devem ser rejeitadas fail-closed antes de mutar o MMR.
+        let mut wg_invalid = MmrWormGraph::new();
+        assert!(wg_invalid
+            .append(
+                WorkloadIdentity::new(Digest32::ZERO, "7402f315e"),
+                b"payload".to_vec(),
+                1
+            )
+            .is_err());
+        assert!(wg_invalid
+            .append(
+                WorkloadIdentity::new(Digest32::blake3(b"W", b"ok"), ""),
+                b"payload".to_vec(),
+                2
+            )
+            .is_err());
+        assert!(wg_invalid
+            .append(
+                WorkloadIdentity::new(Digest32::blake3(b"W", b"ok"), "not-a-hex-sha"),
+                b"payload".to_vec(),
+                3
+            )
+            .is_err());
+        assert!(wg_invalid
+            .append(
+                WorkloadIdentity::new(
+                    Digest32::blake3(b"W", b"ok"),
+                    "0000000000000000000000000000000000000000"
+                ),
+                b"payload".to_vec(),
+                4
+            )
+            .is_err());
+        assert!(
+            wg_invalid.is_empty(),
+            "rejeições fail-closed não podem inserir folhas no MMR"
+        );
     }
 }
