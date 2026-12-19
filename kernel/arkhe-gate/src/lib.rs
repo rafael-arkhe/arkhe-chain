@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)]
+#![deny(unused_must_use)]
 //! Fail-closed capability check.
 //!
 //! Allow only when some listed capability matches principal, action and scope
@@ -6,6 +7,7 @@
 //! tests in `tests/fail_closed.rs` exercise eight cases. They are not a Kani proof and they do not quantify over
 //! every input.
 
+#[must_use = "decisões fail-closed de arkhe-gate não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow { action: String },
@@ -40,6 +42,25 @@ impl Gate {
     ///
     /// The first listed match decides. An earlier expired capability hides a
     /// later valid one for the same principal, action and scope.
+    ///
+    /// # Exemplo (`compile_fail`)
+    ///
+    /// Ignorar o retorno [`Decision`] de [`Gate::decide`] é erro de compilação sob `#![deny(unused_must_use)]`:
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use arkhe_gate::{Capability, Gate};
+    ///
+    /// let gate = Gate {
+    ///     capabilities: vec![Capability {
+    ///         principal: "alice".into(),
+    ///         action: "transfer".into(),
+    ///         scope: "ledger".into(),
+    ///         expires_at: 100,
+    ///     }],
+    /// };
+    /// gate.decide("alice", "transfer", "ledger", 50);
+    /// ```
     pub fn decide(&self, principal: &str, action: &str, scope: &str, now: u64) -> Decision {
         let cap = self
             .capabilities
@@ -78,6 +99,7 @@ pub trait HardwareStopSink: Send + Sync {
     fn trigger_estop(&self, stage: WatchdogStage, reason: &str) -> std::io::Result<()>;
 
     /// Returns `true` when the hardware E-stop output has been triggered or latched.
+    #[must_use]
     fn is_estop_active(&self) -> bool;
 }
 
@@ -183,6 +205,7 @@ impl HardwareStopSink for FileHardwareStopSink {
 
 /// Host-side extension methods coupling [`SafetyPlane`] to a [`HardwareStopSink`] (CG-2, CG-5).
 pub trait SafetyPlaneSinkExt {
+    #[must_use]
     fn is_estop_engaged(&self) -> bool;
     fn trigger_estop(&mut self);
     fn tick_watchdog_with_sink<S: HardwareStopSink + ?Sized>(
@@ -190,6 +213,7 @@ pub trait SafetyPlaneSinkExt {
         elapsed_since_heartbeat_ms: u64,
         sink: &S,
     ) -> (WatchdogStage, WatchdogStage, std::io::Result<()>);
+    #[must_use]
     fn evaluate_command_with_sink<S: HardwareStopSink + ?Sized>(
         &mut self,
         cmd: SafetyCommand,
