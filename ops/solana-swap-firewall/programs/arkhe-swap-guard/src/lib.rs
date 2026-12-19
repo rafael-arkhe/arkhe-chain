@@ -26,17 +26,6 @@ const SPL_TOKEN_ACCOUNT_MIN_LEN: usize = 165;
 const PRE_DISC: [u8; 8] = *b"ARKHPRE1";
 const POST_DISC: [u8; 8] = *b"ARKHPST1";
 
-const ERR_ALREADY_ACTIVE: u32 = 6001;
-const ERR_NOT_ACTIVE: u32 = 6002;
-const ERR_STATE_MISMATCH: u32 = 6003;
-const ERR_CROSS_SLOT: u32 = 6004;
-const ERR_MINT_MISMATCH: u32 = 6005;
-const ERR_INPUT_DEBIT_EXCEEDED: u32 = 6006;
-const ERR_OUTPUT_CREDIT_BELOW_MIN: u32 = 6007;
-const ERR_TOTAL_SOL_EXCEEDED: u32 = 6008;
-pub const ERR_OWNER_MISMATCH: u32 = 6009;
-pub const ERR_AUTHORITY_MUTATED: u32 = 6010;
-
 /// SPL Token program ID (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
 pub const SPL_TOKEN_PROGRAM_ID: Pubkey = Pubkey::new_from_array([
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
@@ -48,18 +37,55 @@ pub const SPL_TOKEN_2022_PROGRAM_ID: Pubkey = Pubkey::new_from_array([
     131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
 ]);
 
+const ERR_ALREADY_ACTIVE: u32 = 6001;
+const ERR_NOT_ACTIVE: u32 = 6002;
+const ERR_STATE_MISMATCH: u32 = 6003;
+const ERR_CROSS_SLOT: u32 = 6004;
+const ERR_MINT_MISMATCH: u32 = 6005;
+const ERR_INPUT_DEBIT_EXCEEDED: u32 = 6006;
+const ERR_OUTPUT_CREDIT_BELOW_MIN: u32 = 6007;
+const ERR_TOTAL_SOL_EXCEEDED: u32 = 6008;
+pub const ERR_OWNER_MISMATCH: u32 = 6009;
+pub const ERR_AUTHORITY_MUTATED: u32 = 6010;
+pub const ERR_UNEXPECTED_DELEGATE: u32 = 6011;
+pub const ERR_UNEXPECTED_CLOSE_AUTHORITY: u32 = 6012;
+
 entrypoint!(process_instruction);
+
+struct ParsedSplTokenAccount<'a> {
+    amount: u64,
+    delegate: Option<[u8; 32]>,
+    delegated_amount: u64,
+    close_authority: Option<[u8; 32]>,
+    authority_tail: &'a [u8],
+}
 
 fn is_valid_spl_token_program(owner: &Pubkey) -> bool {
     *owner == SPL_TOKEN_PROGRAM_ID || *owner == SPL_TOKEN_2022_PROGRAM_ID
 }
 
-fn parse_spl_account_checked<'a>(
+fn parse_coption_pubkey(
+    option_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<[u8; 32]>, ProgramError> {
+    let disc = u32::from_le_bytes(option_bytes.try_into().unwrap());
+    match disc {
+        0 => Ok(None),
+        1 => {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(pubkey_bytes);
+            Ok(Some(pk))
+        }
+        _ => Err(ProgramError::InvalidAccountData),
+    }
+}
+
+fn parse_spl_account_full<'a>(
     owner_program: &Pubkey,
     data: &'a [u8],
     expected_mint: &Pubkey,
     expected_owner: &Pubkey,
-) -> Result<(u64, &'a [u8]), ProgramError> {
+) -> Result<ParsedSplTokenAccount<'a>, ProgramError> {
     if !is_valid_spl_token_program(owner_program) {
         return Err(ProgramError::IllegalOwner);
     }
@@ -73,7 +99,39 @@ fn parse_spl_account_checked<'a>(
         return Err(ProgramError::Custom(ERR_OWNER_MISMATCH));
     }
     let amount = u64::from_le_bytes(data[64..72].try_into().unwrap());
-    Ok((amount, &data[72..SPL_TOKEN_ACCOUNT_MIN_LEN]))
+    let delegate = parse_coption_pubkey(&data[72..76], &data[76..108])?;
+    let delegated_amount = u64::from_le_bytes(data[121..129].try_into().unwrap());
+    let close_authority = parse_coption_pubkey(&data[129..133], &data[133..165])?;
+    Ok(ParsedSplTokenAccount {
+        amount,
+        delegate,
+        delegated_amount,
+        close_authority,
+        authority_tail: &data[72..SPL_TOKEN_ACCOUNT_MIN_LEN],
+    })
+}
+
+#[cfg(test)]
+fn parse_spl_account_checked<'a>(
+    owner_program: &Pubkey,
+    data: &'a [u8],
+    expected_mint: &Pubkey,
+    expected_owner: &Pubkey,
+) -> Result<(u64, &'a [u8]), ProgramError> {
+    let parsed = parse_spl_account_full(owner_program, data, expected_mint, expected_owner)?;
+    Ok((parsed.amount, parsed.authority_tail))
+}
+
+fn ensure_no_delegate_or_close_authority(
+    parsed: &ParsedSplTokenAccount<'_>,
+) -> Result<(), ProgramError> {
+    if parsed.delegate.is_some() || parsed.delegated_amount != 0 {
+        return Err(ProgramError::Custom(ERR_UNEXPECTED_DELEGATE));
+    }
+    if parsed.close_authority.is_some() {
+        return Err(ProgramError::Custom(ERR_UNEXPECTED_CLOSE_AUTHORITY));
+    }
+    Ok(())
 }
 
 fn spl_authority_digest(src_authority_tail: &[u8], dst_authority_tail: &[u8]) -> [u8; 16] {
@@ -126,11 +184,13 @@ fn process_instruction_with_slot(
     }
     let src_data = src_token.try_borrow_data()?;
     let dst_data = dst_token.try_borrow_data()?;
-    let (src_amount, src_auth_tail) =
-        parse_spl_account_checked(src_token.owner, &src_data, input_mint.key, taker.key)?;
-    let (dst_amount, dst_auth_tail) =
-        parse_spl_account_checked(dst_token.owner, &dst_data, output_mint.key, taker.key)?;
-    let authority_digest = spl_authority_digest(src_auth_tail, dst_auth_tail);
+    let src_parsed = parse_spl_account_full(src_token.owner, &src_data, input_mint.key, taker.key)?;
+    let dst_parsed =
+        parse_spl_account_full(dst_token.owner, &dst_data, output_mint.key, taker.key)?;
+    let src_amount = src_parsed.amount;
+    let dst_amount = dst_parsed.amount;
+    let authority_digest =
+        spl_authority_digest(src_parsed.authority_tail, dst_parsed.authority_tail);
 
     let taker_lamports = taker.lamports();
 
@@ -138,6 +198,8 @@ fn process_instruction_with_slot(
         if state[0..8] == GUARD_STATE_MAGIC && state[9] == 1 {
             return Err(ProgramError::Custom(ERR_ALREADY_ACTIVE));
         }
+        ensure_no_delegate_or_close_authority(&src_parsed)?;
+        ensure_no_delegate_or_close_authority(&dst_parsed)?;
         state[0..8].copy_from_slice(&GUARD_STATE_MAGIC);
         state[8] = GUARD_STATE_VERSION;
         state[9] = 1;
@@ -170,6 +232,8 @@ fn process_instruction_with_slot(
         if state[144..160] != authority_digest {
             return Err(ProgramError::Custom(ERR_AUTHORITY_MUTATED));
         }
+        ensure_no_delegate_or_close_authority(&src_parsed)?;
+        ensure_no_delegate_or_close_authority(&dst_parsed)?;
         let pre_lamports = u64::from_le_bytes(state[112..120].try_into().unwrap());
         let pre_src = u64::from_le_bytes(state[120..128].try_into().unwrap());
         let pre_dst = u64::from_le_bytes(state[128..136].try_into().unwrap());
