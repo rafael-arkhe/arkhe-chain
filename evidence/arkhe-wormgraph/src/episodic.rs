@@ -9,7 +9,7 @@ use arkhe_core::{
 use arkhe_mmr::InclusionProof;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -197,6 +197,47 @@ pub struct IndexedEpisodeCandidate {
     pub metadata: EpisodicReceiptMetadata,
 }
 
+#[derive(Debug, Clone)]
+struct WindowEntry {
+    sequence: u64,
+    record_hash: Digest32,
+    metadata: EpisodicReceiptMetadata,
+    causal_parents: Vec<Digest32>,
+    estimated_bytes: usize,
+}
+
+fn estimate_entry_bytes(metadata: &EpisodicReceiptMetadata, causal_parents: &[Digest32]) -> usize {
+    // Contabiliza a estrutura base, o índice primário (BTreeMap/HashMap) e o custo
+    // das chaves nos índices secundários para manter o teto de memória determinístico.
+    let base = std::mem::size_of::<WindowEntry>() + std::mem::size_of::<(u64, Digest32)>() + 64;
+    let goal_bytes = metadata.goal.as_ref().map_or(0, |s| s.len() * 2 + 24);
+    let anchor_bytes = metadata
+        .anchor_state
+        .as_ref()
+        .map_or(0, |s| s.len() * 2 + 24);
+    let action_bytes = metadata.action.as_ref().map_or(0, String::len);
+    let outcome_bytes = metadata.outcome.as_ref().map_or(0, String::len);
+    let parents_bytes =
+        causal_parents.len() * (std::mem::size_of::<Digest32>() * 2 + std::mem::size_of::<u64>());
+    base + goal_bytes + anchor_bytes + action_bytes + outcome_bytes + parents_bytes
+}
+
+fn remove_from_posting_map<K: Eq + std::hash::Hash>(
+    map: &mut HashMap<K, BTreeSet<u64>>,
+    key: &K,
+    sequence: u64,
+) {
+    let should_prune = if let Some(seqs) = map.get_mut(key) {
+        seqs.remove(&sequence);
+        seqs.is_empty()
+    } else {
+        false
+    };
+    if should_prune {
+        map.remove(key);
+    }
+}
+
 /// Contrato de janela episódica indexada com paginação determinística e teto explícito de memória.
 ///
 /// Mantém os episódios mais recentes dentro de `BoundedEpisodeWindowConfig`, aplicando
@@ -205,20 +246,37 @@ pub struct IndexedEpisodeCandidate {
 #[derive(Debug)]
 pub struct BoundedEpisodeWindow {
     config: BoundedEpisodeWindowConfig,
+    next_sequence: u64,
+    entries_by_seq: BTreeMap<u64, WindowEntry>,
+    seq_by_hash: HashMap<Digest32, u64>,
+    by_goal: HashMap<String, BTreeSet<u64>>,
+    by_anchor_state: HashMap<String, BTreeSet<u64>>,
+    by_causal_parent: HashMap<Digest32, BTreeSet<u64>>,
+    estimated_memory_bytes: usize,
+    evicted_entries: u64,
 }
 
 impl BoundedEpisodeWindow {
     /// Cria uma janela limitada validando o envelope operacional configurado.
     pub fn new(config: BoundedEpisodeWindowConfig) -> Result<Self, String> {
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            next_sequence: 1,
+            entries_by_seq: BTreeMap::new(),
+            seq_by_hash: HashMap::new(),
+            by_goal: HashMap::new(),
+            by_anchor_state: HashMap::new(),
+            by_causal_parent: HashMap::new(),
+            estimated_memory_bytes: 0,
+            evicted_entries: 0,
+        })
     }
 
     /// Cria uma janela limitada com os tetos padrão do envelope operacional.
     pub fn with_default_config() -> Self {
-        Self {
-            config: BoundedEpisodeWindowConfig::default(),
-        }
+        Self::new(BoundedEpisodeWindowConfig::default())
+            .expect("configuração padrão de BoundedEpisodeWindow é sempre válida")
     }
 
     /// Retorna a configuração ativa do envelope operacional da janela.
@@ -229,48 +287,151 @@ impl BoundedEpisodeWindow {
     /// Retorna estatísticas atuais de ocupação, memória estimada e evicções da janela.
     pub fn stats(&self) -> EpisodeWindowStats {
         EpisodeWindowStats {
-            len: 0,
+            len: self.entries_by_seq.len(),
             max_entries: self.config.max_entries,
-            estimated_memory_bytes: 0,
+            estimated_memory_bytes: self.estimated_memory_bytes,
             max_memory_bytes: self.config.max_memory_bytes,
-            evicted_entries: 0,
+            evicted_entries: self.evicted_entries,
             max_page_size: self.config.max_page_size,
         }
     }
 
     /// Quantidade atual de episódios retidos na janela.
     pub fn len(&self) -> usize {
-        self.stats().len
+        self.entries_by_seq.len()
     }
 
     /// Indica se a janela está vazia.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.entries_by_seq.is_empty()
     }
 
     /// Consumo estimado atual de memória (em bytes) das entradas e índices da janela.
     pub fn estimated_memory_bytes(&self) -> usize {
-        self.stats().estimated_memory_bytes
+        self.estimated_memory_bytes
     }
 
     /// Total acumulado de episódios evictados para preservar o envelope de memória/capacidade.
     pub fn evicted_entries(&self) -> u64 {
-        self.stats().evicted_entries
+        self.evicted_entries
+    }
+
+    fn detach_entry(&mut self, entry: &WindowEntry) {
+        self.seq_by_hash.remove(&entry.record_hash);
+        if let Some(ref goal) = entry.metadata.goal {
+            remove_from_posting_map(&mut self.by_goal, goal, entry.sequence);
+        }
+        if let Some(ref anchor_state) = entry.metadata.anchor_state {
+            remove_from_posting_map(&mut self.by_anchor_state, anchor_state, entry.sequence);
+        }
+        for parent in &entry.causal_parents {
+            remove_from_posting_map(&mut self.by_causal_parent, parent, entry.sequence);
+        }
+        self.estimated_memory_bytes = self
+            .estimated_memory_bytes
+            .saturating_sub(entry.estimated_bytes);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let Some((_, oldest)) = self.entries_by_seq.pop_first() else {
+            return false;
+        };
+        self.detach_entry(&oldest);
+        self.evicted_entries = self.evicted_entries.saturating_add(1);
+        true
     }
 
     /// Insere ou atualiza um episódio na janela respeitando `max_entries` e `max_memory_bytes`.
     pub fn insert(
         &mut self,
-        _record_hash: Digest32,
-        _metadata: EpisodicReceiptMetadata,
-        _causal_parents: Vec<Digest32>,
+        record_hash: Digest32,
+        metadata: EpisodicReceiptMetadata,
+        causal_parents: Vec<Digest32>,
     ) -> Result<u64, String> {
-        Err("BoundedEpisodeWindow::insert ainda não implementado".into())
+        let entry_bytes = estimate_entry_bytes(&metadata, &causal_parents);
+        if entry_bytes > self.config.max_memory_bytes {
+            return Err(format!(
+                "episódio excede o teto max_memory_bytes da BoundedEpisodeWindow ({} > {})",
+                entry_bytes, self.config.max_memory_bytes
+            ));
+        }
+
+        if let Some(prev_seq) = self.seq_by_hash.remove(&record_hash) {
+            if let Some(prev_entry) = self.entries_by_seq.remove(&prev_seq) {
+                self.detach_entry(&prev_entry);
+            }
+        }
+
+        while self.entries_by_seq.len() >= self.config.max_entries
+            || self.estimated_memory_bytes.saturating_add(entry_bytes)
+                > self.config.max_memory_bytes
+        {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+
+        let sequence = self.next_sequence;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .ok_or_else(|| "estouro de sequência na BoundedEpisodeWindow".to_string())?;
+
+        if let Some(ref goal) = metadata.goal {
+            self.by_goal
+                .entry(goal.clone())
+                .or_default()
+                .insert(sequence);
+        }
+        if let Some(ref anchor_state) = metadata.anchor_state {
+            self.by_anchor_state
+                .entry(anchor_state.clone())
+                .or_default()
+                .insert(sequence);
+        }
+        for &parent in &causal_parents {
+            self.by_causal_parent
+                .entry(parent)
+                .or_default()
+                .insert(sequence);
+        }
+
+        let entry = WindowEntry {
+            sequence,
+            record_hash,
+            metadata,
+            causal_parents,
+            estimated_bytes: entry_bytes,
+        };
+        self.entries_by_seq.insert(sequence, entry);
+        self.seq_by_hash.insert(record_hash, sequence);
+        self.estimated_memory_bytes = self.estimated_memory_bytes.saturating_add(entry_bytes);
+        Ok(sequence)
     }
 
     /// Recupera os metadados episódicos associados a `record_hash`, se presentes na janela.
-    pub fn get_metadata(&self, _record_hash: Digest32) -> Option<EpisodicReceiptMetadata> {
-        None
+    pub fn get_metadata(&self, record_hash: Digest32) -> Option<EpisodicReceiptMetadata> {
+        let seq = self.seq_by_hash.get(&record_hash)?;
+        self.entries_by_seq.get(seq).map(|e| e.metadata.clone())
+    }
+
+    fn matches_filters(entry: &WindowEntry, query: &EpisodicReceiptQuery) -> bool {
+        if let Some(ref want_goal) = query.goal {
+            if entry.metadata.goal.as_deref() != Some(want_goal.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref want_anchor) = query.anchor_state {
+            if entry.metadata.anchor_state.as_deref() != Some(want_anchor.as_str()) {
+                return false;
+            }
+        }
+        if let Some(want_parent) = query.causal_parent {
+            if !entry.causal_parents.contains(&want_parent) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Seleciona candidatos ordenados do mais recente para o mais antigo com suporte a cursor.
@@ -278,11 +439,103 @@ impl BoundedEpisodeWindow {
     /// Retorna `(candidatos, scanned_entries, has_more_candidates)`.
     pub fn select_candidates(
         &self,
-        _query: &EpisodicReceiptQuery,
-        _cursor: Option<EpisodePageCursor>,
-        _max_candidates: usize,
+        query: &EpisodicReceiptQuery,
+        cursor: Option<EpisodePageCursor>,
+        max_candidates: usize,
     ) -> (Vec<IndexedEpisodeCandidate>, usize, bool) {
-        (Vec::new(), 0, false)
+        if max_candidates == 0 || self.entries_by_seq.is_empty() {
+            return (Vec::new(), 0, false);
+        }
+        if let Some(EpisodePageCursor { before_sequence: 0 }) = cursor {
+            return (Vec::new(), 0, false);
+        }
+
+        // Seleciona a menor lista invertida aplicável aos filtros para evitar varredura linear.
+        let mut smallest_posting: Option<&BTreeSet<u64>> = None;
+        if let Some(ref want_goal) = query.goal {
+            let Some(posting) = self.by_goal.get(want_goal) else {
+                return (Vec::new(), 0, false);
+            };
+            smallest_posting = Some(posting);
+        }
+        if let Some(ref want_anchor) = query.anchor_state {
+            let Some(posting) = self.by_anchor_state.get(want_anchor) else {
+                return (Vec::new(), 0, false);
+            };
+            if smallest_posting.is_none_or(|cur| posting.len() < cur.len()) {
+                smallest_posting = Some(posting);
+            }
+        }
+        if let Some(want_parent) = query.causal_parent {
+            let Some(posting) = self.by_causal_parent.get(&want_parent) else {
+                return (Vec::new(), 0, false);
+            };
+            if smallest_posting.is_none_or(|cur| posting.len() < cur.len()) {
+                smallest_posting = Some(posting);
+            }
+        }
+
+        let mut candidates = Vec::with_capacity(max_candidates.min(self.entries_by_seq.len()));
+        let mut scanned_entries = 0usize;
+        let mut has_more = false;
+
+        let mut visit_seq = |seq: u64| -> bool {
+            scanned_entries += 1;
+            let Some(entry) = self.entries_by_seq.get(&seq) else {
+                return true;
+            };
+            if !Self::matches_filters(entry, query) {
+                return true;
+            }
+            if candidates.len() >= max_candidates {
+                has_more = true;
+                return false;
+            }
+            candidates.push(IndexedEpisodeCandidate {
+                sequence: entry.sequence,
+                record_hash: entry.record_hash,
+                metadata: entry.metadata.clone(),
+            });
+            true
+        };
+
+        match (smallest_posting, cursor) {
+            (Some(posting), Some(EpisodePageCursor { before_sequence })) => {
+                for &seq in posting.range(..before_sequence).rev() {
+                    if !visit_seq(seq) {
+                        break;
+                    }
+                }
+            }
+            (Some(posting), None) => {
+                for &seq in posting.iter().rev() {
+                    if !visit_seq(seq) {
+                        break;
+                    }
+                }
+            }
+            (None, Some(EpisodePageCursor { before_sequence })) => {
+                for &seq in self
+                    .entries_by_seq
+                    .range(..before_sequence)
+                    .rev()
+                    .map(|(k, _)| k)
+                {
+                    if !visit_seq(seq) {
+                        break;
+                    }
+                }
+            }
+            (None, None) => {
+                for &seq in self.entries_by_seq.keys().rev() {
+                    if !visit_seq(seq) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        (candidates, scanned_entries, has_more)
     }
 }
 
@@ -305,27 +558,46 @@ pub trait PaginatedEpisodicReceiptReader: EpisodicReceiptReader {
     ) -> Result<EpisodeWindowPage, String>;
 }
 
-/// Índice operacional externo de metadados episódicos, indexado por `record_hash`.
+/// Índice operacional externo de metadados episódicos sustentado por `BoundedEpisodeWindow`.
 ///
 /// Mantém `EpisodicReceiptMetadata` fora do armazenamento evidencial (`WormGraph`),
 /// garantindo que o `WormGraph` armazene apenas envelopes verificados, estado MMR
-/// e referências de ancoragem on-chain verificadas.
+/// e referências de ancoragem on-chain verificadas, enquanto consultas episódicas operam
+/// sobre índice paginado com teto explícito de entradas e memória.
 pub struct EpisodicReceiptIndex {
     graph: Arc<WormGraph>,
-    metadata: RwLock<HashMap<Digest32, EpisodicReceiptMetadata>>,
+    window: RwLock<BoundedEpisodeWindow>,
 }
 
 impl EpisodicReceiptIndex {
+    /// Cria um índice episódico com a configuração padrão de `BoundedEpisodeWindow`.
     pub fn new(graph: Arc<WormGraph>) -> Self {
         Self {
             graph,
-            metadata: RwLock::new(HashMap::new()),
+            window: RwLock::new(BoundedEpisodeWindow::with_default_config()),
         }
+    }
+
+    /// Cria um índice episódico com envelope explícito de capacidade, memória e paginação.
+    pub fn with_window_config(
+        graph: Arc<WormGraph>,
+        config: BoundedEpisodeWindowConfig,
+    ) -> Result<Self, String> {
+        let window = BoundedEpisodeWindow::new(config)?;
+        Ok(Self {
+            graph,
+            window: RwLock::new(window),
+        })
     }
 
     /// Retorna referência ao armazenamento evidencial subjacente.
     pub fn graph(&self) -> &Arc<WormGraph> {
         &self.graph
+    }
+
+    /// Retorna telemetria instantânea do envelope operacional da `BoundedEpisodeWindow`.
+    pub async fn window_stats(&self) -> EpisodeWindowStats {
+        self.window.read().await.stats()
     }
 
     /// Associa metadados episódicos operacionais a um `record_hash` já admitido no `WormGraph`.
@@ -334,77 +606,125 @@ impl EpisodicReceiptIndex {
         record_hash: Digest32,
         metadata: EpisodicReceiptMetadata,
     ) -> Result<(), String> {
-        if self.graph.get(record_hash).await?.is_none() {
+        let Some(env) = self.graph.get(record_hash).await? else {
             return Err("cannot index metadata for unknown record_hash".into());
-        }
-        self.metadata.write().await.insert(record_hash, metadata);
+        };
+        self.window
+            .write()
+            .await
+            .insert(record_hash, metadata, env.causal_parents)?;
         Ok(())
     }
 
-    /// Admite um envelope no `WormGraph` e indexa seus metadados episódicos no índice externo.
+    /// Admite um envelope no `WormGraph` e indexa seus metadados episódicos na janela limitada.
     pub async fn append_and_index(
         &self,
         evidence: EvidenceEnvelope,
         metadata: EpisodicReceiptMetadata,
     ) -> Result<Digest32, String> {
+        let causal_parents = evidence.causal_parents.clone();
         let id = self.graph.append_verified(evidence).await?;
-        self.metadata.write().await.insert(id, metadata);
+        self.window
+            .write()
+            .await
+            .insert(id, metadata, causal_parents)?;
         Ok(id)
     }
 
-    /// Retorna os metadados episódicos associados a `record_hash`, se existirem.
+    /// Retorna os metadados episódicos associados a `record_hash`, se ainda estiverem na janela.
     pub async fn get_metadata(&self, record_hash: Digest32) -> Option<EpisodicReceiptMetadata> {
-        self.metadata.read().await.get(&record_hash).cloned()
+        self.window.read().await.get_metadata(record_hash)
     }
 }
 
 #[async_trait]
-impl EpisodicReceiptReader for EpisodicReceiptIndex {
-    async fn query_receipts(
+impl PaginatedEpisodicReceiptReader for EpisodicReceiptIndex {
+    async fn query_receipts_page(
         &self,
         query: &EpisodicReceiptQuery,
-    ) -> Result<Vec<AnchoredReceiptRecord>, String> {
-        let order = self.graph.record_hashes().await;
-        let metas = self.metadata.read().await;
+        cursor: Option<EpisodePageCursor>,
+    ) -> Result<EpisodeWindowPage, String> {
+        let stats_snapshot = self.window.read().await.stats();
+        let effective_page_size = query.limit.min(stats_snapshot.max_page_size);
+        if effective_page_size == 0 {
+            return Ok(EpisodeWindowPage {
+                items: Vec::new(),
+                next_cursor: None,
+                page_size: 0,
+                scanned_entries: 0,
+                stats: stats_snapshot,
+            });
+        }
 
-        let mut results = Vec::new();
-        for hash in order.iter().rev() {
-            if results.len() >= query.limit {
+        let mut matched: Vec<(IndexedEpisodeCandidate, Option<OnChainAnchorRef>)> =
+            Vec::with_capacity(effective_page_size);
+        let mut total_scanned = 0usize;
+        let mut batch_cursor = cursor;
+        let mut next_cursor = None;
+        let batch_size = effective_page_size.max(16);
+
+        loop {
+            let (candidates, scanned, has_more) = {
+                let window = self.window.read().await;
+                window.select_candidates(query, batch_cursor, batch_size)
+            };
+            total_scanned = total_scanned.saturating_add(scanned);
+
+            if candidates.is_empty() {
+                next_cursor = None;
                 break;
             }
-            let Some(env) = self.graph.get(*hash).await? else {
+
+            let mut last_seq_in_batch = None;
+            let mut reached_page_limit = false;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                last_seq_in_batch = Some(candidate.sequence);
+                let anchor = self.graph.onchain_anchor(candidate.record_hash).await;
+                if query.require_onchain_finality && anchor.is_none() {
+                    continue;
+                }
+                matched.push((candidate.clone(), anchor));
+                if matched.len() >= effective_page_size {
+                    let remaining_in_batch = idx + 1 < candidates.len();
+                    if remaining_in_batch || has_more {
+                        next_cursor = Some(EpisodePageCursor {
+                            before_sequence: candidate.sequence,
+                        });
+                    }
+                    reached_page_limit = true;
+                    break;
+                }
+            }
+
+            if reached_page_limit || !has_more {
+                break;
+            }
+            match last_seq_in_batch {
+                Some(seq) if seq > 1 => {
+                    batch_cursor = Some(EpisodePageCursor {
+                        before_sequence: seq,
+                    });
+                }
+                _ => break,
+            }
+        }
+
+        let hashes: Vec<Digest32> = matched.iter().map(|(c, _)| c.record_hash).collect();
+        let envelopes = self.graph.get_batch(&hashes).await?;
+
+        let mut items = Vec::with_capacity(matched.len());
+        for (candidate, anchor) in matched {
+            let Some(env) = envelopes.get(&candidate.record_hash) else {
                 continue;
             };
-            let meta = metas.get(hash);
-            let anchor = self.graph.onchain_anchor(*hash).await;
             let finalized_onchain = anchor.is_some();
-
-            if query.require_onchain_finality && !finalized_onchain {
-                continue;
-            }
-            if let Some(ref want_goal) = query.goal {
-                if meta.and_then(|m| m.goal.as_deref()) != Some(want_goal.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref want_anchor) = query.anchor_state {
-                if meta.and_then(|m| m.anchor_state.as_deref()) != Some(want_anchor.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(want_parent) = query.causal_parent {
-                if !env.causal_parents.contains(&want_parent) {
-                    continue;
-                }
-            }
-
-            results.push(AnchoredReceiptRecord {
+            items.push(AnchoredReceiptRecord {
                 record_hash: env.record_hash.to_hex(),
                 kind: env.kind.clone(),
-                goal: meta.and_then(|m| m.goal.clone()),
-                anchor_state: meta.and_then(|m| m.anchor_state.clone()),
-                action: meta.and_then(|m| m.action.clone()),
-                outcome: meta.and_then(|m| m.outcome.clone()),
+                goal: candidate.metadata.goal,
+                anchor_state: candidate.metadata.anchor_state,
+                action: candidate.metadata.action,
+                outcome: candidate.metadata.outcome,
                 causal_parents: env.causal_parents.iter().map(Digest32::to_hex).collect(),
                 mmr_leaf_count: anchor.as_ref().map(|a| a.mmr_leaf_count),
                 mmr_root: anchor.as_ref().map(|a| a.mmr_root.to_hex()),
@@ -417,6 +737,115 @@ impl EpisodicReceiptReader for EpisodicReceiptIndex {
                 finalized_onchain,
             });
         }
-        Ok(results)
+
+        let final_stats = self.window.read().await.stats();
+        Ok(EpisodeWindowPage {
+            items,
+            next_cursor,
+            page_size: effective_page_size,
+            scanned_entries: total_scanned,
+            stats: final_stats,
+        })
+    }
+}
+
+#[async_trait]
+impl EpisodicReceiptReader for EpisodicReceiptIndex {
+    async fn query_receipts(
+        &self,
+        query: &EpisodicReceiptQuery,
+    ) -> Result<Vec<AnchoredReceiptRecord>, String> {
+        self.query_receipts_page(query, None)
+            .await
+            .map(|page| page.items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_config_rejects_zero_limits_fail_closed() {
+        assert!(BoundedEpisodeWindowConfig::new(0, 1024, 16).is_err());
+        assert!(BoundedEpisodeWindowConfig::new(16, 0, 16).is_err());
+        assert!(BoundedEpisodeWindowConfig::new(16, 1024, 0).is_err());
+        assert!(BoundedEpisodeWindowConfig::new(16, 1024, 8).is_ok());
+    }
+
+    #[test]
+    fn window_rejects_single_entry_exceeding_memory_cap_and_evicts_fifo() {
+        let cfg = BoundedEpisodeWindowConfig::new(4, 1024, 2).unwrap();
+        let mut window = BoundedEpisodeWindow::new(cfg).unwrap();
+
+        let oversized = EpisodicReceiptMetadata {
+            goal: Some("G".repeat(2048)),
+            anchor_state: None,
+            action: None,
+            outcome: None,
+        };
+        assert!(window
+            .insert(Digest32([0xAA; 32]), oversized, vec![])
+            .is_err());
+        assert!(window.is_empty());
+
+        for idx in 1..=6u8 {
+            let meta = EpisodicReceiptMetadata {
+                goal: Some(format!("GOAL_{idx}")),
+                anchor_state: Some("NOMINAL".into()),
+                action: None,
+                outcome: None,
+            };
+            window.insert(Digest32([idx; 32]), meta, vec![]).unwrap();
+            assert!(window.len() <= cfg.max_entries);
+            assert!(window.estimated_memory_bytes() <= cfg.max_memory_bytes);
+        }
+
+        assert!(window.evicted_entries() >= 2);
+        assert!(window.get_metadata(Digest32([1; 32])).is_none());
+        assert!(window.get_metadata(Digest32([6; 32])).is_some());
+    }
+
+    #[test]
+    fn window_reindexing_same_hash_updates_without_duplication() {
+        let cfg = BoundedEpisodeWindowConfig::new(8, 16 * 1024, 4).unwrap();
+        let mut window = BoundedEpisodeWindow::new(cfg).unwrap();
+        let hash = Digest32([0x42; 32]);
+
+        window
+            .insert(
+                hash,
+                EpisodicReceiptMetadata {
+                    goal: Some("OLD_GOAL".into()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .unwrap();
+        window
+            .insert(
+                hash,
+                EpisodicReceiptMetadata {
+                    goal: Some("NEW_GOAL".into()),
+                    ..Default::default()
+                },
+                vec![],
+            )
+            .unwrap();
+
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.evicted_entries(), 0);
+        assert_eq!(
+            window.get_metadata(hash).and_then(|m| m.goal),
+            Some("NEW_GOAL".into())
+        );
+
+        let old_query = EpisodicReceiptQuery {
+            goal: Some("OLD_GOAL".into()),
+            require_onchain_finality: false,
+            ..Default::default()
+        };
+        let (old_candidates, _, _) = window.select_candidates(&old_query, None, 4);
+        assert!(old_candidates.is_empty());
     }
 }
