@@ -46,6 +46,10 @@ def _copy_minimal_repo(tmp: Path) -> Path:
         rg.PODMAN_CONTAINMENT_WORKFLOW_REL,
         rg.PODMAN_PREPARE_SCRIPT_REL,
         rg.PODMAN_VERIFIER_SCRIPT_REL,
+        rg.ACAL_EVIDENCE_SCHEMA_REL,
+        rg.ACAL_AGENT_LIB_REL,
+        rg.ACAL_EVAL_WORKER_REL,
+        rg.EVIDENCE_VERIFIER_REL,
         "integration/arkhe-crm-bridge/salesforce/package.json",
         "integration/arkhe-crm-bridge/salesforce/scripts/check_metadata.py",
         "integration/arkhe-crm-bridge/Cargo.toml",
@@ -262,6 +266,7 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "onprem_production_profile",
+                    "acal_epistemic_qualification",
                 },
             )
 
@@ -443,7 +448,10 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
                 repo, release_tag="v0.2.0", tier="commercial_ga"
             )
             self.assertFalse(ga_before_prod["eligible_for_release"])
-            self.assertEqual(ga_before_prod["missing_gates"], ["onprem_production_profile"])
+            self.assertEqual(
+                set(ga_before_prod["missing_gates"]),
+                {"onprem_production_profile", "acal_epistemic_qualification"},
+            )
             self.assertEqual(len(ga_before_prod["staging_rehearsals"]), 1)
 
             # 6b. Customer-host production on-prem bundle cannot spoof a staging host ID
@@ -484,6 +492,41 @@ class IntakeAndTieredReleaseTests(unittest.TestCase):
             self.assertTrue(
                 intake.ingest_verified_bundle(tmp / "onprem-prod.json", root=repo)["ok"]
             )
+
+            # 7. ACAL epistemic qualification bundle closes commercial_ga!
+            acal_bundle = _make_signed(
+                {
+                    "schema": ev.SCHEMA_ACAL,
+                    "authority": False,
+                    "gate": "acal_epistemic_qualification",
+                    "release_tag": "v0.2.0",
+                    "commit_sha": COMMIT_SHA,
+                    "ci_run_id": "99887769",
+                    "benchmark_schema_version": ev.ACAL_BENCH_SCHEMA_VERSION,
+                    "tau_label": "DERIVADO",
+                    "criteria_tau_label": "DERIVADO",
+                    "runtime_hardware_attested": False,
+                    "runtime_attestation_sha256": None,
+                    "protocols_verified": ["gwt_hot", "attention_schema"],
+                    "lesion_hooks_verified": [
+                        "lesion_metacognition",
+                        "lesion_broadcast",
+                        "lesion_attention_schema",
+                        "lesion_process_self_model",
+                    ],
+                    "seed_count": 20,
+                    "welch_p_value_upper_bound": 0.001,
+                    "noop_negative_control_rejected": True,
+                    "self_eval_isolation_verified": True,
+                    "phenomenal_or_phi_claims_absent": True,
+                    "synthetic": False,
+                    "ablation_report_sha256": VALID_SHA256,
+                    "executed_at_utc": "2026-12-13T09:25:00Z",
+                },
+                signer="github-actions[bot]@users.noreply.github.com",
+            )
+            (tmp / "acal.json").write_text(json.dumps(acal_bundle), encoding="utf-8")
+            self.assertTrue(intake.ingest_verified_bundle(tmp / "acal.json", root=repo)["ok"])
 
             ga_after_prod = ev.evaluate_release_train(
                 repo, release_tag="v0.2.0", tier="commercial_ga"

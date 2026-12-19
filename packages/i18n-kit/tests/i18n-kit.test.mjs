@@ -253,3 +253,47 @@ test("findUnmanagedStitchScreens and runBuildOrCheck fail with exact uncovered f
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("stitch-cockpit.pt-BR.json forbids anthropomorphic CONSCIÊNCIA: Fail-Closed Estrito and English CONFIRMED badges", () => {
+  const catalogPath = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "..",
+    "i18n",
+    "catalogs",
+    "stitch-cockpit.pt-BR.json",
+  );
+  const raw = fs.readFileSync(catalogPath, "utf8");
+  const parsed = JSON.parse(raw);
+  const messages = parsed.messages ?? {};
+
+  assert.equal(
+    raw.includes("CONSCIÊNCIA: Fail-Closed Estrito"),
+    false,
+    "stitch-cockpit.pt-BR.json must not contain 'CONSCIÊNCIA: Fail-Closed Estrito'",
+  );
+  assert.equal(
+    raw.includes("[CONFIRMED]"),
+    false,
+    "stitch-cockpit.pt-BR.json must not contain '[CONFIRMED]'",
+  );
+  assert.equal(
+    raw.includes("MMR CONFIRMED"),
+    false,
+    "stitch-cockpit.pt-BR.json must not contain 'MMR CONFIRMED'",
+  );
+
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_observador_e_transpar_ncia_p_blica.3_491_820_confirmed"],
+    "#3,491,820 [CONFIRMADO]",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_1.mmr_confirmed"],
+    "MMR CONFIRMADO",
+  );
+  assert.equal(
+    messages["stitch_cockpit.arkhe_cockpit_vis_o_do_maintainer_2.mmr_confirmed"],
+    "MMR CONFIRMADO",
+  );
+});

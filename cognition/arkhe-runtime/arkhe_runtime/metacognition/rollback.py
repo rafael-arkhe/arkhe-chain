@@ -1718,6 +1718,30 @@ class RollbackManager:
         """Read-only checkpoint state_id currently being restored, if any."""
         return self._active_rollback_state_id
 
+    def _capture_single_layer_state(
+        self,
+        layer_name: str,
+        plugin: RestorableLayer | None,
+    ) -> tuple[Any, bool]:
+        """Captures live state from Registry and/or capture_hook, failing closed on divergence."""
+        has_hook = layer_name in self._capture_hooks
+        if plugin is not None and has_hook:
+            reg_state = copy.deepcopy(plugin.capture_state())
+            hook_state = copy.deepcopy(self._capture_hooks[layer_name]())
+            reg_digest = _compute_live_digest({layer_name: reg_state})
+            hook_digest = _compute_live_digest({layer_name: hook_state})
+            if not hmac.compare_digest(reg_digest, hook_digest):
+                raise RollbackVerificationError(
+                    f"Live state divergence between Registry and capture_hook for layer "
+                    f"'{layer_name}': registry={reg_digest}, hook={hook_digest}"
+                )
+            return reg_state, True
+        if plugin is not None:
+            return copy.deepcopy(plugin.capture_state()), True
+        if has_hook:
+            return copy.deepcopy(self._capture_hooks[layer_name]()), True
+        return None, False
+
     def _capture_live_states_for_recovery(
         self, layer_names: tuple[str, ...]
     ) -> tuple[dict[str, Any], bool]:
@@ -1725,13 +1749,14 @@ class RollbackManager:
         captured: dict[str, Any] = {}
         complete = True
         for layer_name in layer_names:
+            plugin: RestorableLayer | None = None
             if self._registry is not None and self._registry.has_layer(layer_name):
-                plugin = self._registry.resolve(layer_name)
-                if isinstance(plugin, RestorableLayer):
-                    captured[layer_name] = copy.deepcopy(plugin.capture_state())
-                    continue
-            if layer_name in self._capture_hooks:
-                captured[layer_name] = copy.deepcopy(self._capture_hooks[layer_name]())
+                resolved = self._registry.resolve(layer_name)
+                if isinstance(resolved, RestorableLayer):
+                    plugin = resolved
+            state, found = self._capture_single_layer_state(layer_name, plugin)
+            if found:
+                captured[layer_name] = state
             else:
                 complete = False
         return captured, complete
@@ -1856,15 +1881,14 @@ class RollbackManager:
         layer_names: tuple[str, ...],
         registry_targets: list[tuple[str, RestorableLayer]],
     ) -> tuple[dict[str, Any], bool]:
-        """Captures live state for every layer that supports capture_state/capture_hooks."""
+        """Captures and cross-validates live state for Registry plugins and capture_hooks."""
         captured: dict[str, Any] = {}
         reg_map = dict(registry_targets)
         complete = True
         for layer_name in layer_names:
-            if layer_name in reg_map:
-                captured[layer_name] = copy.deepcopy(reg_map[layer_name].capture_state())
-            elif layer_name in self._capture_hooks:
-                captured[layer_name] = copy.deepcopy(self._capture_hooks[layer_name]())
+            state, found = self._capture_single_layer_state(layer_name, reg_map.get(layer_name))
+            if found:
+                captured[layer_name] = state
             else:
                 complete = False
         return captured, complete
