@@ -3,7 +3,10 @@
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
 use crate::{
-    acal_monitor::{AcalMonitorService, AcalMonitorSnapshot},
+    acal_monitor::{
+        record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
+        AcalMonitorService, AcalMonitorSnapshot,
+    },
     calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
     cognition_orchestrator::{
         self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
@@ -867,6 +870,7 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
                 crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
                 reason,
             );
+            record_acal_schema_invalid(&err);
             tracing::warn!(
                 service = crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
                 error_code = "ACAL_SCHEMA_INVALID",
@@ -1229,6 +1233,7 @@ async fn commit_proposed_work_inner(
             .await
             .map_err(|err| {
                 s.acal_monitor.record_schema_rejection(&err);
+                record_acal_schema_invalid(&err);
                 HttpApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     locale,
@@ -1239,6 +1244,20 @@ async fn commit_proposed_work_inner(
             })?;
         let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
+        #[cfg(feature = "cognition-full")]
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            Some(eval.acal_monitoring.derived_noise_level),
+            Some(eval.acal_monitoring.tau_label.as_str()),
+        );
+        #[cfg(not(feature = "cognition-full"))]
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            snapshot.last_derived_noise_level,
+            snapshot.last_tau_label.as_deref(),
+        );
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -1332,9 +1351,13 @@ async fn commit_proposed_work_inner(
 
 async fn acal_snapshot_handler(
     State(s): State<Arc<LiveState>>,
-    Extension(_auth): Extension<AuthenticatedActor>,
+    Extension(auth): Extension<AuthenticatedActor>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    let locale = resolve_locale(&headers);
+    auth.require_scope(crate::http_auth::SCOPE_ACAL_READ, locale)?;
     let snapshot = s.acal_snapshot();
+    record_acal_ablation_flags(&snapshot);
     Ok(Json(json!(snapshot)))
 }
 

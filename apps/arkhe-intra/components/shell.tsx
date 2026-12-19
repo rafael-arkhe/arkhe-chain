@@ -24,32 +24,37 @@ import {
 import { AppLauncher, resolveSurfaceUrls, type SurfaceUrlOverrides } from '@arkhe/ui';
 import { api } from '@/lib/client';
 import { useUi } from '@/lib/ui-store';
-import type { User, Dashboard } from '@/lib/types';
+import { canAccessRoute, type AppRoutePath, type User, type Dashboard } from '@/lib/types';
 import { Badge, LiveStatus, Notice } from './ui';
 
-const sections = [
+type NavSection = {
+  readonly label: string;
+  readonly links: ReadonlyArray<readonly [AppRoutePath, string, typeof LayoutDashboard]>;
+};
+
+const sections: ReadonlyArray<NavSection> = [
   {
     label: 'Trabalho',
     links: [
-      ['/', 'Governança', LayoutDashboard, false],
-      ['/juridico', 'Jurídico & Compliance', Scale, false],
-      ['/documentos', 'Documentos', FileText, false],
-      ['/equipe', 'Equipe & acesso', Users, true],
-      ['/verificar', 'Verificação offline', ScanLine, false],
-      ['/faturamento', 'Faturamento', ReceiptText, true],
-      ['/auditoria', 'Trilha de auditoria', Fingerprint, true],
-      ['/assistente', 'Inteligência local', Sparkles, false],
-      ['/credenciais', 'Identidade & credenciais', KeyRound, false],
+      ['/', 'Governança', LayoutDashboard],
+      ['/juridico', 'Jurídico & Compliance', Scale],
+      ['/documentos', 'Documentos', FileText],
+      ['/equipe', 'Equipe & acesso', Users],
+      ['/verificar', 'Verificação offline', ScanLine],
+      ['/faturamento', 'Faturamento', ReceiptText],
+      ['/auditoria', 'Trilha de auditoria', Fingerprint],
+      ['/assistente', 'Inteligência local', Sparkles],
+      ['/credenciais', 'Identidade & credenciais', KeyRound],
     ],
   },
   {
     label: 'Evolução',
     links: [
-      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles, true],
-      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint, true],
+      ['/desenvolvimento', 'Desenvolvimento Arkhe', Sparkles],
+      ['/avaliacoes', 'Avaliações de capacidade', Fingerprint],
     ],
   },
-] as const;
+];
 
 function getConfiguredSurfaceUrls(): SurfaceUrlOverrides {
   const configured: SurfaceUrlOverrides = {};
@@ -307,8 +312,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
                 </div>
                 <nav aria-label="Navegação principal">
                   {sections.map(section => {
-                    const visibleLinks = section.links.filter(
-                      ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                    const visibleLinks = section.links.filter(([href]) =>
+                      canAccessRoute(href, user.data?.role),
                     );
                     if (visibleLinks.length === 0) return null;
                     return (
@@ -341,13 +346,13 @@ export function Shell({ children }: { children: React.ReactNode }) {
                   <ShieldCheck size={25} />
                   <strong>Confiança verificável</strong>
                   <p>Cada estado informa o que foi efetivamente verificado.</p>
-                  {user.data?.role === 'owner' ? (
+                  {canAccessRoute('/auditoria', user.data.role) ? (
                     <Link href="/auditoria" onClick={() => setMenuOpen(false)}>
                       Explorar evidências →
                     </Link>
                   ) : (
                     <Link href="/verificar" onClick={() => setMenuOpen(false)}>
-                      Verificação offline →
+                      Verificar evidências →
                     </Link>
                   )}
                 </div>
@@ -359,8 +364,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
             <p className="eyebrow">ESPAÇO DE TRABALHO FIDUCIÁRIO</p>
             <nav aria-label="Navegação principal">
               {sections.map(section => {
-                const visibleLinks = section.links.filter(
-                  ([, , , ownerOnly]) => !ownerOnly || user.data?.role === 'owner',
+                const visibleLinks = section.links.filter(([href]) =>
+                  canAccessRoute(href, user.data?.role),
                 );
                 if (visibleLinks.length === 0) return null;
                 return (
@@ -392,10 +397,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
               <ShieldCheck size={25} />
               <strong>Confiança verificável</strong>
               <p>Cada estado informa o que foi efetivamente verificado.</p>
-              {user.data?.role === 'owner' ? (
+              {canAccessRoute('/auditoria', user.data.role) ? (
                 <Link href="/auditoria">Explorar evidências →</Link>
               ) : (
-                <Link href="/verificar">Verificação offline →</Link>
+                <Link href="/verificar">Verificar evidências →</Link>
               )}
             </div>
           </aside>

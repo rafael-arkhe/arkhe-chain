@@ -16,7 +16,20 @@ import verify_release_evidence as ev  # noqa: E402
 
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 VALID_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
+VALID_ATTESTATION_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 VALID_SIG_HEX = "ab" * 64
+
+
+def _make_acal_attestation(**overrides) -> dict:
+    base = {
+        "tau_floor": 0.85,
+        "ablation_verdict": "PASS",
+        "ablation_seed": 42,
+        "ablation_report_sha256": VALID_SHA256,
+        "epistemic_label": "DERIVADO",
+    }
+    base.update(overrides)
+    return base
 
 
 def _sign_bundle(
@@ -236,6 +249,39 @@ def _make_podman_payload(**overrides) -> dict:
     return base
 
 
+def _make_acal_payload(**overrides) -> dict:
+    base = {
+        "schema": ev.SCHEMA_ACAL,
+        "authority": False,
+        "gate": "acal_epistemic_qualification",
+        "release_tag": "v0.1.0-rc.1",
+        "commit_sha": COMMIT_SHA,
+        "ci_run_id": "99887768",
+        "benchmark_schema_version": ev.ACAL_BENCH_SCHEMA_VERSION,
+        "tau_label": "DERIVADO",
+        "criteria_tau_label": "DERIVADO",
+        "runtime_hardware_attested": False,
+        "runtime_attestation_sha256": None,
+        "protocols_verified": ["gwt_hot", "attention_schema"],
+        "lesion_hooks_verified": [
+            "lesion_metacognition",
+            "lesion_broadcast",
+            "lesion_attention_schema",
+            "lesion_process_self_model",
+        ],
+        "seed_count": 20,
+        "welch_p_value_upper_bound": 0.001,
+        "noop_negative_control_rejected": True,
+        "self_eval_isolation_verified": True,
+        "phenomenal_or_phi_claims_absent": True,
+        "synthetic": False,
+        "ablation_report_sha256": VALID_SHA256,
+        "executed_at_utc": "2026-12-12T11:55:00Z",
+    }
+    base.update(overrides)
+    return base
+
+
 class VerifyReleaseEvidenceTests(unittest.TestCase):
     def test_all_release_evidence_json_schemas_are_valid_json(self) -> None:
         schema_dir = ROOT / "schemas" / "release-evidence"
@@ -248,6 +294,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             "onprem-rehearsals.v1.schema.json",
             "windows-signed-release.v1.schema.json",
             "podman-containment.v1.schema.json",
+            "acal-epistemic-qualification.v1.schema.json",
         }
         actual = {p.name for p in schema_dir.glob("*.json")}
         self.assertTrue(expected.issubset(actual), msg=f"Missing schemas: {expected - actual}")
@@ -264,6 +311,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             _make_onprem_payload,
             _make_windows_payload,
             _make_podman_payload,
+            _make_acal_payload,
         ):
             bundle = _sign_bundle(builder(), signer_identity="auditor@acme.org")
             res = ev.verify_evidence_bundle(bundle)
@@ -379,6 +427,103 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
         self.assertIn("EVIDENCE_PODMAN_SECCOMP_MISMATCH", res_pod["error_codes"])
         self.assertIn("EVIDENCE_PODMAN_CLEANUP_UNCONFIRMED", res_pod["error_codes"])
 
+    def test_rejects_acal_hipotese_unattested_confirmado_and_incomplete_ablation(self) -> None:
+        hip_bundle = _sign_bundle(
+            _make_acal_payload(tau_label="HIPÓTESE", criteria_tau_label="HIPÓTESE"),
+            signer_identity="ci@arkhe.org",
+        )
+        res_hip = ev.verify_evidence_bundle(hip_bundle)
+        self.assertFalse(res_hip["ok"])
+        self.assertIn("EVIDENCE_ACAL_HIPOTESE_FORBIDDEN", res_hip["error_codes"])
+
+        unattested_confirmado = _sign_bundle(
+            _make_acal_payload(tau_label="CONFIRMADO", runtime_hardware_attested=False),
+            signer_identity="ci@arkhe.org",
+        )
+        res_unattested = ev.verify_evidence_bundle(unattested_confirmado)
+        self.assertFalse(res_unattested["ok"])
+        self.assertIn(
+            "EVIDENCE_ACAL_UNATTESTED_CONFIRMADO_FORBIDDEN", res_unattested["error_codes"]
+        )
+
+        attested_confirmado = _sign_bundle(
+            _make_acal_payload(
+                tau_label="CONFIRMADO",
+                criteria_tau_label="CONFIRMADO",
+                runtime_hardware_attested=True,
+                runtime_attestation_sha256=VALID_SHA256,
+            ),
+            signer_identity="ci@arkhe.org",
+        )
+        res_attested = ev.verify_evidence_bundle(attested_confirmado)
+        self.assertTrue(res_attested["ok"], msg=res_attested["errors"])
+
+        weak_ablation = _sign_bundle(
+            _make_acal_payload(
+                protocols_verified=["gwt_hot"],
+                lesion_hooks_verified=["lesion_metacognition"],
+                seed_count=19,
+                welch_p_value_upper_bound=0.05,
+                noop_negative_control_rejected=False,
+                self_eval_isolation_verified=False,
+                phenomenal_or_phi_claims_absent=False,
+                synthetic=True,
+            ),
+            signer_identity="ci@arkhe.org",
+        )
+        res_weak = ev.verify_evidence_bundle(weak_ablation)
+        self.assertFalse(res_weak["ok"])
+        for expected_code in (
+            "EVIDENCE_ACAL_PROTOCOLS_INCOMPLETE",
+            "EVIDENCE_ACAL_LESION_HOOKS_INCOMPLETE",
+            "EVIDENCE_ACAL_SEEDS_INSUFFICIENT",
+            "EVIDENCE_ACAL_WELCH_P_INVALID",
+            "EVIDENCE_ACAL_NOOP_CONTROL_REQUIRED",
+            "EVIDENCE_ACAL_ISOLATION_UNVERIFIED",
+            "EVIDENCE_ACAL_PHENOMENAL_CLAIMS_FORBIDDEN",
+            "EVIDENCE_SYNTHETIC_FORBIDDEN",
+        ):
+            self.assertIn(expected_code, res_weak["error_codes"])
+
+    def test_commercial_ga_fails_without_acal_epistemic_qualification_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = root / "evidence" / "release-ledger"
+            ledger.mkdir(parents=True)
+
+            non_acal_bundles = {
+                "m1.json": _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
+                "m4.json": _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
+                "sf.json": _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
+                "onprem.json": _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
+                "windows.json": _sign_bundle(
+                    _make_windows_payload(), signer_identity="ci@arkhe.org"
+                ),
+                "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+            }
+            for filename, bundle in non_acal_bundles.items():
+                (ledger / filename).write_text(json.dumps(bundle), encoding="utf-8")
+
+            missing_acal = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertFalse(missing_acal["eligible_for_release"])
+            self.assertEqual(missing_acal["missing_gates"], ["acal_epistemic_qualification"])
+            self.assertIn(
+                "RELEASE_GATE_MISSING_ACAL_EPISTEMIC_QUALIFICATION",
+                missing_acal["error_codes"],
+            )
+
+            (ledger / "acal.json").write_text(
+                json.dumps(_sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org")),
+                encoding="utf-8",
+            )
+            with_acal = ev.evaluate_release_train(
+                root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
+            )
+            self.assertTrue(with_acal["eligible_for_release"], msg=with_acal)
+            self.assertEqual(with_acal["missing_gates"], [])
+
     def test_release_train_blocks_when_any_gate_missing_and_passes_when_all_verified(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -405,6 +550,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "onprem_production_profile",
                     "windows_signed_release",
                     "podman_runtime_containment",
+                    "acal_epistemic_qualification",
                 },
             )
 
@@ -435,6 +581,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     "salesforce_crm_bridge",
                     "onprem_production_profile",
                     "podman_runtime_containment",
+                    "acal_epistemic_qualification",
                 },
             )
 
@@ -457,11 +604,18 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
             )
             self.assertFalse(ga_missing_podman["eligible_for_release"])
-            self.assertEqual(ga_missing_podman["missing_gates"], ["podman_runtime_containment"])
+            self.assertEqual(
+                set(ga_missing_podman["missing_gates"]),
+                {"podman_runtime_containment", "acal_epistemic_qualification"},
+            )
 
-            # Populate Podman 22-vector bundle — commercial_ga passes!
+            # Populate Podman 22-vector bundle and ACAL epistemic qualification bundle — commercial_ga passes!
             (ledger / "podman.json").write_text(
                 json.dumps(_sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org")),
+                encoding="utf-8",
+            )
+            (ledger / "acal.json").write_text(
+                json.dumps(_sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org")),
                 encoding="utf-8",
             )
             full_eval = ev.evaluate_release_train(
@@ -491,6 +645,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                     _make_windows_payload(), signer_identity="ci@arkhe.org"
                 ),
                 "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
+                "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
             }
             for filename, bundle in canonical_bundles.items():
                 (ledger / filename).write_text(json.dumps(bundle), encoding="utf-8")
@@ -510,6 +665,176 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertEqual(ga_eval["missing_gates"], [])
             self.assertEqual(ga_eval["error_codes"], [])
             self.assertEqual(ga_eval["invalid_bundle_count"], 0)
+
+    def test_m1_m4_rejects_unattested_confirmado_or_missing_acal_tau(self) -> None:
+        # 0. Verify both M1 and M4 JSON schemas declare the ACAL attestation contract
+        schema_dir = ROOT / "schemas" / "release-evidence"
+        for schema_name in (
+            "m1-third-party-audit.v1.schema.json",
+            "m4-commercial-payment.v1.schema.json",
+        ):
+            schema = json.loads((schema_dir / schema_name).read_text(encoding="utf-8"))
+            self.assertIn("packages_cognitive_modules", schema["properties"], msg=schema_name)
+            self.assertIn("epistemic_label", schema["properties"], msg=schema_name)
+            acal_prop = schema["properties"]["acal_epistemic_attestation"]
+            self.assertEqual(acal_prop["additionalProperties"], False)
+            self.assertTrue(
+                {
+                    "tau_floor",
+                    "ablation_verdict",
+                    "ablation_seed",
+                    "ablation_report_sha256",
+                    "epistemic_label",
+                }.issubset(set(acal_prop["required"])),
+                msg=schema_name,
+            )
+            self.assertIn("attestation_digest", acal_prop["properties"])
+
+        for label, builder, signer in (
+            ("M1", _make_m1_payload, "auditor@acme.org"),
+            ("M4", _make_m4_payload, "cfo@acme.org"),
+        ):
+            # Positive 1: cognitive release with DERIVADO + valid tau/ablation passes
+            valid_derivado = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation=_make_acal_attestation(epistemic_label="DERIVADO"),
+                ),
+                signer_identity=signer,
+            )
+            res_ok = ev.verify_evidence_bundle(valid_derivado)
+            self.assertTrue(res_ok["ok"], msg=f"{label} DERIVADO failed: {res_ok['errors']}")
+
+            # Positive 2: cognitive release with CONFIRMADO + attestation_digest passes
+            valid_confirmado = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    epistemic_label="CONFIRMADO",
+                    acal_epistemic_attestation=_make_acal_attestation(
+                        epistemic_label="CONFIRMADO",
+                        attestation_digest=VALID_ATTESTATION_DIGEST,
+                    ),
+                ),
+                signer_identity=signer,
+            )
+            res_conf_ok = ev.verify_evidence_bundle(valid_confirmado)
+            self.assertTrue(
+                res_conf_ok["ok"],
+                msg=f"{label} attested CONFIRMADO failed: {res_conf_ok['errors']}",
+            )
+
+            # Negative 1: packages_cognitive_modules=True without acal_epistemic_attestation fails
+            missing_acal = _sign_bundle(
+                builder(packages_cognitive_modules=True),
+                signer_identity=signer,
+            )
+            res_missing = ev.verify_evidence_bundle(missing_acal)
+            self.assertFalse(res_missing["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_ATTESTATION_MISSING", res_missing["error_codes"])
+
+            # Negative 2: top-level CONFIRMADO without acal_epistemic_attestation fails closed
+            unattested_top = _sign_bundle(
+                builder(epistemic_label="CONFIRMADO"),
+                signer_identity=signer,
+            )
+            res_top = ev.verify_evidence_bundle(unattested_top)
+            self.assertFalse(res_top["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_CONFIRMADO_UNATTESTED", res_top["error_codes"])
+
+            # Negative 3: CONFIRMADO inside acal_epistemic_attestation without attestation_digest fails
+            unattested_inner = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation=_make_acal_attestation(epistemic_label="CONFIRMADO"),
+                ),
+                signer_identity=signer,
+            )
+            res_inner = ev.verify_evidence_bundle(unattested_inner)
+            self.assertFalse(res_inner["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_CONFIRMADO_UNATTESTED", res_inner["error_codes"])
+
+            # Negative 4: CONFIRMADO with all-zero attestation_digest placeholder fails closed
+            zero_digest = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation=_make_acal_attestation(
+                        epistemic_label="CONFIRMADO",
+                        attestation_digest="0" * 64,
+                    ),
+                ),
+                signer_identity=signer,
+            )
+            res_zero = ev.verify_evidence_bundle(zero_digest)
+            self.assertFalse(res_zero["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_CONFIRMADO_UNATTESTED", res_zero["error_codes"])
+
+            # Negative 5: missing/invalid tau_floor, HIPÓTESE label, bad ablation seed/verdict/sha
+            bad_tau_and_ablation = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation={
+                        "tau_floor": 0.0,
+                        "ablation_verdict": "FAIL",
+                        "ablation_seed": -1,
+                        "ablation_report_sha256": "0" * 64,
+                        "epistemic_label": "HIPÓTESE",
+                    },
+                ),
+                signer_identity=signer,
+            )
+            res_bad = ev.verify_evidence_bundle(bad_tau_and_ablation)
+            self.assertFalse(res_bad["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_TAU_FLOOR_INVALID", res_bad["error_codes"])
+            self.assertIn("EVIDENCE_ACAL_ABLATION_VERDICT_INVALID", res_bad["error_codes"])
+            self.assertIn("EVIDENCE_ACAL_ABLATION_SEED_INVALID", res_bad["error_codes"])
+            self.assertIn("EVIDENCE_ACAL_ABLATION_SHA256_INVALID", res_bad["error_codes"])
+            self.assertIn("EVIDENCE_ACAL_EPISTEMIC_LABEL_FORBIDDEN", res_bad["error_codes"])
+
+            # Negative 6: boolean tau_floor is rejected (bool is a subclass of int in Python)
+            bool_tau = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation=_make_acal_attestation(tau_floor=True),
+                ),
+                signer_identity=signer,
+            )
+            res_bool_tau = ev.verify_evidence_bundle(bool_tau)
+            self.assertFalse(res_bool_tau["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_TAU_FLOOR_INVALID", res_bool_tau["error_codes"])
+
+            # Negative 7: mismatched top-level vs attestation epistemic_label is rejected
+            mismatch_label = _sign_bundle(
+                builder(
+                    packages_cognitive_modules=True,
+                    epistemic_label="REPORTADO",
+                    acal_epistemic_attestation=_make_acal_attestation(epistemic_label="DERIVADO"),
+                ),
+                signer_identity=signer,
+            )
+            res_mismatch = ev.verify_evidence_bundle(mismatch_label)
+            self.assertFalse(res_mismatch["ok"], msg=label)
+            self.assertIn("EVIDENCE_ACAL_EPISTEMIC_LABEL_MISMATCH", res_mismatch["error_codes"])
+
+        # End-to-end release-train evaluation blocks when cognitive M1 bundle lacks ACAL attestation
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ledger = root / "evidence" / "release-ledger"
+            ledger.mkdir(parents=True)
+            (ledger / "m1.json").write_text(
+                json.dumps(
+                    _sign_bundle(
+                        _make_m1_payload(packages_cognitive_modules=True),
+                        signer_identity="auditor@acme.org",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            tp_blocked = ev.evaluate_release_train(
+                root, release_tag="v0.2.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
+            )
+            self.assertFalse(tp_blocked["eligible_for_release"])
+            self.assertIn("M1", tp_blocked["missing_gates"])
+            self.assertIn("EVIDENCE_ACAL_ATTESTATION_MISSING", tp_blocked["error_codes"])
 
 
 if __name__ == "__main__":

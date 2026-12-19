@@ -280,4 +280,97 @@ describe('C2paTabComponent', () => {
     expect(toggleB.getAttribute('aria-expanded')).toBe('false');
     expect(el.querySelector('[data-testid="c2pa-inline-detail-B"]')).toBeNull();
   });
+
+  it('exposes scrollable C2PA manifest JSON as keyboard-focusable labeled region and labels card sections (SC 2.1.1 / SC 2.4.3)', () => {
+    const fixture = TestBed.createComponent(C2paTabComponent);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const sectionA = el.querySelector<HTMLElement>('[data-testid="c2pa-card-A"]');
+    const sectionB = el.querySelector<HTMLElement>('[data-testid="c2pa-card-B"]');
+    expect(sectionA?.getAttribute('aria-labelledby')).toBe('c2pa-card-heading-A');
+    expect(sectionB?.getAttribute('aria-labelledby')).toBe('c2pa-card-heading-B');
+    expect(el.querySelector('#c2pa-card-heading-A')?.textContent).toContain('Manifesto C2PA · Alvo A');
+    expect(el.querySelector('#c2pa-card-heading-B')?.textContent).toContain('Manifesto C2PA · Alvo B');
+
+    const toggleA = el.querySelector<HTMLButtonElement>('[data-testid="c2pa-toggle-detail-A"]');
+    toggleA!.click();
+    fixture.detectChanges();
+
+    const jsonPreA = el.querySelector<HTMLPreElement>('[data-testid="c2pa-manifest-json-A"]');
+    expect(jsonPreA).toBeTruthy();
+    expect(jsonPreA?.getAttribute('tabindex')).toBe('0');
+    expect(jsonPreA?.getAttribute('role')).toBe('region');
+    expect(jsonPreA?.getAttribute('aria-label')).toContain('Alvo A');
+  });
+
+  it('keeps focus on inline toggle button on inline click and moves focus to card section only on external Cockpit navigation (SC 2.4.3)', async () => {
+    const fixture = TestBed.createComponent(C2paTabComponent);
+    fixture.componentRef.setInput('appVersion', '23');
+    document.body.appendChild(fixture.nativeElement);
+    fixture.detectChanges();
+
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      const cardA = el.querySelector<HTMLElement>('[data-testid="c2pa-card-A"]')!;
+      const toggleA = el.querySelector<HTMLButtonElement>('[data-testid="c2pa-toggle-detail-A"]')!;
+
+      // Inline click must NOT steal focus from the toggle button
+      toggleA.focus();
+      expect(document.activeElement).toBe(toggleA);
+      toggleA.click();
+      fixture.detectChanges();
+      await Promise.resolve();
+      expect(store.expandedTargetDetail()).toBe('A');
+      expect(document.activeElement).toBe(toggleA);
+
+      // Collapse inline
+      toggleA.click();
+      fixture.detectChanges();
+      await Promise.resolve();
+      expect(store.expandedTargetDetail()).toBeNull();
+      expect(document.activeElement).toBe(toggleA);
+
+      // External navigation via store.expandTargetDetail('A') MUST move focus to card section
+      store.expandTargetDetail('A');
+      fixture.detectChanges();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(cardA);
+    } finally {
+      fixture.nativeElement.remove();
+    }
+  });
+
+  it('uses >= 3.0:1 control border tokens on C2PA action buttons and alert banner recheck button (SC 1.4.11)', () => {
+    store.c2paBackendAvailable.set(false);
+    store.c2paBackendMessage.set('Verificador indisponível');
+    store.c2paBackendRemediation.set('Instale encypher-c2pa');
+
+    const fixture = TestBed.createComponent(C2paTabComponent);
+    fixture.componentRef.setInput('appVersion', '23');
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const toggleDetailA = el.querySelector<HTMLButtonElement>('[data-testid="c2pa-toggle-detail-A"]')!;
+    const toggleDetailB = el.querySelector<HTMLButtonElement>('[data-testid="c2pa-toggle-detail-B"]')!;
+    expect(toggleDetailA.classList.contains('border-cyan-500')).toBe(true);
+    expect(toggleDetailA.className).not.toContain('border-cyan-500/40');
+    expect(toggleDetailB.classList.contains('border-amber-500')).toBe(true);
+    expect(toggleDetailB.className).not.toContain('border-amber-500/40');
+
+    for (const testId of [
+      'c2pa-toggle-integrity-A',
+      'c2pa-toggle-trust-A',
+      'c2pa-toggle-integrity-B',
+      'c2pa-toggle-trust-B',
+      'recheck-verifier-btn',
+    ]) {
+      const btn = el.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+      expect(btn, `Expected button ${testId}`).toBeTruthy();
+      expect(btn!.classList.contains('border')).toBe(true);
+      expect(btn!.classList.contains('preflight-control-border')).toBe(true);
+      expect(btn!.className).not.toContain('border-slate-700');
+    }
+  });
 });

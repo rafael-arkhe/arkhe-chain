@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import statistics
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,8 +28,27 @@ from typing import Any
 from urllib import request as urllib_request
 
 import numpy as np
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from arkhe_runtime.agievm_ablation_contract import (
+    ABLATION_MMR_LEAF_DOMAIN,
+    ABLATION_PROFILE_DIGEST_DOMAIN,
+    MAX_WELCH_P_VALUE,
+    MIN_PAIRED_SEEDS,
+    PASSING_TAU_STATUSES,
+    VERDICT_FIXED_SCALE,
+    ZERO_BYTES32,
+    AblationGateRejectedError,
+    AblationTarget,
+    AblationVerdict,
+    SignedAblationVerdict,
+    WormGraphCheckpointAnchorer,
+    WormGraphCheckpointPayload,
+)
+from arkhe_runtime.episodic_memory import keccak256
+from arkhe_runtime.self_model import SelfModel
 
 FIXED_SCALE: int = 1_000_000
 
@@ -49,6 +69,10 @@ VERIFY_TRANSITION_INVARIANTS_SIGNATURE = (
     "verifyTransitionInvariants("
     "bytes32[3],address,bytes,uint64[4],uint64[5],uint64,bytes,bytes,bytes32,bytes)"
 )
+ANCHOR_CHECKPOINT_SIGNATURE = (
+    "anchorCheckpoint(bytes32,bytes32,uint64,uint64,bytes32,bytes32,bytes32,bytes32)"
+)
+ANCHOR_CHECKPOINT_SELECTOR = keccak256(ANCHOR_CHECKPOINT_SIGNATURE.encode("utf-8"))[:4]
 
 # Política padrão em ponto fixo (escala 1e6):
 # (max_delta_norm_fp, max_budget_ratio_fp, max_forgetting_tolerance_fp, max_cumulative_delta_norm_fp, delta_tolerance_fp)
@@ -318,6 +342,7 @@ class StylusTransitionPayload:
     signer_pubkey: bytes
     signature: bytes
     signing_digest: bytes
+    ablation_profile_digest: bytes = b""
 
     def encode_calldata(
         self,
@@ -476,6 +501,492 @@ def validate_stylus_submission_result(
     return result
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Fração contínua de Lentz para a função beta incompleta regularizada."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    """Calcula a função beta incompleta regularizada I_x(a, b) em Python puro."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def compute_welch_t_test(
+    coupled_scores: Sequence[float],
+    lesioned_scores: Sequence[float],
+) -> tuple[float, float, float]:
+    """Calcula estatística t de Welch, graus de liberdade (Welch-Satterthwaite) e p-valor bicaudal."""
+    n1 = len(coupled_scores)
+    n2 = len(lesioned_scores)
+    if n1 < 2 or n2 < 2:
+        return 0.0, 0.0, 1.0
+    xs = [float(v) for v in coupled_scores]
+    ys = [float(v) for v in lesioned_scores]
+    if not all(math.isfinite(v) for v in xs) or not all(math.isfinite(v) for v in ys):
+        return 0.0, 0.0, 1.0
+    m1 = statistics.fmean(xs)
+    m2 = statistics.fmean(ys)
+    v1 = statistics.variance(xs)
+    v2 = statistics.variance(ys)
+    s1 = v1 / n1
+    s2 = v2 / n2
+    se_sq = s1 + s2
+    if se_sq <= 1e-24:
+        return 0.0, 0.0, 1.0
+    se = math.sqrt(se_sq)
+    t_stat = (m1 - m2) / se
+    denom = ((s1 * s1) / (n1 - 1)) + ((s2 * s2) / (n2 - 1))
+    if denom <= 1e-30:
+        return 0.0, 0.0, 1.0
+    df = (se_sq * se_sq) / denom
+    x = df / (df + t_stat * t_stat)
+    p_value = _regularized_incomplete_beta(0.5 * df, 0.5, x)
+    p_value = max(0.0, min(1.0, p_value))
+    return t_stat, df, p_value
+
+
+def compute_wormgraph_mmr_root(leaves: Sequence[bytes]) -> tuple[bytes, int]:
+    """Calcula `(mmr_root, mmr_size)` com paridade bit-a-bit com `WormGraphReceiptAnchor._appendMmrLeaf`."""
+    if not leaves:
+        raise ValueError("Lista de folhas MMR não pode ser vazia")
+    peaks: dict[int, bytes] = {}
+    max_peak_height = 0
+    root = ZERO_BYTES32
+
+    for leaf_index, leaf in enumerate(leaves):
+        if not isinstance(leaf, bytes) or len(leaf) != 32:
+            raise ValueError("Cada folha MMR deve ter exatamente 32 bytes")
+        node = leaf
+        height = 0
+        idx = leaf_index
+        while (idx & 1) == 1:
+            left_peak = peaks.pop(height)
+            node = keccak256(left_peak + node)
+            idx >>= 1
+            height += 1
+        peaks[height] = node
+        if height > max_peak_height:
+            max_peak_height = height
+
+        root = ZERO_BYTES32
+        for current in range(max_peak_height, -1, -1):
+            peak = peaks.get(current, ZERO_BYTES32)
+            if peak != ZERO_BYTES32:
+                root = peak if root == ZERO_BYTES32 else keccak256(root + peak)
+
+    leaf_count = len(leaves)
+    mmr_size = (2 * leaf_count) - leaf_count.bit_count()
+    return root, mmr_size
+
+
+def compute_ablation_profile_digest(
+    *,
+    protocol_id: str,
+    lesion_target: str,
+    seed_count: int,
+    welch_p_value: float,
+    coupled_mmr_root: bytes,
+    lesioned_mmr_root: bytes,
+    tau_status: str,
+) -> bytes:
+    """Deriva `profileDigest` (Keccak-256 ABI-compatível com `WormGraphReceiptAnchor`) dos runs ACAL."""
+    if len(coupled_mmr_root) != 32 or len(lesioned_mmr_root) != 32:
+        raise ValueError("coupled_mmr_root e lesioned_mmr_root devem ter 32 bytes")
+    if isinstance(seed_count, bool) or seed_count < 0:
+        raise ValueError(f"seed_count inválido para profileDigest: {seed_count!r}")
+    p_fp = quantize_non_negative_fp(welch_p_value, scale=VERDICT_FIXED_SCALE)
+    encoded = b"".join(
+        [
+            keccak256(ABLATION_PROFILE_DIGEST_DOMAIN),
+            keccak256(protocol_id.encode("utf-8")),
+            keccak256(lesion_target.encode("utf-8")),
+            _abi_encode_uint256(seed_count),
+            _abi_encode_uint256(p_fp),
+            coupled_mmr_root,
+            lesioned_mmr_root,
+            keccak256(tau_status.encode("utf-8")),
+        ]
+    )
+    return keccak256(encoded)
+
+
+def encode_anchor_checkpoint_calldata(checkpoint: WormGraphCheckpointPayload) -> bytes:
+    """Codifica calldata Solidity ABI para `WormGraphReceiptAnchor.anchorCheckpoint`."""
+    for name, val in (
+        ("tenant_id_hash", checkpoint.tenant_id_hash),
+        ("stream_id_hash", checkpoint.stream_id_hash),
+        ("checkpoint_mmr_root", checkpoint.checkpoint_mmr_root),
+        ("profile_digest", checkpoint.profile_digest),
+        ("covered_up_to", checkpoint.covered_up_to),
+        ("action_gate_receipt_hash", checkpoint.action_gate_receipt_hash),
+    ):
+        if not isinstance(val, bytes) or len(val) != 32:
+            raise ValueError(f"{name} deve ter exatamente 32 bytes")
+    if checkpoint.leaf_count <= 0 or checkpoint.mmr_size < checkpoint.leaf_count:
+        raise ValueError("leaf_count e mmr_size inválidos para anchorCheckpoint")
+    return ANCHOR_CHECKPOINT_SELECTOR + b"".join(
+        [
+            checkpoint.tenant_id_hash,
+            checkpoint.stream_id_hash,
+            _abi_encode_uint256(checkpoint.leaf_count),
+            _abi_encode_uint256(checkpoint.mmr_size),
+            checkpoint.checkpoint_mmr_root,
+            checkpoint.profile_digest,
+            checkpoint.covered_up_to,
+            checkpoint.action_gate_receipt_hash,
+        ]
+    )
+
+
+class SelfModelAblationTarget:
+    """Alvo ablatável padrão baseado em `SelfModel` (protocolo AST + GWT/HOT) para o portão AGIEVM."""
+
+    def __init__(self, *, steps_per_seed: int = 4) -> None:
+        self._model = SelfModel()
+        self._steps_per_seed = max(1, int(steps_per_seed))
+        self._lesioned = False
+
+    def lesion(self) -> bool:
+        was_active = bool(self._model.attention_schema_active)
+        self._model.lesion_attention_schema()
+        self._lesioned = True
+        return was_active and (not self._model.attention_schema_active)
+
+    def run_trial(self, seed: int) -> tuple[float, bytes]:
+        rng = np.random.default_rng(int(seed))
+        confidences: list[float] = []
+        hasher_chunks: list[bytes] = [
+            ABLATION_MMR_LEAF_DOMAIN,
+            struct.pack(">Q?", int(seed), self._lesioned),
+        ]
+        for step_idx in range(self._steps_per_seed):
+            saliences = rng.uniform(0.25, 0.95, size=3)
+            items = [
+                {
+                    "kind": f"agievm-sig-{idx}",
+                    "value": f"channel_{idx}",
+                    "salience": float(saliences[idx]),
+                    "noise_level": float(rng.uniform(0.05, 0.25)),
+                }
+                for idx in range(3)
+            ]
+            self._model.broadcast(items)
+            report = self._model.metacognitive_self_report()
+            conf = (
+                float(report["process_confidence_bps"])
+                if report["process_confidence_bps"] is not None
+                else 0.0
+            )
+            confidences.append(conf)
+            hasher_chunks.append(
+                struct.pack(
+                    ">IIq?",
+                    step_idx,
+                    int(report["reported_focus_share_bps"]),
+                    int(round(conf)),
+                    bool(report["schema_active"]),
+                )
+            )
+        score = statistics.fmean(confidences)
+        receipt_hash = keccak256(b"".join(hasher_chunks))
+        return score, receipt_hash
+
+
+class PreregisteredAblationGate:
+    """Portão ACAL pré-registrado (`n >= 20`, Welch `p < 0.05`, disciplina `τ`) para o AGIEVM."""
+
+    def __init__(
+        self,
+        target_factory: Callable[[], AblationTarget],
+        *,
+        protocol_id: str = "acal-agievm-gwt-hot-v1",
+        lesion_target: str = "lesion_attention_schema",
+        min_seeds: int = MIN_PAIRED_SEEDS,
+        max_p_value: float = MAX_WELCH_P_VALUE,
+        tau_status: str = "DERIVADO",
+    ) -> None:
+        self.target_factory = target_factory
+        self.protocol_id = protocol_id
+        self.lesion_target = lesion_target
+        self.min_seeds = int(min_seeds)
+        self.max_p_value = float(max_p_value)
+        self.tau_status = tau_status
+
+    def evaluate_paired_ablation(
+        self,
+        *,
+        seeds: Sequence[int] | None = None,
+    ) -> AblationVerdict:
+        """Executa `n >= 20` seeds pareadas (`coupled` vs `lesioned`) e emite `AblationVerdict`."""
+        effective_min_seeds = max(MIN_PAIRED_SEEDS, self.min_seeds)
+        effective_max_p = min(MAX_WELCH_P_VALUE, self.max_p_value)
+        seed_list = tuple(range(1, effective_min_seeds + 1)) if seeds is None else tuple(seeds)
+        seed_count = len(seed_list)
+
+        if seed_count < effective_min_seeds:
+            dummy_root = keccak256(b"acal:insufficient-seeds")
+            profile_digest = compute_ablation_profile_digest(
+                protocol_id=self.protocol_id,
+                lesion_target=self.lesion_target,
+                seed_count=seed_count,
+                welch_p_value=1.0,
+                coupled_mmr_root=dummy_root,
+                lesioned_mmr_root=dummy_root,
+                tau_status=self.tau_status,
+            )
+            return AblationVerdict(
+                protocol_id=self.protocol_id,
+                lesion_target=self.lesion_target,
+                seed_count=seed_count,
+                welch_t_statistic=0.0,
+                welch_df=0.0,
+                welch_p_value=1.0,
+                coupled_mean=0.0,
+                lesioned_mean=0.0,
+                coupled_mmr_root=dummy_root,
+                lesioned_mmr_root=dummy_root,
+                tau_status=self.tau_status,
+                passed=False,
+                reason=(
+                    f"fail-closed: seed_count={seed_count} abaixo do mínimo "
+                    f"pré-registrado ({effective_min_seeds})"
+                ),
+                profile_digest=profile_digest,
+            )
+
+        coupled_scores: list[float] = []
+        lesioned_scores: list[float] = []
+        coupled_hashes: list[bytes] = []
+        lesioned_hashes: list[bytes] = []
+        lesion_noop_detected = False
+
+        for seed in seed_list:
+            coupled_target = self.target_factory()
+            c_score, c_hash = coupled_target.run_trial(int(seed))
+
+            lesioned_target = self.target_factory()
+            lesion_applied = bool(lesioned_target.lesion())
+            if not lesion_applied:
+                lesion_noop_detected = True
+            l_score, l_hash = lesioned_target.run_trial(int(seed))
+
+            coupled_scores.append(float(c_score))
+            lesioned_scores.append(float(l_score))
+            coupled_hashes.append(c_hash)
+            lesioned_hashes.append(l_hash)
+
+        coupled_mmr_root, _ = compute_wormgraph_mmr_root(coupled_hashes)
+        lesioned_mmr_root, _ = compute_wormgraph_mmr_root(lesioned_hashes)
+        t_stat, df, p_value = compute_welch_t_test(coupled_scores, lesioned_scores)
+        coupled_mean = statistics.fmean(coupled_scores)
+        lesioned_mean = statistics.fmean(lesioned_scores)
+
+        if lesion_noop_detected:
+            passed = False
+            p_value = 1.0
+            reason = "fail-closed: gancho de lesão retornou no-op (lesion_applied=False)"
+        elif coupled_mmr_root == lesioned_mmr_root:
+            passed = False
+            reason = (
+                "fail-closed: raízes MMR coupled e lesioned idênticas (lesão sem efeito funcional)"
+            )
+        elif self.tau_status not in PASSING_TAU_STATUSES:
+            passed = False
+            reason = (
+                f"fail-closed: status epistêmico τ={self.tau_status!r} não autoriza promoção "
+                f"(permitidos: {PASSING_TAU_STATUSES})"
+            )
+        elif not (math.isfinite(p_value) and p_value < effective_max_p):
+            passed = False
+            reason = (
+                f"fail-closed: Welch t-test não atingiu significância estatística "
+                f"(p={p_value:.6g} >= {effective_max_p})"
+            )
+        else:
+            passed = True
+            reason = (
+                f"ok: separação estatística ACAL confirmada "
+                f"(n={seed_count}, t={t_stat:.4f}, p={p_value:.6g} < {effective_max_p})"
+            )
+
+        profile_digest = compute_ablation_profile_digest(
+            protocol_id=self.protocol_id,
+            lesion_target=self.lesion_target,
+            seed_count=seed_count,
+            welch_p_value=p_value,
+            coupled_mmr_root=coupled_mmr_root,
+            lesioned_mmr_root=lesioned_mmr_root,
+            tau_status=self.tau_status,
+        )
+        return AblationVerdict(
+            protocol_id=self.protocol_id,
+            lesion_target=self.lesion_target,
+            seed_count=seed_count,
+            welch_t_statistic=t_stat,
+            welch_df=df,
+            welch_p_value=p_value,
+            coupled_mean=coupled_mean,
+            lesioned_mean=lesioned_mean,
+            coupled_mmr_root=coupled_mmr_root,
+            lesioned_mmr_root=lesioned_mmr_root,
+            tau_status=self.tau_status,
+            passed=passed,
+            reason=reason,
+            profile_digest=profile_digest,
+        )
+
+    def sign_verdict(
+        self,
+        verdict: AblationVerdict,
+        signing_key: bytes | Ed25519PrivateKey,
+    ) -> SignedAblationVerdict:
+        """Assina o `AblationVerdict` via Ed25519 para auditoria no portão off-chain."""
+        priv = _load_ed25519_private_key(signing_key)
+        pubkey = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        signature = priv.sign(verdict.signing_digest())
+        return SignedAblationVerdict(
+            verdict=verdict,
+            signer_pubkey=pubkey,
+            signature=signature,
+        )
+
+    def build_wormgraph_checkpoint(
+        self,
+        verdict: AblationVerdict,
+        *,
+        tenant_id: str = "arkhe-agievm",
+        stream_id: str = "acal-ablation-v1",
+        action_gate_receipt_hash: bytes | None = None,
+    ) -> WormGraphCheckpointPayload:
+        """Constrói o payload de checkpoint para `WormGraphReceiptAnchor.anchorCheckpoint`."""
+        leaf_count = int(verdict.seed_count)
+        mmr_size = (2 * leaf_count) - leaf_count.bit_count() if leaf_count > 0 else 0
+        receipt_ref = (
+            verdict.signing_digest()
+            if action_gate_receipt_hash is None
+            else action_gate_receipt_hash
+        )
+        return WormGraphCheckpointPayload(
+            tenant_id_hash=keccak256(tenant_id.encode("utf-8")),
+            stream_id_hash=keccak256(stream_id.encode("utf-8")),
+            leaf_count=leaf_count,
+            mmr_size=mmr_size,
+            checkpoint_mmr_root=verdict.coupled_mmr_root,
+            profile_digest=verdict.profile_digest,
+            covered_up_to=verdict.lesioned_mmr_root,
+            action_gate_receipt_hash=receipt_ref,
+        )
+
+
+def verify_signed_ablation_verdict(
+    signed_verdict: SignedAblationVerdict,
+    *,
+    authorized_pubkeys: Sequence[bytes] | None = None,
+    min_seeds: int = MIN_PAIRED_SEEDS,
+    max_p_value: float = MAX_WELCH_P_VALUE,
+) -> AblationVerdict:
+    """Verifica em modo fail-closed um `SignedAblationVerdict` antes da assinatura Ed25519."""
+    if not isinstance(signed_verdict, SignedAblationVerdict):
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: relatório `SignedAblationVerdict` obrigatório ausente ou inválido"
+        )
+    verdict = signed_verdict.verdict
+    if not isinstance(verdict, AblationVerdict):
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: campo `verdict` inválido no relatório assinado"
+        )
+    if not verdict.is_valid_for_signing(min_seeds=min_seeds, max_p_value=max_p_value):
+        raise AblationGateRejectedError(
+            "Portão ACAL bloqueou a assinatura Ed25519: "
+            f"passed={verdict.passed}, seed_count={verdict.seed_count}, "
+            f"welch_p_value={verdict.welch_p_value}, tau_status={verdict.tau_status!r}, "
+            f"reason={verdict.reason!r}"
+        )
+    expected_profile_digest = compute_ablation_profile_digest(
+        protocol_id=verdict.protocol_id,
+        lesion_target=verdict.lesion_target,
+        seed_count=verdict.seed_count,
+        welch_p_value=verdict.welch_p_value,
+        coupled_mmr_root=verdict.coupled_mmr_root,
+        lesioned_mmr_root=verdict.lesioned_mmr_root,
+        tau_status=verdict.tau_status,
+    )
+    if verdict.profile_digest != expected_profile_digest:
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: `profile_digest` divergente dos parâmetros do veredito"
+        )
+    if (
+        not isinstance(signed_verdict.signer_pubkey, bytes)
+        or len(signed_verdict.signer_pubkey) != 32
+        or not isinstance(signed_verdict.signature, bytes)
+        or len(signed_verdict.signature) != 64
+    ):
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: chave pública ou assinatura Ed25519 do veredito malformada"
+        )
+    if authorized_pubkeys is not None and signed_verdict.signer_pubkey not in authorized_pubkeys:
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: signatário do veredito ACAL não autorizado"
+        )
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(signed_verdict.signer_pubkey)
+        pub.verify(signed_verdict.signature, verdict.signing_digest())
+    except (InvalidSignature, ValueError) as exc:
+        raise AblationGateRejectedError(
+            "Portão ACAL fail-closed: assinatura Ed25519 do relatório de ablação inválida"
+        ) from exc
+    return verdict
+
+
 def build_signed_stylus_transition(
     *,
     proposal_id: str | bytes,
@@ -488,14 +999,39 @@ def build_signed_stylus_transition(
     forgetting_estimate: float,
     nonce: int,
     signing_key: bytes | Ed25519PrivateKey,
+    ablation_verdict: SignedAblationVerdict,
+    authorized_ablation_pubkeys: Sequence[bytes] | None = None,
+    wormgraph_anchorer: WormGraphCheckpointAnchorer | None = None,
+    ablation_tenant_id: str = "arkhe-agievm",
+    ablation_stream_id: str = "acal-ablation-v1",
 ) -> StylusTransitionPayload:
-    """Constrói e assina via Ed25519 uma proposta determinística em ponto fixo para o Stylus gate."""
-    priv = _load_ed25519_private_key(signing_key)
-    pubkey = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    """Constrói e assina via Ed25519 uma proposta para o Stylus gate somente após veredito ACAL válido."""
+    verified_verdict = verify_signed_ablation_verdict(
+        ablation_verdict,
+        authorized_pubkeys=authorized_ablation_pubkeys,
+    )
 
     pid = proposal_id if isinstance(proposal_id, bytes) else derive_bytes32_id(proposal_id)
     mid = model_id_after if isinstance(model_id_after, bytes) else derive_bytes32_id(model_id_after)
     addr = normalize_address(target_model_address)
+
+    if wormgraph_anchorer is not None:
+        leaf_count = verified_verdict.seed_count
+        mmr_size = (2 * leaf_count) - leaf_count.bit_count()
+        checkpoint = WormGraphCheckpointPayload(
+            tenant_id_hash=keccak256(ablation_tenant_id.encode("utf-8")),
+            stream_id_hash=keccak256(ablation_stream_id.encode("utf-8")),
+            leaf_count=leaf_count,
+            mmr_size=mmr_size,
+            checkpoint_mmr_root=verified_verdict.coupled_mmr_root,
+            profile_digest=verified_verdict.profile_digest,
+            covered_up_to=verified_verdict.lesioned_mmr_root,
+            action_gate_receipt_hash=pid,
+        )
+        wormgraph_anchorer.anchor_checkpoint(checkpoint)
+
+    priv = _load_ed25519_private_key(signing_key)
+    pubkey = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
     q_before = flatten_quantized_weights(weights_before)
     q_after = flatten_quantized_weights(weights_after)
@@ -537,6 +1073,7 @@ def build_signed_stylus_transition(
         signer_pubkey=pubkey,
         signature=signature,
         signing_digest=digest,
+        ablation_profile_digest=verified_verdict.profile_digest,
     )
 
 

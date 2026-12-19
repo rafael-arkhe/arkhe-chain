@@ -1,4 +1,35 @@
-export type User = { id: string; name: string; email: string; role: 'author' | 'reviewer' | 'owner'; publicKey: string };
+export type UserRole = 'author' | 'reviewer' | 'owner';
+export type User = { id: string; name: string; email: string; role: UserRole; publicKey: string };
+
+export type RouteAccessPolicy = {
+  readonly href: string;
+  readonly ownerOnly: boolean;
+};
+
+export const ROUTE_ACCESS = {
+  '/': { href: '/', ownerOnly: false },
+  '/juridico': { href: '/juridico', ownerOnly: false },
+  '/documentos': { href: '/documentos', ownerOnly: false },
+  '/equipe': { href: '/equipe', ownerOnly: true },
+  '/verificar': { href: '/verificar', ownerOnly: false },
+  '/faturamento': { href: '/faturamento', ownerOnly: true },
+  '/auditoria': { href: '/auditoria', ownerOnly: true },
+  '/assistente': { href: '/assistente', ownerOnly: false },
+  '/credenciais': { href: '/credenciais', ownerOnly: false },
+  '/desenvolvimento': { href: '/desenvolvimento', ownerOnly: true },
+  '/avaliacoes': { href: '/avaliacoes', ownerOnly: true },
+} as const satisfies Record<string, RouteAccessPolicy>;
+
+export type AppRoutePath = keyof typeof ROUTE_ACCESS;
+
+export function isOwnerOnlyRoute(href: AppRoutePath): boolean {
+  return ROUTE_ACCESS[href].ownerOnly;
+}
+
+export function canAccessRoute(href: AppRoutePath, role?: UserRole | null): boolean {
+  if (!ROUTE_ACCESS[href].ownerOnly) return true;
+  return role === 'owner';
+}
 export type Signature = { actorId: string; action: string; statement: string; signature: string; publicKey: string; at: string; reason?: string; reasonDigest?: string };
 export type RevisionRejection = { actorId: string; reason: string; reasonDigest: string; at: string };
 export type RevisionSnapshot = { title: string; department: string; body: string };
