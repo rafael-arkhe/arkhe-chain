@@ -80,6 +80,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+FRONTIER_STABILITY_CERTIFICATE_VERSION = "arkhe.f4.frontier-stability-certificate.v1"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
 ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = (50, 200, 500)
@@ -387,6 +388,59 @@ class AvcConditionalForecast:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FrontierStabilityCertificate:
+    """Certificado determinístico de estabilidade da fronteira AVC para gate de release."""
+
+    certificate_id: str
+    release_id: str
+    schema_version: str
+    observatory_version: str
+    issued_at: int
+    experiment_ids: tuple[str, ...]
+    observation_ids: tuple[str, ...]
+    observation_count: int
+    window_start_at: int
+    window_end_at: int
+    regime_status: RegimeStatus
+    stable_for_release: bool
+    recalibration_required: bool
+    current_index: UncertaintyBand
+    slope_per_step: float
+    slope_uncertainty: float
+    regime_report: RegimeShiftReport
+    backtest_summary: RetrospectiveBacktestReport | None
+    max_observed_ece: float
+    artifact_digests: tuple[str, ...]
+    dependency_root_digests: tuple[str, ...]
+    measurement_digests: tuple[str, ...]
+    custody_digests: tuple[str, ...]
+    blocking_reasons: tuple[str, ...]
+    certificate_digest: str
+    can_grant_authority: Literal[False] = False
+    operational_authority_granted: Literal[False] = False
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def to_canonical_payload(self) -> dict[str, Any]:
+        """Retorna payload canônico determinístico sem o campo `certificate_digest`."""
+        raise NotImplementedError(
+            "FrontierStabilityCertificate.to_canonical_payload ainda não implementado."
+        )
+
+    def compute_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do certificado de estabilidade."""
+        raise NotImplementedError(
+            "FrontierStabilityCertificate.compute_digest ainda não implementado."
+        )
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica completa incluindo `certificate_digest`."""
+        raise NotImplementedError(
+            "FrontierStabilityCertificate.to_canonical_dict ainda não implementado."
+        )
 
 
 def _clamp_unit(value: float) -> float:
@@ -1332,6 +1386,29 @@ def validate_isoflop_f4_gate(
         ) from exc
 
 
+def export_frontier_stability_certificate(
+    observations: Sequence[EligibleAvcObservation],
+    *,
+    certificate_id: str,
+    release_id: str,
+    issued_at: int,
+    confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+    min_observations_for_stability: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
+    require_stable: bool = False,
+) -> FrontierStabilityCertificate:
+    """Emite de forma determinística o `FrontierStabilityCertificate` completo com digest SHA-256."""
+    raise NotImplementedError("export_frontier_stability_certificate ainda não implementado.")
+
+
+def verify_frontier_stability_certificate(
+    certificate: Any,
+    *,
+    require_stable: bool = False,
+) -> FrontierStabilityCertificate:
+    """Verifica em modo fail-closed o digest SHA-256 e os invariantes do `FrontierStabilityCertificate`."""
+    raise NotImplementedError("verify_frontier_stability_certificate ainda não implementado.")
+
+
 class AvcViabilityObservatory:
     """Observatório fail-closed da Arkhe Viability Curve (Fase F4)."""
 
@@ -1671,6 +1748,20 @@ class AvcViabilityObservatory:
             frozen_forecast=frozen_forecast,
             target_run_started_at=target_run_started_at,
             compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+
+    def export_frontier_stability_certificate(
+        self,
+        *,
+        certificate_id: str,
+        release_id: str,
+        issued_at: int,
+        observations: Sequence[EligibleAvcObservation] | None = None,
+        require_stable: bool = False,
+    ) -> FrontierStabilityCertificate:
+        """Emite `FrontierStabilityCertificate` determinístico com digest SHA-256 para gate de release."""
+        raise NotImplementedError(
+            "AvcViabilityObservatory.export_frontier_stability_certificate ainda não implementado."
         )
 
 
@@ -2517,6 +2608,7 @@ __all__ = [
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
     "FORBIDDEN_FORECAST_USES",
+    "FRONTIER_STABILITY_CERTIFICATE_VERSION",
     "ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN",
     "ISOFLOP_FRONTIER_MIN_PARAMS",
     "ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM",
@@ -2540,6 +2632,7 @@ __all__ = [
     "EligibleAvcObservation",
     "ForecastAdmissibility",
     "ForecastMisuseError",
+    "FrontierStabilityCertificate",
     "IneligibleObservationError",
     "IsoFlopGateDecision",
     "IsoFlopGateError",
@@ -2566,6 +2659,7 @@ __all__ = [
     "detect_regime_shift",
     "emit_isoflop_scaling_forecast",
     "evaluate_isoflop_f4_gate",
+    "export_frontier_stability_certificate",
     "fit_isoflop_rung_optimum",
     "fit_isoflop_scaling_and_emit_forecast",
     "guard_forecast_against_misuse",
@@ -2575,5 +2669,6 @@ __all__ = [
     "validate_eligible_observation",
     "validate_isoflop_f4_gate",
     "validate_isoflop_preregistration",
+    "verify_frontier_stability_certificate",
     "verify_isoflop_scaling_forecast",
 ]
