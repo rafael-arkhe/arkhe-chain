@@ -404,6 +404,11 @@ where
             "service".to_string(),
             Value::from(self.service_name.as_str()),
         );
+        record.insert(
+            WORKLOAD_ID_FIELD.to_string(),
+            Value::from(resolved_workload_id()),
+        );
+        record.insert("telemetry_scope".to_string(), Value::from("operational"));
 
         if let Some(span_ref) = ctx.event_span(event) {
             if let Some(dispatch) = self.dispatch.get().and_then(WeakDispatch::upgrade) {
@@ -471,7 +476,11 @@ pub async fn build_meter_provider(
     metrics_endpoint: Option<String>,
     export_interval: Duration,
 ) -> Result<(SdkMeterProvider, bool), String> {
-    let resource = Resource::builder().with_service_name(service_name).build();
+    let resource = Resource::builder()
+        .with_service_name(service_name)
+        .with_attribute(KeyValue::new(WORKLOAD_ID_FIELD, resolved_workload_id()))
+        .with_attribute(KeyValue::new("telemetry.scope", "operational"))
+        .build();
     let mut builder = SdkMeterProvider::builder()
         .with_resource(resource)
         .with_view(|inst: &Instrument| {
@@ -554,6 +563,8 @@ pub async fn init(default_service: &str, default_filter: &str) -> Result<Telemet
             .with_resource(
                 Resource::builder()
                     .with_service_name(resolved_service.clone())
+                    .with_attribute(KeyValue::new(WORKLOAD_ID_FIELD, resolved_workload_id()))
+                    .with_attribute(KeyValue::new("telemetry.scope", "operational"))
                     .build(),
             )
             .build();
@@ -565,6 +576,8 @@ pub async fn init(default_service: &str, default_filter: &str) -> Result<Telemet
             .with_resource(
                 Resource::builder()
                     .with_service_name(resolved_service.clone())
+                    .with_attribute(KeyValue::new(WORKLOAD_ID_FIELD, resolved_workload_id()))
+                    .with_attribute(KeyValue::new("telemetry.scope", "operational"))
                     .build(),
             )
             .build();
@@ -648,7 +661,7 @@ pub mod http {
     //! Axum middleware recording low-cardinality OTLP `http.server.request.duration` histograms
     //! and W3C `traceparent` server spans.
 
-    use crate::{normalize_http_method, record_http_server_duration};
+    use crate::{normalize_http_method, record_http_server_duration, resolved_workload_id};
     use axum::{
         extract::{MatchedPath, Request},
         middleware::{self, Next},
@@ -660,21 +673,33 @@ pub mod http {
     use tracing::Instrument;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+    #[derive(Clone, Copy)]
+    struct HttpSpanInstrumented;
+
     /// Wraps an Axum [`Router`] with low-cardinality OTLP `http.server.request.duration`
     /// histogram recording and W3C `traceparent` server span middleware.
-    pub fn instrument(app: Router) -> Router {
+    pub fn instrument<S>(app: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_layers(app)
     }
 
     /// Applies the low-cardinality OTLP HTTP histogram and W3C `traceparent` server span
     /// middleware to an Axum [`Router`].
-    pub fn instrument_layers(app: Router) -> Router {
+    pub fn instrument_layers<S>(app: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         app.layer(middleware::from_fn(http_span))
     }
 
     /// Applies the W3C `traceparent` server span and OTLP HTTP duration middleware without
     /// registering a `/metrics` route.
-    pub fn trace_layer(app: Router) -> Router {
+    pub fn trace_layer<S>(app: Router<S>) -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
         instrument_layers(app)
     }
 
@@ -719,8 +744,14 @@ pub mod http {
     }
 
     /// Axum middleware that creates the `http.server` span with low-cardinality attributes,
-    /// extracts W3C `traceparent`, and records `http.server.request.duration` via OTLP.
-    pub async fn http_span(request: Request, next: Next) -> Response {
+    /// extracts W3C `traceparent`, propagates operational `workload_id`, and records
+    /// `http.server.request.duration` via OTLP.
+    pub async fn http_span(mut request: Request, next: Next) -> Response {
+        if request.extensions().get::<HttpSpanInstrumented>().is_some() {
+            return next.run(request).await;
+        }
+        request.extensions_mut().insert(HttpSpanInstrumented);
+
         let route = request
             .extensions()
             .get::<MatchedPath>()
@@ -736,6 +767,7 @@ pub mod http {
         let parsed_tp = parse_traceparent(request.headers());
         let trace_id = parsed_tp.as_ref().map(|(t, _)| t.as_str());
         let parent_span_id = parsed_tp.as_ref().map(|(_, p)| p.as_str());
+        let workload_id = resolved_workload_id();
         let span = tracing::info_span!(
             "http.server",
             otel.name = %name,
@@ -744,6 +776,8 @@ pub mod http {
             http.route = %route,
             trace_id = trace_id,
             parent_span_id = parent_span_id,
+            workload_id = workload_id,
+            telemetry.scope = "operational",
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty
         );
@@ -765,6 +799,8 @@ pub mod http {
                 http.response.status_code = status,
                 trace_id = trace_id,
                 parent_span_id = parent_span_id,
+                workload_id = workload_id,
+                telemetry.scope = "operational",
                 "http request completed"
             );
         });
@@ -774,3 +810,39 @@ pub mod http {
 
 #[cfg(feature = "http")]
 pub use http::{http_span, instrument, instrument_layers, trace_layer};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workload_id_uses_valid_env_and_rejects_empty_pii_or_secrets() {
+        assert_eq!(
+            resolve_workload_id_from(Some("  arkhe-runtime:0.1.0-7402f315e  ")),
+            "arkhe-runtime:0.1.0-7402f315e"
+        );
+
+        let fallback = resolve_workload_id_from(None);
+        assert!(!fallback.is_empty());
+        assert!(fallback.starts_with("arkhe-build:"));
+        assert_eq!(resolve_workload_id_from(Some("")), fallback);
+        assert_eq!(resolve_workload_id_from(Some("   ")), fallback);
+
+        for unsafe_val in [
+            "user@example.com",
+            "Bearer secret-token",
+            "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "sk_live_123456789",
+            "ghp_secret12345",
+            "AKIAIOSFODNN7EXAMPLE",
+            "arkhe?token=abc",
+            "../etc/passwd",
+        ] {
+            assert_eq!(
+                resolve_workload_id_from(Some(unsafe_val)),
+                fallback,
+                "valor inseguro deveria cair no fallback determinístico: {unsafe_val}"
+            );
+        }
+    }
+}
