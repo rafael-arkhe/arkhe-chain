@@ -763,7 +763,7 @@ impl AcalSummary {
     }
 }
 
-/// Snapshot observacional do monitor ACAL retornado por `GET /v1/acal/snapshot` e em `acal_snapshot`.
+/// Snapshot observacional parcial do monitor ACAL embutido em `SimpleWorkResponse` e `WorkExecutionResponse`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -791,9 +791,6 @@ pub struct AcalSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring_authority: Option<String>,
 }
-
-/// Alias de compatibilidade para o snapshot observacional do monitor ACAL.
-pub type AcalMonitorSnapshot = AcalSnapshot;
 
 impl AcalSnapshot {
     /// Resolve o rótulo epistêmico `τ` a partir de `tau_label` ou `last_tau_label`.
@@ -1120,6 +1117,66 @@ impl AcalMonitorSnapshot {
             }
         }
         Ok(())
+    }
+
+    /// Resolve o rótulo epistêmico `τ` a partir de `last_tau_label` ou `last_report.tau_status`.
+    #[must_use]
+    pub fn resolved_tau_label(&self) -> Option<&str> {
+        self.last_tau_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.last_report.as_ref().map(|r| r.tau_status.as_str()))
+    }
+
+    /// Retorna `true` quando qualquer módulo ACAL monitorado (AST, self-model, GWT ou HOT) está ablatado.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        !(self.schema_active
+            && self.process_model_active
+            && self.broadcast_active
+            && self.metacognition_active)
+    }
+
+    /// Lista os nomes dos módulos ACAL atualmente inativos/ablatados.
+    #[must_use]
+    pub fn degraded_modules(&self) -> Vec<&'static str> {
+        let mut degraded = Vec::new();
+        if !self.schema_active {
+            degraded.push("schema");
+        }
+        if !self.process_model_active {
+            degraded.push("process_model");
+        }
+        if !self.broadcast_active {
+            degraded.push("broadcast");
+        }
+        if !self.metacognition_active {
+            degraded.push("metacognition");
+        }
+        degraded
+    }
+}
+
+impl From<&AcalMonitorSnapshot> for AcalSnapshot {
+    fn from(snapshot: &AcalMonitorSnapshot) -> Self {
+        Self {
+            step_index: Some(snapshot.step_index),
+            previous_focus: snapshot.previous_focus.clone(),
+            monitored_evaluations: Some(snapshot.monitored_evaluations),
+            last_report: snapshot
+                .last_report
+                .as_ref()
+                .and_then(|report| serde_json::to_value(report).ok()),
+            last_derived_noise_level: snapshot.last_derived_noise_level,
+            last_tau_label: snapshot.last_tau_label.clone(),
+            tau_label: None,
+            schema_active: Some(snapshot.schema_active),
+            process_model_active: Some(snapshot.process_model_active),
+            broadcast_active: Some(snapshot.broadcast_active),
+            metacognition_active: Some(snapshot.metacognition_active),
+            monitoring_authority: Some(snapshot.monitoring_authority.clone()),
+        }
     }
 }
 
