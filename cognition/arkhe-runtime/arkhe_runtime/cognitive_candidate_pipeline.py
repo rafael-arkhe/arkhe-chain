@@ -919,6 +919,7 @@ class CognitiveCandidatePipeline:
         budget: CandidateCycleBudget,
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
+        require_pretraining_arch_contract: bool = False,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -926,6 +927,14 @@ class CognitiveCandidatePipeline:
                 reason="missing_f1_manifest",
             )
         manifest.validate()
+        if require_pretraining_arch_contract and manifest.pretraining_arch_contract is None:
+            from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
+
+            raise PretrainingArchContractError(
+                "CognitiveCandidatePipeline exige PretrainingArchitectureOptimizerContract "
+                "validado no ExperimentManifest F1.",
+                reason="missing_pretraining_arch_contract",
+            )
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
@@ -934,6 +943,7 @@ class CognitiveCandidatePipeline:
         self._roster = roster
         self._baseline = valid_baseline
         self._budget = valid_budget
+        self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
@@ -1143,6 +1153,16 @@ class CognitiveCandidatePipeline:
                     reason="invalid_current_manifest",
                 )
             target_manifest.validate()
+            if (
+                self._require_pretraining_arch_contract
+                and target_manifest.pretraining_arch_contract is None
+            ):
+                from arkhe_runtime.pretraining_arch_contract import PretrainingArchContractError
+
+                raise PretrainingArchContractError(
+                    "current_manifest exige PretrainingArchitectureOptimizerContract validado.",
+                    reason="missing_pretraining_arch_contract",
+                )
 
             if (
                 verdict.dependency_root_digest != target_manifest.dependency_graph().root_digest()

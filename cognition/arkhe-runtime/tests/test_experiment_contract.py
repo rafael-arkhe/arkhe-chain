@@ -29,6 +29,7 @@ from arkhe_runtime.experiment_contract import (
     EpistemicTypeViolationError,
     EvaluationOutcome,
     EvidenceVerificationError,
+    ExperimentContract,
     ExperimentManifest,
     ForecastRecord,
     InvalidStateTransitionError,
@@ -45,6 +46,16 @@ from arkhe_runtime.experiment_contract import (
     measurement_from_eval_receipt,
     sign_measurement,
     transition_task_state,
+)
+from arkhe_runtime.pretraining_arch_contract import (
+    ArchitectureSpec,
+    MuPCoordinateCheckSpec,
+    NumericPrecisionSpec,
+    OptimizerPartitionSpec,
+    PretrainingArchContractError,
+    PretrainingArchitectureOptimizerContract,
+    ScaleTier,
+    validate_arch_optimizer_contract,
 )
 
 HEX_A = "a" * 64
@@ -625,3 +636,321 @@ def test_eval_harness_and_eval_receipt_consumer_integration() -> None:
         transition_task_state(
             requeued_list[0], TaskState.VALIDATED, verdict=verdict, now=1_760_000_300
         )
+
+
+def _build_valid_local_first_pretraining_contract() -> PretrainingArchitectureOptimizerContract:
+    return PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+            router_z_loss_coeff=0.0,
+        ),
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200, 500),
+            transfer_ladder_widths=(512, 1024, 2048),
+            optimal_lr_drift=0.04,
+            max_optimal_lr_drift=0.15,
+            hyperparams_exported=True,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=2_000,
+            stable_steps=40_000,
+            decay_steps=8_000,
+            muon_param_groups=("hidden_2d_attn_proj", "hidden_2d_mlp_weights"),
+            adamw_param_groups=("token_embeddings", "lm_head", "rmsnorm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+
+
+def test_f1_rejects_local_first_without_gqa_qknorm_or_fp32_accumulators() -> None:
+    """Validador F1 rejeita LOCAL_FIRST sem GQA/QK-Norm/BitLLM, FP8 sem FP32, z-loss ausente e FRONTIER_MOE inválido."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    assert isinstance(base_manifest, ExperimentContract)
+
+    valid_contract = _build_valid_local_first_pretraining_contract()
+    assert validate_arch_optimizer_contract(valid_contract) == valid_contract
+
+    manifest_with_contract = replace(base_manifest, pretraining_arch_contract=valid_contract)
+    manifest_with_contract.validate()
+    assert manifest_with_contract.experiment_hash() == manifest_with_contract.artifact_digest()
+    assert manifest_with_contract.experiment_hash() != base_manifest.experiment_hash()
+
+    # Alterar compute_dtype de BF16 para FP8 (com FP32 + z-loss) permanece válido e altera experiment_hash()
+    fp8_contract = replace(
+        valid_contract,
+        numeric_precision=replace(valid_contract.numeric_precision, compute_dtype="FP8"),
+    )
+    manifest_fp8 = replace(base_manifest, pretraining_arch_contract=fp8_contract)
+    manifest_fp8.validate()
+    assert manifest_fp8.experiment_hash() != manifest_with_contract.experiment_hash()
+
+    # 1. Modelo 3B (LOCAL_FIRST) sem GQA -> rejeitado fail-closed
+    no_gqa = replace(
+        valid_contract,
+        architecture=replace(valid_contract.architecture, attention_type="MHA"),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_gqa:
+        replace(base_manifest, pretraining_arch_contract=no_gqa).validate()
+    assert exc_gqa.value.reason == "local_first_requires_gqa"
+
+    # 2. Modelo 3B (LOCAL_FIRST) sem QK-Norm -> rejeitado fail-closed
+    no_qknorm = replace(
+        valid_contract,
+        architecture=replace(valid_contract.architecture, qk_norm=False),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_qk:
+        replace(base_manifest, pretraining_arch_contract=no_qknorm).validate()
+    assert exc_qk.value.reason == "local_first_requires_qk_norm"
+
+    # 3. Modelo 3B (LOCAL_FIRST) sem prontidão QAT/BitLLM -> rejeitado fail-closed
+    no_bitllm = replace(
+        valid_contract,
+        architecture=replace(valid_contract.architecture, qat_or_bitllm_compatible=False),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_qat:
+        replace(base_manifest, pretraining_arch_contract=no_bitllm).validate()
+    assert exc_qat.value.reason == "local_first_requires_qat_or_bitllm_compatibility"
+
+    # 4. FP8 sem acumulador mestre FP32 -> rejeitado fail-closed
+    fp8_no_fp32 = replace(
+        valid_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP8",
+            master_accumulator_dtype="BF16",
+            z_loss_coeff=1e-4,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_fp32:
+        replace(base_manifest, pretraining_arch_contract=fp8_no_fp32).validate()
+    assert exc_fp32.value.reason == "non_fp32_master_accumulator_rejected"
+
+    # 5. compute_dtype fora de {BF16, FP8} e ausência de z-loss -> rejeitados fail-closed
+    fp16_contract = replace(
+        valid_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_dtype:
+        replace(base_manifest, pretraining_arch_contract=fp16_contract).validate()
+    assert exc_dtype.value.reason == "invalid_compute_dtype"
+
+    no_zloss = replace(
+        valid_contract,
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="BF16",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=0.0,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_zloss:
+        replace(base_manifest, pretraining_arch_contract=no_zloss).validate()
+    assert exc_zloss.value.reason == "missing_or_non_positive_z_loss"
+
+    # 6. FRONTIER_MOE (30B–70B+): válido com moe/hybrid_moe, active < total e router_z_loss > 0
+    valid_moe = replace(
+        valid_contract,
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.FRONTIER_MOE,
+            architecture_family="hybrid_moe",
+            total_params=70_000_000_000,
+            active_params=8_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=False,
+            mup_enabled=True,
+            router_z_loss_coeff=5e-4,
+        ),
+    )
+    replace(base_manifest, pretraining_arch_contract=valid_moe).validate()
+
+    # Rejeita FRONTIER_MOE denso, active == total ou router_z_loss_coeff == 0
+    with pytest.raises(PretrainingArchContractError) as exc_moe_fam:
+        validate_arch_optimizer_contract(
+            replace(
+                valid_moe, architecture=replace(valid_moe.architecture, architecture_family="dense")
+            )
+        )
+    assert exc_moe_fam.value.reason == "frontier_moe_requires_moe_family"
+
+    with pytest.raises(PretrainingArchContractError) as exc_moe_sparse:
+        validate_arch_optimizer_contract(
+            replace(
+                valid_moe,
+                architecture=replace(valid_moe.architecture, active_params=70_000_000_000),
+            )
+        )
+    assert exc_moe_sparse.value.reason == "frontier_moe_requires_sparse_active_params"
+
+    with pytest.raises(PretrainingArchContractError) as exc_moe_rz:
+        validate_arch_optimizer_contract(
+            replace(
+                valid_moe, architecture=replace(valid_moe.architecture, router_z_loss_coeff=0.0)
+            )
+        )
+    assert exc_moe_rz.value.reason == "frontier_moe_requires_router_z_loss"
+
+
+def test_f1_enforces_mup_coordinate_check_wsd_and_muon_adamw_partition() -> None:
+    """Validador F1 exige coordinate check μP, escada 50M->200M->500M, schedule WSD e partição Muon/AdamW disjunta."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    base_manifest, _ = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    valid_local = _build_valid_local_first_pretraining_contract()
+
+    # 1. DEBUG_MUP (10M–300M): exige mup_enabled=True e coordinate_check_passed=True
+    valid_debug = replace(
+        valid_local,
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.DEBUG_MUP,
+            architecture_family="dense_transformer",
+            total_params=150_000_000,
+            active_params=150_000_000,
+            attention_type="MHA",
+            qk_norm=False,
+            qat_or_bitllm_compatible=False,
+            mup_enabled=True,
+        ),
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200),
+            optimal_lr_drift=0.03,
+            max_optimal_lr_drift=0.15,
+            hyperparams_exported=True,
+        ),
+    )
+    replace(base_manifest, pretraining_arch_contract=valid_debug).validate()
+
+    debug_no_coord = replace(
+        valid_debug,
+        mup_coordinate_check=replace(
+            valid_debug.mup_coordinate_check, coordinate_check_passed=False
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_debug_coord:
+        replace(base_manifest, pretraining_arch_contract=debug_no_coord).validate()
+    assert exc_debug_coord.value.reason == "mup_hyperparam_export_without_coordinate_check"
+
+    # 2. LOCAL_FIRST (1B–8B): exige progressão 50M -> 200M -> 500M ordenada e drift dentro da tolerância
+    missing_500m = replace(
+        valid_local,
+        mup_coordinate_check=replace(
+            valid_local.mup_coordinate_check,
+            transfer_ladder_scales_m=(50, 200),
+            transfer_ladder_widths=(512, 1024),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_ladder:
+        replace(base_manifest, pretraining_arch_contract=missing_500m).validate()
+    assert exc_ladder.value.reason == "local_first_missing_mup_transfer_ladder"
+
+    unordered_ladder = replace(
+        valid_local,
+        mup_coordinate_check=replace(
+            valid_local.mup_coordinate_check,
+            transfer_ladder_scales_m=(500, 200, 50),
+            transfer_ladder_widths=(2048, 1024, 512),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_unordered:
+        replace(base_manifest, pretraining_arch_contract=unordered_ladder).validate()
+    assert exc_unordered.value.reason == "unordered_transfer_ladder_scales_m"
+
+    excessive_drift = replace(
+        valid_local,
+        mup_coordinate_check=replace(
+            valid_local.mup_coordinate_check,
+            optimal_lr_drift=0.35,
+            max_optimal_lr_drift=0.15,
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_drift:
+        replace(base_manifest, pretraining_arch_contract=excessive_drift).validate()
+    assert exc_drift.value.reason == "mup_optimal_lr_drift_exceeded"
+
+    # 3. Schedule WSD obrigatório com fases warmup/stable/decay estritamente positivas
+    cosine_contract = replace(
+        valid_local,
+        optimizer_partition=replace(valid_local.optimizer_partition, lr_schedule="cosine"),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_sched:
+        replace(base_manifest, pretraining_arch_contract=cosine_contract).validate()
+    assert exc_sched.value.reason == "non_wsd_lr_schedule_rejected"
+
+    zero_decay_contract = replace(
+        valid_local,
+        optimizer_partition=replace(valid_local.optimizer_partition, decay_steps=0),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_decay:
+        replace(base_manifest, pretraining_arch_contract=zero_decay_contract).validate()
+    assert exc_decay.value.reason == "invalid_decay_steps"
+
+    # 4. Partição Muon/AdamW disjunta: rejeita Muon em embeddings ou 1D e rejeita sobreposição
+    muon_on_embeddings = replace(
+        valid_local,
+        optimizer_partition=replace(
+            valid_local.optimizer_partition,
+            muon_param_groups=("hidden_2d_mlp_weights", "input_embeddings"),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_muon_emb:
+        replace(base_manifest, pretraining_arch_contract=muon_on_embeddings).validate()
+    assert exc_muon_emb.value.reason == "muon_forbidden_param_group"
+
+    muon_on_1d = replace(
+        valid_local,
+        optimizer_partition=replace(
+            valid_local.optimizer_partition,
+            muon_param_groups=("hidden_2d_mlp_weights", "layernorm_1d"),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_muon_1d:
+        replace(base_manifest, pretraining_arch_contract=muon_on_1d).validate()
+    assert exc_muon_1d.value.reason == "muon_forbidden_param_group"
+
+    overlapping_groups = replace(
+        valid_local,
+        optimizer_partition=replace(
+            valid_local.optimizer_partition,
+            muon_param_groups=("hidden_2d_mlp_weights",),
+            adamw_param_groups=(
+                "hidden_2d_mlp_weights",
+                "token_embeddings",
+                "lm_head",
+                "rmsnorm_1d",
+            ),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_overlap:
+        replace(base_manifest, pretraining_arch_contract=overlapping_groups).validate()
+    assert exc_overlap.value.reason == "overlapping_optimizer_param_groups"
+
+    missing_lm_head = replace(
+        valid_local,
+        optimizer_partition=replace(
+            valid_local.optimizer_partition,
+            adamw_param_groups=("token_embeddings", "rmsnorm_1d"),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_adamw:
+        replace(base_manifest, pretraining_arch_contract=missing_lm_head).validate()
+    assert exc_adamw.value.reason == "incomplete_adamw_param_coverage"
