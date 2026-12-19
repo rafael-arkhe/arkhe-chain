@@ -511,6 +511,21 @@ def main() -> int:
         [sys.executable, "-m", "pytest", "tests", "-v"], cwd=py_runtime_dir, env=py_env
     )
     subprocess.check_call(
+        [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "work/arc-agi-3",
+            "-p",
+            "test_feedback_ablation.py",
+            "-v",
+        ],
+        cwd=root,
+        env=bridge_env,
+    )
+    subprocess.check_call(
         [sys.executable, str(root / "scripts/verify_cognition_benchmarks.py")],
         cwd=root,
         env=bridge_env,

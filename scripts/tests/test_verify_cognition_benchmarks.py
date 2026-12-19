@@ -114,6 +114,26 @@ class VerifyCognitionBenchmarksTests(unittest.TestCase):
             "welch_t_statistic": 49.6,
             "welch_df": 31.0,
             "p_value_upper_bound": 1e-5,
+            "brier_score_ppm": 62578,
+            "ece_bps": 348,
+            "selective_risk_bps": 687,
+            "error_recovery_rate_bps": 9531,
+            "budget_steps": 6,
+            "baseline_comparison": {
+                "baseline_label": "unmonitored_lesioned",
+                "budget_steps": 6,
+                "coupled_brier_score_ppm": 62578,
+                "baseline_brier_score_ppm": 308750,
+                "coupled_ece_bps": 348,
+                "baseline_ece_bps": 2479,
+                "coupled_selective_risk_bps": 687,
+                "baseline_selective_risk_bps": 4479,
+                "coupled_error_recovery_rate_bps": 9531,
+                "baseline_error_recovery_rate_bps": 1562,
+                "coupled_latency_units": 92,
+                "baseline_latency_units": 121,
+                "parity_passed": True,
+            },
             "expect_fail_closed": False,
             "fail_closed_triggered": False,
             "passed": True,
@@ -133,6 +153,26 @@ class VerifyCognitionBenchmarksTests(unittest.TestCase):
             "welch_t_statistic": None,
             "welch_df": None,
             "p_value_upper_bound": 1.0,
+            "brier_score_ppm": 302500,
+            "ece_bps": 2375,
+            "selective_risk_bps": 4375,
+            "error_recovery_rate_bps": 2535,
+            "budget_steps": 6,
+            "baseline_comparison": {
+                "baseline_label": "noop_negative_control",
+                "budget_steps": 6,
+                "coupled_brier_score_ppm": 302500,
+                "baseline_brier_score_ppm": 302500,
+                "coupled_ece_bps": 2375,
+                "baseline_ece_bps": 2375,
+                "coupled_selective_risk_bps": 4375,
+                "baseline_selective_risk_bps": 4375,
+                "coupled_error_recovery_rate_bps": 2535,
+                "baseline_error_recovery_rate_bps": 2535,
+                "coupled_latency_units": 123,
+                "baseline_latency_units": 123,
+                "parity_passed": True,
+            },
             "expect_fail_closed": True,
             "fail_closed_triggered": True,
             "passed": True,
@@ -378,6 +418,67 @@ class VerifyCognitionBenchmarksTests(unittest.TestCase):
         )
         errors = bench.verify_runtime_anti_mimicry_report(out, out)
         self.assertTrue(any(bench.TAU_STATUS_RUNTIME_UNATTESTED in e for e in errors))
+
+    def test_refutes_uncalibrated_or_regressed_acal_parity(self):
+        # 1. Null brier_score_ppm or ece_bps on comparative ACAL case must fail closed.
+        out, baseline = self._sample_acal_pair(
+            positive_overrides={"brier_score_ppm": None, "ece_bps": None}
+        )
+        errors = bench.verify_against_baseline(out, out, baseline)
+        self.assertTrue(any("brier_score_ppm" in e for e in errors))
+        self.assertTrue(any("ece_bps" in e for e in errors))
+
+        # 2. Regression in ECE, Brier, selective risk, or error recovery vs baseline must fail closed.
+        regressed_cmp = {
+            "baseline_label": "unmonitored_lesioned",
+            "budget_steps": 6,
+            "coupled_brier_score_ppm": 350000,
+            "baseline_brier_score_ppm": 308750,
+            "coupled_ece_bps": 2800,
+            "baseline_ece_bps": 2479,
+            "coupled_selective_risk_bps": 5000,
+            "baseline_selective_risk_bps": 4479,
+            "coupled_error_recovery_rate_bps": 1000,
+            "baseline_error_recovery_rate_bps": 1562,
+            "coupled_latency_units": 92,
+            "baseline_latency_units": 121,
+            "parity_passed": False,
+        }
+        out, baseline = self._sample_acal_pair(
+            positive_overrides={"baseline_comparison": regressed_cmp}
+        )
+        errors = bench.verify_against_baseline(out, out, baseline)
+        self.assertTrue(any("Brier regression" in e for e in errors))
+        self.assertTrue(any("ECE regression" in e for e in errors))
+        self.assertTrue(any("selective_risk_bps regression" in e for e in errors))
+        self.assertTrue(any("error_recovery_rate_bps regression" in e for e in errors))
+
+        # 3. No-op negative control producing false separation must fail closed.
+        false_sep_cmp = {
+            "baseline_label": "noop_negative_control",
+            "budget_steps": 6,
+            "coupled_brier_score_ppm": 50000,
+            "baseline_brier_score_ppm": 302500,
+            "coupled_ece_bps": 200,
+            "baseline_ece_bps": 2375,
+            "coupled_selective_risk_bps": 700,
+            "baseline_selective_risk_bps": 4375,
+            "coupled_error_recovery_rate_bps": 9000,
+            "baseline_error_recovery_rate_bps": 2535,
+            "coupled_latency_units": 95,
+            "baseline_latency_units": 123,
+            "parity_passed": True,
+        }
+        out, baseline = self._sample_acal_pair(
+            neg_overrides={
+                "welch_t_statistic": 12.5,
+                "p_value_upper_bound": 0.001,
+                "baseline_comparison": false_sep_cmp,
+            }
+        )
+        errors = bench.verify_against_baseline(out, out, baseline)
+        self.assertTrue(any("false statistical separation" in e for e in errors))
+        self.assertTrue(any("false separation" in e for e in errors))
 
 
 if __name__ == "__main__":

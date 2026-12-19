@@ -138,11 +138,14 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
-    if (path === 'credentials/api-keys' && method === 'GET') return json({ keys: listApiKeys(user) });
-    if (path === 'credentials/api-keys' && method === 'POST') return json(createApiKey(user, await body(request)), 201);
-    if (segments[0] === 'credentials' && segments[1] === 'api-keys' && /^[a-f0-9-]{36}$/.test(segments[2] || '')) {
-      if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
-      if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+    if (segments[0] === 'credentials' && segments[1] === 'api-keys') {
+      demand(user.role === 'owner', 403, 'Chaves de API exigem governança.');
+      if (segments.length === 2 && method === 'GET') return json({ keys: listApiKeys(user) });
+      if (segments.length === 2 && method === 'POST') return json(createApiKey(user, await body(request)), 201);
+      if (/^[a-f0-9-]{36}$/.test(segments[2] || '')) {
+        if (segments.length === 4 && segments[3] === 'rotate' && method === 'POST') return json(rotateApiKey(user, segments[2], request.headers.get('content-type')?.startsWith('application/json') ? await body(request) : {}));
+        if (segments.length === 3 && method === 'DELETE') return json(revokeApiKey(user, segments[2]));
+      }
     }
     if (path === 'team/members' && method === 'GET') return json(listTeamMembers(user, new URL(request.url).searchParams));
     if (segments[0] === 'team' && segments[1] === 'members' && segments.length === 4 && method === 'POST') {

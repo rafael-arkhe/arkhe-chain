@@ -24,6 +24,7 @@ axum-keycloak-auth = { version = "=0.8.1", default-features = false, features = 
 base64 = "0.22"
 blake3.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 pgvector.workspace = true
 rand.workspace = true

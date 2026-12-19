@@ -23,6 +23,7 @@ pub use crate::broker_sqlite::{
 use crate::kill_switch_model::{evaluate_kill_switch, ObservedKillSwitch};
 pub use crate::kill_switch_shm::{
     kill_switch_shm_path_for_db, update_cross_process_kill_switch, KillSwitchShm,
+    KillSwitchShmError,
 };
 #[cfg(unix)]
 pub use crate::mcu_unix_transport::UnixSocketMcuServer;
@@ -3056,6 +3057,7 @@ pub struct AuthorizedActionExecutor<
     sqlite_conn: Mutex<Option<Connection>>,
     nonce_db_healthy: Arc<AtomicBool>,
     kill_switch_state: Arc<AtomicU8>,
+    kill_switch_max_epoch: Arc<AtomicU64>,
     kill_switch_shm: KillSwitchShm,
     nonce_db_path: PathBuf,
     journal_path: PathBuf,
@@ -3158,6 +3160,13 @@ impl<
         let shm_path = kill_switch_shm_path_for_db(&config.nonce_db_path);
         let kill_switch_shm =
             KillSwitchShm::open_or_init(&shm_path, ks_code, init_epoch, init_updated_at_ns)?;
+        let (shm_init_state, shm_init_epoch) = kill_switch_shm.read_state()?;
+        if shm_init_epoch > init_epoch
+            || (shm_init_epoch == init_epoch && shm_init_state != KS_DISENGAGED)
+        {
+            kill_switch_state.store(shm_init_state, Ordering::Release);
+        }
+        let kill_switch_max_epoch = Arc::new(AtomicU64::new(init_epoch.max(shm_init_epoch)));
 
         Ok(Self {
             safety_plane,
@@ -3168,6 +3177,7 @@ impl<
             sqlite_conn: Mutex::new(Some(conn)),
             nonce_db_healthy,
             kill_switch_state,
+            kill_switch_max_epoch,
             kill_switch_shm,
             nonce_db_path: config.nonce_db_path,
             journal_path,
@@ -3246,6 +3256,29 @@ impl<
         self.toggle_kill_switch(false, operator, reason, now_ns)
     }
 
+    /// Atualiza monotonicamente o maior `epoch` observado localmente em memória.
+    /// Retorna `Err(max_epoch)` se `observed_epoch < max_epoch` (regressão fail-closed).
+    fn observe_kill_switch_epoch(&self, observed_epoch: u64) -> Result<u64, u64> {
+        let mut current = self.kill_switch_max_epoch.load(Ordering::Acquire);
+        loop {
+            if observed_epoch < current {
+                return Err(current);
+            }
+            if observed_epoch == current {
+                return Ok(current);
+            }
+            match self.kill_switch_max_epoch.compare_exchange_weak(
+                current,
+                observed_epoch,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(observed_epoch),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     fn toggle_kill_switch(
         &self,
         engage: bool,
@@ -3269,29 +3302,35 @@ impl<
                 } else {
                     KS_DISENGAGED
                 };
-                self.kill_switch_state.store(code, Ordering::Release);
-                if let Err(err) =
-                    self.kill_switch_shm
-                        .write_state(code, state.epoch, state.updated_at_ns)
-                {
+                if let Err(err) = self.kill_switch_shm.write_state_monotonic(
+                    code,
+                    state.epoch,
+                    state.updated_at_ns,
+                ) {
                     self.kill_switch_state
                         .store(KS_UNAVAILABLE, Ordering::Release);
                     self.nonce_db_healthy.store(false, Ordering::Release);
-                    return Err(err);
+                    return Err(err.to_string());
                 }
+                let _ = self.observe_kill_switch_epoch(state.epoch);
+                self.kill_switch_state.store(code, Ordering::Release);
             }
             Err(err) if err.contains("kill_switch_state_") => {
                 self.kill_switch_state
                     .store(KS_UNAVAILABLE, Ordering::Release);
                 self.nonce_db_healthy.store(false, Ordering::Release);
-                let _ = self.kill_switch_shm.write_state(KS_UNAVAILABLE, 0, now_ns);
+                let fail_epoch = self.kill_switch_max_epoch.load(Ordering::Acquire);
+                let _ =
+                    self.kill_switch_shm
+                        .write_state_monotonic(KS_UNAVAILABLE, fail_epoch, now_ns);
             }
             Err(_) => {}
         }
         res
     }
 
-    /// Lê o estado persistido do kill switch global no SQLite.
+    /// Lê o estado persistido do kill switch global no SQLite sem sobrescrever o SHM
+    /// quando `sqlite_epoch < shm_epoch` (ou quando o SHM já registra estado mais restritivo).
     pub fn global_kill_switch_state(&self) -> Result<GlobalKillSwitchState, String> {
         let mut guard = self.sqlite_conn.lock().map_err(|_| {
             self.nonce_db_healthy.store(false, Ordering::Release);
@@ -3308,15 +3347,46 @@ impl<
             } else {
                 KS_DISENGAGED
             };
-            self.kill_switch_state.store(code, Ordering::Release);
-            let _ = self
-                .kill_switch_shm
-                .write_state(code, state.epoch, state.updated_at_ns);
+            match self.kill_switch_shm.read_state() {
+                Ok((shm_state, shm_epoch)) => {
+                    if state.epoch < shm_epoch
+                        || (state.epoch == shm_epoch
+                            && shm_state != KS_DISENGAGED
+                            && code == KS_DISENGAGED)
+                    {
+                        let _ = self.observe_kill_switch_epoch(shm_epoch);
+                        self.kill_switch_state.store(shm_state, Ordering::Release);
+                    } else if state.epoch > shm_epoch
+                        || (state.epoch == shm_epoch
+                            && code != KS_DISENGAGED
+                            && shm_state == KS_DISENGAGED)
+                    {
+                        if self
+                            .kill_switch_shm
+                            .write_state_monotonic(code, state.epoch, state.updated_at_ns)
+                            .is_ok()
+                        {
+                            let _ = self.observe_kill_switch_epoch(state.epoch);
+                            self.kill_switch_state.store(code, Ordering::Release);
+                        }
+                    } else {
+                        let _ = self.observe_kill_switch_epoch(shm_epoch);
+                        self.kill_switch_state.store(shm_state, Ordering::Release);
+                    }
+                }
+                Err(_) => {
+                    self.kill_switch_state
+                        .store(KS_UNAVAILABLE, Ordering::Release);
+                }
+            }
         } else {
             self.kill_switch_state
                 .store(KS_UNAVAILABLE, Ordering::Release);
             self.nonce_db_healthy.store(false, Ordering::Release);
-            let _ = self.kill_switch_shm.write_state(KS_UNAVAILABLE, 0, 0);
+            let fail_epoch = self.kill_switch_max_epoch.load(Ordering::Acquire);
+            let _ = self
+                .kill_switch_shm
+                .write_state_monotonic(KS_UNAVAILABLE, fail_epoch, 0);
         }
         res
     }
@@ -3453,13 +3523,26 @@ impl<
         observed_state_hash: Digest32,
         now_ns: i64,
     ) -> ExecutionDecision {
-        // Gate 0: Fail-closed kill switch (espelho cross-process 64B O(1) + atômico local)
-        // e watchdog de dependências críticas (AAE-5).
+        // Gate 0: Fail-closed kill switch (espelho cross-process 64B O(1) + atômico local
+        // com guarda monotônica de epoch em memória) e watchdog de dependências críticas (AAE-5).
         let shm_ks = match self.kill_switch_shm.read_state() {
-            Ok((state, _epoch)) => {
-                self.kill_switch_state.store(state, Ordering::Release);
-                state
-            }
+            Ok((state, epoch)) => match self.observe_kill_switch_epoch(epoch) {
+                Ok(_) => {
+                    self.kill_switch_state.store(state, Ordering::Release);
+                    state
+                }
+                Err(max_epoch) => {
+                    self.kill_switch_state
+                        .store(KS_UNAVAILABLE, Ordering::Release);
+                    return ExecutionDecision::Blocked {
+                        code: BlockedCode::BlockedDependencyUnavailable,
+                        reason: format!(
+                            "regressão de epoch na página compartilhada do kill switch \
+                             (observado={epoch}, máximo_local={max_epoch})"
+                        ),
+                    };
+                }
+            },
             Err(_) => {
                 self.kill_switch_state
                     .store(KS_UNAVAILABLE, Ordering::Release);
@@ -4192,5 +4275,183 @@ mod contract_tests {
         drop(reopened);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingDispatcher {
+        count: AtomicUsize,
+    }
+
+    impl CountingDispatcher {
+        fn new() -> Self {
+            Self {
+                count: AtomicUsize::new(0),
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.count.load(Ordering::Acquire)
+        }
+    }
+
+    impl ActuatorDispatcher for CountingDispatcher {
+        fn dispatch(&self, _command: &SafeActuatorCommand) -> Result<Vec<u8>, String> {
+            self.count.fetch_add(1, Ordering::AcqRel);
+            Ok(b"OK".to_vec())
+        }
+    }
+
+    fn cleanup_aae_files(db_path: &Path) {
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        let _ = std::fs::remove_file(journal_path_for_db(db_path));
+        let _ = std::fs::remove_file(kill_switch_shm_path_for_db(db_path));
+    }
+
+    #[test]
+    fn gate0_rejects_action_after_rollback_manager_engages_kill_switch() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-aae-rollback-shm-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let shm_path = kill_switch_shm_path_for_db(&db_path);
+        let key = SigningKey::from_bytes(&[0x55; 32]);
+        let store = Ed25519AuthorizationStore::from_signing_key(&key);
+        let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+        let executor =
+            AuthorizedActionExecutor::open_halted(&db_path, mcu, store, CountingDispatcher::new())
+                .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
+
+        let op = AuthenticatedOperator::from_verified_boundary("operator:gate0-test").unwrap();
+        executor
+            .disengage_kill_switch(&op, "liberando gate0 para teste cross-process", 1_000)
+            .expect("disengage inicial deve ter sucesso");
+
+        // Invoca RollbackManager real em Python provocando split-brain (HALTED_SPLIT_BRAIN)
+        // sobre o mesmo banco SQLite + página SHM de 64 bytes.
+        let runtime_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../cognition/arkhe-runtime")
+            .canonicalize()
+            .expect("diretório cognition/arkhe-runtime deve existir");
+        let py_script = r#"
+import sys
+from pathlib import Path
+from arkhe_runtime.metacognition.rollback import KillSwitchEngagedError, RollbackManager
+
+db_path = Path(sys.argv[1])
+live = {"layer1": {"x": 1.0}}
+fail_restore = False
+
+def restore_l1(state):
+    if fail_restore:
+        raise RuntimeError("split-brain simulado")
+    live["layer1"] = dict(state)
+
+manager = RollbackManager(
+    db_path=db_path,
+    restore_hooks={"layer1": restore_l1},
+    capture_hooks={"layer1": lambda: dict(live["layer1"])},
+)
+manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+live["layer1"]["x"] = float("nan")
+fail_restore = True
+try:
+    manager.rollback("cp_clean")
+    raise SystemExit("esperava KillSwitchEngagedError")
+except KillSwitchEngagedError:
+    pass
+"#;
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(py_script)
+            .arg(&db_path)
+            .env("PYTHONPATH", &runtime_dir)
+            .env("ARKHE_KILL_SWITCH_SHM_PATH", &shm_path)
+            .output()
+            .expect("execução de python3 com RollbackManager deve iniciar");
+        assert!(
+            output.status.success(),
+            "script Python RollbackManager falhou: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // Gate 0 deve bloquear imediatamente com BlockedKillSwitch sem consultar SQLite.
+        let state_hash = Digest32::blake3(b"GATE0-STATE\0", &[1]);
+        let nonce = Digest32::blake3(b"GATE0-NONCE\0", &[1]);
+        let proposal = ActionProposal {
+            actuator_id: "left_hip_pitch".into(),
+            joint_index: 23,
+            proposal_hash: Digest32::blake3(b"GATE0-PROP\0", &[1]),
+            nonce,
+            context_id: Digest32::blake3(b"GATE0-CTX\0", &[1]),
+            requested_torque_nm: 10.0,
+            requested_velocity_radps: 1.0,
+            requested_position_rad: 0.2,
+            payload: vec![1, 2, 3],
+        };
+        let token = sign_authorization_token(
+            &key,
+            proposal.proposal_hash,
+            state_hash,
+            proposal.nonce,
+            proposal.context_id,
+            10_000,
+        );
+        let decision = executor.execute(&proposal, &token, state_hash, 2_000);
+        assert_eq!(
+            decision.blocked_code(),
+            Some(BlockedCode::BlockedKillSwitch),
+            "Gate 0 deve rejeitar ação após RollbackManager acionar kill switch no SHM: {decision:?}"
+        );
+        assert_eq!(executor.dispatcher().count(), 0);
+
+        // Leitura via global_kill_switch_state() não pode sobrescrever SHM quando sqlite_epoch < shm_epoch.
+        let shm_handle = KillSwitchShm::open_existing(&shm_path).unwrap();
+        shm_handle
+            .write_state_monotonic(KS_ENGAGED, 50, 2_200)
+            .expect("avanço monotônico do SHM para epoch 50 deve ter sucesso");
+        let _ = executor.global_kill_switch_state().unwrap();
+        assert_eq!(
+            shm_handle.read_state().unwrap(),
+            (KS_ENGAGED, 50),
+            "global_kill_switch_state() não deve sobrescrever epoch mais novo no SHM"
+        );
+
+        // Defesa em profundidade: se o arquivo SHM regredir para um epoch antigo (ex. epoch 1 DISENGAGED),
+        // o Gate 0 deve falhar fechado ao comparar com o maior epoch observado em memória.
+        {
+            let mut regressed_page = [0u8; crate::kill_switch_shm::KS_SHM_PAGE_BYTES];
+            regressed_page[0..8].copy_from_slice(b"ARKHKS01");
+            regressed_page[8..12].copy_from_slice(&1u32.to_le_bytes());
+            regressed_page[12] = KS_DISENGAGED;
+            regressed_page[16..24].copy_from_slice(&1u64.to_le_bytes());
+            regressed_page[24..32].copy_from_slice(&2_500i64.to_le_bytes());
+            let checksum = crc32c(&regressed_page[0..60]);
+            regressed_page[60..64].copy_from_slice(&checksum.to_le_bytes());
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shm_path)
+                .unwrap();
+            write_exact_at(&file, &regressed_page, 0).unwrap();
+            file.sync_data().unwrap();
+        }
+        let regressed_decision = executor.execute(&proposal, &token, state_hash, 3_000);
+        assert_eq!(
+            regressed_decision.blocked_code(),
+            Some(BlockedCode::BlockedDependencyUnavailable),
+            "Gate 0 deve falhar fechado quando o epoch do SHM regredir abaixo do máximo observado: {regressed_decision:?}"
+        );
+        assert_eq!(executor.dispatcher().count(), 0);
+
+        cleanup_aae_files(&db_path);
     }
 }

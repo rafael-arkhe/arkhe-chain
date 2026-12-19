@@ -6,6 +6,7 @@ use arkhe_kernel::{
 use arkhe_runtime::{
     ap2_role_connector::build_ap2_role_router_from_env,
     calibration::CalibrationProjectionService,
+    cognition_orchestrator::load_shadow_rsi_evaluator_pubkeys_from_env,
     control_plane::{
         self, load_trust_store_from_json, ControlPlaneAdmission, ControlPlaneEndpoint,
         PgBrokerDispatchEnqueue,
@@ -448,6 +449,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let trusted_evaluator_keys =
+        load_shadow_rsi_evaluator_pubkeys_from_env().map_err(std::io::Error::other)?;
     let calibration_service = Arc::new(
         CalibrationProjectionService::new(
             store.clone(),
@@ -474,6 +477,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys,
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     }
     .into_shared_with_cognition(calibration_service);

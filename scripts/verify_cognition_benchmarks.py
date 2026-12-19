@@ -476,12 +476,38 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
 
             expect_fail_closed = bool(details.get("expect_fail_closed", False))
             fail_closed_triggered = bool(details.get("fail_closed_triggered", False))
+            baseline_cmp = details.get("baseline_comparison")
             if expect_fail_closed:
                 neg_ctrl_count += 1
                 if not fail_closed_triggered:
                     errors.append(
                         f"acal_ablation {cid}: negative control did not trigger fail-closed rejection"
                     )
+                welch_t = details.get("welch_t_statistic")
+                p_upper = details.get("p_value_upper_bound")
+                if (
+                    isinstance(welch_t, (int, float))
+                    and not isinstance(welch_t, bool)
+                    and isinstance(p_upper, (int, float))
+                    and not isinstance(p_upper, bool)
+                    and p_upper < max_p_val
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: no-op negative control produced false statistical separation "
+                        f"(welch_t={welch_t}, p_value_upper_bound={p_upper})"
+                    )
+                if lesion_target == "noop_negative_control" and isinstance(baseline_cmp, dict):
+                    for coupled_k, base_k in (
+                        ("coupled_brier_score_ppm", "baseline_brier_score_ppm"),
+                        ("coupled_ece_bps", "baseline_ece_bps"),
+                        ("coupled_selective_risk_bps", "baseline_selective_risk_bps"),
+                        ("coupled_error_recovery_rate_bps", "baseline_error_recovery_rate_bps"),
+                    ):
+                        if baseline_cmp.get(coupled_k) != baseline_cmp.get(base_k):
+                            errors.append(
+                                f"acal_ablation {cid}: no-op negative control produced false separation "
+                                f"in {coupled_k}={baseline_cmp.get(coupled_k)} vs {base_k}={baseline_cmp.get(base_k)}"
+                            )
             else:
                 if fail_closed_triggered:
                     errors.append(
@@ -505,6 +531,132 @@ def verify_against_baseline(run_a: str, run_b: str, baseline: dict) -> list[str]
                     errors.append(
                         f"acal_ablation {cid}: p_value_upper_bound {p_upper!r} >= max {max_p_val}"
                     )
+
+                brier = details.get("brier_score_ppm")
+                if (
+                    not isinstance(brier, int)
+                    or isinstance(brier, bool)
+                    or not (0 <= brier <= 1_000_000)
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: missing or invalid brier_score_ppm {brier!r}"
+                    )
+                ece = details.get("ece_bps")
+                if not isinstance(ece, int) or isinstance(ece, bool) or not (0 <= ece <= 10_000):
+                    errors.append(f"acal_ablation {cid}: missing or invalid ece_bps {ece!r}")
+                sel_risk = details.get("selective_risk_bps")
+                if (
+                    not isinstance(sel_risk, int)
+                    or isinstance(sel_risk, bool)
+                    or not (0 <= sel_risk <= 10_000)
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: missing or invalid selective_risk_bps {sel_risk!r}"
+                    )
+                err_rec = details.get("error_recovery_rate_bps")
+                if (
+                    not isinstance(err_rec, int)
+                    or isinstance(err_rec, bool)
+                    or not (0 <= err_rec <= 10_000)
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: missing or invalid error_recovery_rate_bps {err_rec!r}"
+                    )
+                budget_steps = details.get("budget_steps")
+                if (
+                    not isinstance(budget_steps, int)
+                    or isinstance(budget_steps, bool)
+                    or budget_steps < 1
+                ):
+                    errors.append(
+                        f"acal_ablation {cid}: missing or invalid budget_steps {budget_steps!r}"
+                    )
+
+                if not isinstance(baseline_cmp, dict):
+                    errors.append(
+                        f"acal_ablation {cid}: missing baseline_comparison for comparative parity check"
+                    )
+                else:
+                    cmp_budget = baseline_cmp.get("budget_steps")
+                    if cmp_budget != budget_steps:
+                        errors.append(
+                            f"acal_ablation {cid}: baseline_comparison budget_steps {cmp_budget!r} != {budget_steps!r}"
+                        )
+                    c_brier = baseline_cmp.get("coupled_brier_score_ppm")
+                    b_brier = baseline_cmp.get("baseline_brier_score_ppm")
+                    c_ece = baseline_cmp.get("coupled_ece_bps")
+                    b_ece = baseline_cmp.get("baseline_ece_bps")
+                    c_sel = baseline_cmp.get("coupled_selective_risk_bps")
+                    b_sel = baseline_cmp.get("baseline_selective_risk_bps")
+                    c_rec = baseline_cmp.get("coupled_error_recovery_rate_bps")
+                    b_rec = baseline_cmp.get("baseline_error_recovery_rate_bps")
+                    if (
+                        not isinstance(c_brier, int)
+                        or isinstance(c_brier, bool)
+                        or not isinstance(b_brier, int)
+                        or isinstance(b_brier, bool)
+                        or c_brier > b_brier
+                    ):
+                        errors.append(
+                            f"acal_ablation {cid}: coupled Brier regression ({c_brier!r} > baseline {b_brier!r})"
+                        )
+                    if (
+                        not isinstance(c_ece, int)
+                        or isinstance(c_ece, bool)
+                        or not isinstance(b_ece, int)
+                        or isinstance(b_ece, bool)
+                        or c_ece > b_ece
+                    ):
+                        errors.append(
+                            f"acal_ablation {cid}: coupled ECE regression ({c_ece!r} > baseline {b_ece!r})"
+                        )
+                    if (
+                        not isinstance(c_sel, int)
+                        or isinstance(c_sel, bool)
+                        or not isinstance(b_sel, int)
+                        or isinstance(b_sel, bool)
+                        or c_sel > b_sel
+                    ):
+                        errors.append(
+                            f"acal_ablation {cid}: coupled selective_risk_bps regression ({c_sel!r} > baseline {b_sel!r})"
+                        )
+                    if (
+                        not isinstance(c_rec, int)
+                        or isinstance(c_rec, bool)
+                        or not isinstance(b_rec, int)
+                        or isinstance(b_rec, bool)
+                        or c_rec < b_rec
+                    ):
+                        errors.append(
+                            f"acal_ablation {cid}: coupled error_recovery_rate_bps regression ({c_rec!r} < baseline {b_rec!r})"
+                        )
+                    if baseline_cmp.get("parity_passed") is not True:
+                        errors.append(
+                            f"acal_ablation {cid}: baseline_comparison parity_passed is not True"
+                        )
+
+                if acal_req.get("max_brier_score_ppm") is not None and isinstance(brier, int):
+                    if brier > int(acal_req["max_brier_score_ppm"]):
+                        errors.append(
+                            f"acal_ablation {cid}: brier_score_ppm {brier} > max {acal_req['max_brier_score_ppm']}"
+                        )
+                if acal_req.get("max_ece_bps") is not None and isinstance(ece, int):
+                    if ece > int(acal_req["max_ece_bps"]):
+                        errors.append(
+                            f"acal_ablation {cid}: ece_bps {ece} > max {acal_req['max_ece_bps']}"
+                        )
+                if acal_req.get("max_selective_risk_bps") is not None and isinstance(sel_risk, int):
+                    if sel_risk > int(acal_req["max_selective_risk_bps"]):
+                        errors.append(
+                            f"acal_ablation {cid}: selective_risk_bps {sel_risk} > max {acal_req['max_selective_risk_bps']}"
+                        )
+                if acal_req.get("min_error_recovery_rate_bps") is not None and isinstance(
+                    err_rec, int
+                ):
+                    if err_rec < int(acal_req["min_error_recovery_rate_bps"]):
+                        errors.append(
+                            f"acal_ablation {cid}: error_recovery_rate_bps {err_rec} < min {acal_req['min_error_recovery_rate_bps']}"
+                        )
 
         if neg_ctrl_count < min_neg_ctrl:
             errors.append(
