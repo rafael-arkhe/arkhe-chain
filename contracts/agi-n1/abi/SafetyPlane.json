@@ -779,6 +779,25 @@
     {
       "inputs": [
         {
+          "internalType": "bytes32",
+          "name": "modelId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getEffectiveMaxGas",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "maxGas",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
           "internalType": "enum IGuardianHierarchy.GuardianRole",
           "name": "role",
           "type": "uint8"
@@ -1494,6 +1513,19 @@
     },
     {
       "inputs": [],
+      "name": "requireActionScope",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "requireRegisteredClaim",
       "outputs": [
         {
@@ -1728,6 +1760,19 @@
         }
       ],
       "name": "setProhibitedPiiScope",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
+      "name": "setRequireActionScope",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -2373,6 +2418,19 @@
           "type": "bool"
         }
       ],
+      "name": "RequireActionScopeUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "bool",
+          "name": "required",
+          "type": "bool"
+        }
+      ],
       "name": "RequireRegisteredClaimUpdated",
       "type": "event"
     },
@@ -2757,7 +2815,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "359ff862cce37e205cea9e36ef8db2d16cd1fc07d0c262eee29d6d48ddb6a037",
+  "abi_sha256": "b8d88872295359a49dddc7271f559831f0bb9f5276fdf0e0bf81fba136d54320",
   "contract": "SafetyPlane",
   "evm_version": "cancun",
   "schema_version": "agi-n1-abi-v1",
