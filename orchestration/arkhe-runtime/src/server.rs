@@ -869,7 +869,19 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
         GovernedPipelineError::AcalSchemaInvalid(err) => {
+            let reason = crate::acal_monitor::classify_acal_schema_error(&err);
+            arkhe_observability::record_acal_schema_rejection(
+                crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
+                reason,
+            );
             record_acal_schema_invalid(&err);
+            tracing::warn!(
+                service = crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
+                error_code = "ACAL_SCHEMA_INVALID",
+                rejection_reason = reason.as_str(),
+                error = %err,
+                "fail-closed: envelope ACAL rejeitado no pipeline governado"
+            );
             HttpApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 locale,
@@ -1227,13 +1239,8 @@ async fn commit_proposed_work_inner(
             )
             .await
             .map_err(|err| {
+                s.acal_monitor.record_schema_rejection(&err);
                 record_acal_schema_invalid(&err);
-                tracing::warn!(
-                    service = "arkhe-runtime",
-                    error_code = "ACAL_SCHEMA_INVALID",
-                    error = %err,
-                    "fail-closed: envelope ACAL rejeitado durante avaliação cognitiva"
-                );
                 HttpApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     locale,
@@ -1245,37 +1252,19 @@ async fn commit_proposed_work_inner(
         let (acal_digest, acal_summary) = build_acal_observation_summary(&eval);
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
-        {
-            record_acal_telemetry(
-                &snapshot,
-                eval.acal_evaluation.as_ref(),
-                Some(eval.acal_monitoring.derived_noise_level),
-                Some(eval.acal_monitoring.tau_label.as_str()),
-            );
-            tracing::info!(
-                service = "arkhe-runtime",
-                acal_step_index = snapshot.step_index,
-                acal_tau_label = %eval.acal_monitoring.tau_label,
-                acal_derived_noise = eval.acal_monitoring.derived_noise_level,
-                acal_report_present = eval.acal_evaluation.is_some(),
-                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-            );
-        }
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            Some(eval.acal_monitoring.derived_noise_level),
+            Some(eval.acal_monitoring.tau_label.as_str()),
+        );
         #[cfg(not(feature = "cognition-full"))]
-        {
-            record_acal_telemetry(
-                &snapshot,
-                eval.acal_evaluation.as_ref(),
-                snapshot.last_derived_noise_level,
-                snapshot.last_tau_label.as_deref(),
-            );
-            tracing::info!(
-                service = "arkhe-runtime",
-                acal_step_index = snapshot.step_index,
-                acal_report_present = eval.acal_evaluation.is_some(),
-                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-            );
-        }
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            snapshot.last_derived_noise_level,
+            snapshot.last_tau_label.as_deref(),
+        );
         s.store
             .append_verified(EvidenceEnvelope {
                 record_hash: eval.proposal.proposal_digest,
@@ -2393,6 +2382,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
+    state.acal_monitor.sync_ablation_metrics();
     let protected_routes = http_routes::versioned_routes_raw(
         get(health),
         post(commit),

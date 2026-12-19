@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::TelemetryInput;
@@ -18,7 +19,29 @@ use arkhe_cognition_bridge::{
 #[cfg(feature = "cognition-full")]
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
+use arkhe_observability::{
+    record_acal_ablation_state, record_acal_schema_rejection, record_acal_snapshot,
+    AcalAblationModule, AcalMetricSnapshot, AcalSchemaRejectionReason, AcalTauDecisionStatus,
+};
 use serde::{Deserialize, Serialize};
+
+/// Identificador canônico de serviço usado nas séries temporais `arkhe_acal_*`.
+pub const ACAL_RUNTIME_SERVICE_NAME: &str = "arkhe-runtime";
+
+/// Classifica um erro `AcalSchemaError` em um rótulo `reason` de cardinalidade fixa.
+pub fn classify_acal_schema_error(err: &AcalSchemaError) -> AcalSchemaRejectionReason {
+    match err {
+        AcalSchemaError::InvalidSchemaVersion { .. } => {
+            AcalSchemaRejectionReason::InvalidSchemaVersion
+        }
+        AcalSchemaError::InvalidProvenanceTau { .. } => {
+            AcalSchemaRejectionReason::InvalidProvenanceTau
+        }
+        AcalSchemaError::MalformedField(_) => AcalSchemaRejectionReason::MalformedField,
+        AcalSchemaError::InvalidAttestationSignature(_)
+        | AcalSchemaError::ReplayDetected { .. } => AcalSchemaRejectionReason::Other,
+    }
+}
 
 #[cfg(feature = "cognition-full")]
 use arkhe_metacognition::{AttentionSchemaSelfModel, BroadcastToMetacognition, MetacognitiveGate};
@@ -670,6 +693,7 @@ fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
 pub struct AcalMonitorService {
     pub(crate) state: RwLock<AcalMonitorState>,
     published_snapshot: RwLock<Arc<AcalMonitorSnapshot>>,
+    started_at: Instant,
 }
 
 impl Default for AcalMonitorService {
@@ -679,6 +703,7 @@ impl Default for AcalMonitorService {
         Self {
             state: RwLock::new(initial_state),
             published_snapshot: RwLock::new(initial_snapshot),
+            started_at: Instant::now(),
         }
     }
 }
@@ -761,6 +786,76 @@ impl AcalMonitorService {
         *slot = next;
     }
 
+    /// Tempo monotônico decorrido em milissegundos desde a criação do serviço.
+    pub fn monotonic_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
+    pub fn sync_ablation_metrics(&self) {
+        let snap = self.snapshot_shared();
+        record_acal_ablation_state(
+            ACAL_RUNTIME_SERVICE_NAME,
+            AcalAblationModule::AttentionSchema,
+            snap.schema_active,
+        );
+        record_acal_ablation_state(
+            ACAL_RUNTIME_SERVICE_NAME,
+            AcalAblationModule::ProcessSelfModel,
+            snap.process_model_active,
+        );
+        record_acal_ablation_state(
+            ACAL_RUNTIME_SERVICE_NAME,
+            AcalAblationModule::Broadcast,
+            snap.broadcast_active,
+        );
+        record_acal_ablation_state(
+            ACAL_RUNTIME_SERVICE_NAME,
+            AcalAblationModule::Metacognition,
+            snap.metacognition_active,
+        );
+    }
+
+    /// Registra uma rejeição fail-closed `ACAL_SCHEMA_INVALID` na métrica canônica e em log estruturado.
+    pub fn record_schema_rejection(&self, err: &AcalSchemaError) {
+        let reason = classify_acal_schema_error(err);
+        record_acal_schema_rejection(ACAL_RUNTIME_SERVICE_NAME, reason);
+        tracing::warn!(
+            service = ACAL_RUNTIME_SERVICE_NAME,
+            error_code = "ACAL_SCHEMA_INVALID",
+            rejection_reason = reason.as_str(),
+            monotonic_ms = self.monotonic_ms(),
+            error = %err,
+            "fail-closed: envelope ACAL rejeitado durante validação ou avaliação cognitiva"
+        );
+    }
+
+    fn emit_evaluation_telemetry(
+        &self,
+        step_index: u64,
+        metric_snapshot: &AcalMetricSnapshot,
+        report_present: bool,
+    ) {
+        record_acal_snapshot(ACAL_RUNTIME_SERVICE_NAME, metric_snapshot);
+        let tau_status = metric_snapshot
+            .tau_status
+            .map_or("UNKNOWN", AcalTauDecisionStatus::as_str);
+        tracing::info!(
+            service = ACAL_RUNTIME_SERVICE_NAME,
+            acal_step_index = step_index,
+            acal_tau_status = tau_status,
+            acal_calibration_error = metric_snapshot.calibration_error,
+            acal_metacognitive_noise = metric_snapshot.metacognitive_noise,
+            acal_schema_active = metric_snapshot.schema_active,
+            acal_process_model_active = metric_snapshot.process_model_active,
+            acal_broadcast_active = metric_snapshot.broadcast_active,
+            acal_metacognition_active = metric_snapshot.metacognition_active,
+            acal_report_present = report_present,
+            monotonic_ms = self.monotonic_ms(),
+            "avaliação observacional ACAL registrada em métricas canônicas sem alterar ContainmentGate"
+        );
+    }
+
     /// Valida e ingere um envelope `acal-ipc/v2` em modo fail-closed.
     ///
     /// Qualquer violação de versão (`acal-ipc/v1`), proveniência ou limites numéricos
@@ -772,58 +867,110 @@ impl AcalMonitorService {
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
         // Validação estrutural fail-closed antes de qualquer aquisição de lock ou mutação de estado.
-        telemetry.validate_structure()?;
+        if let Err(err) = telemetry.validate_structure() {
+            self.record_schema_rejection(&err);
+            return Err(err);
+        }
 
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        let effective_telemetry = Self::resolve_verified_telemetry(&mut guard, telemetry);
-        #[cfg(feature = "cognition-full")]
-        let report = ingest_acal_into_gate(&mut guard.gate, &effective_telemetry)?;
-        #[cfg(not(feature = "cognition-full"))]
-        let report = AcalBridgeIngestReport {
-            provenance: effective_telemetry.provenance.clone(),
-            tau_status: effective_telemetry.tau_status,
-            modeling_scope: if guard.schema_active && guard.process_model_active {
-                effective_telemetry.modeling_scope.clone()
-            } else {
-                "StaticParametersOnly".into()
-            },
-            broadcast_attended: guard.broadcast_active
-                && effective_telemetry.broadcast_event.broadcast_active,
-            effective_noise: effective_telemetry.broadcast_event.effective_noise,
-            calibrated_confidence_bps: if guard.metacognition_active {
-                effective_telemetry
-                    .broadcast_event
-                    .calibrated_confidence_bps
-            } else {
-                None
-            },
-            exceeds_noise_threshold: false,
-            actual_focus_share_bps: effective_telemetry.observation.actual_focus_share_bps,
-            reported_focus_share_bps: effective_telemetry.self_report.reported_focus_share_bps,
-            reported_competition_bps: effective_telemetry.self_report.reported_competition_bps,
-            reported_transition: effective_telemetry.self_report.reported_transition.clone(),
-            process_confidence_bps: if guard.schema_active && guard.process_model_active {
-                effective_telemetry.self_report.process_confidence_bps
-            } else {
-                None
-            },
-            schema_active: guard.schema_active && effective_telemetry.self_report.schema_active,
-            process_model_active: guard.process_model_active
-                && effective_telemetry.self_report.process_model_active,
-            focus_dwell_steps: effective_telemetry.focus_dwell_steps,
-            focus_transitions_tracked: effective_telemetry.focus_transitions_tracked,
+        let (report, step_index, metric_snapshot) = {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let effective_telemetry = Self::resolve_verified_telemetry(&mut guard, telemetry);
+            #[cfg(feature = "cognition-full")]
+            let report = match ingest_acal_into_gate(&mut guard.gate, &effective_telemetry) {
+                Ok(report) => report,
+                Err(err) => {
+                    drop(guard);
+                    self.record_schema_rejection(&err);
+                    return Err(err);
+                }
+            };
+            #[cfg(not(feature = "cognition-full"))]
+            let report = AcalBridgeIngestReport {
+                provenance: effective_telemetry.provenance.clone(),
+                tau_status: effective_telemetry.tau_status,
+                modeling_scope: if guard.schema_active && guard.process_model_active {
+                    effective_telemetry.modeling_scope.clone()
+                } else {
+                    "StaticParametersOnly".into()
+                },
+                broadcast_attended: guard.broadcast_active
+                    && effective_telemetry.broadcast_event.broadcast_active,
+                effective_noise: effective_telemetry.broadcast_event.effective_noise,
+                calibrated_confidence_bps: if guard.metacognition_active {
+                    effective_telemetry
+                        .broadcast_event
+                        .calibrated_confidence_bps
+                } else {
+                    None
+                },
+                exceeds_noise_threshold: false,
+                actual_focus_share_bps: effective_telemetry.observation.actual_focus_share_bps,
+                reported_focus_share_bps: effective_telemetry.self_report.reported_focus_share_bps,
+                reported_competition_bps: effective_telemetry.self_report.reported_competition_bps,
+                reported_transition: effective_telemetry.self_report.reported_transition.clone(),
+                process_confidence_bps: if guard.schema_active && guard.process_model_active {
+                    effective_telemetry.self_report.process_confidence_bps
+                } else {
+                    None
+                },
+                schema_active: guard.schema_active && effective_telemetry.self_report.schema_active,
+                process_model_active: guard.process_model_active
+                    && effective_telemetry.self_report.process_model_active,
+                focus_dwell_steps: effective_telemetry.focus_dwell_steps,
+                focus_transitions_tracked: effective_telemetry.focus_transitions_tracked,
+            };
+
+            let focus_digest = Digest32::blake3(
+                b"AKG:ACAL:IPC:SIGNAL:v1\0",
+                effective_telemetry.observation.attended_focus_id.as_bytes(),
+            );
+            guard.step_index = guard.step_index.saturating_add(1);
+            let step_index = guard.step_index;
+            guard.previous_focus = Some(focus_digest);
+            guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+            guard.last_tau_label = Some(report.tau_status.as_str().to_string());
+            guard.last_report = Some(report.clone());
+            self.publish_snapshot(&guard);
+
+            #[cfg(feature = "cognition-full")]
+            let (schema_active, process_model_active, broadcast_active, metacognition_active) = {
+                let ast = guard.gate.attention_schema_status();
+                let gwt = guard.gate.attended_status();
+                (
+                    ast.attention_schema_active,
+                    ast.process_self_model_active,
+                    gwt.broadcast_active,
+                    gwt.metacognition_active,
+                )
+            };
+            #[cfg(not(feature = "cognition-full"))]
+            let (schema_active, process_model_active, broadcast_active, metacognition_active) = (
+                guard.schema_active,
+                guard.process_model_active,
+                guard.broadcast_active,
+                guard.metacognition_active,
+            );
+
+            let calibration_error = f64::from(
+                report
+                    .actual_focus_share_bps
+                    .abs_diff(report.reported_focus_share_bps),
+            ) / 10_000.0;
+            let metric_snapshot = AcalMetricSnapshot {
+                calibration_error,
+                metacognitive_noise: report.effective_noise,
+                schema_active,
+                process_model_active,
+                broadcast_active,
+                metacognition_active,
+                tau_status: Some(AcalTauDecisionStatus::from_label(
+                    report.tau_status.as_str(),
+                )),
+            };
+            (report, step_index, metric_snapshot)
         };
 
-        let focus_digest = Digest32::blake3(
-            b"AKG:ACAL:IPC:SIGNAL:v1\0",
-            effective_telemetry.observation.attended_focus_id.as_bytes(),
-        );
-        guard.step_index = guard.step_index.saturating_add(1);
-        guard.previous_focus = Some(focus_digest);
-        guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
-        guard.last_tau_label = Some(report.tau_status.as_str().to_string());
-        guard.last_report = Some(report.clone());
-        self.publish_snapshot(&guard);
+        self.emit_evaluation_telemetry(step_index, &metric_snapshot, true);
         Ok(report)
     }
 
@@ -842,41 +989,75 @@ impl AcalMonitorService {
             acal.validate_structure()?;
         }
 
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        let acal_report = match proposal.acal_telemetry.as_ref() {
-            Some(acal) => {
-                let effective = Self::resolve_verified_telemetry(&mut guard, acal);
-                Some(ingest_acal_into_gate(&mut guard.gate, &effective)?)
+        let (acal_report, monitoring, step_index, metric_snapshot) = {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let acal_report = match proposal.acal_telemetry.as_ref() {
+                Some(acal) => {
+                    let effective = Self::resolve_verified_telemetry(&mut guard, acal);
+                    Some(ingest_acal_into_gate(&mut guard.gate, &effective)?)
+                }
+                None => None,
+            };
+
+            let step_index = guard.step_index;
+            let previous_focus = guard.previous_focus;
+            let monitoring = observe_proposal_with_acal(
+                &mut guard.gate,
+                intent,
+                proposal,
+                telemetry,
+                step_index,
+                previous_focus,
+            );
+
+            let next_focus = monitoring
+                .attention_snapshot
+                .schema_focus_id
+                .map(|d| Digest32(d.0))
+                .unwrap_or_else(|| Digest32(proposal.proposal_digest.0));
+            guard.step_index = guard.step_index.saturating_add(1);
+            let next_step_index = guard.step_index;
+            guard.previous_focus = Some(next_focus);
+            guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+            guard.last_derived_noise_level = Some(monitoring.derived_noise_level);
+            guard.last_tau_label = Some(monitoring.tau_label.clone());
+            if let Some(ref report) = acal_report {
+                guard.last_report = Some(report.clone());
             }
-            None => None,
+            self.publish_snapshot(&guard);
+
+            let ast = guard.gate.attention_schema_status();
+            let gwt = guard.gate.attended_status();
+            let calibration_error = if let Some(ref report) = acal_report {
+                f64::from(
+                    report
+                        .actual_focus_share_bps
+                        .abs_diff(report.reported_focus_share_bps),
+                ) / 10_000.0
+            } else if proposal.prediction_error.is_finite() {
+                proposal.prediction_error.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let metacognitive_noise = acal_report
+                .as_ref()
+                .map_or(monitoring.derived_noise_level, |r| r.effective_noise);
+            let tau_label = acal_report
+                .as_ref()
+                .map_or(monitoring.tau_label.as_str(), |r| r.tau_status.as_str());
+            let metric_snapshot = AcalMetricSnapshot {
+                calibration_error,
+                metacognitive_noise,
+                schema_active: ast.attention_schema_active,
+                process_model_active: ast.process_self_model_active,
+                broadcast_active: gwt.broadcast_active,
+                metacognition_active: gwt.metacognition_active,
+                tau_status: Some(AcalTauDecisionStatus::from_label(tau_label)),
+            };
+            (acal_report, monitoring, next_step_index, metric_snapshot)
         };
 
-        let step_index = guard.step_index;
-        let previous_focus = guard.previous_focus;
-        let monitoring = observe_proposal_with_acal(
-            &mut guard.gate,
-            intent,
-            proposal,
-            telemetry,
-            step_index,
-            previous_focus,
-        );
-
-        let next_focus = monitoring
-            .attention_snapshot
-            .schema_focus_id
-            .map(|d| Digest32(d.0))
-            .unwrap_or_else(|| Digest32(proposal.proposal_digest.0));
-        guard.step_index = guard.step_index.saturating_add(1);
-        guard.previous_focus = Some(next_focus);
-        guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
-        guard.last_derived_noise_level = Some(monitoring.derived_noise_level);
-        guard.last_tau_label = Some(monitoring.tau_label.clone());
-        if let Some(ref report) = acal_report {
-            guard.last_report = Some(report.clone());
-        }
-        self.publish_snapshot(&guard);
-
+        self.emit_evaluation_telemetry(step_index, &metric_snapshot, acal_report.is_some());
         Ok((acal_report, monitoring))
     }
 
@@ -889,11 +1070,29 @@ impl AcalMonitorService {
         if let Some(acal) = proposal.acal_telemetry.as_ref() {
             return self.ingest_acal_telemetry(acal).map(Some);
         }
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        guard.step_index = guard.step_index.saturating_add(1);
-        guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
-        guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
-        self.publish_snapshot(&guard);
+        let (step_index, metric_snapshot) = {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            guard.step_index = guard.step_index.saturating_add(1);
+            guard.previous_focus = Some(Digest32(proposal.proposal_digest.0));
+            guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+            self.publish_snapshot(&guard);
+            let calibration_error = if proposal.prediction_error.is_finite() {
+                proposal.prediction_error.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let metric_snapshot = AcalMetricSnapshot {
+                calibration_error,
+                metacognitive_noise: 0.0,
+                schema_active: guard.schema_active,
+                process_model_active: guard.process_model_active,
+                broadcast_active: guard.broadcast_active,
+                metacognition_active: guard.metacognition_active,
+                tau_status: Some(AcalTauDecisionStatus::Derivado),
+            };
+            (guard.step_index, metric_snapshot)
+        };
+        self.emit_evaluation_telemetry(step_index, &metric_snapshot, false);
         Ok(None)
     }
 
@@ -940,6 +1139,7 @@ impl AcalMonitorService {
             self.publish_snapshot(&guard);
             applied
         };
+        self.emit_ablation_lesion(AcalAblationModule::Metacognition, applied);
         record_acal_lesion(MODULE_METACOGNITION_ACTIVE, applied);
         applied
     }
@@ -959,6 +1159,7 @@ impl AcalMonitorService {
             self.publish_snapshot(&guard);
             applied
         };
+        self.emit_ablation_lesion(AcalAblationModule::Broadcast, applied);
         record_acal_lesion(MODULE_BROADCAST_ACTIVE, applied);
         applied
     }
@@ -978,6 +1179,7 @@ impl AcalMonitorService {
             self.publish_snapshot(&guard);
             applied
         };
+        self.emit_ablation_lesion(AcalAblationModule::AttentionSchema, applied);
         record_acal_lesion(MODULE_SCHEMA_ACTIVE, applied);
         applied
     }
@@ -997,8 +1199,21 @@ impl AcalMonitorService {
             self.publish_snapshot(&guard);
             applied
         };
+        self.emit_ablation_lesion(AcalAblationModule::ProcessSelfModel, applied);
         record_acal_lesion(MODULE_PROCESS_MODEL_ACTIVE, applied);
         applied
+    }
+
+    fn emit_ablation_lesion(&self, module: AcalAblationModule, changed: bool) {
+        record_acal_ablation_state(ACAL_RUNTIME_SERVICE_NAME, module, false);
+        tracing::warn!(
+            service = ACAL_RUNTIME_SERVICE_NAME,
+            acal_module = module.as_str(),
+            active = false,
+            changed,
+            monotonic_ms = self.monotonic_ms(),
+            "módulo cognitivo ACAL lesionado/desativado no monitor observacional"
+        );
     }
 }
 
