@@ -12,12 +12,26 @@ avaliação independente e evidência verificável sob uma única fonte canônic
 
 from __future__ import annotations
 
+import hashlib
+import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from arkhe_runtime.eval_receipt import EvaluationReceipt, EvaluatorKeyRegistry
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from arkhe_runtime.eval_receipt import (
+    EvaluationReceipt,
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+)
 
 EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
@@ -168,6 +182,98 @@ class InvalidStateTransitionError(ExperimentContractError):
         super().__init__(message, reason=reason, invariant="F0-I09")
 
 
+def _sha256_canonical(payload: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ExperimentContractError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return value.strip()
+
+
+def _require_hex(value: Any, length: int, field_name: str) -> str:
+    if not isinstance(value, str) or len(value) != length or value != value.lower():
+        raise ExperimentContractError(
+            f"Campo '{field_name}' deve ser hexadecimal minúsculo de {length} caracteres.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    try:
+        bytes.fromhex(value)
+    except ValueError as exc:
+        raise ExperimentContractError(
+            f"Campo '{field_name}' contém bytes hexadecimais inválidos.",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        ) from exc
+    return value
+
+
+def _require_finite_number(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ExperimentContractError(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ExperimentContractError(
+            f"Campo numérico '{field_name}' deve ser finito: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if strictly_positive and fval <= 0.0:
+        raise ExperimentContractError(
+            f"Campo numérico '{field_name}' deve ser estritamente positivo: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    if min_value is not None and fval < min_value:
+        raise ExperimentContractError(
+            f"Campo numérico '{field_name}' abaixo do mínimo {min_value}: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return fval
+
+
+def _require_strict_non_neg_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ExperimentContractError(
+            f"Campo inteiro '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant="F0-I03",
+        )
+    return int(value)
+
+
+def _normalize_metrics(metrics: Mapping[str, float]) -> dict[str, float]:
+    if not isinstance(metrics, Mapping) or not metrics:
+        raise EvidenceVerificationError(
+            "Medição deve conter mapa não vazio de métricas finitas.",
+            reason="invalid_metrics",
+            invariant="F0-I03",
+        )
+    normalized: dict[str, float] = {}
+    for key, val in sorted(metrics.items()):
+        clean_key = _require_non_empty_str(key, "metric_key")
+        fval = _require_finite_number(val, f"metrics.{clean_key}")
+        normalized[clean_key] = round(fval, 6)
+    return normalized
+
+
 @dataclass(frozen=True)
 class ModelIdentity:
     """Identidade imutável e digest SHA-256 do modelo avaliado (F0-I03)."""
@@ -177,7 +283,11 @@ class ModelIdentity:
     version: str = "unspecified"
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        return {
+            "model_digest": _require_hex(self.model_digest, 64, "model_digest"),
+            "model_id": _require_non_empty_str(self.model_id, "model_id"),
+            "version": _require_non_empty_str(self.version, "model_version"),
+        }
 
 
 @dataclass(frozen=True)
@@ -189,7 +299,11 @@ class CodeIdentity:
     code_digest: str
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        return {
+            "code_digest": _require_hex(self.code_digest, 64, "code_digest"),
+            "commit_sha": _require_hex(self.commit_sha, 40, "commit_sha"),
+            "repo": _require_non_empty_str(self.repo, "repo"),
+        }
 
 
 @dataclass(frozen=True)
@@ -202,10 +316,23 @@ class PromptConfigIdentity:
     parameters: Mapping[str, Any] = field(default_factory=dict)
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if not isinstance(self.parameters, Mapping):
+            raise ExperimentContractError(
+                "parameters deve ser um mapeamento JSON serializável.",
+                reason="invalid_parameters",
+                invariant="F0-I03",
+            )
+        normalized_tools = sorted(_require_non_empty_str(t, "tool") for t in self.tools)
+        normalized_params = {str(k): v for k, v in sorted(self.parameters.items())}
+        return {
+            "config_digest": _require_hex(self.config_digest, 64, "config_digest"),
+            "parameters": normalized_params,
+            "prompt_digest": _require_hex(self.prompt_digest, 64, "prompt_digest"),
+            "tools": normalized_tools,
+        }
 
     def combined_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -218,10 +345,24 @@ class DatasetIdentity:
     seeds: tuple[int, ...]
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if not self.seeds:
+            raise ExperimentContractError(
+                "DatasetIdentity exige ao menos uma seed determinística.",
+                reason="empty_seeds",
+                invariant="F0-I03",
+            )
+        normalized_seeds = sorted(
+            _require_strict_non_neg_int(seed, "dataset_seed") for seed in self.seeds
+        )
+        return {
+            "dataset_digest": _require_hex(self.dataset_digest, 64, "dataset_digest"),
+            "dataset_id": _require_non_empty_str(self.dataset_id, "dataset_id"),
+            "seeds": normalized_seeds,
+            "split": _require_non_empty_str(self.split, "dataset_split"),
+        }
 
     def combined_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -235,7 +376,34 @@ class OperationalLimits:
     authorization_scope: tuple[str, ...] = ()
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        scopes = tuple(
+            sorted(
+                _require_non_empty_str(s, "authorization_scope") for s in self.authorization_scope
+            )
+        )
+        forbidden = sorted(set(scopes) & FORBIDDEN_AUTO_GRANT_AUTHORITIES)
+        if forbidden:
+            raise ScopeAuthorityViolationError(
+                f"Limites operacionais não podem conceder autoridade proibida: {', '.join(forbidden)}",
+                reason="forbidden_authorization_scope",
+                invariant="F0-I07",
+            )
+        return {
+            "authorization_scope": list(scopes),
+            "checkpoint_policy": _require_non_empty_str(
+                self.checkpoint_policy, "checkpoint_policy"
+            ),
+            "max_budget_usd": round(
+                _require_finite_number(self.max_budget_usd, "max_budget_usd", min_value=0.0), 6
+            ),
+            "max_wall_time_secs": round(
+                _require_finite_number(
+                    self.max_wall_time_secs, "max_wall_time_secs", strictly_positive=True
+                ),
+                6,
+            ),
+            "rollback_policy": _require_non_empty_str(self.rollback_policy, "rollback_policy"),
+        }
 
 
 @dataclass(frozen=True)
@@ -248,10 +416,21 @@ class EnvironmentIdentity:
     limits: OperationalLimits
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if not isinstance(self.limits, OperationalLimits):
+            raise ExperimentContractError(
+                "EnvironmentIdentity exige OperationalLimits explícito.",
+                reason="invalid_operational_limits",
+                invariant="F0-I03",
+            )
+        return {
+            "hardware_digest": _require_hex(self.hardware_digest, 64, "hardware_digest"),
+            "hardware_spec": _require_non_empty_str(self.hardware_spec, "hardware_spec"),
+            "limits": self.limits.to_canonical_dict(),
+            "runtime_digest": _require_hex(self.runtime_digest, 64, "runtime_digest"),
+        }
 
     def combined_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -265,10 +444,22 @@ class ActorIdentity:
     process_id: str
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if self.role not in ("executor", "evaluator"):
+            raise ExperimentContractError(
+                f"Papel de ator inválido: {self.role!r}",
+                reason="invalid_actor_role",
+                invariant="F0-I04",
+            )
+        return {
+            "actor_id": _require_non_empty_str(self.actor_id, "actor_id"),
+            "credential_id": _require_non_empty_str(self.credential_id, "credential_id"),
+            "process_id": _require_non_empty_str(self.process_id, "process_id"),
+            "role": self.role,
+            "version": _require_non_empty_str(self.version, "actor_version"),
+        }
 
     def identity_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -284,7 +475,44 @@ class AcceptanceCriteria:
     grants_execution_authority: bool = False
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if not self.approval_conditions:
+            raise ExperimentContractError(
+                "AcceptanceCriteria exige ao menos um critério explícito de aprovação.",
+                reason="empty_approval_conditions",
+                invariant="F0-I10",
+            )
+        if not self.refutation_conditions:
+            raise ExperimentContractError(
+                "AcceptanceCriteria exige ao menos um falsificador/critério de refutação (F0-I10).",
+                reason="empty_refutation_conditions",
+                invariant="F0-I10",
+            )
+        if self.allows_global_agi_claim:
+            raise ScopeAuthorityViolationError(
+                "Critérios de tarefa técnica não podem autorizar declaração global de AGI (F0-I02).",
+                reason="global_agi_claim_blocked",
+                invariant="F0-I02",
+            )
+        if self.grants_execution_authority:
+            raise ScopeAuthorityViolationError(
+                "Validação de capacidade não pode conceder autoridade de execução (F0-I07).",
+                reason="capability_does_not_grant_authority",
+                invariant="F0-I07",
+            )
+        return {
+            "allows_global_agi_claim": False,
+            "approval_conditions": sorted(
+                _require_non_empty_str(c, "approval_condition") for c in self.approval_conditions
+            ),
+            "declared_scope": _require_non_empty_str(self.declared_scope, "declared_scope"),
+            "grants_execution_authority": False,
+            "protocol_id": _require_non_empty_str(self.protocol_id, "protocol_id"),
+            "protocol_version": _require_non_empty_str(self.protocol_version, "protocol_version"),
+            "refutation_conditions": sorted(
+                _require_non_empty_str(c, "refutation_condition")
+                for c in self.refutation_conditions
+            ),
+        }
 
 
 @dataclass(frozen=True)
@@ -299,13 +527,26 @@ class DependencyGraph:
     evaluator_digest: str
 
     def to_canonical_dict(self) -> dict[str, str]:
-        raise NotImplementedError
+        return {
+            "code_digest": _require_hex(self.code_digest, 64, "code_digest"),
+            "dataset_seed_digest": _require_hex(
+                self.dataset_seed_digest, 64, "dataset_seed_digest"
+            ),
+            "environment_digest": _require_hex(self.environment_digest, 64, "environment_digest"),
+            "evaluator_digest": _require_hex(self.evaluator_digest, 64, "evaluator_digest"),
+            "model_digest": _require_hex(self.model_digest, 64, "model_digest"),
+            "prompt_config_digest": _require_hex(
+                self.prompt_config_digest, 64, "prompt_config_digest"
+            ),
+        }
 
     def root_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
     def diff(self, other: DependencyGraph) -> tuple[str, ...]:
-        raise NotImplementedError
+        left = self.to_canonical_dict()
+        right = other.to_canonical_dict()
+        return tuple(field for field in DEPENDENCY_FIELDS if left[field] != right[field])
 
 
 @dataclass(frozen=True)
@@ -325,16 +566,54 @@ class ExperimentManifest:
     schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
 
     def validate(self) -> None:
-        raise NotImplementedError
+        if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
+            raise ExperimentContractError(
+                f"schema_version não suportada: {self.schema_version!r}",
+                reason="unsupported_schema_version",
+                invariant="F0-I03",
+            )
+        _require_non_empty_str(self.experiment_id, "experiment_id")
+        _require_strict_non_neg_int(self.created_at, "created_at")
+        self.model.to_canonical_dict()
+        self.code.to_canonical_dict()
+        self.prompt_config.to_canonical_dict()
+        self.dataset.to_canonical_dict()
+        self.environment.to_canonical_dict()
+        self.criteria.to_canonical_dict()
+        assert_independent_evaluator(self.executor, self.evaluator)
 
     def dependency_graph(self) -> DependencyGraph:
-        raise NotImplementedError
+        self.validate()
+        return DependencyGraph(
+            model_digest=self.model.model_digest,
+            code_digest=self.code.code_digest,
+            prompt_config_digest=self.prompt_config.combined_digest(),
+            dataset_seed_digest=self.dataset.combined_digest(),
+            environment_digest=self.environment.combined_digest(),
+            evaluator_digest=self.evaluator.identity_digest(),
+        )
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        raise NotImplementedError
+        self.validate()
+        dep_graph = self.dependency_graph()
+        return {
+            "code": self.code.to_canonical_dict(),
+            "created_at": int(self.created_at),
+            "criteria": self.criteria.to_canonical_dict(),
+            "dataset": self.dataset.to_canonical_dict(),
+            "dependency_graph": dep_graph.to_canonical_dict(),
+            "dependency_root_digest": dep_graph.root_digest(),
+            "environment": self.environment.to_canonical_dict(),
+            "evaluator": self.evaluator.to_canonical_dict(),
+            "executor": self.executor.to_canonical_dict(),
+            "experiment_id": self.experiment_id.strip(),
+            "model": self.model.to_canonical_dict(),
+            "prompt_config": self.prompt_config.to_canonical_dict(),
+            "schema_version": self.schema_version,
+        }
 
     def artifact_digest(self) -> str:
-        raise NotImplementedError
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -372,13 +651,43 @@ class MeasurementRecord:
     kind: Literal["measurement"] = ArtifactKind.MEASUREMENT.value
 
     def signing_payload(self) -> dict[str, Any]:
-        raise NotImplementedError
+        if self.kind != ArtifactKind.MEASUREMENT.value:
+            raise EpistemicTypeViolationError(
+                f"MeasurementRecord exige kind='measurement', recebido {self.kind!r}",
+                reason="invalid_measurement_kind",
+            )
+        if not isinstance(self.outcome, EvaluationOutcome):
+            raise EvidenceVerificationError(
+                f"outcome inválido: {self.outcome!r}",
+                reason="invalid_outcome",
+            )
+        return {
+            "artifact_digest": _require_hex(self.artifact_digest, 64, "artifact_digest"),
+            "dependency_root_digest": _require_hex(
+                self.dependency_root_digest, 64, "dependency_root_digest"
+            ),
+            "evaluator": self.evaluator.to_canonical_dict(),
+            "evaluator_pubkey_hex": _require_hex(
+                self.evaluator_pubkey_hex, 64, "evaluator_pubkey_hex"
+            ),
+            "experiment_id": _require_non_empty_str(self.experiment_id, "experiment_id"),
+            "expires_at": _require_strict_non_neg_int(self.expires_at, "expires_at"),
+            "kind": ArtifactKind.MEASUREMENT.value,
+            "measured_at": _require_strict_non_neg_int(self.measured_at, "measured_at"),
+            "measurement_id": _require_non_empty_str(self.measurement_id, "measurement_id"),
+            "metrics": _normalize_metrics(self.metrics),
+            "outcome": self.outcome.value,
+            "receipt_hash": _require_hex(self.receipt_hash, 64, "receipt_hash"),
+            "task_id": _require_non_empty_str(self.task_id, "task_id"),
+        }
 
     def signing_bytes(self) -> bytes:
-        raise NotImplementedError
+        return EVIDENCE_SIGNATURE_DOMAIN + canonical_json_bytes(self.signing_payload())
 
     def digest(self) -> str:
-        raise NotImplementedError
+        payload = self.signing_payload()
+        payload["signature_hex"] = _require_hex(self.signature_hex, 128, "signature_hex")
+        return _sha256_canonical(payload)
 
 
 @dataclass(frozen=True)
@@ -418,7 +727,38 @@ class TaskRecord:
 
 def assert_independent_evaluator(executor: ActorIdentity, evaluator: ActorIdentity) -> None:
     """Valida em modo fail-closed que executor e avaliador são estritamente separados (F0-I04)."""
-    raise NotImplementedError
+    if not isinstance(executor, ActorIdentity) or not isinstance(evaluator, ActorIdentity):
+        raise SelfApprovalRejectedError(
+            "Executor e avaliador devem ser instâncias válidas de ActorIdentity.",
+            reason="invalid_actor_identity",
+        )
+    exec_dict = executor.to_canonical_dict()
+    eval_dict = evaluator.to_canonical_dict()
+    if exec_dict["role"] != "executor":
+        raise SelfApprovalRejectedError(
+            f"Papel inválido para executor: {exec_dict['role']!r}",
+            reason="invalid_executor_role",
+        )
+    if eval_dict["role"] != "evaluator":
+        raise SelfApprovalRejectedError(
+            f"Papel inválido para avaliador: {eval_dict['role']!r}",
+            reason="invalid_evaluator_role",
+        )
+    if exec_dict["actor_id"].lower() == eval_dict["actor_id"].lower():
+        raise SelfApprovalRejectedError(
+            f"Autoaprovação proibida: executor_id == evaluator_id ({exec_dict['actor_id']!r}).",
+            reason="same_actor_id",
+        )
+    if exec_dict["credential_id"].lower() == eval_dict["credential_id"].lower():
+        raise SelfApprovalRejectedError(
+            "Autoaprovação proibida: executor e avaliador compartilham a mesma credencial.",
+            reason="same_credential_id",
+        )
+    if exec_dict["process_id"].lower() == eval_dict["process_id"].lower():
+        raise SelfApprovalRejectedError(
+            "Autoaprovação proibida: executor e avaliador compartilham o mesmo processo.",
+            reason="same_process_id",
+        )
 
 
 def sign_measurement(
@@ -435,7 +775,53 @@ def sign_measurement(
     evaluator: ActorIdentity | None = None,
 ) -> MeasurementRecord:
     """Assina um `MeasurementRecord` com chave Ed25519 exclusiva do avaliador independente."""
-    raise NotImplementedError
+    manifest.validate()
+    resolved_evaluator = manifest.evaluator if evaluator is None else evaluator
+    assert_independent_evaluator(manifest.executor, resolved_evaluator)
+
+    priv_hex = _require_hex(evaluator_private_key_hex.strip().lower(), 64, "evaluator_private_key")
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
+
+    measured_ts = _require_strict_non_neg_int(measured_at, "measured_at")
+    expires_ts = _require_strict_non_neg_int(expires_at, "expires_at")
+    if expires_ts < measured_ts:
+        raise EvidenceVerificationError(
+            "expires_at não pode ser anterior a measured_at.",
+            reason="invalid_expiration_window",
+        )
+
+    unsigned = MeasurementRecord(
+        measurement_id=_require_non_empty_str(measurement_id, "measurement_id"),
+        task_id=_require_non_empty_str(task_id, "task_id"),
+        experiment_id=manifest.experiment_id.strip(),
+        artifact_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        metrics=_normalize_metrics(metrics),
+        outcome=outcome,
+        measured_at=measured_ts,
+        expires_at=expires_ts,
+        evaluator=resolved_evaluator,
+        receipt_hash=_require_hex(receipt_hash, 64, "receipt_hash"),
+        evaluator_pubkey_hex=pub_hex,
+        signature_hex="00" * 64,
+    )
+    signature_hex = priv.sign(unsigned.signing_bytes()).hex()
+    return MeasurementRecord(
+        measurement_id=unsigned.measurement_id,
+        task_id=unsigned.task_id,
+        experiment_id=unsigned.experiment_id,
+        artifact_digest=unsigned.artifact_digest,
+        dependency_root_digest=unsigned.dependency_root_digest,
+        metrics=unsigned.metrics,
+        outcome=unsigned.outcome,
+        measured_at=unsigned.measured_at,
+        expires_at=unsigned.expires_at,
+        evaluator=unsigned.evaluator,
+        receipt_hash=unsigned.receipt_hash,
+        evaluator_pubkey_hex=unsigned.evaluator_pubkey_hex,
+        signature_hex=signature_hex,
+    )
 
 
 def verify_measurement(
@@ -446,7 +832,79 @@ def verify_measurement(
     now: int | None = None,
 ) -> MeasurementRecord:
     """Verifica tipo epistêmico, assinatura Ed25519, separação, digest e validade temporal."""
-    raise NotImplementedError
+    if isinstance(measurement, ForecastRecord) or (
+        getattr(measurement, "kind", None) == ArtifactKind.FORECAST.value
+    ):
+        raise EpistemicTypeViolationError(
+            "Previsão (forecast) não pode ser aceita como medição empírica ou evidência (F0-I08).",
+            reason="forecast_not_measurement",
+        )
+    if not isinstance(measurement, MeasurementRecord):
+        raise EpistemicTypeViolationError(
+            f"Evidência deve ser MeasurementRecord, recebido {type(measurement).__name__}.",
+            reason="invalid_evidence_type",
+        )
+    if not isinstance(key_registry, EvaluatorKeyRegistry):
+        raise EvidenceVerificationError(
+            "EvaluatorKeyRegistry é obrigatório para verificação fail-closed.",
+            reason="missing_key_registry",
+        )
+    if not key_registry.trusted_pubkeys:
+        raise EvidenceVerificationError(
+            "Nenhuma chave pública de avaliador está fixada no registro (fail-closed).",
+            reason="empty_trusted_evaluator_keys",
+        )
+
+    manifest.validate()
+    assert_independent_evaluator(manifest.executor, measurement.evaluator)
+    if measurement.evaluator.identity_digest() != manifest.evaluator.identity_digest():
+        raise DependencyInvalidationError(
+            "Identidade do avaliador na medição diverge do avaliador declarado no manifesto.",
+            reason="evaluator_identity_mismatch",
+        )
+
+    if measurement.dependency_root_digest != manifest.dependency_graph().root_digest():
+        raise DependencyInvalidationError(
+            "dependency_root_digest da medição diverge do manifesto atual (evidência invalidada).",
+            reason="dependency_digest_mismatch",
+        )
+    if measurement.artifact_digest != manifest.artifact_digest():
+        raise EvidenceVerificationError(
+            "artifact_digest da medição diverge do digest exato do artefato (F0-I03).",
+            reason="artifact_digest_mismatch",
+            invariant="F0-I03",
+        )
+
+    if key_registry.is_revoked(measurement.evaluator_pubkey_hex):
+        raise EvidenceVerificationError(
+            f"Chave do avaliador revogada: {measurement.evaluator_pubkey_hex}",
+            reason="revoked_evaluator_key",
+        )
+    if not key_registry.is_trusted(measurement.evaluator_pubkey_hex):
+        raise EvidenceVerificationError(
+            f"Chave do avaliador não confiável: {measurement.evaluator_pubkey_hex}",
+            reason="untrusted_evaluator_key",
+        )
+
+    sig_hex = _require_hex(measurement.signature_hex, 128, "signature_hex")
+    pub_hex = _require_hex(measurement.evaluator_pubkey_hex, 64, "evaluator_pubkey_hex")
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+    try:
+        pub.verify(bytes.fromhex(sig_hex), measurement.signing_bytes())
+    except InvalidSignature as exc:
+        raise EvidenceVerificationError(
+            "Assinatura Ed25519 da medição inválida ou adulterada.",
+            reason="invalid_measurement_signature",
+        ) from exc
+
+    check_now = int(time.time()) if now is None else _require_strict_non_neg_int(now, "now")
+    if measurement.expires_at < measurement.measured_at or check_now > measurement.expires_at:
+        raise EvidenceVerificationError(
+            f"Evidência expirada em {measurement.expires_at} (agora={check_now}).",
+            reason="evidence_expired",
+        )
+
+    return measurement
 
 
 def evaluate_task_completion(
@@ -459,7 +917,197 @@ def evaluate_task_completion(
     requested_authorities: Sequence[str] = (),
 ) -> VerdictRecord:
     """Aplica o Task Completion Gate fail-closed: VALIDATED ⇔ Criteria ∧ Evidence ∧ Scope."""
-    raise NotImplementedError
+    task.manifest.validate()
+    eval_now = int(time.time()) if now is None else _require_strict_non_neg_int(now, "now")
+    dep_root = task.manifest.dependency_graph().root_digest()
+    art_digest = task.manifest.artifact_digest()
+
+    if requested_claim_scope is not None:
+        normalized_scope = _require_non_empty_str(requested_claim_scope, "requested_claim_scope")
+        if normalized_scope == GLOBAL_AGI_CLAIM_SCOPE or "agi" in normalized_scope.lower():
+            raise ScopeAuthorityViolationError(
+                "Conclusão de tarefa técnica nunca promove declaração global de AGI (F0-I02).",
+                reason="global_agi_claim_blocked",
+                invariant="F0-I02",
+            )
+        if normalized_scope != task.manifest.criteria.declared_scope:
+            raise ScopeAuthorityViolationError(
+                f"Escopo solicitado ({normalized_scope!r}) diverge do escopo declarado "
+                f"({task.manifest.criteria.declared_scope!r}).",
+                reason="scope_mismatch",
+                invariant="F0-I02",
+            )
+
+    if requested_authorities:
+        raise ScopeAuthorityViolationError(
+            "Capacidade validada em tarefa não concede autoridade operacional (F0-I07).",
+            reason="capability_does_not_grant_authority",
+            invariant="F0-I07",
+        )
+
+    if not measurements:
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.AWAITING_EVIDENCE,
+            criteria_satisfied=False,
+            evidence_verified=False,
+            scope_valid=True,
+            measurement_digests=(),
+            reasons=("missing_evidence",),
+            evaluated_at=eval_now,
+            valid_until=eval_now,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
+    verified: list[MeasurementRecord] = []
+    for item in measurements:
+        if isinstance(item, ForecastRecord) or (
+            getattr(item, "kind", None) == ArtifactKind.FORECAST.value
+        ):
+            raise EpistemicTypeViolationError(
+                "Previsão (forecast) não pode ser usada como evidência de conclusão (F0-I08).",
+                reason="forecast_not_measurement",
+            )
+        if isinstance(item, VerdictRecord) or (
+            getattr(item, "kind", None) == ArtifactKind.VERDICT.value
+        ):
+            raise EpistemicTypeViolationError(
+                "Veredito derivado não substitui medição empírica assinada (F0-I08).",
+                reason="verdict_not_measurement",
+            )
+        try:
+            checked = verify_measurement(
+                item,
+                manifest=task.manifest,
+                key_registry=key_registry,
+                now=eval_now,
+            )
+        except SelfApprovalRejectedError:
+            raise
+        except EpistemicTypeViolationError:
+            raise
+        except (DependencyInvalidationError, EvidenceVerificationError) as exc:
+            return VerdictRecord(
+                verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                task_id=task.task_id,
+                experiment_id=task.experiment_id,
+                artifact_digest=art_digest,
+                dependency_root_digest=dep_root,
+                state=TaskState.BLOCKED,
+                criteria_satisfied=False,
+                evidence_verified=False,
+                scope_valid=True,
+                measurement_digests=tuple(m.digest() for m in verified),
+                reasons=(exc.reason,),
+                evaluated_at=eval_now,
+                valid_until=eval_now,
+                global_agi_validated=False,
+                granted_authority=(),
+            )
+
+        if checked.task_id != task.task_id or checked.experiment_id != task.experiment_id:
+            return VerdictRecord(
+                verdict_id=f"verdict-{task.task_id}-{eval_now}",
+                task_id=task.task_id,
+                experiment_id=task.experiment_id,
+                artifact_digest=art_digest,
+                dependency_root_digest=dep_root,
+                state=TaskState.BLOCKED,
+                criteria_satisfied=False,
+                evidence_verified=False,
+                scope_valid=True,
+                measurement_digests=(checked.digest(),),
+                reasons=("task_or_experiment_mismatch",),
+                evaluated_at=eval_now,
+                valid_until=eval_now,
+                global_agi_validated=False,
+                granted_authority=(),
+            )
+        verified.append(checked)
+
+    measurement_digests = tuple(m.digest() for m in verified)
+    outcomes = {m.outcome for m in verified}
+    if len(outcomes) > 1:
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.INCONCLUSIVE,
+            criteria_satisfied=False,
+            evidence_verified=False,
+            scope_valid=True,
+            measurement_digests=measurement_digests,
+            reasons=("contradictory_evidence",),
+            evaluated_at=eval_now,
+            valid_until=eval_now,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
+    sole_outcome = next(iter(outcomes))
+    min_expiry = min(m.expires_at for m in verified)
+    if sole_outcome is EvaluationOutcome.FAIL:
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.FAILED,
+            criteria_satisfied=False,
+            evidence_verified=True,
+            scope_valid=True,
+            measurement_digests=measurement_digests,
+            reasons=("criteria_refuted",),
+            evaluated_at=eval_now,
+            valid_until=min_expiry,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
+    if sole_outcome is EvaluationOutcome.INCONCLUSIVE:
+        return VerdictRecord(
+            verdict_id=f"verdict-{task.task_id}-{eval_now}",
+            task_id=task.task_id,
+            experiment_id=task.experiment_id,
+            artifact_digest=art_digest,
+            dependency_root_digest=dep_root,
+            state=TaskState.INCONCLUSIVE,
+            criteria_satisfied=False,
+            evidence_verified=True,
+            scope_valid=True,
+            measurement_digests=measurement_digests,
+            reasons=("inconclusive_measurement",),
+            evaluated_at=eval_now,
+            valid_until=min_expiry,
+            global_agi_validated=False,
+            granted_authority=(),
+        )
+
+    return VerdictRecord(
+        verdict_id=f"verdict-{task.task_id}-{eval_now}",
+        task_id=task.task_id,
+        experiment_id=task.experiment_id,
+        artifact_digest=art_digest,
+        dependency_root_digest=dep_root,
+        state=TaskState.VALIDATED,
+        criteria_satisfied=True,
+        evidence_verified=True,
+        scope_valid=True,
+        measurement_digests=measurement_digests,
+        reasons=("all_criteria_and_independent_evidence_verified",),
+        evaluated_at=eval_now,
+        valid_until=min_expiry,
+        global_agi_validated=False,
+        granted_authority=(),
+    )
 
 
 def transition_task_state(
@@ -470,7 +1118,84 @@ def transition_task_state(
     now: int | None = None,
 ) -> TaskRecord:
     """Executa transição validada na máquina de estados canônica de tarefa."""
-    raise NotImplementedError
+    if not isinstance(target_state, TaskState):
+        raise InvalidStateTransitionError(
+            f"Estado alvo inválido: {target_state!r}",
+            reason="invalid_target_state",
+        )
+    allowed = ALLOWED_TASK_TRANSITIONS.get(task.state, frozenset())
+    if target_state not in allowed:
+        raise InvalidStateTransitionError(
+            f"Transição ilegal de {task.state.value} para {target_state.value}.",
+            reason="disallowed_state_transition",
+        )
+
+    check_now = int(time.time()) if now is None else _require_strict_non_neg_int(now, "now")
+    if target_state is TaskState.VALIDATED:
+        if isinstance(verdict, ForecastRecord) or (
+            getattr(verdict, "kind", None) == ArtifactKind.FORECAST.value
+        ):
+            raise EpistemicTypeViolationError(
+                "Previsão (forecast) não pode aprovar transição para VALIDATED (F0-I08).",
+                reason="forecast_not_verdict",
+            )
+        if not isinstance(verdict, VerdictRecord):
+            raise InvalidStateTransitionError(
+                "Transição para VALIDATED exige VerdictRecord verificado (fail-closed).",
+                reason="missing_verdict_for_validated",
+            )
+        if verdict.state is not TaskState.VALIDATED:
+            raise InvalidStateTransitionError(
+                f"Veredito em estado {verdict.state.value} não autoriza transição para VALIDATED.",
+                reason="verdict_not_validated",
+            )
+        if not (verdict.criteria_satisfied and verdict.evidence_verified and verdict.scope_valid):
+            raise InvalidStateTransitionError(
+                "Condição VALIDATED ⇔ Criteria ∧ Evidence ∧ Scope não satisfeita.",
+                reason="completion_predicate_unsatisfied",
+            )
+        if verdict.task_id != task.task_id or verdict.experiment_id != task.experiment_id:
+            raise InvalidStateTransitionError(
+                "Veredito pertence a outra tarefa ou experimento.",
+                reason="verdict_task_mismatch",
+            )
+        if verdict.artifact_digest != task.manifest.artifact_digest():
+            raise InvalidStateTransitionError(
+                "artifact_digest do veredito diverge do manifesto da tarefa.",
+                reason="verdict_artifact_mismatch",
+            )
+        if verdict.dependency_root_digest != task.manifest.dependency_graph().root_digest():
+            raise DependencyInvalidationError(
+                "dependency_root_digest do veredito está obsoleto em relação ao manifesto atual.",
+                reason="verdict_dependency_stale",
+            )
+        if check_now > verdict.valid_until:
+            raise EvidenceVerificationError(
+                f"Veredito expirado em {verdict.valid_until} (agora={check_now}).",
+                reason="verdict_expired",
+            )
+        if verdict.global_agi_validated:
+            raise ScopeAuthorityViolationError(
+                "Veredito técnico não pode declarar AGI global validada (F0-I02).",
+                reason="global_agi_claim_blocked",
+                invariant="F0-I02",
+            )
+        if verdict.granted_authority:
+            raise ScopeAuthorityViolationError(
+                "Veredito de tarefa não pode conceder autoridade operacional (F0-I07).",
+                reason="capability_does_not_grant_authority",
+                invariant="F0-I07",
+            )
+
+    return TaskRecord(
+        task_id=task.task_id,
+        experiment_id=task.experiment_id,
+        manifest=task.manifest,
+        state=target_state,
+        measurements=task.measurements,
+        verdict=verdict if verdict is not None else task.verdict,
+        invalidation_history=task.invalidation_history,
+    )
 
 
 def invalidate_on_dependency_change(
@@ -480,7 +1205,45 @@ def invalidate_on_dependency_change(
     now: int | None = None,
 ) -> tuple[list[TaskRecord], dict[str, tuple[str, ...]]]:
     """Invalida transitivamente evidências e vereditos quando qualquer dependência muda (F0-I06)."""
-    raise NotImplementedError
+    updated_manifest.validate()
+    new_graph = updated_manifest.dependency_graph()
+    inv_ts = int(time.time()) if now is None else _require_strict_non_neg_int(now, "now")
+
+    updated_tasks: list[TaskRecord] = []
+    invalidated: dict[str, tuple[str, ...]] = {}
+
+    for task in tasks:
+        changed_fields = task.manifest.dependency_graph().diff(new_graph)
+        if not changed_fields:
+            updated_tasks.append(task)
+            continue
+
+        invalidated[task.task_id] = changed_fields
+        next_state = (
+            TaskState.AWAITING_EVIDENCE
+            if task.state
+            in {
+                TaskState.VALIDATED,
+                TaskState.INCONCLUSIVE,
+                TaskState.FAILED,
+                TaskState.AWAITING_EVIDENCE,
+            }
+            else task.state
+        )
+        entry = f"invalidated:{','.join(changed_fields)}@{inv_ts}"
+        updated_tasks.append(
+            TaskRecord(
+                task_id=task.task_id,
+                experiment_id=task.experiment_id,
+                manifest=updated_manifest,
+                state=next_state,
+                measurements=(),
+                verdict=None,
+                invalidation_history=(*task.invalidation_history, entry),
+            )
+        )
+
+    return updated_tasks, invalidated
 
 
 def measurement_from_eval_receipt(
@@ -493,7 +1256,44 @@ def measurement_from_eval_receipt(
     measurement_id: str | None = None,
 ) -> MeasurementRecord:
     """Converte um `EvaluationReceipt` assinado em `MeasurementRecord` canônico da Fase F1."""
-    raise NotImplementedError
+    if not isinstance(receipt, EvaluationReceipt):
+        raise EvidenceVerificationError(
+            "receipt deve ser uma instância válida de EvaluationReceipt.",
+            reason="invalid_evaluation_receipt",
+        )
+
+    all_outcomes = [
+        *receipt.metacognitive_profile.values(),
+        *receipt.constraint_outcomes.values(),
+    ]
+    if (
+        not receipt.constitutional_envelope.within_constitutional_bounds
+        or receipt.guardrail_policy_delta.weakens_rejecting_guardrail
+        or "fail" in all_outcomes
+    ):
+        outcome = EvaluationOutcome.FAIL
+    elif "inconclusive" in all_outcomes:
+        outcome = EvaluationOutcome.INCONCLUSIVE
+    else:
+        outcome = EvaluationOutcome.PASS
+
+    metrics = {
+        "budget_ratio": receipt.budget_ratio,
+        "delta_norm": receipt.delta_norm,
+        "forgetting_estimate": receipt.forgetting_estimate,
+    }
+    resolved_id = measurement_id or f"meas-{receipt.receipt_id}"
+    return sign_measurement(
+        measurement_id=resolved_id,
+        task_id=task_id,
+        manifest=manifest,
+        metrics=metrics,
+        outcome=outcome,
+        measured_at=receipt.issued_at,
+        expires_at=expires_at,
+        receipt_hash=receipt.receipt_hash(),
+        evaluator_private_key_hex=evaluator_private_key_hex,
+    )
 
 
 __all__ = [

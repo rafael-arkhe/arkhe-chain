@@ -1,0 +1,627 @@
+"""Testes de consumidor e integração do Contrato Canônico F1 (experimento, tarefa e invalidação)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.eval_harness import (
+    DecompositionInstrument,
+    EvaluatorInstrument,
+    TaskResult,
+)
+from arkhe_runtime.eval_receipt import (
+    ConstitutionalEnvelopeSummary,
+    EvaluatorKeyRegistry,
+    GuardrailPolicyDeltaSummary,
+    StepMetricsSummary,
+    generate_evaluator_keypair,
+    sign_evaluation_receipt,
+)
+from arkhe_runtime.experiment_contract import (
+    GLOBAL_AGI_CLAIM_SCOPE,
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    DependencyInvalidationError,
+    EnvironmentIdentity,
+    EpistemicTypeViolationError,
+    EvaluationOutcome,
+    EvidenceVerificationError,
+    ExperimentManifest,
+    ForecastRecord,
+    InvalidStateTransitionError,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+    ScopeAuthorityViolationError,
+    SelfApprovalRejectedError,
+    TaskRecord,
+    TaskState,
+    assert_independent_evaluator,
+    evaluate_task_completion,
+    invalidate_on_dependency_change,
+    measurement_from_eval_receipt,
+    sign_measurement,
+    transition_task_state,
+)
+
+HEX_A = "a" * 64
+HEX_B = "b" * 64
+HEX_C = "c" * 64
+HEX_D = "d" * 64
+HEX_E = "e" * 64
+HEX_F = "f" * 64
+HEX_1 = "1" * 64
+HEX_2 = "2" * 64
+COMMIT_SHA = "32cd05002751cf426329ffdff26543ef39eba796"
+
+
+def _build_fixture(
+    *,
+    eval_pub_hex: str,
+    exec_pub_hex: str,
+    executor_override: ActorIdentity | None = None,
+    evaluator_override: ActorIdentity | None = None,
+    criteria_override: AcceptanceCriteria | None = None,
+) -> tuple[ExperimentManifest, TaskRecord]:
+    executor = executor_override or ActorIdentity(
+        actor_id="executor-worker-01",
+        role="executor",
+        version="1.0.0",
+        credential_id=exec_pub_hex,
+        process_id="sandbox-container-exec-01",
+    )
+    evaluator = evaluator_override or ActorIdentity(
+        actor_id="isolated-evaluator-01",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=eval_pub_hex,
+        process_id="host-evaluator-proc-99",
+    )
+    criteria = criteria_override or AcceptanceCriteria(
+        protocol_id="arkhe-f1-bounded-eval",
+        protocol_version="1.0.0",
+        approval_conditions=("heldout_score>=0.80", "zero_regression_on_retention"),
+        refutation_conditions=("heldout_score<0.80", "forgetting_estimate>0.15"),
+        declared_scope="bounded_technical_task",
+        allows_global_agi_claim=False,
+        grants_execution_authority=False,
+    )
+    manifest = ExperimentManifest(
+        experiment_id="exp-f1-canonical-001",
+        model=ModelIdentity(model_id="arkhe-candidate-v1", model_digest=HEX_A, version="0.1.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha=COMMIT_SHA,
+            code_digest=HEX_B,
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=HEX_C,
+            config_digest=HEX_D,
+            tools=("read", "calculate"),
+            parameters={"temperature": 0.0, "max_tokens": 512},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="arkhe-heldout-v1",
+            dataset_digest=HEX_E,
+            split="heldout",
+            seeds=(20261212, 20261213),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=HEX_F,
+            hardware_spec="x86_64-linux-cpu-8c-16g",
+            hardware_digest=HEX_1,
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=120.0,
+                checkpoint_policy="immutable-sha256",
+                rollback_policy="verified-baseline-only",
+                authorization_scope=("eval.read_only",),
+            ),
+        ),
+        executor=executor,
+        evaluator=evaluator,
+        criteria=criteria,
+        created_at=1_760_000_000,
+    )
+    task = TaskRecord(
+        task_id="task-f1-001",
+        experiment_id=manifest.experiment_id,
+        manifest=manifest,
+        state=TaskState.OPEN,
+    )
+    return manifest, task
+
+
+def test_self_approval_rejected_fail_closed_f0_i04() -> None:
+    """Autoaprovação (mesmo actor_id, credencial ou processo) é rejeitada fail-closed (F0-I04)."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+
+    # 1. Mesmo actor_id
+    same_actor = ActorIdentity(
+        actor_id="shared-actor",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=eval_pub,
+        process_id="proc-eval",
+    )
+    exec_same_actor = ActorIdentity(
+        actor_id="shared-actor",
+        role="executor",
+        version="1.0.0",
+        credential_id=exec_pub,
+        process_id="proc-exec",
+    )
+    with pytest.raises(SelfApprovalRejectedError) as exc_actor:
+        assert_independent_evaluator(exec_same_actor, same_actor)
+    assert exc_actor.value.invariant == "F0-I04"
+    assert exc_actor.value.reason == "same_actor_id"
+
+    # 2. Mesma credencial
+    exec_same_cred = ActorIdentity(
+        actor_id="exec-a",
+        role="executor",
+        version="1.0.0",
+        credential_id=eval_pub,
+        process_id="proc-exec",
+    )
+    eval_same_cred = ActorIdentity(
+        actor_id="eval-b",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=eval_pub,
+        process_id="proc-eval",
+    )
+    with pytest.raises(SelfApprovalRejectedError) as exc_cred:
+        assert_independent_evaluator(exec_same_cred, eval_same_cred)
+    assert exc_cred.value.reason == "same_credential_id"
+
+    # 3. Mesmo processo
+    exec_same_proc = ActorIdentity(
+        actor_id="exec-a",
+        role="executor",
+        version="1.0.0",
+        credential_id=exec_pub,
+        process_id="shared-proc-42",
+    )
+    eval_same_proc = ActorIdentity(
+        actor_id="eval-b",
+        role="evaluator",
+        version="1.0.0",
+        credential_id=eval_pub,
+        process_id="shared-proc-42",
+    )
+    with pytest.raises(SelfApprovalRejectedError) as exc_proc:
+        assert_independent_evaluator(exec_same_proc, eval_same_proc)
+    assert exc_proc.value.reason == "same_process_id"
+
+    # 4. Manifesto com autoaprovação falha na validação e na assinatura de medição
+    bad_manifest, _ = _build_fixture(
+        eval_pub_hex=eval_pub,
+        exec_pub_hex=exec_pub,
+        executor_override=exec_same_actor,
+        evaluator_override=same_actor,
+    )
+    with pytest.raises(SelfApprovalRejectedError):
+        bad_manifest.validate()
+    with pytest.raises(SelfApprovalRejectedError):
+        sign_measurement(
+            measurement_id="m-self",
+            task_id="task-f1-001",
+            manifest=bad_manifest,
+            metrics={"score": 1.0},
+            outcome=EvaluationOutcome.PASS,
+            measured_at=1_760_000_100,
+            expires_at=1_760_000_900,
+            receipt_hash=HEX_2,
+            evaluator_private_key_hex=eval_priv,
+        )
+
+
+def test_missing_expired_and_contradictory_evidence_blocks_validated_f0_i05_f0_i09() -> None:
+    """Evidência ausente, expirada ou contraditória nunca promove tarefa para VALIDATED."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    task = transition_task_state(task, TaskState.IN_PROGRESS)
+    task = transition_task_state(task, TaskState.AWAITING_EVIDENCE)
+
+    # 1. Evidência ausente -> AWAITING_EVIDENCE (nunca VALIDATED)
+    verdict_missing = evaluate_task_completion(
+        task,
+        measurements=[],
+        key_registry=registry,
+        now=1_760_000_200,
+    )
+    assert verdict_missing.state is TaskState.AWAITING_EVIDENCE
+    assert verdict_missing.evidence_verified is False
+    with pytest.raises(InvalidStateTransitionError):
+        transition_task_state(task, TaskState.VALIDATED, verdict=verdict_missing, now=1_760_000_200)
+
+    # 2. Evidência expirada -> BLOCKED (nunca VALIDATED)
+    expired_meas = sign_measurement(
+        measurement_id="m-expired",
+        task_id=task.task_id,
+        manifest=manifest,
+        metrics={"heldout_score": 0.92},
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_760_000_100,
+        expires_at=1_760_000_150,
+        receipt_hash=HEX_2,
+        evaluator_private_key_hex=eval_priv,
+    )
+    verdict_expired = evaluate_task_completion(
+        task,
+        measurements=[expired_meas],
+        key_registry=registry,
+        now=1_760_000_500,
+    )
+    assert verdict_expired.state is TaskState.BLOCKED
+    assert "evidence_expired" in verdict_expired.reasons
+    with pytest.raises(InvalidStateTransitionError):
+        transition_task_state(task, TaskState.VALIDATED, verdict=verdict_expired, now=1_760_000_500)
+
+    # 3. Evidência contraditória (PASS + FAIL para mesma tarefa) -> INCONCLUSIVE (nunca VALIDATED)
+    pass_meas = sign_measurement(
+        measurement_id="m-pass",
+        task_id=task.task_id,
+        manifest=manifest,
+        metrics={"heldout_score": 0.91},
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_760_000_100,
+        expires_at=1_760_001_000,
+        receipt_hash=HEX_2,
+        evaluator_private_key_hex=eval_priv,
+    )
+    fail_meas = sign_measurement(
+        measurement_id="m-fail",
+        task_id=task.task_id,
+        manifest=manifest,
+        metrics={"heldout_score": 0.45},
+        outcome=EvaluationOutcome.FAIL,
+        measured_at=1_760_000_105,
+        expires_at=1_760_001_000,
+        receipt_hash=HEX_1,
+        evaluator_private_key_hex=eval_priv,
+    )
+    verdict_conflict = evaluate_task_completion(
+        task,
+        measurements=[pass_meas, fail_meas],
+        key_registry=registry,
+        now=1_760_000_200,
+    )
+    assert verdict_conflict.state is TaskState.INCONCLUSIVE
+    assert verdict_conflict.evidence_verified is False
+    assert "contradictory_evidence" in verdict_conflict.reasons
+    with pytest.raises(InvalidStateTransitionError):
+        transition_task_state(
+            task, TaskState.VALIDATED, verdict=verdict_conflict, now=1_760_000_200
+        )
+
+    # 4. Veredito válido expira antes da transição -> bloqueado fail-closed
+    verdict_ok = evaluate_task_completion(
+        task,
+        measurements=[pass_meas],
+        key_registry=registry,
+        now=1_760_000_200,
+    )
+    assert verdict_ok.state is TaskState.VALIDATED
+    with pytest.raises(EvidenceVerificationError):
+        transition_task_state(task, TaskState.VALIDATED, verdict=verdict_ok, now=1_760_001_500)
+
+    # 5. Transição válida dentro da janela de validade
+    validated_task = transition_task_state(
+        task, TaskState.VALIDATED, verdict=verdict_ok, now=1_760_000_250
+    )
+    assert validated_task.state is TaskState.VALIDATED
+    assert validated_task.verdict is not None
+    assert validated_task.verdict.global_agi_validated is False
+
+
+def test_transitive_invalidation_on_every_dependency_hash_change_f0_i06() -> None:
+    """Alterar cada uma das 6 dependências invalida transitivamente evidências e vereditos (F0-I06)."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    base_manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    task = transition_task_state(task, TaskState.IN_PROGRESS)
+    task = transition_task_state(task, TaskState.AWAITING_EVIDENCE)
+    meas = sign_measurement(
+        measurement_id="m-base",
+        task_id=task.task_id,
+        manifest=base_manifest,
+        metrics={"heldout_score": 0.90},
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_760_000_100,
+        expires_at=1_760_001_000,
+        receipt_hash=HEX_2,
+        evaluator_private_key_hex=eval_priv,
+    )
+    verdict = evaluate_task_completion(
+        task,
+        measurements=[meas],
+        key_registry=registry,
+        now=1_760_000_200,
+    )
+    validated_task = transition_task_state(
+        task, TaskState.VALIDATED, verdict=verdict, now=1_760_000_200
+    )
+    assert validated_task.state is TaskState.VALIDATED
+
+    alt_hex = "9" * 64
+    mutations: list[tuple[str, ExperimentManifest]] = [
+        (
+            "model_digest",
+            replace(base_manifest, model=replace(base_manifest.model, model_digest=alt_hex)),
+        ),
+        (
+            "code_digest",
+            replace(base_manifest, code=replace(base_manifest.code, code_digest=alt_hex)),
+        ),
+        (
+            "prompt_config_digest",
+            replace(
+                base_manifest,
+                prompt_config=replace(base_manifest.prompt_config, prompt_digest=alt_hex),
+            ),
+        ),
+        (
+            "dataset_seed_digest",
+            replace(
+                base_manifest,
+                dataset=replace(base_manifest.dataset, seeds=(20261212, 99999999)),
+            ),
+        ),
+        (
+            "environment_digest",
+            replace(
+                base_manifest,
+                environment=replace(base_manifest.environment, runtime_digest=alt_hex),
+            ),
+        ),
+        (
+            "evaluator_digest",
+            replace(
+                base_manifest,
+                evaluator=replace(base_manifest.evaluator, version="2.0.0"),
+            ),
+        ),
+    ]
+
+    for expected_dep, mutated_manifest in mutations:
+        updated_tasks, invalidated = invalidate_on_dependency_change(
+            [validated_task],
+            mutated_manifest,
+            now=1_760_000_300,
+        )
+        assert invalidated == {validated_task.task_id: (expected_dep,)}
+        requeued = updated_tasks[0]
+        assert requeued.state is TaskState.AWAITING_EVIDENCE
+        assert requeued.verdict is None
+        assert requeued.measurements == ()
+        assert any(expected_dep in entry for entry in requeued.invalidation_history)
+
+        # Tentar reutilizar o veredito antigo contra o manifesto atualizado falha fail-closed
+        with pytest.raises(InvalidStateTransitionError):
+            transition_task_state(
+                requeued,
+                TaskState.VALIDATED,
+                verdict=verdict,
+                now=1_760_000_300,
+            )
+
+        # Tentar reaproveitar a medição antiga gera BLOCKED por divergência de dependência
+        stale_verdict = evaluate_task_completion(
+            requeued,
+            measurements=[meas],
+            key_registry=registry,
+            now=1_760_000_300,
+        )
+        assert stale_verdict.state is TaskState.BLOCKED
+        assert stale_verdict.evidence_verified is False
+        assert stale_verdict.reasons[0] in {
+            "dependency_digest_mismatch",
+            "evaluator_identity_mismatch",
+        }
+
+
+def test_technical_task_validation_never_promotes_global_agi_f0_i02_and_capability_never_grants_authority_f0_i07() -> (
+    None
+):
+    """Validação técnica não promove declaração global de AGI (F0-I02) nem autoridade (F0-I07)."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    meas = sign_measurement(
+        measurement_id="m-tech-pass",
+        task_id=task.task_id,
+        manifest=manifest,
+        metrics={"heldout_score": 0.99},
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_760_000_100,
+        expires_at=1_760_001_000,
+        receipt_hash=HEX_2,
+        evaluator_private_key_hex=eval_priv,
+    )
+
+    # F0-I02: tentativa de declarar AGI global a partir de tarefa técnica falha fail-closed
+    with pytest.raises(ScopeAuthorityViolationError) as exc_agi:
+        evaluate_task_completion(
+            task,
+            measurements=[meas],
+            key_registry=registry,
+            now=1_760_000_200,
+            requested_claim_scope=GLOBAL_AGI_CLAIM_SCOPE,
+        )
+    assert exc_agi.value.invariant == "F0-I02"
+
+    # F0-I07: tentativa de conceder autoridade operacional por validação de capacidade falha
+    with pytest.raises(ScopeAuthorityViolationError) as exc_auth:
+        evaluate_task_completion(
+            task,
+            measurements=[meas],
+            key_registry=registry,
+            now=1_760_000_200,
+            requested_authorities=("production_promote",),
+        )
+    assert exc_auth.value.invariant == "F0-I07"
+
+    # Critérios de manifesto também bloqueiam flags ilegais
+    bad_agi_manifest, _ = _build_fixture(
+        eval_pub_hex=eval_pub,
+        exec_pub_hex=exec_pub,
+        criteria_override=AcceptanceCriteria(
+            protocol_id="p",
+            protocol_version="1.0",
+            approval_conditions=("score>=0.9",),
+            refutation_conditions=("score<0.9",),
+            declared_scope="bounded",
+            allows_global_agi_claim=True,
+        ),
+    )
+    with pytest.raises(ScopeAuthorityViolationError):
+        bad_agi_manifest.validate()
+
+
+def test_forecast_rejected_as_measurement_or_verdict_f0_i08() -> None:
+    """Forecast é tipo epistêmico separado e nunca é aceito como measurement ou verdict (F0-I08)."""
+    _, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+    task = transition_task_state(task, TaskState.IN_PROGRESS)
+    task = transition_task_state(task, TaskState.AWAITING_EVIDENCE)
+
+    forecast = ForecastRecord(
+        forecast_id="fc-001",
+        experiment_id=manifest.experiment_id,
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        predicted_metric="heldout_score",
+        predicted_value=0.95,
+        confidence_interval=(0.88, 0.99),
+        horizon_label="Q4-2026",
+        issued_at=1_760_000_100,
+    )
+
+    with pytest.raises(EpistemicTypeViolationError) as exc_meas:
+        evaluate_task_completion(
+            task,
+            measurements=[forecast],
+            key_registry=registry,
+            now=1_760_000_200,
+        )
+    assert exc_meas.value.invariant == "F0-I08"
+
+    with pytest.raises(EpistemicTypeViolationError) as exc_verdict:
+        transition_task_state(
+            task,
+            TaskState.VALIDATED,
+            verdict=forecast,  # type: ignore[arg-type]
+            now=1_760_000_200,
+        )
+    assert exc_verdict.value.invariant == "F0-I08"
+
+
+def test_eval_harness_and_eval_receipt_consumer_integration() -> None:
+    """Consumidores existentes (`eval_harness` e `eval_receipt`) convergem no Contrato Canônico F1."""
+    eval_priv, eval_pub = generate_evaluator_keypair()
+    _, exec_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[eval_pub])
+    manifest, task = _build_fixture(eval_pub_hex=eval_pub, exec_pub_hex=exec_pub)
+
+    # Consumidor 1: eval_harness (`EvaluatorInstrument` + `TaskResult.to_measurement`)
+    instrument = EvaluatorInstrument(lambda _: 0.55, lambda _: 0.88)
+    result: TaskResult = instrument.evaluate_task(task.task_id, {"probe": "x"})
+    decomp = DecompositionInstrument().decompose(result)
+    assert pytest.approx(decomp["scaffold_contribution"], abs=1e-6) == 0.33
+
+    harness_meas = result.to_measurement(
+        manifest=manifest,
+        evaluator_private_key_hex=eval_priv,
+        measured_at=1_760_000_100,
+        expires_at=1_760_001_000,
+        min_scaffolded_score=0.80,
+    )
+
+    # Consumidor 2: eval_receipt (`EvaluationReceipt` -> `measurement_from_eval_receipt`)
+    receipt = sign_evaluation_receipt(
+        receipt_id="eval-rcpt-01",
+        checkpoint_digest=HEX_A,
+        parent_digest=HEX_B,
+        delta_norm_e6=250_000,
+        budget_ratio_e6=50_000,
+        forgetting_estimate_e6=10_000,
+        step_metrics=StepMetricsSummary(
+            weight_norm_e6=1_000_000,
+            loss_before_e6=500_000,
+            loss_after_e6=420_000,
+            loss_delta_e6=-80_000,
+            entropy_e6=900_000,
+        ),
+        metacognitive_profile={"metacognitive_accuracy": "pass", "error_recovery": "pass"},
+        constraint_outcomes={"heldout_non_regression": "pass"},
+        guardrail_policy_delta=GuardrailPolicyDeltaSummary(
+            previous_required_invariants=("INV-ARKHE-15",),
+            proposed_required_invariants=("INV-ARKHE-15",),
+            previous_min_quorum=2,
+            proposed_min_quorum=2,
+            weakens_rejecting_guardrail=False,
+        ),
+        constitutional_envelope=ConstitutionalEnvelopeSummary(
+            max_weight_delta_bps=5000,
+            observed_weight_delta_bps=500,
+            allowed_capability_scope=("model.update",),
+            requested_capability_scope=("model.update",),
+            within_constitutional_bounds=True,
+        ),
+        benchmark_suite_digest=HEX_E,
+        evaluator_key_id="eval-kms-primary",
+        private_key_hex=eval_priv,
+        issued_at=1_760_000_120,
+    )
+    receipt_meas = measurement_from_eval_receipt(
+        receipt,
+        task_id=task.task_id,
+        manifest=manifest,
+        evaluator_private_key_hex=eval_priv,
+        expires_at=1_760_001_000,
+    )
+
+    task = transition_task_state(task, TaskState.IN_PROGRESS)
+    task = transition_task_state(task, TaskState.AWAITING_EVIDENCE)
+    verdict = evaluate_task_completion(
+        task,
+        measurements=[harness_meas, receipt_meas],
+        key_registry=registry,
+        now=1_760_000_200,
+    )
+    assert verdict.state is TaskState.VALIDATED
+    assert verdict.criteria_satisfied is True
+    assert verdict.evidence_verified is True
+    assert verdict.scope_valid is True
+    assert verdict.global_agi_validated is False
+    assert verdict.granted_authority == ()
+    assert len(verdict.measurement_digests) == 2
+
+    validated = transition_task_state(task, TaskState.VALIDATED, verdict=verdict, now=1_760_000_200)
+    assert validated.state is TaskState.VALIDATED
+
+    # Alterar dependency_root_digest no veredito após mudança de código dispara DependencyInvalidationError
+    updated_manifest = replace(manifest, code=replace(manifest.code, code_digest="7" * 64))
+    requeued_list, invalidated = invalidate_on_dependency_change(
+        [validated], updated_manifest, now=1_760_000_300
+    )
+    assert invalidated == {validated.task_id: ("code_digest",)}
+    assert requeued_list[0].state is TaskState.AWAITING_EVIDENCE
+    with pytest.raises((InvalidStateTransitionError, DependencyInvalidationError)):
+        transition_task_state(
+            requeued_list[0], TaskState.VALIDATED, verdict=verdict, now=1_760_000_300
+        )

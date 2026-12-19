@@ -78,3 +78,40 @@ test('signed study promotion and rollback bind exact evidence, revision and prev
   const exported=readEvaluation(owner,study.id);assert.equal(exported.history.length,2);assert.equal(exported.study.revision,2);
   assert.throws(()=>db().prepare('DELETE FROM evaluation_history').run(),/append only/);
 });
+test('F1 canonical contract enforces evaluator separation, dependency invalidation, task states and non-AGI scope in Intra',async()=>{
+  const {
+    experimentContractVersion,
+    TASK_STATES,
+    ARTIFACT_KINDS,
+    GLOBAL_AGI_CLAIM_SCOPE,
+    assertIndependentEvaluator,
+    dependencyGraphDigest,
+    evaluateTaskCompletion,
+    mapIntraStateToTaskState,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  assert.equal(experimentContractVersion,'arkhe.f1.experiment-contract.v1');
+  assert.deepEqual(Object.values(TASK_STATES),['OPEN','IN_PROGRESS','AWAITING_EVIDENCE','INCONCLUSIVE','FAILED','BLOCKED','VALIDATED']);
+  assert.throws(()=>assertIndependentEvaluator({actorId:'same',credentialId:'c1',processId:'p1'},{actorId:'same',credentialId:'c2',processId:'p2'}),/F0-I04/);
+  assert.throws(()=>assertIndependentEvaluator({actorId:'a1',credentialId:'same',processId:'p1'},{actorId:'a2',credentialId:'same',processId:'p2'}),/F0-I04/);
+  assert.throws(()=>assertIndependentEvaluator({actorId:'a1',credentialId:'c1',processId:'same'},{actorId:'a2',credentialId:'c2',processId:'same'}),/F0-I04/);
+  const baseDeps={modelDigest:'m1',codeDigest:'c1',promptConfigDigest:'p1',datasetSeedDigest:'d1',environmentDigest:'e1',evaluatorDigest:'v1'};
+  const baseRoot=dependencyGraphDigest(baseDeps).rootDigest;
+  for(const key of Object.keys(baseDeps)) {
+    assert.notEqual(dependencyGraphDigest({...baseDeps,[key]:'mutated'}).rootDigest,baseRoot);
+  }
+  assert.equal(evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:false}).state,TASK_STATES.AWAITING_EVIDENCE);
+  assert.equal(evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:true,expired:true}).state,TASK_STATES.BLOCKED);
+  assert.equal(evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:true,contradictory:true}).state,TASK_STATES.INCONCLUSIVE);
+  assert.throws(()=>evaluateTaskCompletion({artifactKind:ARTIFACT_KINDS.FORECAST}),/F0-I08/);
+  assert.throws(()=>evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:true,requestedClaimScope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
+  assert.throws(()=>evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:true,requestedAuthorities:['production_promote']}),/F0-I07/);
+  const ok=evaluateTaskCompletion({criteriaSatisfied:true,evidenceVerified:true,scopeValid:true});
+  assert.equal(ok.state,TASK_STATES.VALIDATED);assert.equal(ok.globalAgiValidated,false);assert.deepEqual(ok.grantedAuthority,[]);
+  assert.equal(mapIntraStateToTaskState('measuring'),TASK_STATES.IN_PROGRESS);
+  assert.equal(mapIntraStateToTaskState('interrupted'),TASK_STATES.INCONCLUSIVE);
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.experimentContractVersion,experimentContractVersion);
+  assert.equal(overview.globalAgiValidated,false);
+  assert.deepEqual(overview.taskStates,TASK_STATES);
+});
