@@ -3329,8 +3329,102 @@ impl<
         res
     }
 
-    /// Lê o estado persistido do kill switch global no SQLite sem sobrescrever o SHM
-    /// quando `sqlite_epoch < shm_epoch` (ou quando o SHM já registra estado mais restritivo).
+    /// Reconcilia o estado do kill switch global entre SQLite e a página SHM de 64 bytes,
+    /// respeitando `max(sqlite_epoch, shm_epoch)`, priorizando o estado mais restritivo em
+    /// empate de época e falhando fechado em erro de leitura/escrita, regressão de época ou
+    /// `KS_UNAVAILABLE`.
+    fn reconcile_kill_switch_state(
+        &self,
+        conn: &Connection,
+    ) -> Result<GlobalKillSwitchState, String> {
+        let mut state = match read_kill_switch_state(conn) {
+            Ok(state) => state,
+            Err(err) => {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
+                self.nonce_db_healthy.store(false, Ordering::Release);
+                let fail_epoch = self.kill_switch_max_epoch.load(Ordering::Acquire);
+                let _ = self
+                    .kill_switch_shm
+                    .write_state_monotonic(KS_UNAVAILABLE, fail_epoch, 0);
+                return Err(err);
+            }
+        };
+        let sqlite_code = if state.engaged {
+            KS_ENGAGED
+        } else {
+            KS_DISENGAGED
+        };
+        let (shm_state, shm_epoch) = match self.kill_switch_shm.read_state() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
+                return Err(format!(
+                    "kill_switch_state_unavailable: falha ao ler SHM do kill switch: {err}"
+                ));
+            }
+        };
+        let effective_epoch = state.epoch.max(shm_epoch);
+        if let Err(max_epoch) = self.observe_kill_switch_epoch(effective_epoch) {
+            self.kill_switch_state
+                .store(KS_UNAVAILABLE, Ordering::Release);
+            return Err(format!(
+                "kill_switch_state_unavailable: regressão de epoch do kill switch \
+                 (observado={effective_epoch}, máximo_local={max_epoch})"
+            ));
+        }
+
+        if shm_epoch > state.epoch
+            || (shm_epoch == state.epoch
+                && shm_state != KS_DISENGAGED
+                && (sqlite_code == KS_DISENGAGED || shm_state == KS_UNAVAILABLE))
+        {
+            self.kill_switch_state.store(shm_state, Ordering::Release);
+            match shm_state {
+                KS_DISENGAGED => {
+                    state.engaged = false;
+                    state.epoch = shm_epoch;
+                    Ok(state)
+                }
+                KS_ENGAGED => {
+                    state.engaged = true;
+                    state.epoch = shm_epoch;
+                    if state.reason.is_empty() {
+                        state.reason = "kill switch global engajado via SHM".to_owned();
+                    }
+                    Ok(state)
+                }
+                _ => Err(format!(
+                    "kill_switch_state_unavailable: página SHM do kill switch em estado \
+                     indisponível ({shm_state}, epoch={shm_epoch})"
+                )),
+            }
+        } else if state.epoch > shm_epoch
+            || (state.epoch == shm_epoch
+                && sqlite_code != KS_DISENGAGED
+                && shm_state == KS_DISENGAGED)
+        {
+            if let Err(err) = self.kill_switch_shm.write_state_monotonic(
+                sqlite_code,
+                state.epoch,
+                state.updated_at_ns,
+            ) {
+                self.kill_switch_state
+                    .store(KS_UNAVAILABLE, Ordering::Release);
+                return Err(format!(
+                    "kill_switch_state_unavailable: falha ao sincronizar SHM do kill switch: {err}"
+                ));
+            }
+            self.kill_switch_state.store(sqlite_code, Ordering::Release);
+            Ok(state)
+        } else {
+            self.kill_switch_state.store(shm_state, Ordering::Release);
+            Ok(state)
+        }
+    }
+
+    /// Lê e reconcilia o estado do kill switch global entre SQLite e SHM (fail-closed).
     pub fn global_kill_switch_state(&self) -> Result<GlobalKillSwitchState, String> {
         let mut guard = self.sqlite_conn.lock().map_err(|_| {
             self.nonce_db_healthy.store(false, Ordering::Release);
@@ -3340,55 +3434,7 @@ impl<
             self.nonce_db_healthy.store(false, Ordering::Release);
             return Err("handle SQLite desconectado ao ler kill switch".to_owned());
         };
-        let res = read_kill_switch_state(conn);
-        if let Ok(state) = &res {
-            let code = if state.engaged {
-                KS_ENGAGED
-            } else {
-                KS_DISENGAGED
-            };
-            match self.kill_switch_shm.read_state() {
-                Ok((shm_state, shm_epoch)) => {
-                    if state.epoch < shm_epoch
-                        || (state.epoch == shm_epoch
-                            && shm_state != KS_DISENGAGED
-                            && code == KS_DISENGAGED)
-                    {
-                        let _ = self.observe_kill_switch_epoch(shm_epoch);
-                        self.kill_switch_state.store(shm_state, Ordering::Release);
-                    } else if state.epoch > shm_epoch
-                        || (state.epoch == shm_epoch
-                            && code != KS_DISENGAGED
-                            && shm_state == KS_DISENGAGED)
-                    {
-                        if self
-                            .kill_switch_shm
-                            .write_state_monotonic(code, state.epoch, state.updated_at_ns)
-                            .is_ok()
-                        {
-                            let _ = self.observe_kill_switch_epoch(state.epoch);
-                            self.kill_switch_state.store(code, Ordering::Release);
-                        }
-                    } else {
-                        let _ = self.observe_kill_switch_epoch(shm_epoch);
-                        self.kill_switch_state.store(shm_state, Ordering::Release);
-                    }
-                }
-                Err(_) => {
-                    self.kill_switch_state
-                        .store(KS_UNAVAILABLE, Ordering::Release);
-                }
-            }
-        } else {
-            self.kill_switch_state
-                .store(KS_UNAVAILABLE, Ordering::Release);
-            self.nonce_db_healthy.store(false, Ordering::Release);
-            let fail_epoch = self.kill_switch_max_epoch.load(Ordering::Acquire);
-            let _ = self
-                .kill_switch_shm
-                .write_state_monotonic(KS_UNAVAILABLE, fail_epoch, 0);
-        }
-        res
+        self.reconcile_kill_switch_state(conn)
     }
 
     /// Sincroniza o projetor secundário SQLite a partir do journal mmap e retorna
@@ -3451,21 +3497,13 @@ impl<
                 format!("nonce_db corrompido: {integrity}"),
             ));
         }
-        let ks = read_kill_switch_code(conn);
-        self.kill_switch_state.store(ks, Ordering::Release);
-        match ks {
-            KS_DISENGAGED => Ok(()),
-            KS_ENGAGED => Err((
+        match self.reconcile_kill_switch_state(conn) {
+            Ok(state) if !state.engaged => Ok(()),
+            Ok(_) => Err((
                 BlockedCode::BlockedKillSwitch,
                 "kill switch global engajado".into(),
             )),
-            _ => {
-                self.nonce_db_healthy.store(false, Ordering::Release);
-                Err((
-                    BlockedCode::BlockedDependencyUnavailable,
-                    "estado do kill switch indisponível ou corrompido".into(),
-                ))
-            }
+            Err(err) => Err((BlockedCode::BlockedDependencyUnavailable, err)),
         }
     }
 
@@ -4451,6 +4489,123 @@ except KillSwitchEngagedError:
             "Gate 0 deve falhar fechado quando o epoch do SHM regredir abaixo do máximo observado: {regressed_decision:?}"
         );
         assert_eq!(executor.dispatcher().count(), 0);
+
+        cleanup_aae_files(&db_path);
+    }
+
+    #[test]
+    fn verify_health_and_global_state_fail_closed_when_shm_epoch_is_newer_and_engaged() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-aae-verify-health-shm-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let shm_path = kill_switch_shm_path_for_db(&db_path);
+        let key = SigningKey::from_bytes(&[0x66; 32]);
+        let store = Ed25519AuthorizationStore::from_signing_key(&key);
+        let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+        let executor =
+            AuthorizedActionExecutor::open_halted(&db_path, mcu, store, CountingDispatcher::new())
+                .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&shm_path)
+                .expect("arquivo SHM deve existir após open_halted")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "página SHM do kill switch deve ser criada com permissão 0o600 em Unix"
+            );
+        }
+
+        let op = AuthenticatedOperator::from_verified_boundary("operator:health-shm-test").unwrap();
+        let disengaged = executor
+            .disengage_kill_switch(
+                &op,
+                "liberando executor para teste de reconciliação SHM",
+                1_000,
+            )
+            .expect("disengage inicial deve ter sucesso");
+        assert!(!disengaged.engaged);
+        assert_eq!(executor.verify_health(), Ok(()));
+
+        // Avança apenas o SHM para KS_ENGAGED em epoch mais novo (50), mantendo SQLite desengajado.
+        let shm_handle = KillSwitchShm::open_existing(&shm_path).unwrap();
+        shm_handle
+            .write_state_monotonic(KS_ENGAGED, 50, 2_000)
+            .expect("avanço monotônico do SHM para KS_ENGAGED epoch 50 deve ter sucesso");
+
+        // 1. verify_health() deve falhar fechado com BlockedKillSwitch e não sobrescrever kill_switch_state.
+        let health_err = executor.verify_health().expect_err(
+            "verify_health() deve falhar fechado quando SHM está engajado em epoch mais novo",
+        );
+        assert_eq!(
+            health_err.0,
+            BlockedCode::BlockedKillSwitch,
+            "verify_health() deve reportar BlockedKillSwitch: {health_err:?}"
+        );
+        assert_eq!(
+            executor.kill_switch_state.load(Ordering::Acquire),
+            KS_ENGAGED,
+            "verify_health() não deve sobrescrever kill_switch_state com SQLite obsoleto"
+        );
+
+        // 2. global_kill_switch_state() deve devolver o estado reconciliado (engaged=true, epoch=50).
+        let reconciled = executor
+            .global_kill_switch_state()
+            .expect("global_kill_switch_state() deve retornar estado reconciliado para KS_ENGAGED");
+        assert!(
+            reconciled.engaged,
+            "global_kill_switch_state() deve refletir SHM engajado: {reconciled:?}"
+        );
+        assert_eq!(
+            reconciled.epoch, 50,
+            "global_kill_switch_state() deve refletir shm_epoch=50: {reconciled:?}"
+        );
+
+        // 3. SHM em KS_UNAVAILABLE (epoch 51) deve falhar fechado em verify_health() e global_kill_switch_state().
+        shm_handle
+            .write_state_monotonic(KS_UNAVAILABLE, 51, 3_000)
+            .expect("avanço monotônico do SHM para KS_UNAVAILABLE epoch 51 deve ter sucesso");
+        let unavailable_health = executor
+            .verify_health()
+            .expect_err("verify_health() deve falhar fechado para KS_UNAVAILABLE no SHM");
+        assert_eq!(
+            unavailable_health.0,
+            BlockedCode::BlockedDependencyUnavailable,
+            "verify_health() deve reportar BlockedDependencyUnavailable para KS_UNAVAILABLE: {unavailable_health:?}"
+        );
+        assert!(
+            executor.global_kill_switch_state().is_err(),
+            "global_kill_switch_state() deve retornar Err quando SHM está em KS_UNAVAILABLE"
+        );
+
+        // 4. SHM corrompido (CRC32C inválido) deve falhar fechado em verify_health() e global_kill_switch_state().
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shm_path)
+                .unwrap();
+            let corrupted = [0xFFu8; crate::kill_switch_shm::KS_SHM_PAGE_BYTES];
+            write_exact_at(&file, &corrupted, 0).unwrap();
+            file.sync_data().unwrap();
+        }
+        let corrupted_health = executor
+            .verify_health()
+            .expect_err("verify_health() deve falhar fechado quando SHM está corrompido");
+        assert_eq!(
+            corrupted_health.0,
+            BlockedCode::BlockedDependencyUnavailable,
+            "verify_health() deve reportar BlockedDependencyUnavailable para SHM corrompido: {corrupted_health:?}"
+        );
+        assert!(
+            executor.global_kill_switch_state().is_err(),
+            "global_kill_switch_state() deve retornar Err quando leitura SHM falha"
+        );
 
         cleanup_aae_files(&db_path);
     }

@@ -2819,6 +2819,7 @@ async fn runtime_binary_wires_quarantine_fanout_and_durable_audit() {
         canonical_digest: Vec::new(),
         signer_public_key: Vec::new(),
         signature: Vec::new(),
+        acal_attestation: None,
     };
     sign_coherence_report(&mut report, &gateway_key);
 
@@ -3934,4 +3935,347 @@ async fn federation_blocks_authority_token_when_acal_monitor_lesioned() {
         outcome.authority_token.kernel_mode,
         REQUIRED_LEAN_KERNEL_MODE
     );
+}
+
+#[tokio::test]
+async fn federation_rejects_authority_token_and_quarantines_on_acal_lesion_or_tau_violation() {
+    use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
+    use arkhe_federation_proto::{
+        sign_coherence_report, verify_quarantine_ack, AcalEpistemicAttestation, CoherenceReport,
+        FederationQuarantineServiceClient,
+    };
+    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService, AcalMonitorSnapshot};
+    use tonic::transport::Endpoint;
+
+    // 1. Nominal AcalMonitorService: AuthorityToken is emitted with valid AcalEpistemicAttestation.
+    let (cfg, gateway_key, _cog_key, _ver_keys, rt_key, _) = spawn_mesh(false, false).await;
+    let acal_monitor = Arc::new(AcalMonitorService::new());
+    let coordinator = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_acal_monitor(acal_monitor.clone());
+
+    let gate = test_gate();
+    let store = InMemoryEvidenceStore::default();
+    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let executor = CountingExecutor {
+        calls: exec_calls.clone(),
+    };
+    let policy = PolicyBinding {
+        policy_id: "fed-policy-v1".into(),
+        version: 1,
+        policy_digest: Digest32([0x55; 32]),
+    };
+    let telemetry_sk = test_telemetry_signing_key();
+    let telemetry_vk = telemetry_sk.verifying_key();
+
+    let intent_ok = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    let telemetry_ok = signed_host_telemetry(&intent_ok, &telemetry_sk);
+    let outcome_ok = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_ok,
+            &telemetry_ok,
+            &telemetry_vk,
+        )
+        .await
+        .expect("nominal ACAL monitor must allow AuthorityToken emission");
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    let issued_att = outcome_ok
+        .bundle
+        .authority_token
+        .acal_attestation
+        .as_ref()
+        .expect("AuthorityToken must carry AcalEpistemicAttestation");
+    assert!(issued_att.ablation_integrity_ok);
+    assert_eq!(issued_att.tau_label, "DERIVADO");
+
+    // 2. Refutation: lesion_metacognition() MUST block AuthorityToken emission fail-closed.
+    assert!(acal_monitor.lesion_metacognition());
+    let mut intent_lesioned = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_lesioned.request_identity = vec![0xA1; 32];
+    sign_work_intent(&mut intent_lesioned, &gateway_key);
+    let telemetry_lesioned = signed_host_telemetry(&intent_lesioned, &telemetry_sk);
+    let err_lesioned = coordinator
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_lesioned,
+            &telemetry_lesioned,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("lesioned ACAL monitor MUST fail closed and never emit AuthorityToken");
+    assert!(
+        matches!(
+            err_lesioned,
+            FederationError::ContractRejected {
+                stage: "acal_monitor",
+                ..
+            } | FederationError::AcalEpistemicViolation { .. }
+        ),
+        "expected fail-closed ACAL rejection on metacognition lesion, got: {err_lesioned:?}"
+    );
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        1,
+        "execution must not occur when ACAL ablation integrity is violated"
+    );
+
+    // 3. Refutation: τ == "CONFIRMADO" without hardware_attested MUST block AuthorityToken emission.
+    struct ForgedConfirmadoMonitor;
+    impl AcalMonitor for ForgedConfirmadoMonitor {
+        fn ingest_acal_telemetry(
+            &self,
+            _telemetry: &AcalTelemetryIpc,
+        ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+            Err(AcalSchemaError::MalformedField("read-only test stub".into()))
+        }
+        fn snapshot(&self) -> AcalMonitorSnapshot {
+            AcalMonitorSnapshot {
+                step_index: 1,
+                previous_focus: None,
+                monitored_evaluations: 1,
+                last_report: None,
+                last_derived_noise_level: Some(0.01),
+                last_tau_label: Some("CONFIRMADO".into()),
+                schema_active: true,
+                process_model_active: true,
+                broadcast_active: true,
+                metacognition_active: true,
+                monitoring_authority: "observational_only".into(),
+            }
+        }
+        fn lesion_metacognition(&self) -> bool {
+            false
+        }
+        fn lesion_broadcast(&self) -> bool {
+            false
+        }
+        fn lesion_attention_schema(&self) -> bool {
+            false
+        }
+        fn lesion_process_self_model(&self) -> bool {
+            false
+        }
+    }
+
+    let coordinator_forged = FederationCoordinator::try_new(cfg.clone())
+        .unwrap()
+        .with_acal_monitor(Arc::new(ForgedConfirmadoMonitor));
+    let mut intent_tau = signed_intent(&gateway_key, PROTOCOL_VERSION);
+    intent_tau.request_identity = vec![0xA2; 32];
+    sign_work_intent(&mut intent_tau, &gateway_key);
+    let telemetry_tau = signed_host_telemetry(&intent_tau, &telemetry_sk);
+    let err_tau = coordinator_forged
+        .execute_federated_work(
+            &gate,
+            &store,
+            &executor,
+            &policy,
+            intent_tau,
+            &telemetry_tau,
+            &telemetry_vk,
+        )
+        .await
+        .expect_err("unattested τ=CONFIRMADO MUST fail closed and never emit AuthorityToken");
+    assert!(
+        matches!(err_tau, FederationError::AcalEpistemicViolation { .. }),
+        "expected AcalEpistemicViolation on unattested CONFIRMADO, got: {err_tau:?}"
+    );
+    assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+    // 4. L10 CoordinatorQuarantineService::report_coherence MUST trigger NetworkQuarantineOrder
+    //    even with healthy scalar coherence_score_e6 when:
+    //    (a) ablation_integrity_ok == false,
+    //    (b) τ == "CONFIRMADO" without hardware_attested,
+    //    (c) cross-instance anti-mimicry calibration divergence exceeds threshold.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let spawn_quarantine_coord = |mut base_cfg: FederationConfig, tag: &'static str| async move {
+        let audit_path = std::env::temp_dir().join(format!(
+            "arkhe-acal-e2e-{tag}-{}.ndjson",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_path);
+        base_cfg.quarantine_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        base_cfg.quarantine_allowed_peers =
+            vec!["runtime.arkhe.local".into(), "gateway.arkhe.local".into()];
+        base_cfg.correlated_audit_path = Some(audit_path);
+        let coord = Arc::new(FederationCoordinator::try_new(base_cfg.clone()).unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (addr, handle) = coord
+            .spawn_quarantine_grpc_server(rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let ch = Endpoint::from_shared(format!("https://{addr}"))
+            .unwrap()
+            .tls_config(base_cfg.mtls.client_tls_config("runtime.arkhe.local"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (coord, FederationQuarantineServiceClient::new(ch), tx, handle)
+    };
+
+    // 4a. Ablation lesion in CoherenceReport with healthy scalar coherence_score_e6 (950_000 >= 750_000).
+    let (coord_lesion, mut client_lesion, tx_l, h_l) =
+        spawn_quarantine_coord(cfg.clone(), "lesion").await;
+    let mut report_lesion = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-lesioned".into(),
+        coherence_score_e6: 950_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "nominal scalar coherence with ACAL lesion".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        acal_attestation: Some(AcalEpistemicAttestation {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: false,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+        }),
+    };
+    sign_coherence_report(&mut report_lesion, &gateway_key);
+    let ack_lesion = client_lesion
+        .report_coherence(report_lesion)
+        .await
+        .expect("report_coherence must accept signed lesion report and trigger quarantine")
+        .into_inner();
+    verify_quarantine_ack(&ack_lesion, &rt_key.verifying_key()).unwrap();
+    assert!(
+        ack_lesion.quarantine_active,
+        "ACAL ablation lesion MUST trigger NetworkQuarantineOrder even when coherence_score_e6 >= threshold_e6"
+    );
+    let order_lesion = coord_lesion
+        .active_quarantine(now_unix)
+        .expect("coordinator must hold active NetworkQuarantineOrder after ACAL lesion");
+    assert!(order_lesion.reason.contains("acal_ablation_lesion"));
+    let _ = tx_l.send(true);
+    let _ = h_l.await;
+
+    // 4b. Unattested τ == "CONFIRMADO" in CoherenceReport with healthy scalar coherence_score_e6.
+    let (coord_tau, mut client_tau, tx_t, h_t) =
+        spawn_quarantine_coord(cfg.clone(), "tau").await;
+    let mut report_tau = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-tau-forged".into(),
+        coherence_score_e6: 950_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "forged confirmado without hardware attestation".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        acal_attestation: Some(AcalEpistemicAttestation {
+            tau_label: "CONFIRMADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 5_000,
+            attestation_digest: Vec::new(),
+        }),
+    };
+    sign_coherence_report(&mut report_tau, &gateway_key);
+    let ack_tau = client_tau
+        .report_coherence(report_tau)
+        .await
+        .expect("report_coherence must trigger quarantine on unattested CONFIRMADO")
+        .into_inner();
+    verify_quarantine_ack(&ack_tau, &rt_key.verifying_key()).unwrap();
+    assert!(ack_tau.quarantine_active);
+    let order_tau = coord_tau
+        .active_quarantine(now_unix)
+        .expect("coordinator must hold active NetworkQuarantineOrder after τ violation");
+    assert!(order_tau.reason.contains("acal_tau_violation"));
+    let _ = tx_t.send(true);
+    let _ = h_t.await;
+
+    // 4c. Cross-instance anti-mimicry calibration divergence triggers quarantine on 2nd instance.
+    let (coord_div, mut client_div, tx_d, h_d) = spawn_quarantine_coord(cfg, "div").await;
+    let mut report_a = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-a".into(),
+        coherence_score_e6: 950_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "nominal calibration inst-a".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        acal_attestation: Some(AcalEpistemicAttestation {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 10_000,
+            attestation_digest: Vec::new(),
+        }),
+    };
+    sign_coherence_report(&mut report_a, &gateway_key);
+    let ack_a = client_div
+        .report_coherence(report_a)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!ack_a.quarantine_active, "single nominal instance must not quarantine");
+
+    let mut report_b = CoherenceReport {
+        protocol_version: PROTOCOL_VERSION.into(),
+        hub_id: "hub-us-east".into(),
+        region_id: "us-east-1".into(),
+        instance_id: "inst-b".into(),
+        coherence_score_e6: 950_000,
+        threshold_e6: 750_000,
+        circuit_breaker_tripped: false,
+        reported_at_unix: now_unix,
+        reason: "divergent calibration inst-b".into(),
+        canonical_digest: Vec::new(),
+        signer_public_key: Vec::new(),
+        signature: Vec::new(),
+        acal_attestation: Some(AcalEpistemicAttestation {
+            tau_label: "DERIVADO".into(),
+            provenance: "in_memory_simulation".into(),
+            ablation_integrity_ok: true,
+            calibration_error_e6: 130_000,
+            attestation_digest: Vec::new(),
+        }),
+    };
+    sign_coherence_report(&mut report_b, &gateway_key);
+    let ack_b = client_div
+        .report_coherence(report_b)
+        .await
+        .unwrap()
+        .into_inner();
+    verify_quarantine_ack(&ack_b, &rt_key.verifying_key()).unwrap();
+    assert!(
+        ack_b.quarantine_active,
+        "cross-instance anti-mimicry calibration divergence MUST trigger NetworkQuarantineOrder"
+    );
+    let order_div = coord_div
+        .active_quarantine(now_unix)
+        .expect("coordinator must hold active NetworkQuarantineOrder after calibration divergence");
+    assert!(order_div
+        .reason
+        .contains("acal_cross_instance_calibration_divergence"));
+    let _ = tx_d.send(true);
+    let _ = h_d.await;
 }

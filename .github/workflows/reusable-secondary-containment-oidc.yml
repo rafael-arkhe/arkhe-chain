@@ -52,15 +52,13 @@ jobs:
         id: canonical
         env:
           INPUT_CANONICAL_REF: ${{ inputs.canonical_ref }}
-          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
-          if [[ -n "$INPUT_CANONICAL_REF" ]]; then
-            echo "ref=${INPUT_CANONICAL_REF}" >> "$GITHUB_OUTPUT"
-          else
-            extracted="${WORKFLOW_REF##*@}"
-            echo "ref=${extracted}" >> "$GITHUB_OUTPUT"
+          if [[ ! "$INPUT_CANONICAL_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Chamador deve informar inputs.canonical_ref com o SHA imutável de 40 caracteres de rafael-arkhe/arkhe-chain (recebido: '${INPUT_CANONICAL_REF}')."
+            exit 1
           fi
+          echo "ref=${INPUT_CANONICAL_REF}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout do manifesto canônico e validador (rafael-arkhe/arkhe-chain)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

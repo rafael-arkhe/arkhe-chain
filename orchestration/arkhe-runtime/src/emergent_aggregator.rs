@@ -1,7 +1,8 @@
 //! Fail-closed cross-instance correlated audit sink and emergent effect aggregator (Layer L10).
 
 use arkhe_federation_proto::{
-    verify_correlated_audit_record, CorrelatedAuditRecord, EffectVector, EmergentInvariantVerdict,
+    validate_acal_tau_discipline, verify_correlated_audit_record, AcalEpistemicAttestation,
+    CorrelatedAuditRecord, EffectVector, EmergentInvariantVerdict,
 };
 use async_trait::async_trait;
 use ed25519_dalek::VerifyingKey;
@@ -118,6 +119,17 @@ pub trait EmergentEffectAggregator: Send + Sync {
     ) -> Result<EmergentInvariantVerdict, String>;
 }
 
+/// Canonical JSON serialization of [`AcalEpistemicAttestation`] for NDJSON persistence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedAcalEpistemicAttestation {
+    pub tau_label: String,
+    pub provenance: String,
+    pub ablation_integrity_ok: bool,
+    pub calibration_error_e6: u64,
+    #[serde(default)]
+    pub attestation_digest_hex: String,
+}
+
 /// Canonical JSON serialization of a [`CorrelatedAuditRecord`] for append-only NDJSON persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersistedCorrelatedAuditLine {
@@ -135,6 +147,8 @@ pub struct PersistedCorrelatedAuditLine {
     pub canonical_digest_hex: String,
     pub signer_public_key_hex: String,
     pub signature_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_attestation: Option<PersistedAcalEpistemicAttestation>,
 }
 
 impl PersistedCorrelatedAuditLine {
@@ -155,10 +169,30 @@ impl PersistedCorrelatedAuditLine {
             canonical_digest_hex: hex::encode(&record.canonical_digest),
             signer_public_key_hex: hex::encode(&record.signer_public_key),
             signature_hex: hex::encode(&record.signature),
+            acal_attestation: record.acal_attestation.as_ref().map(|att| {
+                PersistedAcalEpistemicAttestation {
+                    tau_label: att.tau_label.clone(),
+                    provenance: att.provenance.clone(),
+                    ablation_integrity_ok: att.ablation_integrity_ok,
+                    calibration_error_e6: att.calibration_error_e6,
+                    attestation_digest_hex: hex::encode(&att.attestation_digest),
+                }
+            }),
         }
     }
 
     pub fn to_proto(&self) -> Result<CorrelatedAuditRecord, String> {
+        let acal_attestation = match self.acal_attestation.as_ref() {
+            Some(att) => Some(AcalEpistemicAttestation {
+                tau_label: att.tau_label.clone(),
+                provenance: att.provenance.clone(),
+                ablation_integrity_ok: att.ablation_integrity_ok,
+                calibration_error_e6: att.calibration_error_e6,
+                attestation_digest: hex::decode(&att.attestation_digest_hex)
+                    .map_err(|e| e.to_string())?,
+            }),
+            None => None,
+        };
         Ok(CorrelatedAuditRecord {
             protocol_version: self.protocol_version.clone(),
             instance_id: self.instance_id.clone(),
@@ -175,6 +209,7 @@ impl PersistedCorrelatedAuditLine {
             signer_public_key: hex::decode(&self.signer_public_key_hex)
                 .map_err(|e| e.to_string())?,
             signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+            acal_attestation,
         })
     }
 }
@@ -315,6 +350,12 @@ pub fn verify_correlated_audit_log(
         })?;
         let digest = verify_correlated_audit_record(rec, vk)
             .map_err(|e| format!("line {}: {e}", idx + 1))?;
+        if rec.error_code.is_empty() {
+            if let Some(att) = rec.acal_attestation.as_ref() {
+                validate_acal_tau_discipline(att)
+                    .map_err(|e| format!("line {}: {e}", idx + 1))?;
+            }
+        }
         let expected_prev = last_hash_by_instance
             .get(&rec.instance_id)
             .copied()

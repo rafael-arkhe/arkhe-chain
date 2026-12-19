@@ -617,10 +617,16 @@ pub struct TensorRtYoloV8Config {
     pub gpu_device_id: u32,
     #[serde(default = "default_ipc_timeout_ms")]
     pub ipc_timeout_ms: u64,
+    #[serde(default = "default_shm_prefix")]
+    pub shm_prefix: String,
 }
 
 fn default_ipc_timeout_ms() -> u64 {
     DEFAULT_IPC_TIMEOUT_MS
+}
+
+fn default_shm_prefix() -> String {
+    "vis".to_string()
 }
 
 impl Default for TensorRtYoloV8Config {
@@ -632,6 +638,7 @@ impl Default for TensorRtYoloV8Config {
             max_disparity_px: 64,
             gpu_device_id: 0,
             ipc_timeout_ms: DEFAULT_IPC_TIMEOUT_MS,
+            shm_prefix: default_shm_prefix(),
         }
     }
 }
@@ -715,13 +722,15 @@ impl TensorRtYoloV8GpuStereoBackend {
         }
 
         let total_shm_bytes = required_stride.saturating_mul(SHM_RING_SLOTS);
-        let shm = arkhe_perception_posix::PosixShmRegion::create("vis", total_shm_bytes).map_err(
-            |err| {
-                VisionBackendError::HardwareUnavailable(format!(
-                    "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
-                ))
-            },
-        )?;
+        let shm = arkhe_perception_posix::PosixShmRegion::create(
+            &self.config.shm_prefix,
+            total_shm_bytes,
+        )
+        .map_err(|err| {
+            VisionBackendError::HardwareUnavailable(format!(
+                "falha ao criar região POSIX shm ({total_shm_bytes} bytes): {err}"
+            ))
+        })?;
 
         let mut cmd = if self
             .config
