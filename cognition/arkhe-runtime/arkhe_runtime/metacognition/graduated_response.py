@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import math
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
@@ -203,23 +204,27 @@ class DitlReplayRegistry:
     """Single-use anti-replay registry for verified DITL approval envelopes."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._consumed_keys: set[str] = set()
 
     @property
     def consumed_count(self) -> int:
-        return len(self._consumed_keys)
+        with self._lock:
+            return len(self._consumed_keys)
 
     def is_consumed(self, replay_key: str) -> bool:
-        return replay_key in self._consumed_keys
+        with self._lock:
+            return replay_key in self._consumed_keys
 
     def consume(self, replay_key: str) -> None:
         if not isinstance(replay_key, str) or not replay_key.strip():
             raise ValueError("invalid_ditl_replay_key: replay key must be non-empty.")
-        if replay_key in self._consumed_keys:
-            raise ValueError(
-                f"ditl_approval_replay: DITL approval '{replay_key}' has already been consumed."
-            )
-        self._consumed_keys.add(replay_key)
+        with self._lock:
+            if replay_key in self._consumed_keys:
+                raise ValueError(
+                    f"ditl_approval_replay: DITL approval '{replay_key}' has already been consumed."
+                )
+            self._consumed_keys.add(replay_key)
 
 
 @dataclass(frozen=True)
