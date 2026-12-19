@@ -19,6 +19,7 @@ import { evaluationOverview, readEvaluation, createStudy, createCycle, replayBas
 import { createInvitation, revokeInvitation as revokeCredentialInvitation, inspectInvitation, requestCredential, credentialOverview, approvalChallenge, approveCredential, rejectCredential, exportTrust, keyFingerprint } from './credentials.mjs';
 import { listTeamMembers, listTeamInvitations, createBatchInvitations, revokeInvitation, roleChangeChallenge, executeRoleChange } from './team.mjs';
 import { listApiKeys, createApiKey, rotateApiKey, revokeApiKey } from './api-keys.mjs';
+import { apiTokensConfig, listCallerTokens, mintApiToken, revokeApiToken } from './api-tokens.mjs';
 import { createAuditExportJob, listAuditExportJobs, getAuditExportJob, signAuditExportJob, retryAuditExportJob, readAuditExportDownload } from './audit-exports.mjs';
 export const origin = () => process.env.ARKHE_INTRA_ORIGIN || 'http://127.0.0.1:3003';
 export const allowedOrigins = () => new Set([
@@ -138,6 +139,13 @@ async function dispatch(request, segments = []) {
       if (segments[2] === 'execute') return json(executeAccountAction(user,segments[1],await body(request)));
     }
     if (path === 'credentials/me' && method === 'GET') return json({ ...user, fingerprint: keyFingerprint(user.publicKey), status: 'active' });
+    if (path === 'credentials/tokens/config' && method === 'GET') return json(apiTokensConfig());
+    if (path === 'credentials/tokens' && method === 'GET') {
+      const result = await listCallerTokens(user);
+      return json(result, result.httpStatus);
+    }
+    if (path === 'credentials/tokens' && method === 'POST') return json(await mintApiToken(user, await body(request)), 201);
+    if (path === 'credentials/tokens/revoke' && method === 'POST') return json(await revokeApiToken(user, await body(request)));
     if (segments[0] === 'credentials' && segments[1] === 'api-keys') {
       demand(user.role === 'owner', 403, 'Chaves de API exigem governança.');
       if (segments.length === 2 && method === 'GET') return json({ keys: listApiKeys(user) });

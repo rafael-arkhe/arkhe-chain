@@ -283,12 +283,107 @@ export function apiTokensConfig() {
  */
 export async function listCallerTokens(user) {
   check(Boolean(user?.id), 401, 'Entre com sua conta para listar tokens.');
-  return createCallerTokensFailureResult(
-    'unavailable',
-    CALLER_TOKEN_LIST_UNAVAILABLE_MESSAGE,
-    'TOKEN_LIST_UNSUPPORTED',
-    501,
-  );
+
+  const rawBaseUrl = (process.env.ARKHE_PROVENANCE_API_URL || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\/[^\s/]+(?::\d+)?(?:\/[^\s]*)?$/.test(rawBaseUrl)) {
+    return createCallerTokensFailureResult(
+      'unavailable',
+      CALLER_TOKEN_LIST_UNCONFIGURED_MESSAGE,
+      'PROVENANCE_API_UNCONFIGURED',
+      503,
+    );
+  }
+
+  const auth = provenanceAuthHeader();
+  let response;
+  try {
+    response = await fetch(`${rawBaseUrl}/v1/auth/tokens`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        Accept: 'application/json',
+        ...(auth ? { Authorization: auth } : {}),
+      },
+    });
+  } catch {
+    return createCallerTokensFailureResult(
+      'error',
+      CALLER_TOKEN_LIST_UNREACHABLE_MESSAGE,
+      'TOKEN_LIST_UNREACHABLE',
+      502,
+    );
+  }
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  if (response.status === 404 || response.status === 501) {
+    const upstreamMessage =
+      payload && typeof payload === 'object' && typeof payload.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : '';
+    const upstreamCode =
+      payload && typeof payload === 'object' && typeof payload.code === 'string' && payload.code.trim()
+        ? payload.code.trim()
+        : 'TOKEN_LIST_UNSUPPORTED';
+    return createCallerTokensFailureResult(
+      'unavailable',
+      upstreamMessage || CALLER_TOKEN_LIST_UNAVAILABLE_MESSAGE,
+      upstreamCode,
+      response.status,
+    );
+  }
+
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 500 ? response.status : 502;
+    const upstreamMessage =
+      payload && typeof payload === 'object' && typeof payload.error === 'string' && payload.error.trim()
+        ? payload.error.trim()
+        : '';
+    const upstreamCode =
+      payload && typeof payload === 'object' && typeof payload.code === 'string' && payload.code.trim()
+        ? payload.code.trim()
+        : 'TOKEN_LIST_FAILED';
+    return createCallerTokensFailureResult(
+      'error',
+      upstreamMessage || CALLER_TOKEN_LIST_ERROR_MESSAGE,
+      upstreamCode,
+      status,
+    );
+  }
+
+  const rawItems = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object' && Array.isArray(payload.tokens)
+      ? payload.tokens
+      : payload && typeof payload === 'object' && Array.isArray(payload.items)
+        ? payload.items
+        : null;
+
+  if (!rawItems) {
+    return createCallerTokensFailureResult(
+      'error',
+      'Resposta inválida do serviço ao listar CallerTokens.',
+      'TOKEN_LIST_INVALID_RESPONSE',
+      502,
+    );
+  }
+
+  const tokens = rawItems
+    .map(item => normalizeCallerTokenMetadata(item))
+    .filter(/** @returns {item is CallerTokenMetadata} */ item => item !== null);
+
+  return {
+    status: 'ok',
+    tokens,
+    error: null,
+    code: null,
+    httpStatus: 200,
+  };
 }
 
 export async function mintApiToken(user, input) {
