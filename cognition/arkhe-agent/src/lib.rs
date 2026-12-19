@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(unused_must_use)]
 
 use arkhe_cognition_sdk::{work::WorkIntent, worker::WorkerExecutionRecord, Digest32};
 use arkhe_learning::{
@@ -250,6 +251,7 @@ pub fn execute_attention_process_step<M: AttentionSchemaSelfModel>(
 /// Mantém aderência estrita ao ADR-001: esta função não concede autoridade de
 /// execução ou assinatura; apenas encaminha o evento de broadcast para
 /// monitoramento metacognitivo.
+#[must_use = "ACAL ablation/broadcast results must be verified fail-closed"]
 pub fn broadcast_plan_to_metacognition<M: BroadcastToMetacognition>(
     plan: &Plan,
     monitor: &mut M,
