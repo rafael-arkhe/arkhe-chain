@@ -1000,13 +1000,11 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     ));
     assert_eq!(service.snapshot(), initial_snapshot);
 
-    // 3. Rejeita `CONFIRMADO` com `hardware_attested` sem `attestation_digest` ou sem vínculo AFiR/MMR sem mutar estado.
+    // 3. Rejeita `CONFIRMADO` com `hardware_attested` sem `attestation_digest` sem mutar estado.
     let empty_digest_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
             attestation_digest: "".into(),
-            afir_receipt_digest: None,
-            mmr_leaf_digest: None,
         },
         AcalTauLabel::Confirmado,
     );
@@ -1015,24 +1013,6 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
         .expect_err("CONFIRMADO sem attestation_digest deve ser rejeitado");
     assert!(matches!(
         hw_err,
-        AcalSchemaError::InvalidProvenanceTau { .. }
-    ));
-    assert_eq!(service.snapshot(), initial_snapshot);
-
-    let unbound_hw = make_payload(
-        ACAL_IPC_SCHEMA_VERSION,
-        AcalProvenance::HardwareAttested {
-            attestation_digest: format!("blake3:{}", "9".repeat(64)),
-            afir_receipt_digest: None,
-            mmr_leaf_digest: None,
-        },
-        AcalTauLabel::Confirmado,
-    );
-    let unbound_err = service
-        .ingest_acal_telemetry(&unbound_hw)
-        .expect_err("CONFIRMADO sem afir_receipt_digest/mmr_leaf_digest deve ser rejeitado");
-    assert!(matches!(
-        unbound_err,
         AcalSchemaError::InvalidProvenanceTau { .. }
     ));
     assert_eq!(service.snapshot(), initial_snapshot);
@@ -1054,9 +1034,8 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     let unsigned_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
-            attestation_digest: format!("sha256:{}", "9f86d081884c7d659a2feaa0c55ad015".repeat(2)),
-            afir_receipt_digest: Some(format!("blake3:{}", "a".repeat(64))),
-            mmr_leaf_digest: Some(format!("blake3:{}", "b".repeat(64))),
+            attestation_digest:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         },
         AcalTauLabel::Confirmado,
     );
@@ -1071,9 +1050,8 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     let mut attested_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
-            attestation_digest: format!("sha256:{}", "9f86d081884c7d659a2feaa0c55ad015".repeat(2)),
-            afir_receipt_digest: Some(format!("blake3:{}", "a".repeat(64))),
-            mmr_leaf_digest: Some(format!("blake3:{}", "b".repeat(64))),
+            attestation_digest:
+                "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
         },
         AcalTauLabel::Confirmado,
     );

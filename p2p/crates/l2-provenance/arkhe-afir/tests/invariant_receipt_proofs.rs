@@ -137,90 +137,112 @@ fn host_afir_signer_rejects_missing_stale_abi_and_nonzero_invariant_proofs() {
 }
 
 #[test]
-fn mldsa65_afir_receipt_binds_acal_evidence_and_rejects_unbound_confirmado_or_tampering() {
-    use arkhe_afir::AcalEvidenceBinding;
+fn rejects_tampered_acal_binding_in_afir_receipt() {
+    use arkhe_afir::{AcalEvidenceBinding, AcalReceiptError};
+    use arkhe_cognition_bridge::{AcalProvenance, AcalTauLabel};
 
     let keypair = MlDsa65KeyPair::generate();
     let trusted = vec![keypair.public.clone()];
     let signer = AfirSigner::new(keypair);
     let record = make_verified_worker_record();
 
-    // 1. Rejeita CONFIRMADO em simulação em memória ou sem hardware_attestation_digest.
-    let unbound_confirmado = AcalEvidenceBinding {
-        acal_observation_digest: [0x22; 32],
-        mmr_leaf_digest: [0x33; 32],
-        tau_status: "CONFIRMADO".into(),
-        provenance: "in_memory_simulation".into(),
-        hardware_attestation_digest: None,
+    let quote_digest = [0x42u8; 32];
+    let quote_hex = format!("sha256:{}", hex::encode(quote_digest));
+    let binding = AcalEvidenceBinding {
+        acal_digest: [0xA1; 32],
+        tau_label: AcalTauLabel::Confirmado,
+        provenance: AcalProvenance::HardwareAttested {
+            attestation_digest: quote_hex,
+        },
+        mmr_leaf_hash: [0xB2; 32],
+        tee_quote_digest: Some(quote_digest),
     };
-    assert!(matches!(
-        signer.issue_invariant_acal_bound_receipt(
+
+    let bound = signer
+        .issue_acal_bound_receipt(
             "sess-acal-001",
             1,
-            1_760_000_000,
-            [0x12; 16],
+            1_760_000_100,
+            [0x22; 16],
             "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             &record,
-            &unbound_confirmado,
-        ),
-        Err(InvariantReceiptError::InvalidAcalBinding(_))
+            &binding,
+        )
+        .expect("recibo AFiR ML-DSA-65 com binding ACAL válido deve ser emitido");
+
+    AfirVerifier::verify_acal_bound_receipt(&bound, &trusted)
+        .expect("verificação offline ML-DSA-65 + binding ACAL deve passar");
+
+    // 1. Alterar acal_digest pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_digest = bound.clone();
+    tampered_digest.acal_binding.acal_digest[0] ^= 0xFF;
+    assert!(matches!(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_digest, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
     ));
 
-    let hw_missing_digest = AcalEvidenceBinding {
-        acal_observation_digest: [0x22; 32],
-        mmr_leaf_digest: [0x33; 32],
-        tau_status: "CONFIRMADO".into(),
-        provenance: "hardware_attested".into(),
-        hardware_attestation_digest: None,
-    };
+    // 2. Alterar tau_label pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_tau = bound.clone();
+    tampered_tau.acal_binding.tau_label = AcalTauLabel::Derivado;
     assert!(matches!(
-        signer.issue_invariant_acal_bound_receipt(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_tau, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
+    ));
+
+    // 3. Alterar mmr_leaf_hash pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_mmr = bound.clone();
+    tampered_mmr.acal_binding.mmr_leaf_hash[31] ^= 0x01;
+    assert!(matches!(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_mmr, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
+    ));
+
+    // 4. Confirmado sem tee_quote_digest ou com tee_quote_digest zerado falha fechado na emissão.
+    let mut missing_quote = binding.clone();
+    missing_quote.tee_quote_digest = None;
+    assert!(matches!(
+        signer.issue_acal_bound_receipt(
             "sess-acal-002",
             2,
-            1_760_000_001,
-            [0x13; 16],
-            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            1_760_000_101,
+            [0x23; 16],
+            "cid",
             &record,
-            &hw_missing_digest,
+            &missing_quote,
         ),
-        Err(InvariantReceiptError::InvalidAcalBinding(_))
+        Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest)
     ));
 
-    // 2. Emite e verifica recibo ML-DSA-65 vinculado a ACAL hardware_attested + CONFIRMADO.
-    let valid_binding = AcalEvidenceBinding {
-        acal_observation_digest: [0x44; 32],
-        mmr_leaf_digest: [0x55; 32],
-        tau_status: "CONFIRMADO".into(),
-        provenance: "hardware_attested".into(),
-        hardware_attestation_digest: Some([0x66; 32]),
-    };
-    let bound = signer
-        .issue_invariant_acal_bound_receipt(
+    let mut zero_quote = binding.clone();
+    zero_quote.tee_quote_digest = Some([0u8; 32]);
+    assert!(matches!(
+        signer.issue_acal_bound_receipt(
             "sess-acal-003",
             3,
-            1_760_000_002,
-            [0x14; 16],
-            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            1_760_000_102,
+            [0x24; 16],
+            "cid",
             &record,
-            &valid_binding,
-        )
-        .expect("recibo AFiR ML-DSA-65 vinculado a ACAL válido deve ser emitido");
-
-    AfirVerifier::verify_invariant_bound_receipt(&bound, &trusted)
-        .expect("verificação offline de recibo AFiR vinculado a ACAL deve passar");
-
-    // 3. Adulteração pós-assinatura em mmr_leaf_digest ou remoção de acal_binding falha com BindingMismatch.
-    let mut tampered = bound.clone();
-    tampered.acal_binding.as_mut().unwrap().mmr_leaf_digest[0] ^= 0xFF;
-    assert!(matches!(
-        AfirVerifier::verify_invariant_bound_receipt(&tampered, &trusted),
-        Err(InvariantReceiptError::BindingMismatch)
+            &zero_quote,
+        ),
+        Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest)
     ));
 
-    let mut stripped = bound;
-    stripped.acal_binding = None;
+    // 5. Confirmado com attestation_digest arbitrário (não-hex 32 bytes) falha fechado.
+    let mut arbitrary_attestation = binding;
+    arbitrary_attestation.provenance = AcalProvenance::HardwareAttested {
+        attestation_digest: "arbitrary-unverified-string".into(),
+    };
     assert!(matches!(
-        AfirVerifier::verify_invariant_bound_receipt(&stripped, &trusted),
-        Err(InvariantReceiptError::BindingMismatch)
+        signer.issue_acal_bound_receipt(
+            "sess-acal-004",
+            4,
+            1_760_000_103,
+            [0x25; 16],
+            "cid",
+            &record,
+            &arbitrary_attestation,
+        ),
+        Err(AcalReceiptError::InvalidProvenanceTau(_))
     ));
 }

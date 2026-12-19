@@ -5,12 +5,18 @@ import {ActionGate} from "../src/ActionGate.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {AutomataDcapQuoteAdapter} from "../src/AutomataDcapQuoteAdapter.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
-import {MockChatModel} from "../src/MockChatModel.sol";
+import {EIP1271Verifier} from "../src/EIP1271Verifier.sol";
+import {HtnStepVerifier} from "../src/HtnStepVerifier.sol";
+import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
 import {ModelRegistry} from "../src/ModelRegistry.sol";
+import {P256Verifier} from "../src/P256Verifier.sol";
+import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
 import {SeamS6AxiomaticCore} from "../src/SeamS6AxiomaticCore.sol";
 import {SeamS7AuthorityVerifier} from "../src/SeamS7AuthorityVerifier.sol";
+import {SignatureVerifierRouter} from "../src/SignatureVerifierRouter.sol";
 import {WavsSgxTeeVerifier} from "../src/WavsSgxTeeVerifier.sol";
+import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 interface VmDeployStage3 {
     function startBroadcast(uint256 privateKey) external;
@@ -19,8 +25,22 @@ interface VmDeployStage3 {
 }
 
 /// @title DeployStage3
-/// @notice Script Foundry para deploy do AGIEVM Stage 3 com `SafetyPlane` unificado e `ActionGate`.
+/// @notice Script Foundry para deploy completo do AGIEVM Stage 3 com `SignatureVerifierRouter`,
+///         `WormGraphReceiptAnchor`, `HtnStepVerifier`, `SafetyPlane` unificado e modelo explícito.
 contract DeployStage3 {
+    error MissingChatModel();
+    error MissingEd25519Verifier();
+
+    struct Deployment {
+        AegisPolicyRegistry policyRegistry;
+        SafetyPlane safetyPlane;
+        SignatureVerifierRouter verifierRouter;
+        ModelRegistry registry;
+        ActionGate gate;
+        WormGraphReceiptAnchor receiptAnchor;
+        HtnStepVerifier htnStepVerifier;
+    }
+
     VmDeployStage3 private constant vm = VmDeployStage3(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
@@ -32,7 +52,8 @@ contract DeployStage3 {
     bytes32 public constant DEFAULT_POLICY_ID = keccak256("policy-aegis-stage3-default");
     bytes32 public constant DEFAULT_POLICY_SCOPE = keccak256("scope:agievm:stage3-default");
     bytes32 public constant DEFAULT_POLICY_HASH = keccak256("aegis-policy-v1");
-    bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-mock-v0");
+    bytes32 public constant DEFAULT_MODEL_ID = keccak256("chatevm-stage3-v1");
+    uint256 public constant DEFAULT_MAX_GAS = 500_000;
     bytes32 public constant CANONICAL_CONSTITUTIONAL_ROOT =
         0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e;
     uint256 public constant DEFAULT_AUTOMATA_GAS_CAP = 5_000_000;
@@ -51,20 +72,24 @@ contract DeployStage3 {
         address wavsTeeVerifier;
     }
 
-    function run(address stylusP256Verifier, bool enableRip7212)
+    /// @notice Implanta a pilha AGIEVM Stage 3 completa exigindo modelo explícito e verificador Ed25519.
+    /// @dev Não faz fallback silencioso para `MockChatModel` em nenhum ambiente.
+    function run(address chatModel, address ed25519Verifier, address stylusP256Verifier, bool enableRip7212)
         external
-        returns (
-            SafetyPlane safetyPlane,
-            ECDSAVerifier verifier,
-            ModelRegistry registry,
-            MockChatModel mockModel,
-            ActionGate gate
-        )
+        returns (Deployment memory deployed)
     {
+        if (chatModel == address(0) || chatModel.code.length == 0) {
+            revert MissingChatModel();
+        }
+        if (ed25519Verifier == address(0)) {
+            revert MissingEd25519Verifier();
+        }
+
         address guardian = vm.addr(ANVIL_DEFAULT_PK);
         vm.startBroadcast(ANVIL_DEFAULT_PK);
 
         AegisPolicyRegistry policyRegistry = new AegisPolicyRegistry();
+        // Conversão segura para uint64 (timestamp Unix cabe até o ano 584942417355).
         // forge-lint: disable-next-line(unsafe-typecast)
         uint64 expiresAt = uint64(block.timestamp) + 365 days;
         uint256 policyVersion = policyRegistry.registerPolicy(
@@ -76,23 +101,38 @@ contract DeployStage3 {
             DEFAULT_POLICY_HASH
         );
 
-        safetyPlane = new SafetyPlane(policyRegistry);
-        verifier = new ECDSAVerifier();
-        safetyPlane.setSignatureVerifier(verifier);
+        ECDSAVerifier ecdsaVerifier = new ECDSAVerifier();
+        EIP1271Verifier eip1271Verifier = new EIP1271Verifier(0);
+        P256Verifier p256Verifier = new P256Verifier();
+        SignatureVerifierRouter router = new SignatureVerifierRouter(
+            ecdsaVerifier, eip1271Verifier, p256Verifier, ISignatureVerifier(ed25519Verifier)
+        );
+
+        SafetyPlane safetyPlane = new SafetyPlane(policyRegistry);
+        safetyPlane.setSignatureVerifier(router);
         safetyPlane.configureWardenTriumvirate(guardian, ANVIL_WARDEN_2, ANVIL_WARDEN_3);
         safetyPlane.setActivePolicy(DEFAULT_POLICY_ID, policyVersion);
         safetyPlane.setWindowConfig(60, 1_000);
         safetyPlane.setModelWindowBudget(DEFAULT_MODEL_ID, 500);
+        safetyPlane.setDefaultMaxGas(DEFAULT_MAX_GAS);
 
-        registry = new ModelRegistry();
-        mockModel = new MockChatModel(
-            "mock-chatevm-stage3", bytes("agievm-stage3-mock-reply"), keccak256("agievm-stage3-seed-salt")
-        );
-        registry.setModel(DEFAULT_MODEL_ID, address(mockModel));
+        ModelRegistry registry = new ModelRegistry();
+        registry.setModel(DEFAULT_MODEL_ID, chatModel);
         safetyPlane.setModelAllowed(DEFAULT_MODEL_ID, true);
 
-        gate = new ActionGate(safetyPlane, verifier, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
+        ActionGate gate = new ActionGate(safetyPlane, router, registry, DEFAULT_GATE_VERSION, DEFAULT_POLICY_ID);
         gate.setPolicyRegistry(policyRegistry);
+        gate.setDefaultActionScope(DEFAULT_POLICY_SCOPE);
+        gate.setVerifier(ReasonCodes.SCHEME_EIP1271, address(router));
+        gate.setVerifier(ReasonCodes.SCHEME_P256_SECP256R1, address(router));
+        gate.setVerifier(ReasonCodes.SCHEME_ED25519, address(router));
+
+        WormGraphReceiptAnchor receiptAnchor = new WormGraphReceiptAnchor(address(gate));
+        gate.setReceiptAnchor(receiptAnchor);
+
+        HtnStepVerifier htnStepVerifier = new HtnStepVerifier(address(gate), receiptAnchor);
+        gate.setHtnStepVerifier(htnStepVerifier);
+
         safetyPlane.setAuthorizedGate(address(gate));
 
         SeamS6AxiomaticCore seamS6 = new SeamS6AxiomaticCore(CANONICAL_CONSTITUTIONAL_ROOT, guardian);
@@ -111,6 +151,16 @@ contract DeployStage3 {
         }
 
         vm.stopBroadcast();
+
+        deployed = Deployment({
+            policyRegistry: policyRegistry,
+            safetyPlane: safetyPlane,
+            verifierRouter: router,
+            registry: registry,
+            gate: gate,
+            receiptAnchor: receiptAnchor,
+            htnStepVerifier: htnStepVerifier
+        });
     }
 
     /// @notice Implanta `AutomataDcapQuoteAdapter` para uma rede AGIEVM customizada, vinculando o endereço

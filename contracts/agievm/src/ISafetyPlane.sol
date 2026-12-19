@@ -128,3 +128,34 @@ interface ISafetyPlane is IGuardianHierarchy {
         ComplianceContext calldata compliance
     ) external view returns (bool allowed, bytes32 reasonCode, bytes32 vetoReason);
 }
+
+/// @title ISafetyPlaneV2
+/// @notice Extensão retrocompatível de `ISafetyPlane` com validação de `actionScope` e teto `maxGas` por modelo.
+interface ISafetyPlaneV2 is ISafetyPlane {
+    /// @notice Avaliação somente leitura incluindo validação de `actionScope` contra a política Aegis ativa.
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param actionScope Escopo canônico da ação exigido pela política Aegis ativa.
+    /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
+    /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
+    function isActionAllowed(bytes32 proposalHash, bytes32 modelId, bytes32 actionScope)
+        external
+        view
+        returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Avaliação transacional única (M1) incluindo validação de `actionScope` contra `PolicyRecord.actionScope`.
+    /// @param proposalHash Hash canônico da proposta de ação.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @param signerKey Chave derivada do esquema e chave pública do signatário.
+    /// @param actionScope Escopo canônico da ação exigido pela política Aegis ativa.
+    /// @return allowed Verdadeiro se a ação estiver autorizada pelo plano de segurança.
+    /// @return reasonCode Código canônico APPROVED, SAFETY_VETO ou REJECTED_*.
+    function evaluateAction(bytes32 proposalHash, bytes32 modelId, bytes32 signerKey, bytes32 actionScope)
+        external
+        returns (bool allowed, bytes32 reasonCode);
+
+    /// @notice Retorna o limite efetivo de gás (`modelMaxGas[modelId]` ou `defaultMaxGas`) para `IChatModel.chat`.
+    /// @param modelId Identificador imutável do modelo no ModelRegistry.
+    /// @return maxGas Teto de gás configurado (0 indica ausência de teto explícito).
+    function effectiveMaxGas(bytes32 modelId) external view returns (uint256 maxGas);
+}

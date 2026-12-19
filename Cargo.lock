@@ -1120,6 +1120,7 @@ name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
  "arkhe-agi-invariant-plane",
+ "arkhe-cognition-bridge",
  "arkhe-cognition-sdk",
  "arkhe-core",
  "arkhe-crypto",
@@ -2686,7 +2687,6 @@ version = "0.1.0"
 dependencies = [
  "arkhe-afir",
  "arkhe-agent",
- "arkhe-agi-invariant-plane",
  "arkhe-agi-lean-bridge",
  "arkhe-attestation-daemon",
  "arkhe-cognition-bridge",
@@ -2702,7 +2702,6 @@ dependencies = [
  "arkhe-l10n",
  "arkhe-learning",
  "arkhe-metacognition",
- "arkhe-mmr",
  "arkhe-observability",
  "arkhe-onchain-client",
  "arkhe-perception",

@@ -834,6 +834,233 @@ class Stage1HTNAndEpisodicMemoryTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 anvil_proc.kill()
 
+    def test_action_gate_client_v2_preserves_scope_plan_step_and_causal_parents(self):
+        from arkhe_runtime.action_gate_client import (
+            _COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR,
+            _EXECUTE_REQUEST_V2_SELECTOR,
+            CAP_HTN_STEP,
+            DEFAULT_ACTION_SCOPE_HEX,
+            encode_execute_request_v2_calldata,
+        )
+
+        # Valida seletores ABI canônicos alinhados a `forge inspect ActionGate methodIdentifiers`.
+        self.assertEqual(_COMPUTE_REQUEST_V2_MESSAGE_HASH_SELECTOR.hex(), "83aaa300")
+        self.assertEqual(_EXECUTE_REQUEST_V2_SELECTOR.hex(), "923a4c9e")
+
+        sim = LocalActionGateSimulator()
+        memory = EpisodicMemoryAdapter(transport=sim.rpc_transport)
+        custom_scope = keccak256_hex(b"scope:agievm:stage3-default")
+        plan_id = keccak256_hex(b"htn-plan-python-v2")
+        parent_receipt = keccak256_hex(b"parent-receipt-step-1")
+
+        client = ActionGateClient(
+            executor=sim.execute,
+            action_scope=custom_scope,
+            plan_id=plan_id,
+            enable_htn_step=True,
+        )
+        adapter = EvmActionGateAdapter(client, episodic_memory=memory)
+
+        res = adapter.execute_action(
+            goal="COMPETENCE",
+            anchor_state="NOMINAL_ACTIVE",
+            action="OPTIMIZE_CONGESTION",
+            telemetry=NOMINAL,
+            step_index=2,
+            causal_parents=(parent_receipt,),
+        )
+        self.assertTrue(res.approved)
+        self.assertIsNotNone(client.last_request_v2)
+        assert client.last_request_v2 is not None
+        self.assertEqual(client.last_request_v2["action_scope"], custom_scope)
+        self.assertEqual(client.last_request_v2["plan_id"], plan_id)
+        self.assertEqual(client.last_request_v2["step_index"], 2)
+        self.assertEqual(client.last_request_v2["parent_receipt_hash"], parent_receipt)
+        self.assertEqual(client.last_request_v2["capability_flags"], CAP_HTN_STEP)
+
+        # Verifica metadados preservados no recibo retornado pelo adaptador.
+        self.assertEqual(res.metadata["action_scope"], custom_scope)
+        self.assertEqual(res.metadata["plan_id"], plan_id)
+        self.assertEqual(res.metadata["step_index"], 2)
+        self.assertEqual(res.metadata["parent_receipt_hash"], parent_receipt)
+
+        # Verifica calldata ABI de executeRequestV2 contendo os 4 campos novos.
+        calldata = encode_execute_request_v2_calldata(
+            proposal_hash=client.last_request_v2["proposal_hash"],
+            model_id=client.model_id,
+            nonce=1,
+            prompt=b"prompt-v2",
+            signature=b"\x11" * 65,
+            pubkey=b"\x22" * 20,
+            capability_flags=CAP_HTN_STEP,
+            action_scope=DEFAULT_ACTION_SCOPE_HEX,
+            plan_id=plan_id,
+            step_index=2,
+            parent_receipt_hash=parent_receipt,
+        )
+        self.assertTrue(calldata.startswith("0x923a4c9e"))
+        self.assertIn(DEFAULT_ACTION_SCOPE_HEX[2:], calldata)
+        self.assertIn(plan_id[2:], calldata)
+        self.assertIn(parent_receipt[2:], calldata)
+
+    def test_live_anvil_execute_request_v2_enforces_action_scope(self):
+        anvil_bin = _find_binary("anvil")
+        forge_bin = _find_binary("forge")
+        if not anvil_bin or not forge_bin:
+            self.skipTest("anvil/forge não disponíveis no ambiente")
+
+        repo_root = Path(__file__).resolve().parents[3]
+        agievm_dir = repo_root / "contracts" / "agievm"
+        port = _free_port()
+        rpc_url = f"http://127.0.0.1:{port}"
+        anvil_proc = subprocess.Popen(
+            [anvil_bin, "--port", str(port), "--code-size-limit", "49152", "--silent"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _wait_for_rpc(rpc_url)
+            subprocess.run(
+                [
+                    forge_bin,
+                    "script",
+                    "script/DeployLocal.s.sol:DeployLocal",
+                    "--rpc-url",
+                    rpc_url,
+                    "--broadcast",
+                    "--non-interactive",
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            broadcast_file = (
+                agievm_dir / "broadcast" / "DeployLocal.s.sol" / "31337" / "run-latest.json"
+            )
+            broadcast_data = json.loads(broadcast_file.read_text(encoding="utf-8"))
+            deployed: dict[str, str] = {}
+            for tx in broadcast_data.get("transactions", []):
+                if tx.get("transactionType") == "CREATE" and tx.get("contractName"):
+                    deployed[tx["contractName"]] = tx["contractAddress"]
+
+            gate_addr = deployed["ActionGate"]
+            anchor_addr = deployed["WormGraphReceiptAnchor"]
+
+            # Vincula SeamS7Stub (conjunção S3 && S7 obrigatória no ActionGate).
+            cast_bin = _find_binary("cast")
+            if not cast_bin:
+                self.skipTest("cast não disponível no ambiente")
+            s7_create = subprocess.run(
+                [
+                    forge_bin,
+                    "create",
+                    "test/mocks/SafetyPlaneStub.sol:SeamS7Stub",
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    ANVIL_DEFAULT_PK,
+                    "--broadcast",
+                    "--json",
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            s7_addr = json.loads(s7_create.stdout)["deployedTo"]
+            subprocess.run(
+                [
+                    cast_bin,
+                    "send",
+                    gate_addr,
+                    "setSeamS7(address)",
+                    s7_addr,
+                    "--rpc-url",
+                    rpc_url,
+                    "--private-key",
+                    ANVIL_DEFAULT_PK,
+                ],
+                cwd=str(agievm_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            seam_s6_addr = deployed.get("SeamS6AxiomaticCore")
+            if seam_s6_addr:
+                proposal_hash = keccak256_hex(b"COMPETENCE:NOMINAL_ACTIVE:COLLECT_METRICS:1:1")
+                subprocess.run(
+                    [
+                        cast_bin,
+                        "send",
+                        seam_s6_addr,
+                        "recordQuorumDecision(bytes32,uint8,bytes32,bytes32,bytes32)",
+                        proposal_hash,
+                        "0",
+                        "0xc5106310c5b7c1320bd88d6a0204aa25107d18bfc0c7b3214cf74aff054edc4e",
+                        keccak256_hex(b"live-anvil-s6-quorum"),
+                        keccak256_hex(b"APPROVED"),
+                        "--rpc-url",
+                        rpc_url,
+                        "--private-key",
+                        ANVIL_DEFAULT_PK,
+                    ],
+                    cwd=str(agievm_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+
+            # 1. Escopo divergente da política ativa deve falhar fechado com REJECTED_POLICY_SCOPE_MISMATCH.
+            bad_client = ActionGateClient(
+                rpc_url=rpc_url,
+                gate_address=gate_addr,
+                anchor_address=anchor_addr,
+                model_id=keccak256_hex(b"chatevm-mock-v0"),
+                private_key=ANVIL_DEFAULT_PK,
+                sender_address=ANVIL_DEFAULT_ADDR,
+                action_scope=keccak256_hex(b"scope:agievm:unauthorized"),
+            )
+            bad_receipt = bad_client.execute_action(
+                action="COLLECT_METRICS",
+                goal="COMPETENCE",
+                anchor="NOMINAL_ACTIVE",
+                telemetry=NOMINAL,
+                step_index=1,
+            )
+            self.assertFalse(bad_receipt.approved)
+            self.assertEqual(
+                bad_receipt.reason_code,
+                keccak256_hex(b"REJECTED_POLICY_SCOPE_MISMATCH"),
+            )
+
+            # 2. Escopo compatível com DeployLocal (`scope:agievm:local-default`) aprova e ancora recibo V2.
+            ok_client = ActionGateClient(
+                rpc_url=rpc_url,
+                gate_address=gate_addr,
+                anchor_address=anchor_addr,
+                model_id=keccak256_hex(b"chatevm-mock-v0"),
+                private_key=ANVIL_DEFAULT_PK,
+                sender_address=ANVIL_DEFAULT_ADDR,
+                action_scope=keccak256_hex(b"scope:agievm:local-default"),
+            )
+            ok_receipt = ok_client.execute_action(
+                action="COLLECT_METRICS",
+                goal="COMPETENCE",
+                anchor="NOMINAL_ACTIVE",
+                telemetry=NOMINAL,
+                step_index=1,
+            )
+            self.assertTrue(ok_receipt.approved)
+            self.assertEqual(ok_receipt.sequence, 1)
+            self.assertEqual(ok_receipt.action_scope, keccak256_hex(b"scope:agievm:local-default"))
+        finally:
+            anvil_proc.terminate()
+            try:
+                anvil_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                anvil_proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()

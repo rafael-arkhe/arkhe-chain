@@ -22,6 +22,14 @@ library ReasonCodes {
     bytes32 internal constant REJECTED_POLICY_EXPIRED = keccak256("REJECTED_POLICY_EXPIRED");
     bytes32 internal constant REJECTED_POLICY_REVOKED = keccak256("REJECTED_POLICY_REVOKED");
     bytes32 internal constant REJECTED_POLICY_MODEL_MISMATCH = keccak256("REJECTED_POLICY_MODEL_MISMATCH");
+    bytes32 internal constant REJECTED_POLICY_SCOPE_MISMATCH = keccak256("REJECTED_POLICY_SCOPE_MISMATCH");
+    bytes32 internal constant REJECTED_GAS_LIMIT_EXCEEDED = keccak256("REJECTED_GAS_LIMIT_EXCEEDED");
+
+    // Códigos de rejeição da extensão on-chain de verificação de passos HTN (Stage 1/3).
+    bytes32 internal constant REJECTED_HTN_STEP_OUT_OF_ORDER = keccak256("REJECTED_HTN_STEP_OUT_OF_ORDER");
+    bytes32 internal constant REJECTED_HTN_PARENT_NOT_ANCHORED = keccak256("REJECTED_HTN_PARENT_NOT_ANCHORED");
+    bytes32 internal constant REJECTED_HTN_VERIFIER_UNSET = keccak256("REJECTED_HTN_VERIFIER_UNSET");
+    bytes32 internal constant REJECTED_HTN_INVALID_PLAN = keccak256("REJECTED_HTN_INVALID_PLAN");
 
     // Códigos canônicos de decisão do MetacognitiveGate (invariantes MG-1 a MG-7).
     bytes32 internal constant AUTHORIZED_FOR_INTEGRATION = keccak256("AUTHORIZED_FOR_INTEGRATION");

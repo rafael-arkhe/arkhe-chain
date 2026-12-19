@@ -10,7 +10,7 @@ pub mod acal;
 pub mod invariant_gate;
 
 pub use acal::{
-    parse_acal_digest_hex, AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc,
+    AcalAttestationRef, AcalBridgeAdapter, AcalBridgeIngestReport, AcalBroadcastEventIpc,
     AcalCompetingSignalIpc, AcalLesionMode, AcalProcessObservationIpc, AcalProvenance,
     AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc, ContextPolicy,
     ACAL_IPC_SCHEMA_VERSION, ACAL_TAU_STATUS_HARDWARE_ATTESTED, ACAL_TAU_STATUS_IN_MEMORY,

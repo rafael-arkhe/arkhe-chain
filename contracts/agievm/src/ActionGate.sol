@@ -6,10 +6,11 @@ import {AegisPolicyRegistry} from "./AegisPolicyRegistry.sol";
 import {IChatModel} from "./IChatModel.sol";
 import {IDualFactorGroth16Verifier, IDualFactorTeeVerifier} from "./IDualFactorVerifiers.sol";
 import {IERC1271} from "./IERC1271.sol";
+import {IHTNStepVerifier} from "./IHTNStepVerifier.sol";
 import {IOpenACVerifier} from "./IOpenACVerifier.sol";
 import {IP256StylusVerifier} from "./IP256StylusVerifier.sol";
 import {IProofSchemeVerifier, ITeeAttestationVerifier} from "./IProofSchemeVerifier.sol";
-import {ISafetyPlane} from "./ISafetyPlane.sol";
+import {ISafetyPlane, ISafetyPlaneV2} from "./ISafetyPlane.sol";
 import {ISeamS6} from "./ISeamS6.sol";
 import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
@@ -83,6 +84,10 @@ contract ActionGate {
         bytes32[] proofPublicInputs;
         bytes teeAttestation;
         DualFactorProof dualFactor;
+        bytes32 actionScope;
+        bytes32 planId;
+        uint256 stepIndex;
+        bytes32 parentReceiptHash;
     }
 
     event ReceiptAnchorBound(address indexed receiptAnchor);
@@ -150,13 +155,16 @@ contract ActionGate {
         bytes32 indexed signerKey, uint256 trustScore, uint64 lastVerifiedAt, bytes32 evidenceDigest, uint8 tauLabel
     );
     event TrustAttestorUpdated(address indexed previousAttestor, address indexed newAttestor);
+    event DefaultActionScopeUpdated(bytes32 indexed previousScope, bytes32 indexed newScope);
+    event HtnStepVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
 
     uint256 public constant CAP_SKILL_PIN = 1 << 0;
     uint256 public constant CAP_TYPED_ACTION = 1 << 1;
     uint256 public constant CAP_PROOF_ENVELOPE = 1 << 2;
     uint256 public constant CAP_DUAL_FACTOR_BN254_TEE = 1 << 3;
+    uint256 public constant CAP_HTN_STEP = 1 << 4;
     uint256 internal constant CAP_KNOWN_MASK =
-        CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE;
+        CAP_SKILL_PIN | CAP_TYPED_ACTION | CAP_PROOF_ENVELOPE | CAP_DUAL_FACTOR_BN254_TEE | CAP_HTN_STEP;
 
     uint256 public constant TRUST_DECAY_SCALE = 1e18;
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
@@ -195,6 +203,8 @@ contract ActionGate {
     IProofSchemeVerifier public proofSchemeRouter;
     ITeeAttestationVerifier public teeAttestationVerifier;
     AegisPolicyRegistry public policyRegistry;
+    IHTNStepVerifier public htnStepVerifier;
+    bytes32 public defaultActionScope;
     IOpenACVerifier public openACVerifier;
     bool public openACRequired;
     ISeamS6 public seamS6;
@@ -248,18 +258,30 @@ contract ActionGate {
     }
 
     modifier onlyDeployer() {
-        if (msg.sender != deployer) revert Unauthorized();
+        _checkDeployer();
         _;
     }
 
     modifier onlyGovernance() {
-        if (msg.sender != governance) revert Unauthorized();
+        _checkGovernance();
         _;
+    }
+
+    function _checkDeployer() private view {
+        if (msg.sender != deployer) revert Unauthorized();
+    }
+
+    function _checkGovernance() private view {
+        if (msg.sender != governance) revert Unauthorized();
+    }
+
+    function _requireNonZero(address addr) private pure {
+        if (addr == address(0)) revert ZeroAddress();
     }
 
     /// @notice Transfere o endereço de governança autorizado a vincular `AegisPolicyRegistry`.
     function setGovernance(address newGovernance) external onlyGovernance {
-        if (newGovernance == address(0)) revert ZeroAddress();
+        _requireNonZero(newGovernance);
         address previous = governance;
         governance = newGovernance;
         emit GovernanceUpdated(previous, newGovernance);
@@ -274,7 +296,7 @@ contract ActionGate {
 
     /// @notice Configura o endereço do contrato Arbitrum Stylus P256StylusVerifier.
     function setP256StylusVerifier(address verifier) external onlyDeployer {
-        if (verifier == address(0)) revert ZeroAddress();
+        _requireNonZero(verifier);
         address previous = p256StylusVerifier;
         p256StylusVerifier = verifier;
         emit P256StylusVerifierUpdated(previous, verifier);
@@ -287,9 +309,8 @@ contract ActionGate {
     }
 
     /// @notice Vincula o contrato `WormGraphReceiptAnchor` uma única vez; restrito ao deployer.
-    function setReceiptAnchor(WormGraphReceiptAnchor receiptAnchor_) external {
-        if (msg.sender != deployer) revert Unauthorized();
-        if (address(receiptAnchor_) == address(0)) revert ZeroAddress();
+    function setReceiptAnchor(WormGraphReceiptAnchor receiptAnchor_) external onlyDeployer {
+        _requireNonZero(address(receiptAnchor_));
         if (address(receiptAnchor) != address(0)) revert ReceiptAnchorAlreadySet();
 
         receiptAnchor = receiptAnchor_;
@@ -298,7 +319,8 @@ contract ActionGate {
 
     /// @notice Configura os verificadores de duplo fator (Groth16 BN254 + TEE WAVS/SGX).
     function setDualFactorVerifiers(address zkVerifier_, address teeVerifier_) external onlyDeployer {
-        if (zkVerifier_ == address(0) || teeVerifier_ == address(0)) revert ZeroAddress();
+        _requireNonZero(zkVerifier_);
+        _requireNonZero(teeVerifier_);
         zkVerifier = zkVerifier_;
         teeVerifier = teeVerifier_;
         emit DualFactorVerifiersUpdated(zkVerifier_, teeVerifier_);
@@ -306,7 +328,7 @@ contract ActionGate {
 
     /// @notice Configura o roteador plugável `IProofSchemeVerifier` para ações de alto valor.
     function setProofSchemeRouter(IProofSchemeVerifier router_) external onlyDeployer {
-        if (address(router_) == address(0)) revert ZeroAddress();
+        _requireNonZero(address(router_));
         address previous = address(proofSchemeRouter);
         proofSchemeRouter = router_;
         emit ProofSchemeRouterUpdated(previous, address(router_));
@@ -314,7 +336,7 @@ contract ActionGate {
 
     /// @notice Configura o verificador de co-atestação TEE WAVS/SGX (`ITeeAttestationVerifier`).
     function setTeeAttestationVerifier(ITeeAttestationVerifier teeVerifier_) external onlyDeployer {
-        if (address(teeVerifier_) == address(0)) revert ZeroAddress();
+        _requireNonZero(address(teeVerifier_));
         address previous = address(teeAttestationVerifier);
         teeAttestationVerifier = teeVerifier_;
         emit TeeAttestationVerifierUpdated(previous, address(teeVerifier_));
@@ -322,16 +344,31 @@ contract ActionGate {
 
     /// @notice Configura explicitamente o contrato `AegisPolicyRegistry` para verificação fail-closed de skills; restrito à governança.
     function setPolicyRegistry(AegisPolicyRegistry policyRegistry_) external onlyGovernance {
-        if (address(policyRegistry_) == address(0)) revert ZeroAddress();
+        _requireNonZero(address(policyRegistry_));
         address previous = address(policyRegistry);
         policyRegistry = policyRegistry_;
         emit PolicyRegistryUpdated(previous, address(policyRegistry_));
     }
 
+    /// @notice Configura o escopo padrão (`defaultActionScope`) aplicado quando `ActionRequestV2.actionScope == bytes32(0)`.
+    function setDefaultActionScope(bytes32 scope) external onlyDeployer {
+        bytes32 previous = defaultActionScope;
+        defaultActionScope = scope;
+        emit DefaultActionScopeUpdated(previous, scope);
+    }
+
+    /// @notice Configura a extensão on-chain `IHTNStepVerifier` para validação de passos HTN (`CAP_HTN_STEP`).
+    function setHtnStepVerifier(IHTNStepVerifier verifier_) external onlyDeployer {
+        _requireNonZero(address(verifier_));
+        address previous = address(htnStepVerifier);
+        htnStepVerifier = verifier_;
+        emit HtnStepVerifierUpdated(previous, address(verifier_));
+    }
+
     /// @notice Configura o verificador OpenAC+ G0 (`IOpenACVerifier`); restrito à governança.
     /// @dev Bloqueia em modo fail-closed qualquer contrato simulador Fase 0 ou sem `isProductionVerifier() == true`.
     function setOpenACVerifier(IOpenACVerifier verifier_) external onlyGovernance {
-        if (address(verifier_) == address(0)) revert ZeroAddress();
+        _requireNonZero(address(verifier_));
         if (address(verifier_).code.length == 0) revert NonProductionOpenACVerifier();
         try verifier_.isProductionVerifier() returns (bool isProd) {
             if (!isProd) revert NonProductionOpenACVerifier();
@@ -351,7 +388,7 @@ contract ActionGate {
 
     /// @notice Configura o núcleo constitucional L7 (`ISeamS6`) executado após G0 e antes de M1; restrito à governança.
     function setSeamS6(ISeamS6 seamS6_) external onlyGovernance {
-        if (address(seamS6_) == address(0)) revert ZeroAddress();
+        _requireNonZero(address(seamS6_));
         address previous = address(seamS6);
         seamS6 = seamS6_;
         emit SeamS6Updated(previous, address(seamS6_));
@@ -489,7 +526,9 @@ contract ActionGate {
         }
         if (
             trustEnforcementEnabled
-                && (att.evidenceDigest == bytes32(0) || att.tauLabel == TAU_HIPOTESE || att.tauLabel >= TAU_NAO_ENCONTRADO)
+                && (att.evidenceDigest == bytes32(0)
+                    || att.tauLabel == TAU_HIPOTESE
+                    || att.tauLabel >= TAU_NAO_ENCONTRADO)
         ) {
             return 0;
         }
@@ -536,6 +575,7 @@ contract ActionGate {
 
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
+        bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -551,7 +591,8 @@ contract ActionGate {
                 req.skillHash,
                 req.actionType,
                 keccak256(bytes(req.dappName)),
-                req.proofSchemeId
+                req.proofSchemeId,
+                htnDigest
             )
         );
     }
@@ -594,48 +635,56 @@ contract ActionGate {
         bytes32 s6ConstitutionalRoot,
         bytes32 s6QuorumDigest
     ) internal view returns (bytes32) {
-        if (s6ConstitutionalRoot != bytes32(0) || s6QuorumDigest != bytes32(0)) {
-            return keccak256(
-                abi.encode(
-                    req.proposalHash,
-                    req.modelId,
-                    req.nonce,
-                    chatSeed,
-                    replyHash,
-                    gateVersion,
-                    policyId,
-                    req.signatureScheme,
-                    req.capabilityFlags,
-                    req.actionType,
-                    keccak256(bytes(req.dappName)),
-                    req.skillId,
-                    req.skillHash,
-                    req.proofSchemeId,
-                    proofDigest,
-                    s6ConstitutionalRoot,
-                    s6QuorumDigest
-                )
-            );
-        }
-        return keccak256(
-            abi.encode(
-                req.proposalHash,
-                req.modelId,
-                req.nonce,
-                chatSeed,
-                replyHash,
-                gateVersion,
-                policyId,
-                req.signatureScheme,
-                req.capabilityFlags,
-                req.actionType,
-                keccak256(bytes(req.dappName)),
-                req.skillId,
-                req.skillHash,
-                req.proofSchemeId,
-                proofDigest
-            )
+        bytes memory encoded = abi.encode(
+            req.proposalHash,
+            req.modelId,
+            req.nonce,
+            chatSeed,
+            replyHash,
+            gateVersion,
+            policyId,
+            req.signatureScheme,
+            req.capabilityFlags,
+            req.actionType,
+            keccak256(bytes(req.dappName)),
+            req.skillId,
+            req.skillHash,
+            req.proofSchemeId,
+            proofDigest
         );
+
+        bool hasS6Anchor = s6ConstitutionalRoot != bytes32(0) || s6QuorumDigest != bytes32(0);
+        if (hasS6Anchor) {
+            encoded = abi.encodePacked(encoded, s6ConstitutionalRoot, s6QuorumDigest);
+        }
+
+        if (
+            req.actionScope != bytes32(0) || req.planId != bytes32(0) || req.stepIndex != 0
+                || req.parentReceiptHash != bytes32(0)
+        ) {
+            bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+            encoded = abi.encodePacked(encoded, htnDigest);
+        }
+
+        return keccak256(encoded);
+    }
+
+    function _buildStage0Request(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        uint256 nonce,
+        bytes calldata prompt,
+        bytes calldata signature,
+        bytes calldata pubkey,
+        bytes32 signatureScheme
+    ) private pure returns (ActionRequestV2 memory req) {
+        req.proposalHash = proposalHash;
+        req.modelId = modelId;
+        req.nonce = nonce;
+        req.prompt = prompt;
+        req.signature = signature;
+        req.pubkey = pubkey;
+        req.signatureScheme = signatureScheme;
     }
 
     /// @notice Executa uma ação Stage 0 (7 argumentos) delegando integralmente para `_preflightAndExecute`.
@@ -650,16 +699,13 @@ contract ActionGate {
         bytes calldata pubkey,
         bytes32 signatureScheme
     ) external returns (GateResult memory result) {
-        ActionRequestV2 memory req;
-        req.proposalHash = proposalHash;
-        req.modelId = modelId;
-        req.nonce = nonce;
-        req.prompt = prompt;
-        req.signature = signature;
-        req.pubkey = pubkey;
-        req.signatureScheme = signatureScheme;
         IOpenACVerifier.IdentityProof memory emptyIdentity;
-        return _preflightAndExecute(req, false, false, emptyIdentity);
+        return _preflightAndExecute(
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            false,
+            false,
+            emptyIdentity
+        );
     }
 
     /// @notice Executa uma ação Stage 0 com prova de identidade OpenAC+ G0 executada antes de G1–G5.
@@ -673,15 +719,12 @@ contract ActionGate {
         bytes32 signatureScheme,
         IOpenACVerifier.IdentityProof calldata identityProof
     ) external returns (GateResult memory result) {
-        ActionRequestV2 memory req;
-        req.proposalHash = proposalHash;
-        req.modelId = modelId;
-        req.nonce = nonce;
-        req.prompt = prompt;
-        req.signature = signature;
-        req.pubkey = pubkey;
-        req.signatureScheme = signatureScheme;
-        return _preflightAndExecute(req, false, true, identityProof);
+        return _preflightAndExecute(
+            _buildStage0Request(proposalHash, modelId, nonce, prompt, signature, pubkey, signatureScheme),
+            false,
+            true,
+            identityProof
+        );
     }
 
     /// @notice Executa uma requisição tipada versionada V2 delegando integralmente para `_preflightAndExecute`.
@@ -716,7 +759,7 @@ contract ActionGate {
         if (enforceG0) {
             (bool g0Ok, bytes32 g0Reason) = _verifyIdentityG0(hasIdentity, identityProof, messageHash);
             if (!g0Ok) {
-                return _shortCircuitGFail(g0Reason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(g0Reason, req.proposalHash);
             }
         }
 
@@ -729,15 +772,15 @@ contract ActionGate {
             (s6Ok, s6Reason, s6ConstitutionalRoot, s6QuorumDigest) =
                 _evaluateSeamS6(req.proposalHash, req.modelId, signerKey);
             if (!s6Ok) {
-                return _shortCircuitGFail(s6Reason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(s6Reason, req.proposalHash);
             }
         }
 
-        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2)
+        // 1. Verificação única do plano de segurança (M1: inclui heartbeat TTL Juno x/clock v2 e actionScope em V2)
         {
-            (bool allowed, bytes32 safetyReason) = safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+            (bool allowed, bytes32 safetyReason) = _evaluateSafetyPlane(req, signerKey, isV2);
             if (!allowed) {
-                return _shortCircuitGFail(safetyReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(safetyReason, req.proposalHash);
             }
         }
 
@@ -746,7 +789,7 @@ contract ActionGate {
             (bool validSig, bytes32 verifyReason) =
                 _verifySignature(messageHash, req.signature, req.pubkey, req.signatureScheme);
             if (!validSig) {
-                return _shortCircuitGFail(verifyReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(verifyReason, req.proposalHash);
             }
         }
 
@@ -754,36 +797,42 @@ contract ActionGate {
         {
             (bool trustOk, bytes32 trustReason) = _verifyAttestedTrust(signerKey);
             if (!trustOk) {
-                return _shortCircuitGFail(trustReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(trustReason, req.proposalHash);
             }
         }
 
         // 4. Verificação monotônica de nonce por signatário + esquema
         if (req.nonce <= lastNonce[signerKey]) {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash, req.modelId);
+            return _shortCircuitGFail(ReasonCodes.REJECTED_REPLAY_NONCE, req.proposalHash);
         }
 
         // 5. Validação de capacidades V2 (skill pin / ação tipada; TOOL_CALL exige verificação fail-closed obrigatória)
         if (isV2) {
             if ((req.capabilityFlags & ~CAP_KNOWN_MASK) != 0) {
-                return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(ReasonCodes.REJECTED_POLICY_VIOLATION, req.proposalHash);
             }
             bool hasSkillPin = (req.capabilityFlags & CAP_SKILL_PIN) != 0;
             bool hasTypedAction = (req.capabilityFlags & CAP_TYPED_ACTION) != 0;
             if (req.actionType == ActionType.TOOL_CALL && !hasSkillPin && !hasTypedAction) {
-                return _shortCircuitGFail(ReasonCodes.REJECTED_UNPINNED_SKILL, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(ReasonCodes.REJECTED_UNPINNED_SKILL, req.proposalHash);
             }
             if (hasSkillPin) {
                 (bool skillAllowed, bytes32 skillReason) = _verifyAegisSkill(req.skillId, req.skillHash);
                 if (!skillAllowed) {
-                    return _shortCircuitGFail(skillReason, req.proposalHash, req.modelId);
+                    return _shortCircuitGFail(skillReason, req.proposalHash);
                 }
             }
             if (hasTypedAction) {
                 (bool typedSkillValid, bytes32 typedSkillReason) =
                     _verifySkillPin(req.actionType, req.dappName, req.skillHash);
                 if (!typedSkillValid) {
-                    return _shortCircuitGFail(typedSkillReason, req.proposalHash, req.modelId);
+                    return _shortCircuitGFail(typedSkillReason, req.proposalHash);
+                }
+            }
+            if ((req.capabilityFlags & CAP_HTN_STEP) != 0) {
+                (bool htnAllowed, bytes32 htnReason) = _verifyHtnStep(req.planId, req.stepIndex, req.parentReceiptHash);
+                if (!htnAllowed) {
+                    return _shortCircuitGFail(htnReason, req.proposalHash);
                 }
             }
         }
@@ -791,7 +840,7 @@ contract ActionGate {
         // 6. Resolução do modelo via ModelRegistry (S3) e verificação de política/ciclo de vida do esquema de prova
         address modelAddr = modelRegistry.resolve(req.modelId);
         if (modelAddr == address(0)) {
-            return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash, req.modelId);
+            return _shortCircuitGFail(ReasonCodes.REJECTED_UNKNOWN_MODEL, req.proposalHash);
         }
 
         bool hasProofEnvelope = isV2 && ((req.capabilityFlags & CAP_PROOF_ENVELOPE) != 0);
@@ -800,21 +849,21 @@ contract ActionGate {
             (bool schemeOk, bytes32 schemeReason) =
                 _checkModelProofScheme(req.modelId, hasProofEnvelope || hasDualFactor);
             if (!schemeOk) {
-                return _shortCircuitGFail(schemeReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(schemeReason, req.proposalHash);
             }
         }
 
         (bool hvOk, bytes32 hvReason, bytes32 proofDigest) =
             _verifyHighValueProof(req, messageHash, hasProofEnvelope, hasDualFactor);
         if (!hvOk) {
-            return _shortCircuitGFail(hvReason, req.proposalHash, req.modelId);
+            return _shortCircuitGFail(hvReason, req.proposalHash);
         }
 
         // 6b. Conjunção obrigatória `S3 && S7 -> E_EXEC` via `ISeamS7.verifySeamS7` (fail-closed -> `G_FAIL`)
         (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
             _verifySeamS7(req.proposalHash, req.modelId, messageHash, signerKey);
         if (!s7Ok) {
-            return _shortCircuitGFail(s7Reason, req.proposalHash, req.modelId);
+            return _shortCircuitGFail(s7Reason, req.proposalHash);
         }
 
         // 6c. Consumo pós-autenticação do orçamento de ações no SafetyPlane
@@ -822,23 +871,29 @@ contract ActionGate {
             (bool budgetAllowed, bytes32 budgetReason) =
                 safetyPlane.consumeActionBudget(req.proposalHash, req.modelId, signerKey);
             if (!budgetAllowed) {
-                return _shortCircuitGFail(budgetReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(budgetReason, req.proposalHash);
             }
         }
 
-        // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes) (`E_EXEC`)
+        // 7. Consumo atômico do nullifier G0, registro do nonce monotônico e invocação de IChatModel.chat(bytes) (`E_EXEC`) com teto de gás maxGas (fail-closed)
         if (enforceG0) {
             (bool consumed, bytes32 consumeReason) = _consumeIdentityG0(identityProof, messageHash);
             if (!consumed) {
-                return _shortCircuitGFail(consumeReason, req.proposalHash, req.modelId);
+                return _shortCircuitGFail(consumeReason, req.proposalHash);
             }
         }
+        uint256 maxGas = _resolveMaxGas(req.modelId);
+        uint256 previousNonce = lastNonce[signerKey];
         lastNonce[signerKey] = req.nonce;
+        (bool chatOk, IChatModel.Answer memory answer) = _invokeChatModel(modelAddr, req.prompt, maxGas);
+        if (!chatOk) {
+            lastNonce[signerKey] = previousNonce;
+            return _shortCircuitGFail(ReasonCodes.REJECTED_GAS_LIMIT_EXCEEDED, req.proposalHash);
+        }
         lastTerminalState = ReasonCodes.APPROVED;
         lastFailureCause = bytes32(0);
         proposalTerminalState[req.proposalHash] = ReasonCodes.APPROVED;
         proposalFailureCause[req.proposalHash] = bytes32(0);
-        IChatModel.Answer memory answer = IChatModel(modelAddr).chat(req.prompt);
 
         // 8. Ancoragem do recibo (Stage 0 8-field ou V2 17-field com âncora Seam S6)
         bytes32 replyHash = keccak256(answer.reply);
@@ -914,6 +969,10 @@ contract ActionGate {
             (uint64 anchoredSeq, bytes32 parentHash, bytes32 newMmrRoot) =
                 receiptAnchor.anchorReceipt(receiptHash, req.modelId, answer.seed);
             assert(anchoredSeq > 0 && newMmrRoot != bytes32(0) && (anchoredSeq == 1 || parentHash != bytes32(0)));
+        }
+
+        if (isV2 && (req.capabilityFlags & CAP_HTN_STEP) != 0) {
+            htnStepVerifier.recordStep(req.planId, req.stepIndex, receiptHash);
         }
 
         return GateResult({
@@ -1155,6 +1214,24 @@ contract ActionGate {
         return ISignatureVerifier(verifier).verify(messageHash, signature, pubkey, signatureScheme);
     }
 
+    function _staticcallWord32(uint256 gasCap, address target, bytes memory payload)
+        private
+        view
+        returns (bool ok, bytes32 word)
+    {
+        uint256 returnSize;
+        assembly ("memory-safe") {
+            ok := staticcall(gasCap, target, add(payload, 0x20), mload(payload), 0x00, 0x20)
+            returnSize := returndatasize()
+            if eq(returnSize, 0x20) {
+                word := mload(0x00)
+            }
+        }
+        if (!ok || returnSize != 32) {
+            return (false, bytes32(0));
+        }
+    }
+
     /// @dev Verificação inline EIP-1271 com staticcall limitado por gás e imune a return-bomb.
     function _verifyEip1271(bytes32 messageHash, bytes memory signature, bytes memory pubkey)
         private
@@ -1175,19 +1252,8 @@ contract ActionGate {
         }
 
         bytes memory payload = abi.encodeWithSelector(IERC1271.isValidSignature.selector, messageHash, signature);
-        bool callOk;
-        uint256 returnSize;
-        bytes32 returnedWord = bytes32(0);
-
-        assembly ("memory-safe") {
-            callOk := staticcall(EIP1271_GAS_CAP, wallet, add(payload, 0x20), mload(payload), 0x00, 0x20)
-            returnSize := returndatasize()
-            if eq(returnSize, 0x20) {
-                returnedWord := mload(0x00)
-            }
-        }
-
-        if (!callOk || returnSize != 32 || returnedWord != bytes32(EIP1271_MAGIC_VALUE)) {
+        (bool callOk, bytes32 returnedWord) = _staticcallWord32(EIP1271_GAS_CAP, wallet, payload);
+        if (!callOk || returnedWord != bytes32(EIP1271_MAGIC_VALUE)) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
 
@@ -1201,10 +1267,6 @@ contract ActionGate {
         view
         returns (bool valid, bytes32 reasonCode)
     {
-        if (!rip7212Enabled && p256StylusVerifier == address(0)) {
-            return signatureVerifier.verify(messageHash, signature, pubkey, ReasonCodes.SCHEME_P256_SECP256R1);
-        }
-
         if (signature.length != 64 || pubkey.length != 64) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
@@ -1230,29 +1292,11 @@ contract ActionGate {
 
         // Caminho rápido opcional RIP-7212 (0x0100) quando habilitado na cadeia.
         if (rip7212Enabled) {
-            address precompile = RIP7212_PRECOMPILE;
             bytes memory precompileInput = abi.encode(messageHash, r, s, qx, qy);
-            bool precompileOk;
-            uint256 precompileRetSize;
-            uint256 precompileWord = 0;
-
-            assembly ("memory-safe") {
-                precompileOk := staticcall(
-                    gas(),
-                    precompile,
-                    add(precompileInput, 0x20),
-                    mload(precompileInput),
-                    0x00,
-                    0x20
-                )
-                precompileRetSize := returndatasize()
-                if eq(precompileRetSize, 0x20) {
-                    precompileWord := mload(0x00)
-                }
-            }
-
-            if (precompileOk && precompileRetSize == 32) {
-                if (precompileWord == 1) {
+            (bool precompileOk, bytes32 precompileWord) =
+                _staticcallWord32(gasleft(), RIP7212_PRECOMPILE, precompileInput);
+            if (precompileOk) {
+                if (uint256(precompileWord) == 1) {
                     return (true, ReasonCodes.APPROVED);
                 }
                 return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
@@ -1266,26 +1310,8 @@ contract ActionGate {
 
         bytes memory stylusCalldata =
             abi.encodeWithSelector(IP256StylusVerifier.verify.selector, messageHash, r, s, qx, qy);
-        bool stylusOk;
-        uint256 stylusRetSize;
-        uint256 stylusWord = 0;
-
-        assembly ("memory-safe") {
-            stylusOk := staticcall(
-                P256_STYLUS_GAS_CAP,
-                stylusVerifier,
-                add(stylusCalldata, 0x20),
-                mload(stylusCalldata),
-                0x00,
-                0x20
-            )
-            stylusRetSize := returndatasize()
-            if eq(stylusRetSize, 0x20) {
-                stylusWord := mload(0x00)
-            }
-        }
-
-        if (!stylusOk || stylusRetSize != 32 || stylusWord != 1) {
+        (bool stylusOk, bytes32 stylusWord) = _staticcallWord32(P256_STYLUS_GAS_CAP, stylusVerifier, stylusCalldata);
+        if (!stylusOk || uint256(stylusWord) != 1) {
             return (false, ReasonCodes.REJECTED_INVALID_SIGNATURE);
         }
 
@@ -1347,6 +1373,71 @@ contract ActionGate {
         }
 
         return (true, ReasonCodes.APPROVED);
+    }
+
+    function _evaluateSafetyPlane(ActionRequestV2 memory req, bytes32 signerKey, bool isV2)
+        internal
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        if (!isV2) {
+            return safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+        }
+        bytes32 effectiveScope = req.actionScope != bytes32(0) ? req.actionScope : defaultActionScope;
+        if (effectiveScope == bytes32(0) && (req.capabilityFlags & CAP_HTN_STEP) == 0) {
+            return safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+        }
+        try ISafetyPlaneV2(address(safetyPlane))
+            .evaluateAction(req.proposalHash, req.modelId, signerKey, effectiveScope) returns (
+            bool ok, bytes32 reason
+        ) {
+            return (ok, reason);
+        } catch {
+            if (effectiveScope != bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_POLICY_SCOPE_MISMATCH);
+            }
+            return safetyPlane.evaluateAction(req.proposalHash, req.modelId, signerKey);
+        }
+    }
+
+    function _resolveMaxGas(bytes32 modelId) internal view returns (uint256) {
+        try ISafetyPlaneV2(address(safetyPlane)).effectiveMaxGas(modelId) returns (uint256 maxGas) {
+            return maxGas;
+        } catch {
+            return 0;
+        }
+    }
+
+    function _invokeChatModel(address modelAddr, bytes memory prompt, uint256 maxGas)
+        internal
+        view
+        returns (bool ok, IChatModel.Answer memory answer)
+    {
+        if (maxGas == 0) {
+            return (true, IChatModel(modelAddr).chat(prompt));
+        }
+        try IChatModel(modelAddr).chat{gas: maxGas}(prompt) returns (IChatModel.Answer memory ans) {
+            return (true, ans);
+        } catch {
+            return (false, answer);
+        }
+    }
+
+    function _verifyHtnStep(bytes32 planId, uint256 stepIndex, bytes32 parentReceiptHash)
+        internal
+        view
+        returns (bool allowed, bytes32 reasonCode)
+    {
+        if (address(htnStepVerifier) == address(0)) {
+            return (false, ReasonCodes.REJECTED_HTN_VERIFIER_UNSET);
+        }
+        try htnStepVerifier.verifyStep(planId, stepIndex, parentReceiptHash) returns (bool ok, bytes32 reason) {
+            if (!ok) {
+                return (false, reason == bytes32(0) ? ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER : reason);
+            }
+            return (true, ReasonCodes.APPROVED);
+        } catch {
+            return (false, ReasonCodes.REJECTED_HTN_STEP_OUT_OF_ORDER);
+        }
     }
 
     function _verifyIdentityG0(
@@ -1420,7 +1511,7 @@ contract ActionGate {
         }
     }
 
-    function _shortCircuitGFail(bytes32 causeCode, bytes32 proposalHash, bytes32) private returns (GateResult memory) {
+    function _shortCircuitGFail(bytes32 causeCode, bytes32 proposalHash) private returns (GateResult memory) {
         lastTerminalState = ReasonCodes.G_FAIL;
         lastFailureCause = causeCode;
         proposalTerminalState[proposalHash] = ReasonCodes.G_FAIL;

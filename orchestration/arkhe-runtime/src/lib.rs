@@ -363,9 +363,8 @@ impl<R: PolicyResolver> Runtime<R> {
             .map_err(WorkCommitError::Storage)
     }
 
-    /// Variante de [`Self::commit_proposed_work`] com métricas formais explícitas
-    /// (`AgiAuthorizationMetrics`) verificadas pelo `ContainmentGate` antes de persistir
-    /// o envelope `work-authorization` com os `causal_parents` de `record.evidence_refs`.
+    /// Autoriza e persiste uma intenção não protegida exigindo `AgiAuthorizationMetrics`
+    /// explícitas via `ContainmentGate::authorize_with_metrics`.
     pub async fn commit_proposed_work_with_metrics<
         S: arkhe_core::evidence::WorkEvidenceCommitter,
     >(

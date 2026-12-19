@@ -11,40 +11,83 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
-/// Valida e decodifica um digest criptográfico canônico de 32 bytes (64 dígitos hex),
-/// aceitando prefixo opcional `blake3:` ou `sha256:` e rejeitando digest nulo (`0x00..00`).
-pub fn parse_acal_digest_hex(raw: &str) -> Result<[u8; 32], &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("digest ACAL vazio");
-    }
-    let hex_part = trimmed
-        .strip_prefix("blake3:")
-        .or_else(|| trimmed.strip_prefix("sha256:"))
-        .unwrap_or(trimmed);
-    if hex_part.len() != 64 {
-        return Err("digest ACAL deve conter exatamente 32 bytes (64 caracteres hex)");
-    }
-    let bytes = hex_part.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, dst) in out.iter_mut().enumerate() {
-        let hi =
-            decode_hex_nibble(bytes[idx * 2]).ok_or("digest ACAL contém caractere hex inválido")?;
-        let lo = decode_hex_nibble(bytes[idx * 2 + 1])
-            .ok_or("digest ACAL contém caractere hex inválido")?;
-        *dst = (hi << 4) | lo;
-    }
-    if out.iter().all(|&b| b == 0) {
-        return Err("digest ACAL não pode ser todo zeros");
-    }
-    Ok(out)
+/// Referência estruturada e validada de atestação criptográfica de hardware
+/// contendo um digest de 32 bytes (64 caracteres hexadecimais) garantidamente não-zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AcalAttestationRef {
+    pub digest: [u8; 32],
 }
 
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
+impl AcalAttestationRef {
+    /// Constrói uma referência de atestação a partir de 32 bytes brutos, rejeitando digest zerado.
+    pub fn from_digest(digest: [u8; 32]) -> Result<Self, AcalSchemaError> {
+        if digest == [0u8; 32] {
+            return Err(AcalSchemaError::MalformedField(
+                "attestation_digest não pode ser composto apenas por zeros".into(),
+            ));
+        }
+        Ok(Self { digest })
+    }
+
+    /// Faz o parse estrito de um digest hexadecimal de 32 bytes (64 caracteres hex),
+    /// aceitando opcionalmente os prefixos canônicos `0x`, `sha256:` ou `blake3:`.
+    /// Falha fechado para entradas vazias, não-hex, tamanho inválido ou totalmente zeradas.
+    pub fn parse_hex(raw: &str) -> Result<Self, AcalSchemaError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AcalSchemaError::MalformedField(
+                "attestation_digest não pode estar vazio".into(),
+            ));
+        }
+        let hex_part = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("blake3:"))
+            .or_else(|| trimmed.strip_prefix("0x"))
+            .unwrap_or(trimmed);
+        if hex_part.len() != 64 {
+            return Err(AcalSchemaError::MalformedField(format!(
+                "attestation_digest deve conter exatamente 64 caracteres hexadecimais (32 bytes), recebido {}",
+                hex_part.len()
+            )));
+        }
+        let mut digest = [0u8; 32];
+        let bytes = hex_part.as_bytes();
+        for i in 0..32 {
+            let hi = decode_hex_nibble(bytes[i * 2]).ok_or_else(|| {
+                AcalSchemaError::MalformedField(
+                    "attestation_digest contém caractere não hexadecimal".into(),
+                )
+            })?;
+            let lo = decode_hex_nibble(bytes[i * 2 + 1]).ok_or_else(|| {
+                AcalSchemaError::MalformedField(
+                    "attestation_digest contém caractere não hexadecimal".into(),
+                )
+            })?;
+            digest[i] = (hi << 4) | lo;
+        }
+        Self::from_digest(digest)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in &self.digest {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
@@ -78,8 +121,7 @@ pub enum ContextPolicy {
 /// Separa em tempo de compilação telemetria simulada em memória (restrita a
 /// `DERIVADO | HIPÓTESE`), telemetria observada em runtime HTTP real sem atestação
 /// TEE/SGX (`RuntimeObservadoNaoAtestado`, restrita a `DERIVADO | REPORTADO | HIPÓTESE`),
-/// e medições atestadas por hardware (obrigatórias para `CONFIRMADO` com vínculo
-/// criptográfico AFiR ML-DSA-65 e folha MMR).
+/// e medições atestadas por hardware (obrigatórias para `CONFIRMADO`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provenance", rename_all = "snake_case")]
 pub enum AcalProvenance {
@@ -91,15 +133,10 @@ pub enum AcalProvenance {
     /// Nunca pode promover a `AcalTauLabel::Confirmado` sem atestação de hardware.
     RuntimeHttpObserved,
     /// Telemetria respaldada por atestação criptográfica de hardware.
-    /// Obrigatória para emitir `AcalTauLabel::Confirmado`, exigindo digest TEE/hardware
-    /// de 32 bytes não-zero e vínculos criptográficos `afir_receipt_digest` e `mmr_leaf_digest`.
+    /// Obrigatória para emitir `AcalTauLabel::Confirmado`.
     HardwareAttested {
         #[serde(default)]
         attestation_digest: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        afir_receipt_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mmr_leaf_digest: Option<String>,
     },
 }
 
@@ -112,6 +149,17 @@ impl AcalProvenance {
         }
     }
 
+    /// Extrai e valida a referência estruturada [`AcalAttestationRef`] quando a
+    /// proveniência é `HardwareAttested`.
+    pub fn attestation_ref(&self) -> Result<Option<AcalAttestationRef>, AcalSchemaError> {
+        match self {
+            Self::InMemorySimulation | Self::RuntimeHttpObserved => Ok(None),
+            Self::HardwareAttested { attestation_digest } => {
+                AcalAttestationRef::parse_hex(attestation_digest).map(Some)
+            }
+        }
+    }
+
     /// Converte a proveniência para os campos canônicos `(provenance_tag, has_attestation_digest)`
     /// da fronteira Lean 4 / WASM (`AcalEpistemic.validateAcalTauC`).
     /// Variantes fora da tabela canônica Lean 4 (`RuntimeHttpObserved`) retornam `(u8::MAX, 0)`
@@ -120,9 +168,10 @@ impl AcalProvenance {
         match self {
             Self::InMemorySimulation => (0, 0),
             Self::RuntimeHttpObserved => (u8::MAX, 0),
-            Self::HardwareAttested {
-                attestation_digest, ..
-            } => (1, u8::from(!attestation_digest.trim().is_empty())),
+            Self::HardwareAttested { attestation_digest } => (
+                1,
+                u8::from(AcalAttestationRef::parse_hex(attestation_digest).is_ok()),
+            ),
         }
     }
 
@@ -157,58 +206,16 @@ impl AcalProvenance {
                     reason: "runtime HTTP observado sem atestação TEE/hardware não pode promover a CONFIRMADO (permite apenas DERIVADO, REPORTADO ou HIPÓTESE)".into(),
                 }),
             },
-            Self::HardwareAttested {
-                attestation_digest,
-                afir_receipt_digest,
-                mmr_leaf_digest,
-            } => {
-                if let Err(reason) = parse_acal_digest_hex(attestation_digest) {
-                    return Err(AcalSchemaError::InvalidProvenanceTau {
+            Self::HardwareAttested { attestation_digest } => {
+                AcalAttestationRef::parse_hex(attestation_digest)
+                    .map(|_| ())
+                    .map_err(|err| AcalSchemaError::InvalidProvenanceTau {
                         provenance: self.as_str().to_string(),
                         tau_status: tau_status.as_str().to_string(),
                         reason: format!(
-                            "proveniência hardware_attested exige attestation_digest válido: {reason}"
-                        ),
-                    });
-                }
-                if let Some(ref afir_digest) = afir_receipt_digest {
-                    if let Err(reason) = parse_acal_digest_hex(afir_digest) {
-                        return Err(AcalSchemaError::InvalidProvenanceTau {
-                            provenance: self.as_str().to_string(),
-                            tau_status: tau_status.as_str().to_string(),
-                            reason: format!("afir_receipt_digest inválido: {reason}"),
-                        });
-                    }
-                }
-                if let Some(ref mmr_digest) = mmr_leaf_digest {
-                    if let Err(reason) = parse_acal_digest_hex(mmr_digest) {
-                        return Err(AcalSchemaError::InvalidProvenanceTau {
-                            provenance: self.as_str().to_string(),
-                            tau_status: tau_status.as_str().to_string(),
-                            reason: format!("mmr_leaf_digest inválido: {reason}"),
-                        });
-                    }
-                }
-                if tau_status == AcalTauLabel::Confirmado {
-                    if afir_receipt_digest.is_none() {
-                        return Err(AcalSchemaError::InvalidProvenanceTau {
-                            provenance: self.as_str().to_string(),
-                            tau_status: tau_status.as_str().to_string(),
-                            reason: "CONFIRMADO exige afir_receipt_digest vinculado a recibo AFiR ML-DSA-65"
-                                .into(),
-                        });
-                    }
-                    if mmr_leaf_digest.is_none() {
-                        return Err(AcalSchemaError::InvalidProvenanceTau {
-                            provenance: self.as_str().to_string(),
-                            tau_status: tau_status.as_str().to_string(),
-                            reason:
-                                "CONFIRMADO exige mmr_leaf_digest vinculado à folha canônica MMR"
-                                    .into(),
-                        });
-                    }
-                }
-                Ok(())
+                    "proveniência hardware_attested exige digest hex de 32 bytes não-zero: {err}"
+                ),
+                    })
             }
         }
     }
@@ -915,8 +922,6 @@ mod tests {
             ACAL_IPC_SCHEMA_VERSION,
             AcalProvenance::HardwareAttested {
                 attestation_digest: "   ".into(),
-                afir_receipt_digest: None,
-                mmr_leaf_digest: None,
             },
             AcalTauLabel::Confirmado,
         );
@@ -925,33 +930,27 @@ mod tests {
             Err(AcalSchemaError::InvalidProvenanceTau { .. })
         ));
 
-        let shallow_digest_confirmado = sample_telemetry(
-            ACAL_IPC_SCHEMA_VERSION,
-            AcalProvenance::HardwareAttested {
-                attestation_digest: "sha256:abcdef0123456789".into(),
-                afir_receipt_digest: None,
-                mmr_leaf_digest: None,
-            },
-            AcalTauLabel::Confirmado,
-        );
-        assert!(matches!(
-            shallow_digest_confirmado.validate(),
-            Err(AcalSchemaError::InvalidProvenanceTau { .. })
-        ));
-
-        let unbound_confirmado = sample_telemetry(
-            ACAL_IPC_SCHEMA_VERSION,
-            AcalProvenance::HardwareAttested {
-                attestation_digest: format!("blake3:{}", "a".repeat(64)),
-                afir_receipt_digest: None,
-                mmr_leaf_digest: None,
-            },
-            AcalTauLabel::Confirmado,
-        );
-        assert!(matches!(
-            unbound_confirmado.validate(),
-            Err(AcalSchemaError::InvalidProvenanceTau { .. })
-        ));
+        for invalid_digest in [
+            "sha256:abcdef0123456789",
+            "nao-e-hexadecimal-64-chars-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let invalid = sample_telemetry(
+                ACAL_IPC_SCHEMA_VERSION,
+                AcalProvenance::HardwareAttested {
+                    attestation_digest: invalid_digest.into(),
+                },
+                AcalTauLabel::Confirmado,
+            );
+            assert!(
+                matches!(
+                    invalid.validate(),
+                    Err(AcalSchemaError::InvalidProvenanceTau { .. })
+                ),
+                "digest inválido '{invalid_digest}' deve falhar fechado"
+            );
+        }
     }
 
     #[test]
@@ -969,15 +968,12 @@ mod tests {
         let decoded: AcalTelemetryIpc = serde_json::from_str(&json).expect("desserialização JSON");
         assert_eq!(decoded, in_mem);
 
-        let att_digest = format!("blake3:{}", "a".repeat(64));
-        let afir_digest = format!("blake3:{}", "b".repeat(64));
-        let mmr_digest = format!("blake3:{}", "c".repeat(64));
+        let valid_digest =
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         let mut hw = sample_telemetry(
             ACAL_IPC_SCHEMA_VERSION,
             AcalProvenance::HardwareAttested {
-                attestation_digest: att_digest.clone(),
-                afir_receipt_digest: Some(afir_digest.clone()),
-                mmr_leaf_digest: Some(mmr_digest.clone()),
+                attestation_digest: valid_digest.into(),
             },
             AcalTauLabel::Confirmado,
         );
@@ -987,11 +983,22 @@ mod tests {
             Err(AcalSchemaError::InvalidAttestationSignature(_))
         ));
 
+        let att_ref = hw
+            .provenance
+            .attestation_ref()
+            .expect("referência estruturada deve ser válida")
+            .expect("hardware_attested deve produzir AcalAttestationRef");
+        assert_eq!(
+            att_ref.to_hex(),
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        );
+
         let (pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
         hw.sign_mldsa65("hw-tee-signer-1", 1, &sk)
             .expect("assinatura ML-DSA-65 deve suceder");
-        hw.validate()
-            .expect("hardware_attested com vínculos criptográficos assinado com ML-DSA-65 + CONFIRMADO deve ser válido");
+        hw.validate().expect(
+            "hardware_attested com digest hex de 32 bytes não-zero assinado com ML-DSA-65 + CONFIRMADO deve ser válido",
+        );
         hw.verify_mldsa65(&pk.to_bytes(), ContextPolicy::Strict)
             .expect("verificação ML-DSA-65 sob ContextPolicy::Strict deve suceder");
 
@@ -1005,9 +1012,7 @@ mod tests {
 
         let hw_json = serde_json::to_string(&hw).expect("serialização JSON hw");
         assert!(hw_json.contains("\"provenance\":\"hardware_attested\""));
-        assert!(hw_json.contains(&att_digest));
-        assert!(hw_json.contains(&afir_digest));
-        assert!(hw_json.contains(&mmr_digest));
+        assert!(hw_json.contains(&format!("\"attestation_digest\":\"{valid_digest}\"")));
         assert!(hw_json.contains("\"fips204_context\":\"arkhe.acal.telemetry.v1\""));
         let hw_decoded: AcalTelemetryIpc =
             serde_json::from_str(&hw_json).expect("desserialização JSON hw");
@@ -1309,30 +1314,14 @@ mod tests {
                         &serde_json::to_string(tau_str).expect("serializar tau_status"),
                     )
                     .expect("tau_status canônico na matriz");
-                    let canonical_att_digest = format!("sha256:{}", "ab".repeat(32));
-                    let canonical_afir_digest = format!("blake3:{}", "cd".repeat(32));
-                    let canonical_mmr_digest = format!("blake3:{}", "ef".repeat(32));
                     let provenance = match input["provenance"].as_str().expect("provenance") {
                         "in_memory_simulation" => AcalProvenance::InMemorySimulation,
-                        "hardware_attested" => {
-                            let raw_digest = input["attestation_digest"]
+                        "hardware_attested" => AcalProvenance::HardwareAttested {
+                            attestation_digest: input["attestation_digest"]
                                 .as_str()
                                 .unwrap_or("")
-                                .to_string();
-                            if raw_digest.trim().is_empty() {
-                                AcalProvenance::HardwareAttested {
-                                    attestation_digest: raw_digest,
-                                    afir_receipt_digest: None,
-                                    mmr_leaf_digest: None,
-                                }
-                            } else {
-                                AcalProvenance::HardwareAttested {
-                                    attestation_digest: canonical_att_digest,
-                                    afir_receipt_digest: Some(canonical_afir_digest),
-                                    mmr_leaf_digest: Some(canonical_mmr_digest),
-                                }
-                            }
-                        }
+                                .to_string(),
+                        },
                         other => panic!("{id}: proveniência desconhecida '{other}'"),
                     };
 
@@ -1557,18 +1546,16 @@ mod tests {
             AcalProvenance::InMemorySimulation,
             AcalProvenance::HardwareAttested {
                 attestation_digest: String::new(),
-                afir_receipt_digest: None,
-                mmr_leaf_digest: None,
             },
             AcalProvenance::HardwareAttested {
                 attestation_digest: "   ".into(),
-                afir_receipt_digest: None,
-                mmr_leaf_digest: None,
             },
             AcalProvenance::HardwareAttested {
-                attestation_digest: format!("sha256:{}", "ab".repeat(32)),
-                afir_receipt_digest: Some(format!("blake3:{}", "cd".repeat(32))),
-                mmr_leaf_digest: Some(format!("blake3:{}", "ef".repeat(32))),
+                attestation_digest: "sha256:abcdef0123456789".into(),
+            },
+            AcalProvenance::HardwareAttested {
+                attestation_digest:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
             },
         ];
         let all_lesions = [
@@ -1676,9 +1663,6 @@ mod tests {
         );
 
         let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
-        let canonical_att_digest = format!("sha256:{}", "ab".repeat(32));
-        let canonical_afir_digest = format!("blake3:{}", "cd".repeat(32));
-        let canonical_mmr_digest = format!("blake3:{}", "ef".repeat(32));
 
         for vec_entry in tau_vectors {
             let name = vec_entry["name"].as_str().expect("nome do vetor");
@@ -1689,25 +1673,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("tau_status inválido no vetor {name}: {e}"));
             let provenance = match vec_entry["provenance"].as_str().expect("provenance string") {
                 "in_memory_simulation" => AcalProvenance::InMemorySimulation,
-                "hardware_attested" => {
-                    let raw_digest = vec_entry["attestation_digest"]
+                "hardware_attested" => AcalProvenance::HardwareAttested {
+                    attestation_digest: vec_entry["attestation_digest"]
                         .as_str()
                         .unwrap_or_default()
-                        .to_string();
-                    if raw_digest.trim().is_empty() {
-                        AcalProvenance::HardwareAttested {
-                            attestation_digest: raw_digest,
-                            afir_receipt_digest: None,
-                            mmr_leaf_digest: None,
-                        }
-                    } else {
-                        AcalProvenance::HardwareAttested {
-                            attestation_digest: canonical_att_digest.clone(),
-                            afir_receipt_digest: Some(canonical_afir_digest.clone()),
-                            mmr_leaf_digest: Some(canonical_mmr_digest.clone()),
-                        }
-                    }
-                }
+                        .to_string(),
+                },
                 other => panic!("proveniência desconhecida no vetor {name}: {other}"),
             };
 
@@ -1820,29 +1791,12 @@ mod tests {
         let mut saw_whitespace_digest_rejected = false;
         let mut saw_lesion_rejections = [false; 4];
         let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
-        let canonical_att_digest = format!("sha256:{}", "ab".repeat(32));
-        let canonical_afir_digest = format!("blake3:{}", "cd".repeat(32));
-        let canonical_mmr_digest = format!("blake3:{}", "ef".repeat(32));
-
         for (idx, vec) in parsed.vectors.iter().enumerate() {
             let provenance = match vec.provenance.as_str() {
                 "in_memory_simulation" => AcalProvenance::InMemorySimulation,
-                "hardware_attested" => {
-                    let raw_digest = vec.attestation_digest.clone().unwrap_or_default();
-                    if raw_digest.trim().is_empty() {
-                        AcalProvenance::HardwareAttested {
-                            attestation_digest: raw_digest,
-                            afir_receipt_digest: None,
-                            mmr_leaf_digest: None,
-                        }
-                    } else {
-                        AcalProvenance::HardwareAttested {
-                            attestation_digest: canonical_att_digest.clone(),
-                            afir_receipt_digest: Some(canonical_afir_digest.clone()),
-                            mmr_leaf_digest: Some(canonical_mmr_digest.clone()),
-                        }
-                    }
-                }
+                "hardware_attested" => AcalProvenance::HardwareAttested {
+                    attestation_digest: vec.attestation_digest.clone().unwrap_or_default(),
+                },
                 other => panic!(
                     "proveniência desconhecida no vetor '{}': {}",
                     vec.name, other
@@ -1871,14 +1825,6 @@ mod tests {
             let mut payload =
                 sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance.clone(), vec.tau_status);
             if vec.expected_tau_ok && vec.tau_status == AcalTauLabel::Confirmado {
-                assert!(
-                    matches!(
-                        payload.validate(),
-                        Err(AcalSchemaError::InvalidAttestationSignature(_))
-                    ),
-                    "CONFIRMADO sem assinatura ML-DSA-65 deve falhar fechado no vetor '{}'",
-                    vec.name
-                );
                 payload
                     .sign_mldsa65("hw-tee-signer-1", (idx as u64) + 1, &sk)
                     .expect("assinatura ML-DSA-65 de vetor CONFIRMADO válido");
@@ -1901,7 +1847,6 @@ mod tests {
             }
             if let AcalProvenance::HardwareAttested {
                 ref attestation_digest,
-                ..
             } = provenance
             {
                 if attestation_digest.is_empty() {

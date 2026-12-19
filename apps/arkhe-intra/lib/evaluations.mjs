@@ -7,7 +7,7 @@ import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { sourceSnapshot, sandboxReady, getRun, validateProposal, catalog } from './development.mjs';
 import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest } from './evaluation-artifacts.mjs';
-import { protocol, experimentContractVersion, agiEvalProtocolVersion, TASK_STATES, PROTOCOL_VERDICTS, policy, f2BudgetPolicy, f2RefutationPolicy, hash, canonical, makeTasks, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
+import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, hash, canonical, makeTasks, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
@@ -36,7 +36,7 @@ export function evaluationOverview(user) {
   const cycles=db().prepare('SELECT value FROM evaluation_cycles ORDER BY rowid DESC LIMIT 100').all().map(row=>{
     const cycle=JSON.parse(row.value);if(cycle.state==='measuring'&&cycle.boot!==boot){cycle.state='interrupted';saveCycle(cycle);}return {...cycle,canonicalState:mapIntraStateToTaskState(cycle.state),globalAgiValidated:false};
   });
-  return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,f2BudgetPolicy,f2RefutationPolicy,scope:'synthetic-capabilities-not-agi',globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
 }
 export function readEvaluation(user,id) {
   owner(user);const study=get('evaluation_studies',id);return {study,cycles:db().prepare('SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid').all(id).map(row=>JSON.parse(row.value)),history:history(id).map(row=>({...row,event:JSON.parse(row.value)}))};
@@ -159,6 +159,6 @@ export function decideEvaluation(user,input) {
     if(cycle){cycle.state='promoted';cycle.review={statement,signature:input.signature,publicKey:user.publicKey,at:now()};saveCycle(cycle);}
     record(study.id,{action:input.action,cycleId:cycle?.id||null,previous,target,revision:study.revision,evidenceDigest:evidence,statement,signature:input.signature,publicKey:user.publicKey});
     appendEvent(user.id,'evaluation_'+input.action,'evaluation:'+study.id,{previous,target,revision:study.revision});
-    return {studyId:study.id,head:target,revision:study.revision,action:input.action,liveWorkspaceModified:false};
+    return {studyId:study.id,head:target,revision:study.revision,action:input.action,liveWorkspaceModified:false,grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
   });
 }

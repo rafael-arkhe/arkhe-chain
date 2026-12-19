@@ -685,10 +685,10 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
 
     if let Some(report) = snap.last_report.as_ref() {
         let attestation_digest = match &report.provenance {
-            AcalProvenance::HardwareAttested {
-                attestation_digest, ..
-            } => hex::decode(attestation_digest.trim())
-                .unwrap_or_else(|_| attestation_digest.as_bytes().to_vec()),
+            AcalProvenance::HardwareAttested { attestation_digest } => {
+                hex::decode(attestation_digest.trim())
+                    .unwrap_or_else(|_| attestation_digest.as_bytes().to_vec())
+            }
             AcalProvenance::InMemorySimulation | AcalProvenance::RuntimeHttpObserved => Vec::new(),
         };
         let calibration_error_e6 = u64::from(
@@ -1617,12 +1617,8 @@ mod tests {
         AcalTelemetryIpc {
             schema_version: ACAL_IPC_SCHEMA_VERSION.into(),
             provenance: AcalProvenance::HardwareAttested {
-                attestation_digest: format!(
-                    "sha256:{}",
-                    "9f86d081884c7d659a2feaa0c55ad015".repeat(2)
-                ),
-                afir_receipt_digest: Some(format!("blake3:{}", "a".repeat(64))),
-                mmr_leaf_digest: Some(format!("blake3:{}", "b".repeat(64))),
+                attestation_digest:
+                    "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
             },
             tau_status: AcalTauLabel::Confirmado,
             modeling_scope: "ProcessDynamics".into(),

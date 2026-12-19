@@ -158,13 +158,16 @@ def _dispatch_action_gate(
             causal_parents=causal_parents,
         )
     else:
-        result = client.execute_action(
-            action=action,
-            goal=goal,
-            anchor=anchor,
-            telemetry=telemetry,
-            step_index=step_index,
-        )
+        call_kwargs: dict[str, Any] = {
+            "action": action,
+            "goal": goal,
+            "anchor": anchor,
+            "telemetry": telemetry,
+            "step_index": step_index,
+        }
+        if "causal_parents" in params:
+            call_kwargs["causal_parents"] = causal_parents
+        result = client.execute_action(**call_kwargs)
 
     s3_approved = bool(result.approved)
     if s3_approved:
