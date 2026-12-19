@@ -6,9 +6,14 @@
 //! and exit-time `PRAGMA wal_checkpoint(TRUNCATE)` execution after pooled
 //! read-only connections have been closed.
 
+#[cfg(feature = "sqlite-activation")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use tokio::sync::{mpsc, oneshot, Semaphore};
+#[cfg(feature = "sqlite-activation")]
+use std::sync::Arc;
+use std::sync::{Mutex, RwLock};
+#[cfg(feature = "sqlite-activation")]
+use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, oneshot};
 
 /// Error returned when dispatching a command to a [`SqliteWriterActor`].
 #[derive(Debug)]
@@ -154,6 +159,7 @@ impl<Cmd> Drop for SqliteWriterActor<Cmd> {
 
 /// Bounded pool of read-only SQLite connections that can be drained and closed
 /// before the writer actor runs `PRAGMA wal_checkpoint(TRUNCATE)`.
+#[cfg(feature = "sqlite-activation")]
 pub(crate) struct SqliteReaderPool<R> {
     open_fn: Arc<dyn Fn() -> Result<R, String> + Send + Sync>,
     max_readers: usize,
@@ -162,6 +168,7 @@ pub(crate) struct SqliteReaderPool<R> {
     conns: Arc<Mutex<Vec<R>>>,
 }
 
+#[cfg(feature = "sqlite-activation")]
 impl<R: Send + 'static> SqliteReaderPool<R> {
     /// Create a new read-only connection pool. When `prewarm` is `true`, up to
     /// `max_readers` connections are opened eagerly.
@@ -267,6 +274,7 @@ impl<R: Send + 'static> SqliteReaderPool<R> {
     }
 }
 
+#[cfg(feature = "sqlite-activation")]
 impl<R> Drop for SqliteReaderPool<R> {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);

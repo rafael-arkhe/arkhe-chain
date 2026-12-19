@@ -159,7 +159,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   type="button"
                   [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
                   (click)="downloadPythonScript.emit()"
-                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
                   <mat-icon class="text-sm text-amber-400" aria-hidden="true" svgIcon="download"></mat-icon>
                   <span>Baixar Script Python</span>
                 </button>
@@ -190,7 +190,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   type="button"
                   [attr.data-testid]="'jumbf-download-cli-btn-' + notice.target"
                   (click)="downloadPythonScript.emit()"
-                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
+                  class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer">
                   <mat-icon class="text-sm text-rose-300" aria-hidden="true" svgIcon="download"></mat-icon>
                   <span>Baixar Script Python</span>
                 </button>
@@ -252,7 +252,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                 <button
                   type="button"
                   (click)="copyCli.emit()"
-                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="content_copy"></mat-icon>
                   <span>Copiar Saída CLI</span>
                 </button>
@@ -260,7 +260,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   type="button"
                   data-testid="cockpit-download-ledger-btn"
                   (click)="downloadLedger.emit()"
-                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="code"></mat-icon>
                   <span>Exportar Ledger</span>
                 </button>
@@ -273,7 +273,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                   data-testid="cockpit-print-report"
                   aria-label="Imprimir relatório de verificação"
                   (click)="printReport.emit()"
-                  class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
+                  class="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border preflight-control-border text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 cursor-pointer">
                   <mat-icon class="text-sm" aria-hidden="true" svgIcon="print"></mat-icon>
                   <span>Imprimir</span>
                 </button>
@@ -330,10 +330,9 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               (click)="selectScenario.emit(scn.id)"
               class="text-left p-3.5 rounded-xl border transition-all cursor-pointer relative"
               [class.bg-cyan-950/20]="selectedScenarioId() === scn.id"
-              [class.border-cyan-500/50]="selectedScenarioId() === scn.id"
+              [class.border-cyan-500]="selectedScenarioId() === scn.id"
               [class.bg-slate-950/40]="selectedScenarioId() !== scn.id"
-              [class.border-slate-800]="selectedScenarioId() !== scn.id"
-              [class.hover:border-slate-700]="selectedScenarioId() !== scn.id">
+              [class.preflight-control-border]="selectedScenarioId() !== scn.id">
               <div class="flex items-center justify-between">
                 <span class="font-medium text-xs text-white">{{ scn.name }}</span>
                 <span
@@ -473,7 +472,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                 data-testid="cockpit-play-A"
                 [attr.title]="currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + resolvedDeckA().title"
                 (click)="playAudio.emit('A')"
-                class="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
+                class="px-3 py-1.5 rounded-lg border border-cyan-500 bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'A' ? 'stop' : 'play_arrow'"></mat-icon>
                 <span class="truncate">{{ currentlyPlaying() === 'A' ? 'Parar' : 'Ouvir ' + resolvedDeckA().title }}</span>
               </button>
@@ -488,7 +487,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               <button
                 type="button"
                 (click)="tamperAudio.emit('A')"
-                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injeta 4 bytes de ruído no áudio para disparar I1a">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="pest_control"></mat-icon>
                 <span>Corromper</span>
@@ -496,7 +495,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               <arkhe-icon-button
                 ariaLabel="Restaurar áudio original do Alvo A"
                 title="Restaura áudio original"
-                buttonClass="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                buttonClass="px-2.5 py-1.5 rounded-lg border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                 (pressed)="restoreAudio.emit('A')">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </arkhe-icon-button>
@@ -536,7 +535,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                 data-testid="cockpit-play-B"
                 [attr.title]="currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + resolvedDeckB().title"
                 (click)="playAudio.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
+                class="px-3 py-1.5 rounded-lg border border-amber-500 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-medium flex items-center gap-1 cursor-pointer max-w-[200px]">
                 <mat-icon class="text-sm shrink-0" aria-hidden="true" [svgIcon]="currentlyPlaying() === 'B' ? 'stop' : 'play_arrow'"></mat-icon>
                 <span class="truncate">{{ currentlyPlaying() === 'B' ? 'Parar' : 'Ouvir ' + resolvedDeckB().title }}</span>
               </button>
@@ -544,14 +543,14 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
                 type="button"
                 data-testid="cockpit-inspect-c2pa-B"
                 (click)="selectInspectorTarget.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border preflight-control-border text-slate-100 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors">
                 <mat-icon class="text-sm text-cyan-400" aria-hidden="true" svgIcon="policy"></mat-icon>
                 <span>Inspecionar Manifesto</span>
               </button>
               <button
                 type="button"
                 (click)="tamperAudio.emit('B')"
-                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                class="px-3 py-1.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                 title="Injeta 4 bytes de ruído no áudio para disparar I1b">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="pest_control"></mat-icon>
                 <span>Corromper</span>
@@ -559,7 +558,7 @@ import {ReportExportActionsComponent} from './report-export-actions.component';
               <arkhe-icon-button
                 ariaLabel="Restaurar áudio original do Alvo B"
                 title="Restaura áudio original"
-                buttonClass="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
+                buttonClass="px-2.5 py-1.5 rounded-lg border preflight-control-border bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                 (pressed)="restoreAudio.emit('B')">
                 <mat-icon class="text-sm" aria-hidden="true" svgIcon="restart_alt"></mat-icon>
               </arkhe-icon-button>
