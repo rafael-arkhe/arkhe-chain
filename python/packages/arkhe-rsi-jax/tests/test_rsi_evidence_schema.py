@@ -1069,13 +1069,18 @@ def test_dream_rsi_calibrates_via_rust_acal_ipc_v2(tmp_path, monkeypatch):
 
     bundle = result["evidence_bundle"]
     extensions = result["extensions"]
-    assert "acal_calibration" not in result
     acal_block = result["acal_ipc_calibration"]
     assert isinstance(acal_block, dict)
     assert isinstance(result["report"]["acal_calibration"], dict)
     assert "ece_bps" in result["report"]["acal_calibration"]
 
+    assert "acal_calibration" in extensions
     assert "acal_ipc_calibration" in extensions
+    assert result["acal_calibration"] == result["report"]["acal_calibration"]
+    assert result["acal_calibration"] == extensions["acal_calibration"]
+    assert result["report"]["acal_ipc_calibration"] == acal_block["calibration_report"]
+    assert result["acal_calibration"]["ece_bps"] == acal_block["calibration_report"]["ece_bps"]
+    assert result["acal_calibration"]["brier_ppm"] == acal_block["calibration_report"]["brier_ppm"]
     assert acal_block["acal_ipc"]["schema_version"] == rsi_evidence.ACAL_IPC_SCHEMA_VERSION
     assert acal_block["acal_ipc"]["provenance"] == "in_memory_simulation"
     assert acal_block["acal_ipc"]["tau_status"] == "DERIVADO"
@@ -1199,6 +1204,45 @@ def test_dream_rsi_calibrates_via_rust_acal_ipc_v2(tmp_path, monkeypatch):
     ):
         validate_rsi_artifacts.validate_artifact_bundle(
             forged_dir,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_acal_calibration=True,
+            trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+        )
+
+    # 6. Rejeição fail-closed no validate_rsi_artifacts se acal_calibration e
+    # acal_ipc_calibration divergirem em ece_bps/brier_ppm no mesmo anexo
+    divergent_dir = tmp_path / "divergent_acal_artifacts"
+    divergent_ev_path = divergent_dir / "evidence" / "dream_rsi_divergent.json"
+    divergent_ext_path = rsi_evidence.default_extensions_path(divergent_ev_path)
+    divergent_ext = copy.deepcopy(extensions)
+    divergent_ext["acal_calibration"]["ece_bps"] = (
+        int(divergent_ext["acal_calibration"]["ece_bps"]) + 1
+    ) % 10_000
+    divergent_ext_digest = rsi_evidence.compute_extensions_digest(divergent_ext)
+    divergent_bundle = copy.deepcopy(bundle)
+    divergent_content = rsi_evidence.parse_nostr_content(divergent_bundle["nostr_event"])
+    divergent_tags = [
+        t for t in divergent_bundle["nostr_event"]["tags"] if not (t and t[0] == "ext_digest")
+    ]
+    divergent_tags.append(["ext_digest", divergent_ext_digest])
+    divergent_bundle["nostr_event"] = rsi_evidence.sign_nostr_event(
+        divergent_content,
+        TEST_NOSTR_PRIVKEY_HEX,
+        created_at=divergent_bundle["nostr_event"]["created_at"],
+        kind=divergent_bundle["nostr_event"]["kind"],
+        tags=divergent_tags,
+        aux_rand=b"\x03" * 32,
+    )
+    rsi_evidence.write_evidence_bundle(divergent_ev_path, divergent_bundle)
+    divergent_ext_path.write_bytes(rsi_evidence.canonical_json_bytes(divergent_ext) + b"\n")
+
+    with pytest.raises(
+        validate_rsi_artifacts.ArtifactValidationError, match="acal_calibration_mismatch"
+    ):
+        validate_rsi_artifacts.validate_artifact_bundle(
+            divergent_dir,
             require_checkpoints=False,
             require_evidence=False,
             require_ablation=False,

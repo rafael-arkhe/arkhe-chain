@@ -3836,8 +3836,9 @@ def validate_extensions_attachment(
             f"schema_version de anexo não suportado: {extensions.get('schema_version')!r}",
             reason="unsupported_extensions_schema_version",
         )
+    validated_acal_metrics: AcalCalibrationMetrics | None = None
     if "acal_calibration" in extensions:
-        AcalCalibrationMetrics.from_mapping(extensions["acal_calibration"])
+        validated_acal_metrics = AcalCalibrationMetrics.from_mapping(extensions["acal_calibration"])
     elif require_acal_calibration:
         raise SchemaValidationError(
             "Anexo rsi_extensions.v1 não contém acal_calibration obrigatório",
@@ -3877,10 +3878,23 @@ def validate_extensions_attachment(
             ev = bundle.get("nostr_event")
             if isinstance(ev, Mapping) and isinstance(ev.get("pubkey"), str):
                 expected_pubkey = ev["pubkey"]
-        validate_acal_calibration_block(
+        verified_ipc_report = validate_acal_calibration_block(
             extensions["acal_ipc_calibration"],
             expected_pubkey=expected_pubkey,
         )
+        if validated_acal_metrics is not None and (
+            validated_acal_metrics.ece_bps != verified_ipc_report.get("ece_bps")
+            or validated_acal_metrics.brier_ppm != verified_ipc_report.get("brier_ppm")
+        ):
+            raise SchemaValidationError(
+                "acal_calibration_mismatch: divergência entre acal_calibration e "
+                "acal_ipc_calibration.calibration_report: "
+                f"acal_calibration=(ece_bps={validated_acal_metrics.ece_bps}, "
+                f"brier_ppm={validated_acal_metrics.brier_ppm}), "
+                f"acal_ipc_calibration=(ece_bps={verified_ipc_report.get('ece_bps')}, "
+                f"brier_ppm={verified_ipc_report.get('brier_ppm')})",
+                reason="acal_calibration_mismatch",
+            )
     elif require_acal_ipc_calibration:
         raise SchemaValidationError(
             "Anexo rsi_extensions.v1 não contém acal_ipc_calibration obrigatório",
