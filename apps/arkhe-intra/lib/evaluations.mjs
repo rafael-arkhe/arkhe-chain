@@ -6,7 +6,7 @@ import { db, transaction, appendEvent } from './store.mjs';
 import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { sourceSnapshot, sandboxReady, getRun, validateProposal, catalog } from './development.mjs';
-import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest } from './evaluation-artifacts.mjs';
+import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest, exportArtifact } from './evaluation-artifacts.mjs';
 import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, hash, canonical, makeTasks, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
@@ -39,7 +39,9 @@ export function evaluationOverview(user) {
   return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,forecastAdmissibility:FORECAST_ADMISSIBILITY,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
 }
 export function readEvaluation(user,id) {
-  owner(user);const study=get('evaluation_studies',id);return {study,cycles:db().prepare('SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid').all(id).map(row=>JSON.parse(row.value)),history:history(id).map(row=>({...row,event:JSON.parse(row.value)}))};
+  owner(user);const study=get('evaluation_studies',id);
+  const exportedArtifact=exportArtifact(study.head);
+  return {study,cycles:db().prepare('SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid').all(id).map(row=>JSON.parse(row.value)),history:history(id).map(row=>({...row,event:JSON.parse(row.value)})),artifact:exportedArtifact,preregisteredManifest:exportedArtifact.preregisteredManifest,preregDigest:exportedArtifact.preregDigest,cryptographicSeal:exportedArtifact.cryptographicSeal};
 }
 async function measured(artifact,image,tasks,onProgress) {
   let previous,result; const receipts=[];
@@ -56,9 +58,10 @@ export async function createStudy(user,input) {
   owner(user);demand(typeof input.name==='string'&&input.name.trim().length>=3&&input.name.length<=100,400,'Nome do estudo: 3 a 100 caracteres.');
   const release=claimLab();let started=false;
   try {
-    const image=await sandboxReady(),snapshot=mkdtempSync(join(tmpdir(),'arkhe-baseline-')),manifest=sourceSnapshot(snapshot),artifact=freezeArtifact(snapshot,manifest);
+    const image=await sandboxReady(),snapshot=mkdtempSync(join(tmpdir(),'arkhe-baseline-')),manifest=sourceSnapshot(snapshot),preregManifest=input.preregManifest??input.preregisteredManifest,artifact=freezeArtifact(snapshot,manifest,preregManifest);
     demand(manifest['cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs'],409,'O workspace precisa conter o adaptador arkhe-eval-worker.');
-    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,evaluator:evaluator(),progress:'baseline',authority:false};
+    const exported=exportArtifact(artifact);
+    const study={id:randomUUID(),name:input.name.trim(),state:'measuring',boot,createdAt:now(),actorId:user.id,baseline:artifact,head:artifact,revision:0,image,protocol,policy,evaluator:evaluator(),progress:'baseline',authority:false,preregManifest:exported.preregisteredManifest,preregDigest:exported.preregDigest};
     saveSecret(study.id,{retentionSeed:secret(),initialSeed:secret()});saveStudy(study);record(study.id,{action:'baseline-frozen',artifact,image,evaluator:study.evaluator});
     appendEvent(user.id,'evaluation_baseline_frozen','evaluation:'+study.id,{artifact});started=true;
     void (async()=>{
@@ -101,7 +104,7 @@ export async function createCycle(user,input) {
   owner(user);const study=get('evaluation_studies',input.studyId);
   demand(study.state==='ready'&&study.evaluator===evaluator(),409,'Baseline indisponível ou avaliador alterado.');
   const run=getRun(input.runId);demand(['passed','approved'].includes(run.state),409,'O candidato precisa concluir os testes de desenvolvimento.');
-  demand(run.studyId===study.id&&run.parentArtifact===study.head&&hash(run.baseline)===study.head,409,'O candidato não deriva do baseline ativo deste estudo.');
+  demand(run.studyId===study.id&&run.parentArtifact===study.head&&hash(run.baseline)===exportArtifact(study.head).filesDigest,409,'O candidato não deriva do baseline ativo deste estudo.');
   demand(legacyHash(run.proposal)===run.proposalDigest,409,'Proposta de desenvolvimento alterada.');
   const module=catalog().find(item=>item.id===run.moduleId),proposal=validateProposal(run.proposal,module);
   const release=claimLab();let started=false;
@@ -109,7 +112,7 @@ export async function createCycle(user,input) {
     const image=await sandboxReady();demand(image===study.image,409,'A imagem difere da usada no baseline.');
     const snapshot=mkdtempSync(join(tmpdir(),'arkhe-candidate-')),manifest=checkoutArtifact(study.head,snapshot);
     for(const file of proposal.files){mkdirSync(dirname(join(snapshot,file.path)),{recursive:true});writeFileSync(join(snapshot,file.path),file.content);manifest[file.path]=hash(file.content);}
-    const artifact=freezeArtifact(snapshot,manifest);demand(artifact!==study.head,409,'O candidato é idêntico ao baseline ativo.');
+    const artifact=freezeArtifact(snapshot,manifest,input.preregManifest??input.preregisteredManifest??study.preregManifest);demand(artifact!==study.head,409,'O candidato é idêntico ao baseline ativo.');
     const attempt=db().prepare('SELECT COUNT(*) AS count FROM evaluation_cycles WHERE study_id=?').get(study.id).count+1;
     const cycle={id:randomUUID(),studyId:study.id,runId:run.id,state:'measuring',boot,createdAt:now(),baseline:study.baseline,incumbent:study.head,revision:study.revision,candidate:artifact,image,evaluator:study.evaluator,attempt,alpha:policy.maximumP/(attempt*(attempt+1)),progress:'baseline',authority:false};
     saveSecret(cycle.id,{seed:secret()});saveCycle(cycle);record(study.id,{action:'cycle-started',cycleId:cycle.id,parent:study.head,candidate:artifact});started=true;
