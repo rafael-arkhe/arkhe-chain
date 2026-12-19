@@ -30,6 +30,7 @@ import datetime
 import json
 import math
 import os
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,10 @@ DEFAULT_CLIP_NORM = 5.0
 DEFAULT_WEIGHT_DECAY = 1e-2
 DEFAULT_MAX_WEIGHT_NORM = agi_params.MAX_WEIGHT_NORM
 DEFAULT_MAX_SPECTRAL_NORM = 2.5
+DEFAULT_MAX_ECE_REGRESSION_BPS = rsi_evidence.DEFAULT_MAX_ECE_REGRESSION_BPS
+DEFAULT_MAX_ECE_BPS = 10_000
+DEFAULT_ACAL_PROVENANCE = "in_memory_simulation"
+DEFAULT_ACAL_TAU_STATUS = "DERIVADO"
 
 
 @dataclass(frozen=True)
@@ -387,15 +392,142 @@ def _grad_consolidation(
     return value_and_grad(_obj)(params)
 
 
+def _lesion_membrane_params(params: tuple[jnp.ndarray, ...]) -> tuple[jnp.ndarray, ...]:
+    """Aplica lesão controlada na membrana de interferência (zera W2, b2 e Lambda)."""
+    B, W1, b1, W2, b2, Lambda, W_out, b_out = params
+    return (
+        B,
+        W1,
+        b1,
+        jnp.zeros_like(W2),
+        jnp.zeros_like(b2),
+        jnp.zeros_like(Lambda),
+        W_out,
+        b_out,
+    )
+
+
+def _evaluate_acal_calibration(
+    params: tuple[jnp.ndarray, ...],
+    benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+    *,
+    seed_count: int = 1,
+    provenance: str = DEFAULT_ACAL_PROVENANCE,
+    tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+) -> rsi_evidence.AcalCalibrationMetrics:
+    """Calcula ECE (bps), Brier (ppm) e delta de ablação pareada no split held-out."""
+    xs, ctxs, ys = benchmarks["heldout_eval"]
+    preds = _predict_batch(params, xs, ctxs)
+    lesioned_preds = _predict_batch(_lesion_membrane_params(params), xs, ctxs)
+
+    preds_np = np.asarray(preds, dtype=np.float64)
+    lesioned_np = np.asarray(lesioned_preds, dtype=np.float64)
+    ys_np = np.asarray(ys, dtype=np.float64)
+
+    full_mse = float(np.mean((preds_np - ys_np) ** 2))
+    lesioned_mse = float(np.mean((lesioned_np - ys_np) ** 2))
+    ablation_delta_e6 = rsi_evidence.scale_metric(lesioned_mse - full_mse)
+
+    per_ex_mse = np.mean((preds_np - ys_np) ** 2, axis=-1)
+    target_energy = float(np.mean(ys_np**2))
+    err_threshold = max(0.25 * target_energy, 1e-6)
+    observed = [bool(err <= err_threshold) for err in per_ex_mse]
+
+    disagreement = np.mean((preds_np - lesioned_np) ** 2, axis=-1)
+    pred_scale = np.mean(preds_np**2, axis=-1)
+    conf = 1.0 / (1.0 + disagreement / np.maximum(pred_scale + 1e-6, 1e-6))
+    predicted_bps = [max(0, min(10_000, int(round(float(c) * 10_000.0)))) for c in conf]
+
+    ece_bps, brier_ppm = rsi_evidence.compute_ece_brier_fixed_point(predicted_bps, observed)
+    metrics = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=ece_bps,
+        brier_ppm=brier_ppm,
+        ablation_delta_e6=ablation_delta_e6,
+        seed_count=int(seed_count),
+        provenance=provenance,
+        tau_status=tau_status,
+    )
+    metrics.validate()
+    return metrics
+
+
+def _resolve_stage_calibration(
+    stage_name: str,
+    params: tuple[jnp.ndarray, ...],
+    benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+    stage_losses: Mapping[str, float],
+    *,
+    calibration_evaluator: (
+        Callable[
+            [
+                str,
+                tuple[jnp.ndarray, ...],
+                dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+                Mapping[str, float],
+            ],
+            rsi_evidence.AcalCalibrationMetrics | Mapping[str, Any],
+        ]
+        | None
+    ) = None,
+    seed_count: int = 1,
+    provenance: str = DEFAULT_ACAL_PROVENANCE,
+    tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+) -> rsi_evidence.AcalCalibrationMetrics:
+    if calibration_evaluator is not None:
+        raw = calibration_evaluator(stage_name, params, benchmarks, stage_losses)
+        return rsi_evidence.AcalCalibrationMetrics.coerce(raw)
+    return _evaluate_acal_calibration(
+        params,
+        benchmarks,
+        seed_count=seed_count,
+        provenance=provenance,
+        tau_status=tau_status,
+    )
+
+
 def _evaluate_stage(
     params: tuple[jnp.ndarray, ...],
     benchmarks: dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
-) -> dict[str, float]:
-    return {
+    *,
+    stage_name: str = "stage",
+    calibration_evaluator: (
+        Callable[
+            [
+                str,
+                tuple[jnp.ndarray, ...],
+                dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+                Mapping[str, float],
+            ],
+            rsi_evidence.AcalCalibrationMetrics | Mapping[str, Any],
+        ]
+        | None
+    ) = None,
+    seed_count: int = 1,
+    provenance: str = DEFAULT_ACAL_PROVENANCE,
+    tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+) -> tuple[dict[str, float | int], rsi_evidence.AcalCalibrationMetrics]:
+    losses: dict[str, float] = {
         "base_loss": float(_mse_loss(params, *benchmarks["base_eval"])),
         "shift_loss": float(_mse_loss(params, *benchmarks["shift_eval"])),
         "heldout_loss": float(_mse_loss(params, *benchmarks["heldout_eval"])),
     }
+    cal = _resolve_stage_calibration(
+        stage_name,
+        params,
+        benchmarks,
+        losses,
+        calibration_evaluator=calibration_evaluator,
+        seed_count=seed_count,
+        provenance=provenance,
+        tau_status=tau_status,
+    )
+    metrics: dict[str, float | int] = {
+        **losses,
+        "ece_bps": cal.ece_bps,
+        "brier_ppm": cal.brier_ppm,
+        "ablation_delta_e6": cal.ablation_delta_e6,
+    }
+    return metrics, cal
 
 
 def _prepare_dream_nostr_event(
@@ -475,8 +607,27 @@ def run_dream_rsi_evaluation(
     nostr_private_key_hex: str | None = None,
     created_at: int | None = None,
     aux_rand: bytes | None = None,
+    max_ece_regression_bps: int = DEFAULT_MAX_ECE_REGRESSION_BPS,
+    max_ece_bps: int = DEFAULT_MAX_ECE_BPS,
+    min_seed_count: int = 1,
+    min_ablation_delta_e6: int | None = None,
+    seed_count: int = 1,
+    acal_provenance: str = DEFAULT_ACAL_PROVENANCE,
+    acal_tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+    calibration_evaluator: (
+        Callable[
+            [
+                str,
+                tuple[jnp.ndarray, ...],
+                dict[str, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]],
+                Mapping[str, float],
+            ],
+            rsi_evidence.AcalCalibrationMetrics | Mapping[str, Any],
+        ]
+        | None
+    ) = None,
 ) -> dict[str, Any]:
-    """Executa avaliação determinística Dream-RSI + meta-aprendizagem e monta handoff."""
+    """Executa avaliação determinística Dream-RSI + meta-aprendizagem com gate ACAL fail-closed."""
     if not math.isfinite(lr) or lr <= 0.0:
         raise ValueError(f"lr deve ser finito e positivo, recebido: {lr!r}")
     if not math.isfinite(dream_lr) or dream_lr <= 0.0:
@@ -515,7 +666,15 @@ def run_dream_rsi_evaluation(
 
     baseline_state = _unpack_params(params, init_state)
     baseline_params = params
-    baseline_metrics = _evaluate_stage(baseline_params, benchmarks)
+    baseline_metrics, baseline_acal = _evaluate_stage(
+        baseline_params,
+        benchmarks,
+        stage_name="baseline",
+        calibration_evaluator=calibration_evaluator,
+        seed_count=seed_count,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
+    )
     rsi_numeric_guards.assert_finite_metrics(baseline_metrics, stage="baseline")
 
     # 2. Adaptação meta-aprendida em T_shift
@@ -535,12 +694,20 @@ def run_dream_rsi_evaluation(
         )
 
     adapted_state = _unpack_params(adapted_params, init_state)
-    adapted_raw = _evaluate_stage(adapted_params, benchmarks)
+    adapted_raw, _adapted_acal = _evaluate_stage(
+        adapted_params,
+        benchmarks,
+        stage_name="adapt",
+        calibration_evaluator=calibration_evaluator,
+        seed_count=seed_count,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
+    )
     rsi_numeric_guards.assert_finite_metrics(adapted_raw, stage="adapt")
     adapted_metrics = {
         **adapted_raw,
-        "adaptation_gain": baseline_metrics["shift_loss"] - adapted_raw["shift_loss"],
-        "forgetting_delta": adapted_raw["base_loss"] - baseline_metrics["base_loss"],
+        "adaptation_gain": float(baseline_metrics["shift_loss"]) - float(adapted_raw["shift_loss"]),
+        "forgetting_delta": float(adapted_raw["base_loss"]) - float(baseline_metrics["base_loss"]),
     }
     rsi_numeric_guards.assert_finite_metrics(adapted_metrics, stage="adapt")
 
@@ -607,13 +774,33 @@ def run_dream_rsi_evaluation(
         hist["states"].append(step_state)
 
     consolidated_state = hist["states"][-1]
-    consolidated_raw = _evaluate_stage(dream_params, benchmarks)
+    consolidated_raw, consolidated_acal = _evaluate_stage(
+        dream_params,
+        benchmarks,
+        stage_name="consolidated",
+        calibration_evaluator=calibration_evaluator,
+        seed_count=seed_count,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
+    )
+    acal_gate = rsi_evidence.evaluate_acal_calibration_gate(
+        baseline_acal,
+        consolidated_acal,
+        max_ece_regression_bps=max_ece_regression_bps,
+        max_ece_bps=max_ece_bps,
+        min_seed_count=min_seed_count,
+        min_ablation_delta_e6=min_ablation_delta_e6,
+    )
     consolidated_metrics = {
         **consolidated_raw,
-        "retention_recovery": adapted_raw["base_loss"] - consolidated_raw["base_loss"],
-        "retention_ratio": baseline_metrics["base_loss"]
-        / max(consolidated_raw["base_loss"], 1e-12),
-        "heldout_gain": baseline_metrics["heldout_loss"] - consolidated_raw["heldout_loss"],
+        "retention_recovery": float(adapted_raw["base_loss"])
+        - float(consolidated_raw["base_loss"]),
+        "retention_ratio": float(baseline_metrics["base_loss"])
+        / max(float(consolidated_raw["base_loss"]), 1e-12),
+        "heldout_gain": float(baseline_metrics["heldout_loss"])
+        - float(consolidated_raw["heldout_loss"]),
+        "ece_delta_bps": acal_gate.ece_delta_bps,
+        "brier_delta_ppm": acal_gate.brier_delta_ppm,
     }
     rsi_numeric_guards.assert_finite_metrics(consolidated_metrics, stage="consolidated")
 
@@ -621,8 +808,10 @@ def run_dream_rsi_evaluation(
     baseline_ref = arkhe_chain_handoff.compute_checkpoint_digest(
         baseline_state.as_checkpoint_dict()
     )
-    candidate_ref = arkhe_chain_handoff.compute_checkpoint_digest(
-        consolidated_state.as_checkpoint_dict()
+    candidate_ref = (
+        baseline_ref
+        if acal_gate.aborted
+        else arkhe_chain_handoff.compute_checkpoint_digest(consolidated_state.as_checkpoint_dict())
     )
     rollback_ref = arkhe_chain_handoff.compute_rollback_checkpoint_digest(
         baseline_state.as_checkpoint_dict()
@@ -646,6 +835,7 @@ def run_dream_rsi_evaluation(
         hist, mode="dream_rsi"
     )
     extensions = rsi_evidence.build_extensions_attachment(
+        acal_calibration=consolidated_acal,
         alignment_metrics=alignment_metrics,
         coupled_trajectory=coupled_trajectory,
     )
@@ -666,23 +856,19 @@ def run_dream_rsi_evaluation(
         extensions_digest=ext_digest,
     )
 
-    # 5. Handoff WorkerExecutionRecord para arkhe-chain
-    baseline_ref = arkhe_chain_handoff.compute_checkpoint_digest(
-        baseline_state.as_checkpoint_dict()
-    )
-    candidate_ref = arkhe_chain_handoff.compute_checkpoint_digest(
-        consolidated_state.as_checkpoint_dict()
-    )
+    # 5. Handoff WorkerExecutionRecord para arkhe-chain (fail-closed se gate ACAL rejeitar)
     evaluation_ref = arkhe_chain_handoff.compute_evidence_bundle_digest(
         evidence_bundle,
         trusted_pubkeys={evidence_bundle["nostr_event"]["pubkey"]},
     )
-    worker_record = arkhe_chain_handoff.build_worker_execution_record(
-        baseline_ref=baseline_ref,
-        candidate_ref=candidate_ref,
-        evaluation_ref=evaluation_ref,
-        rollback_ref=rollback_ref,
-    )
+    worker_record: dict[str, Any] | None = None
+    if not acal_gate.aborted:
+        worker_record = arkhe_chain_handoff.build_worker_execution_record(
+            baseline_ref=baseline_ref,
+            candidate_ref=candidate_ref,
+            evaluation_ref=evaluation_ref,
+            rollback_ref=rollback_ref,
+        )
 
     report = {
         "script_version": SCRIPT_VERSION,
@@ -692,6 +878,10 @@ def run_dream_rsi_evaluation(
         "base_steps": int(base_steps),
         "adapt_steps": int(adapt_steps),
         "dream_steps": int(dream_steps),
+        "aborted": acal_gate.aborted,
+        "abort_reason": acal_gate.reason,
+        "acal_calibration": consolidated_acal.to_dict(),
+        "acal_gate": acal_gate.to_dict(),
         "metrics": {
             "baseline": baseline_metrics,
             "adapted": adapted_metrics,
@@ -703,14 +893,111 @@ def run_dream_rsi_evaluation(
             "evaluation_ref": evaluation_ref,
             "rollback_ref": rollback_ref,
         },
-        "worker_execution_id": worker_record["execution_id"],
+        "worker_execution_id": worker_record["execution_id"] if worker_record is not None else None,
     }
 
     return {
+        "aborted": acal_gate.aborted,
+        "abort_reason": acal_gate.reason,
+        "acal_gate": acal_gate.to_dict(),
         "report": report,
         "evidence_bundle": evidence_bundle,
         "extensions": extensions,
         "worker_record": worker_record,
+    }
+
+
+def run_dream_rsi_multiseed_ablation(
+    seeds: Sequence[int],
+    *,
+    dim: int = 8,
+    out_dim: int = 2,
+    base_steps: int = 12,
+    adapt_steps: int = 8,
+    dream_steps: int = 4,
+    batch_size: int = 32,
+    lr: float = DEFAULT_LR,
+    dream_lr: float = DEFAULT_DREAM_LR,
+    max_ece_regression_bps: int = DEFAULT_MAX_ECE_REGRESSION_BPS,
+    min_seed_count: int = rsi_evidence.ACAL_PROMOTION_MIN_SEEDS,
+    min_ablation_delta_e6: int | None = None,
+    acal_provenance: str = DEFAULT_ACAL_PROVENANCE,
+    acal_tau_status: str = DEFAULT_ACAL_TAU_STATUS,
+) -> dict[str, Any]:
+    """Executa avaliação pareada multi-seed Dream-RSI e aplica o gate de promoção ACAL."""
+    seed_list = [int(s) for s in seeds]
+    if len(seed_list) == 0:
+        raise rsi_evidence.SchemaValidationError(
+            "seeds não pode ser vazio para avaliação multi-seed ACAL",
+            reason="invalid_acal_seed_count",
+        )
+
+    baseline_eces: list[int] = []
+    baseline_briers: list[int] = []
+    baseline_deltas: list[int] = []
+    cons_eces: list[int] = []
+    cons_briers: list[int] = []
+    cons_deltas: list[int] = []
+
+    for s in seed_list:
+        res = run_dream_rsi_evaluation(
+            seed=s,
+            dim=dim,
+            out_dim=out_dim,
+            base_steps=base_steps,
+            adapt_steps=adapt_steps,
+            dream_steps=dream_steps,
+            batch_size=batch_size,
+            lr=lr,
+            dream_lr=dream_lr,
+            max_ece_regression_bps=10_000,
+            max_ece_bps=10_000,
+            min_seed_count=1,
+            seed_count=1,
+            acal_provenance=acal_provenance,
+            acal_tau_status=acal_tau_status,
+            created_at=1_770_000_000 + s,
+        )
+        m = res["report"]["metrics"]
+        baseline_eces.append(int(m["baseline"]["ece_bps"]))
+        baseline_briers.append(int(m["baseline"]["brier_ppm"]))
+        baseline_deltas.append(int(m["baseline"]["ablation_delta_e6"]))
+        cons_eces.append(int(m["consolidated"]["ece_bps"]))
+        cons_briers.append(int(m["consolidated"]["brier_ppm"]))
+        cons_deltas.append(int(m["consolidated"]["ablation_delta_e6"]))
+
+    n_seeds = len(seed_list)
+    baseline_agg = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=sum(baseline_eces) // n_seeds,
+        brier_ppm=sum(baseline_briers) // n_seeds,
+        ablation_delta_e6=sum(baseline_deltas) // n_seeds,
+        seed_count=n_seeds,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
+    )
+    consolidated_agg = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=sum(cons_eces) // n_seeds,
+        brier_ppm=sum(cons_briers) // n_seeds,
+        ablation_delta_e6=sum(cons_deltas) // n_seeds,
+        seed_count=n_seeds,
+        provenance=acal_provenance,
+        tau_status=acal_tau_status,
+    )
+    verdict = rsi_evidence.evaluate_acal_calibration_gate(
+        baseline_agg,
+        consolidated_agg,
+        max_ece_regression_bps=max_ece_regression_bps,
+        max_ece_bps=DEFAULT_MAX_ECE_BPS,
+        min_seed_count=min_seed_count,
+        min_ablation_delta_e6=min_ablation_delta_e6,
+    )
+    return {
+        "aborted": verdict.aborted,
+        "abort_reason": verdict.reason,
+        "seed_count": n_seeds,
+        "baseline": baseline_agg.to_dict(),
+        "consolidated": consolidated_agg.to_dict(),
+        "acal_gate": verdict.to_dict(),
     }
 
 
@@ -802,9 +1089,13 @@ def main(argv: list[str] | None = None) -> int:
         f"Consolidated | base={m['consolidated']['base_loss']:.4f} "
         f"shift={m['consolidated']['shift_loss']:.4f} "
         f"heldout={m['consolidated']['heldout_loss']:.4f} "
-        f"(retention_recovery={m['consolidated']['retention_recovery']:+.4f})"
+        f"(retention_recovery={m['consolidated']['retention_recovery']:+.4f}, "
+        f"ece_bps={m['consolidated']['ece_bps']}, brier_ppm={m['consolidated']['brier_ppm']})"
     )
-    print(f"Handoff ID   | {result['worker_record']['execution_id']}")
+    if result["worker_record"] is not None:
+        print(f"Handoff ID   | {result['worker_record']['execution_id']}")
+    else:
+        print(f"ACAL Gate    | ABORTADO ({result['abort_reason']})")
 
     if args.evidence_out:
         ev_path = rsi_evidence.write_evidence_bundle(args.evidence_out, result["evidence_bundle"])
@@ -814,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
         written_ext = rsi_evidence.write_extensions_attachment(ext_out_path, result["extensions"])
         print(f"Evidência v2 salva em {ev_path}")
         print(f"Anexo rsi_extensions.v1 salvo em {written_ext}")
-    if args.handoff_out:
+    if args.handoff_out and result["worker_record"] is not None:
         ho_path = arkhe_chain_handoff.write_worker_execution_record(
             args.handoff_out, result["worker_record"]
         )
@@ -826,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(result["report"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         print(f"Relatório Dream-RSI salvo em {rp_path}")
-    return 0
+    return 1 if result["aborted"] else 0
 
 
 if __name__ == "__main__":

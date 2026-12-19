@@ -2,6 +2,7 @@
 //! (Laravel `schedule:run`, cron wrappers). The authenticated runtime builds
 //! the WER, so the report proves only that a bearer of the API token said the
 //! run succeeded; the admission time is the store's, not the reporter's.
+use crate::http_auth::{authenticate_delegated_bearer, DelegatedAuthPolicy, HttpAuthConfig};
 use crate::http_error::{resolve_locale, HttpApiError};
 use arkhe_core::{canonical::encode_value, worker::WorkerExecutionRecord, Digest32};
 use async_trait::async_trait;
@@ -40,28 +41,41 @@ pub struct RunEndpoint {
     pub actor: String,
 }
 
-/// `POST /v1/runs`. Same bearer token as the other runtime routes.
-pub fn router(endpoint: Arc<RunEndpoint>) -> Router {
+/// Monta `POST /v1/runs` aplicando a política de autenticação delegada compartilhada (`HttpAuthConfig`).
+pub fn router_with_auth(endpoint: Arc<RunEndpoint>, auth_config: Arc<HttpAuthConfig>) -> Router {
     Router::new()
-        .route("/v1/runs", post(admit))
-        .with_state(endpoint)
+        .route("/v1/runs", post(post_run_report))
+        .with_state((endpoint, auth_config))
 }
 
-async fn admit(
-    State(e): State<Arc<RunEndpoint>>,
+/// `POST /v1/runs` com política estática de desenvolvimento/teste (`HttpAuthConfig::static_dev`).
+pub fn router(endpoint: Arc<RunEndpoint>) -> Router {
+    let auth_config = Arc::new(HttpAuthConfig::static_dev(
+        endpoint.token.clone(),
+        endpoint.actor.clone(),
+    ));
+    router_with_auth(endpoint, auth_config)
+}
+
+async fn post_run_report(
+    State((e, auth_config)): State<(Arc<RunEndpoint>, Arc<HttpAuthConfig>)>,
     headers: HeaderMap,
     Json(report): Json<RunReport>,
 ) -> Result<Json<Value>, HttpApiError> {
     let locale = resolve_locale(&headers);
-    if !crate::http_auth::verify_bearer_token(&headers, &e.token) {
-        return Err(HttpApiError::new(
-            StatusCode::UNAUTHORIZED,
-            locale,
-            "AUTH_REQUIRED",
-            "http.error.AUTH_REQUIRED",
-        ));
-    }
-    let worker = report.worker_record(&e.actor).map_err(|m| match m {
+    let auth = authenticate_delegated_bearer(
+        &headers,
+        DelegatedAuthPolicy {
+            delegation_key: auth_config.delegation_key.as_deref(),
+            allow_static_dev_token: auth_config.allow_static_dev_token,
+            static_token: &auth_config.static_token,
+            static_actor: &auth_config.static_actor,
+            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+        },
+        locale,
+    )?;
+    auth.require_scope(arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT, locale)?;
+    let worker = report.worker_record(&auth.actor).map_err(|m| match m {
         "invalid module_id" => HttpApiError::new(
             StatusCode::BAD_REQUEST,
             locale,
@@ -147,4 +161,241 @@ fn is_id(s: &str) -> bool {
         && s.len() <= MAX_ID_BYTES
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._@+-/:".contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_auth::JtiReplayCache;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct MemoryCommitter {
+        committed: Mutex<Vec<WorkerExecutionRecord>>,
+    }
+
+    #[async_trait]
+    impl VerifiedWorkerCommitter for MemoryCommitter {
+        async fn commit_verified_worker(
+            &self,
+            worker: &WorkerExecutionRecord,
+        ) -> Result<Digest32, String> {
+            self.committed.lock().unwrap().push(worker.clone());
+            Ok(worker.digest())
+        }
+    }
+
+    const STATIC_TOKEN: &str = "static-dev-token-for-run-report-tests";
+    const VALID_BODY: &str =
+        r#"{"module_id":"billing-cron","module_version":"1.0.0","execution_id":"run-001"}"#;
+
+    fn now_unix() -> i64 {
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    fn sign_token(key: &[u8], tenant_id: &str, scope: &str, jti: &str) -> String {
+        let now = now_unix();
+        let claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            tenant_id: tenant_id.into(),
+            iss: "arkhe-provenance-mcp".into(),
+            aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.into(),
+            scope: scope.into(),
+            iat: now - 5,
+            exp: now + 60,
+            jti: jti.into(),
+        };
+        arkhe_runtime_client::sign_delegated_runtime_token(&claims, key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_run_report_rejects_static_token_when_dev_token_disabled() {
+        let store = Arc::new(MemoryCommitter::default());
+        let delegation_key = b"run-report-test-delegation-key-32b".to_vec();
+        let auth_config = Arc::new(HttpAuthConfig {
+            static_token: STATIC_TOKEN.into(),
+            static_actor: "ops".into(),
+            allow_static_dev_token: false,
+            delegation_key: Some(delegation_key),
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        });
+        let app = router_with_auth(
+            Arc::new(RunEndpoint {
+                store: store.clone(),
+                token: STATIC_TOKEN.into(),
+                actor: "ops".into(),
+            }),
+            auth_config,
+        );
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {STATIC_TOKEN}"))
+                    .body(Body::from(VALID_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["code"], "AUTH_REQUIRED");
+        assert!(store.committed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn post_run_report_enforces_work_submit_scope_and_delegated_jti_replay() {
+        let store = Arc::new(MemoryCommitter::default());
+        let delegation_key = b"run-report-scope-test-key-32bytes!".to_vec();
+        let auth_config = Arc::new(HttpAuthConfig {
+            static_token: STATIC_TOKEN.into(),
+            static_actor: "ops".into(),
+            allow_static_dev_token: false,
+            delegation_key: Some(delegation_key.clone()),
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        });
+        let app = router_with_auth(
+            Arc::new(RunEndpoint {
+                store: store.clone(),
+                token: STATIC_TOKEN.into(),
+                actor: "ops".into(),
+            }),
+            auth_config,
+        );
+
+        // 1. Token delegado sem escopo work:submit (somente evidence:read) é rejeitado com 403.
+        let read_only = sign_token(
+            &delegation_key,
+            "tenant-delegated-01",
+            arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ,
+            "jti-run-report-readonly-1",
+        );
+        let forbidden_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {read_only}"))
+                    .body(Body::from(VALID_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+        let forbidden_body: Value =
+            serde_json::from_slice(&to_bytes(forbidden_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(forbidden_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(forbidden_body["required_scope"], "work:submit");
+        assert!(store.committed.lock().unwrap().is_empty());
+
+        // 2. Token delegado válido com escopo work:submit é admitido usando tenant_id como ator.
+        let submit_token = sign_token(
+            &delegation_key,
+            "tenant-delegated-01",
+            arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+            "jti-run-report-submit-1",
+        );
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(VALID_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        {
+            let committed = store.committed.lock().unwrap();
+            assert_eq!(committed.len(), 1);
+            let expected_wer = serde_json::from_str::<RunReport>(VALID_BODY)
+                .unwrap()
+                .worker_record("tenant-delegated-01")
+                .unwrap();
+            assert_eq!(committed[0].digest(), expected_wer.digest());
+        }
+
+        // 3. Replay do mesmo jti é rejeitado com 401 AUTH_REQUIRED.
+        let replay_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {submit_token}"))
+                    .body(Body::from(VALID_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+        let replay_body: Value =
+            serde_json::from_slice(&to_bytes(replay_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(replay_body["code"], "AUTH_REQUIRED");
+        assert_eq!(store.committed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_run_report_fails_closed_without_delegation_key() {
+        let store = Arc::new(MemoryCommitter::default());
+        let auth_config = Arc::new(HttpAuthConfig {
+            static_token: STATIC_TOKEN.into(),
+            static_actor: "ops".into(),
+            allow_static_dev_token: false,
+            delegation_key: None,
+            jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        });
+        let app = router_with_auth(
+            Arc::new(RunEndpoint {
+                store: store.clone(),
+                token: STATIC_TOKEN.into(),
+                actor: "ops".into(),
+            }),
+            auth_config,
+        );
+
+        let token = sign_token(
+            b"unconfigured-key-32-bytes-length",
+            "tenant-delegated-01",
+            arkhe_runtime_client::RUNTIME_SCOPE_WORK_SUBMIT,
+            "jti-run-report-nokey-1",
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/runs")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(VALID_BODY))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(store.committed.lock().unwrap().is_empty());
+    }
 }

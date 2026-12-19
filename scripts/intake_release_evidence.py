@@ -44,6 +44,7 @@ GATE_SUBDIRS: dict[str, str] = {
     "windows_signed_release": "windows",
     "podman_runtime_containment": "podman",
     "onprem_production_profile": "onprem",
+    "acal_epistemic_qualification": "acal",
     "onprem_staging_rehearsal": "onprem-staging",
 }
 

@@ -43,7 +43,7 @@
     },
     "commercial_ga": {
       "name": "Commercial GA (Production)",
-      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, signed Windows release, 22-vector Podman runtime verification, and all 6 on-prem operational sign-offs.",
+      "description": "Commercial production release requiring Technical Preview closure plus M4 external paying customer, live Salesforce org validation, signed Windows release, 22-vector Podman runtime verification, all 6 on-prem operational sign-offs, and ACAL epistemic qualification (tau discipline & multi-seed ablation).",
       "claims_production_readiness": true,
       "required_gates": [
         "technical_preview",
@@ -51,7 +51,8 @@
         "salesforce_crm_bridge",
         "windows_signed_release",
         "podman_runtime_containment",
-        "onprem_production_signoffs"
+        "onprem_production_signoffs",
+        "acal_epistemic_qualification"
       ],
       "onprem_signoffs": {
         "source": "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md#6-pre-onboarding-operational-sign-off-ledger",
@@ -67,7 +68,8 @@
           "salesforce_crm_bridge",
           "windows_signed_release",
           "podman_runtime_containment",
-          "onprem_production_signoffs"
+          "onprem_production_signoffs",
+          "acal_epistemic_qualification"
         ]
       },
       "eligible": false,
@@ -232,6 +234,24 @@
         "runtime_verified": false,
         "signed_evidence_bundles": [],
         "evidence_schema": "schemas/release-evidence/podman-containment.v1.schema.json"
+      },
+      "overall_status": "OPEN"
+    },
+    "acal_epistemic_qualification": {
+      "name": "ACAL Epistemic Qualification — Tau Discipline & Multi-Seed Ablation",
+      "code_readiness": {
+        "status": "READY",
+        "evidence_schema": "schemas/release-evidence/acal-epistemic-qualification.v1.schema.json",
+        "evidence_verifier": "scripts/verify_release_evidence.py",
+        "eval_worker": "cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs",
+        "agent_contract": "cognition/arkhe-agent/src/lib.rs"
+      },
+      "external_evidence": {
+        "status": "OPEN",
+        "epistemic_qualified": false,
+        "signed_evidence_bundles": [],
+        "evidence_schema": "schemas/release-evidence/acal-epistemic-qualification.v1.schema.json",
+        "checklist": "docs/RELEASE-GATE-CLOSEOUT.md#acal_epistemic_qualification--qualificação-epistêmica-acal-disciplina-τ-e-ablação"
       },
       "overall_status": "OPEN"
     }

@@ -153,10 +153,15 @@ async fn evaluate_cognitive_proposal_async_enforces_capability_gate_end_to_end()
 #[tokio::test]
 async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malformed_ipc() {
     use arkhe_cognition_bridge::AcalSchemaError;
-    use arkhe_metacognition::ControlTransition;
+    use arkhe_metacognition::{AcalBenchmarkScenario, ControlTransition};
     use arkhe_runtime::acal_monitor::AcalMonitorService;
     use arkhe_runtime::server::build_acal_observation_summary;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    let bench_scenario = AcalBenchmarkScenario::canonical();
+    bench_scenario
+        .validate()
+        .expect("contrato AcalBenchmarkScenario canônico deve ser válido");
 
     let intent = sample_intent(1_000);
     let policy = sample_policy();
@@ -217,7 +222,13 @@ async fn evaluate_cognitive_proposal_async_persists_acal_state_and_rejects_malfo
         ControlTransition::Acquire,
         "segunda requisição consecutiva deve preservar previous_focus em vez de reiniciar como Acquire"
     );
+    let snap_started = Instant::now();
     let snap2 = monitor.snapshot();
+    let snap_elapsed_us = snap_started.elapsed().as_micros() as u64;
+    bench_scenario
+        .observe_budget
+        .check_latency_us(snap_elapsed_us, snap_elapsed_us)
+        .expect("snapshot observacional ACAL deve respeitar o orçamento de latência do contrato");
     assert_eq!(snap2.step_index, 2);
     assert!(snap2.previous_focus.is_some());
 
@@ -578,6 +589,10 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
             },
             focus_dwell_steps: 1,
             focus_transitions_tracked: 0,
+            signature_mldsa65: None,
+            signer_key_id: None,
+            nonce: None,
+            fips204_context: None,
         };
 
     let intent = sample_intent(1_000);

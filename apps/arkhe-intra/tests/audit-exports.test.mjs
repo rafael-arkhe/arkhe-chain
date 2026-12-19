@@ -121,15 +121,15 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
   // Append synthetic events with spreadsheet formula prefixes to test CSV escaping
   appendEvent('=HYPERLINK("http://evil.invalid")', 'edited', docId, { note: '+SUM(A1:A2)', tag: '@cmd', neg: '-1+1' });
 
-  await t.test('GET /api/audit supports indexed filtering, pagination, and summary contract (events/distinctDocuments)', async () => {
-    const defaultQuery = await request('audit', { user: 'owner' });
-    assert.equal(defaultQuery.status, 200);
-    assert.equal(Array.isArray(defaultQuery.data.events), true);
-    assert.ok(defaultQuery.data.events.length >= 4);
-    assert.ok(defaultQuery.data.summary.totalEvents >= 4);
-    assert.ok(defaultQuery.data.summary.distinctDocuments >= 1);
-    assert.equal(typeof defaultQuery.data.summary.latestAt, 'string');
-    assert.equal(typeof defaultQuery.data.auditIntegrity, 'boolean');
+  await t.test('GET /api/audit supports indexed filtering, pagination, and canonical events/summary contract', async () => {
+    const defaultPage = await request('audit', { user: 'owner' });
+    assert.equal(defaultPage.status, 200);
+    assert.equal(Array.isArray(defaultPage.data.events), true);
+    assert.ok(defaultPage.data.events.length >= 4);
+    assert.ok(defaultPage.data.summary.totalEvents >= 4);
+    assert.ok(defaultPage.data.summary.distinctDocuments >= 1);
+    assert.equal(typeof defaultPage.data.summary.latestAt, 'string');
+    assert.equal(typeof defaultPage.data.auditIntegrity, 'boolean');
 
     const paged = await request('audit?page=1&pageSize=2&order=desc', { user: 'owner' });
     assert.equal(paged.status, 200);
@@ -224,7 +224,7 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(unsignedResult.integrity, 'PASS');
     assert.equal(unsignedResult.state, 'PASS');
     assert.equal(unsignedResult.signatures, 'INCONCLUSIVE');
-    assert.equal(unsignedResult.verdict, 'PASS');
+    assert.equal(unsignedResult.verdict, 'INCONCLUSIVE');
     assert.equal(
       unsignedBundle.events.some(row => row.event.action === 'request_changes' && row.actionLabel === 'Ajustes solicitados'),
       true,
@@ -370,31 +370,151 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(dl.status, 410);
   });
 
-  await t.test('auditoria/page.tsx and shell.tsx satisfy events/distinctDocuments, RBAC ownerOnly, and signing recovery contracts', () => {
+  await t.test('auditoria/page.tsx satisfies UI/API contract parity, shared RBAC, and manual signing', async () => {
+    const apiRes = await request('audit?page=1&pageSize=25&order=desc', { user: 'owner' });
+    assert.equal(apiRes.status, 200);
+    const payload = apiRes.data;
+
     const pageSrc = readFileSync(resolve(cwd, 'app/auditoria/page.tsx'), 'utf8');
     const shellSrc = readFileSync(resolve(cwd, 'components/shell.tsx'), 'utf8');
     const typesSrc = readFileSync(resolve(cwd, 'lib/types.ts'), 'utf8');
 
-    assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
-    assert.ok(pageSrc.includes('<ArkheDrawer'));
-    assert.ok(pageSrc.includes('Exportar pacote de auditoria'));
-    assert.ok(pageSrc.includes('data?.events'));
-    assert.ok(pageSrc.includes('data?.summary.distinctDocuments'));
-    assert.equal(pageSrc.includes('data?.items'), false);
-    assert.equal(pageSrc.includes('documentCount'), false);
-    assert.ok(pageSrc.includes("user.data?.role === 'owner'"));
-    assert.ok(pageSrc.includes('enabled: isOwner'));
-    assert.ok(pageSrc.includes('Assinar pacote'));
-    assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(pageSrc), false);
+    // Every data?.<key>, data?.summary.<key>, and data?.facets.<key> consumed by auditoria/page.tsx must exist in GET /api/audit
+    const topLevelProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(topLevelProps.size > 0, 'Expected auditoria/page.tsx to read properties from data');
+    for (const key of topLevelProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload, key),
+        `auditoria/page.tsx reads data?.${key}, which is missing from GET /api/audit keys: ${Object.keys(payload).join(', ')}`,
+      );
+    }
+
+    const summaryProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.summary\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(summaryProps.has('distinctDocuments'), 'auditoria/page.tsx must read data?.summary.distinctDocuments');
+    for (const key of summaryProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload.summary, key),
+        `auditoria/page.tsx reads data?.summary.${key}, which is missing from GET /api/audit summary keys: ${Object.keys(payload.summary).join(', ')}`,
+      );
+    }
+
+    const facetProps = new Set([...pageSrc.matchAll(/(?<!\.)\bdata\?\.facets\.([a-zA-Z0-9_]+)/g)].map(m => m[1]));
+    assert.ok(facetProps.size > 0, 'Expected auditoria/page.tsx to read properties from data.facets');
+    for (const key of facetProps) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(payload.facets, key),
+        `auditoria/page.tsx reads data?.facets.${key}, which is missing from GET /api/audit facets keys: ${Object.keys(payload.facets).join(', ')}`,
+      );
+    }
 
     assert.ok(typesSrc.includes('export type AuditQueryResponse'));
     assert.ok(typesSrc.includes('distinctDocuments: number'));
+    assert.ok(pageSrc.includes('AuditQueryResponse'), 'auditoria/page.tsx must consume AuditQueryResponse');
+    assert.equal(pageSrc.includes('data?.items'), false, 'auditoria/page.tsx must not read legacy data?.items');
+    assert.equal(pageSrc.includes('documentCount'), false, 'auditoria/page.tsx must not read legacy documentCount');
+    assert.ok(pageSrc.includes('enabled: isOwner'), 'auditoria/page.tsx must gate owner-only queries behind isOwner');
+    assert.ok(pageSrc.includes("request_changes: 'Ajustes solicitados'"));
+    assert.ok(pageSrc.includes('<ArkheDrawer'));
+    assert.ok(pageSrc.includes('Exportar pacote de auditoria'));
+    assert.ok(pageSrc.includes('handleSignJob'), 'auditoria/page.tsx must support manual signing for ready bundles');
+    assert.ok(pageSrc.includes('Assinar Ed25519'), 'auditoria/page.tsx must render manual Ed25519 signing button');
+    assert.equal(/className="[^"]*(?:^|\s)card(?:\s|")/.test(pageSrc), false);
 
-    assert.match(
-      shellSrc,
-      /\['\/auditoria',\s*'Trilha de auditoria',\s*Fingerprint,\s*true\]/,
-      'components/shell.tsx must restrict /auditoria with ownerOnly = true',
+    // Shared RBAC metadata: /auditoria must be ownerOnly=true in lib/types.ts and consumed by both shell.tsx and auditoria/page.tsx
+    const { ROUTE_ACCESS, canAccessRoute } = await import('../lib/types.ts');
+    assert.equal(ROUTE_ACCESS['/auditoria'].ownerOnly, true);
+    assert.equal(canAccessRoute('/auditoria', 'owner'), true);
+    assert.equal(canAccessRoute('/auditoria', 'author'), false);
+    assert.equal(canAccessRoute('/auditoria', 'reviewer'), false);
+    assert.equal(canAccessRoute('/auditoria', null), false);
+    assert.equal(canAccessRoute('/documentos', 'author'), true);
+    assert.ok(shellSrc.includes('canAccessRoute('), 'components/shell.tsx must derive visibility from shared canAccessRoute');
+    assert.equal(
+      /\['\/auditoria'[^\]]*false\]/.test(shellSrc),
+      false,
+      'components/shell.tsx must not hardcode /auditoria as ownerOnly=false',
+    );
+    assert.ok(
+      pageSrc.includes("canAccessRoute('/auditoria'"),
+      'app/auditoria/page.tsx must guard route access via shared canAccessRoute',
     );
     assert.equal(auditIntegrity(), true);
   });
+});
+
+test('offline_verifier_returns_inconclusive_for_unsigned_or_untrusted_audit_bundle', async () => {
+  const owner = await login('owner');
+  const queued = await request('audit/exports', {
+    method: 'POST',
+    user: 'owner',
+    data: { format: 'bundle-json', filters: {} },
+  });
+  assert.equal(queued.status, 202);
+  const ready = await waitForJob(queued.data.id);
+  assert.equal(ready.status, 'ready');
+
+  const unsignedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+  assert.equal(unsignedDl.status, 200);
+  const unsignedBundle = JSON.parse(unsignedDl.text);
+  const wasm = { blake3_hex: digest };
+
+  // Unsigned bundle -> integrity/state PASS, signatures/verdict INCONCLUSIVE
+  const unsignedResult = await verifyBundle(unsignedBundle, trust, wasm);
+  assert.equal(unsignedResult.integrity, 'PASS');
+  assert.equal(unsignedResult.state, 'PASS');
+  assert.equal(unsignedResult.signatures, 'INCONCLUSIVE');
+  assert.equal(unsignedResult.verdict, 'INCONCLUSIVE');
+
+  // Sign manifest with owner's Ed25519 key
+  const ownerPem = readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'owner.private.pem'));
+  const signature = sign(null, Buffer.from(ready.signStatement), ownerPem).toString('base64');
+  const signedRes = await request(`audit/exports/${ready.id}/sign`, {
+    method: 'POST',
+    user: 'owner',
+    data: { signature },
+  });
+  assert.equal(signedRes.status, 200);
+
+  const signedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+  const signedBundle = JSON.parse(signedDl.text);
+
+  // Signed bundle without trust.json -> INCONCLUSIVE
+  const noTrustResult = await verifyBundle(signedBundle, null, wasm);
+  assert.equal(noTrustResult.integrity, 'PASS');
+  assert.equal(noTrustResult.state, 'PASS');
+  assert.equal(noTrustResult.signatures, 'INCONCLUSIVE');
+  assert.equal(noTrustResult.verdict, 'INCONCLUSIVE');
+  assert.equal(noTrustResult.details[0]?.keyStatus, 'unknown');
+
+  // Signed bundle with unknown key (signer absent from trust.json) -> INCONCLUSIVE
+  const unknownKeyTrust = {
+    ...trust,
+    accounts: trust.accounts.filter(account => account.id !== owner.id),
+  };
+  const unknownKeyResult = await verifyBundle(signedBundle, unknownKeyTrust, wasm);
+  assert.equal(unknownKeyResult.integrity, 'PASS');
+  assert.equal(unknownKeyResult.state, 'PASS');
+  assert.equal(unknownKeyResult.signatures, 'INCONCLUSIVE');
+  assert.equal(unknownKeyResult.verdict, 'INCONCLUSIVE');
+  assert.equal(unknownKeyResult.details[0]?.keyStatus, 'unknown');
+
+  // Signed bundle with revoked key -> INCONCLUSIVE
+  const revokedKeyTrust = {
+    ...trust,
+    accounts: trust.accounts.map(account =>
+      account.id === owner.id ? { ...account, status: 'revoked' } : account,
+    ),
+  };
+  const revokedKeyResult = await verifyBundle(signedBundle, revokedKeyTrust, wasm);
+  assert.equal(revokedKeyResult.integrity, 'PASS');
+  assert.equal(revokedKeyResult.state, 'PASS');
+  assert.equal(revokedKeyResult.signatures, 'INCONCLUSIVE');
+  assert.equal(revokedKeyResult.verdict, 'INCONCLUSIVE');
+  assert.equal(revokedKeyResult.details[0]?.keyStatus, 'revoked');
+
+  // Offline UI guidance explains Ed25519 signature and independent trust.json for INCONCLUSIVE
+  const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
+  assert.ok(offlineAppSrc.includes('INCONCLUSIVE'));
+  assert.ok(offlineAppSrc.includes('Ed25519'));
+  assert.ok(offlineAppSrc.includes('trust.json'));
 });

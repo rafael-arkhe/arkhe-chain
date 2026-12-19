@@ -358,3 +358,57 @@ test('DocumentDetail revision diff: pt-BR toggle, accessible markers, legacy not
     'auditoria.css must preserve 3px focus-visible outline on revision diff toggle buttons',
   );
 });
+
+test('assistant_exposes_tau_hypothesis_status', () => {
+  const ollamaSrc = readFileSync(join(root, 'lib/ollama.mjs'), 'utf8');
+  assert.ok(ollamaSrc.includes("status: 'UNTRUSTED_PROPOSAL'"), 'lib/ollama.mjs must return status UNTRUSTED_PROPOSAL');
+  assert.ok(ollamaSrc.includes("tauStatus: 'HIPÓTESE'"), 'lib/ollama.mjs must return tauStatus HIPÓTESE');
+  assert.ok(ollamaSrc.includes("metacognitionStatus: 'unavailable'"), 'lib/ollama.mjs must return metacognitionStatus unavailable');
+  assert.ok(ollamaSrc.includes('requestId'), 'lib/ollama.mjs must return requestId');
+
+  const assistantPage = readFileSync(join(root, 'app/assistente/page.tsx'), 'utf8');
+  assert.equal(
+    assistantPage.includes('api<{ answer: string }>'),
+    false,
+    'app/assistente/page.tsx must not truncate /api/assistant response to { answer: string }',
+  );
+  assert.ok(assistantPage.includes('result.status'), 'app/assistente/page.tsx must consume result.status');
+  assert.ok(assistantPage.includes('result.tauStatus'), 'app/assistente/page.tsx must consume result.tauStatus');
+  assert.ok(assistantPage.includes('result.metacognitionStatus'), 'app/assistente/page.tsx must consume result.metacognitionStatus');
+  assert.ok(assistantPage.includes('τ: {message.tauStatus'), 'app/assistente/page.tsx must render τ badge');
+  assert.ok(assistantPage.includes('HIPÓTESE'), 'app/assistente/page.tsx must default/display HIPÓTESE');
+  assert.ok(assistantPage.includes('Saída não calibrada'), 'app/assistente/page.tsx must render explicit uncalibrated output notice');
+});
+
+test('faturamento_skips_tenant_queries_in_offline_bypass', () => {
+  const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  // /faturamento must derive offline-bypass state from GET /api/billing and gate usage, invoices, and alerts queries.
+  assert.ok(
+    billingPage.includes("billingStateQuery.data?.mode === 'offline-bypass'"),
+    '/faturamento must detect offline-bypass from billingStateQuery.data?.mode',
+  );
+  assert.ok(
+    billingPage.includes("billingStateQuery.data?.mode !== 'offline-bypass'"),
+    '/faturamento must gate tenant queries on billingStateQuery.data?.mode !== offline-bypass',
+  );
+  assert.equal(
+    (billingPage.match(/enabled:\s*tenantQueriesEnabled/g) || []).length,
+    3,
+    '/faturamento must bind usageQuery, invoicesQuery, and alertsQuery to enabled: tenantQueriesEnabled',
+  );
+
+  // Offline-bypass must render cohesive informational states without dead retry buttons or active reconcile controls.
+  assert.ok(
+    billingPage.includes('Modo offline-bypass ativo'),
+    '/faturamento must render cohesive offline-bypass informational banner',
+  );
+  assert.ok(
+    billingPage.includes('disabled={reconciling || isOfflineBypass}'),
+    '/faturamento must disable manual Stripe reconciliation in offline-bypass mode',
+  );
+  assert.ok(
+    billingPage.includes('!hasBillingAccount && !isOfflineBypass'),
+    '/faturamento must hide Escolher plano CTA in offline-bypass mode',
+  );
+});

@@ -19,8 +19,8 @@ import {
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import { api, signLocally } from '@/lib/client';
-import type { User } from '@/lib/types';
+import { api, buildInviteRegistrationLink, signLocally } from '@/lib/client';
+import { canAccessRoute, type User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -179,7 +179,7 @@ function formatDateShort(iso: string | null): string {
 export default function EquipePage() {
   const queryClient = useQueryClient();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/equipe', user.data?.role);
 
   const [activeTab, setActiveTab] = useState<EquipeTab>('members');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -561,6 +561,10 @@ export default function EquipePage() {
           <ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
+              const inviteLink = buildInviteRegistrationLink(
+                typeof window !== 'undefined' ? window.location.origin : '',
+                item.token,
+              );
               return (
                 <li className="equipe-issued-item" key={item.id}>
                   <div>
@@ -569,8 +573,8 @@ export default function EquipePage() {
                       {roleLabel(item.role)}
                     </span>
                     <div className="equipe-member-email">
-                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · oriente a
-                      pessoa a abrir <strong>/registro</strong>
+                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · compartilhe o
+                      link de convite ou o código para <strong>/registro</strong>
                     </div>
                   </div>
                   <div className="equipe-issued-code-wrap">
@@ -598,6 +602,17 @@ export default function EquipePage() {
                       copiedLabel="Copiado"
                       copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
                       failedAnnouncement="Não foi possível copiar o código de convite."
+                      className="button secondary"
+                      onCopyError={() =>
+                        setBatchDrawerError('Não foi possível copiar para a área de transferência.')
+                      }
+                    />
+                    <CopyButton
+                      value={inviteLink}
+                      label="Copiar link"
+                      copiedLabel="Link copiado"
+                      copiedAnnouncement={`Link de convite para ${item.email} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o link de convite."
                       className="button secondary"
                       onCopyError={() =>
                         setBatchDrawerError('Não foi possível copiar para a área de transferência.')
