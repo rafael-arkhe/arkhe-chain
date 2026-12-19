@@ -52,6 +52,15 @@ from arkhe_runtime.experiment_contract import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
+ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
+ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = (50, 200, 500)
+ISOFLOP_REQUIRED_RUNG_PARAMS: tuple[int, ...] = (50_000_000, 200_000_000, 500_000_000)
+ISOFLOP_LOCAL_FIRST_MIN_PARAMS = 1_000_000_000
+ISOFLOP_LOCAL_FIRST_MAX_PARAMS = 8_000_000_000
+ISOFLOP_FRONTIER_MIN_PARAMS = 30_000_000_000
+ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM = 100.0
+ISOFLOP_INFERENCE_OPTIMAL_RECOMMENDED_MAX_TOKENS_PER_PARAM = 250.0
 
 DEFAULT_PROXY_WEIGHTS: Mapping[str, float] = {
     "generality": 0.20,
@@ -168,6 +177,19 @@ class ForecastMisuseError(AvcObservatoryError):
         message: str,
         *,
         reason: str = "forecast_misuse_rejected",
+        invariant: str = "F0-I08",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+class IsoFlopPreregistrationError(AvcObservatoryError):
+    """Rejeição fail-closed da escada IsoFLOP pré-registrada (50M -> 200M -> 500M -> 1B–8B/70B+)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "isoflop_preregistration_violation",
         invariant: str = "F0-I08",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
@@ -1510,6 +1532,185 @@ class AvcViabilityObservatory:
         )
 
 
+@dataclass(frozen=True)
+class IsoFlopPoint:
+    """Ponto empírico pré-registrado na curva IsoFLOP para um degrau de referência."""
+
+    rung_label: str
+    param_count: int
+    token_count: int
+    flop_budget: float
+    validation_loss: float
+    experiment_hash: str
+    recorded_at: int
+    active_param_count: int | None = None
+
+    @property
+    def tokens_per_param(self) -> float:
+        """Razão tokens/parâmetro observada neste ponto IsoFLOP."""
+        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopPoint.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística deste ponto IsoFLOP."""
+        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopPoint.")
+
+
+@dataclass(frozen=True)
+class SignedIsoFlopException:
+    """Justificativa de exceção assinada (Ed25519) para alvos 1B–8B fora do regime >= 100 tok/param."""
+
+    exception_id: str
+    experiment_hash: str
+    forecast_id: str
+    justification: str
+    approved_by: str
+    issued_at: int
+    signature_hex: str
+
+    def canonical_signing_payload(self) -> dict[str, Any]:
+        """Retorna o payload canônico assinado pela autoridade de exceção IsoFLOP."""
+        raise NotImplementedError("Implementação pendente do contrato F4 SignedIsoFlopException.")
+
+
+@dataclass(frozen=True)
+class IsoFlopLadderSpec:
+    """Especificação fail-closed da escada IsoFLOP (50M -> 200M -> 500M -> 1B–8B/70B+)."""
+
+    ladder_id: str
+    experiment_hash: str
+    forecast_id: str
+    target_total_params: int
+    target_tokens: int
+    target_flop_budget: float | None
+    points: tuple[IsoFlopPoint, ...]
+    target_active_params: int | None = None
+    forecast_frozen_at: int | None = None
+    signed_exception: SignedIsoFlopException | None = None
+    schema_version: str = ISOFLOP_PREREGISTRATION_SCHEMA_VERSION
+
+    @property
+    def target_tokens_per_param(self) -> float:
+        """Razão tokens/parâmetro planejada para o treino alvo."""
+        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Retorna representação canônica determinística da especificação IsoFLOP."""
+        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+
+    def canonical_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico da especificação IsoFLOP pré-registrada."""
+        raise NotImplementedError("Implementação pendente do contrato F4 IsoFlopLadderSpec.")
+
+
+@dataclass(frozen=True)
+class IsoFlopPreregistrationGateResult:
+    """Resultado auditável da liberação fail-closed do gate IsoFLOP pré-registrado."""
+
+    approved: bool
+    ladder_id: str
+    experiment_hash: str
+    forecast_id: str
+    forecast_record: ForecastRecord
+    forecast_frozen_at: int
+    launch_at: int
+    verified_rungs_m: tuple[int, ...]
+    target_total_params: int
+    target_active_params: int
+    target_tokens: int
+    target_tokens_per_param: float
+    target_flop_budget: float
+    regime: str
+    curve_intercept: float
+    curve_slope: float
+    curve_r_squared: float
+    extrapolated_target_loss: float
+    spec_digest: str
+    signed_exception_id: str | None = None
+    counts_as_evidence: Literal[False] = False
+    global_agi_validated: Literal[False] = False
+    reasons: tuple[str, ...] = ()
+
+
+def sign_isoflop_exception(
+    *,
+    exception_id: str,
+    experiment_hash: str,
+    forecast_id: str,
+    justification: str,
+    approved_by: str,
+    issued_at: int,
+    signer_private_key_hex: str,
+) -> SignedIsoFlopException:
+    """Assina justificativa de exceção IsoFLOP com chave Ed25519."""
+    raise NotImplementedError("Implementação pendente do contrato F4 sign_isoflop_exception.")
+
+
+def validate_isoflop_preregistration(
+    spec: IsoFlopLadderSpec,
+    forecast: ForecastRecord,
+    *,
+    launch_at: int,
+    manifest: ExperimentManifest | None = None,
+    key_registry: EvaluatorKeyRegistry | None = None,
+) -> IsoFlopPreregistrationGateResult:
+    """Valida em modo fail-closed a escada IsoFLOP pré-registrada antes do treino alvo."""
+    raise NotImplementedError(
+        "Implementação pendente do contrato F4 validate_isoflop_preregistration."
+    )
+
+
+class IsoFlopPreregistrationLadder:
+    """Registro congelável e gate fail-closed para progressão IsoFLOP 50M -> 200M -> 500M -> alvo."""
+
+    def __init__(self, *, key_registry: EvaluatorKeyRegistry | None = None) -> None:
+        self._key_registry = key_registry
+
+    def register_preregistration(
+        self,
+        spec: IsoFlopLadderSpec,
+        forecast: ForecastRecord,
+        *,
+        manifest: ExperimentManifest | None = None,
+        frozen_at: int | None = None,
+    ) -> str:
+        """Congela e registra uma previsão IsoFLOP F4 vinculada a `experiment_hash` F1."""
+        raise NotImplementedError(
+            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        )
+
+    def get_preregistration(
+        self, forecast_id: str
+    ) -> tuple[IsoFlopLadderSpec, ForecastRecord, int]:
+        """Recupera especificação, `ForecastRecord` F4 e timestamp de congelamento registrados."""
+        raise NotImplementedError(
+            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        )
+
+    def authorize_target_launch(
+        self,
+        spec: IsoFlopLadderSpec,
+        forecast: ForecastRecord,
+        *,
+        launch_at: int,
+        manifest: ExperimentManifest | None = None,
+    ) -> IsoFlopPreregistrationGateResult:
+        """Autoriza ou bloqueia em modo fail-closed o disparo do treino alvo."""
+        raise NotImplementedError(
+            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        )
+
+    def score_extrapolation_error(
+        self,
+        forecast_id: str,
+        *,
+        observed_loss: float,
+    ) -> dict[str, float]:
+        """Pontua erro de extrapolação contra o `ForecastRecord` F4 congelado."""
+        raise NotImplementedError(
+            "Implementação pendente do contrato F4 IsoFlopPreregistrationLadder."
+        )
+
+
 __all__ = [
     "AVC_OBSERVATORY_VERSION",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
@@ -1520,6 +1721,15 @@ __all__ = [
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
     "FORBIDDEN_FORECAST_USES",
+    "ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN",
+    "ISOFLOP_FRONTIER_MIN_PARAMS",
+    "ISOFLOP_INFERENCE_OPTIMAL_MIN_TOKENS_PER_PARAM",
+    "ISOFLOP_INFERENCE_OPTIMAL_RECOMMENDED_MAX_TOKENS_PER_PARAM",
+    "ISOFLOP_LOCAL_FIRST_MAX_PARAMS",
+    "ISOFLOP_LOCAL_FIRST_MIN_PARAMS",
+    "ISOFLOP_PREREGISTRATION_SCHEMA_VERSION",
+    "ISOFLOP_REQUIRED_REFERENCE_RUNGS_M",
+    "ISOFLOP_REQUIRED_RUNG_PARAMS",
     "AvcConditionalForecast",
     "AvcObservationInput",
     "AvcObservatoryError",
@@ -1531,14 +1741,22 @@ __all__ = [
     "ForecastAdmissibility",
     "ForecastMisuseError",
     "IneligibleObservationError",
+    "IsoFlopLadderSpec",
+    "IsoFlopPoint",
+    "IsoFlopPreregistrationError",
+    "IsoFlopPreregistrationGateResult",
+    "IsoFlopPreregistrationLadder",
     "RegimeShiftReport",
     "RegimeStatus",
     "RetrospectiveBacktestReport",
+    "SignedIsoFlopException",
     "TemporalLeakageError",
     "UncertaintyBand",
     "detect_regime_shift",
     "guard_forecast_against_misuse",
     "normalize_avc_proxies",
     "run_causal_backtest",
+    "sign_isoflop_exception",
     "validate_eligible_observation",
+    "validate_isoflop_preregistration",
 ]
