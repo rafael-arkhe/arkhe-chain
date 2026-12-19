@@ -1690,6 +1690,12 @@ fn run_acal_ast_episode<M: AttentionSchemaSelfModel>(
                                 .into(),
                         );
                     }
+                    if !report.active_now {
+                        return Err(
+                            "lesion_attention_schema was no-op (applied=false, active_now=false)"
+                                .into(),
+                        );
+                    }
                 }
                 _ => return Err("unsupported AST lesion target".into()),
             }
@@ -2126,6 +2132,23 @@ fn build_acal_fail_closed_report(
     }
 }
 
+fn warmup_broadcast_or_err<M: BroadcastToMetacognition>(
+    plan: &Plan,
+    gate: &mut M,
+    salience_bps: u16,
+    nominal_noise: f64,
+    label: &str,
+) -> Result<AccessMarker, String> {
+    let marker = broadcast_plan_to_metacognition(plan, gate, salience_bps, nominal_noise)
+        .ok_or_else(|| format!("fail-closed: {label} warmup broadcast returned None"))?;
+    if !marker.attended {
+        return Err(format!(
+            "fail-closed: {label} warmup broadcast was not attended"
+        ));
+    }
+    Ok(marker)
+}
+
 fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
     let criteria_tau = match acal.protocol {
         AcalProtocolKind::GwtHot => TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
@@ -2279,43 +2302,23 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
 
                 let mut coupled_gate = MetacognitiveGate::default();
                 let mut lesioned_gate = MetacognitiveGate::default();
-                let Some(warmup_c) = broadcast_plan_to_metacognition(
+                if let Err(reason) = warmup_broadcast_or_err(
                     &warmup_plan,
                     &mut coupled_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled warmup broadcast returned None".into(),
-                    );
-                };
-                if !warmup_c.attended {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: coupled warmup broadcast was not attended".into(),
-                    );
+                    "coupled",
+                ) {
+                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
                 }
-                let Some(warmup_l) = broadcast_plan_to_metacognition(
+                if let Err(reason) = warmup_broadcast_or_err(
                     &warmup_plan,
                     &mut lesioned_gate,
                     config.salience_bps,
                     config.nominal_noise,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesioned warmup broadcast returned None".into(),
-                    );
-                };
-                if !warmup_l.attended {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: lesioned warmup broadcast was not attended".into(),
-                    );
+                    "lesioned",
+                ) {
+                    return build_acal_fail_closed_report(acal, criteria_tau, reason);
                 }
 
                 let lesion = lesioned_gate.lesion_metacognition();
@@ -2782,6 +2785,16 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                             .into(),
                     );
                 }
+                if !lesion.active_now {
+                    let mut report = build_acal_fail_closed_report(
+                        acal,
+                        criteria_tau,
+                        "fail-closed: lesion_metacognition was no-op (applied=false, active_now=false)"
+                            .into(),
+                    );
+                    report.baseline_comparison = Some(cal.baseline_comparison);
+                    return report;
+                }
                 let Some(m_c) = broadcast_plan_to_metacognition(
                     &probe_plan,
                     &mut mon_c,
@@ -2875,17 +2888,20 @@ fn evaluate_acal_ablation_case(acal: &AcalBenchmarkCase) -> AcalCaseReport {
                         "fail-closed: noop AST episode error".into(),
                     );
                 };
-                let Ok(m_l) = run_acal_ast_episode(
+                let m_l = match run_acal_ast_episode(
                     seed,
                     config.steps_per_seed,
                     AcalLesionTarget::NoopNegativeControl,
                     &mut m_l_model,
-                ) else {
-                    return build_acal_fail_closed_report(
-                        acal,
-                        criteria_tau,
-                        "fail-closed: noop AST episode error".into(),
-                    );
+                ) {
+                    Ok(metrics) => metrics,
+                    Err(err) => {
+                        return build_acal_fail_closed_report(
+                            acal,
+                            criteria_tau,
+                            format!("fail-closed: noop AST episode error: {err}"),
+                        );
+                    }
                 };
                 coupled.push(m_c);
                 lesioned.push(m_l);
@@ -3164,5 +3180,93 @@ fn main() {
     if let Err(err) = run_suite(&dataset_path, output.as_ref()) {
         eprintln!("FAIL {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_worker_ablation_rejects_noop_lesion() {
+        // 1. AST NoopNegativeControl must fail closed immediately when lesion_attention_schema is a no-op.
+        let mut noop_ast = DecoupledNoOpAcalAttentionSchema::default();
+        let ast_err =
+            run_acal_ast_episode(101, 4, AcalLesionTarget::NoopNegativeControl, &mut noop_ast)
+                .expect_err("noop lesion_attention_schema must fail closed");
+        assert!(
+            ast_err.contains("lesion_attention_schema"),
+            "unexpected AST noop error: {ast_err}"
+        );
+
+        // 2. GWT+HOT NoopNegativeControl must fail closed immediately on no-op lesion_metacognition.
+        let gwt_noop_case = AcalBenchmarkCase {
+            case_id: "unit-gwt-hot-noop".into(),
+            protocol: AcalProtocolKind::GwtHot,
+            lesion_target: AcalLesionTarget::NoopNegativeControl,
+            seed_count: MIN_BASELINE_SEEDS,
+            initial_seed: 1,
+            steps_per_seed: None,
+            budget_steps: None,
+            error_recovery_scenario: false,
+            expect_fail_closed: false,
+            tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+        };
+        let gwt_report = evaluate_acal_ablation_case(&gwt_noop_case);
+        assert!(gwt_report.fail_closed_triggered);
+        assert!(!gwt_report.passed);
+        assert!(
+            gwt_report.p_value_upper_bound.is_none(),
+            "noop lesion must fail closed before statistical evaluation"
+        );
+        assert!(
+            gwt_report.notes.contains("lesion_metacognition"),
+            "unexpected GWT+HOT noop notes: {}",
+            gwt_report.notes
+        );
+
+        // 3. AST NoopNegativeControl via evaluate_acal_ablation_case propagates lesion failure fail-closed.
+        let ast_noop_case = AcalBenchmarkCase {
+            case_id: "unit-ast-noop".into(),
+            protocol: AcalProtocolKind::AttentionSchema,
+            lesion_target: AcalLesionTarget::NoopNegativeControl,
+            seed_count: MIN_BASELINE_SEEDS,
+            initial_seed: 101,
+            steps_per_seed: Some(8),
+            budget_steps: None,
+            error_recovery_scenario: false,
+            expect_fail_closed: false,
+            tau_status: TauEpistemicStatus::DerivadoSimulacaoEmMemoria,
+        };
+        let ast_report = evaluate_acal_ablation_case(&ast_noop_case);
+        assert!(ast_report.fail_closed_triggered);
+        assert!(!ast_report.passed);
+        assert!(
+            ast_report.p_value_upper_bound.is_none(),
+            "noop AST lesion must fail closed before statistical evaluation"
+        );
+        assert!(
+            ast_report.notes.contains("lesion_attention_schema"),
+            "unexpected AST noop notes: {}",
+            ast_report.notes
+        );
+
+        // 4. Warmup broadcast must fail closed when broadcast_plan_to_metacognition returns None.
+        let warmup_plan = acal_sample_plan(1);
+        let mut lesioned_broadcast_gate = MetacognitiveGate::default();
+        let bc_lesion = lesioned_broadcast_gate.lesion_broadcast();
+        assert!(bc_lesion.applied);
+        let warmup_err = warmup_broadcast_or_err(
+            &warmup_plan,
+            &mut lesioned_broadcast_gate,
+            7_500,
+            0.05,
+            "coupled",
+        )
+        .expect_err("lesioned broadcast warmup must fail closed instead of discarding None");
+        assert!(
+            warmup_err.contains("warmup broadcast returned None"),
+            "unexpected warmup error: {warmup_err}"
+        );
     }
 }
