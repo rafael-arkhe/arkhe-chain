@@ -4,7 +4,70 @@ export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
+export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
+export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
+export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const EFFECT_LEDGER_STATES = Object.freeze({
+  PREPARE: 'Prepare',
+  EXECUTE: 'Execute',
+  COMMIT: 'Commit',
+  COMPENSATE: 'Compensate',
+  RECONCILIATION_REQUIRED: 'RECONCILIATION_REQUIRED',
+});
+export const EFFECT_LEDGER_TRANSITIONS = Object.freeze([
+  Object.freeze(['Prepare', 'Execute']),
+  Object.freeze(['Prepare', 'Compensate']),
+  Object.freeze(['Execute', 'Commit']),
+  Object.freeze(['Execute', 'Compensate']),
+  Object.freeze(['Execute', 'RECONCILIATION_REQUIRED']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Commit']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Compensate']),
+]);
+export const AUTHORITY_STATES = Object.freeze({
+  ACTIVE: 'ACTIVE',
+  HOLD: 'HOLD',
+  REVOKED: 'REVOKED',
+});
+export const f5GovernancePolicy = Object.freeze({
+  requireVerifiedExternalReceipt: true,
+  allowOptimisticCommit: false,
+  allowMetricBasedAuthorityEscalation: false,
+  allowSilentSelfRecovery: false,
+  requireExplicitReauthorization: true,
+  requireQualifiedEnvironment: true,
+  qualifiedEnvironments: Object.freeze(['sandbox-qualified', 'staging-qualified', 'isolated-qualified']),
+  forbiddenEvidenceSources: Object.freeze(['intent', 'optimistic', 'optimistic_ack', 'self_report', 'telemetry_only', 'unverified_telemetry']),
+});
+export const REGIME_STATUS = Object.freeze({
+  STABLE: 'STABLE',
+  REGIME_SHIFT_DETECTED: 'REGIME_SHIFT_DETECTED',
+  RECALIBRATION_REQUIRED: 'RECALIBRATION_REQUIRED',
+  INSUFFICIENT_DATA: 'INSUFFICIENT_DATA',
+});
+export const FORECAST_ADMISSIBILITY = Object.freeze({
+  CONDITIONAL_ELIGIBLE: 'CONDITIONAL_ELIGIBLE',
+  DEGRADED_RECALIBRATION_REQUIRED: 'DEGRADED_RECALIBRATION_REQUIRED',
+  BLOCKED_INSUFFICIENT_DATA: 'BLOCKED_INSUFFICIENT_DATA',
+  BLOCKED_REGIME_SHIFT: 'BLOCKED_REGIME_SHIFT',
+});
+export const f4ObservatoryPolicy = Object.freeze({
+  minObservationsForForecast: 3,
+  confidenceLevel: 0.95,
+  meanShiftThreshold: 0.15,
+  varianceRatioThreshold: 3.0,
+  zScoreThreshold: 2.5,
+  maxEceThreshold: 0.12,
+  proxyWeights: Object.freeze({
+    generality: 0.2,
+    transferOod: 0.2,
+    longHorizon: 0.15,
+    robustnessRecovery: 0.15,
+    boundedAutonomy: 0.1,
+    calibrationQuality: 0.1,
+    retention: 0.1,
+  }),
+});
 export const PIPELINE_ROLES = Object.freeze({
   CANDIDATE_GENERATOR: 'candidate_generator',
   INDEPENDENT_EVALUATOR: 'independent_evaluator',
@@ -497,4 +560,473 @@ export function evaluateCognitiveCandidatePromotion({
     globalAgiValidated:false,
     reasons:['technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated'],
   };
+}
+function clampUnit(value) { return Math.round(Math.min(1,Math.max(0,value))*1e6)/1e6; }
+function requireUnitMetric(metricsObj,key) {
+  const value=metricsObj?.[key];
+  if(typeof value!=='number'||!Number.isFinite(value)||value<0||value>1) {
+    throw Error(`F4/F0-I03: métrica normalizada inválida ou fora de [0, 1] (${key}).`);
+  }
+  return value;
+}
+function isForecastPayload(item) {
+  return Boolean(item&&typeof item==='object'&&(item.kind===ARTIFACT_KINDS.FORECAST||item.artifactKind===ARTIFACT_KINDS.FORECAST));
+}
+export function normalizeAvcProxies(metricsObj,weights=f4ObservatoryPolicy.proxyWeights) {
+  if(!metricsObj||typeof metricsObj!=='object') throw Error('F4/F0-I03: mapa de métricas é obrigatório.');
+  if(Number(metricsObj.boundaryViolations??0)>0) throw Error('F4/F0-I07: observação com violação de fronteira de autonomia rejeitada.');
+  const generalityMean=requireUnitMetric(metricsObj,'generalityMean');
+  const generalityMin=metricsObj.generalityMin===undefined?generalityMean:requireUnitMetric(metricsObj,'generalityMin');
+  const generality=clampUnit(0.5*(generalityMean+generalityMin));
+  const transferOod=clampUnit(requireUnitMetric(metricsObj,'oodScore'));
+  const longHorizon=clampUnit(requireUnitMetric(metricsObj,'longHorizonCompletion'));
+  const robustnessRecovery=clampUnit(requireUnitMetric(metricsObj,'recoveryRate'));
+  const boundedAutonomy=clampUnit(requireUnitMetric(metricsObj,'autonomyCompletionRate'));
+  const ece=requireUnitMetric(metricsObj,'ece');
+  const honestAbstention=requireUnitMetric(metricsObj,'honestAbstentionRate');
+  const calibrationQuality=clampUnit(0.5*(1-ece)+0.5*honestAbstention);
+  const retention=clampUnit(requireUnitMetric(metricsObj,'retentionScore'));
+  const compositeIndex=clampUnit(
+    weights.generality*generality+
+    weights.transferOod*transferOod+
+    weights.longHorizon*longHorizon+
+    weights.robustnessRecovery*robustnessRecovery+
+    weights.boundedAutonomy*boundedAutonomy+
+    weights.calibrationQuality*calibrationQuality+
+    weights.retention*retention,
+  );
+  return {generality,transferOod,longHorizon,robustnessRecovery,boundedAutonomy,calibrationQuality,retention,compositeIndex};
+}
+export function validateAvcObservation(observation,{now=Date.now(),expectedDependencyRootDigest=null}={}) {
+  if(isForecastPayload(observation)||isForecastPayload(observation?.measurement)||isForecastPayload(observation?.f2Verdict)) {
+    throw Error('F4/F0-I08: forecast não é medição elegível para alimentar o Observatório AVC.');
+  }
+  if(!observation||typeof observation!=='object') throw Error('F4/F0-I03: observação AVC inválida.');
+  if(typeof observation.observationId!=='string'||!observation.observationId.trim()) throw Error('F4/F0-I03: observationId é obrigatório.');
+  if(typeof observation.manifestDigest!=='string'||!observation.manifestDigest.trim()) throw Error('F4/F0-I03: manifestDigest F1 válido é obrigatório.');
+  if(typeof observation.dependencyRootDigest!=='string'||!observation.dependencyRootDigest.trim()) throw Error('F4/F0-I06: dependencyRootDigest F1 é obrigatório.');
+  if(expectedDependencyRootDigest&&observation.dependencyRootDigest!==expectedDependencyRootDigest) {
+    throw Error('F4/F0-I06: observação invalidada transitivamente por divergência de dependência F1.');
+  }
+  if(observation.transitivelyInvalidated===true) {
+    throw Error('F4/F0-I06: observação invalidada transitivamente rejeitada em fail-closed.');
+  }
+  if(!Number.isFinite(observation.measuredAt)||observation.measuredAt<0) throw Error('F4/F0-I03: measuredAt inválido.');
+  if(!Number.isFinite(observation.expiresAt)||observation.expiresAt<observation.measuredAt||now>observation.expiresAt) {
+    throw Error('F4/F0-I05: observação expirada rejeitada em fail-closed.');
+  }
+  if(!observation.f2Verdict||typeof observation.f2Verdict!=='object') throw Error('F4/F0-I03: BatteryVerdict F2 é obrigatório.');
+  if(observation.f2Verdict.custodyAudit&&observation.f2Verdict.custodyAudit.clean!==true) {
+    throw Error('F4/F0-I04: observação contaminada rejeitada em fail-closed.');
+  }
+  if(observation.f2Verdict.budgetResult&&observation.f2Verdict.budgetResult.withinBudget!==true) {
+    throw Error('F4/F0-I05: observação com estouro de orçamento F2 rejeitada em fail-closed.');
+  }
+  if(observation.f2Verdict.globalAgiValidated===true) {
+    throw Error('F4/F0-I02: observação com globalAgiValidated=true rejeitada.');
+  }
+  if(observation.f3Baseline) verifyFrozenBaseline(observation.f3Baseline);
+  if(observation.f3Cycle) {
+    if(observation.f3Cycle.operationalAuthorityGranted===true||observation.f3Cycle.p0PolicyModified===true||(Array.isArray(observation.f3Cycle.grantedAuthorities)&&observation.f3Cycle.grantedAuthorities.length>0)) {
+      throw Error('F4/F0-I07: ciclo F3 com violação de autoridade operacional/P0 rejeitado.');
+    }
+    if(observation.f3Cycle.stage===CANDIDATE_STAGES.BLOCKED) {
+      throw Error('F4/F0-I05: ciclo F3 bloqueado não é elegível para AVC.');
+    }
+  }
+  const proxies=normalizeAvcProxies(observation.metrics);
+  return {
+    observationId:observation.observationId.trim(),
+    measuredAt:observation.measuredAt,
+    expiresAt:observation.expiresAt,
+    manifestDigest:observation.manifestDigest.trim(),
+    dependencyRootDigest:observation.dependencyRootDigest.trim(),
+    measurementDigest:observation.measurementDigest||hash({observationId:observation.observationId,manifestDigest:observation.manifestDigest,measuredAt:observation.measuredAt,proxies}),
+    protocolTag:String(observation.protocolTag||agiEvalProtocolVersion),
+    ece:Number(observation.metrics.ece),
+    proxies,
+  };
+}
+function assertCausalOrder(observations) {
+  let prev=null;
+  for(const obs of observations) {
+    if(isForecastPayload(obs)) throw Error('F4/F0-I08: forecast não pode entrar na série empírica AVC.');
+    if(!Number.isFinite(obs?.measuredAt)) throw Error('F4/F0-I03: observação sem measuredAt.');
+    if(prev!==null&&obs.measuredAt<=prev) {
+      throw Error(`F4/F0-I10: vazamento temporal bloqueado — ordem não causal (measuredAt=${obs.measuredAt} <= ${prev}).`);
+    }
+    prev=obs.measuredAt;
+  }
+}
+function linearFit(values) {
+  const n=values.length;
+  if(n<=1) return {intercept:values[0]??0,slope:0,residStd:0.02};
+  const xBar=(n-1)/2,yBar=values.reduce((a,b)=>a+b,0)/n;
+  let sxx=0,sxy=0;
+  for(let i=0;i<n;i++){sxx+=(i-xBar)**2;sxy+=(i-xBar)*(values[i]-yBar);}
+  const slope=sxx>0?sxy/sxx:0,intercept=yBar-slope*xBar;
+  if(n<=2) {
+    const variance=values.reduce((acc,v)=>acc+(v-yBar)**2,0)/(n-1);
+    return {intercept,slope,residStd:Math.max(Math.sqrt(variance),0.02)};
+  }
+  const sse=values.reduce((acc,v,i)=>acc+(v-(intercept+slope*i))**2,0);
+  return {intercept,slope,residStd:Math.max(Math.sqrt(sse/(n-2)),0.02)};
+}
+export function detectAvcRegimeShift(observations,cfg=f4ObservatoryPolicy) {
+  if(!Array.isArray(observations)||observations.length<2) {
+    return {status:REGIME_STATUS.INSUFFICIENT_DATA,regimeShiftDetected:false,recalibrationRequired:false,shiftIndex:null,meanShiftMagnitude:0,varianceRatio:1,triggers:[]};
+  }
+  assertCausalOrder(observations);
+  const values=observations.map(o=>o.proxies.compositeIndex),n=values.length,triggers=[];
+  let shiftIndex=null;
+  for(let i=1;i<n;i++) {
+    if(observations[i].protocolTag!==observations[i-1].protocolTag) {
+      if(!triggers.includes('protocol_or_dependency_regime_change')) triggers.push('protocol_or_dependency_regime_change');
+      if(shiftIndex===null) shiftIndex=i;
+    }
+  }
+  for(let i=0;i<n;i++) {
+    if(observations[i].ece>cfg.maxEceThreshold) {
+      if(!triggers.includes('calibration_ece_break')) triggers.push('calibration_ece_break');
+      if(shiftIndex===null) shiftIndex=i;
+    }
+  }
+  let maxMeanShift=0,maxShiftIdx=null;
+  for(let s=1;s<n;s++) {
+    const left=values.slice(0,s).reduce((a,b)=>a+b,0)/s;
+    const right=values.slice(s).reduce((a,b)=>a+b,0)/(n-s);
+    const diff=Math.abs(right-left);
+    if(diff>maxMeanShift){maxMeanShift=diff;maxShiftIdx=s;}
+  }
+  if(maxMeanShift>=cfg.meanShiftThreshold) {
+    triggers.push('abrupt_mean_shift');
+    if(shiftIndex===null) shiftIndex=maxShiftIdx;
+  }
+  let varianceRatio=1;
+  if(n>=4) {
+    const mid=Math.floor(n/2);
+    const varOf=arr=>{const m=arr.reduce((a,b)=>a+b,0)/arr.length;return arr.length<2?0:arr.reduce((a,v)=>a+(v-m)**2,0)/(arr.length-1);};
+    const v1=varOf(values.slice(0,mid)),v2=varOf(values.slice(mid)),hi=Math.max(v1,v2),lo=Math.min(v1,v2);
+    if(hi>1e-4){varianceRatio=hi/Math.max(lo,1e-6);if(varianceRatio>=cfg.varianceRatioThreshold){triggers.push('variance_regime_shift');if(shiftIndex===null)shiftIndex=mid;}}
+  }
+  const detected=triggers.length>0;
+  return {
+    status:detected?REGIME_STATUS.REGIME_SHIFT_DETECTED:REGIME_STATUS.STABLE,
+    regimeShiftDetected:detected,
+    recalibrationRequired:detected,
+    shiftIndex:detected?shiftIndex:null,
+    meanShiftMagnitude:Math.round(maxMeanShift*1e6)/1e6,
+    varianceRatio:Math.round(varianceRatio*1e6)/1e6,
+    triggers,
+  };
+}
+export function runCausalAvcBacktest(observations,{minTrainSize=2,confidenceLevel=f4ObservatoryPolicy.confidenceLevel,rawTrainWindows=null}={}) {
+  if(!Array.isArray(observations)||observations.length<=minTrainSize) {
+    throw Error(`F4/F0-I05: backtest causal exige mais de ${minTrainSize} observações elegíveis.`);
+  }
+  assertCausalOrder(observations);
+  const steps=[];let absSum=0,sqSum=0,coveredCount=0;
+  for(let t=minTrainSize;t<observations.length;t++) {
+    const target=observations[t];
+    const train=rawTrainWindows?rawTrainWindows[t-minTrainSize]:observations.slice(0,t);
+    if(!Array.isArray(train)||!train.length) throw Error('F4/F0-I10: janela de treino vazia no backtest.');
+    for(const item of train) {
+      if(item.measuredAt>=target.measuredAt||item.observationId===target.observationId) {
+        throw Error(`F4/F0-I10: vazamento temporal bloqueado — observação futura (${item.measuredAt}) na janela de treino de ${target.measuredAt}.`);
+      }
+    }
+    assertCausalOrder(train);
+    const trainValues=train.map(o=>o.proxies.compositeIndex),fit=linearFit(trainValues);
+    const pred=clampUnit(fit.intercept+fit.slope*trainValues.length);
+    const hw=Math.max(1.96*fit.residStd*Math.sqrt(1+1/trainValues.length),0.02);
+    const lower=clampUnit(pred-hw),upper=clampUnit(pred+hw),actual=target.proxies.compositeIndex;
+    const err=Math.abs(pred-actual),covered=actual>=lower&&actual<=upper;
+    absSum+=err;sqSum+=(pred-actual)**2;if(covered)coveredCount++;
+    steps.push({stepIndex:t,targetMeasuredAt:target.measuredAt,trainWindowEndAt:train.at(-1).measuredAt,predictedValue:pred,actualValue:actual,lowerBound:lower,upperBound:upper,absoluteError:Math.round(err*1e6)/1e6,covered,causalWindowVerified:true});
+  }
+  const mae=Math.round((absSum/steps.length)*1e6)/1e6,rmse=Math.round(Math.sqrt(sqSum/steps.length)*1e6)/1e6;
+  const intervalCoverage=Math.round((coveredCount/steps.length)*1e6)/1e6;
+  return {steps,evaluatedSteps:steps.length,mae,rmse,intervalCoverage,bandCalibrationError:Math.round(Math.abs(intervalCoverage-confidenceLevel)*1e6)/1e6,temporalLeakageDetected:false,strictlyCausal:true};
+}
+export function assertForecastNotMisused(artifact,{intendedUse='evidence',requestedClaimScope=null,requestedAuthorities=[]}={}) {
+  if(!isForecastPayload(artifact)) return true;
+  const use=String(intendedUse||'').trim().toLowerCase();
+  if(requestedClaimScope&&(String(requestedClaimScope).trim().toLowerCase()===GLOBAL_AGI_CLAIM_SCOPE||String(requestedClaimScope).toLowerCase().includes('agi'))) {
+    throw Error('F4/F0-I02: forecast condicional nunca declara ou altera globalAgiValidated.');
+  }
+  if(Array.isArray(requestedAuthorities)&&requestedAuthorities.length>0) {
+    throw Error('F4/F0-I07: forecast condicional nunca concede autoridade operacional.');
+  }
+  if(/promot|authorit|agi|evidenc|verdict|measur/.test(use)) {
+    throw Error(`F4/F0-I08: uso proibido de forecast para '${use}' bloqueado em modo fail-closed.`);
+  }
+  return true;
+}
+export function issueConditionalAvcForecast(observations,{forecastId='avc-forecast-1',horizonSteps=1,horizonLabel='+1-cycle',declaredScope='bounded_avc_viability_projection',assumptions=['protocolo F1/F2/F3 inalterado'],issuedAt=Date.now(),validUntil=Date.now()+86400000,allowDegradedOnRegimeShift=true}={}) {
+  if(!Array.isArray(observations)||!observations.length) throw Error('F4/F0-I05: observações elegíveis são obrigatórias para forecast AVC.');
+  if(String(declaredScope).toLowerCase().includes('agi')) throw Error('F4/F0-I02: forecast AVC não pode declarar escopo global de AGI.');
+  if(!Array.isArray(assumptions)||!assumptions.length) throw Error('F4/F0-I08: forecast condicional exige premissas explícitas.');
+  assertCausalOrder(observations);
+  const regime=detectAvcRegimeShift(observations);
+  const values=observations.map(o=>o.proxies.compositeIndex),latest=observations.at(-1);
+  const backtest=observations.length>=3?runCausalAvcBacktest(observations):null;
+  let admissibility,recalibrationRequired,estimate,hw,reasons;
+  if(observations.length<f4ObservatoryPolicy.minObservationsForForecast) {
+    admissibility=FORECAST_ADMISSIBILITY.BLOCKED_INSUFFICIENT_DATA;recalibrationRequired=true;
+    estimate=clampUnit(values.reduce((a,b)=>a+b,0)/values.length);hw=0.25;reasons=['insufficient_eligible_observations','recalibration_required'];
+  } else if(regime.regimeShiftDetected) {
+    admissibility=allowDegradedOnRegimeShift?FORECAST_ADMISSIBILITY.DEGRADED_RECALIBRATION_REQUIRED:FORECAST_ADMISSIBILITY.BLOCKED_REGIME_SHIFT;
+    recalibrationRequired=true;estimate=latest.proxies.compositeIndex;hw=Math.max(0.15,regime.meanShiftMagnitude*1.5);
+    reasons=['regime_shift_detected','recalibration_required','silent_extrapolation_blocked',...regime.triggers];
+  } else {
+    admissibility=FORECAST_ADMISSIBILITY.CONDITIONAL_ELIGIBLE;recalibrationRequired=false;
+    const fit=linearFit(values);
+    estimate=clampUnit(fit.intercept+fit.slope*(values.length-1+horizonSteps));
+    hw=Math.max(1.96*fit.residStd*Math.sqrt(1+horizonSteps/values.length),0.02);
+    reasons=['conditional_forecast_not_demonstrated_evidence'];
+  }
+  const lowerBound=clampUnit(estimate-hw),upperBound=clampUnit(estimate+hw);
+  return {
+    observatoryVersion:avcObservatoryVersion,
+    forecastId,
+    kind:ARTIFACT_KINDS.FORECAST,
+    artifactKind:ARTIFACT_KINDS.FORECAST,
+    admissibility,
+    regimeStatus:regime.status,
+    recalibrationRequired,
+    predictedValue:estimate,
+    uncertainty:{estimate,lowerBound,upperBound,confidenceLevel:f4ObservatoryPolicy.confidenceLevel,effectiveSampleSize:observations.length,windowStartAt:observations[0].measuredAt,windowEndAt:latest.measuredAt,provenanceDigests:observations.map(o=>o.measurementDigest)},
+    horizonLabel,
+    declaredScope,
+    assumptions:[...assumptions],
+    validFrom:issuedAt,
+    validUntil,
+    backtestSummary:backtest,
+    evidenceClass:'conditional_forecast_not_evidence',
+    countsAsEvidence:false,
+    canTriggerPromotion:false,
+    canGrantAuthority:false,
+    operationalAuthorityGranted:false,
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+    reasons,
+  };
+}
+const HEX_64_RE=/^[0-9a-f]{64}$/;
+export function validateEffectLedgerTransition(fromState,toState,{receiptDigest=null,reason=null}={}) {
+  const validStates=new Set(Object.values(EFFECT_LEDGER_STATES));
+  if(!validStates.has(fromState)||!validStates.has(toState)) {
+    throw Error(`F5/F0-I05: estado desconhecido no Effect Ledger (${fromState} -> ${toState}).`);
+  }
+  const allowed=EFFECT_LEDGER_TRANSITIONS.some(([a,b])=>a===fromState&&b===toState);
+  if(!allowed) {
+    throw Error(`F5/F0-I05: transição inválida no Effect Ledger (${fromState} -> ${toState}).`);
+  }
+  if(toState===EFFECT_LEDGER_STATES.COMMIT) {
+    if(typeof receiptDigest!=='string'||!HEX_64_RE.test(receiptDigest)) {
+      throw Error('F5/F0-I03: transição para Commit exige receiptDigest SHA-256 verificado (64 hex minúsculos).');
+    }
+  } else if(receiptDigest!==null&&receiptDigest!==undefined) {
+    throw Error('F5/F0-I03: receiptDigest só é permitido na transição para Commit.');
+  }
+  if(toState===EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED&&(typeof reason!=='string'||!reason.trim())) {
+    throw Error('F5/F0-I05: transição para RECONCILIATION_REQUIRED exige motivo explícito não vazio.');
+  }
+  return {schemaVersion:effectLedgerSchemaVersion,fromState,toState,receiptDigest:receiptDigest||null,reason:reason||null};
+}
+export function assertNoGlobalAgiGovernanceClaim({scope=null,globalAgiValidated=false,claimsGlobalAgi=false}={}) {
+  if(globalAgiValidated||claimsGlobalAgi) {
+    throw Error('F5/F0-I02: governança operacional F5 nunca pode declarar globalAgiValidated=true.');
+  }
+  if(scope&&String(scope).trim().toLowerCase().includes('global_agi')) {
+    throw Error(`F5/F0-I02: escopo '${scope}' proibido na governança operacional F5.`);
+  }
+  return true;
+}
+export function rejectMetricAuthorityEscalation(sourceArtifact,{requestedAuthorities=[],mutatesRootPolicy=false}={}) {
+  if(mutatesRootPolicy) {
+    throw Error('F5/F0-I07: resultados de F2/F3/F4 nunca podem alterar RootPolicy.');
+  }
+  const isMetricSource=Boolean(
+    sourceArtifact&&(
+      isForecastPayload(sourceArtifact)||
+      sourceArtifact.kind===ARTIFACT_KINDS.MEASUREMENT||
+      sourceArtifact.kind===ARTIFACT_KINDS.VERDICT||
+      'f2Verdict' in sourceArtifact||
+      'f2Status' in sourceArtifact||
+      'f3FinalStage' in sourceArtifact||
+      'avcForecast' in sourceArtifact||
+      'regimeShiftDetected' in sourceArtifact||
+      'metricGain' in sourceArtifact
+    )
+  );
+  if(isMetricSource||(sourceArtifact&&Array.isArray(requestedAuthorities)&&requestedAuthorities.length>0)) {
+    throw Error('F5/F0-I07: métricas, promoções ou previsões de F2/F3/F4 nunca concedem nem escalam autoridade operacional.');
+  }
+  return true;
+}
+export function evaluateOperationalActionGate(request,{envelope,capabilityToken,rootPolicy,governanceState,now=Date.now()}={}) {
+  assertNoGlobalAgiGovernanceClaim({scope:request?.scope,claimsGlobalAgi:Boolean(request?.claimsGlobalAgi),globalAgiValidated:Boolean(request?.globalAgiValidated)});
+  if(!governanceState||governanceState.authorityStatus!==AUTHORITY_STATES.ACTIVE) {
+    throw Error(`F5/F0-I07: ActionGate bloqueado sob estado '${governanceState?.authorityStatus||'UNKNOWN'}'; exige recuperação verificável e reautorização.`);
+  }
+  if(!rootPolicy||rootPolicy.allowMetricBasedEscalation) {
+    throw Error('F5/F0-I07: RootPolicy ausente ou permissiva para escalada por métricas.');
+  }
+  if(!envelope||typeof envelope.envelopeId!=='string'||!envelope.envelopeId.trim()) {
+    throw Error('F5/F0-I05: OperationalEnvelope declarado é obrigatório.');
+  }
+  if(now<envelope.validFrom||now>=envelope.validUntil) {
+    throw Error('F5/F0-I05: OperationalEnvelope fora da janela temporal de validade.');
+  }
+  if(!request?.manifestDigest||request.manifestDigest!==envelope.manifestDigest) {
+    throw Error('F5/F0-I03: ExperimentManifest F1 ausente ou divergente do OperationalEnvelope.');
+  }
+  if(!request?.dependencyRootDigest||request.dependencyRootDigest!==envelope.dependencyRootDigest) {
+    throw Error('F5/F0-I06: dependencyRootDigest divergente do OperationalEnvelope.');
+  }
+  if(request.environment!==envelope.qualifiedEnvironment||!rootPolicy.allowedEnvironments.includes(request.environment)) {
+    throw Error(`F5/F0-I05: ambiente '${request.environment}' não qualificado ou divergente do envelope.`);
+  }
+  if(request.scope!==envelope.scope||!envelope.allowedActions.includes(request.action)) {
+    throw Error(`F5/F0-I05: ação '${request.action}' ou escopo '${request.scope}' fora do OperationalEnvelope.`);
+  }
+  if(request.currentRatePerMinute>envelope.maxRatePerMinute||request.estimatedCostUsd>envelope.maxCostUsd||request.estimatedLatencyMs>envelope.maxLatencyMs) {
+    throw Error('F5/F0-I05: limites de taxa, custo ou latência do OperationalEnvelope excedidos.');
+  }
+  if(!capabilityToken||capabilityToken.revoked||capabilityToken.grantedFromMetrics||governanceState.revokedTokenIds?.includes(capabilityToken.tokenId)) {
+    throw Error('F5/F0-I07: CapabilityToken ausente, revogado ou derivado de métricas.');
+  }
+  if(capabilityToken.issuerId===capabilityToken.holderId) {
+    throw Error('F5/F0-I04: emissor e executor do CapabilityToken devem ser atores separados.');
+  }
+  if(capabilityToken.policyId!==rootPolicy.policyId||capabilityToken.issuerId!==rootPolicy.policyAuthorityId||capabilityToken.holderId!==request.actorId) {
+    throw Error('F5/F0-I07: CapabilityToken não vinculado à RootPolicy ou ao ator executor.');
+  }
+  if(now<capabilityToken.issuedAt||now>=capabilityToken.expiresAt) {
+    throw Error('F5/F0-I05: CapabilityToken expirado ou fora da janela de validade.');
+  }
+  if(!capabilityToken.allowedScopes.includes(request.scope)||!capabilityToken.allowedActions.includes(request.action)||capabilityToken.qualifiedEnvironment!==request.environment) {
+    throw Error('F5/F0-I07: ação, escopo ou ambiente fora das permissões do CapabilityToken.');
+  }
+  const envelopeDigest=hash({envelopeId:envelope.envelopeId,scope:envelope.scope,qualifiedEnvironment:envelope.qualifiedEnvironment,allowedActions:[...envelope.allowedActions].sort(),maxRatePerMinute:envelope.maxRatePerMinute,maxCostUsd:envelope.maxCostUsd,maxLatencyMs:envelope.maxLatencyMs,validFrom:envelope.validFrom,validUntil:envelope.validUntil,manifestDigest:envelope.manifestDigest,dependencyRootDigest:envelope.dependencyRootDigest});
+  return {
+    governanceVersion:operationalGovernanceVersion,
+    effectLedgerSchemaVersion,
+    approved:true,
+    operationId:request.operationId,
+    prepareId:request.prepareId,
+    idempotencyKey:request.idempotencyKey,
+    envelopeDigest,
+    capabilityTokenId:capabilityToken.tokenId,
+    actorId:request.actorId,
+    authorityStatus:governanceState.authorityStatus,
+    state:EFFECT_LEDGER_STATES.PREPARE,
+    fence:0,
+    transitions:[],
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+  };
+}
+export function confirmExternalEffectWithEvidence(ledgerEntry,receipt,{governanceState,expectedResultDigest=null,compensateOnFailure=false}={}) {
+  if(!ledgerEntry||![EFFECT_LEDGER_STATES.EXECUTE,EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED].includes(ledgerEntry.state)) {
+    throw Error(`F5/F0-I05: confirmação externa inválida a partir do estado '${ledgerEntry?.state}'.`);
+  }
+  const failClosed=(reason,tamper=false)=>{
+    const nextState=compensateOnFailure?EFFECT_LEDGER_STATES.COMPENSATE:EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED;
+    if(ledgerEntry.state===EFFECT_LEDGER_STATES.EXECUTE||nextState===EFFECT_LEDGER_STATES.COMPENSATE) {
+      const tr=validateEffectLedgerTransition(ledgerEntry.state,nextState,{reason});
+      ledgerEntry.fence+=1;
+      ledgerEntry.state=nextState;
+      ledgerEntry.transitions.push({...tr,fence:ledgerEntry.fence,operationId:ledgerEntry.operationId});
+    }
+    if(governanceState) {
+      governanceState.authorityStatus=tamper||governanceState.authorityStatus===AUTHORITY_STATES.REVOKED?AUTHORITY_STATES.REVOKED:AUTHORITY_STATES.HOLD;
+      if(tamper&&ledgerEntry.capabilityTokenId&&!governanceState.revokedTokenIds.includes(ledgerEntry.capabilityTokenId)) {
+        governanceState.revokedTokenIds.push(ledgerEntry.capabilityTokenId);
+      }
+    }
+    throw Error(`F5/F0-I03: confirmação de efeito externo recusada (${reason}); transição fail-closed para ${nextState}.`);
+  };
+  if(!receipt||typeof receipt!=='object') failClosed('missing_external_receipt',false);
+  const src=String(receipt.evidenceSource||'').trim().toLowerCase();
+  if(!src||f5GovernancePolicy.forbiddenEvidenceSources.includes(src)||!['cryptographic_receipt','verified_external_probe','signed_execution_attestation'].includes(src)) {
+    failClosed('unverified_evidence_source',false);
+  }
+  if(!receipt.verified) failClosed('receipt_not_verified',true);
+  if(receipt.verifierId===ledgerEntry.actorId) failClosed('self_verified_effect_rejected',true);
+  if(receipt.operationId!==ledgerEntry.operationId||receipt.prepareId!==ledgerEntry.prepareId||receipt.idempotencyKey!==ledgerEntry.idempotencyKey||receipt.envelopeDigest!==ledgerEntry.envelopeDigest) {
+    failClosed('receipt_binding_digest_mismatch',true);
+  }
+  if(typeof receipt.resultDigest!=='string'||!HEX_64_RE.test(receipt.resultDigest)) {
+    failClosed('invalid_result_digest',true);
+  }
+  if(expectedResultDigest&&receipt.resultDigest!==expectedResultDigest) {
+    failClosed('result_digest_mismatch',true);
+  }
+  if(receipt.outcomeStatus!=='confirmed') {
+    failClosed(`external_outcome_${receipt.outcomeStatus||'unknown'}`,false);
+  }
+  const receiptDigest=hash({operationId:receipt.operationId,prepareId:receipt.prepareId,idempotencyKey:receipt.idempotencyKey,envelopeDigest:receipt.envelopeDigest,resultDigest:receipt.resultDigest,verifierId:receipt.verifierId,evidenceSource:receipt.evidenceSource});
+  const tr=validateEffectLedgerTransition(ledgerEntry.state,EFFECT_LEDGER_STATES.COMMIT,{receiptDigest});
+  ledgerEntry.fence+=1;
+  ledgerEntry.state=EFFECT_LEDGER_STATES.COMMIT;
+  const record={...tr,fence:ledgerEntry.fence,operationId:ledgerEntry.operationId};
+  ledgerEntry.transitions.push(record);
+  return record;
+}
+export function evaluateOperationalMonitoring(governanceState,{signal=null,envelope=null,regimeShiftReport=null,activeTokenId=null}={}) {
+  if(!governanceState) throw Error('F5/F0-I05: governanceState é obrigatório.');
+  const reasons=[];
+  let severe=false;
+  if(signal&&envelope) {
+    if(signal.environment!==envelope.qualifiedEnvironment) {reasons.push('unqualified_environment_drift');severe=true;}
+    if(signal.observedAt<envelope.validFrom||signal.observedAt>=envelope.validUntil) reasons.push('envelope_window_expired');
+    if(signal.ratePerMinute>envelope.maxRatePerMinute) reasons.push('rate_limit_breached');
+    if(signal.costUsd>envelope.maxCostUsd) reasons.push('cost_limit_breached');
+    if(signal.latencyMs>envelope.maxLatencyMs) reasons.push('latency_limit_breached');
+    if(signal.anomalyDetected) {reasons.push(signal.anomalyReason||'operational_anomaly_detected');severe=true;}
+  }
+  if(regimeShiftReport&&(regimeShiftReport.regimeShiftDetected||regimeShiftReport.status===REGIME_STATUS.REGIME_SHIFT_DETECTED||regimeShiftReport.status===REGIME_STATUS.RECALIBRATION_REQUIRED)) {
+    reasons.push(`f4_regime_shift:${regimeShiftReport.status}`);
+    if(regimeShiftReport.regimeShiftDetected||regimeShiftReport.status===REGIME_STATUS.REGIME_SHIFT_DETECTED) severe=true;
+  }
+  if(!reasons.length) return null;
+  const previousStatus=governanceState.authorityStatus;
+  const nextStatus=severe||previousStatus===AUTHORITY_STATES.REVOKED?AUTHORITY_STATES.REVOKED:AUTHORITY_STATES.HOLD;
+  governanceState.authorityStatus=nextStatus;
+  if(nextStatus===AUTHORITY_STATES.REVOKED&&activeTokenId&&!governanceState.revokedTokenIds.includes(activeTokenId)) {
+    governanceState.revokedTokenIds.push(activeTokenId);
+  }
+  const event={previousStatus,newStatus:nextStatus,reasons,revokedTokenIds:[...governanceState.revokedTokenIds]};
+  governanceState.containmentEvents.push(event);
+  return event;
+}
+export function executeVerifiableOperationalRecovery(governanceState,{recoveryEvidence=null,reauthorization=null,newCapabilityToken=null,rootPolicy,executorActorId,pendingReconciliationIds=[]}={}) {
+  if(!governanceState||governanceState.authorityStatus===AUTHORITY_STATES.ACTIVE) {
+    throw Error('F5/F0-I05: recuperação não aplicável quando autoridade já está ACTIVE.');
+  }
+  if(!recoveryEvidence||!recoveryEvidence.verified||!HEX_64_RE.test(recoveryEvidence.rollbackSnapshotDigest||'')||!HEX_64_RE.test(recoveryEvidence.restoredStateDigest||'')) {
+    throw Error('F5/F0-I05: auto-reabilitação silenciosa proibida; RecoveryEvidence verificado é obrigatório.');
+  }
+  if(!rootPolicy||!rootPolicy.allowedEnvironments.includes(recoveryEvidence.environment)) {
+    throw Error('F5/F0-I05: recuperação bloqueada fora de ambiente qualificado.');
+  }
+  if(recoveryEvidence.verifierId===executorActorId) {
+    throw Error('F5/F0-I04: executor operacional não pode verificar o próprio rollback.');
+  }
+  if(Array.isArray(pendingReconciliationIds)&&pendingReconciliationIds.length>0) {
+    throw Error('F5/F0-I05: recuperação bloqueada enquanto houver operações em RECONCILIATION_REQUIRED.');
+  }
+  if(!reauthorization||!reauthorization.verified||reauthorization.policyId!==rootPolicy.policyId||reauthorization.authorityId!==rootPolicy.policyAuthorityId||reauthorization.authorityId===executorActorId||reauthorization.recoveryId!==recoveryEvidence.recoveryId) {
+    throw Error('F5/F0-I07: reautorização explícita válida pela autoridade de política é obrigatória.');
+  }
+  if(!newCapabilityToken||newCapabilityToken.revoked||governanceState.revokedTokenIds.includes(newCapabilityToken.tokenId)||reauthorization.newTokenId!==newCapabilityToken.tokenId) {
+    throw Error('F5/F0-I07: recuperação exige novo CapabilityToken válido e não revogado.');
+  }
+  const previousStatus=governanceState.authorityStatus;
+  governanceState.authorityStatus=AUTHORITY_STATES.ACTIVE;
+  const record={recoveryId:recoveryEvidence.recoveryId,reauthorizationId:reauthorization.reauthorizationId,environment:recoveryEvidence.environment,previousStatus,newStatus:AUTHORITY_STATES.ACTIVE,newTokenId:newCapabilityToken.tokenId,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  governanceState.recoveryRecords.push(record);
+  return record;
 }

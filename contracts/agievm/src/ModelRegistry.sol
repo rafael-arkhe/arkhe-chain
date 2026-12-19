@@ -58,6 +58,8 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     error ModelVersionNotRegistered(string modelName, string modelVersion);
     error ModelVersionNotPinned(string modelName, string modelVersion);
     error ModelAddressMismatch(bytes32 modelId, address expected, address actual);
+    error InvalidWeightsHash();
+    error ModelWeightsHashAlreadyBound(bytes32 modelId);
 
     event StylusGateBound(address indexed stylusGate);
     event MetacognitiveGateBound(address indexed gate);
@@ -85,6 +87,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     event ModelVersionPromoted(
         bytes32 indexed modelId, string modelName, string modelVersion, address indexed modelAddress
     );
+    event ModelWeightsHashBound(bytes32 indexed modelId, bytes32 indexed weightsHash);
 
     bytes32 public constant PROOF_SCHEME_BN254_GROTH16_TEE_V1 = keccak256("PROOF_SCHEME_BN254_GROTH16_TEE_V1");
 
@@ -105,6 +108,7 @@ contract ModelRegistry is IModelVersionPromotionTarget {
     mapping(bytes32 => string) private _activeVersionByNameHash;
     mapping(bytes32 => string) private _pinnedVersionByNameHash;
     mapping(bytes32 => string[]) private _versionHistoryByNameHash;
+    mapping(bytes32 => bytes32) private _modelWeightsHashes;
 
     constructor() {
         deployer = msg.sender;
@@ -302,6 +306,21 @@ contract ModelRegistry is IModelVersionPromotionTarget {
             _versionRecords[modelId].proofSchemeId = proofSchemeId;
         }
         emit ModelProofSchemeBound(modelId, proofSchemeId);
+    }
+
+    /// @notice Vincula imutavelmente o hash canônico de pesos (`weightsHash`) a um `modelId` registrado.
+    /// @dev Utilizado na Fase 0 do BitLLM para comparar o campo `weights` (*claim, not a proof*) contra o registro canônico.
+    function bindModelWeightsHash(bytes32 modelId, bytes32 weightsHash) external onlyGovernance {
+        if (_models[modelId] == address(0)) revert ModelNotRegistered(modelId);
+        if (weightsHash == bytes32(0)) revert InvalidWeightsHash();
+        if (_modelWeightsHashes[modelId] != bytes32(0)) revert ModelWeightsHashAlreadyBound(modelId);
+        _modelWeightsHashes[modelId] = weightsHash;
+        emit ModelWeightsHashBound(modelId, weightsHash);
+    }
+
+    /// @notice Retorna o hash canônico de pesos (`weightsHash`) registrado para `modelId` (ou `bytes32(0)` se ausente).
+    function modelWeightsHash(bytes32 modelId) external view returns (bytes32) {
+        return _modelWeightsHashes[modelId];
     }
 
     /// @notice Retorna o modelId ativo e seu contrato IChatModel correspondente.

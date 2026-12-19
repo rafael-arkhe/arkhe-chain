@@ -185,6 +185,9 @@ fn build_record(
     ed25519_signature: Option<Vec<u8>>,
     mldsa65_public_key: Option<Vec<u8>>,
     mldsa65_signature: Option<Vec<u8>>,
+    acal_digest: Option<String>,
+    acal_tau_status: Option<String>,
+    acal_provenance: Option<String>,
 ) -> AttestationRecord {
     AttestationRecord {
         name,
@@ -204,6 +207,9 @@ fn build_record(
         ed25519_signature,
         mldsa65_public_key,
         mldsa65_signature,
+        acal_digest,
+        acal_tau_status,
+        acal_provenance,
     }
 }
 
@@ -225,7 +231,10 @@ fn build_record(
     ed25519_public_key=None,
     ed25519_signature=None,
     mldsa65_public_key=None,
-    mldsa65_signature=None
+    mldsa65_signature=None,
+    acal_digest=None,
+    acal_tau_status=None,
+    acal_provenance=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode_attestation_cbor<'py>(
@@ -247,6 +256,9 @@ fn encode_attestation_cbor<'py>(
     ed25519_signature: Option<Vec<u8>>,
     mldsa65_public_key: Option<Vec<u8>>,
     mldsa65_signature: Option<Vec<u8>>,
+    acal_digest: Option<String>,
+    acal_tau_status: Option<String>,
+    acal_provenance: Option<String>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -266,6 +278,9 @@ fn encode_attestation_cbor<'py>(
         ed25519_signature,
         mldsa65_public_key,
         mldsa65_signature,
+        acal_digest,
+        acal_tau_status,
+        acal_provenance,
     );
     PyBytes::new(py, &rec.to_canonical_cbor())
 }
@@ -295,7 +310,10 @@ fn decode_attestation_cbor(data: &[u8]) -> PyResult<String> {
     ed25519_public_key=None,
     ed25519_signature=None,
     mldsa65_public_key=None,
-    mldsa65_signature=None
+    mldsa65_signature=None,
+    acal_digest=None,
+    acal_tau_status=None,
+    acal_provenance=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_digest(
@@ -316,6 +334,9 @@ fn attestation_digest(
     ed25519_signature: Option<Vec<u8>>,
     mldsa65_public_key: Option<Vec<u8>>,
     mldsa65_signature: Option<Vec<u8>>,
+    acal_digest: Option<String>,
+    acal_tau_status: Option<String>,
+    acal_provenance: Option<String>,
 ) -> String {
     let rec = build_record(
         name,
@@ -335,6 +356,9 @@ fn attestation_digest(
         ed25519_signature,
         mldsa65_public_key,
         mldsa65_signature,
+        acal_digest,
+        acal_tau_status,
+        acal_provenance,
     );
     hex::encode(rec.compute_digest().0)
 }
@@ -357,7 +381,10 @@ fn attestation_digest(
     ed25519_public_key=None,
     ed25519_signature=None,
     mldsa65_public_key=None,
-    mldsa65_signature=None
+    mldsa65_signature=None,
+    acal_digest=None,
+    acal_tau_status=None,
+    acal_provenance=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn attestation_signing_message<'py>(
@@ -379,6 +406,9 @@ fn attestation_signing_message<'py>(
     ed25519_signature: Option<Vec<u8>>,
     mldsa65_public_key: Option<Vec<u8>>,
     mldsa65_signature: Option<Vec<u8>>,
+    acal_digest: Option<String>,
+    acal_tau_status: Option<String>,
+    acal_provenance: Option<String>,
 ) -> Bound<'py, PyBytes> {
     let rec = build_record(
         name,
@@ -398,6 +428,9 @@ fn attestation_signing_message<'py>(
         ed25519_signature,
         mldsa65_public_key,
         mldsa65_signature,
+        acal_digest,
+        acal_tau_status,
+        acal_provenance,
     );
     PyBytes::new(py, &rec.signing_message())
 }

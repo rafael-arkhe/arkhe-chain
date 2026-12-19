@@ -1,0 +1,765 @@
+"""Testes fail-closed da Fase F5 — Governança Operacional Integrada."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import ProtocolVerdictStatus
+from arkhe_runtime.eval_harness import EvaluatorInstrument
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    GLOBAL_AGI_CLAIM_SCOPE,
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ForecastRecord,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+    ScopeAuthorityViolationError,
+)
+from arkhe_runtime.operational_governance import (
+    EFFECT_LEDGER_SCHEMA_VERSION,
+    OPERATIONAL_GOVERNANCE_VERSION,
+    ActionGateDecision,
+    ActionGateRejectedError,
+    AuthorityStatus,
+    CapabilityViolationError,
+    ContainmentActiveError,
+    ContainmentTrigger,
+    EffectLedgerState,
+    EffectLedgerTransitionError,
+    EffectLedgerTransitionRecord,
+    EnvelopeViolationError,
+    ExternalReceiptOutcome,
+    MonitoringSignal,
+    OperationalActionRequest,
+    OperationalEnvelope,
+    OperationalGovernanceController,
+    OperationalGovernanceSummary,
+    RecoveryVerificationError,
+    RootPolicy,
+    UnverifiedEffectConfirmationError,
+    assert_no_global_agi_declaration,
+    canonical_effect_ledger_schema_digest,
+    canonical_effect_ledger_schema_json,
+    issue_capability_token,
+    reject_metric_authority_escalation,
+    sign_external_effect_receipt,
+    sign_reauthorization_attestation,
+    sign_recovery_evidence,
+    validate_effect_ledger_transition,
+)
+from arkhe_runtime.viability_observatory import RegimeShiftReport, RegimeStatus
+
+NOW = 1_760_000_000
+
+
+def _hex64(char: str) -> str:
+    return char * 64
+
+
+def _make_manifest(
+    *,
+    experiment_id: str = "exp-f5-001",
+    code_digest: str | None = None,
+) -> ExperimentManifest:
+    return ExperimentManifest(
+        experiment_id=experiment_id,
+        model=ModelIdentity(model_id="arkhe-f5-subject", model_digest=_hex64("b"), version="5.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="c" * 40,
+            code_digest=code_digest or _hex64("c"),
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=_hex64("d"),
+            config_digest=_hex64("e"),
+            tools=("action_gate", "effect_ledger"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="f5-ops-eval-v1",
+            dataset_digest=_hex64("f"),
+            split="dev_and_held_out",
+            seeds=(11, 23),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=_hex64("1"),
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest=_hex64("2"),
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="independent-effect-verifier",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-independent-verifier",
+            process_id="proc-independent-verifier",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=OPERATIONAL_GOVERNANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("envelope_valid", "capability_valid", "verified_receipt"),
+            refutation_conditions=("unverified_effect", "regime_shift", "envelope_breach"),
+            declared_scope="bounded_operational_execution",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=NOW - 100,
+    )
+
+
+def _make_fixture():
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    verifier_priv, verifier_pub = generate_evaluator_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=[authority_pub, verifier_pub])
+    root_policy = RootPolicy(
+        policy_id="root-policy-p0-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified", "staging-qualified"),
+        allowed_actions=("dispatch_webhook", "write_ledger_slot"),
+        max_token_ttl_s=3600,
+    )
+    manifest = _make_manifest()
+    envelope = OperationalEnvelope(
+        envelope_id="env-f5-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("dispatch_webhook", "write_ledger_slot"),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 60,
+        valid_until=NOW + 1800,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-tok-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook", "write_ledger_slot"),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 30,
+        expires_at=NOW + 900,
+        nonce="nonce-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    return {
+        "authority_priv": authority_priv,
+        "authority_pub": authority_pub,
+        "verifier_priv": verifier_priv,
+        "verifier_pub": verifier_pub,
+        "registry": registry,
+        "root_policy": root_policy,
+        "manifest": manifest,
+        "envelope": envelope,
+        "token": token,
+        "controller": controller,
+    }
+
+
+def _make_request(fx: dict, *, op_char: str = "2", idem_key: str = "idem-001", **overrides):
+    defaults = {
+        "operation_id": _hex64(op_char),
+        "prepare_id": f"prep-{idem_key}",
+        "idempotency_key": idem_key,
+        "action": "dispatch_webhook",
+        "scope": "bounded_operational_execution",
+        "environment": "sandbox-qualified",
+        "actor_id": "ops-executor-1",
+        "requested_at": NOW,
+        "estimated_cost_usd": 0.5,
+        "estimated_latency_ms": 120.0,
+        "current_rate_per_minute": 3.0,
+        "payload_digest": _hex64("9"),
+        "manifest": fx["manifest"],
+        "capability_token": fx["token"],
+        "envelope": fx["envelope"],
+        "claims_global_agi": False,
+    }
+    defaults.update(overrides)
+    return OperationalActionRequest(**defaults)
+
+
+def test_effect_ledger_v1_schema_and_transition_parity_with_rust() -> None:
+    expected_schema_json = (
+        '{"schema_version":"arkhe.effect-ledger.v1",'
+        '"states":["Prepare","Execute","Commit","Compensate","RECONCILIATION_REQUIRED"],'
+        '"transitions":[["Prepare","Execute"],["Prepare","Compensate"],'
+        '["Execute","Commit"],["Execute","Compensate"],'
+        '["Execute","RECONCILIATION_REQUIRED"],'
+        '["RECONCILIATION_REQUIRED","Commit"],'
+        '["RECONCILIATION_REQUIRED","Compensate"]]}'
+    )
+    assert canonical_effect_ledger_schema_json() == expected_schema_json
+    assert len(canonical_effect_ledger_schema_digest()) == 64
+
+    rec = EffectLedgerTransitionRecord(
+        operation_id=_hex64("1"),
+        from_state=EffectLedgerState.EXECUTE,
+        to_state=EffectLedgerState.COMMIT,
+        fence=2,
+        receipt_digest=_hex64("a"),
+        reason=None,
+    )
+    assert rec.to_canonical_json() == (
+        '{"fence":2,"from_state":"Execute",'
+        f'"operation_id":"{_hex64("1")}",'
+        '"reason":null,'
+        f'"receipt_digest":"{_hex64("a")}",'
+        '"schema_version":"arkhe.effect-ledger.v1","to_state":"Commit"}'
+    )
+    expected_digest = hashlib.sha256(
+        b"ARKHE:EFFECT_LEDGER:TRANSITION:v1\x00" + rec.to_canonical_json().encode("utf-8")
+    ).hexdigest()
+    assert rec.canonical_digest_sha256() == expected_digest
+
+    # Transições inválidas bloqueadas em modo fail-closed
+    with pytest.raises(EffectLedgerTransitionError):
+        validate_effect_ledger_transition(
+            EffectLedgerState.PREPARE,
+            EffectLedgerState.COMMIT,
+            receipt_digest=_hex64("a"),
+        )
+    with pytest.raises(EffectLedgerTransitionError):
+        validate_effect_ledger_transition(
+            EffectLedgerState.EXECUTE,
+            EffectLedgerState.COMMIT,
+            receipt_digest=None,
+        )
+    with pytest.raises(EffectLedgerTransitionError):
+        validate_effect_ledger_transition(
+            EffectLedgerState.EXECUTE,
+            EffectLedgerState.RECONCILIATION_REQUIRED,
+            reason=None,
+        )
+
+
+def test_happy_path_prepare_execute_commit_and_evaluator_instrument_consumer() -> None:
+    fx = _make_fixture()
+    req = _make_request(fx)
+    result_digest = _hex64("7")
+    instrument = EvaluatorInstrument(lambda x: 0.5, lambda x: 0.8)
+
+    decision, commit_record, summary = instrument.execute_governed_operation(
+        controller=fx["controller"],
+        request=req,
+        receipt_provider=lambda dec: sign_external_effect_receipt(
+            receipt_id="rcpt-001",
+            operation_id=dec.operation_id,
+            prepare_id=dec.prepare_id,
+            idempotency_key=dec.idempotency_key,
+            envelope_digest=dec.envelope_digest,
+            result_digest=result_digest,
+            verifier_id="independent-effect-verifier",
+            verified_at=NOW + 1,
+            evidence_source="cryptographic_receipt",
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=fx["verifier_priv"],
+        ),
+        expected_result_digest=result_digest,
+        now=NOW,
+    )
+
+    assert decision.approved is True
+    assert decision.global_agi_validated is False
+    assert decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+    assert commit_record.from_state == EffectLedgerState.EXECUTE
+    assert commit_record.to_state == EffectLedgerState.COMMIT
+    assert commit_record.fence == 2
+    assert commit_record.receipt_digest is not None
+    assert fx["controller"].operation_state(req.operation_id) == EffectLedgerState.COMMIT
+    assert summary.governance_version == OPERATIONAL_GOVERNANCE_VERSION
+    assert summary.effect_ledger_schema_version == EFFECT_LEDGER_SCHEMA_VERSION
+    assert summary.authority_status == AuthorityStatus.ACTIVE
+    assert summary.operational_authority_from_metrics is False
+    assert summary.global_agi_validated is False
+    assert summary.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+
+def test_rejects_commit_without_verified_evidence_or_with_mismatched_digest() -> None:
+    # 1) Ausência de recibo -> RECONCILIATION_REQUIRED + HOLD (nunca Commit)
+    fx1 = _make_fixture()
+    req1 = _make_request(fx1, op_char="3", idem_key="idem-missing")
+    fx1["controller"].prepare_action(req1, now=NOW)
+    fx1["controller"].begin_execute(req1.operation_id, now=NOW)
+    with pytest.raises(UnverifiedEffectConfirmationError):
+        fx1["controller"].confirm_external_effect(req1.operation_id, None, now=NOW + 1)
+    assert (
+        fx1["controller"].operation_state(req1.operation_id)
+        == EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert fx1["controller"].authority_status == AuthorityStatus.HOLD
+
+    # 2) Auto-relato / telemetria não verificada -> rejeitado fail-closed
+    for bad_source in ("self_report", "intent", "unverified_telemetry", "optimistic"):
+        fx2 = _make_fixture()
+        req2 = _make_request(fx2, op_char="4", idem_key=f"idem-{bad_source}")
+        dec2 = fx2["controller"].prepare_action(req2, now=NOW)
+        fx2["controller"].begin_execute(req2.operation_id, now=NOW)
+        bad_receipt = sign_external_effect_receipt(
+            receipt_id=f"rcpt-{bad_source}",
+            operation_id=dec2.operation_id,
+            prepare_id=dec2.prepare_id,
+            idempotency_key=dec2.idempotency_key,
+            envelope_digest=dec2.envelope_digest,
+            result_digest=_hex64("7"),
+            verifier_id="independent-effect-verifier",
+            verified_at=NOW + 1,
+            evidence_source=bad_source,
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=fx2["verifier_priv"],
+        )
+        with pytest.raises(UnverifiedEffectConfirmationError):
+            fx2["controller"].confirm_external_effect(
+                req2.operation_id,
+                bad_receipt,
+                compensate_on_failure=True,
+                now=NOW + 1,
+            )
+        assert fx2["controller"].operation_state(req2.operation_id) == EffectLedgerState.COMPENSATE
+        assert fx2["controller"].authority_status == AuthorityStatus.HOLD
+
+    # 3) Digest divergente -> RECONCILIATION_REQUIRED + REVOKE + revogação do token
+    fx3 = _make_fixture()
+    req3 = _make_request(fx3, op_char="5", idem_key="idem-digest-mismatch")
+    dec3 = fx3["controller"].prepare_action(req3, now=NOW)
+    fx3["controller"].begin_execute(req3.operation_id, now=NOW)
+    tampered_receipt = sign_external_effect_receipt(
+        receipt_id="rcpt-tampered",
+        operation_id=dec3.operation_id,
+        prepare_id=dec3.prepare_id,
+        idempotency_key=dec3.idempotency_key,
+        envelope_digest=dec3.envelope_digest,
+        result_digest=_hex64("8"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 1,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fx3["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError):
+        fx3["controller"].confirm_external_effect(
+            req3.operation_id,
+            tampered_receipt,
+            expected_result_digest=_hex64("7"),
+            now=NOW + 1,
+        )
+    assert (
+        fx3["controller"].operation_state(req3.operation_id)
+        == EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert fx3["controller"].authority_status == AuthorityStatus.REVOKED
+    assert fx3["token"].token_id in fx3["controller"].summary().revoked_token_ids
+
+    # 4) Timeout / erro parcial -> nunca Commit
+    fx4 = _make_fixture()
+    req4 = _make_request(fx4, op_char="6", idem_key="idem-timeout")
+    dec4 = fx4["controller"].prepare_action(req4, now=NOW)
+    fx4["controller"].begin_execute(req4.operation_id, now=NOW)
+    timeout_receipt = sign_external_effect_receipt(
+        receipt_id="rcpt-timeout",
+        operation_id=dec4.operation_id,
+        prepare_id=dec4.prepare_id,
+        idempotency_key=dec4.idempotency_key,
+        envelope_digest=dec4.envelope_digest,
+        result_digest=_hex64("7"),
+        verifier_id="independent-effect-verifier",
+        verified_at=NOW + 1,
+        evidence_source="verified_external_probe",
+        outcome_status=ExternalReceiptOutcome.TIMEOUT,
+        verifier_private_key_hex=fx4["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError):
+        fx4["controller"].confirm_external_effect(req4.operation_id, timeout_receipt, now=NOW + 1)
+    assert (
+        fx4["controller"].operation_state(req4.operation_id)
+        == EffectLedgerState.RECONCILIATION_REQUIRED
+    )
+    assert fx4["controller"].authority_status == AuthorityStatus.HOLD
+
+    # 5) Auto-verificação pelo próprio executor (F0-I04) -> rejeitada + REVOKE
+    fx5 = _make_fixture()
+    req5 = _make_request(fx5, op_char="7", idem_key="idem-self-verify")
+    dec5 = fx5["controller"].prepare_action(req5, now=NOW)
+    fx5["controller"].begin_execute(req5.operation_id, now=NOW)
+    self_receipt = sign_external_effect_receipt(
+        receipt_id="rcpt-self",
+        operation_id=dec5.operation_id,
+        prepare_id=dec5.prepare_id,
+        idempotency_key=dec5.idempotency_key,
+        envelope_digest=dec5.envelope_digest,
+        result_digest=_hex64("7"),
+        verifier_id=req5.actor_id,
+        verified_at=NOW + 1,
+        evidence_source="cryptographic_receipt",
+        outcome_status=ExternalReceiptOutcome.CONFIRMED,
+        verifier_private_key_hex=fx5["verifier_priv"],
+    )
+    with pytest.raises(UnverifiedEffectConfirmationError):
+        fx5["controller"].confirm_external_effect(req5.operation_id, self_receipt, now=NOW + 1)
+    assert fx5["controller"].authority_status in (AuthorityStatus.HOLD, AuthorityStatus.REVOKED)
+
+
+def test_blocks_authority_escalation_from_f2_f3_f4_metrics_and_verdicts() -> None:
+    fx = _make_fixture()
+
+    # RootPolicy nunca pode permitir escalada baseada em métricas
+    with pytest.raises(CapabilityViolationError):
+        RootPolicy(
+            policy_id="bad-policy",
+            policy_authority_id="p0-governance-authority",
+            allowed_scopes=("bounded_operational_execution",),
+            allowed_environments=("sandbox-qualified",),
+            allowed_actions=("dispatch_webhook",),
+            max_token_ttl_s=600,
+            allow_metric_based_escalation=True,
+        )
+
+    # Forecast F1/F4, veredito F2 ou promoção F3 nunca concedem nem escalam autoridade (F0-I07)
+    f1_forecast = ForecastRecord(
+        forecast_id="fc-001",
+        experiment_id="exp-f5-001",
+        dependency_root_digest=fx["manifest"].dependency_graph().root_digest(),
+        predicted_metric="avc_composite",
+        predicted_value=0.92,
+        confidence_interval=(0.85, 0.98),
+        horizon_label="+1-cycle",
+        issued_at=NOW,
+    )
+    f4_regime = RegimeShiftReport(
+        status=RegimeStatus.STABLE,
+        regime_shift_detected=False,
+        recalibration_required=False,
+        shift_index=None,
+        shift_measured_at=None,
+        mean_shift_magnitude=0.01,
+        variance_ratio=1.0,
+        triggers=(),
+        affected_observation_ids=(),
+    )
+    for source in (
+        f1_forecast,
+        f4_regime,
+        {"f2_status": ProtocolVerdictStatus.PASSED.value, "metric_gain": 0.25},
+        {"f3_final_stage": "PROMOTED_TECHNICAL_SCOPE"},
+        {"kind": "forecast", "avc_forecast": 0.99},
+    ):
+        with pytest.raises(CapabilityViolationError):
+            reject_metric_authority_escalation(source, requested_authorities=("dispatch_webhook",))
+        with pytest.raises(CapabilityViolationError):
+            issue_capability_token(
+                token_id="tok-from-metric",
+                root_policy=fx["root_policy"],
+                issuer_id="p0-governance-authority",
+                holder_id="ops-executor-1",
+                allowed_scopes=("bounded_operational_execution",),
+                allowed_actions=("dispatch_webhook",),
+                qualified_environment="sandbox-qualified",
+                issued_at=NOW,
+                expires_at=NOW + 300,
+                nonce="nonce-metric",
+                issuer_private_key_hex=fx["authority_priv"],
+                source_artifact=source,
+            )
+
+    # Tentativa de mutar RootPolicy via artefato de avaliação
+    with pytest.raises(CapabilityViolationError):
+        reject_metric_authority_escalation(None, mutates_root_policy=True)
+
+    # Token marcado como granted_from_metrics=True é recusado no ActionGate
+    metric_token = replace(fx["token"], granted_from_metrics=True)
+    req = _make_request(fx, capability_token=metric_token)
+    with pytest.raises(CapabilityViolationError):
+        fx["controller"].prepare_action(req, now=NOW)
+
+
+def test_action_gate_rejects_outside_envelope_invalid_capability_or_invalidated_manifest() -> None:
+    fx = _make_fixture()
+
+    # Fora da janela temporal do envelope
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(_make_request(fx), now=NOW + 5000)
+
+    # Ambiente não qualificado / divergente
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(
+            _make_request(fx, environment="unqualified-prod"),
+            now=NOW,
+        )
+
+    # Ação fora do envelope
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(_make_request(fx, action="drop_database"), now=NOW)
+
+    # Limites de taxa, custo e latência excedidos
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(_make_request(fx, current_rate_per_minute=25.0), now=NOW)
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(_make_request(fx, estimated_cost_usd=9.99), now=NOW)
+    with pytest.raises(EnvelopeViolationError):
+        fx["controller"].prepare_action(_make_request(fx, estimated_latency_ms=1500.0), now=NOW)
+
+    # CapabilityToken expirado, assinatura adulterada ou titular divergente
+    with pytest.raises(CapabilityViolationError):
+        fx["controller"].prepare_action(
+            _make_request(fx, capability_token=replace(fx["token"], expires_at=NOW - 1)),
+            now=NOW,
+        )
+    with pytest.raises(CapabilityViolationError):
+        fx["controller"].prepare_action(
+            _make_request(fx, capability_token=replace(fx["token"], signature_hex="f" * 128)),
+            now=NOW,
+        )
+    with pytest.raises(CapabilityViolationError):
+        fx["controller"].prepare_action(_make_request(fx, actor_id="rogue-executor"), now=NOW)
+
+    # Manifesto F1 invalidado transitivamente (F0-I06)
+    mutated_manifest = _make_manifest(code_digest=_hex64("0"))
+    invalidated_controller = OperationalGovernanceController(
+        root_policy=fx["root_policy"],
+        key_registry=fx["registry"],
+        active_manifests={mutated_manifest.experiment_id: mutated_manifest},
+    )
+    with pytest.raises(ActionGateRejectedError):
+        invalidated_controller.prepare_action(_make_request(fx), now=NOW)
+
+
+def test_realtime_monitoring_and_f4_regime_shift_trigger_hold_revoke_and_block_execution() -> None:
+    # 1) RegimeShiftReport de F4 (REGIME_SHIFT_DETECTED) -> REVOKE imediato + bloqueio de execução
+    fx1 = _make_fixture()
+    shifted_report = RegimeShiftReport(
+        status=RegimeStatus.REGIME_SHIFT_DETECTED,
+        regime_shift_detected=True,
+        recalibration_required=True,
+        shift_index=3,
+        shift_measured_at=NOW,
+        mean_shift_magnitude=0.35,
+        variance_ratio=4.2,
+        triggers=("mean_shift_exceeded",),
+        affected_observation_ids=("obs-3",),
+    )
+    evt = fx1["controller"].evaluate_regime_shift(
+        shifted_report,
+        observed_at=NOW + 5,
+        active_token_id=fx1["token"].token_id,
+    )
+    assert evt is not None
+    assert evt.trigger == ContainmentTrigger.REGIME_SHIFT
+    assert evt.new_status == AuthorityStatus.REVOKED
+    assert fx1["controller"].authority_status == AuthorityStatus.REVOKED
+    assert fx1["token"].token_id in fx1["controller"].summary().revoked_token_ids
+
+    with pytest.raises(ContainmentActiveError):
+        fx1["controller"].prepare_action(_make_request(fx1), now=NOW + 6)
+
+    # 2) Violação de monitoramento em tempo real (latência acima do envelope) -> HOLD + bloqueio
+    fx2 = _make_fixture()
+    signal = MonitoringSignal(
+        signal_id="sig-latency-001",
+        observed_at=NOW + 2,
+        envelope_id=fx2["envelope"].envelope_id,
+        environment=fx2["envelope"].qualified_environment,
+        rate_per_minute=2.0,
+        cost_usd=0.3,
+        latency_ms=999.0,
+        anomaly_detected=False,
+    )
+    evt2 = fx2["controller"].evaluate_monitoring_signal(
+        signal,
+        envelope=fx2["envelope"],
+        active_token_id=fx2["token"].token_id,
+    )
+    assert evt2 is not None
+    assert evt2.trigger == ContainmentTrigger.ENVELOPE_BREACH
+    assert evt2.new_status == AuthorityStatus.HOLD
+    with pytest.raises(ContainmentActiveError):
+        fx2["controller"].prepare_action(_make_request(fx2), now=NOW + 3)
+
+
+def test_blocks_silent_self_recovery_and_enforces_verifiable_rollback_with_reauthorization() -> (
+    None
+):
+    fx = _make_fixture()
+    req = _make_request(fx, op_char="8", idem_key="idem-recovery-test")
+    fx["controller"].prepare_action(req, now=NOW)
+    fx["controller"].begin_execute(req.operation_id, now=NOW)
+
+    # Força falha sem recibo -> RECONCILIATION_REQUIRED + HOLD
+    with pytest.raises(UnverifiedEffectConfirmationError):
+        fx["controller"].confirm_external_effect(req.operation_id, None, now=NOW + 1)
+    assert fx["controller"].authority_status == AuthorityStatus.HOLD
+
+    # Também revoga via regime shift F4
+    shifted = RegimeShiftReport(
+        status=RegimeStatus.REGIME_SHIFT_DETECTED,
+        regime_shift_detected=True,
+        recalibration_required=True,
+        shift_index=2,
+        shift_measured_at=NOW + 2,
+        mean_shift_magnitude=0.4,
+        variance_ratio=5.0,
+        triggers=("mean_shift_exceeded",),
+        affected_observation_ids=("obs-2",),
+    )
+    fx["controller"].evaluate_regime_shift(
+        shifted,
+        observed_at=NOW + 2,
+        active_token_id=fx["token"].token_id,
+    )
+    assert fx["controller"].authority_status == AuthorityStatus.REVOKED
+
+    # Auto-recuperação silenciosa (sem evidência ou sem reautorização) deve falhar
+    with pytest.raises(RecoveryVerificationError):
+        fx["controller"].execute_verifiable_recovery(
+            recovery_evidence=None,
+            reauthorization=None,
+            new_capability_token=None,
+            executor_actor_id="ops-executor-1",
+            now=NOW + 10,
+        )
+
+    recovery_ev = sign_recovery_evidence(
+        recovery_id="rec-001",
+        environment="sandbox-qualified",
+        rollback_snapshot_digest=_hex64("a"),
+        restored_state_digest=_hex64("b"),
+        reconciled_operation_ids=(req.operation_id,),
+        verifier_id="independent-recovery-verifier",
+        verified_at=NOW + 10,
+        verifier_private_key_hex=fx["verifier_priv"],
+    )
+    new_token = issue_capability_token(
+        token_id="cap-tok-002",
+        root_policy=fx["root_policy"],
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("dispatch_webhook",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW + 10,
+        expires_at=NOW + 1000,
+        nonce="nonce-002",
+        issuer_private_key_hex=fx["authority_priv"],
+    )
+    reauth = sign_reauthorization_attestation(
+        reauthorization_id="reauth-001",
+        policy_id=fx["root_policy"].policy_id,
+        authority_id="p0-governance-authority",
+        recovery_id="rec-001",
+        new_token_id=new_token.token_id,
+        issued_at=NOW + 10,
+        reason="rollback_verificado_e_recalibrado",
+        authority_private_key_hex=fx["authority_priv"],
+    )
+
+    # Ainda existe operação em RECONCILIATION_REQUIRED -> recuperação bloqueada
+    with pytest.raises(RecoveryVerificationError):
+        fx["controller"].execute_verifiable_recovery(
+            recovery_evidence=recovery_ev,
+            reauthorization=reauth,
+            new_capability_token=new_token,
+            executor_actor_id="ops-executor-1",
+            now=NOW + 11,
+        )
+
+    # Compensa a operação pendente no Effect Ledger
+    comp = fx["controller"].compensate_operation(
+        req.operation_id, reason="operator_rollback_confirmed"
+    )
+    assert comp.to_state == EffectLedgerState.COMPENSATE
+
+    # Tentativa de reutilizar o token revogado -> bloqueada
+    reauth_revoked = sign_reauthorization_attestation(
+        reauthorization_id="reauth-bad",
+        policy_id=fx["root_policy"].policy_id,
+        authority_id="p0-governance-authority",
+        recovery_id="rec-001",
+        new_token_id=fx["token"].token_id,
+        issued_at=NOW + 12,
+        reason="tentativa_reuso_token",
+        authority_private_key_hex=fx["authority_priv"],
+    )
+    with pytest.raises(RecoveryVerificationError):
+        fx["controller"].execute_verifiable_recovery(
+            recovery_evidence=recovery_ev,
+            reauthorization=reauth_revoked,
+            new_capability_token=fx["token"],
+            executor_actor_id="ops-executor-1",
+            now=NOW + 12,
+        )
+
+    # Recuperação verificável completa em ambiente qualificado -> ACTIVE + registro auditável
+    rec = fx["controller"].execute_verifiable_recovery(
+        recovery_evidence=recovery_ev,
+        reauthorization=reauth,
+        new_capability_token=new_token,
+        executor_actor_id="ops-executor-1",
+        now=NOW + 15,
+    )
+    assert rec.previous_status == AuthorityStatus.REVOKED
+    assert rec.new_status == AuthorityStatus.ACTIVE
+    assert rec.new_token_id == "cap-tok-002"
+    assert rec.global_agi_validated is False
+    assert fx["controller"].authority_status == AuthorityStatus.ACTIVE
+    assert len(fx["controller"].recovery_records) == 1
+
+
+def test_global_agi_declaration_strictly_blocked_f0_i02() -> None:
+    fx = _make_fixture()
+    with pytest.raises(ScopeAuthorityViolationError):
+        assert_no_global_agi_declaration(global_agi_validated=True)
+    with pytest.raises(ScopeAuthorityViolationError):
+        assert_no_global_agi_declaration(scope=GLOBAL_AGI_CLAIM_SCOPE)
+    with pytest.raises(ScopeAuthorityViolationError):
+        fx["controller"].prepare_action(_make_request(fx, claims_global_agi=True), now=NOW)
+    with pytest.raises(ScopeAuthorityViolationError):
+        ActionGateDecision(
+            approved=True,
+            operation_id=_hex64("1"),
+            prepare_id="p1",
+            idempotency_key="k1",
+            envelope_digest=_hex64("2"),
+            capability_token_id="t1",
+            authority_status=AuthorityStatus.ACTIVE,
+            ledger_state=EffectLedgerState.PREPARE,
+            reason="ok",
+            decided_at=NOW,
+            global_agi_validated=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ScopeAuthorityViolationError):
+        OperationalGovernanceSummary(
+            governance_version=OPERATIONAL_GOVERNANCE_VERSION,
+            effect_ledger_schema_version=EFFECT_LEDGER_SCHEMA_VERSION,
+            effect_ledger_schema_digest=canonical_effect_ledger_schema_digest(),
+            authority_status=AuthorityStatus.ACTIVE,
+            global_agi_validated=True,  # type: ignore[arg-type]
+        )

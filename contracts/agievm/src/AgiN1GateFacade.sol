@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IBitLlmReceiptValidator} from "./IBitLlmReceiptValidator.sol";
 import {ISafetyPlane} from "./ISafetyPlane.sol";
 import {ISeamS7} from "./ISeamS7.sol";
 import {ISignatureVerifier} from "./ISignatureVerifier.sol";
@@ -90,6 +91,15 @@ contract AgiN1GateFacade {
         bytes32 indexed signerKey, bytes32 indexed signatureScheme, bytes pubkey, bool allowed
     );
     event WormGraphN1AnchorConfigured(address indexed anchor);
+    event BitLlmReceiptValidatorConfigured(address indexed validator);
+    event BitLlmInferenceEvidenceVerified(
+        bytes32 indexed receiptHash,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 bitLlmReceiptDigest,
+        bytes32 weightsClaim,
+        uint64 accountedTokens
+    );
     event SeamS7Updated(address indexed previousVerifier, address indexed newVerifier);
     event SeamS7Verified(
         bytes32 indexed receiptHash, bytes32 indexed proposalHash, bytes32 indexed modelId, bytes32 seamDigest
@@ -133,6 +143,7 @@ contract AgiN1GateFacade {
     mapping(bytes32 => bool) private _sealedReceiptExists;
     mapping(bytes32 => SealedReceipt) private _sealedReceipts;
     IWormGraphN1Anchor public wormGraphN1Anchor;
+    IBitLlmReceiptValidator public bitLlmReceiptValidator;
     ISeamS7 public seamS7;
     bytes32 public lastTerminalState;
     bytes32 public lastFailureCause;
@@ -204,6 +215,13 @@ contract AgiN1GateFacade {
         if (address(wormGraphN1Anchor) != address(0)) revert WormGraphN1AnchorAlreadySet();
         wormGraphN1Anchor = anchor;
         emit WormGraphN1AnchorConfigured(address(anchor));
+    }
+
+    /// @notice Configura o validador fail-closed de recibos de inferência BitLLM para a camada G4.
+    function setBitLlmReceiptValidator(IBitLlmReceiptValidator validator) external onlyAdmin {
+        if (address(validator) == address(0)) revert ZeroAddress();
+        bitLlmReceiptValidator = validator;
+        emit BitLlmReceiptValidatorConfigured(address(validator));
     }
 
     /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido antes de aprovar a proposta.
@@ -300,192 +318,293 @@ contract AgiN1GateFacade {
         _anchoring = false;
     }
 
+    /// @notice Executa o pipeline fail-closed G1 -> G2 -> G3 -> G4 com conformidade M6 obrigatória,
+    ///         validando um recibo de inferência BitLLM em G4 e, opcionalmente (`anchorReceipt == true`),
+    ///         ancorando atomicamente o recibo selado no `WormGraphN1Anchor`.
+    function evaluateWithBitLlmReceipt(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        bytes calldata signature,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt,
+        bool anchorReceipt,
+        bytes32 chatSeed
+    ) external returns (FacadeDecision memory decision, uint64 sequence, bytes32 parentHash, bytes32 mmrRoot) {
+        if (anchorReceipt) {
+            if (_anchoring) revert ReentrancyDetected();
+            if (address(wormGraphN1Anchor) == address(0)) revert WormGraphN1AnchorNotSet();
+            _anchoring = true;
+        }
+
+        decision = _evaluateProposalWithBitLlmInternal(proposal, compliance, signature, bitLlmReceipt);
+
+        if (anchorReceipt) {
+            if (decision.approved) {
+                (sequence, parentHash, mmrRoot) = wormGraphN1Anchor.anchorProposalReceipt(decision.receipt, chatSeed);
+            }
+            _anchoring = false;
+        }
+    }
+
+    struct G3Eval {
+        bool passed;
+        bool safetyApproved;
+        bytes32 safetyReason;
+        bytes32 vetoHash;
+        bytes32 decisionCode;
+        string exactVersion;
+        bytes32 pinnedModelId;
+        bytes32 digest;
+        bytes32 signerKey;
+    }
+
     function _evaluateProposalInternal(
         Proposal calldata proposal,
         ComplianceContext calldata compliance,
         bytes calldata signature
     ) private returns (FacadeDecision memory decision) {
-        // ---------------------------------------------------------------------
-        // G1: Signatário autorizado, nonce monotônico, assinatura e resolução exata/pinada no ModelRegistry
-        // ---------------------------------------------------------------------
-        if (address(signatureVerifier).code.length == 0) {
-            return _finalize(
-                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
+        G3Eval memory g3 = _evaluateG1ToG3(proposal, compliance, signature);
+        if (!g3.passed) {
+            return _finalizeG3Failure(proposal, compliance, g3);
+        }
+
+        bytes32 decisionCode = (proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
+                || proposal.evidenceCoverage < minEvidenceCoverage)
+            ? ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE
+            : ReasonCodes.APPROVED;
+
+        return _completeEvaluation(proposal, compliance, g3, decisionCode);
+    }
+
+    function _evaluateProposalWithBitLlmInternal(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        bytes calldata signature,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
+    ) private returns (FacadeDecision memory decision) {
+        G3Eval memory g3 = _evaluateG1ToG3(proposal, compliance, signature);
+        if (!g3.passed) {
+            return _finalizeG3Failure(proposal, compliance, g3);
+        }
+
+        bytes32 decisionCode = ReasonCodes.APPROVED;
+        bytes32 bitLlmReceiptDigest = bytes32(0);
+        bytes32 effectiveModelId = g3.pinnedModelId != bytes32(0) ? g3.pinnedModelId : proposal.modelId;
+
+        if (proposal.evidenceRefs.length + 1 < minEvidenceRefs || proposal.evidenceCoverage < minEvidenceCoverage) {
+            decisionCode = ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE;
+        } else {
+            (bool bitLlmOk, bytes32 bitLlmReason, bytes32 computedDigest) =
+                _validateBitLlmReceiptG4(proposal.proposalHash, effectiveModelId, bitLlmReceipt);
+            if (!bitLlmOk) {
+                decisionCode = bitLlmReason;
+            } else {
+                bitLlmReceiptDigest = computedDigest;
+            }
+        }
+
+        decision = _completeEvaluation(proposal, compliance, g3, decisionCode);
+        if (decision.approved) {
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit BitLlmInferenceEvidenceVerified(
+                decision.receipt.receiptHash,
+                proposal.proposalHash,
+                effectiveModelId,
+                bitLlmReceiptDigest,
+                bitLlmReceipt.weights,
+                bitLlmReceipt.accountedTokens
             );
+        }
+        return decision;
+    }
+
+    function _finalizeG3Failure(Proposal calldata proposal, ComplianceContext calldata compliance, G3Eval memory g3)
+        private
+        returns (FacadeDecision memory)
+    {
+        return _finalize(
+            proposal,
+            compliance,
+            g3.safetyApproved,
+            g3.safetyReason,
+            g3.vetoHash,
+            g3.decisionCode,
+            g3.exactVersion,
+            g3.pinnedModelId
+        );
+    }
+
+    function _completeEvaluation(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        G3Eval memory g3,
+        bytes32 decisionCode
+    ) private returns (FacadeDecision memory decision) {
+        bool safetyApproved = true;
+        bytes32 safetyReason = g3.safetyReason;
+        bytes32 seamS7Digest = bytes32(0);
+
+        if (decisionCode == ReasonCodes.APPROVED) {
+            (bool s7Ok, bytes32 s7Reason, bytes32 computedS7Digest) =
+                _verifySeamS7(proposal.proposalHash, g3.pinnedModelId, g3.digest, g3.signerKey);
+            if (!s7Ok) {
+                decisionCode = s7Reason;
+            } else {
+                seamS7Digest = computedS7Digest;
+            }
+        }
+
+        if (decisionCode == ReasonCodes.APPROVED) {
+            (bool budgetOk, bool budgetSafetyApproved, bytes32 budgetSafetyReason, bytes32 budgetDecisionCode) =
+                _consumeActionBudget(proposal.proposalHash, g3.pinnedModelId, g3.signerKey);
+            if (!budgetOk) {
+                safetyApproved = budgetSafetyApproved;
+                safetyReason = budgetSafetyReason;
+                decisionCode = budgetDecisionCode;
+            }
+        }
+
+        decision = _finalize(
+            proposal,
+            compliance,
+            safetyApproved,
+            safetyReason,
+            bytes32(0),
+            decisionCode,
+            g3.exactVersion,
+            g3.pinnedModelId
+        );
+        if (decision.approved) {
+            receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
+            // forge-lint: disable-next-line(reentrancy-events)
+            emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
+        }
+    }
+
+    function _consumeActionBudget(bytes32 proposalHash, bytes32 pinnedModelId, bytes32 signerKey)
+        private
+        returns (bool allowed, bool safetyApproved, bytes32 safetyReason, bytes32 decisionCode)
+    {
+        try safetyPlane.consumeActionBudget(proposalHash, pinnedModelId, signerKey) returns (
+            bool budgetAllowed, bytes32 budgetReason
+        ) {
+            if (!budgetAllowed) {
+                bytes32 code = budgetReason == bytes32(0) ? ReasonCodes.REJECTED_RATE_LIMIT : budgetReason;
+                return (false, false, code, code);
+            }
+            return (true, true, bytes32(0), ReasonCodes.APPROVED);
+        } catch {
+            return (false, false, bytes32(0), ReasonCodes.REJECTED_INDETERMINATE);
+        }
+    }
+
+    function _evaluateG1ToG3(
+        Proposal calldata proposal,
+        ComplianceContext calldata compliance,
+        bytes calldata signature
+    ) private returns (G3Eval memory g3) {
+        if (address(signatureVerifier).code.length == 0) {
+            g3.decisionCode = ReasonCodes.REJECTED_INDETERMINATE;
+            return g3;
         }
 
         bytes32 signerKey = computeSignerKey(proposal.signatureScheme, proposal.pubkey);
+        g3.signerKey = signerKey;
         if (!authorizedSigners[signerKey]) {
-            return _finalize(
-                proposal,
-                compliance,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER,
-                "",
-                bytes32(0)
-            );
+            g3.decisionCode = ReasonCodes.REJECTED_UNAUTHORIZED_SIGNER;
+            return g3;
         }
         if (proposal.nonce <= lastNonce[signerKey]) {
-            return _finalize(
-                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_REPLAY_NONCE, "", bytes32(0)
-            );
+            g3.decisionCode = ReasonCodes.REJECTED_REPLAY_NONCE;
+            return g3;
         }
 
         bytes32 digest = computeSigningDigest(proposal, compliance);
+        g3.digest = digest;
         try signatureVerifier.verify(digest, signature, proposal.pubkey, proposal.signatureScheme) returns (
             bool validSig, bytes32 verifyReason
         ) {
             if (!validSig) {
-                bytes32 failCode = verifyReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
+                g3.decisionCode = verifyReason == ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
                     ? ReasonCodes.REJECTED_UNSUPPORTED_SIGNATURE_SCHEME
                     : ReasonCodes.REJECTED_INVALID_SIGNATURE;
-                return _finalize(proposal, compliance, false, bytes32(0), bytes32(0), failCode, "", bytes32(0));
+                return g3;
             }
         } catch {
-            return _finalize(
-                proposal, compliance, false, bytes32(0), bytes32(0), ReasonCodes.REJECTED_INDETERMINATE, "", bytes32(0)
-            );
+            g3.decisionCode = ReasonCodes.REJECTED_INDETERMINATE;
+            return g3;
         }
 
         lastNonce[signerKey] = proposal.nonce;
 
         if (bytes(proposal.modelName).length == 0 || !_isValidExactVersion(proposal.modelVersion)) {
-            return _finalize(
-                proposal,
-                compliance,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_INVALID_SIGNATURE,
-                "",
-                bytes32(0)
-            );
+            g3.decisionCode = ReasonCodes.REJECTED_INVALID_SIGNATURE;
+            return g3;
         }
 
         (bool modelOk, bytes32 modelFailCode, string memory exactVersion, bytes32 pinnedModelId) =
             _resolveModelG1(proposal);
         if (!modelOk) {
-            return _finalize(proposal, compliance, false, bytes32(0), bytes32(0), modelFailCode, "", bytes32(0));
+            g3.decisionCode = modelFailCode;
+            return g3;
         }
+        g3.exactVersion = exactVersion;
+        g3.pinnedModelId = pinnedModelId;
+
         // ---------------------------------------------------------------------
         // G2: Avaliação fail-closed no SafetyPlane (veto assinado + conformidade M6 obrigatória)
         // ---------------------------------------------------------------------
         (bool safetyAllowed, bytes32 safetyReason, bytes32 vetoHash, bool safetyIndeterminate) =
             _evaluateSafetyG2(proposal, compliance);
         if (safetyIndeterminate) {
-            return _finalize(
-                proposal,
-                compliance,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_INDETERMINATE,
-                exactVersion,
-                pinnedModelId
-            );
+            g3.decisionCode = ReasonCodes.REJECTED_INDETERMINATE;
+            return g3;
         }
         if (!safetyAllowed) {
             bytes32 decisionCode = safetyReason == bytes32(0) ? ReasonCodes.REJECTED_SAFETY_PLANE : safetyReason;
-            return
-                _finalize(
-                    proposal, compliance, false, decisionCode, vetoHash, decisionCode, exactVersion, pinnedModelId
-                );
+            g3.safetyReason = decisionCode;
+            g3.vetoHash = vetoHash;
+            g3.decisionCode = decisionCode;
+            return g3;
         }
 
-        // ---------------------------------------------------------------------
-        // G3: Política de risco e allowlist de ações de escrita
-        // ---------------------------------------------------------------------
-        if (proposal.riskScore > maxRiskScore) {
-            return _finalize(
-                proposal,
-                compliance,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_POLICY_VIOLATION,
-                exactVersion,
-                pinnedModelId
-            );
-        }
-        if (proposal.isWriteAction && !allowedWriteActions[proposal.actionType]) {
-            return _finalize(
-                proposal,
-                compliance,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_POLICY_VIOLATION,
-                exactVersion,
-                pinnedModelId
-            );
+        g3.safetyApproved = true;
+        g3.safetyReason = safetyReason;
+
+        if (proposal.riskScore > maxRiskScore || (proposal.isWriteAction && !allowedWriteActions[proposal.actionType]))
+        {
+            g3.decisionCode = ReasonCodes.REJECTED_POLICY_VIOLATION;
+            return g3;
         }
 
-        // ---------------------------------------------------------------------
-        // G4: Evidências obrigatórias e cobertura mínima
-        // ---------------------------------------------------------------------
-        if (
-            proposal.evidenceRefs.length == 0 || proposal.evidenceRefs.length < minEvidenceRefs
-                || proposal.evidenceCoverage < minEvidenceCoverage
+        g3.passed = true;
+        return g3;
+    }
+
+    function _validateBitLlmReceiptG4(
+        bytes32 proposalHash,
+        bytes32 modelId,
+        IBitLlmReceiptValidator.BitLlmInferenceReceipt calldata bitLlmReceipt
+    ) private view returns (bool ok, bytes32 reasonCode, bytes32 receiptDigest) {
+        if (address(bitLlmReceiptValidator) == address(0) || address(bitLlmReceiptValidator).code.length == 0) {
+            return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+        }
+
+        try bitLlmReceiptValidator.validateInferenceReceipt(
+            modelRegistry, proposalHash, modelId, bitLlmReceipt
+        ) returns (
+            bool valid, bytes32 validatorReason, bytes32 digest
         ) {
-            return _finalize(
-                proposal,
-                compliance,
-                true,
-                safetyReason,
-                bytes32(0),
-                ReasonCodes.REJECTED_INSUFFICIENT_EVIDENCE,
-                exactVersion,
-                pinnedModelId
-            );
-        }
-
-        // ---------------------------------------------------------------------
-        // S7: Conjunção obrigatória `S3 && S7 -> E_EXEC` (fail-closed -> `G_FAIL`)
-        // ---------------------------------------------------------------------
-        (bool s7Ok, bytes32 s7Reason, bytes32 seamS7Digest) =
-            _verifySeamS7(proposal.proposalHash, pinnedModelId, digest, signerKey);
-        if (!s7Ok) {
-            return
-                _finalize(proposal, compliance, true, safetyReason, bytes32(0), s7Reason, exactVersion, pinnedModelId);
-        }
-
-        // ---------------------------------------------------------------------
-        // Consumo pós-autenticação do orçamento de ações no SafetyPlane (fail-closed)
-        // ---------------------------------------------------------------------
-        try safetyPlane.consumeActionBudget(proposal.proposalHash, pinnedModelId, signerKey) returns (
-            bool budgetAllowed, bytes32 budgetReason
-        ) {
-            if (!budgetAllowed) {
-                bytes32 decisionCode = budgetReason == bytes32(0) ? ReasonCodes.REJECTED_RATE_LIMIT : budgetReason;
-                return _finalize(
-                    proposal, compliance, false, decisionCode, bytes32(0), decisionCode, exactVersion, pinnedModelId
+            if (!valid) {
+                return (
+                    false,
+                    validatorReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_INFERENCE_RECEIPT : validatorReason,
+                    bytes32(0)
                 );
             }
+            return (true, ReasonCodes.APPROVED, digest);
         } catch {
-            return _finalize(
-                proposal,
-                compliance,
-                false,
-                bytes32(0),
-                bytes32(0),
-                ReasonCodes.REJECTED_INDETERMINATE,
-                exactVersion,
-                pinnedModelId
-            );
+            return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
         }
-
-        // ---------------------------------------------------------------------
-        // Aprovado após aprovação integral de G1 -> G2 -> G3 -> G4 && S7
-        // ---------------------------------------------------------------------
-        decision = _finalize(
-            proposal, compliance, true, safetyReason, bytes32(0), ReasonCodes.APPROVED, exactVersion, pinnedModelId
-        );
-        receiptSeamS7Digest[decision.receipt.receiptHash] = seamS7Digest;
-        // forge-lint: disable-next-line(reentrancy-events)
-        emit SeamS7Verified(decision.receipt.receiptHash, proposal.proposalHash, proposal.modelId, seamS7Digest);
-        return decision;
     }
 
     function _verifySeamS7(bytes32 proposalHash, bytes32 pinnedModelId, bytes32 messageHash, bytes32 signerKey)
