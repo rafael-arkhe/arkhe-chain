@@ -1,4 +1,4 @@
-"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2, F3, F4 e F5."""
+"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2, F3, F4, F5 e F6."""
 
 from __future__ import annotations
 
@@ -21,6 +21,14 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.independent_assurance import (
+    AGIValidationGate,
+    AssuranceEvidenceBundle,
+    BlindReplicationAttestation,
+    ExternalCriteriaSpec,
+    ExternalEvaluatorAttestation,
+    ValidationGateDecision,
+)
 from arkhe_runtime.operational_governance import (
     ActionGateDecision,
     EffectLedgerTransitionRecord,
@@ -195,3 +203,44 @@ class EvaluatorInstrument:
             now=now,
         )
         return decision, transition, controller.summary()
+
+    def evaluate_independent_assurance(
+        self,
+        *,
+        gate_id: str,
+        bundle: AssuranceEvidenceBundle | None,
+        external_key_registry: EvaluatorKeyRegistry,
+        internal_key_registry: EvaluatorKeyRegistry | None = None,
+        criteria: ExternalCriteriaSpec | None = None,
+        external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
+        blind_replications: Sequence[BlindReplicationAttestation] = (),
+        current_manifest: ExperimentManifest | None = None,
+        expected_dependency_root_digest: str | None = None,
+        expected_artifact_digest: str | None = None,
+        extra_evidence: Sequence[Any] = (),
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> ValidationGateDecision:
+        """Executa o portão F6 (`AGIValidationGate`) em modo fail-closed sobre F1–F5."""
+        if current_manifest is not None and not isinstance(current_manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "EvaluatorInstrument.evaluate_independent_assurance exige ExperimentManifest F1 válido.",
+                reason="invalid_f1_manifest",
+            )
+        gate = AGIValidationGate(
+            gate_id=gate_id,
+            external_key_registry=external_key_registry,
+            internal_key_registry=internal_key_registry,
+            criteria=criteria,
+        )
+        return gate.evaluate(
+            bundle=bundle,
+            external_attestations=external_attestations,
+            blind_replications=blind_replications,
+            current_manifest=current_manifest,
+            expected_dependency_root_digest=expected_dependency_root_digest,
+            expected_artifact_digest=expected_artifact_digest,
+            extra_evidence=extra_evidence,
+            requested_global_agi_claim=requested_global_agi_claim,
+            now=now,
+        )

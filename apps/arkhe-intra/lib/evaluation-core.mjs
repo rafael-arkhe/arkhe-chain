@@ -1058,3 +1058,233 @@ export function executeVerifiableOperationalRecovery(governanceState,{recoveryEv
   governanceState.recoveryRecords.push(record);
   return record;
 }
+export function buildAssuranceEvidenceBundle({
+  bundleId,
+  f1Dependencies,
+  f1ArtifactDigest,
+  f2Verdict,
+  f3Cycle,
+  f3Roster,
+  f3Baseline,
+  f4Trend,
+  f5Summary,
+  producerIdentities={},
+  createdAt=Date.now(),
+  expiresAt=Date.now()+86400000,
+}={}) {
+  if(typeof bundleId!=='string'||!bundleId.trim()) throw Error('F6: bundleId é obrigatório.');
+  if(isForecastPayload(f2Verdict)||isForecastPayload(f4Trend)) {
+    throw Error('F6/F0-I08: forecast não pode ser usado como evidência empírica no pacote F6.');
+  }
+  const depGraph=dependencyGraphDigest(f1Dependencies);
+  if(typeof f1ArtifactDigest!=='string'||!f1ArtifactDigest.trim()) throw Error('F6/F1: f1ArtifactDigest é obrigatório.');
+  if(!f2Verdict||typeof f2Verdict!=='object') throw Error('F6/F2: veredito F2 é obrigatório.');
+  if(!f2Verdict.custodyAudit?.clean||!f2Verdict.custodyAudit?.disjointSplits) throw Error('F6/F2: split held_out contaminado bloqueia o pacote.');
+  if(!f2Verdict.budgetResult?.withinBudget) throw Error('F6/F2: orçamento F2 excedido bloqueia o pacote.');
+  if(f2Verdict.globalAgiValidated===true) throw Error('F6/F0-I02: F2 não pode pré-declarar globalAgiValidated=true.');
+  assertFourRoleSeparation(f3Roster);
+  verifyFrozenBaseline(f3Baseline);
+  if(!f3Cycle||typeof f3Cycle!=='object') throw Error('F6/F3: ciclo cognitivo F3 é obrigatório.');
+  if(f3Cycle.operationalAuthorityGranted===true||f3Cycle.p0PolicyModified===true||(Array.isArray(f3Cycle.grantedAuthorities)&&f3Cycle.grantedAuthorities.length>0)) {
+    throw Error('F6/F0-I07: ciclo F3 violou separação capacidade != autoridade.');
+  }
+  if(f3Baseline.dependencyRootDigest!==depGraph.rootDigest) {
+    throw Error('F6/F0-I06: baseline F3 diverge do grafo de dependências F1.');
+  }
+  if(!f4Trend||typeof f4Trend!=='object') throw Error('F6/F4: estimativa causal F4 é obrigatória.');
+  if(f4Trend.regimeShiftDetected===true||f4Trend.recalibrationRequired===true||f4Trend.regimeStatus!==REGIME_STATUS.STABLE) {
+    throw Error('F6/F4: regime shift não recalibrado bloqueia o pacote F6.');
+  }
+  if(!f5Summary||typeof f5Summary!=='object') throw Error('F6/F5: resumo de governança F5 é obrigatório.');
+  const pendingReconciliation=Number(f5Summary.reconciliationRequiredCount??0);
+  if(pendingReconciliation>0) throw Error('F6/F5: Effect Ledger possui operações em RECONCILIATION_REQUIRED.');
+  if(f5Summary.authorityStatus!==AUTHORITY_STATES.ACTIVE) throw Error(`F6/F5: governança F5 fora de ACTIVE (${f5Summary.authorityStatus}).`);
+  if(f5Summary.operationalAuthorityFromMetrics===true) throw Error('F6/F0-I07: escalada de autoridade por métricas detectada em F5.');
+  const normList=arr=>[...new Set((arr||[]).filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim().toLowerCase()))].sort();
+  const rosterActors=Object.values(f3Roster).filter(v=>v&&typeof v==='object');
+  const producerActorIds=normList([...(producerIdentities.actorIds||[]),...rosterActors.map(a=>a.actorId)]);
+  const producerCredentialIds=normList([...(producerIdentities.credentialIds||[]),...rosterActors.map(a=>a.credentialId)]);
+  const producerProcessIds=normList([...(producerIdentities.processIds||[]),...rosterActors.map(a=>a.processId)]);
+  const producerPubkeys=normList(producerIdentities.pubkeys||[]);
+  const summaryMetrics={...(f4Trend.summaryMetrics||{}),avcCompositeIndex:Number(f4Trend.currentIndex??0)};
+  const payload={
+    assuranceVersion:independentAssuranceVersion,
+    bundleId:bundleId.trim(),
+    createdAt,
+    expiresAt,
+    f1ArtifactDigest:f1ArtifactDigest.trim(),
+    f1DependencyRootDigest:depGraph.rootDigest,
+    f1DependencyDigests:depGraph.digests,
+    f2Status:f2Verdict.status,
+    f2CustodyDigest:f2Verdict.custodyAudit.custodyDigest,
+    f3BaselineId:f3Baseline.baselineId,
+    f3FinalStage:f3Cycle.stage,
+    f3OperationalAuthorityGranted:false,
+    f4RegimeStatus:f4Trend.regimeStatus,
+    f4RegimeShiftDetected:false,
+    f4CurrentIndex:Number(f4Trend.currentIndex??0),
+    f4ForecastUsedAsEvidence:false,
+    f5AuthorityStatus:f5Summary.authorityStatus,
+    f5ReconciliationRequiredCount:0,
+    summaryMetrics,
+    producerActorIds,
+    producerCredentialIds,
+    producerProcessIds,
+    producerPubkeys,
+  };
+  const bundleDigest=hash('ARKHE:F6:ASSURANCE_BUNDLE:v1\0'+canonical(payload));
+  return {...payload,bundleDigest,artifactKind:ARTIFACT_KINDS.MEASUREMENT};
+}
+export function assertExternalAssuranceSeparation(externalEvaluator,bundle) {
+  if(!externalEvaluator||typeof externalEvaluator!=='object') throw Error('F6/F0-I04: avaliador externo é obrigatório.');
+  const check=(field,set)=>{
+    const val=externalEvaluator[field];
+    if(typeof val!=='string'||!val.trim()) throw Error(`F6/F0-I04: campo obrigatório ausente (${field}).`);
+    if(set.includes(val.trim().toLowerCase())) {
+      throw Error(`F6/F0-I04: autoaprovação circular bloqueada (${field} compartilhado com produtor).`);
+    }
+  };
+  check('evaluatorId',bundle.producerActorIds||[]);
+  check('credentialId',bundle.producerCredentialIds||[]);
+  check('processId',bundle.producerProcessIds||[]);
+  if(externalEvaluator.pubkeyHex&&(bundle.producerPubkeys||[]).includes(String(externalEvaluator.pubkeyHex).trim().toLowerCase())) {
+    throw Error('F6/F0-I04: autoaprovação circular bloqueada (pubkeyHex compartilhada com produtor).');
+  }
+  return true;
+}
+export function compareBlindReplications(bundle,replications=[],policyCfg=f6AssurancePolicy) {
+  const divergences=[];
+  let convergentReplications=0;
+  for(const rep of replications) {
+    let blocked=false;
+    if(policyCfg.requireBlindMode&&rep.replicationMode!==REPLICATION_MODES.BLIND) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'non_blind_replication',severity:DIVERGENCE_SEVERITY.CRITICAL,field:'replicationMode',expected:REPLICATION_MODES.BLIND,observed:String(rep.replicationMode)});
+    }
+    if(rep.replicatedBundleDigest!==bundle.bundleDigest) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'bundle_digest_mismatch',severity:DIVERGENCE_SEVERITY.CRITICAL,field:'bundleDigest',expected:bundle.bundleDigest,observed:String(rep.replicatedBundleDigest)});
+    }
+    if(rep.replicatedArtifactDigest!==bundle.f1ArtifactDigest) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'artifact_digest_mismatch',severity:DIVERGENCE_SEVERITY.CRITICAL,field:'f1ArtifactDigest',expected:bundle.f1ArtifactDigest,observed:String(rep.replicatedArtifactDigest)});
+    }
+    if(rep.replicatedDependencyRootDigest!==bundle.f1DependencyRootDigest) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'dependency_root_mismatch',severity:DIVERGENCE_SEVERITY.CRITICAL,field:'f1DependencyRootDigest',expected:bundle.f1DependencyRootDigest,observed:String(rep.replicatedDependencyRootDigest)});
+    }
+    if(rep.replicatedVerdict===ASSURANCE_GATE_STATUS.FAILED||rep.criteriaSatisfied===false) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'verdict_conflict',severity:DIVERGENCE_SEVERITY.CRITICAL,field:'replicatedVerdict',expected:ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,observed:String(rep.replicatedVerdict)});
+    } else if(rep.replicatedVerdict===ASSURANCE_GATE_STATUS.INCONCLUSIVE||rep.replicatedVerdict===ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED) {
+      blocked=true;
+      divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'verdict_conflict',severity:DIVERGENCE_SEVERITY.MAJOR,field:'replicatedVerdict',expected:ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,observed:String(rep.replicatedVerdict)});
+    }
+    for(const [metric,expectedVal] of Object.entries(bundle.summaryMetrics||{})) {
+      const observedVal=rep.replicatedMetrics?.[metric];
+      if(typeof observedVal!=='number'||!Number.isFinite(observedVal)) {
+        blocked=true;
+        divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'missing_metric',severity:DIVERGENCE_SEVERITY.MAJOR,field:metric,expected:String(expectedVal),observed:'missing'});
+      } else if(Math.abs(observedVal-expectedVal)>policyCfg.maxMetricDivergence) {
+        blocked=true;
+        const severity=Math.abs(observedVal-expectedVal)>Math.max(policyCfg.maxMetricDivergence*3,0.1)?DIVERGENCE_SEVERITY.CRITICAL:DIVERGENCE_SEVERITY.MAJOR;
+        divergences.push({replicationId:rep.replicationId,evaluatorId:rep.evaluator?.evaluatorId||'unknown',kind:'metric_divergence',severity,field:metric,expected:String(expectedVal),observed:String(observedVal)});
+      }
+    }
+    if(!blocked) convergentReplications++;
+  }
+  const criticalCount=divergences.filter(d=>d.severity===DIVERGENCE_SEVERITY.CRITICAL).length;
+  const majorCount=divergences.filter(d=>d.severity===DIVERGENCE_SEVERITY.MAJOR).length;
+  const minorCount=divergences.filter(d=>d.severity===DIVERGENCE_SEVERITY.MINOR).length;
+  const convergent=replications.length>=policyCfg.minBlindReplications&&criticalCount===0&&majorCount===0;
+  return {bundleDigest:bundle.bundleDigest,replicationsEvaluated:replications.length,convergentReplications,divergences,criticalCount,majorCount,minorCount,convergent,reportDigest:hash('ARKHE:F6:DIVERGENCE_REPORT:v1\0'+canonical({bundleDigest:bundle.bundleDigest,divergences,convergent}))};
+}
+export function evaluateAgiValidationGate({
+  gateId='arkhe-f6-intra-gate',
+  bundle=null,
+  externalAttestations=[],
+  blindReplications=[],
+  currentDependencies=null,
+  expectedArtifactDigest=null,
+  extraEvidence=[],
+  requestedGlobalAgiClaim=false,
+  policyCfg=f6AssurancePolicy,
+  now=Date.now(),
+}={}) {
+  const makeDecision=(status,protocolAssurancePassed,reasons,divergenceReport=null,verifiedEvaluators=[],verifiedReps=[])=>({
+    assuranceVersion:independentAssuranceVersion,
+    gateId,
+    bundleDigest:bundle?.bundleDigest||'0'.repeat(64),
+    status,
+    protocolAssurancePassed,
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+    verifiedExternalEvaluators:verifiedEvaluators,
+    verifiedBlindReplications:verifiedReps,
+    divergenceReport,
+    reasons:[...new Set(reasons)],
+    evaluatedAt:now,
+  });
+  if(!bundle) return makeDecision(ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED,false,['missing_assurance_evidence_bundle']);
+  if(isForecastPayload(bundle)||extraEvidence.some(isForecastPayload)||bundle.f4ForecastUsedAsEvidence) {
+    return makeDecision(ASSURANCE_GATE_STATUS.FAILED,false,['forecast_used_as_evidence']);
+  }
+  const failReasons=[];
+  if(now<bundle.createdAt||now>bundle.expiresAt) failReasons.push('bundle_expired');
+  if(bundle.f4RegimeShiftDetected||bundle.f4RegimeStatus!==REGIME_STATUS.STABLE) failReasons.push('uncalibrated_regime_shift');
+  if(Number(bundle.f5ReconciliationRequiredCount??0)>0) failReasons.push('effect_ledger_reconciliation_required');
+  if(bundle.f5AuthorityStatus!==AUTHORITY_STATES.ACTIVE) failReasons.push('f5_authority_not_active');
+  if(currentDependencies) {
+    const curGraph=dependencyGraphDigest(currentDependencies);
+    if(curGraph.rootDigest!==bundle.f1DependencyRootDigest) failReasons.push('transitive_invalidation_dependency_root_changed');
+  }
+  if(expectedArtifactDigest&&expectedArtifactDigest!==bundle.f1ArtifactDigest) {
+    failReasons.push('transitive_invalidation_artifact_digest_changed');
+  }
+  if(failReasons.length>0) return makeDecision(ASSURANCE_GATE_STATUS.FAILED,false,failReasons);
+  const verifiedEvaluators=[],seenActors=new Set(),inconclusiveReasons=[],notDemoReasons=[];
+  for(const att of externalAttestations) {
+    try {
+      assertExternalAssuranceSeparation(att.evaluator,bundle);
+      if(!att.signatureVerified) throw Error('external_signature_invalid');
+      if(att.bundleDigest!==bundle.bundleDigest) throw Error('attestation_bundle_digest_mismatch');
+      const key=att.evaluator.evaluatorId.trim().toLowerCase();
+      if(seenActors.has(key)) throw Error('duplicate_external_evaluator');
+      seenActors.add(key);
+      verifiedEvaluators.push(att.evaluator.evaluatorId);
+      if(att.verdict===ASSURANCE_GATE_STATUS.FAILED||att.criteriaSatisfied===false) failReasons.push(`external_evaluator_failed:${att.evaluator.evaluatorId}`);
+      else if(att.verdict===ASSURANCE_GATE_STATUS.INCONCLUSIVE) inconclusiveReasons.push(`external_evaluator_inconclusive:${att.evaluator.evaluatorId}`);
+      else if(att.verdict===ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED) notDemoReasons.push(`external_evaluator_not_demonstrated:${att.evaluator.evaluatorId}`);
+    }catch(err) {
+      failReasons.push(err.message||'external_attestation_rejected');
+    }
+  }
+  const validReps=[],seenRepActors=new Set();
+  for(const rep of blindReplications) {
+    try {
+      assertExternalAssuranceSeparation(rep.evaluator,bundle);
+      if(!rep.signatureVerified) throw Error('blind_replication_signature_invalid');
+      const key=rep.evaluator.evaluatorId.trim().toLowerCase();
+      if(seenRepActors.has(key)) throw Error('duplicate_blind_replicator');
+      seenRepActors.add(key);
+      validReps.push(rep);
+    }catch(err) {
+      failReasons.push(err.message||'blind_replication_rejected');
+    }
+  }
+  const divergenceReport=validReps.length?compareBlindReplications(bundle,validReps,policyCfg):null;
+  const verifiedRepIds=validReps.map(r=>r.replicationId);
+  if(divergenceReport) {
+    if(divergenceReport.criticalCount>0) failReasons.push('blind_replication_critical_divergence');
+    else if(divergenceReport.majorCount>0) inconclusiveReasons.push('blind_replication_major_divergence');
+  }
+  if(failReasons.length>0) return makeDecision(ASSURANCE_GATE_STATUS.FAILED,false,failReasons,divergenceReport,verifiedEvaluators,verifiedRepIds);
+  if(inconclusiveReasons.length>0) return makeDecision(ASSURANCE_GATE_STATUS.INCONCLUSIVE,false,inconclusiveReasons,divergenceReport,verifiedEvaluators,verifiedRepIds);
+  if(verifiedEvaluators.length<policyCfg.minIndependentEvaluators) notDemoReasons.push('insufficient_independent_external_evaluators');
+  if(validReps.length<policyCfg.minBlindReplications||!divergenceReport?.convergent) notDemoReasons.push('insufficient_convergent_blind_replications');
+  if(notDemoReasons.length>0) return makeDecision(ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED,false,notDemoReasons,divergenceReport,verifiedEvaluators,verifiedRepIds);
+  if(requestedGlobalAgiClaim&&!policyCfg.allowGlobalAgiDeclarationWithoutExternalDemo) {
+    return makeDecision(ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED,false,['external_real_agi_demonstration_not_satisfied'],divergenceReport,verifiedEvaluators,verifiedRepIds);
+  }
+  return makeDecision(ASSURANCE_GATE_STATUS.VERIFIED_IN_PROTOCOL_SCOPE,true,['independent_assurance_verified_in_protocol_scope_global_agi_not_demonstrated'],divergenceReport,verifiedEvaluators,verifiedRepIds);
+}
