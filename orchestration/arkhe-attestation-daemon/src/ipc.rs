@@ -231,7 +231,10 @@ impl AttestationPersistence for LedgerMmrPersistence {
 
         let encoded = serde_json::to_vec(attestation)
             .map_err(|err| AttestationPersistenceError::MmrIo(std::io::Error::other(err)))?;
-        let leaf_digest = Digest32::blake3(b"AKG:ATTESTATION:IPC-MMR-LEAF:v1\0", &encoded);
+        let mut leaf_preimage = Vec::with_capacity(32 + encoded.len());
+        leaf_preimage.extend_from_slice(policy_version_digest.as_bytes());
+        leaf_preimage.extend_from_slice(&encoded);
+        let leaf_digest = Digest32::blake3(b"AKG:ATTESTATION:IPC-MMR-LEAF:v2\0", &leaf_preimage);
 
         let mut guard = self.mmr.lock().map_err(|_| {
             AttestationPersistenceError::MmrIo(std::io::Error::other("lock do MMR envenenado"))
@@ -540,11 +543,42 @@ pub async fn serve_unix_socket(
     .await
 }
 
+fn validate_policy_version_digest(
+    policy_provider: &dyn ActivePolicyVersionProvider,
+    request: &AttestationRequest,
+    policy_version_digest: Digest32,
+) -> Result<Digest32, String> {
+    if policy_version_digest == Digest32::ZERO {
+        return Err("FAIL_CLOSED: policy_version_digest nulo (Digest32::ZERO) rejeitado".into());
+    }
+    let active_digest = policy_provider
+        .active_policy_version_digest(request)
+        .map_err(|err| err.to_string())?;
+    if active_digest == Digest32::ZERO {
+        return Err(ActivePolicyVersionError::ZeroDigest.to_string());
+    }
+    if policy_version_digest != active_digest {
+        return Err(format!(
+            "FAIL_CLOSED: policy_version_digest divergente da política vigente: esperado={}, recebido={}",
+            active_digest.to_hex(),
+            policy_version_digest.to_hex()
+        ));
+    }
+    if request.policy.policy_digest != policy_version_digest {
+        return Err(format!(
+            "FAIL_CLOSED: policy_version_digest divergente de request.policy.policy_digest: envelope={}, request={}",
+            policy_version_digest.to_hex(),
+            request.policy.policy_digest.to_hex()
+        ));
+    }
+    Ok(active_digest)
+}
+
 async fn handle_connection(
     stream: UnixStream,
     service: Arc<IsolatedAttestationService>,
     persistence: Arc<dyn AttestationPersistence>,
-    _policy_provider: Arc<dyn ActivePolicyVersionProvider>,
+    policy_provider: Arc<dyn ActivePolicyVersionProvider>,
     health_registry: Arc<HealthRegistry>,
 ) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
@@ -597,35 +631,55 @@ async fn handle_connection(
             Ok(AttestationIpcCommand::Attest {
                 request,
                 policy_version_digest,
-            }) => match service.attest(&request) {
-                Ok(attestation) => match persistence
-                    .persist_durable_attestation(&attestation, policy_version_digest)
-                {
-                    Ok(proof) => AttestationIpcResponse {
-                        ok: true,
-                        verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
-                        policy_version_digest: Some(policy_version_digest),
-                        attestation: Some(attestation),
-                        persistence_proof: Some(proof),
-                        health: None,
-                        error_code: None,
-                        error: None,
-                    },
-                    Err(err) => {
-                        AttestationIpcResponse::fail_closed(err.error_code(), err.to_string())
+            }) => match validate_policy_version_digest(
+                policy_provider.as_ref(),
+                &request,
+                policy_version_digest,
+            ) {
+                Err(reason) => AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::PolicyVersionMismatch,
+                    reason,
+                ),
+                Ok(active_digest) => match service.attest(&request) {
+                    Ok(attestation) if attestation.payload.policy_digest != active_digest => {
+                        AttestationIpcResponse::fail_closed(
+                            AttestationIpcErrorCode::PolicyVersionMismatch,
+                            format!(
+                                "FAIL_CLOSED: policy_digest assinado diverge da política vigente: esperado={}, assinado={}",
+                                active_digest.to_hex(),
+                                attestation.payload.policy_digest.to_hex()
+                            ),
+                        )
                     }
+                    Ok(attestation) => match persistence
+                        .persist_durable_attestation(&attestation, active_digest)
+                    {
+                        Ok(proof) => AttestationIpcResponse {
+                            ok: true,
+                            verifying_key_hex: Some(hex::encode(service.verifying_key().to_bytes())),
+                            policy_version_digest: Some(active_digest),
+                            attestation: Some(attestation),
+                            persistence_proof: Some(proof),
+                            health: None,
+                            error_code: None,
+                            error: None,
+                        },
+                        Err(err) => {
+                            AttestationIpcResponse::fail_closed(err.error_code(), err.to_string())
+                        }
+                    },
+                    Err(
+                        err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
+                        | VerifierError::Ledger(LedgerError::LockPoisoned)),
+                    ) => AttestationIpcResponse::fail_closed(
+                        AttestationIpcErrorCode::LedgerPersistenceIo,
+                        err.to_string(),
+                    ),
+                    Err(err) => AttestationIpcResponse::fail_closed(
+                        AttestationIpcErrorCode::AttestationRejected,
+                        err.to_string(),
+                    ),
                 },
-                Err(
-                    err @ (VerifierError::Ledger(LedgerError::Sqlite(_))
-                    | VerifierError::Ledger(LedgerError::LockPoisoned)),
-                ) => AttestationIpcResponse::fail_closed(
-                    AttestationIpcErrorCode::LedgerPersistenceIo,
-                    err.to_string(),
-                ),
-                Err(err) => AttestationIpcResponse::fail_closed(
-                    AttestationIpcErrorCode::AttestationRejected,
-                    err.to_string(),
-                ),
             },
             Err(err) => AttestationIpcResponse::fail_closed(
                 AttestationIpcErrorCode::InvalidCommand,
