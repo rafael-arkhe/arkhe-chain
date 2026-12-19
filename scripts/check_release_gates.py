@@ -176,6 +176,244 @@ class TargetSandboxQualificationResult:
     errors: tuple[str, ...]
 
 
+def _append_sandbox_error(
+    error_codes: list[str], errors: list[str], code: str, message: str
+) -> None:
+    if code not in error_codes:
+        error_codes.append(code)
+    errors.append(f"[{code}] {message}")
+
+
+def validate_target_sandbox_qualification(
+    bundle: dict[str, Any],
+) -> TargetSandboxQualificationResult:
+    """Valida em modo fail-closed a qualificação de sandbox do ambiente alvo no envelope de release.
+
+    Rejeita ausência de qualificação, qualquer fallback permissivo em produção,
+    ausência de Landlock LSM (ABI >= 4) ou Firecracker microVM (KVM + jailer) ativos,
+    digest de barreira inválido/zerado ou marcadores sintéticos.
+    """
+    error_codes: list[str] = []
+    errors: list[str] = []
+
+    if not isinstance(bundle, dict):
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_QUALIFICATION_MISSING,
+            "Envelope de release inválido: esperado objeto JSON.",
+        )
+        return TargetSandboxQualificationResult(
+            ok=False, qualification=None, error_codes=tuple(error_codes), errors=tuple(errors)
+        )
+
+    for flag in FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS:
+        if bundle.get(flag) is True or (
+            isinstance(bundle.get(flag), str)
+            and bundle[flag].strip().lower() not in ("", "false", "0", "none", "disabled")
+        ):
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN,
+                f"Flag permissiva proibida no envelope de release: {flag!r}={bundle[flag]!r}.",
+            )
+
+    raw = bundle.get(SANDBOX_QUALIFICATION_ENVELOPE_KEY)
+    if not isinstance(raw, dict):
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_QUALIFICATION_MISSING,
+            f"Campo obrigatório `{SANDBOX_QUALIFICATION_ENVELOPE_KEY}` ausente ou inválido no envelope de release.",
+        )
+        return TargetSandboxQualificationResult(
+            ok=False, qualification=None, error_codes=tuple(error_codes), errors=tuple(errors)
+        )
+
+    for flag in FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS:
+        if raw.get(flag) is True or (
+            isinstance(raw.get(flag), str)
+            and raw[flag].strip().lower() not in ("", "false", "0", "none", "disabled")
+        ):
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN,
+                f"Flag permissiva proibida em `{SANDBOX_QUALIFICATION_ENVELOPE_KEY}`: {flag!r}={raw[flag]!r}.",
+            )
+
+    schema = raw.get("schema")
+    if schema != SANDBOX_QUALIFICATION_SCHEMA:
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_QUALIFICATION_SCHEMA_INVALID,
+            f"Schema de qualificação inválido: esperado {SANDBOX_QUALIFICATION_SCHEMA!r}, obtido {schema!r}.",
+        )
+
+    permissive_fallback_allowed = raw.get("permissive_fallback_allowed")
+    if permissive_fallback_allowed is not False:
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN,
+            "Fallback permissivo é proibido em produção (`permissive_fallback_allowed` deve ser `false`).",
+        )
+
+    fallback_mode = raw.get("fallback_mode", "none")
+    if (
+        not isinstance(fallback_mode, str)
+        or fallback_mode.strip().lower() not in ALLOWED_FALLBACK_MODES
+    ):
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN,
+            f"`fallback_mode` inválido ou permissivo: {fallback_mode!r}.",
+        )
+
+    enforce_fail_closed = raw.get("enforce_fail_closed")
+    if enforce_fail_closed is not True:
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_FAIL_CLOSED_REQUIRED,
+            "O sandbox do ambiente alvo exige `enforce_fail_closed: true`.",
+        )
+
+    target_environment = raw.get("target_environment")
+    if not isinstance(target_environment, str) or target_environment.strip() != "production":
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_TARGET_ENVIRONMENT_INVALID,
+            f"`target_environment` deve ser 'production', obtido {target_environment!r}.",
+        )
+
+    backend = raw.get("backend")
+    if not isinstance(backend, str) or backend not in ALLOWED_SANDBOX_BACKENDS:
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_BACKEND_INVALID,
+            f"Backend de sandbox inválido: {backend!r} (permitidos: {ALLOWED_SANDBOX_BACKENDS}).",
+        )
+
+    landlock_active = raw.get("landlock_active")
+    firecracker_active = raw.get("firecracker_active")
+    landlock_abi_version = raw.get("landlock_abi_version")
+    kvm_verified = raw.get("kvm_verified", False)
+    jailer_active = raw.get("jailer_active", False)
+
+    if backend == "landlock-lsm":
+        if landlock_active is not True:
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_ISOLATION_INACTIVE,
+                "Backend `landlock-lsm` exige `landlock_active: true`.",
+            )
+        if (
+            not isinstance(landlock_abi_version, int)
+            or isinstance(landlock_abi_version, bool)
+            or landlock_abi_version < MIN_LANDLOCK_ABI_VERSION
+        ):
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_LANDLOCK_ABI_UNSUPPORTED,
+                f"Landlock LSM exige `landlock_abi_version >= {MIN_LANDLOCK_ABI_VERSION}`, obtido {landlock_abi_version!r}.",
+            )
+    elif backend == "firecracker-microvm":
+        if firecracker_active is not True:
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_ISOLATION_INACTIVE,
+                "Backend `firecracker-microvm` exige `firecracker_active: true`.",
+            )
+        if kvm_verified is not True or jailer_active is not True:
+            _append_sandbox_error(
+                error_codes,
+                errors,
+                ERR_SANDBOX_FIRECRACKER_KVM_UNVERIFIED,
+                "Firecracker microVM exige `kvm_verified: true` e `jailer_active: true`.",
+            )
+    elif landlock_active is not True and firecracker_active is not True:
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_ISOLATION_INACTIVE,
+            "Nenhum backend de isolamento (Landlock ou Firecracker) está ativo.",
+        )
+
+    barrier_digest = raw.get("barrier_qualification_sha256")
+    if (
+        not isinstance(barrier_digest, str)
+        or not HEX64_RE.match(barrier_digest)
+        or barrier_digest == ZERO_SHA256
+    ):
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_BARRIER_DIGEST_INVALID,
+            "`barrier_qualification_sha256` deve ser SHA-256 hexadecimal minúsculo válido e não zerado.",
+        )
+
+    synthetic = raw.get("synthetic", False)
+    str_values = [str(v) for v in raw.values() if isinstance(v, str)]
+    if synthetic is not False or _has_forbidden_external_token(str_values):
+        _append_sandbox_error(
+            error_codes,
+            errors,
+            ERR_SANDBOX_SYNTHETIC_FORBIDDEN,
+            "Evidência sintética ou com tokens proibidos não pode qualificar sandbox de produção.",
+        )
+
+    if error_codes:
+        return TargetSandboxQualificationResult(
+            ok=False, qualification=None, error_codes=tuple(error_codes), errors=tuple(errors)
+        )
+
+    qualification = TargetSandboxQualification(
+        schema=schema,
+        backend=backend,
+        target_environment=target_environment.strip(),
+        landlock_active=bool(landlock_active),
+        firecracker_active=bool(firecracker_active),
+        permissive_fallback_allowed=False,
+        enforce_fail_closed=True,
+        barrier_qualification_sha256=barrier_digest,
+        landlock_abi_version=landlock_abi_version if backend == "landlock-lsm" else None,
+        kvm_verified=bool(kvm_verified),
+        jailer_active=bool(jailer_active),
+        fallback_mode=fallback_mode.strip().lower(),
+        synthetic=False,
+    )
+    return TargetSandboxQualificationResult(
+        ok=True, qualification=qualification, error_codes=(), errors=()
+    )
+
+
+def inspect_podman_sandbox_bundles(root: Path, raw_bundles: list[dict[str, Any]]) -> list[str]:
+    """Filtra bundles de contenção aprovando somente os que possuem qualificação de sandbox alvo válida."""
+    qualified_paths: list[str] = []
+    for item in raw_bundles:
+        rel_path = item.get("relative_path")
+        raw_path = item.get("path")
+        if not isinstance(rel_path, str) or not rel_path:
+            continue
+        bundle_path = Path(raw_path) if isinstance(raw_path, str) and raw_path else root / rel_path
+        try:
+            payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if validate_target_sandbox_qualification(payload).ok:
+            qualified_paths.append(rel_path)
+    return qualified_paths
+
+
 def _load_canonical_gate0_verifier(root: Path) -> Any:
     verifier_path = root / CANONICAL_GATE0_VERIFIER_REL
     spec = importlib.util.spec_from_file_location(
@@ -676,9 +914,9 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
             PODMAN_CONTAINMENT_WORKFLOW_REL,
         )
     )
-    podman_signed_bundles = [
-        item["relative_path"] for item in valid_by_gate.get("podman_runtime_containment", [])
-    ]
+    podman_signed_bundles = inspect_podman_sandbox_bundles(
+        root, valid_by_gate.get("podman_runtime_containment", [])
+    )
     podman_ext_closed = len(podman_signed_bundles) > 0
 
     acal_code_ready = all(
