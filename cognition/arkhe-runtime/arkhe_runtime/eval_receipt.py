@@ -102,6 +102,11 @@ def canonical_json_bytes(payload: Any) -> bytes:
     ).encode("utf-8")
 
 
+def sha256_canonical(payload: Any) -> str:
+    """Calcula o digest SHA-256 canônico (64 hex) de um payload JSON determinístico."""
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
 def generate_evaluator_keypair() -> tuple[str, str]:
     """Gera par de chaves Ed25519 (private_hex, public_hex) para o avaliador isolado."""
     priv = Ed25519PrivateKey.generate()
@@ -454,7 +459,7 @@ class EvaluationReceipt:
 
     def receipt_hash(self) -> str:
         """Retorna o digest SHA-256 canônico (64 hex) do recibo assinado."""
-        return hashlib.sha256(canonical_json_bytes(self.to_dict())).hexdigest()
+        return sha256_canonical(self.to_dict())
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any]) -> EvaluationReceipt:
