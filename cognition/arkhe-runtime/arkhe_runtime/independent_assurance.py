@@ -85,6 +85,7 @@ BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
+REPLICATOR_INDEPENDENCE_AUDIT_DOMAIN = b"ARKHE:F6:REPLICATOR_INDEPENDENCE_AUDIT:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
 PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
 PRETRAINING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_DECISION:v1\x00"
@@ -164,6 +165,22 @@ class ContaminationSignalKind(str, Enum):
     METADATA_CONTAMINATION_MARKER = "metadata_contamination_marker"
 
 
+class CollusionSignalKind(str, Enum):
+    """Categorias canônicas de sinal de colusão COI/Sybil entre produtor e replicadores."""
+
+    MISSING_ENVIRONMENT_FINGERPRINT = "missing_environment_fingerprint"
+    NOMINAL_NON_COI_WITHOUT_PROOF = "nominal_non_coi_without_proof"
+    SHARED_ENVIRONMENT_FINGERPRINT = "shared_environment_fingerprint"
+    SHARED_HOST_FINGERPRINT = "shared_host_fingerprint"
+    SHARED_TCB_FINGERPRINT = "shared_tcb_fingerprint"
+    SHARED_INFRASTRUCTURE = "shared_infrastructure"
+    SHARED_ORGANIZATION = "shared_organization"
+    SHARED_KEY_DERIVATION = "shared_key_derivation"
+    SHARED_PROCESS_OR_CREDENTIAL = "shared_process_or_credential"
+    PRODUCER_ENVIRONMENT_COLLUSION = "producer_environment_collusion"
+    HOMOGLYPH_IDENTITY_SPOOFING = "homoglyph_identity_spoofing"
+
+
 class IndependentAssuranceError(ExperimentContractError):
     """Erro base fail-closed para violações do contrato F6 de assurance independente."""
 
@@ -227,6 +244,22 @@ class ContaminationDetectedError(IndependentAssuranceError):
 
     def __init__(self, message: str, *, reason: str = "contamination_detected") -> None:
         super().__init__(message, reason=reason)
+
+
+class CoiSybilCollusionError(IndependentAssuranceError):
+    """Rejeição fail-closed quando a auditoria detecta colusão COI/Sybil entre replicadores."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "coi_sybil_collusion_detected",
+        reasons: tuple[str, ...] = (),
+        audit_report: ReplicatorIndependenceAuditReport | None = None,
+    ) -> None:
+        super().__init__(message, reason=reason)
+        self.reasons = reasons or (reason,)
+        self.audit_report = audit_report
 
 
 class PretrainingPromotionError(IndependentAssuranceError):
@@ -569,6 +602,11 @@ class ExternalEvaluatorIdentity:
     process_id: str
     pubkey_hex: str
     role: ExternalEvaluatorRole = ExternalEvaluatorRole.INDEPENDENT_AUDITOR
+    environment_fingerprint: str | None = None
+    host_fingerprint: str | None = None
+    tcb_fingerprint: str | None = None
+    infrastructure_id: str | None = None
+    key_derivation_root: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.evaluator_id, "evaluator_id")
@@ -585,9 +623,24 @@ class ExternalEvaluatorIdentity:
                 "F6: role do avaliador externo deve ser ExternalEvaluatorRole.",
                 reason="invalid_external_role",
             )
+        for field_name in (
+            "environment_fingerprint",
+            "host_fingerprint",
+            "tcb_fingerprint",
+            "infrastructure_id",
+            "key_derivation_root",
+        ):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                cleaned = _require_non_empty_str(raw_val, field_name)
+                if cleaned.lower() == "0" * 64:
+                    raise AssurancePreconditionError(
+                        f"F6: campo '{field_name}' não pode ser placeholder zeroed.",
+                        reason=f"invalid_{field_name}",
+                    )
 
     def to_canonical_dict(self) -> dict[str, str]:
-        return {
+        data: dict[str, str] = {
             "credential_id": self.credential_id.strip(),
             "evaluator_id": self.evaluator_id.strip(),
             "organization": self.organization.strip(),
@@ -595,6 +648,175 @@ class ExternalEvaluatorIdentity:
             "pubkey_hex": self.pubkey_hex.strip().lower(),
             "role": self.role.value,
         }
+        if self.environment_fingerprint is not None:
+            data["environment_fingerprint"] = self.environment_fingerprint.strip().lower()
+        if self.host_fingerprint is not None:
+            data["host_fingerprint"] = self.host_fingerprint.strip().lower()
+        if self.tcb_fingerprint is not None:
+            data["tcb_fingerprint"] = self.tcb_fingerprint.strip().lower()
+        if self.infrastructure_id is not None:
+            data["infrastructure_id"] = self.infrastructure_id.strip().lower()
+        if self.key_derivation_root is not None:
+            data["key_derivation_root"] = self.key_derivation_root.strip().lower()
+        return data
+
+
+@dataclass(frozen=True)
+class EnvironmentFingerprintProof:
+    """Prova imutável de fingerprint de ambiente, host e TCB para independência de replicação."""
+
+    environment_digest: str
+    host_fingerprint: str
+    tcb_fingerprint: str
+    infrastructure_id: str | None = None
+    key_derivation_root: str | None = None
+
+    def __post_init__(self) -> None:
+        env_clean = _require_non_empty_str(self.environment_digest, "environment_digest").lower()
+        if not _is_hex_len(env_clean, 64) or env_clean == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: environment_digest deve ser SHA-256 válido e não-zeroed (64 hex).",
+                reason="invalid_environment_digest",
+            )
+        host_clean = _require_non_empty_str(self.host_fingerprint, "host_fingerprint")
+        tcb_clean = _require_non_empty_str(self.tcb_fingerprint, "tcb_fingerprint")
+        if host_clean.lower() == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: host_fingerprint não pode ser placeholder zeroed.",
+                reason="invalid_host_fingerprint",
+            )
+        if tcb_clean.lower() == "0" * 64:
+            raise AssurancePreconditionError(
+                "F6: tcb_fingerprint não pode ser placeholder zeroed.",
+                reason="invalid_tcb_fingerprint",
+            )
+        if self.infrastructure_id is not None:
+            _require_non_empty_str(self.infrastructure_id, "infrastructure_id")
+        if self.key_derivation_root is not None:
+            _require_non_empty_str(self.key_derivation_root, "key_derivation_root")
+
+    def to_canonical_dict(self) -> dict[str, str]:
+        data: dict[str, str] = {
+            "environment_digest": self.environment_digest.strip().lower(),
+            "host_fingerprint": self.host_fingerprint.strip().lower(),
+            "tcb_fingerprint": self.tcb_fingerprint.strip().lower(),
+        }
+        if self.infrastructure_id is not None:
+            data["infrastructure_id"] = self.infrastructure_id.strip().lower()
+        if self.key_derivation_root is not None:
+            data["key_derivation_root"] = self.key_derivation_root.strip().lower()
+        return data
+
+
+@dataclass(frozen=True)
+class CollusionFinding:
+    """Achado estruturado de colusão COI/Sybil ou ausência de prova de ambiente distinto."""
+
+    kind: CollusionSignalKind
+    actors: tuple[str, ...]
+    field_name: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ReplicatorIndependenceAuditReport:
+    """Relatório determinístico e fail-closed emitido por `ReplicatorIndependenceAudit`."""
+
+    independent: bool
+    audited_evaluators: tuple[str, ...]
+    audited_replications: tuple[str, ...]
+    findings: tuple[CollusionFinding, ...]
+    reasons: tuple[str, ...]
+    report_digest: str
+
+
+class ReplicatorIndependenceAudit:
+    """Contrato fail-closed de auditoria anti-colusão COI/Sybil para replicadores F6.
+
+    Exige prova verificável de fingerprint de ambiente/host/TCB distinto, remove a
+    aceitação de declarações meramente nominais de não-COI e bloqueia colusão entre
+    executor/produtor e replicadores ou entre múltiplos replicadores/avaliadores.
+    """
+
+    def __init__(
+        self,
+        *,
+        producer_environment_fingerprints: Sequence[str] = (),
+        producer_host_fingerprints: Sequence[str] = (),
+        producer_tcb_fingerprints: Sequence[str] = (),
+        producer_infrastructure_ids: Sequence[str] = (),
+        producer_organizations: Sequence[str] = (),
+        producer_key_derivation_roots: Sequence[str] = (),
+        require_explicit_environment_proof: bool = False,
+    ) -> None:
+        self._producer_environment_fingerprints = tuple(
+            v.strip().lower()
+            for v in producer_environment_fingerprints
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_host_fingerprints = tuple(
+            v.strip().lower()
+            for v in producer_host_fingerprints
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_tcb_fingerprints = tuple(
+            v.strip().lower() for v in producer_tcb_fingerprints if isinstance(v, str) and v.strip()
+        )
+        self._producer_infrastructure_ids = tuple(
+            v.strip().lower()
+            for v in producer_infrastructure_ids
+            if isinstance(v, str) and v.strip()
+        )
+        self._producer_organizations = tuple(
+            v.strip() for v in producer_organizations if isinstance(v, str) and v.strip()
+        )
+        self._producer_key_derivation_roots = tuple(
+            v.strip().lower()
+            for v in producer_key_derivation_roots
+            if isinstance(v, str) and v.strip()
+        )
+        self._require_explicit_environment_proof = bool(require_explicit_environment_proof)
+
+    def audit_evaluator(
+        self,
+        evaluator: ExternalEvaluatorIdentity,
+        *,
+        bundle: AssuranceEvidenceBundle,
+        environment_digest: str | None = None,
+        current_manifest: ExperimentManifest | None = None,
+        declared_no_coi: bool | None = None,
+        require_environment_proof: bool = False,
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita independência de ambiente/host/TCB de um avaliador contra o produtor."""
+        raise NotImplementedError("ReplicatorIndependenceAudit.audit_evaluator não implementado.")
+
+    def audit_replications(
+        self,
+        replications: Sequence[BlindReplicationAttestation],
+        *,
+        bundle: AssuranceEvidenceBundle,
+        external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
+        current_manifest: ExperimentManifest | None = None,
+        extra_declarations: Sequence[Mapping[str, Any]] = (),
+    ) -> ReplicatorIndependenceAuditReport:
+        """Audita colusão COI/Sybil entre executor/produtor, replicadores e avaliadores."""
+        raise NotImplementedError(
+            "ReplicatorIndependenceAudit.audit_replications não implementado."
+        )
+
+    def assert_independent(
+        self,
+        replications: Sequence[BlindReplicationAttestation],
+        *,
+        bundle: AssuranceEvidenceBundle,
+        external_attestations: Sequence[ExternalEvaluatorAttestation] = (),
+        current_manifest: ExperimentManifest | None = None,
+        extra_declarations: Sequence[Mapping[str, Any]] = (),
+    ) -> ReplicatorIndependenceAuditReport:
+        """Exige independência verificada; levanta `CoiSybilCollusionError` em modo fail-closed."""
+        raise NotImplementedError(
+            "ReplicatorIndependenceAudit.assert_independent não implementado."
+        )
 
 
 @dataclass(frozen=True)
