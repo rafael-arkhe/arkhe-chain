@@ -10,7 +10,11 @@
 //!   external provider with an idempotency key derived from `WorkIntent::operation_id()`.
 //! - Unconfigured providers fail closed.
 
-use crate::control_plane::{BrokerDispatchEnqueue, FencedDispatchJob};
+use crate::{
+    control_plane::{BrokerDispatchEnqueue, FencedDispatchJob},
+    effect_ledger::{EffectLedgerError, EffectLedgerState, EffectLedgerTransitionRecord},
+    readiness_barrier::DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED,
+};
 use arkhe_core::{
     evidence::EvidenceCommitter,
     work::{WorkIntent, WorkIntentType},
@@ -24,6 +28,7 @@ use arkhe_kernel::{broker::AsyncCapabilityExecutor, classify, Classification};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, sync::Arc, time::Duration};
 
 /// Returns `true` for work intents that trigger governed external effects and
@@ -70,6 +75,150 @@ pub trait ExternalProviderClient: Send + Sync {
         &self,
         request: &ExternalProviderRequest,
     ) -> Result<ExternalProviderReceipt, String>;
+}
+
+/// Separador de domínio criptográfico para o digest `SHA-256` de recibos do provedor no outbox.
+pub const EXEC_DISPATCH_RECEIPT_DIGEST_DOMAIN: &[u8] = b"ARKHE:EXEC_DISPATCH:RECEIPT:v1\0";
+
+/// Deriva a chave de idempotência determinística (64 caracteres hexadecimais minúsculos)
+/// diretamente de [`WorkIntent::operation_id()`].
+pub fn deterministic_idempotency_key(intent: &WorkIntent) -> String {
+    intent.operation_id().to_hex()
+}
+
+/// Calcula o digest `SHA-256` determinístico (64 hex minúsculos) de um
+/// [`ExternalProviderReceipt`] para ancoragem no registro de transição `Commit`
+/// do Effect Ledger.
+pub fn compute_provider_receipt_digest(
+    receipt: &ExternalProviderReceipt,
+) -> Result<String, EffectLedgerError> {
+    let encoded =
+        serde_json::to_vec(receipt).map_err(|e| EffectLedgerError::InvalidJson(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(EXEC_DISPATCH_RECEIPT_DIGEST_DOMAIN);
+    hasher.update(&encoded);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Registro persistido no outbox durável de despacho direto, ancorado ao ciclo de vida
+/// canônico [`EffectLedgerState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchOutboxEntry {
+    /// Chave de idempotência determinística derivada de `WorkIntent::operation_id().to_hex()`.
+    pub idempotency_key: String,
+    /// Estado canônico atual da operação no Effect Ledger.
+    pub state: EffectLedgerState,
+    /// Contador monotônico (`>= 1`) incrementado a cada transição validada.
+    pub fence: u64,
+    /// Requisição externa vinculada à operação para auditoria e detecção de conflito.
+    pub request: ExternalProviderRequest,
+    /// Digest `SHA-256` (64 hex minúsculos) do recibo confirmado quando `state == Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_digest: Option<String>,
+    /// Recibo retornado pelo provedor externo quando `state == Commit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ExternalProviderReceipt>,
+    /// Motivo operacional quando `state == RECONCILIATION_REQUIRED` ou `Compensate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Histórico auditável de transições canônicas validadas pelo contrato do Effect Ledger.
+    #[serde(default)]
+    pub transitions: Vec<EffectLedgerTransitionRecord>,
+}
+
+/// Resultado da tentativa de reserva/início (`Prepare -> Execute`) no [`DurableDispatchOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxReserveOutcome {
+    /// Transição `Prepare -> Execute` persistida com sucesso; o chamador pode disparar o HTTP.
+    ExecuteAcquired(DispatchOutboxEntry),
+    /// A operação já foi confirmada em `Commit`; retorna o registro existente sem reenviar HTTP.
+    AlreadyCommitted(DispatchOutboxEntry),
+}
+
+/// Erros fail-closed do contrato [`DurableDispatchOutbox`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DispatchOutboxError {
+    #[error("FAIL_CLOSED: violação do contrato do Effect Ledger no outbox: {0}")]
+    Ledger(#[from] EffectLedgerError),
+    #[error("FAIL_CLOSED: operação {idempotency_key} bloqueada em {state} ({DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED}); reenvio duplicado proibido sem reconciliação: {reason}")]
+    ReconciliationRequired {
+        idempotency_key: String,
+        state: EffectLedgerState,
+        reason: String,
+    },
+    #[error("FAIL_CLOSED: operação {idempotency_key} já compensada ({reason}); reenvio duplicado proibido")]
+    Compensated {
+        idempotency_key: String,
+        reason: String,
+    },
+    #[error("FAIL_CLOSED: conflito de payload para idempotency_key={idempotency_key} (intent_digest esperado {expected}, recebido {actual})")]
+    ConflictingRequest {
+        idempotency_key: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("FAIL_CLOSED: entrada ausente no outbox durável para idempotency_key={0}")]
+    NotFound(String),
+    #[error("FAIL_CLOSED: erro de persistência no outbox durável: {0}")]
+    Storage(String),
+}
+
+/// Contrato de outbox durável para o despacho HTTP direto em [`ExecAdapterCapabilityExecutor`].
+///
+/// Reutiliza estritamente os estados canônicos [`EffectLedgerState`] e a chave de idempotência
+/// determinística derivada de [`WorkIntent::operation_id()`]:
+/// - `Prepare -> Execute` deve ser persistido antes da chamada HTTP ao provedor externo;
+/// - `Execute -> Commit` registra o recibo confirmado e habilita replay idempotente;
+/// - `Execute -> RECONCILIATION_REQUIRED` marca timeout ou erro ambíguo, bloqueando
+///   qualquer reenvio duplicado até reconciliação explícita (`Commit` ou `Compensate`).
+#[async_trait]
+pub trait DurableDispatchOutbox: Send + Sync {
+    /// Registra `Prepare -> Execute` de forma durável para `idempotency_key` antes da
+    /// chamada HTTP.
+    ///
+    /// - Se a chave não existir: cria em `Prepare` e persiste a transição `Prepare -> Execute`.
+    /// - Se já estiver em `Commit`: retorna [`OutboxReserveOutcome::AlreadyCommitted`].
+    /// - Se já estiver em `Execute` ou `RECONCILIATION_REQUIRED`: falha fechado com
+    ///   [`DispatchOutboxError::ReconciliationRequired`], impedindo reenvio duplicado.
+    async fn begin_execute(
+        &self,
+        idempotency_key: &str,
+        request: &ExternalProviderRequest,
+    ) -> Result<OutboxReserveOutcome, DispatchOutboxError>;
+
+    /// Transita `Execute -> Commit` (ou `RECONCILIATION_REQUIRED -> Commit` na reconciliação),
+    /// persistindo o recibo confirmado e seu digest `SHA-256`.
+    async fn mark_committed(
+        &self,
+        idempotency_key: &str,
+        receipt: &ExternalProviderReceipt,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Transita `Execute -> RECONCILIATION_REQUIRED` em caso de timeout ou erro ambíguo/incerto
+    /// do provedor externo.
+    async fn mark_reconciliation_required(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Transita `Execute -> Compensate` ou `RECONCILIATION_REQUIRED -> Compensate` quando o
+    /// despacho não chegou a ser enviado ou foi explicitamente compensado na reconciliação.
+    async fn mark_compensated(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+    ) -> Result<DispatchOutboxEntry, DispatchOutboxError>;
+
+    /// Consulta o estado atual persistido para `idempotency_key`.
+    async fn get_entry(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<DispatchOutboxEntry>, DispatchOutboxError>;
+
+    /// Retorna o total de entradas pendentes em estados incertos (`Execute` ou
+    /// `RECONCILIATION_REQUIRED`) para integração direta com a barreira `/readyz`.
+    async fn pending_reconciliation_count(&self) -> Result<usize, DispatchOutboxError>;
 }
 
 /// Fail-closed default provider client used when no external provider is configured.
