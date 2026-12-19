@@ -1551,7 +1551,12 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
         tenant_id: tenant.clone(),
         iss: "arkhe-control-plane".into(),
         aud: "arkhe-runtime".into(),
-        scope: "cognition calibration".into(),
+        scope: format!(
+            "{} {} {}",
+            arkhe_runtime::http_auth::SCOPE_CALIBRATION_READ,
+            arkhe_runtime::http_auth::SCOPE_CALIBRATION_WRITE,
+            arkhe_runtime::http_auth::SCOPE_COGNITION_EXECUTE,
+        ),
         iat: now - 5,
         exp: now + 240,
         jti: format!("jti-{}", uuid::Uuid::new_v4()),
@@ -1787,7 +1792,7 @@ async fn mounted_cognition_and_calibration_routes_enforce_hmac_auth_and_propagat
 
     // 4. /v1/cognition/plan determinístico.
     let plan_intent = WorkIntent {
-        requested_by: "local-operator".into(),
+        requested_by: tenant.clone(),
         intent_type: WorkIntentType::DraftDocument,
         target: Digest32([0x33; 32]),
         parameters_digest: Digest32([0x44; 32]),
