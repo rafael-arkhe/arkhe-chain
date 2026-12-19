@@ -61,11 +61,15 @@ export {
   Badge,
   Digest,
   Empty,
+  isTau,
   LoadingCards,
   Notice,
   PageTitle,
   PublicMain,
+  TAU,
+  TauBadge,
 } from '@arkhe/ui';
+export type { Tau } from '@arkhe/ui';
 
 export { ArkheDrawer, resolveDrawerModalState } from './drawer';
 export type { ArkheDrawerMode, ArkheDrawerProps, DrawerModalState } from './drawer';

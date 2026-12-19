@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, ElementRef, computed, inject, signal, viewChildren } from '@angular/core';
+import { ChangeDetectionStrategy, Component, ElementRef, afterNextRender, computed, inject, signal, viewChildren } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { Header } from './components/header';
 import { CaseHero } from './components/case-hero';
@@ -63,6 +63,12 @@ export class App {
     'youtube-tab': 0,
   });
 
+  constructor() {
+    afterNextRender(() => {
+      void this.pipeline.ensureAllPresetsLoaded();
+    });
+  }
+
   deferAttempt(panel: DeferredPanelKey): number {
     return this.deferRetryAttempts()[panel];
   }
@@ -76,7 +82,7 @@ export class App {
 
   selectTab(tab: MelodicTabKey): void {
     this.activeTab.set(tab);
-    if (tab === 'cases' || tab === 'calibration') {
+    if (tab === 'cases' || tab === 'calibration' || tab === 'report' || tab === 'youtube') {
       void this.pipeline.ensureAllPresetsLoaded();
     }
   }

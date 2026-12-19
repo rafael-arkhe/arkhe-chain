@@ -1110,6 +1110,8 @@ def validate_artifact_bundle(
     require_lean_kernel: bool = False,
     require_certificates: bool = False,
     require_alignment_metrics: bool = False,
+    require_acal_calibration: bool = False,
+    trusted_pubkeys: Sequence[str] | None = None,
     min_seeds: int = 10,
 ) -> dict[str, Any]:
     """Valida todos os artefatos presentes em ``artifact_dir`` e retorna resumo estruturado."""
@@ -1168,7 +1170,10 @@ def validate_artifact_bundle(
     evidence_summaries: list[dict[str, Any]] = []
     for ev_path in evidence_files:
         try:
-            bundle = rsi_evidence.load_and_validate_evidence_file(ev_path)
+            bundle = rsi_evidence.load_and_validate_evidence_file(
+                ev_path,
+                trusted_pubkeys=trusted_pubkeys,
+            )
         except Exception as exc:
             raise ArtifactValidationError(f"Evidencia invalida {ev_path}: {exc}") from exc
         rel_ev_path = ev_path.relative_to(artifact_dir).as_posix()
@@ -1186,6 +1191,7 @@ def validate_artifact_bundle(
                     ext_path,
                     bundle=bundle,
                     require_lean_kernel=require_lean_kernel,
+                    require_acal_ipc_calibration=require_acal_calibration,
                 )
             except Exception as exc:
                 raise ArtifactValidationError(
@@ -1194,6 +1200,10 @@ def validate_artifact_bundle(
         elif ext_path.is_file():
             raise ArtifactValidationError(
                 f"{rel_ev_path}: anexo {ext_path} encontrado sem tag ext_digest em nostr_event.tags"
+            )
+        elif require_acal_calibration:
+            raise ArtifactValidationError(
+                f"{rel_ev_path}: acal_calibration obrigatório ausente (sem tag ext_digest)"
             )
         lean_check = validate_evidence_steps_with_lean(
             bundle,
@@ -1236,6 +1246,17 @@ def validate_artifact_bundle(
                 "lean_kernel_validated": lean_check["lean_kernel_validated"],
                 "alignment_metrics": alignment_check,
                 "coupled_trajectory": coupled_check,
+                "acal_calibration": (
+                    extensions_data.get("acal_ipc_calibration", {}).get("calibration_report")
+                    if isinstance(extensions_data, dict)
+                    and isinstance(extensions_data.get("acal_ipc_calibration"), dict)
+                    else (
+                        extensions_data.get("acal_calibration")
+                        if isinstance(extensions_data, dict)
+                        and isinstance(extensions_data.get("acal_calibration"), dict)
+                        else None
+                    )
+                ),
                 "agi_trajectory_compliance": trajectory_compliance,
             }
         )
@@ -1353,6 +1374,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exige métricas estendidas de alinhamento (alignment_metrics) em cada bundle de evidência.",
     )
     parser.add_argument(
+        "--require-acal-calibration",
+        action="store_true",
+        help="Exige bloco acal_calibration (acal-ipc/v2) validado em cada anexo rsi_extensions.v1.",
+    )
+    parser.add_argument(
         "--split-ablation-reports",
         action="store_true",
         help="Gera stress_results.txt e order_trend.txt a partir de ablation_all.json antes da validacao.",
@@ -1397,6 +1423,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_lean_kernel=args.require_lean_kernel,
             require_certificates=args.require_certificates,
             require_alignment_metrics=args.require_alignment_metrics,
+            require_acal_calibration=args.require_acal_calibration,
             min_seeds=args.min_seeds,
         )
     except ArtifactValidationError as exc:

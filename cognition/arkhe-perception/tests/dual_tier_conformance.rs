@@ -520,8 +520,14 @@ finally:
 #[test]
 fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
     use arkhe_perception::{TensorRtYoloV8Config, VisionBackendError};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let test_dir = PathBuf::from("/tmp/arkhe-perception-trt-timeout-test");
+    static SHM_TIMEOUT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_id = SHM_TIMEOUT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let test_dir = std::env::temp_dir().join(format!(
+        "arkhe-perception-trt-timeout-test-{}-{unique_id}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&test_dir).expect("criar dir temporário");
     let fake_engine = test_dir.join("timeout_test.engine");
     std::fs::write(&fake_engine, b"trt-engine-header").expect("gravar engine de teste");
@@ -529,7 +535,7 @@ fn shm_ipc_timeout_falha_fechado_e_limpa_dev_shm() {
     std::fs::write(
         &worker_script,
         r#"#!/usr/bin/env python3
-import argparse, sys, time
+import argparse, pathlib, sys, time
 parser = argparse.ArgumentParser()
 parser.add_argument("--engine", required=True)
 parser.add_argument("--shm-name", required=True)
@@ -538,7 +544,10 @@ parser.add_argument("--slot-stride", type=int, required=True)
 parser.add_argument("--slot-count", type=int, default=2)
 parser.add_argument("--confidence-threshold", type=float, default=0.45)
 parser.add_argument("--max-disparity", type=int, default=64)
-parser.parse_known_args()
+args, _ = parser.parse_known_args()
+(pathlib.Path(__file__).resolve().parent / "shm_name.txt").write_text(
+    args.shm_name, encoding="utf-8"
+)
 sys.stdout.buffer.write(b"ARK0")
 sys.stdout.buffer.flush()
 # Lê a requisição e trava propositalmente por 5 segundos para testar timeout.
@@ -548,7 +557,6 @@ time.sleep(5.0)
     )
     .expect("gravar worker travado");
 
-    let pid_marker = format!("arkhe_vis_timeout_{}_", std::process::id());
     {
         let cfg = TensorRtYoloV8Config {
             engine_path: fake_engine,
@@ -580,18 +588,28 @@ time.sleep(5.0)
         );
     }
 
-    // Após Drop do pipeline, nenhum segmento SHM deste processo deve permanecer em /dev/shm.
-    if let Ok(entries) = std::fs::read_dir("/dev/shm") {
-        let leftovers: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.starts_with(&pid_marker))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "segmentos /dev/shm vazados após Drop/timeout: {leftovers:?}"
-        );
-    }
+    // Após Drop do pipeline, o segmento SHM exato recebido pelo worker deve usar o prefixo
+    // isolado desta instância e ter sido removido de /dev/shm.
+    let shm_name_raw = std::fs::read_to_string(test_dir.join("shm_name.txt"))
+        .expect("ler shm_name.txt gravado pelo worker antes de ARK0");
+    let shm_name = shm_name_raw.trim();
+    assert!(
+        !shm_name.is_empty(),
+        "nome do segmento SHM gravado em shm_name.txt não pode ser vazio"
+    );
+    let expected_prefix = format!("arkhe_vis_timeout_{}_", std::process::id());
+    let shm_leaf = shm_name.trim_start_matches('/');
+    assert!(
+        shm_leaf.starts_with(&expected_prefix),
+        "segmento SHM deve usar o prefixo isolado '{expected_prefix}', obtido: '{shm_name}'"
+    );
+    let shm_path = std::path::Path::new("/dev/shm").join(shm_leaf);
+    assert!(
+        !shm_path.exists(),
+        "segmento /dev/shm vazado após Drop/timeout: {}",
+        shm_path.display()
+    );
+    let _ = std::fs::remove_dir_all(&test_dir);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

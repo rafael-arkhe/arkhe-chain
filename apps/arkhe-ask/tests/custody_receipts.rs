@@ -6,11 +6,13 @@
 use arkhe_ask::{
     custody::{
         run_batch_sealer_worker, run_ots_upgrader_worker, BatchSealer, BatchSealerConfig,
-        CustodyReceiptResponse, CustodyReceiptStore, HttpOtsCalendarClient, InMemoryCustodyStore,
-        OtsCalendarClient, OtsProofUpgrader, OtsSubmission, ReceiptStatus,
+        CustodyBatchRecord, CustodyReceiptResponse, CustodyReceiptStore, HttpOtsCalendarClient,
+        InMemoryCustodyStore, OtsCalendarClient, OtsProofUpgrader, OtsSubmission,
+        PendingCustodyReceipt, PendingOtsBatch, ReceiptStatus, SealedReceiptUpdate,
+        DEFAULT_OTS_CONCURRENCY,
     },
-    events::AskCustodyConfig,
-    pipeline::{AskResponse, StoredChunk},
+    events::{AskCustodyConfig, PgProofJournal, ProofJournal, SealedBatchSqlExecutor},
+    pipeline::{AskResponse, CitationProof, StoredChunk},
     providers::EchoProvider,
     router_with_custody,
 };
@@ -145,6 +147,7 @@ type CommitmentMap = HashMap<String, (Vec<u8>, [u8; 32])>;
 struct MockOtsCalendarState {
     base_url: String,
     block_height: u64,
+    upgrade_delay: Duration,
     anchored: Arc<AtomicBool>,
     submitted_digests: Arc<Mutex<Vec<Vec<u8>>>>,
     /// Map from `pending_commitment_hex` -> `(upgrade_ops, expected_bitcoin_merkle_root)`.
@@ -195,6 +198,9 @@ async fn mock_ots_get_timestamp(
     State(state): State<MockOtsCalendarState>,
     Path(commitment_hex): Path<String>,
 ) -> (StatusCode, Bytes) {
+    if !state.upgrade_delay.is_zero() {
+        tokio::time::sleep(state.upgrade_delay).await;
+    }
     if !state.anchored.load(Ordering::SeqCst) {
         return (StatusCode::NOT_FOUND, Bytes::new());
     }
@@ -212,12 +218,24 @@ async fn spawn_mock_ots_calendar(
     MockOtsCalendarState,
     tokio::sync::oneshot::Sender<()>,
 ) {
+    spawn_mock_ots_calendar_with_delay(block_height, Duration::ZERO).await
+}
+
+async fn spawn_mock_ots_calendar_with_delay(
+    block_height: u64,
+    upgrade_delay: Duration,
+) -> (
+    String,
+    MockOtsCalendarState,
+    tokio::sync::oneshot::Sender<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
     let state = MockOtsCalendarState {
         base_url: base_url.clone(),
         block_height,
+        upgrade_delay,
         anchored: Arc::new(AtomicBool::new(false)),
         submitted_digests: Arc::new(Mutex::new(Vec::new())),
         commitments: Arc::new(Mutex::new(HashMap::new())),
@@ -550,6 +568,7 @@ async fn supervised_batch_sealer_worker_seals_upgrades_and_drains_cleanly() {
         batch_max_size: 16,
         ots_upgrade_interval: Duration::from_millis(25),
         ots_calendars: vec![],
+        ..BatchSealerConfig::default()
     };
     let sealer = Arc::new(BatchSealer::new(
         store.clone(),
@@ -683,6 +702,7 @@ async fn ask_sealer_local_seal_not_blocked_by_ots_timeout() {
         batch_max_size: 16,
         ots_upgrade_interval: Duration::from_millis(20),
         ots_calendars: vec![],
+        ..BatchSealerConfig::default()
     };
     let sealer = Arc::new(BatchSealer::new(
         store.clone(),
@@ -859,4 +879,336 @@ async fn ots_upgrader_continues_past_failing_batch_and_upgrades_healthy_batch() 
     }
 
     let _ = ots_shutdown.send(());
+}
+
+#[derive(Default)]
+struct SqlStatementCounter {
+    total_statements: AtomicUsize,
+    update_statements: AtomicUsize,
+    updated_receipts: AtomicUsize,
+    executed_sql: Mutex<Vec<String>>,
+}
+
+struct CountingSqlExecutor {
+    counter: Arc<SqlStatementCounter>,
+}
+
+#[async_trait::async_trait]
+impl SealedBatchSqlExecutor for CountingSqlExecutor {
+    async fn execute_insert_batch(
+        &mut self,
+        sql: &'static str,
+        _batch: &CustodyBatchRecord,
+        _checkpoint_json: serde_json::Value,
+        _rekor_json: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        self.counter.total_statements.fetch_add(1, Ordering::SeqCst);
+        self.counter
+            .executed_sql
+            .lock()
+            .unwrap()
+            .push(sql.to_string());
+        Ok(())
+    }
+
+    async fn execute_mark_events_sealed_batch(
+        &mut self,
+        sql: &'static str,
+        _batch_id: &str,
+        _status: ReceiptStatus,
+        receipt_ids: &[String],
+        envelopes: &[serde_json::Value],
+        leaf_indices: &[i64],
+        leaf_counts: &[i64],
+        mmr_inclusion_steps: &[serde_json::Value],
+    ) -> Result<u64, String> {
+        assert_eq!(receipt_ids.len(), envelopes.len());
+        assert_eq!(receipt_ids.len(), leaf_indices.len());
+        assert_eq!(receipt_ids.len(), leaf_counts.len());
+        assert_eq!(receipt_ids.len(), mmr_inclusion_steps.len());
+        self.counter.total_statements.fetch_add(1, Ordering::SeqCst);
+        self.counter
+            .update_statements
+            .fetch_add(1, Ordering::SeqCst);
+        self.counter
+            .updated_receipts
+            .fetch_add(receipt_ids.len(), Ordering::SeqCst);
+        self.counter
+            .executed_sql
+            .lock()
+            .unwrap()
+            .push(sql.to_string());
+        Ok(receipt_ids.len() as u64)
+    }
+}
+
+struct CountingSqlCustodyStore {
+    inner: Arc<InMemoryCustodyStore>,
+    counter: Arc<SqlStatementCounter>,
+}
+
+#[async_trait::async_trait]
+impl CustodyReceiptStore for CountingSqlCustodyStore {
+    async fn get_receipt(
+        &self,
+        tenant_id: &str,
+        receipt_id: &str,
+    ) -> Result<Option<CustodyReceiptResponse>, String> {
+        self.inner.get_receipt(tenant_id, receipt_id).await
+    }
+
+    async fn list_pending_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<PendingCustodyReceipt>, String> {
+        self.inner.list_pending_receipts(limit).await
+    }
+
+    async fn commit_sealed_batch(
+        &self,
+        batch: &CustodyBatchRecord,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<(), String> {
+        let mut exec = CountingSqlExecutor {
+            counter: Arc::clone(&self.counter),
+        };
+        PgProofJournal::commit_sealed_batch_with_executor(&mut exec, batch, updates).await?;
+        self.inner.commit_sealed_batch(batch, updates).await
+    }
+
+    async fn mark_events_sealed_batch(
+        &self,
+        batch_id: &str,
+        status: ReceiptStatus,
+        updates: &[SealedReceiptUpdate],
+    ) -> Result<u64, String> {
+        let mut exec = CountingSqlExecutor {
+            counter: Arc::clone(&self.counter),
+        };
+        let rows = PgProofJournal::mark_events_sealed_batch_with_executor(
+            &mut exec, batch_id, status, updates,
+        )
+        .await?;
+        self.inner
+            .mark_events_sealed_batch(batch_id, status, updates)
+            .await?;
+        Ok(rows)
+    }
+
+    async fn list_pending_ots_batches(&self, limit: usize) -> Result<Vec<PendingOtsBatch>, String> {
+        self.inner.list_pending_ots_batches(limit).await
+    }
+
+    async fn mark_batch_anchored(
+        &self,
+        batch_id: &str,
+        ots_proof_hex: &str,
+        block_height: u64,
+        merkle_root_hex: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .mark_batch_anchored(batch_id, ots_proof_hex, block_height, merkle_root_hex)
+            .await
+    }
+}
+
+fn synthetic_citation_proof(tenant_id: &str, index: usize) -> CitationProof {
+    let record_digest = Digest32::blake3(
+        b"AKG:TEST:RECORD:v1\0",
+        format!("{tenant_id}:{index}").as_bytes(),
+    );
+    CitationProof {
+        tenant_id: tenant_id.to_string(),
+        evidence_ids: vec![format!("chunk-{index}")],
+        record_digest,
+    }
+}
+
+#[tokio::test]
+async fn ask_sealer_concurrent_ots_and_single_sql_update() {
+    let now_secs = current_unix_secs();
+    let (custody_cfg, _tsa) = build_custody_config(now_secs);
+
+    // (a) 1 endpoint OTS lento (1s) + 4 endpoints OTS rápidos:
+    //     os 4 lotes rápidos devem ser promovidos sem aguardar o lote lento (<300ms total).
+    let ots_store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
+    let (slow_url, slow_state, slow_shutdown) =
+        spawn_mock_ots_calendar_with_delay(891_000, Duration::from_secs(1)).await;
+
+    let mut fast_servers = Vec::new();
+    for i in 0..4u64 {
+        fast_servers.push(spawn_mock_ots_calendar(891_001 + i).await);
+    }
+
+    // Sela 1 lote no calendário lento (será o primeiro retornado em list_pending_ots_batches).
+    let slow_receipt_id = ots_store
+        .record(&synthetic_citation_proof("tenant-ots", 0))
+        .await
+        .unwrap();
+    let slow_ots_client: Arc<dyn OtsCalendarClient> =
+        Arc::new(HttpOtsCalendarClient::new(vec![slow_url.clone()]).unwrap());
+    let slow_sealer = BatchSealer::new(
+        ots_store.clone(),
+        custody_cfg.clone(),
+        Some(slow_ots_client),
+        16,
+    );
+    slow_sealer
+        .seal_pending_batch(now_secs)
+        .await
+        .unwrap()
+        .expect("lote lento selado");
+
+    // Sela 4 lotes nos calendários rápidos.
+    let mut fast_receipt_ids = Vec::new();
+    for (idx, (fast_url, _, _)) in fast_servers.iter().enumerate() {
+        let rid = ots_store
+            .record(&synthetic_citation_proof("tenant-ots", idx + 1))
+            .await
+            .unwrap();
+        fast_receipt_ids.push(rid);
+        let fast_ots_client: Arc<dyn OtsCalendarClient> =
+            Arc::new(HttpOtsCalendarClient::new(vec![fast_url.clone()]).unwrap());
+        let fast_sealer = BatchSealer::new(
+            ots_store.clone(),
+            custody_cfg.clone(),
+            Some(fast_ots_client),
+            16,
+        );
+        fast_sealer
+            .seal_pending_batch(now_secs + (idx as u64) + 1)
+            .await
+            .unwrap()
+            .expect("lote rápido selado");
+    }
+
+    // Marca todos os 5 calendários como ancorados no Bitcoin.
+    slow_state.anchored.store(true, Ordering::SeqCst);
+    for (_, fast_state, _) in &fast_servers {
+        fast_state.anchored.store(true, Ordering::SeqCst);
+    }
+
+    // Executa upgrade concorrente com timeout por requisição de 200ms (< 1s do lento).
+    let shared_ots_client: Arc<dyn OtsCalendarClient> =
+        Arc::new(HttpOtsCalendarClient::new(vec![slow_url]).unwrap());
+    let upgrader = BatchSealer::new(
+        ots_store.clone(),
+        custody_cfg.clone(),
+        Some(shared_ots_client),
+        16,
+    )
+    .with_ots_concurrency(DEFAULT_OTS_CONCURRENCY)
+    .with_ots_upgrade_timeout(Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let upgraded = upgrader
+        .upgrade_pending_ots_once()
+        .await
+        .expect("upgrade concorrente não deve abortar com timeout de um calendário");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        upgraded, 4,
+        "todos os 4 lotes rápidos devem ser atualizados mesmo quando o lote lento sofre timeout"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "upgrade concorrente levou {:?}, acima do limite de 300ms (calendário lento bloqueou o ciclo)",
+        elapsed
+    );
+
+    // Verifica que os 4 recibos rápidos estão Anchored e verificam offline,
+    // enquanto o recibo do calendário lento permanece Sealed.
+    for rid in &fast_receipt_ids {
+        let receipt = ots_store
+            .get_receipt("tenant-ots", rid)
+            .await
+            .unwrap()
+            .expect("recibo rápido presente");
+        assert_eq!(receipt.status, ReceiptStatus::Anchored);
+        receipt
+            .bundle
+            .as_ref()
+            .expect("bundle ancorado")
+            .verify_offline(&receipt.envelope, &custody_cfg.trust)
+            .expect("bundle rápido deve verificar offline");
+    }
+    let slow_receipt = ots_store
+        .get_receipt("tenant-ots", &slow_receipt_id)
+        .await
+        .unwrap()
+        .expect("recibo lento presente");
+    assert_eq!(slow_receipt.status, ReceiptStatus::Sealed);
+
+    let _ = slow_shutdown.send(());
+    for (_, _, tx) in fast_servers {
+        let _ = tx.send(());
+    }
+
+    // (b) Selar 50 eventos deve emitir <= 2 statements SQL (1 INSERT + 1 UPDATE em lote),
+    //     em vez de 50 UPDATEs individuais.
+    let inner_store = Arc::new(InMemoryCustodyStore::new(Some(custody_cfg.policy_digest)));
+    let sql_counter = Arc::new(SqlStatementCounter::default());
+    let counting_store: Arc<dyn CustodyReceiptStore> = Arc::new(CountingSqlCustodyStore {
+        inner: Arc::clone(&inner_store),
+        counter: Arc::clone(&sql_counter),
+    });
+
+    let mut receipt_ids = Vec::with_capacity(50);
+    for i in 0..50 {
+        let rid = inner_store
+            .record(&synthetic_citation_proof("tenant-batch-50", i))
+            .await
+            .unwrap();
+        receipt_ids.push(rid);
+    }
+
+    let batch_sealer = BatchSealer::new(counting_store, custody_cfg.clone(), None, 64);
+    let summary = batch_sealer
+        .seal_pending_batch(now_secs)
+        .await
+        .expect("selagem em lote de 50 eventos deve ter sucesso")
+        .expect("resumo do lote selado");
+    assert_eq!(summary.receipt_count, 50);
+    assert_eq!(summary.status, ReceiptStatus::Sealed);
+
+    let total_sql = sql_counter.total_statements.load(Ordering::SeqCst);
+    assert!(
+        total_sql <= 2,
+        "selar 50 eventos emitiu {total_sql} statements SQL (esperado <= 2)"
+    );
+    assert_eq!(
+        sql_counter.update_statements.load(Ordering::SeqCst),
+        1,
+        "deve emitir exatamente 1 UPDATE em conjunto para todos os 50 recibos"
+    );
+    assert_eq!(
+        sql_counter.updated_receipts.load(Ordering::SeqCst),
+        50,
+        "o único UPDATE em conjunto deve abranger todos os 50 recibos"
+    );
+    {
+        let executed = sql_counter.executed_sql.lock().unwrap();
+        assert!(
+            executed
+                .iter()
+                .any(|sql| sql.contains("UPDATE ask_custody_receipts") && sql.contains("UNNEST")),
+            "esperada instrução set-based UPDATE ask_custody_receipts ... FROM UNNEST"
+        );
+    }
+
+    for rid in &receipt_ids {
+        let receipt = inner_store
+            .get_receipt("tenant-batch-50", rid)
+            .await
+            .unwrap()
+            .expect("recibo selado presente");
+        assert_eq!(receipt.status, ReceiptStatus::Sealed);
+        receipt
+            .bundle
+            .as_ref()
+            .expect("bundle selado")
+            .verify_offline(&receipt.envelope, &custody_cfg.trust)
+            .expect("todos os 50 recibos devem verificar offline");
+    }
 }
