@@ -792,9 +792,6 @@ pub struct AcalSnapshot {
     pub monitoring_authority: Option<String>,
 }
 
-/// Alias de compatibilidade para o snapshot observacional do monitor ACAL.
-pub type AcalMonitorSnapshot = AcalSnapshot;
-
 impl AcalSnapshot {
     /// Resolve o rótulo epistêmico `τ` a partir de `tau_label` ou `last_tau_label`.
     #[must_use]
@@ -1379,29 +1376,6 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/federated/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(req), &req.requested_by)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp).await
-    }
-
-    /// Consulta o snapshot observacional ACAL corrente via `GET /v1/acal/snapshot`.
-    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        self.get_acal_snapshot_for_actor(&self.default_actor).await
-    }
-
-    /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
-    pub async fn get_acal_snapshot_for_actor(
-        &self,
-        actor: &str,
-    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        let url = format!("{}/v1/acal/snapshot", self.base_url);
-        let resp = self
-            .apply_auth(self.http.get(&url), actor)
             .await?
             .send()
             .await
