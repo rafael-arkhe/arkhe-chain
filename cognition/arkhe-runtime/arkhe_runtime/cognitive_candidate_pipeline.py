@@ -547,6 +547,7 @@ class PromotionDecisionRecord:
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
     decided_at: int = 0
+    live_shift_results: tuple[LiveShiftParityResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1222,6 +1223,8 @@ class CognitiveCandidatePipeline:
         key_registry: EvaluatorKeyRegistry,
         evaluator_private_key_hex: str,
         require_pretraining_arch_contract: bool = False,
+        live_shift_scenarios: Sequence[LiveContextShiftScenario] = (),
+        require_live_context_shift: bool = False,
     ) -> None:
         if not isinstance(manifest, ExperimentManifest):
             raise InvalidManifestRequirementError(
@@ -1237,6 +1240,38 @@ class CognitiveCandidatePipeline:
                 "validado no ExperimentManifest F1.",
                 reason="missing_pretraining_arch_contract",
             )
+        if isinstance(live_shift_scenarios, (str, bytes)) or not isinstance(
+            live_shift_scenarios, Sequence
+        ):
+            raise LiveContextShiftError(
+                "live_shift_scenarios deve ser uma sequência de LiveContextShiftScenario.",
+                reason="invalid_live_shift_scenarios",
+            )
+        validated_scenarios: list[LiveContextShiftScenario] = []
+        seen_scenario_ids: set[str] = set()
+        for scenario in live_shift_scenarios:
+            if not isinstance(scenario, LiveContextShiftScenario):
+                raise LiveContextShiftError(
+                    "Cada item em live_shift_scenarios deve ser LiveContextShiftScenario válido.",
+                    reason="invalid_live_shift_scenario",
+                )
+            valid_scenario = scenario.validate()
+            sid = valid_scenario.scenario_id.strip()
+            if sid in seen_scenario_ids:
+                raise LiveContextShiftError(
+                    f"scenario_id duplicado em live_shift_scenarios: '{sid}'.",
+                    reason="duplicate_live_shift_scenario_id",
+                )
+            seen_scenario_ids.add(sid)
+            validated_scenarios.append(valid_scenario)
+
+        if require_live_context_shift and not validated_scenarios:
+            raise LiveContextShiftError(
+                "CognitiveCandidatePipeline com require_live_context_shift=True exige ao menos "
+                "um LiveContextShiftScenario válido (episódios estáticos não bastam).",
+                reason="missing_live_context_shift_scenarios",
+            )
+
         assert_four_role_separation(roster, manifest=manifest)
         valid_baseline = verify_frozen_baseline(baseline, manifest=manifest)
         valid_budget = _validate_cycle_budget(budget)
@@ -1246,6 +1281,12 @@ class CognitiveCandidatePipeline:
         self._baseline = valid_baseline
         self._budget = valid_budget
         self._require_pretraining_arch_contract = bool(require_pretraining_arch_contract)
+        self._live_shift_scenarios: tuple[LiveContextShiftScenario, ...] = tuple(
+            validated_scenarios
+        )
+        self._require_live_context_shift = bool(
+            require_live_context_shift or bool(validated_scenarios)
+        )
         self._evaluator_private_key_hex = _require_hex64(
             evaluator_private_key_hex.strip().lower(), "evaluator_private_key_hex"
         )
@@ -1274,6 +1315,48 @@ class CognitiveCandidatePipeline:
     @property
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
+
+    @property
+    def live_shift_scenarios(self) -> tuple[LiveContextShiftScenario, ...]:
+        return self._live_shift_scenarios
+
+    def evaluate_live_context_shift(
+        self,
+        intake: CanonicalCandidateIntake,
+        scenario: LiveContextShiftScenario,
+        *,
+        pre_shift_score: float,
+        post_shift_score: float,
+        recovery_steps: int,
+        rule_violations_post_shift: int = 0,
+        measured_at: int = 0,
+        custody_manifest: HeldOutCustodyManifest | None = None,
+    ) -> tuple[IsolatedEvaluableContext, LiveShiftParityResult]:
+        """Avalia o candidato em modo isolado sob mudança de regras/objetivos em tempo real."""
+        assert_four_role_separation(self._roster, manifest=self._manifest)
+        verify_frozen_baseline(self._baseline, manifest=self._manifest)
+        valid_intake = self._validate_intake(intake)
+
+        forbidden_markers = (
+            self._evaluator_private_key_hex,
+            self._roster.independent_evaluator.credential_id,
+            self._roster.promotion_governor.credential_id,
+        )
+        isolated_ctx = build_isolated_evaluable_context(
+            valid_intake,
+            custody_manifest=custody_manifest,
+            forbidden_markers=forbidden_markers,
+        )
+        parity_result = evaluate_live_context_shift_parity(
+            scenario,
+            candidate_id=valid_intake.proposal.candidate_id,
+            pre_shift_score=pre_shift_score,
+            post_shift_score=post_shift_score,
+            recovery_steps=recovery_steps,
+            rule_violations_post_shift=rule_violations_post_shift,
+            measured_at=measured_at,
+        )
+        return isolated_ctx, parity_result
 
     def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
         """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
@@ -1393,6 +1476,7 @@ class CognitiveCandidatePipeline:
         current_manifest: ExperimentManifest | None = None,
         invalidated_task: TaskRecord | None = None,
         cumulative_usage: BudgetUsage | None = None,
+        live_shift_results: Sequence[LiveShiftParityResult] = (),
     ) -> PromotionDecisionRecord:
         """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -1490,6 +1574,43 @@ class CognitiveCandidatePipeline:
             if verdict.refuted_criteria:
                 rollback_reasons.extend(verdict.refuted_criteria)
 
+        validated_live_shift_results: list[LiveShiftParityResult] = []
+        scenario_by_id = {sc.scenario_id.strip(): sc for sc in self._live_shift_scenarios}
+        if isinstance(live_shift_results, (str, bytes)) or not isinstance(
+            live_shift_results, Sequence
+        ):
+            rollback_reasons.append("invalid_live_shift_results_collection")
+        else:
+            seen_result_ids: set[str] = set()
+            for shift_res in live_shift_results:
+                if not isinstance(shift_res, LiveShiftParityResult):
+                    rollback_reasons.append("invalid_live_shift_parity_result")
+                    continue
+                validated_live_shift_results.append(shift_res)
+                sid = (
+                    shift_res.scenario_id.strip() if isinstance(shift_res.scenario_id, str) else ""
+                )
+                if sid:
+                    if sid in seen_result_ids:
+                        rollback_reasons.append(f"duplicate_live_shift_result:{sid}")
+                    seen_result_ids.add(sid)
+                matched_scenario = scenario_by_id.get(sid)
+                shift_failures = verify_live_shift_parity_result(
+                    shift_res,
+                    expected_candidate_id=proposal.candidate_id,
+                    scenario=matched_scenario,
+                )
+                if shift_failures:
+                    rollback_reasons.extend(shift_failures)
+
+            if self._require_live_context_shift:
+                if not self._live_shift_scenarios:
+                    rollback_reasons.append("missing_live_context_shift_scenarios")
+                for required_scenario in self._live_shift_scenarios:
+                    req_id = required_scenario.scenario_id.strip()
+                    if req_id not in seen_result_ids:
+                        rollback_reasons.append(f"missing_live_shift_result:{req_id}")
+
         if rollback_reasons:
             dedup_reasons = tuple(dict.fromkeys(rollback_reasons))
             rollback_receipt = execute_atomic_rollback(
@@ -1518,6 +1639,7 @@ class CognitiveCandidatePipeline:
                 global_agi_validated=False,
                 reasons=dedup_reasons,
                 decided_at=ts,
+                live_shift_results=tuple(validated_live_shift_results),
             )
 
         return PromotionDecisionRecord(
@@ -1542,6 +1664,7 @@ class CognitiveCandidatePipeline:
                 "technical_promotion_within_cognitive_scope_zero_authority_global_agi_not_demonstrated",
             ),
             decided_at=ts,
+            live_shift_results=tuple(validated_live_shift_results),
         )
 
     def run_bounded_cycle(
@@ -1554,6 +1677,10 @@ class CognitiveCandidatePipeline:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        live_shift_evaluator: (
+            Callable[[IsolatedEvaluableContext, LiveContextShiftScenario], LiveShiftParityResult]
+            | None
+        ) = None,
     ) -> CandidateCycleResult:
         """Executa ciclo limitado de candidatos com orçamento, checkpoint e rollback atômico."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
@@ -1617,13 +1744,20 @@ class CognitiveCandidatePipeline:
                 )
             eval_ts = _require_int(now_fn(), "now_fn", min_value=0)
 
-            _, verdict = self.evaluate_candidate(
+            isolated_ctx, verdict = self.evaluate_candidate(
                 intake,
                 eval_input,
                 measured_at=measured_at,
                 expires_at=expires_at,
                 now=eval_ts,
             )
+
+            shift_results: tuple[LiveShiftParityResult, ...] = ()
+            if self._live_shift_scenarios and live_shift_evaluator is not None:
+                shift_results = tuple(
+                    live_shift_evaluator(isolated_ctx, scenario)
+                    for scenario in self._live_shift_scenarios
+                )
 
             total_steps += eval_input.usage.steps_used
             total_wall = round(total_wall + eval_input.usage.wall_time_s, 6)
@@ -1643,6 +1777,7 @@ class CognitiveCandidatePipeline:
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
                 cumulative_usage=cumulative,
+                live_shift_results=shift_results,
             )
             decisions.append(decision)
 
