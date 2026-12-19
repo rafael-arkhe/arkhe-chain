@@ -39,12 +39,14 @@ import {
 type UsagePoint = BillingUsagePoint;
 
 type BillingUsageResponse = {
-  tenantId: string;
+  mode?: string;
+  available?: boolean;
+  tenantId: string | null;
   cycle: string;
   periodStart: number;
   periodEnd: number;
-  plan: string;
-  planName: string;
+  plan: string | null;
+  planName: string | null;
   status: string;
   currency: string;
   includedUnits: number;
@@ -77,12 +79,16 @@ type InvoiceRow = {
 };
 
 type BillingInvoicesResponse = {
-  tenantId: string;
+  mode?: string;
+  available?: boolean;
+  tenantId: string | null;
   invoices: InvoiceRow[];
 };
 
 type BillingAlertsResponse = {
-  tenantId: string;
+  mode?: string;
+  available?: boolean;
+  tenantId: string | null;
   cycle: string;
   channel: string;
   destination: string;
@@ -438,6 +444,10 @@ export default function FaturamentoPage() {
     enabled: isOwner,
   });
 
+  const isOfflineBypass = billingStateQuery.data?.mode === 'offline-bypass';
+  const tenantQueriesEnabled =
+    isOwner && billingStateQuery.isSuccess && billingStateQuery.data?.mode !== 'offline-bypass';
+
   const plansQuery = useQuery({
     queryKey: ['billing', 'plans'],
     queryFn: () => api<BillingPlansResponse>('billing/plans'),
@@ -452,19 +462,19 @@ export default function FaturamentoPage() {
       api<BillingUsageResponse>(
         `billing/usage?cycle=${encodeURIComponent(selectedCycle)}&granularity=${apiGranularity}`,
       ),
-    enabled: isOwner,
+    enabled: tenantQueriesEnabled,
   });
 
   const invoicesQuery = useQuery({
     queryKey: ['billing', 'invoices'],
     queryFn: () => api<BillingInvoicesResponse>('billing/invoices'),
-    enabled: isOwner,
+    enabled: tenantQueriesEnabled,
   });
 
   const alertsQuery = useQuery({
     queryKey: ['billing', 'alerts'],
     queryFn: () => api<BillingAlertsResponse>('billing/alerts'),
-    enabled: isOwner,
+    enabled: tenantQueriesEnabled,
   });
 
   useEffect(() => {
@@ -484,6 +494,12 @@ export default function FaturamentoPage() {
 
   useEffect(() => {
     if (!alertsQuery.isSuccess || !alertsQuery.data) return;
+    if (alertsQuery.data.available === false) {
+      setAlertRows([]);
+      setAlertsHydrated(false);
+      setConfirmClearAlerts(false);
+      return;
+    }
     setAlertRows(toAlertRowDrafts(alertsQuery.data.thresholds, () => nextAlertClientId()));
     setAlertChannel(alertsQuery.data.channel === 'webhook' ? 'webhook' : 'email');
     setAlertDestination(alertsQuery.data.destination || '');
@@ -492,6 +508,7 @@ export default function FaturamentoPage() {
   }, [alertsQuery.isSuccess, alertsQuery.data]);
 
   async function handleReconcileNow() {
+    if (isOfflineBypass) return;
     setReconcileError('');
     setReconciling(true);
     try {
@@ -715,8 +732,15 @@ export default function FaturamentoPage() {
     isError: alertsQuery.isError,
     isEmpty: false,
   });
+  const alertsUnavailable = alertsQuery.isSuccess && alertsQuery.data?.available === false;
   const alertsDisabled =
-    !alertsHydrated || !alertsQuery.isSuccess || alertsQuery.isPending || alertsQuery.isError || savingAlerts;
+    isOfflineBypass ||
+    alertsUnavailable ||
+    !alertsHydrated ||
+    !alertsQuery.isSuccess ||
+    alertsQuery.isPending ||
+    alertsQuery.isError ||
+    savingAlerts;
   const alertValidation = validateAlertRowDrafts(alertRows);
 
   const catalogSection = (
@@ -843,6 +867,7 @@ export default function FaturamentoPage() {
             aria-label="Selecionar ciclo de faturamento"
             className="billing-cycle-select"
             value={selectedCycle}
+            disabled={isOfflineBypass}
             onChange={e => {
               setReconcileError('');
               setSelectedCycle(e.target.value);
@@ -854,7 +879,7 @@ export default function FaturamentoPage() {
               </option>
             ))}
           </select>
-          {!hasBillingAccount ? (
+          {!hasBillingAccount && !isOfflineBypass ? (
             <button
               type="button"
               className="billing-choose-plan-btn"
@@ -867,11 +892,13 @@ export default function FaturamentoPage() {
             type="button"
             className="billing-portal-btn"
             onClick={handleOpenPortal}
-            disabled={portalLoading || !hasBillingAccount}
+            disabled={portalLoading || !hasBillingAccount || isOfflineBypass}
             title={
-              !hasBillingAccount
-                ? 'Assinatura ativa necessária para abrir o portal Stripe'
-                : undefined
+              isOfflineBypass
+                ? 'Indisponível em modo offline-bypass'
+                : !hasBillingAccount
+                  ? 'Assinatura ativa necessária para abrir o portal Stripe'
+                  : undefined
             }
           >
             <span>{portalLoading ? 'Abrindo…' : 'Abrir portal Stripe'}</span>
@@ -880,6 +907,13 @@ export default function FaturamentoPage() {
         </div>
       </header>
 
+      {isOfflineBypass ? (
+        <Notice>
+          Modo offline-bypass ativo (<code>ARKHE_BILLING_ENFORCE=false</code>). A ancoragem local
+          permanece liberada sem gateway cloud; métricas de cota, faturas e alertas de tenant ficam
+          desativados neste ambiente.
+        </Notice>
+      ) : null}
       {checkoutNotice ? <Notice>{checkoutNotice}</Notice> : null}
       {portalError ? <Notice error>{portalError}</Notice> : null}
       {billingStateQuery.isError ? (
@@ -889,7 +923,7 @@ export default function FaturamentoPage() {
             : 'Não foi possível consultar o status da assinatura.'}
         </Notice>
       ) : null}
-      {usageQuery.isError ? (
+      {!isOfflineBypass && usageQuery.isError ? (
         <Notice error>
           {usageQuery.error instanceof Error
             ? usageQuery.error.message
@@ -902,6 +936,13 @@ export default function FaturamentoPage() {
           {prioritizeCatalog ? catalogSection : null}
 
           <section className="panel billing-panel" aria-label="Cota e projeção do ciclo">
+            {isOfflineBypass ? (
+              <Notice>
+                Cota e projeção de consumo desativadas em modo offline-bypass. Configure{' '}
+                <code>ARKHE_BILLING_GATEWAY_URL</code> e <code>ARKHE_BILLING_BEARER_TOKEN</code>{' '}
+                para conectar ao gateway cloud.
+              </Notice>
+            ) : (
             <QueryPanelState
               isPending={quotaState === 'loading'}
               isError={quotaState === 'error'}
@@ -970,6 +1011,7 @@ export default function FaturamentoPage() {
                 </>
               ) : null}
             </QueryPanelState>
+            )}
           </section>
 
           <section className="panel billing-panel" aria-label="Consumo acumulado versus Stripe">
@@ -1007,6 +1049,11 @@ export default function FaturamentoPage() {
                 </button>
               </div>
             </div>
+            {isOfflineBypass ? (
+              <Notice>
+                Série histórica de consumo indisponível em modo offline-bypass.
+              </Notice>
+            ) : (
             <QueryPanelState
               isPending={chartState === 'loading'}
               isError={chartState === 'error'}
@@ -1023,6 +1070,7 @@ export default function FaturamentoPage() {
                 granularity={granularity}
               />
             </QueryPanelState>
+            )}
           </section>
 
           <section className="panel billing-panel" aria-label="Faturas e comprovantes">
@@ -1030,7 +1078,7 @@ export default function FaturamentoPage() {
               <div>
                 <h2>Faturas e comprovantes</h2>
               </div>
-              {invoicesQuery.isSuccess ? (
+              {!isOfflineBypass && invoicesQuery.isSuccess ? (
                 <span className="billing-cycle-range">
                   {invoices.length === 1
                     ? 'Último ciclo'
@@ -1038,6 +1086,12 @@ export default function FaturamentoPage() {
                 </span>
               ) : null}
             </div>
+            {isOfflineBypass ? (
+              <Notice>
+                Histórico de faturas desativado em modo offline-bypass. Nenhuma cobrança externa é
+                realizada neste ambiente.
+              </Notice>
+            ) : (
             <QueryPanelState
               isPending={invoicesState === 'loading'}
               isError={invoicesState === 'error'}
@@ -1105,6 +1159,7 @@ export default function FaturamentoPage() {
                 </table>
               </div>
             </QueryPanelState>
+            )}
           </section>
 
           {!prioritizeCatalog ? catalogSection : null}
@@ -1117,7 +1172,15 @@ export default function FaturamentoPage() {
               <RefreshCw size={16} aria-hidden="true" />
             </div>
 
-            {usage?.stale ? (
+            {isOfflineBypass ? (
+              <div className="billing-sync-banner billing-sync-banner--local" role="status">
+                <CheckCircle2 size={18} aria-hidden="true" />
+                <div>
+                  Modo offline-bypass ativo
+                  <small>Reconciliação com Stripe desativada neste ambiente local.</small>
+                </div>
+              </div>
+            ) : usage?.stale ? (
               <div className="billing-sync-banner billing-sync-banner--stale" role="status">
                 <AlertTriangle size={18} aria-hidden="true" />
                 <div>
@@ -1160,7 +1223,7 @@ export default function FaturamentoPage() {
               type="button"
               className="billing-sync-btn"
               onClick={handleReconcileNow}
-              disabled={reconciling}
+              disabled={reconciling || isOfflineBypass}
             >
               <RefreshCw size={15} aria-hidden="true" />
               <span>{reconciling ? 'Reconciliando…' : 'Reconciliar agora'}</span>
@@ -1175,6 +1238,15 @@ export default function FaturamentoPage() {
               </div>
             </div>
 
+            {isOfflineBypass ? (
+              <Notice>
+                Alertas de cota desativados em modo offline-bypass.
+              </Notice>
+            ) : alertsUnavailable ? (
+              <Notice>
+                Alertas locais de cota indisponíveis sem tenant local configurado.
+              </Notice>
+            ) : (
             <QueryPanelState
               isPending={alertsState === 'loading'}
               isError={alertsState === 'error'}
@@ -1354,6 +1426,7 @@ export default function FaturamentoPage() {
                 </button>
               </form>
             </QueryPanelState>
+            )}
           </section>
         </aside>
       </div>

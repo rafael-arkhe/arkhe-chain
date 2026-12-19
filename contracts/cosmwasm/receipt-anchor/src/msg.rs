@@ -1,7 +1,10 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::{Addr, Binary};
 
-use crate::state::{AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, RateLimitConfig};
+use crate::state::{
+    AnchoredReceipt, AxelarGmpConfig, AxelarTrustDeclaration, FunctionalEvidenceRef,
+    RateLimitConfig,
+};
 
 /// Entrada de configuração da ponte Axelar GMP na instanciação ou governança.
 #[cw_serde]
@@ -29,6 +32,8 @@ pub struct AxelarReceiptPayload {
     pub model_id: Option<String>,
     #[serde(default)]
     pub chat_seed: Option<String>,
+    #[serde(default)]
+    pub functional_evidence: Option<FunctionalEvidenceRef>,
 }
 
 /// Mensagem de instanciação do contrato `ReceiptAnchor`.
@@ -67,6 +72,8 @@ pub enum ExecuteMsg {
         model_id: Option<String>,
         #[serde(default)]
         chat_seed: Option<String>,
+        #[serde(default)]
+        functional_evidence: Option<FunctionalEvidenceRef>,
     },
 
     /// Processa um payload Axelar GMP entregue pelo receptor IBC autorizado na Juno,

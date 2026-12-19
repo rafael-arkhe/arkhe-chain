@@ -162,6 +162,56 @@ describe('App (Arkhe Preflight Studio)', () => {
     expect(runSpy).not.toHaveBeenCalled();
   });
 
+  it('onJsonEditorChange_rejects_malformed_ledger_shapes_without_crashing_views', async () => {
+    const fixture = TestBed.createComponent(App);
+    const app = fixture.componentInstance;
+    fixture.detectChanges();
+    await vi.waitFor(() => {
+      expect(app.isVerifying()).toBe(false);
+    });
+    fixture.detectChanges();
+
+    vi.useFakeTimers();
+    const verifier = TestBed.inject(ArkheVerifierService);
+    const runSpy = vi.spyOn(verifier, 'runPreflightVerification');
+
+    const lastValidLedger = app.currentLedger();
+    const withoutTargetB = JSON.parse(app.rawJsonString()) as Record<string, unknown>;
+    delete withoutTargetB['target_b'];
+
+    const malformedPayloads = [
+      'null',
+      '{}',
+      '[]',
+      JSON.stringify(withoutTargetB),
+      '{"target_a":"not-an-object","target_b":{"title":"B"}}',
+      '{"target_a":{"title":"A"},"target_a":{"title":"A2"},"target_b":{"title":"B"}}',
+    ];
+
+    for (const payload of malformedPayloads) {
+      app.onJsonEditorChange(payload);
+
+      expect(app.rawJsonString()).toBe(payload);
+      expect(app.currentLedger()).toBe(lastValidLedger);
+      expect(app.jsonError()).toBeTruthy();
+
+      expect(() => app.generateCliOutput()).not.toThrow();
+      expect(app.generateCliOutput()).toContain(`trust_policy (artefato): ${lastValidLedger.trust_policy}`);
+
+      for (const tab of ['cockpit', 'audio', 'editor'] as const) {
+        app.setTab(tab);
+        expect(() => fixture.detectChanges()).not.toThrow();
+      }
+
+      app.recalculateContentHash();
+      expect(app.currentLedger()).toBe(lastValidLedger);
+      expect(app.jsonError()).toBeTruthy();
+    }
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(runSpy).not.toHaveBeenCalled();
+  });
+
   it('clears pending JSON debounce timers on selectScenario, recalculateContentHash, and component destroy', async () => {
     const fixture = TestBed.createComponent(App);
     const app = fixture.componentInstance;
