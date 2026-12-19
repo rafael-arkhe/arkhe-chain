@@ -26,6 +26,7 @@ import json
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,97 @@ PODMAN_VERIFIER_SCRIPT_REL = "scripts/containment_verifier.py"
 ACAL_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/acal-epistemic-qualification.v1.schema.json"
 ACAL_AGENT_LIB_REL = "cognition/arkhe-agent/src/lib.rs"
 ACAL_EVAL_WORKER_REL = "cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs"
+
+SANDBOX_QUALIFICATION_SCHEMA = "arkhe-target-sandbox-qualification/v1"
+SANDBOX_QUALIFICATION_ENVELOPE_KEY = "target_sandbox_qualification"
+ALLOWED_SANDBOX_BACKENDS: tuple[str, ...] = ("landlock-lsm", "firecracker-microvm")
+ALLOWED_FALLBACK_MODES: frozenset[str] = frozenset({"none", "disabled", "fail_closed"})
+FORBIDDEN_PERMISSIVE_FALLBACK_FLAGS: tuple[str, ...] = (
+    "permissive_fallback",
+    "allow_permissive_fallback",
+    "dev_fallback",
+    "allow_dev_fallback",
+    "fallback_to_unconfined",
+    "sandbox_disabled",
+)
+MIN_LANDLOCK_ABI_VERSION = 4
+ZERO_SHA256 = "0" * 64
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+REQUIRED_SANDBOX_QUALIFICATION_FIELDS: tuple[str, ...] = (
+    "schema",
+    "backend",
+    "target_environment",
+    "landlock_active",
+    "firecracker_active",
+    "permissive_fallback_allowed",
+    "enforce_fail_closed",
+    "barrier_qualification_sha256",
+)
+
+ERR_SANDBOX_QUALIFICATION_MISSING = "SANDBOX_QUALIFICATION_MISSING"
+ERR_SANDBOX_QUALIFICATION_SCHEMA_INVALID = "SANDBOX_QUALIFICATION_SCHEMA_INVALID"
+ERR_SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN = "SANDBOX_PERMISSIVE_FALLBACK_FORBIDDEN"
+ERR_SANDBOX_FAIL_CLOSED_REQUIRED = "SANDBOX_FAIL_CLOSED_REQUIRED"
+ERR_SANDBOX_TARGET_ENVIRONMENT_INVALID = "SANDBOX_TARGET_ENVIRONMENT_INVALID"
+ERR_SANDBOX_BACKEND_INVALID = "SANDBOX_BACKEND_INVALID"
+ERR_SANDBOX_ISOLATION_INACTIVE = "SANDBOX_ISOLATION_INACTIVE"
+ERR_SANDBOX_LANDLOCK_ABI_UNSUPPORTED = "SANDBOX_LANDLOCK_ABI_UNSUPPORTED"
+ERR_SANDBOX_FIRECRACKER_KVM_UNVERIFIED = "SANDBOX_FIRECRACKER_KVM_UNVERIFIED"
+ERR_SANDBOX_BARRIER_DIGEST_INVALID = "SANDBOX_BARRIER_DIGEST_INVALID"
+ERR_SANDBOX_SYNTHETIC_FORBIDDEN = "SANDBOX_SYNTHETIC_FORBIDDEN"
+
+
+@dataclass(frozen=True)
+class TargetSandboxQualification:
+    """Contrato de qualificação do sandbox do ambiente alvo para portões de release.
+
+    Exige comprovação explícita de isolamento por kernel Linux Landlock LSM (ABI >= 4)
+    ou microVM Firecracker (KVM + jailer) em ambiente de produção, proibindo qualquer
+    fallback permissivo.
+    """
+
+    schema: str
+    backend: str
+    target_environment: str
+    landlock_active: bool
+    firecracker_active: bool
+    permissive_fallback_allowed: bool
+    enforce_fail_closed: bool
+    barrier_qualification_sha256: str
+    landlock_abi_version: int | None = None
+    kvm_verified: bool = False
+    jailer_active: bool = False
+    fallback_mode: str = "none"
+    synthetic: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa o contrato de qualificação do sandbox para dicionário JSON."""
+        return {
+            "schema": self.schema,
+            "backend": self.backend,
+            "target_environment": self.target_environment,
+            "landlock_active": self.landlock_active,
+            "firecracker_active": self.firecracker_active,
+            "permissive_fallback_allowed": self.permissive_fallback_allowed,
+            "enforce_fail_closed": self.enforce_fail_closed,
+            "barrier_qualification_sha256": self.barrier_qualification_sha256,
+            "landlock_abi_version": self.landlock_abi_version,
+            "kvm_verified": self.kvm_verified,
+            "jailer_active": self.jailer_active,
+            "fallback_mode": self.fallback_mode,
+            "synthetic": self.synthetic,
+        }
+
+
+@dataclass(frozen=True)
+class TargetSandboxQualificationResult:
+    """Resultado determinístico e fail-closed da qualificação do sandbox alvo."""
+
+    ok: bool
+    qualification: TargetSandboxQualification | None
+    error_codes: tuple[str, ...]
+    errors: tuple[str, ...]
 
 
 def _load_canonical_gate0_verifier(root: Path) -> Any:
