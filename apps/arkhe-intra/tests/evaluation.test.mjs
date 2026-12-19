@@ -823,6 +823,8 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
 test('test_worker_enforces_deterministic_episode_budget',async()=>{
   const {spawn}=await import('node:child_process');
   const {
+    EpisodeResourceBudget,
+    normalizeEpisodeBudget,
     episodeBudgetReportSchemaVersion,
     EPISODE_BUDGET_ALERT_CODES,
     parseContainerMemoryBytes,
@@ -833,6 +835,20 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
   const workerSource=readFileSync(new URL('../lib/evaluation-worker.mjs',import.meta.url),'utf8');
   assert.ok(!workerSource.includes('Date.now('),'evaluation-worker.mjs não deve usar Date.now()');
   assert.ok(workerSource.includes('performance.now('),'evaluation-worker.mjs deve usar performance.now()');
+
+  // Valida contrato EpisodeResourceBudget e normalizeEpisodeBudget
+  assert.equal(Object.isFrozen(EpisodeResourceBudget),true);
+  assert.deepEqual(Object.keys(EpisodeResourceBudget).sort(),[
+    'episodeTimeoutMs',
+    'maxCpus',
+    'maxLineBytes',
+    'maxMemoryMb',
+    'maxStdoutBytes',
+  ]);
+  assert.throws(()=>normalizeEpisodeBudget(null),/invalid-episode-budget/);
+  assert.throws(()=>normalizeEpisodeBudget({episodeTimeoutMs:0}),/invalid-episode-budget/);
+  assert.throws(()=>normalizeEpisodeBudget({maxMemoryMb:-1}),/invalid-episode-budget/);
+  assert.throws(()=>normalizeEpisodeBudget({maxCpus:Number.NaN}),/invalid-episode-budget/);
 
   // Valida parser de uso de memória reportado por podman stats
   assert.equal(parseContainerMemoryBytes('128MiB / 1.5GiB'),128*1024*1024);
@@ -934,4 +950,86 @@ test('test_worker_enforces_deterministic_episode_budget',async()=>{
   assert.equal(fallbackResult.episodeBudgetReport.memory.source,'unavailable');
   assert.equal(fallbackResult.episodeBudgetReport.memory.exceeded,false);
   assert.equal(removedContainers.length,3);
+
+  // 4. Episódios válidos com orçamento restrito: propaga --memory/--cpus e registra episodeBudgets determinístico
+  const image='sha256:'+'a'.repeat(64);
+  const snapshot=mkdtempSync(join(tmpdir(),'arkhe-budget-snap-'));
+  function spawnMockWorker(script,capturedArgs) {
+    return (cmd,args,opts)=>{
+      capturedArgs.push({cmd,args:[...args]});
+      return spawn(process.execPath,['-e',script],{stdio:opts.stdio,windowsHide:true});
+    };
+  }
+  const noopCleanup=async()=>({stdout:'',stderr:''});
+  const restrictedBudget=normalizeEpisodeBudget({
+    maxMemoryMb:512,
+    maxCpus:1,
+    episodeTimeoutMs:500,
+    maxStdoutBytes:16384,
+    maxLineBytes:2048,
+  });
+  const expectedById=Object.fromEntries(sampleTasks.map(t=>[t.id,t.expected]));
+  const fastWorkerScript=`
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    const answers = ${JSON.stringify(expectedById)};
+    process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+    rl.on('line', line => {
+      const req = JSON.parse(line);
+      const taskId = req.id.split(':')[0];
+      process.stdout.write(JSON.stringify({ id: req.id, response: { answer: answers[taskId] } }) + '\\n');
+    });
+  `;
+  const capturedValid=[];
+  const validResult=await evaluateWorker(image,snapshot,sampleTasks,{
+    budget:restrictedBudget,
+    spawn:spawnMockWorker(fastWorkerScript,capturedValid),
+    execFile:noopCleanup,
+  });
+  assert.equal(capturedValid.length,1);
+  assert.equal(capturedValid[0].cmd,'podman');
+  assert.ok(capturedValid[0].args.includes('--memory=512m'));
+  assert.ok(capturedValid[0].args.includes('--cpus=1'));
+  assert.ok(validResult.episodeBudgets&&typeof validResult.episodeBudgets==='object');
+  assert.deepEqual(Object.keys(validResult.episodeBudgets),sampleTasks.map(t=>t.id));
+  for(const item of sampleTasks) {
+    assert.equal(validResult.outcomes[item.id],true);
+    const entry=validResult.episodeBudgets[item.id];
+    assert.deepEqual(entry.budget,restrictedBudget);
+    assert.equal(typeof entry.elapsedMs,'number');
+    assert.ok(Number.isFinite(entry.elapsedMs)&&entry.elapsedMs>=0&&entry.elapsedMs<=restrictedBudget.episodeTimeoutMs);
+    assert.equal(entry.withinBudget,true);
+  }
+
+  // 5. Timeout excedido rejeita em fail-closed com episode-budget-exceeded
+  const slowWorkerScript=`
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+    rl.on('line', () => { setTimeout(() => {}, 5000); });
+  `;
+  await assert.rejects(
+    ()=>evaluateWorker(image,snapshot,[sampleTasks[0]],{
+      budget:{...restrictedBudget,episodeTimeoutMs:40},
+      spawn:spawnMockWorker(slowWorkerScript,[]),
+      execFile:noopCleanup,
+    }),
+    /episode-budget-exceeded/,
+  );
+
+  // 6. Limite de linha/stdout excedido rejeita em fail-closed com episode-budget-exceeded
+  const oversizedLineWorkerScript=`
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    process.stdout.write(JSON.stringify({ ready: 'arkhe-eval-worker/v1' }) + '\\n');
+    rl.on('line', line => {
+      const req = JSON.parse(line);
+      process.stdout.write(JSON.stringify({ id: req.id, response: { answer: 0, pad: 'x'.repeat(512) } }) + '\\n');
+    });
+  `;
+  await assert.rejects(
+    ()=>evaluateWorker(image,snapshot,[sampleTasks[0]],{
+      budget:{...restrictedBudget,maxLineBytes:128,maxStdoutBytes:1024},
+      spawn:spawnMockWorker(oversizedLineWorkerScript,[]),
+      execFile:noopCleanup,
+    }),
+    /episode-budget-exceeded/,
+  );
 });
