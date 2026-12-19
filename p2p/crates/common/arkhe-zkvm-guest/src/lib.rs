@@ -30,6 +30,39 @@ pub const TDX_DCAP_REPORT_DATA_LEN: usize = 64;
 pub const MLDSA65_PK_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
 
+/// Versão canônica da ABI dos journals públicos emitidos pelo `arkhe-zkvm-guest`.
+pub const ZKVM_JOURNAL_ABI_VERSION: u64 = 1;
+
+/// Tamanho em bytes do prefixo ABI [`GuestJournalHeader`] (`bytes32 workload_id || uint64 abi_version`).
+pub const GUEST_JOURNAL_HEADER_ABI_LEN: usize = 2 * 32;
+
+/// Separador de domínio canônico para o `workload_id` do programa de liquidação ML-DSA-65.
+pub const SETTLEMENT_WORKLOAD_DOMAIN: &[u8] = b"ARKHE:ZKVM:WORKLOAD:SETTLEMENT:v1";
+
+/// Separador de domínio canônico para o `workload_id` do programa de quórum BFT OpenCLAW.
+pub const BFT_QUORUM_WORKLOAD_DOMAIN: &[u8] = b"ARKHE:ZKVM:WORKLOAD:BFT_QUORUM:v1";
+
+/// Separador de domínio canônico para o `workload_id` do programa de atestação de inferência.
+pub const INFERENCE_CLAIM_WORKLOAD_DOMAIN: &[u8] = b"ARKHE:ZKVM:WORKLOAD:INFERENCE_CLAIM:v1";
+
+/// Identificador determinístico de workload (`BLAKE3(SETTLEMENT_WORKLOAD_DOMAIN)`).
+pub const SETTLEMENT_WORKLOAD_ID: [u8; 32] = [
+    0x04, 0x08, 0xda, 0xef, 0xc7, 0x9c, 0x8e, 0x6b, 0x44, 0x05, 0x65, 0xe8, 0xce, 0x00, 0xb4, 0x10,
+    0x0d, 0x0f, 0xfa, 0x95, 0x80, 0xa9, 0x7d, 0x85, 0xae, 0xea, 0xde, 0xdb, 0x97, 0xde, 0xe3, 0x1b,
+];
+
+/// Identificador determinístico de workload (`BLAKE3(BFT_QUORUM_WORKLOAD_DOMAIN)`).
+pub const BFT_QUORUM_WORKLOAD_ID: [u8; 32] = [
+    0xe4, 0x0a, 0x15, 0xc6, 0xaa, 0x57, 0xa7, 0x5d, 0x36, 0x1a, 0x5f, 0x75, 0x5c, 0x7e, 0xa4, 0x78,
+    0x32, 0x26, 0x2e, 0x64, 0x75, 0x91, 0x7c, 0x54, 0x49, 0x70, 0x09, 0xe4, 0x79, 0x7d, 0x29, 0xd5,
+];
+
+/// Identificador determinístico de workload (`BLAKE3(INFERENCE_CLAIM_WORKLOAD_DOMAIN)`).
+pub const INFERENCE_CLAIM_WORKLOAD_ID: [u8; 32] = [
+    0x06, 0x61, 0xf0, 0xa2, 0xa2, 0x0e, 0x7d, 0xe5, 0x37, 0x55, 0xb1, 0x37, 0x0e, 0x4d, 0xc5, 0xd4,
+    0x9c, 0xa5, 0xea, 0xf4, 0x7a, 0xc4, 0x1e, 0xc2, 0x4a, 0x94, 0x64, 0xc7, 0x4d, 0xd0, 0x57, 0xf3,
+];
+
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum GuestError {
     #[error("Lote de vouchers de liquidação não pode estar vazio")]
@@ -73,6 +106,8 @@ pub enum GuestError {
     InvalidZkmlProof(String),
     #[error("Erro de serialização CBOR canônica: {0}")]
     Serialization(String),
+    #[error("Cabeçalho do journal público zkVM inválido: {0}")]
+    InvalidJournalHeader(String),
 }
 
 // ============================================================================
@@ -201,6 +236,60 @@ fn abi_word_bool(b: bool) -> [u8; 32] {
     let mut word = [0u8; 32];
     word[31] = u8::from(b);
     word
+}
+
+/// Cabeçalho ABI comum comprometido no prefixo de todo journal público emitido pelo `arkhe-zkvm-guest`.
+///
+/// Codificado em Solidity ABI como duas palavras de 32 bytes:
+/// - palavra 0: `bytes32 workload_id`
+/// - palavra 1: `uint64 abi_version` (big-endian nos últimos 8 bytes, com 24 bytes superiores zerados)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestJournalHeader {
+    pub workload_id: [u8; 32],
+    pub abi_version: u64,
+}
+
+impl GuestJournalHeader {
+    /// Cria um cabeçalho vinculado ao `workload_id` informado e à [`ZKVM_JOURNAL_ABI_VERSION`] vigente.
+    pub const fn new(workload_id: [u8; 32]) -> Self {
+        Self {
+            workload_id,
+            abi_version: ZKVM_JOURNAL_ABI_VERSION,
+        }
+    }
+
+    /// Codifica o cabeçalho no formato Solidity ABI (2 x 32 bytes = 64 bytes).
+    pub fn abi_encode(&self) -> [u8; GUEST_JOURNAL_HEADER_ABI_LEN] {
+        let mut out = [0u8; GUEST_JOURNAL_HEADER_ABI_LEN];
+        out[0..32].copy_from_slice(&self.workload_id);
+        out[32..64].copy_from_slice(&abi_word_u64(self.abi_version));
+        out
+    }
+
+    /// Decodifica fail-closed o prefixo de 64 bytes de um journal Solidity ABI em [`GuestJournalHeader`].
+    pub fn abi_decode_prefix(journal: &[u8]) -> Result<Self, GuestError> {
+        if journal.len() < GUEST_JOURNAL_HEADER_ABI_LEN {
+            return Err(GuestError::InvalidJournalHeader(format!(
+                "journal truncado: {} bytes (mínimo {} bytes)",
+                journal.len(),
+                GUEST_JOURNAL_HEADER_ABI_LEN
+            )));
+        }
+        let mut workload_id = [0u8; 32];
+        workload_id.copy_from_slice(&journal[0..32]);
+        if journal[32..56].iter().any(|&b| b != 0) {
+            return Err(GuestError::InvalidJournalHeader(
+                "bytes superiores da palavra ABI abi_version (uint64) não são zero".into(),
+            ));
+        }
+        let mut version_bytes = [0u8; 8];
+        version_bytes.copy_from_slice(&journal[56..64]);
+        let abi_version = u64::from_be_bytes(version_bytes);
+        Ok(Self {
+            workload_id,
+            abi_version,
+        })
+    }
 }
 
 // ============================================================================
