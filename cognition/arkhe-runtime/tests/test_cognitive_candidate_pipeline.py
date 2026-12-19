@@ -25,7 +25,12 @@ from arkhe_runtime.agi_eval_protocol import (
     SplitTaskDescriptor,
     TransferMetric,
 )
-from arkhe_runtime.cognitive_candidate_pipeline import CanonicalCandidateIntake
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    UNIFIED_OOD_HARNESS_CONTRACT_VERSION,
+    CanonicalCandidateIntake,
+    OodHarnessContractError,
+    UnifiedOodHarnessRunner,
+)
 from arkhe_runtime.eval_harness import (
     COGNITIVE_RUNTIME_INTEGRATION_VERSION,
     AuthorityEscalationRejectedError,
@@ -1098,3 +1103,273 @@ def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> N
     assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert decision.global_agi_validated is False
     assert decision.operational_authority_granted is False
+
+
+def test_blocks_domain_specific_scaffolding_plugins() -> None:
+    """F0-I05: UnifiedOodHarnessRunner único bloqueia plugins/scaffolding por domínio e harness divergente."""
+    manifest = _make_manifest()
+    roster = _make_roster()
+    baseline = _make_baseline(manifest)
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    shared_runner = UnifiedOodHarnessRunner.from_harness_source(
+        runner_id="unified-ood-v1",
+        harness_source="def run_ood_eval(model, task): return model(task)\n",
+        allowed_domains=("reasoning", "planning", "learning", "tools"),
+    )
+    divergent_runner = UnifiedOodHarnessRunner.from_harness_source(
+        runner_id="unified-ood-v1",
+        harness_source="def run_ood_eval(model, task): return model(task, boost='math')\n",
+        allowed_domains=("reasoning", "planning", "learning", "tools"),
+    )
+    assert shared_runner.harness_code_hash != divergent_runner.harness_code_hash
+    assert shared_runner.contract_version == UNIFIED_OOD_HARNESS_CONTRACT_VERSION
+
+    # 1. Runner configurado com plugins ou ganchos de scaffolding por domínio falha fail-closed
+    with pytest.raises(OodHarnessContractError) as exc_runner_plugin:
+        UnifiedOodHarnessRunner(
+            runner_id="bad-runner",
+            harness_code_hash=shared_runner.harness_code_hash,
+            domain_plugins=("math_verifier_plugin",),
+        ).validate()
+    assert exc_runner_plugin.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    with pytest.raises(OodHarnessContractError) as exc_runner_hook:
+        CognitiveCandidatePipeline(
+            manifest=manifest,
+            roster=roster,
+            baseline=baseline,
+            budget=CandidateCycleBudget(),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            ood_harness_runner=UnifiedOodHarnessRunner(
+                runner_id="bad-hook-runner",
+                harness_code_hash=shared_runner.harness_code_hash,
+                domain_scaffolding_hooks={"reasoning": "custom_cot_tree"},
+            ),
+        )
+    assert exc_runner_hook.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        ood_harness_runner=shared_runner,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+
+    # 2. Plugins/scaffolding específicos por domínio ou benchmark no runtime_context são bloqueados
+    plugin_proposal = _make_proposal(
+        baseline,
+        runtime_context={
+            "split": "dev",
+            "domain_plugins": {"reasoning": "symbolic_solver_v2"},
+        },
+    )
+    plugin_intake = pipeline.bind_candidate(plugin_proposal)
+    with pytest.raises(OodHarnessContractError) as exc_iso_plugin:
+        build_isolated_evaluable_context(plugin_intake, ood_harness_runner=shared_runner)
+    assert exc_iso_plugin.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    with pytest.raises(OodHarnessContractError) as exc_eval_plugin:
+        pipeline.evaluate_candidate(
+            plugin_intake,
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    assert exc_eval_plugin.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    # 3. Scaffolding específico por benchmark no executor_context_payload da bateria F2 é bloqueado
+    clean_intake = pipeline.bind_candidate(_make_proposal(baseline))
+    benchmark_scaffold_eval = replace(
+        _make_eval_input(),
+        executor_context_payload={
+            "split": "dev",
+            "mode": "isolated",
+            "benchmark_scaffolding": {"arc_agi": "grid_dsl_override"},
+        },
+    )
+    with pytest.raises(OodHarnessContractError) as exc_bench_scaffold:
+        pipeline.evaluate_candidate(
+            clean_intake,
+            benchmark_scaffold_eval,
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    assert exc_bench_scaffold.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    # 4. Hash de harness divergente no runtime_context é bloqueado
+    divergent_ctx_intake = pipeline.bind_candidate(
+        _make_proposal(
+            baseline,
+            runtime_context={
+                "split": "dev",
+                "harness_code_hash": divergent_runner.harness_code_hash,
+            },
+        )
+    )
+    with pytest.raises(OodHarnessContractError) as exc_ctx_hash:
+        pipeline.evaluate_candidate(
+            divergent_ctx_intake,
+            _make_eval_input(),
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now=1_700_000_120,
+        )
+    assert exc_ctx_hash.value.reason == "divergent_ood_harness_code_hash"
+
+    # 5. Promoção rejeita veredito executado com harness divergente ou sem registro do runner único
+    divergent_pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        ood_harness_runner=divergent_runner,
+    )
+    _, divergent_verdict = divergent_pipeline.evaluate_candidate(
+        clean_intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    with pytest.raises(OodHarnessContractError) as exc_missing_exec:
+        pipeline.decide_promotion(
+            clean_intake,
+            divergent_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+        )
+    assert exc_missing_exec.value.reason == "missing_unified_ood_harness_execution"
+
+    # Registro explícito de execução produzido por harness divergente -> rejeitado na promoção
+    _, divergent_exec_record = divergent_runner.run_battery(
+        harness=divergent_pipeline.harness,
+        evaluation_input=_make_eval_input(),
+        intake=clean_intake,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    with pytest.raises(OodHarnessContractError) as exc_divergent_promote:
+        pipeline.decide_promotion(
+            clean_intake,
+            divergent_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            ood_execution_record=divergent_exec_record,
+        )
+    assert exc_divergent_promote.value.reason == "divergent_ood_harness_code_hash"
+
+    # Registro adulterado com hash diferente em um único domínio OOD -> rejeitado na promoção
+    isolated_ctx, valid_verdict = pipeline.evaluate_candidate(
+        clean_intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert isolated_ctx.ood_harness_code_hash == shared_runner.harness_code_hash
+
+    _, valid_exec_record = shared_runner.run_battery(
+        harness=pipeline.harness,
+        evaluation_input=_make_eval_input(),
+        intake=clean_intake,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    per_domain_divergent_record = replace(
+        valid_exec_record,
+        domain_harness_hashes={
+            **dict(valid_exec_record.domain_harness_hashes),
+            "planning": divergent_runner.harness_code_hash,
+        },
+    )
+    with pytest.raises(OodHarnessContractError) as exc_per_domain:
+        pipeline.decide_promotion(
+            clean_intake,
+            valid_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            ood_execution_record=per_domain_divergent_record,
+        )
+    assert exc_per_domain.value.reason == "divergent_per_domain_ood_harness_hash"
+
+    plugin_exec_record = replace(valid_exec_record, plugins_enabled=("planning_astar_plugin",))
+    with pytest.raises(OodHarnessContractError) as exc_record_plugin:
+        pipeline.decide_promotion(
+            clean_intake,
+            valid_verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            ood_execution_record=plugin_exec_record,
+        )
+    assert exc_record_plugin.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    # 6. Consumidor EvaluatorInstrument rejeita plugins por domínio e promove sob harness OOD único
+    instrument = EvaluatorInstrument(
+        bare_model_runner=lambda _: 0.5,
+        scaffolded_model_runner=lambda _: 0.8,
+    )
+    with pytest.raises(OodHarnessContractError) as exc_cycle_plugin:
+        instrument.run_cognitive_candidate_cycle(
+            manifest=manifest,
+            roster=roster,
+            baseline=baseline,
+            budget=CandidateCycleBudget(),
+            candidate_provider=lambda i: (
+                _make_proposal(
+                    baseline,
+                    iteration=i,
+                    runtime_context={"split": "dev", "scaffolding_plugins": ["gsm8k_helper"]},
+                ),
+                _make_eval_input(),
+            ),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            measured_at=1_700_000_100,
+            expires_at=1_700_003_600,
+            now_fn=lambda: 1_700_000_120,
+            ood_harness_runner=shared_runner,
+        )
+    assert exc_cycle_plugin.value.reason == "domain_specific_scaffolding_plugin_blocked"
+
+    clock = iter(range(1_700_000_100, 1_700_000_200))
+    promoted = instrument.run_cognitive_candidate_cycle(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(),
+        candidate_provider=lambda i: (
+            _make_proposal(
+                baseline,
+                iteration=i,
+                runtime_context={
+                    "split": "dev",
+                    "ood_harness_code_hash": shared_runner.harness_code_hash,
+                },
+            ),
+            _make_eval_input(),
+        ),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now_fn=lambda: next(clock),
+        ood_harness_runner=shared_runner,
+    )
+    assert promoted.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert promoted.ood_harness_code_hash == shared_runner.harness_code_hash
+    assert promoted.decisions[0].ood_harness_code_hash == shared_runner.harness_code_hash
+    assert promoted.global_agi_validated is False
+    assert promoted.operational_authority_granted is False

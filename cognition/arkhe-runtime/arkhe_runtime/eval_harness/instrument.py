@@ -18,6 +18,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CognitiveCandidatePipeline,
     FrozenBaseline,
     RoleSeparationRoster,
+    UnifiedOodHarnessRunner,
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import ExperimentManifest
@@ -109,6 +110,7 @@ class EvaluatorInstrument:
         expires_at: int,
         now_fn: Callable[[], int],
         max_attempts: int | None = None,
+        ood_harness_runner: UnifiedOodHarnessRunner | None = None,
     ) -> CandidateCycleResult:
         """Executa o ciclo F3 de candidatos cognitivos sobre F1/F2 em modo fail-closed."""
         if manifest is None or not isinstance(manifest, ExperimentManifest):
@@ -123,6 +125,7 @@ class EvaluatorInstrument:
             budget=budget,
             key_registry=key_registry,
             evaluator_private_key_hex=evaluator_private_key_hex,
+            ood_harness_runner=ood_harness_runner,
         )
         return pipeline.run_bounded_cycle(
             candidate_provider=candidate_provider,
