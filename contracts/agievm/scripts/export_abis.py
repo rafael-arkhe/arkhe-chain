@@ -63,13 +63,18 @@ _REASON_CODE_CONST_RE = re.compile(
     re.MULTILINE,
 )
 _STRUCT_ANSWER_HEADER_RE = re.compile(r"\bstruct\s+Answer\b")
-_STRUCT_FIELD_RE = re.compile(r"\b(?:bytes\d*|uint\d*|int\d*|bool|address|string)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;")
+_STRUCT_FIELD_RE = re.compile(
+    r"\b(?:bytes\d*|uint\d*|int\d*|bool|address|string)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;"
+)
 _PREFLIGHT_FN_HEADER_RE = re.compile(r"\bfunction\s+_preflightAndExecute\s*\(")
-_IS_ACTION_ALLOWED_FN_HEADER_RE = re.compile(r"\bfunction\s+isActionAllowed\s*\(")
+_IS_ACTION_ALLOWED_FN_HEADER_RE = re.compile(r"\bfunction\s+_isActionAllowed\s*\(")
 _NON_DECISION_PREFIXES = ("PROOF_SCHEME_", "SCHEME_")
 _ACTION_GATE_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("verify_identity_g0", re.compile(r"\b_verifyIdentityG0\s*\(")),
-    ("safety_plane_evaluate_action", re.compile(r"\bsafetyPlane\.evaluateAction\s*\(")),
+    (
+        "safety_plane_evaluate_action",
+        re.compile(r"\b(?:safetyPlane\.evaluateAction|_evaluateSafetyPlane)\s*\("),
+    ),
     ("verify_signature", re.compile(r"\b_verifySignature\s*\(")),
     ("verify_attested_trust", re.compile(r"\b_verifyAttestedTrust\s*\(")),
     ("monotonic_nonce", re.compile(r"\breq\.nonce\s*<=\s*lastNonce\s*\[")),
@@ -78,7 +83,7 @@ _ACTION_GATE_STEP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("verify_seam_s7", re.compile(r"\b_verifySeamS7\s*\(")),
     ("safety_plane_consume_action_budget", re.compile(r"\bsafetyPlane\.consumeActionBudget\s*\(")),
     ("consume_identity_g0", re.compile(r"\b_consumeIdentityG0\s*\(")),
-    ("chat_model_chat", re.compile(r"\bIChatModel\s*\([^)]*\)\.chat\s*\(")),
+    ("chat_model_chat", re.compile(r"\b(?:IChatModel\s*\([^)]*\)\.chat|_invokeChatModel)\s*\(")),
 )
 _SAFETY_PLANE_CHECK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("permanent_safety_veto", re.compile(r"\bpermanentSafetyVeto\s*\[")),
