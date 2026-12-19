@@ -11,6 +11,10 @@
 //! - 6. Offline verification (`arkhe-verify-core::federation`) + durable append-only `CorrelatedAuditSink`
 
 use crate::acal_monitor::{AcalMonitor, AcalMonitorService};
+pub use crate::effect_ledger::{
+    quarantine_operation_id_hex, EffectLedgerState, QuarantineLedgerEntry, QuarantineLedgerError,
+    QuarantineLedgerStore, QuarantineOrderSnapshot,
+};
 use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
@@ -710,6 +714,54 @@ pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 
 /// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
 pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
+
+/// Converte uma [`NetworkQuarantineOrder`] assinada para [`QuarantineOrderSnapshot`] serializável em WAL.
+#[must_use]
+pub fn quarantine_order_to_snapshot(order: &NetworkQuarantineOrder) -> QuarantineOrderSnapshot {
+    QuarantineOrderSnapshot {
+        protocol_version: order.protocol_version.clone(),
+        order_id: order.order_id.clone(),
+        issuer_hub_id: order.issuer_hub_id.clone(),
+        region_id: order.region_id.clone(),
+        reason: order.reason.clone(),
+        coherence_score_e6: order.coherence_score_e6,
+        threshold_e6: order.threshold_e6,
+        issued_at_unix: order.issued_at_unix,
+        expires_at_unix: order.expires_at_unix,
+        canonical_digest_hex: hex::encode(&order.canonical_digest),
+        signer_public_key_hex: hex::encode(&order.signer_public_key),
+        signature_hex: hex::encode(&order.signature),
+    }
+}
+
+/// Reconstrói uma [`NetworkQuarantineOrder`] assinada a partir de um [`QuarantineOrderSnapshot`] persistido.
+pub fn quarantine_order_from_snapshot(
+    snapshot: &QuarantineOrderSnapshot,
+) -> Result<NetworkQuarantineOrder, QuarantineLedgerError> {
+    let canonical_digest = hex::decode(&snapshot.canonical_digest_hex).map_err(|e| {
+        QuarantineLedgerError::CorruptedWal(format!("canonical_digest_hex inválido: {e}"))
+    })?;
+    let signer_public_key = hex::decode(&snapshot.signer_public_key_hex).map_err(|e| {
+        QuarantineLedgerError::CorruptedWal(format!("signer_public_key_hex inválido: {e}"))
+    })?;
+    let signature = hex::decode(&snapshot.signature_hex)
+        .map_err(|e| QuarantineLedgerError::CorruptedWal(format!("signature_hex inválido: {e}")))?;
+    Ok(NetworkQuarantineOrder {
+        protocol_version: snapshot.protocol_version.clone(),
+        order_id: snapshot.order_id.clone(),
+        issuer_hub_id: snapshot.issuer_hub_id.clone(),
+        region_id: snapshot.region_id.clone(),
+        reason: snapshot.reason.clone(),
+        coherence_score_e6: snapshot.coherence_score_e6,
+        threshold_e6: snapshot.threshold_e6,
+        issued_at_unix: snapshot.issued_at_unix,
+        expires_at_unix: snapshot.expires_at_unix,
+        attestations: Vec::new(),
+        canonical_digest,
+        signer_public_key,
+        signature,
+    })
+}
 
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
