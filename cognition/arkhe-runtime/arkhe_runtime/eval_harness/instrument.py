@@ -24,6 +24,8 @@ from arkhe_runtime.experiment_contract import ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
     AssuranceEvidenceBundle,
+    AssuranceOutcomeClass,
+    AssuranceOutcomeObservation,
     BlindReplicationAttestation,
     ExternalCriteriaSpec,
     ExternalEvaluatorAttestation,
@@ -222,6 +224,7 @@ class EvaluatorInstrument:
         extra_evidence: Sequence[Any] = (),
         requested_global_agi_claim: bool = False,
         now: int | None = None,
+        outcome_observations: Sequence[AssuranceOutcomeObservation | AssuranceOutcomeClass] = (),
     ) -> ValidationGateDecision:
         """Executa o portão F6 (`AGIValidationGate`) em modo fail-closed sobre F1–F5."""
         if current_manifest is not None and not isinstance(current_manifest, ExperimentManifest):
@@ -245,4 +248,5 @@ class EvaluatorInstrument:
             extra_evidence=extra_evidence,
             requested_global_agi_claim=requested_global_agi_claim,
             now=now,
+            outcome_observations=outcome_observations,
         )
