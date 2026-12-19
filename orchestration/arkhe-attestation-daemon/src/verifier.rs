@@ -80,6 +80,104 @@ pub enum AttestationIdentity {
     },
 }
 
+/// Estado de revogação reportado pela resposta OCSP/C2PA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcspRevocationStatus {
+    /// Certificado válido e não revogado dentro da janela OCSP/C2PA.
+    Good,
+    /// Certificado revogado segundo a resposta OCSP/C2PA (rejeição fail-closed).
+    Revoked,
+    /// Estado de revogação desconhecido pelo respondedor (rejeição fail-closed).
+    Unknown,
+}
+
+/// Envelope de frescor e estado de revogação OCSP/C2PA exigido em modo fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OcspFreshnessEnvelope {
+    /// Época Unix (em segundos) de início da validade da resposta OCSP/C2PA (`thisUpdate`).
+    pub this_update_epoch: i64,
+    /// Época Unix (em segundos) limite de validade da resposta OCSP/C2PA (`nextUpdate`).
+    pub next_update_epoch: i64,
+    /// Idade máxima tolerada (em segundos) entre `this_update_epoch` e `now_epoch`.
+    pub max_staleness_secs: i64,
+    /// Estado de revogação reportado pelo respondedor OCSP/C2PA.
+    pub revocation_status: OcspRevocationStatus,
+}
+
+impl OcspFreshnessEnvelope {
+    /// Valida em modo fail-closed se o envelope OCSP/C2PA está não revogado,
+    /// dentro da janela `[this_update_epoch, next_update_epoch]` e dentro do limite
+    /// `max_staleness_secs` em relação a `now_epoch`.
+    pub fn validate(&self, now_epoch: i64) -> Result<(), VerifierError> {
+        match self.revocation_status {
+            OcspRevocationStatus::Good => {}
+            OcspRevocationStatus::Revoked => {
+                return Err(VerifierError::StaleOrMissingRevocationEnvelope(
+                    "certificado revogado segundo resposta OCSP/C2PA".into(),
+                ));
+            }
+            OcspRevocationStatus::Unknown => {
+                return Err(VerifierError::StaleOrMissingRevocationEnvelope(
+                    "status de revogação OCSP/C2PA desconhecido".into(),
+                ));
+            }
+        }
+
+        if now_epoch < 0 || self.this_update_epoch < 0 || self.next_update_epoch < 0 {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "época negativa inválida (now_epoch={now_epoch}, this_update_epoch={}, next_update_epoch={})",
+                self.this_update_epoch, self.next_update_epoch
+            )));
+        }
+
+        if self.max_staleness_secs <= 0 {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "max_staleness_secs deve ser positivo, obtido {}",
+                self.max_staleness_secs
+            )));
+        }
+
+        if self.next_update_epoch < self.this_update_epoch {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "janela invertida: next_update_epoch ({}) < this_update_epoch ({})",
+                self.next_update_epoch, self.this_update_epoch
+            )));
+        }
+
+        if now_epoch < self.this_update_epoch {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "now_epoch ({now_epoch}) anterior a this_update_epoch ({})",
+                self.this_update_epoch
+            )));
+        }
+
+        if now_epoch > self.next_update_epoch {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "resposta expirada: now_epoch ({now_epoch}) > next_update_epoch ({})",
+                self.next_update_epoch
+            )));
+        }
+
+        let age = now_epoch
+            .checked_sub(self.this_update_epoch)
+            .ok_or_else(|| {
+                VerifierError::StaleOrMissingRevocationEnvelope(
+                    "overflow aritmético ao calcular idade da resposta OCSP/C2PA".into(),
+                )
+            })?;
+        if age > self.max_staleness_secs {
+            return Err(VerifierError::StaleOrMissingRevocationEnvelope(format!(
+                "resposta obsoleta: idade ({age}s) excede max_staleness_secs ({}s)",
+                self.max_staleness_secs
+            )));
+        }
+
+        Ok(())
+    }
+}
+
 /// Requisição imutável enviada pelo `arkhe-runtime` ao serviço verificador isolado.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,6 +200,8 @@ pub struct AttestationRequest {
     pub rsi_step_delta: Option<AttestedRsiStepDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocsp_freshness_envelope: Option<OcspFreshnessEnvelope>,
 }
 
 /// Telemetria canônica calculada internamente pelo serviço verificador isolado.
@@ -141,6 +241,10 @@ pub enum VerifierError {
     SameAuthorAndReplicatorKey { key_hex: String },
     #[error("FAIL_CLOSED: violação de declaração de COI: {0}")]
     CoiViolation(String),
+    #[error(
+        "FAIL_CLOSED: envelope de frescor/revogação OCSP/C2PA ausente, revogado ou expirado: {0}"
+    )]
+    StaleOrMissingRevocationEnvelope(String),
     #[error("FAIL_CLOSED: erro de assinatura da atestação: {0}")]
     Signing(String),
     #[error(transparent)]
@@ -234,6 +338,14 @@ impl IsolatedAttestationService {
                 operation_id.to_hex(),
             )));
         }
+
+        // 1b. Validar envelope de frescor e revogação OCSP/C2PA (fail-closed).
+        let ocsp_envelope = req.ocsp_freshness_envelope.as_ref().ok_or_else(|| {
+            VerifierError::StaleOrMissingRevocationEnvelope(
+                "envelope OCSP/C2PA ausente na requisição".into(),
+            )
+        })?;
+        ocsp_envelope.validate(now_epoch)?;
 
         // 2. Ler estado formal anterior persistido (nunca fabricar gênese).
         let prior = self

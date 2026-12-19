@@ -27,5 +27,6 @@ pub use ipc::{
 pub use ledger::{AttestationLedger, LedgerError, PersistedFormalState};
 pub use verifier::{
     AttestationIdentity, AttestationRequest, CoiDeclaration, IsolatedAttestationService,
-    VerifiedHostTelemetry, VerifierError, DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
+    OcspFreshnessEnvelope, OcspRevocationStatus, VerifiedHostTelemetry, VerifierError,
+    DEFAULT_PERTURBATION_RADIUS_E6, DEFAULT_WINDOW_SECS,
 };
