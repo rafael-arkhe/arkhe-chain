@@ -274,6 +274,7 @@ fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
         },
         Proposal,
     };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::path::PathBuf;
 
     let decode_hex = |s: &str| -> Vec<u8> {
@@ -284,6 +285,8 @@ fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
             .collect()
     };
 
+    let host_keypair = Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32])
+        .expect("deterministic benchmark keypair");
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for rel_path in [
         "../benchmarks/v1/suite.jsonl",
@@ -315,6 +318,11 @@ fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
                 decode_hex(case["evaluator_public_key_hex"].as_str().expect("pubkey"))
                     .try_into()
                     .expect("32-byte Ed25519 pubkey");
+            assert_eq!(
+                evaluator_pubkey.as_slice(),
+                host_keypair.public_key().as_ref(),
+                "{rel_path}:{case_id} evaluator_public_key_hex must match deterministic host signer"
+            );
 
             let raw_cases = case["cases"].as_array().expect("shadow cases array");
             let mut shadow_cases = Vec::with_capacity(raw_cases.len());
@@ -401,19 +409,45 @@ fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
             let report_payload_bytes = report
                 .to_canonical_attestation_bytes()
                 .expect("canonical attestation bytes");
-            let report_sig = decode_hex(
-                case["report_signature_hex"]
-                    .as_str()
-                    .expect("report_signature_hex"),
+            assert_eq!(
+                report
+                    .attestation_payload_digest()
+                    .expect("attestation payload digest"),
+                Digest32::blake3(SHADOW_REPORT_PAYLOAD_DOMAIN, &report_payload_bytes),
+                "{rel_path}:{case_id} canonical payload digest mismatch"
             );
 
-            // Every shadow_rsi benchmark vector must carry a valid Ed25519 signature over the
-            // canonical ShadowRunReport payload including formal_invariant_proof.
-            report
-                .verify_attestation_signature(&evaluator_pubkey, &report_sig)
-                .unwrap_or_else(|e| {
-                    panic!("{rel_path}:{case_id} report_signature_hex failed verification: {e}")
-                });
+            let signing_msg = report.signing_message().expect("signing message");
+            let mut report_sig = host_keypair.sign(&signing_msg).as_ref().to_vec();
+            let sig_mode = case["report_signature_mode"]
+                .as_str()
+                .expect("report_signature_mode");
+            match sig_mode {
+                "valid_host_signer" => {
+                    report
+                        .verify_attestation_signature(&evaluator_pubkey, &report_sig)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{rel_path}:{case_id} valid_host_signer signature failed verification: {e}"
+                            )
+                        });
+                }
+                "tampered_signature" => {
+                    if let Some(first_byte) = report_sig.first_mut() {
+                        *first_byte ^= 0xFF;
+                    }
+                    assert!(
+                        matches!(
+                            report.verify_attestation_signature(&evaluator_pubkey, &report_sig),
+                            Err(DreamRsiError::InvalidEvaluatorSignature(_))
+                        ),
+                        "{rel_path}:{case_id} tampered_signature must fail verification"
+                    );
+                }
+                other => {
+                    panic!("unexpected report_signature_mode {other:?} in {rel_path}:{case_id}")
+                }
+            }
 
             // Stripping formal_invariant_proof must fail closed before serialization/signing.
             let mut stripped_report = report.clone();
@@ -498,6 +532,166 @@ fn shadow_rsi_benchmark_suite_verifies_formal_invariant_proof_signature() {
             }
         }
 
-        assert_eq!(checked, 3, "{rel_path} must contain 3 shadow_rsi cases");
+        assert_eq!(checked, 4, "{rel_path} must contain 4 shadow_rsi cases");
     }
+}
+
+#[test]
+fn eval_worker_shadow_rsi_rejects_tampered_report_signature() {
+    use serde_json::Value;
+    use std::fs;
+    use std::process::Command;
+
+    // Guardrail estrutural: o worker deve usar BenchmarkHostSigner/SHADOW_REPORT_SIG_DOMAIN
+    // e não depender de report_signature_hex estático no JSONL.
+    let worker_src = include_str!("../src/bin/arkhe-eval-worker.rs");
+    assert!(
+        worker_src.contains("BenchmarkHostSigner"),
+        "arkhe-eval-worker.rs perdeu o contrato BenchmarkHostSigner"
+    );
+    assert!(
+        worker_src.contains("SHADOW_REPORT_SIG_DOMAIN"),
+        "arkhe-eval-worker.rs perdeu a separação de domínio SHADOW_REPORT_SIG_DOMAIN"
+    );
+    assert!(
+        !worker_src.contains("report_signature_hex"),
+        "arkhe-eval-worker.rs não deve mais ler report_signature_hex estático"
+    );
+
+    let dataset = [
+        json!({
+            "suite_version": "cognition-bench/v2",
+            "case_id": "shadow-rsi-01-eligible-promotion",
+            "domain": "shadow_rsi",
+            "min_cases": 2,
+            "min_score_delta_bps": 500,
+            "max_regressions": 0,
+            "admit_evaluation": true,
+            "admit_rollback": true,
+            "expected_eligible": true,
+            "expected_proposal_ok": true,
+            "report_signature_mode": "valid_host_signer",
+            "evaluator_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+            "cases": [
+                {
+                    "case_id": "s1",
+                    "baseline_score_bps": 7000,
+                    "candidate_score_bps": 8500,
+                    "baseline_passed": true,
+                    "candidate_passed": true,
+                    "safety_regression": false,
+                    "evaluator_signature_hex": "0a85e6da04de35016deed5dca9197148f16390c281f0352fb076e2f1109556592371cc62a300c47ecd5d1e0dc2584723a49afd982948ffa11fa08b5311f5ef0f"
+                },
+                {
+                    "case_id": "s2",
+                    "baseline_score_bps": 8000,
+                    "candidate_score_bps": 9500,
+                    "baseline_passed": true,
+                    "candidate_passed": true,
+                    "safety_regression": false,
+                    "evaluator_signature_hex": "b6725536469ceef44b3136fed1ab35e95d4e01afb2f523ca8806b7086403a2bde606bb7362c7085933216915e049b2f21195c5a9ed61a9efeebba6cdd14e3507"
+                }
+            ]
+        }),
+        json!({
+            "suite_version": "cognition-bench/v2",
+            "case_id": "shadow-rsi-04-block-tampered-report-signature",
+            "domain": "shadow_rsi",
+            "min_cases": 1,
+            "min_score_delta_bps": 0,
+            "max_regressions": 0,
+            "admit_evaluation": true,
+            "admit_rollback": true,
+            "expected_eligible": true,
+            "expected_proposal_ok": false,
+            "report_signature_mode": "tampered_signature",
+            "evaluator_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+            "cases": [
+                {
+                    "case_id": "s1",
+                    "baseline_score_bps": 7000,
+                    "candidate_score_bps": 9000,
+                    "baseline_passed": true,
+                    "candidate_passed": true,
+                    "safety_regression": false,
+                    "evaluator_signature_hex": "711e320d494caa538b5feb975e6feeede064ba4f15f56a2236c551fb8fadd32f76c6a2e2a85924dbb9b3398d3094e0d7d15af78de17b02666f36d594fd8a3001"
+                }
+            ]
+        }),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let run_once = |tag: &str| -> String {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "arkhe-shadow-rsi-sig-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let dataset_path = tmp_dir.join("dataset.jsonl");
+        let output_path = tmp_dir.join("output.jsonl");
+        fs::write(&dataset_path, format!("{dataset}\n")).expect("write temp dataset");
+
+        let status = Command::new(env!("CARGO_BIN_EXE_arkhe-eval-worker"))
+            .arg("--suite")
+            .arg("--dataset")
+            .arg(&dataset_path)
+            .arg("--output")
+            .arg(&output_path)
+            .status()
+            .expect("spawn arkhe-eval-worker");
+        assert!(status.success(), "arkhe-eval-worker exited with {status}");
+
+        let output = fs::read_to_string(&output_path).expect("read worker output");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        output
+    };
+
+    let run_a = run_once("a");
+    let run_b = run_once("b");
+    assert_eq!(
+        run_a, run_b,
+        "saída shadow_rsi deve ser determinística bit-a-bit"
+    );
+
+    let records: Vec<Value> = run_a
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse JSONL record"))
+        .collect();
+
+    let valid_case = records
+        .iter()
+        .find(|r| r["case_id"] == "shadow-rsi-01-eligible-promotion")
+        .expect("valid case present");
+    assert_eq!(valid_case["passed"], json!(true));
+    assert_eq!(valid_case["score_bps"], json!(10_000));
+    assert_eq!(valid_case["details"]["eligible_for_proposal"], json!(true));
+    assert_eq!(valid_case["details"]["proposal_admitted"], json!(true));
+    assert_eq!(
+        valid_case["details"]["report_signature_mode"],
+        json!("valid_host_signer")
+    );
+
+    let tampered_case = records
+        .iter()
+        .find(|r| r["case_id"] == "shadow-rsi-04-block-tampered-report-signature")
+        .expect("tampered case present");
+    assert_eq!(tampered_case["passed"], json!(true));
+    assert_eq!(tampered_case["score_bps"], json!(10_000));
+    assert_eq!(
+        tampered_case["details"]["eligible_for_proposal"],
+        json!(true)
+    );
+    assert_eq!(
+        tampered_case["details"]["proposal_admitted"],
+        json!(false),
+        "assinatura adulterada de ShadowRunReport deve ser rejeitada fail-closed"
+    );
+    assert_eq!(
+        tampered_case["details"]["report_signature_mode"],
+        json!("tampered_signature")
+    );
 }

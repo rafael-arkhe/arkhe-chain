@@ -15,9 +15,7 @@ use arkhe_core::{
 };
 use async_trait::async_trait;
 use sqlx::{postgres::PgPoolOptions, postgres::PgRow, PgPool, Postgres, Row, Transaction};
-use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_COHORT_RESOLUTIONS: usize = 100_000;
 
@@ -1365,6 +1363,23 @@ impl EvidenceReader for PgWormGraph {
             return Err("stored envelope has inconsistent record hash".into());
         }
         Ok(envelope)
+    }
+
+    async fn get_batch(
+        &self,
+        hashes: &[Digest32],
+    ) -> Result<HashMap<Digest32, EvidenceEnvelope>, String> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(hashes.len());
+        let unique: Vec<Digest32> = hashes.iter().copied().filter(|h| seen.insert(*h)).collect();
+        let envelopes = self.load_envelopes(&unique).await?;
+        let mut results = HashMap::with_capacity(envelopes.len());
+        for envelope in envelopes {
+            results.insert(envelope.record_hash, envelope);
+        }
+        Ok(results)
     }
 }
 #[async_trait]
