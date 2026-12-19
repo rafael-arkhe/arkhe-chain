@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from arkhe_runtime.orchestrator import AgenticCognitiveCycle
+from arkhe_runtime.shadow_evaluator import ShadowEvaluator, build_shadow_evaluator_from_env
 
 LOG = logging.getLogger("arkhe.broker")
 
@@ -256,10 +257,14 @@ def bind_service(
     telemetry: dict | None = None,
     cycle: AgenticCognitiveCycle | None = None,
     goal_token: str | None = None,
+    shadow_evaluator: ShadowEvaluator | None = None,
 ) -> BrokerService:
+    effective_cycle = cycle or AgenticCognitiveCycle(
+        shadow_evaluator=shadow_evaluator or build_shadow_evaluator_from_env()
+    )
     service = BrokerService(
         port,
-        cycle or AgenticCognitiveCycle(),
+        effective_cycle,
         telemetry or DEFAULT_TELEMETRY,
         goal_token=goal_token,
     )
