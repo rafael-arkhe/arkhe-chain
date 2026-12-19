@@ -11,6 +11,7 @@
 //! - 6. Offline verification (`arkhe-verify-core::federation`) + durable append-only `CorrelatedAuditSink`
 
 use crate::acal_monitor::{AcalMonitor, AcalMonitorService};
+use crate::effect_ledger::EffectLedgerState;
 use crate::emergent_aggregator::{
     CorrelatedAuditSink, EmergentEffectAggregator, EmergentPolicyBudget,
     FleetEmergentEffectAggregator, InMemoryCorrelatedAuditSink, NdjsonCorrelatedAuditSink,
@@ -62,7 +63,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     env,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
@@ -710,6 +711,243 @@ pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
 
 /// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
 pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
+
+/// Deriva o caminho determinístico do ledger append-only de reconciliação de quarentena
+/// acoplado ao `correlated_audit_path` configurado.
+#[must_use]
+pub fn derive_quarantine_reconciliation_path(correlated_audit_path: &Path) -> PathBuf {
+    let mut os_str = correlated_audit_path.as_os_str().to_os_string();
+    os_str.push(".quarantine_reconciliation.ndjson");
+    PathBuf::from(os_str)
+}
+
+/// Registro estruturado de falha de um peer durante o fan-out de `NetworkQuarantineOrder`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantinePeerFailure {
+    /// Identificador canônico do hub peer que falhou no fan-out.
+    pub hub_id: String,
+    /// Motivo determinístico da falha observada na propagação.
+    pub reason: String,
+}
+
+/// Representação JSON canônica de [`CrossValidationAttestation`] para persistência NDJSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQuarantineAttestation {
+    pub protocol_version: String,
+    pub hub_id: String,
+    pub region_id: String,
+    pub subject_digest_hex: String,
+    pub approved: bool,
+    pub verdict_code: i32,
+    pub attested_at_unix: i64,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl PersistedQuarantineAttestation {
+    /// Converte uma [`CrossValidationAttestation`] protobuf para o formato NDJSON persistido.
+    #[must_use]
+    pub fn from_proto(att: &CrossValidationAttestation) -> Self {
+        Self {
+            protocol_version: att.protocol_version.clone(),
+            hub_id: att.hub_id.clone(),
+            region_id: att.region_id.clone(),
+            subject_digest_hex: hex::encode(&att.subject_digest),
+            approved: att.approved,
+            verdict_code: att.verdict_code,
+            attested_at_unix: att.attested_at_unix,
+            canonical_digest_hex: hex::encode(&att.canonical_digest),
+            signer_public_key_hex: hex::encode(&att.signer_public_key),
+            signature_hex: hex::encode(&att.signature),
+        }
+    }
+
+    /// Reconstrói uma [`CrossValidationAttestation`] protobuf a partir da linha NDJSON persistida.
+    pub fn to_proto(&self) -> Result<CrossValidationAttestation, String> {
+        Ok(CrossValidationAttestation {
+            protocol_version: self.protocol_version.clone(),
+            hub_id: self.hub_id.clone(),
+            region_id: self.region_id.clone(),
+            subject_digest: hex::decode(&self.subject_digest_hex).map_err(|e| e.to_string())?,
+            approved: self.approved,
+            verdict_code: self.verdict_code,
+            attested_at_unix: self.attested_at_unix,
+            canonical_digest: hex::decode(&self.canonical_digest_hex).map_err(|e| e.to_string())?,
+            signer_public_key: hex::decode(&self.signer_public_key_hex)
+                .map_err(|e| e.to_string())?,
+            signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+/// Representação JSON canônica de [`NetworkQuarantineOrder`] para persistência NDJSON lossless.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQuarantineOrder {
+    pub protocol_version: String,
+    pub order_id: String,
+    pub issuer_hub_id: String,
+    pub region_id: String,
+    pub reason: String,
+    pub coherence_score_e6: u64,
+    pub threshold_e6: u64,
+    pub issued_at_unix: i64,
+    pub expires_at_unix: i64,
+    #[serde(default)]
+    pub attestations: Vec<PersistedQuarantineAttestation>,
+    pub canonical_digest_hex: String,
+    pub signer_public_key_hex: String,
+    pub signature_hex: String,
+}
+
+impl PersistedQuarantineOrder {
+    /// Converte uma [`NetworkQuarantineOrder`] protobuf para o formato NDJSON persistido.
+    #[must_use]
+    pub fn from_proto(order: &NetworkQuarantineOrder) -> Self {
+        Self {
+            protocol_version: order.protocol_version.clone(),
+            order_id: order.order_id.clone(),
+            issuer_hub_id: order.issuer_hub_id.clone(),
+            region_id: order.region_id.clone(),
+            reason: order.reason.clone(),
+            coherence_score_e6: order.coherence_score_e6,
+            threshold_e6: order.threshold_e6,
+            issued_at_unix: order.issued_at_unix,
+            expires_at_unix: order.expires_at_unix,
+            attestations: order
+                .attestations
+                .iter()
+                .map(PersistedQuarantineAttestation::from_proto)
+                .collect(),
+            canonical_digest_hex: hex::encode(&order.canonical_digest),
+            signer_public_key_hex: hex::encode(&order.signer_public_key),
+            signature_hex: hex::encode(&order.signature),
+        }
+    }
+
+    /// Reconstrói uma [`NetworkQuarantineOrder`] protobuf a partir da linha NDJSON persistida.
+    pub fn to_proto(&self) -> Result<NetworkQuarantineOrder, String> {
+        let mut attestations = Vec::with_capacity(self.attestations.len());
+        for att in &self.attestations {
+            attestations.push(att.to_proto()?);
+        }
+        Ok(NetworkQuarantineOrder {
+            protocol_version: self.protocol_version.clone(),
+            order_id: self.order_id.clone(),
+            issuer_hub_id: self.issuer_hub_id.clone(),
+            region_id: self.region_id.clone(),
+            reason: self.reason.clone(),
+            coherence_score_e6: self.coherence_score_e6,
+            threshold_e6: self.threshold_e6,
+            issued_at_unix: self.issued_at_unix,
+            expires_at_unix: self.expires_at_unix,
+            attestations,
+            canonical_digest: hex::decode(&self.canonical_digest_hex).map_err(|e| e.to_string())?,
+            signer_public_key: hex::decode(&self.signer_public_key_hex)
+                .map_err(|e| e.to_string())?,
+            signature: hex::decode(&self.signature_hex).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+/// Entrada append-only persistida no ledger de reconciliação de quarentena.
+///
+/// Reutiliza [`EffectLedgerState`] para registrar transições determinísticas
+/// `Prepare -> Execute -> Commit | ReconciliationRequired` (e `Compensate` na revogação).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineReconciliationEntry {
+    /// Identificador da ordem de quarentena (ou operação de revogação ACAL).
+    pub order_id: String,
+    /// Estado anterior do [`EffectLedgerState`] (`None` na entrada inicial `Prepare`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_state: Option<EffectLedgerState>,
+    /// Novo estado do [`EffectLedgerState`] após esta transição.
+    pub to_state: EffectLedgerState,
+    /// Ordem de quarentena completa (gravada na entrada `Prepare`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<PersistedQuarantineOrder>,
+    /// Lista de peers-alvo configurados para o fan-out desta ordem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_peers: Vec<String>,
+    /// Peers que confirmaram a ordem com `QuarantineAck` válido.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acked_peers: Vec<String>,
+    /// Peers que falharam durante o fan-out e exigem reconciliação.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_peers: Vec<QuarantinePeerFailure>,
+    /// Identificador da ordem ACAL limpa por uma entrada `Compensate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_order_id: Option<String>,
+    /// Carimbo de tempo Unix (segundos) em que a transição foi registrada.
+    pub recorded_at_unix: i64,
+    /// Motivo opcional associado à transição.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Estado projetado e reidratado de uma ordem de quarentena no ledger de reconciliação.
+#[derive(Debug, Clone)]
+pub struct QuarantineReconciliationRecord {
+    /// Identificador único da ordem de quarentena.
+    pub order_id: String,
+    /// Estado atual da ordem no [`EffectLedgerState`].
+    pub state: EffectLedgerState,
+    /// Ordem de quarentena assinada correspondente.
+    pub order: NetworkQuarantineOrder,
+    /// Peers-alvo configurados no momento do `Prepare`.
+    pub target_peers: Vec<String>,
+    /// Peers que já confirmaram a ordem com sucesso.
+    pub acked_peers: Vec<String>,
+    /// Peers com falha pendente de reconciliação.
+    pub failed_peers: Vec<QuarantinePeerFailure>,
+    /// Último carimbo de tempo Unix (segundos) atualizado.
+    pub updated_at_unix: i64,
+    /// Motivo opcional da última transição registrada.
+    pub reason: Option<String>,
+}
+
+/// Interface transacional append-only para persistência e reidratação do estado de quarentena
+/// e pendências de fan-out reutilizando [`EffectLedgerState`].
+pub trait QuarantineReconciliationLog: Send + Sync {
+    /// Registra o estado inicial [`EffectLedgerState::Prepare`] de uma [`NetworkQuarantineOrder`].
+    fn prepare(
+        &self,
+        order: NetworkQuarantineOrder,
+        target_peers: Vec<String>,
+        recorded_at_unix: i64,
+    ) -> Result<QuarantineReconciliationRecord, FederationError>;
+
+    /// Persiste uma transição validada de [`EffectLedgerState`] (`Prepare -> Execute`,
+    /// `Execute -> Commit`, `Execute -> ReconciliationRequired`, `ReconciliationRequired -> Commit`,
+    /// ou `Compensate`) para uma ordem existente.
+    fn transition(
+        &self,
+        order_id: &str,
+        to_state: EffectLedgerState,
+        acked_peers: Vec<String>,
+        failed_peers: Vec<QuarantinePeerFailure>,
+        reason: Option<String>,
+        recorded_at_unix: i64,
+    ) -> Result<QuarantineReconciliationRecord, FederationError>;
+
+    /// Retorna a [`NetworkQuarantineOrder`] ativa e ainda não expirada em `now_unix`, se houver.
+    fn active_quarantine(&self, now_unix: i64) -> Option<NetworkQuarantineOrder>;
+
+    /// Limpa de forma durável a quarentena local iniciada por falha ACAL (`acal-q-*`).
+    fn clear_acal_quarantine(&self, recorded_at_unix: i64) -> Result<bool, FederationError>;
+
+    /// Retorna todas as ordens cujo estado atual ainda não é terminal
+    /// (`Prepare`, `Execute` ou `ReconciliationRequired`), reidratadas inclusive após restart.
+    fn pending_reconciliations(
+        &self,
+    ) -> Result<Vec<QuarantineReconciliationRecord>, FederationError>;
+
+    /// Consulta o estado projetado mais recente para um `order_id` específico.
+    fn record_for_order(
+        &self,
+        order_id: &str,
+    ) -> Result<Option<QuarantineReconciliationRecord>, FederationError>;
+}
 
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
@@ -2589,10 +2827,15 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
                     let min_err = guard.values().copied().min().unwrap_or(0);
                     let max_err = guard.values().copied().max().unwrap_or(0);
                     let spread = max_err.saturating_sub(min_err);
-                    if spread > self.coordinator.max_cross_instance_calibration_divergence_e6 {
+                    if spread
+                        > self
+                            .coordinator
+                            .max_cross_instance_calibration_divergence_e6
+                    {
                         quarantine_triggers.push(format!(
                             "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
-                            self.coordinator.max_cross_instance_calibration_divergence_e6
+                            self.coordinator
+                                .max_cross_instance_calibration_divergence_e6
                         ));
                     }
                 }
