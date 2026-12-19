@@ -286,7 +286,42 @@
       </div>
     </div>
     <div class="card">
-      <h3>📡 Log de Eventos</h3>
+      <div class="event-log-header">
+        <h3><span aria-hidden="true">📡</span> Log de Eventos</h3>
+        <div class="event-log-controls" role="toolbar" aria-label="Controles de filtro e pausa do fluxo de eventos">
+          <label class="sr-only" for="eventSearch">Filtrar eventos por texto</label>
+          <input
+            id="eventSearch"
+            class="event-filter-input"
+            type="search"
+            placeholder="Filtrar eventos..."
+            aria-label="Filtrar eventos do fluxo ao vivo por texto"
+            autocomplete="off"
+          >
+          <label class="sr-only" for="eventTypeFilter">Filtrar por tipo de evento</label>
+          <select
+            id="eventTypeFilter"
+            class="event-filter-select"
+            aria-label="Filtrar fluxo ao vivo por tipo de evento"
+          >
+            <option value="all">Todos os tipos</option>
+            <option value="info">Informação</option>
+            <option value="success">Sucesso</option>
+            <option value="warn">Alerta</option>
+            <option value="error">Erro</option>
+          </select>
+          <button
+            id="eventPauseToggle"
+            class="btn event-pause-btn"
+            type="button"
+            aria-pressed="false"
+            aria-label="Pausar fluxo ao vivo de eventos"
+          >
+            <span id="eventPauseLabel">Pausar</span>
+            <span id="eventBufferedBadge" class="event-buffered-badge" aria-live="polite" hidden>0</span>
+          </button>
+        </div>
+      </div>
       <div id="event-log" role="log" aria-live="polite"><i>Conectando ao Telegraph...</i></div>
     </div>
   </div>

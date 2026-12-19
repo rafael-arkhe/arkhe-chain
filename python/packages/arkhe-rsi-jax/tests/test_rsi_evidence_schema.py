@@ -1069,7 +1069,11 @@ def test_dream_rsi_calibrates_via_rust_acal_ipc_v2(tmp_path, monkeypatch):
 
     bundle = result["evidence_bundle"]
     extensions = result["extensions"]
-    acal_block = result["acal_calibration"]
+    assert "acal_calibration" not in result
+    acal_block = result["acal_ipc_calibration"]
+    assert isinstance(acal_block, dict)
+    assert isinstance(result["report"]["acal_calibration"], dict)
+    assert "ece_bps" in result["report"]["acal_calibration"]
 
     assert "acal_ipc_calibration" in extensions
     assert acal_block["acal_ipc"]["schema_version"] == rsi_evidence.ACAL_IPC_SCHEMA_VERSION

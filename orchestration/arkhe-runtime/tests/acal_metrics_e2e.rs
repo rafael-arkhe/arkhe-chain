@@ -3,8 +3,9 @@
 //! validando tanto as séries canônicas de SLO (`arkhe-observability`) quanto os contadores
 //! e histogramas de telemetria ACAL, sem mocks que ocultem o recorder compartilhado.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arkhe_cognition_bridge::{BridgeConfig, PythonCognitionBridge, TelemetryInput};
@@ -47,6 +48,12 @@ use tower::ServiceExt;
 
 const TEST_BEARER_TOKEN: &str = "acal-metrics-e2e-bearer-token";
 const TEST_ACTOR: &str = "cognitive-operator";
+
+/// Serializa testes deste binário que compartilham o recorder global Prometheus.
+fn metrics_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 fn sample_intent(nonce: &[u8], claimed_created_at: i64) -> WorkIntent {
     WorkIntent {
@@ -211,6 +218,8 @@ fn build_live_state(
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        #[cfg(feature = "cognition-full")]
+        cognitive_surface: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: monitor,
     })
@@ -279,6 +288,7 @@ fn prometheus_sample_value(
 #[tokio::test]
 async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on_prometheus_scrape()
 {
+    let _guard = metrics_test_lock().lock().await;
     let python_bin = std::env::var("ARKHE_PYTHON_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("python3"));
@@ -791,6 +801,287 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
         assert!(
             !metrics_after_rejections.contains(forbidden),
             "GET /metrics vazou token/identificador proibido: {forbidden}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Extrai os blocos YAML de cada job sob `scrape_configs:` em `prometheus.yml`.
+fn parse_prometheus_scrape_jobs(
+    prometheus_yaml: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut jobs = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut in_scrape_configs = false;
+    let mut current_job: Option<String> = None;
+
+    for raw_line in prometheus_yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let without_comment = line.split('#').next().unwrap_or("");
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = without_comment.len() - without_comment.trim_start_matches(' ').len();
+        if indent == 0 {
+            in_scrape_configs = trimmed == "scrape_configs:";
+            current_job = None;
+            continue;
+        }
+        if !in_scrape_configs {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- job_name:") {
+            let name = rest.trim().trim_matches(&['"', '\''][..]).to_string();
+            current_job = Some(name.clone());
+            jobs.entry(name)
+                .or_default()
+                .push(without_comment.to_string());
+        } else if let Some(ref name) = current_job {
+            jobs.entry(name.clone())
+                .or_default()
+                .push(without_comment.to_string());
+        }
+    }
+
+    jobs.into_iter()
+        .map(|(k, lines)| (k, lines.join("\n")))
+        .collect()
+}
+
+/// Extrai todos os identificadores `arkhe_acal_*` referenciados no grupo
+/// `arkhe_acal_slo_rules` de `ops/prometheus/slo-rules.yml`.
+fn extract_acal_slo_metrics(slo_rules_yaml: &str) -> BTreeSet<String> {
+    let mut in_acal_group = false;
+    let mut acal_block = String::new();
+
+    for raw_line in slo_rules_yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- name:") {
+            let group_name = rest.trim().trim_matches(&['"', '\''][..]);
+            if group_name == "arkhe_acal_slo_rules" {
+                in_acal_group = true;
+                continue;
+            } else if in_acal_group {
+                break;
+            }
+        }
+        if in_acal_group {
+            acal_block.push_str(line);
+            acal_block.push('\n');
+        }
+    }
+
+    let mut metrics = BTreeSet::new();
+    let bytes = acal_block.as_bytes();
+    let prefix = b"arkhe_acal_";
+    let mut idx = 0;
+    while idx + prefix.len() <= bytes.len() {
+        if &bytes[idx..idx + prefix.len()] == prefix {
+            let prev_is_ident =
+                idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            if !prev_is_ident {
+                let mut end = idx + prefix.len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                metrics.insert(acal_block[idx..end].to_string());
+                idx = end;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    metrics
+}
+
+#[tokio::test]
+async fn prometheus_live_config_scrapes_runtime_acal_metrics() {
+    let _guard = metrics_test_lock().lock().await;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("CARGO_MANIFEST_DIR deve estar em orchestration/arkhe-runtime")
+        .to_path_buf();
+
+    let prom_path = repo_root.join("ops/prometheus/prometheus.yml");
+    let slo_path = repo_root.join("ops/prometheus/slo-rules.yml");
+    let prom_yaml = std::fs::read_to_string(&prom_path)
+        .expect("ops/prometheus/prometheus.yml deve existir e ser legível");
+    let slo_yaml = std::fs::read_to_string(&slo_path)
+        .expect("ops/prometheus/slo-rules.yml deve existir e ser legível");
+
+    // 1. Valida que ops/prometheus/prometheus.yml declara scrape ativo para runtime:8080
+    //    e mcp:8787 em /metrics preservando honor_labels: true.
+    let jobs = parse_prometheus_scrape_jobs(&prom_yaml);
+    let runtime_job = jobs.get("arkhe-runtime").expect(
+        "ops/prometheus/prometheus.yml deve declarar scrape job `arkhe-runtime` apontando para runtime:8080",
+    );
+    assert!(
+        runtime_job.contains("runtime:8080"),
+        "job `arkhe-runtime` deve coletar target `runtime:8080`:\n{runtime_job}"
+    );
+    assert!(
+        runtime_job
+            .lines()
+            .any(|l| l.trim() == "honor_labels: true"),
+        "job `arkhe-runtime` deve preservar `honor_labels: true` para manter service=\"arkhe-runtime\":\n{runtime_job}"
+    );
+    assert!(
+        !runtime_job.contains("metrics_path:")
+            || runtime_job
+                .lines()
+                .any(|l| l.trim() == "metrics_path: /metrics"),
+        "job `arkhe-runtime` deve apontar para `/metrics`:\n{runtime_job}"
+    );
+
+    let mcp_job = jobs.get("arkhe-provenance-mcp").expect(
+        "ops/prometheus/prometheus.yml deve declarar scrape job `arkhe-provenance-mcp` apontando para mcp:8787",
+    );
+    assert!(
+        mcp_job.contains("mcp:8787"),
+        "job `arkhe-provenance-mcp` deve coletar target `mcp:8787`:\n{mcp_job}"
+    );
+    assert!(
+        mcp_job.lines().any(|l| l.trim() == "honor_labels: true"),
+        "job `arkhe-provenance-mcp` deve preservar `honor_labels: true`:\n{mcp_job}"
+    );
+    assert!(
+        !mcp_job.contains("metrics_path:")
+            || mcp_job
+                .lines()
+                .any(|l| l.trim() == "metrics_path: /metrics"),
+        "job `arkhe-provenance-mcp` deve apontar para `/metrics`:\n{mcp_job}"
+    );
+
+    // 2. Extrai todas as séries arkhe_acal_* referenciadas por arkhe_acal_slo_rules.
+    let slo_metrics = extract_acal_slo_metrics(&slo_yaml);
+    assert!(
+        !slo_metrics.is_empty(),
+        "arkhe_acal_slo_rules deve referenciar séries arkhe_acal_* em ops/prometheus/slo-rules.yml"
+    );
+    for expected in [
+        ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+        ACAL_CALIBRATION_ERROR_METRIC,
+        ACAL_METACOGNITIVE_NOISE_METRIC,
+        ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+    ] {
+        assert!(
+            slo_metrics.contains(expected),
+            "esperava métrica {expected} no grupo arkhe_acal_slo_rules; extraídas: {slo_metrics:?}"
+        );
+    }
+
+    // 3. Exercita o runtime real (avaliação válida + rejeição fail-closed) e verifica que
+    //    GET /metrics (sem token, igual ao scrape do Prometheus live) expõe todas as séries
+    //    referenciadas em arkhe_acal_slo_rules com service="arkhe-runtime".
+    let python_bin = std::env::var("ARKHE_PYTHON_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("python3"));
+    let temp_dir = std::env::temp_dir().join(format!(
+        "arkhe_acal_prometheus_contract_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("deve criar diretório temporário");
+
+    write_acal_worker(
+        &temp_dir,
+        "acal_prom_valid_worker",
+        "acal-ipc/v2",
+        "DERIVADO",
+        7_500,
+        7_100,
+    );
+    write_acal_worker(
+        &temp_dir,
+        "acal_prom_invalid_worker",
+        "acal-ipc/v1",
+        "DERIVADO",
+        7_500,
+        7_500,
+    );
+
+    let intent_valid = sample_intent(b"acal-prom-contract-valid-1", 1_100);
+    let intent_invalid = sample_intent(b"acal-prom-contract-invalid-2", 1_101);
+    let intents = vec![intent_valid.clone(), intent_invalid.clone()];
+
+    let make_bridge = |module_name: &str| {
+        PythonCognitionBridge::new(BridgeConfig {
+            python_bin: python_bin.clone(),
+            runtime_dir: temp_dir.clone(),
+            worker_module: module_name.into(),
+            wall_timeout: Duration::from_secs(5),
+            ..BridgeConfig::default()
+        })
+    };
+
+    let valid_app = build_router(build_live_state(
+        &intents,
+        make_bridge("acal_prom_valid_worker"),
+        Arc::new(AcalMonitorService::new()),
+    ));
+    let valid_resp = valid_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_valid,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work válido deve responder");
+    assert_ne!(valid_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let invalid_app = build_router(build_live_state(
+        &intents,
+        make_bridge("acal_prom_invalid_worker"),
+        Arc::new(AcalMonitorService::new()),
+    ));
+    let invalid_resp = invalid_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_invalid,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work inválido deve responder");
+    assert_eq!(invalid_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let metrics_payload = scrape_prometheus(&valid_app).await;
+    for metric_name in &slo_metrics {
+        let sample = prometheus_sample_value(
+            &metrics_payload,
+            metric_name,
+            &[(LABEL_SERVICE, ACAL_SERVICE_LABEL)],
+        );
+        assert!(
+            sample.is_some(),
+            "métrica `{metric_name}` referenciada em `arkhe_acal_slo_rules` não foi encontrada com service=\"{ACAL_SERVICE_LABEL}\" em GET /metrics:\n{metrics_payload}"
         );
     }
 

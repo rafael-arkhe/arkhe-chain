@@ -941,12 +941,17 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
 def test_shadow_evaluator_interface_contracts():
     from arkhe_runtime.shadow_evaluator import (
         SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicEffectSimulator,
+        InProcessShadowBackend,
         ShadowActionRequest,
         ShadowBackend,
+        ShadowBackendError,
         ShadowDivergenceReason,
         ShadowEffectSnapshot,
         ShadowEvaluator,
+        ShadowSimulator,
         ShadowVerdict,
+        build_shadow_evaluator_from_env,
     )
 
     class _StubBackend:
@@ -968,8 +973,11 @@ def test_shadow_evaluator_interface_contracts():
 
     backend = _StubBackend()
     evaluator = _StubEvaluator()
+    simulator = DeterministicEffectSimulator()
     assert isinstance(backend, ShadowBackend)
     assert isinstance(evaluator, ShadowEvaluator)
+    assert isinstance(simulator, ShadowSimulator)
+    assert callable(build_shadow_evaluator_from_env)
 
     expected = ShadowEffectSnapshot(
         action="THROTTLE_INGRESS",
@@ -984,6 +992,9 @@ def test_shadow_evaluator_interface_contracts():
         telemetry=dict(NOMINAL),
         expected_effect=expected,
     )
+    # Contrato obrigatório: InProcessShadowBackend sem simulador vinculado falha fechado.
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        InProcessShadowBackend().simulate(req)
     verdict = evaluator.evaluate(req)
     assert verdict.is_converged is True
     assert verdict.status == "Converged"
@@ -1010,15 +1021,17 @@ def test_shadow_evaluator_interface_contracts():
 def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
     from arkhe_runtime.shadow_evaluator import (
         SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicEffectSimulator,
         DeterministicShadowEvaluator,
         InProcessShadowBackend,
         ShadowActionRequest,
         ShadowBackendError,
         ShadowEffectSnapshot,
+        build_shadow_evaluator_from_env,
         canonical_effect_digest,
     )
 
-    metrics = {"cpu_usage": 30.0, "network_latency": 20.0}
+    metrics = {"cpu_usage": 35.0, "network_latency": 25.0, "memory_usage": 45.0}
     digest = canonical_effect_digest(
         action="THROTTLE_INGRESS",
         modified_targets=("body.telemetry",),
@@ -1041,8 +1054,16 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
         expected_effect=expected,
     )
 
-    # 1. Backend in-process converge de forma determinística em < 10 ms
-    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend())
+    # 0. Backend in-process sem simulador ou modo 'echo' em produção falha fechado
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        DeterministicShadowEvaluator(InProcessShadowBackend()).evaluate(req)
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        build_shadow_evaluator_from_env({"ARKHE_SHADOW_BACKEND": "echo"})
+
+    # 1. Backend in-process com simulador determinístico real converge em < 10 ms
+    evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=DeterministicEffectSimulator())
+    )
     verdict = evaluator.evaluate(req)
     assert verdict.is_converged is True
     assert verdict.elapsed_ms < 10.0
@@ -1297,3 +1318,114 @@ def test_kvm_virtax_shadow_backend_enforces_airgap_and_fails_closed(tmp_path):
     )
     with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
         missing_backend.simulate(req)
+
+
+def test_orchestrator_halts_when_in_process_shadow_unbound_or_diverged():
+    from arkhe_runtime.shadow_evaluator import (
+        DeterministicEffectSimulator,
+        DeterministicShadowEvaluator,
+        InProcessShadowBackend,
+        ShadowActionRequest,
+        ShadowEffectSnapshot,
+    )
+
+    # 1. InProcessShadowBackend sem simulador vinculado deve disparar HALT fail-closed no step().
+    body_unbound = _RecordingBody()
+    cycle_unbound = AgenticCognitiveCycle(
+        body=body_unbound,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        shadow_evaluator=DeterministicShadowEvaluator(InProcessShadowBackend()),
+        authority_key_registry=_orch_key_registry(),
+    )
+    report_unbound = cycle_unbound.step(NOMINAL, authority_token=_orch_authority_token())
+    assert report_unbound["halted"] is True
+    assert report_unbound["actuation_allowed"] is False
+    assert report_unbound["l4_gate"]["action"] == "halt"
+    assert cycle_unbound.halted is True
+    assert cycle_unbound.halt_reason is not None
+    assert "FAIL_CLOSED" in cycle_unbound.halt_reason
+    assert len(body_unbound.apply_calls) == 0
+
+    # 2. Simulador determinístico real com política restritiva de alvos detecta divergência real e trava HALT.
+    body_diverged = _RecordingBody()
+    restrictive_sim = DeterministicEffectSimulator(allowed_targets=("sandbox.only",))
+    cycle_diverged = AgenticCognitiveCycle(
+        body=body_diverged,  # type: ignore[arg-type]
+        action_gate_client=LocalActionGateClient(seam_s7_enabled=True),
+        strict_onchain_finality=False,
+        shadow_evaluator=DeterministicShadowEvaluator(
+            InProcessShadowBackend(simulator=restrictive_sim)
+        ),
+        authority_key_registry=_orch_key_registry(),
+    )
+    report_diverged = cycle_diverged.step(NOMINAL, authority_token=_orch_authority_token())
+    assert report_diverged["halted"] is True
+    assert report_diverged["actuation_allowed"] is False
+    assert report_diverged["shadow_evaluation"]["status"] == "Diverged"
+    assert len(body_diverged.apply_calls) == 0
+
+    # 3. Digest adulterado em expected_effect não é ecoado pelo simulador determinístico real.
+    forged_req = ShadowActionRequest(
+        action="THROTTLE_INGRESS",
+        goal="STABILIZE",
+        anchor="NOMINAL",
+        step_index=1,
+        telemetry=dict(NOMINAL),
+        expected_effect=ShadowEffectSnapshot(
+            action="THROTTLE_INGRESS",
+            digest="0" * 64,
+            modified_targets=("body.telemetry",),
+            safety_invariants_ok=True,
+            metrics={"cpu_usage": 35.0, "network_latency": 25.0, "memory_usage": 45.0},
+        ),
+    )
+    real_eval = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=DeterministicEffectSimulator())
+    )
+    forged_verdict = real_eval.evaluate(forged_req)
+    assert forged_verdict.is_converged is False
+    assert forged_verdict.status == "Diverged"
+
+
+def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch):
+    from arkhe_runtime.shadow_evaluator import (
+        KvmVirtaxShadowBackend,
+        ShadowBackendError,
+        build_shadow_evaluator_from_env,
+    )
+
+    fake_disk = tmp_path / "arkhe-base.qcow2"
+    fake_disk.write_bytes(b"FAKE_QCOW2")
+    fake_boot = tmp_path / "vm-boot.py"
+    fake_boot.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+    # 1. Configuração KVM inválida (sem script explícito) falha fechado em vez de usar tools/vm/vm-boot.py.
+    monkeypatch.setenv("ARKHE_SHADOW_BACKEND", "kvm")
+    monkeypatch.delenv("ARKHE_SHADOW_VM_BOOT_SCRIPT", raising=False)
+    monkeypatch.delenv("ARKHE_SHADOW_BASE_DISK", raising=False)
+
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        build_shadow_evaluator_from_env()
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        bind_service(0)
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        handle_request({"telemetry": NOMINAL})
+
+    # 2. Configuração KVM válida conecta KvmVirtaxShadowBackend no broker_service, orchestrator e bridge_worker.
+    monkeypatch.setenv("ARKHE_SHADOW_VM_BOOT_SCRIPT", str(fake_boot))
+    monkeypatch.setenv("ARKHE_SHADOW_BASE_DISK", str(fake_disk))
+    monkeypatch.setenv("ARKHE_SHADOW_TIMEOUT_SECS", "15")
+
+    service = bind_service(0)
+    try:
+        assert isinstance(service.cycle.shadow_evaluator.backend, KvmVirtaxShadowBackend)
+        assert service.cycle.shadow_evaluator.backend.config.vm_boot_script == fake_boot
+        assert service.cycle.shadow_evaluator.backend.config.base_disk == fake_disk
+        assert service.cycle.shadow_evaluator.backend.config.timeout_secs == 15.0
+    finally:
+        service.server_close()
+
+    # bridge_worker instancia AgenticCognitiveCycle usando build_shadow_evaluator_from_env().
+    resp = handle_request({"telemetry": NOMINAL})
+    assert resp["l4_gate"]["allowed"] is True
