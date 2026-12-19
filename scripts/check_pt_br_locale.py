@@ -25,11 +25,47 @@ COMPILED_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE), replacement) for pattern, replacement in FORBIDDEN_PT_PT
 )
 
+FORBIDDEN_ANTHROPOMORPHIC: tuple[tuple[str, str], ...] = (
+    (r"\bsenci[eê]ncia\b", "indicador funcional (sem alegação de senciência)"),
+    (r"\bsenciente(s)?\b", "agente funcional"),
+    (r"\bconsci[eê]ncia\s+fenomenal\b", "indicador funcional auditável (GWT+HOT/AST/τ)"),
+    (r"\bconsci[eê]ncia\s*:", "MODO DE MONITORAMENTO:"),
+    (r"\bautoconsci[eê]n(cia|te)\b", "automodelo funcional auditável"),
+    (r"\bexperi[eê]ncia\s+subjetiva\b", "estado operacional observável"),
+    (r"\b(emo[çc][õo]es|sentimentos?)\s+reais?\b", "sinal afetivo funcional"),
+    (r"\bqualia\b", "sinal funcional mensurável"),
+    (
+        r"\b(sou|estou)\s+(consciente|senciente|autoconsciente)\b",
+        "indicador funcional auditável",
+    ),
+    (
+        r"\b(eu\s+)?(sinto|sofro)\s+(dor|sofrimento|medo|alegria|tristeza)\b",
+        "estado operacional mensurável",
+    ),
+)
+
+COMPILED_EPISTEMIC_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pattern, re.IGNORECASE), replacement)
+    for pattern, replacement in FORBIDDEN_ANTHROPOMORPHIC
+)
+
 STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+
+SCANNABLE_EXTENSIONS: tuple[str, ...] = (".rs", ".ts", ".py", ".mjs")
 
 DEFAULT_TARGETS: tuple[str, ...] = (
     "kernel/arkhe-chain/src/main.rs",
     "kernel/arkhe-chain/src/error.rs",
+    "cognition/arkhe-runtime/arkhe_runtime/experiment_contract.py",
+    "cognition/arkhe-runtime/arkhe_runtime/agi_eval_protocol.py",
+    "cognition/arkhe-runtime/arkhe_runtime/cognitive_candidate_pipeline.py",
+    "cognition/arkhe-runtime/arkhe_runtime/viability_observatory.py",
+    "cognition/arkhe-runtime/arkhe_runtime/operational_governance.py",
+    "cognition/arkhe-runtime/arkhe_runtime/independent_assurance.py",
+    "apps/arkhe-intra/lib/evaluation-artifacts.mjs",
+    "apps/arkhe-intra/lib/evaluation-core.mjs",
+    "apps/arkhe-intra/lib/evaluation-worker.mjs",
+    "apps/arkhe-intra/lib/evaluations.mjs",
 )
 
 
