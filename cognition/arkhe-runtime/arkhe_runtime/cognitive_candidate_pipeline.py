@@ -44,6 +44,7 @@ from arkhe_runtime.agi_eval_protocol import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
 from arkhe_runtime.experiment_contract import (
+    EXPERIMENT_CONTRACT_SCHEMA_VERSION,
     ArtifactKind,
     EpistemicTypeViolationError,
     ExperimentContractError,
@@ -212,6 +213,146 @@ class CandidateProposal:
 
 
 @dataclass(frozen=True)
+class CanonicalCandidateIntake:
+    """Interface canônica única de entrada de candidato vinculada ao `ExperimentContract` F1.
+
+    Substitui adaptadores paralelos de entrada de candidato sem vínculo obrigatório ao
+    `ExperimentManifest` canônico (`experiment_contract.py`), exigindo ancoragem explícita
+    em `experiment_id`, `manifest_digest`, `dependency_root_digest` e
+    `contract_schema_version`.
+    """
+
+    proposal: CandidateProposal
+    manifest: ExperimentManifest
+    contract_schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    experiment_id: str = ""
+    manifest_digest: str = ""
+    dependency_root_digest: str = ""
+
+    @classmethod
+    def from_experiment_contract(
+        cls,
+        proposal: CandidateProposal,
+        manifest: ExperimentManifest,
+    ) -> CanonicalCandidateIntake:
+        """Constrói uma entrada canônica de candidato ancorada ao `ExperimentManifest` F1."""
+        if not isinstance(manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "CanonicalCandidateIntake exige ExperimentManifest F1 válido (ExperimentContract).",
+                reason="missing_canonical_experiment_contract",
+            )
+        manifest.validate()
+        if not isinstance(proposal, CandidateProposal):
+            raise CognitivePipelineError(
+                "CandidateProposal válida é obrigatória para CanonicalCandidateIntake.",
+                reason="invalid_candidate_proposal",
+            )
+        intake = cls(
+            proposal=proposal,
+            manifest=manifest,
+            contract_schema_version=EXPERIMENT_CONTRACT_SCHEMA_VERSION,
+            experiment_id=manifest.experiment_id.strip(),
+            manifest_digest=manifest.artifact_digest(),
+            dependency_root_digest=manifest.dependency_graph().root_digest(),
+        )
+        return intake.validate(expected_manifest=manifest)
+
+    def validate(
+        self,
+        *,
+        expected_manifest: ExperimentManifest | None = None,
+    ) -> CanonicalCandidateIntake:
+        """Valida em modo fail-closed o vínculo obrigatório com o `ExperimentContract` F1."""
+        if not isinstance(self.manifest, ExperimentManifest):
+            raise InvalidManifestRequirementError(
+                "CanonicalCandidateIntake exige ExperimentManifest F1 válido (ExperimentContract).",
+                reason="missing_canonical_experiment_contract",
+            )
+        self.manifest.validate()
+
+        if self.contract_schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
+            raise InvalidManifestRequirementError(
+                "Versão de schema do ExperimentContract divergente no CanonicalCandidateIntake.",
+                reason="invalid_experiment_contract_schema_version",
+            )
+
+        expected_exp_id = self.manifest.experiment_id.strip()
+        expected_manifest_digest = self.manifest.artifact_digest()
+        expected_dep_root = self.manifest.dependency_graph().root_digest()
+
+        if self.experiment_id != expected_exp_id:
+            raise InvalidManifestRequirementError(
+                "experiment_id do CanonicalCandidateIntake diverge do ExperimentManifest F1.",
+                reason="intake_experiment_id_mismatch",
+            )
+        if self.manifest_digest != expected_manifest_digest:
+            raise InvalidManifestRequirementError(
+                "manifest_digest do CanonicalCandidateIntake diverge do ExperimentManifest F1.",
+                reason="intake_manifest_digest_mismatch",
+            )
+        if self.dependency_root_digest != expected_dep_root:
+            raise InvalidManifestRequirementError(
+                "dependency_root_digest do CanonicalCandidateIntake diverge do ExperimentManifest F1.",
+                reason="intake_dependency_root_mismatch",
+            )
+
+        if not isinstance(self.proposal, CandidateProposal):
+            raise CognitivePipelineError(
+                "CandidateProposal válida é obrigatória no CanonicalCandidateIntake.",
+                reason="invalid_candidate_proposal",
+            )
+
+        if isinstance(self.proposal.runtime_context, Mapping):
+            ctx_contract_checks = (
+                ("experiment_id", expected_exp_id, "runtime_context_experiment_id_mismatch"),
+                (
+                    "manifest_digest",
+                    expected_manifest_digest,
+                    "runtime_context_manifest_digest_mismatch",
+                ),
+                (
+                    "dependency_root_digest",
+                    expected_dep_root,
+                    "runtime_context_dependency_root_mismatch",
+                ),
+                (
+                    "contract_schema_version",
+                    EXPERIMENT_CONTRACT_SCHEMA_VERSION,
+                    "runtime_context_contract_schema_mismatch",
+                ),
+            )
+            for key, expected_value, reason in ctx_contract_checks:
+                if key in self.proposal.runtime_context:
+                    raw_val = self.proposal.runtime_context[key]
+                    if not isinstance(raw_val, str) or raw_val.strip() != expected_value:
+                        raise InvalidManifestRequirementError(
+                            f"Metadado de contrato '{key}' em runtime_context diverge do "
+                            "ExperimentManifest F1 canônico.",
+                            reason=reason,
+                        )
+
+        if expected_manifest is not None:
+            if not isinstance(expected_manifest, ExperimentManifest):
+                raise InvalidManifestRequirementError(
+                    "expected_manifest deve ser ExperimentManifest F1 válido.",
+                    reason="missing_f1_manifest",
+                )
+            expected_manifest.validate()
+            if (
+                self.experiment_id != expected_manifest.experiment_id.strip()
+                or self.manifest_digest != expected_manifest.artifact_digest()
+                or self.dependency_root_digest != expected_manifest.dependency_graph().root_digest()
+            ):
+                raise InvalidManifestRequirementError(
+                    "CanonicalCandidateIntake está vinculado a um ExperimentManifest F1 "
+                    "diferente do contrato ativo no pipeline.",
+                    reason="intake_contract_mismatch_with_pipeline_manifest",
+                )
+
+        return self
+
+
+@dataclass(frozen=True)
 class IsolatedEvaluableContext:
     """Contexto sanitizado de execução avaliável isolada do candidato cognitivo."""
 
@@ -220,6 +361,10 @@ class IsolatedEvaluableContext:
     sanitized_payload: Mapping[str, Any]
     evaluator_credentials_isolated: bool = True
     held_out_isolated: bool = True
+    experiment_id: str = ""
+    manifest_digest: str = ""
+    dependency_root_digest: str = ""
+    contract_schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
 
 
 @dataclass(frozen=True)
@@ -399,9 +544,14 @@ def _validate_pipeline_actor(actor: Any, expected_role: PipelineRole) -> tuple[s
 def assert_four_role_separation(
     roster: RoleSeparationRoster,
     *,
-    manifest: ExperimentManifest | None = None,
+    manifest: ExperimentManifest,
 ) -> None:
     """Valida em modo fail-closed a separação estrita dos 4 papéis (`F0-I04`, `F0-I07`)."""
+    if not isinstance(manifest, ExperimentManifest):
+        raise InvalidManifestRequirementError(
+            "ExperimentManifest F1 válido é obrigatório para validação de papéis.",
+            reason="missing_f1_manifest",
+        )
     if not isinstance(roster, RoleSeparationRoster):
         raise RoleSeparationViolationError(
             "RoleSeparationRoster válido com os 4 papéis distintos é obrigatório.",
@@ -451,42 +601,36 @@ def assert_four_role_separation(
             )
         seen_processes[process_id] = expected_role
 
-    if manifest is not None:
-        if not isinstance(manifest, ExperimentManifest):
-            raise InvalidManifestRequirementError(
-                "ExperimentManifest F1 válido é obrigatório para validação de papéis.",
-                reason="missing_f1_manifest",
-            )
-        manifest.validate()
-        assert_independent_evaluator(manifest.executor, manifest.evaluator)
+    manifest.validate()
+    assert_independent_evaluator(manifest.executor, manifest.evaluator)
 
-        m_eval_id = manifest.evaluator.actor_id.strip().lower()
-        m_eval_cred = manifest.evaluator.credential_id.strip().lower()
-        m_eval_proc = manifest.evaluator.process_id.strip().lower()
-        r_eval_id, r_eval_cred, r_eval_proc = normalized[PipelineRole.INDEPENDENT_EVALUATOR]
+    m_eval_id = manifest.evaluator.actor_id.strip().lower()
+    m_eval_cred = manifest.evaluator.credential_id.strip().lower()
+    m_eval_proc = manifest.evaluator.process_id.strip().lower()
+    r_eval_id, r_eval_cred, r_eval_proc = normalized[PipelineRole.INDEPENDENT_EVALUATOR]
 
-        if (r_eval_id, r_eval_cred, r_eval_proc) != (m_eval_id, m_eval_cred, m_eval_proc):
+    if (r_eval_id, r_eval_cred, r_eval_proc) != (m_eval_id, m_eval_cred, m_eval_proc):
+        raise RoleSeparationViolationError(
+            "O papel independent_evaluator deve corresponder exatamente ao avaliador "
+            "declarado no ExperimentManifest F1.",
+            reason="evaluator_manifest_mismatch",
+        )
+
+    m_exec_id = manifest.executor.actor_id.strip().lower()
+    m_exec_cred = manifest.executor.credential_id.strip().lower()
+    m_exec_proc = manifest.executor.process_id.strip().lower()
+
+    for protected_role in (
+        PipelineRole.INDEPENDENT_EVALUATOR,
+        PipelineRole.PROMOTION_GOVERNOR,
+    ):
+        r_id, r_cred, r_proc = normalized[protected_role]
+        if r_id == m_exec_id or r_cred == m_exec_cred or r_proc == m_exec_proc:
             raise RoleSeparationViolationError(
-                "O papel independent_evaluator deve corresponder exatamente ao avaliador "
-                "declarado no ExperimentManifest F1.",
-                reason="evaluator_manifest_mismatch",
+                f"Papel '{protected_role.value}' não pode compartilhar identidade, credencial "
+                f"ou processo com o executor do manifesto F1 (F0-I04).",
+                reason="protected_role_collides_with_manifest_executor",
             )
-
-        m_exec_id = manifest.executor.actor_id.strip().lower()
-        m_exec_cred = manifest.executor.credential_id.strip().lower()
-        m_exec_proc = manifest.executor.process_id.strip().lower()
-
-        for protected_role in (
-            PipelineRole.INDEPENDENT_EVALUATOR,
-            PipelineRole.PROMOTION_GOVERNOR,
-        ):
-            r_id, r_cred, r_proc = normalized[protected_role]
-            if r_id == m_exec_id or r_cred == m_exec_cred or r_proc == m_exec_proc:
-                raise RoleSeparationViolationError(
-                    f"Papel '{protected_role.value}' não pode compartilhar identidade, credencial "
-                    f"ou processo com o executor do manifesto F1 (F0-I04).",
-                    reason="protected_role_collides_with_manifest_executor",
-                )
 
 
 def verify_frozen_baseline(
@@ -562,17 +706,20 @@ def verify_frozen_baseline(
 
 
 def build_isolated_evaluable_context(
-    proposal: CandidateProposal,
+    intake: CanonicalCandidateIntake,
     *,
     custody_manifest: HeldOutCustodyManifest | None = None,
     forbidden_markers: Sequence[str] = (),
 ) -> IsolatedEvaluableContext:
-    """Constrói contexto avaliável isolado sem segredos do avaliador nem split `held_out`."""
-    if not isinstance(proposal, CandidateProposal):
-        raise IsolatedRuntimeViolationError(
-            "CandidateProposal válida é obrigatória para o modo avaliável isolado.",
-            reason="invalid_candidate_proposal",
+    """Constrói contexto avaliável isolado a partir do `CanonicalCandidateIntake` canônico."""
+    if not isinstance(intake, CanonicalCandidateIntake):
+        raise InvalidManifestRequirementError(
+            "build_isolated_evaluable_context exige CanonicalCandidateIntake vinculado ao "
+            "ExperimentContract F1 (adaptadores paralelos de candidato foram removidos).",
+            reason="canonical_candidate_intake_required",
         )
+    valid_intake = intake.validate()
+    proposal = valid_intake.proposal
     candidate_id = _require_non_empty_str(proposal.candidate_id, "candidate_id")
     if not isinstance(proposal.runtime_context, Mapping):
         raise IsolatedRuntimeViolationError(
@@ -620,6 +767,10 @@ def build_isolated_evaluable_context(
         sanitized_payload=dict(proposal.runtime_context),
         evaluator_credentials_isolated=True,
         held_out_isolated=True,
+        experiment_id=valid_intake.experiment_id,
+        manifest_digest=valid_intake.manifest_digest,
+        dependency_root_digest=valid_intake.dependency_root_digest,
+        contract_schema_version=valid_intake.contract_schema_version,
     )
 
 
@@ -812,12 +963,19 @@ class CognitiveCandidatePipeline:
     def harness(self) -> AgiEvaluationHarness:
         return self._harness
 
-    def _validate_proposal(self, proposal: CandidateProposal) -> None:
-        if not isinstance(proposal, CandidateProposal):
-            raise CognitivePipelineError(
-                "CandidateProposal válida é obrigatória.",
-                reason="invalid_candidate_proposal",
+    def bind_candidate(self, proposal: CandidateProposal) -> CanonicalCandidateIntake:
+        """Vincula uma proposta de candidato ao `ExperimentManifest` canônico deste pipeline."""
+        return CanonicalCandidateIntake.from_experiment_contract(proposal, self._manifest)
+
+    def _validate_intake(self, intake: CanonicalCandidateIntake) -> CanonicalCandidateIntake:
+        if not isinstance(intake, CanonicalCandidateIntake):
+            raise InvalidManifestRequirementError(
+                "CognitiveCandidatePipeline exige CanonicalCandidateIntake vinculado ao "
+                "ExperimentContract F1 (adaptadores paralelos de candidato foram removidos).",
+                reason="canonical_candidate_intake_required",
             )
+        valid_intake = intake.validate(expected_manifest=self._manifest)
+        proposal = valid_intake.proposal
         _require_non_empty_str(proposal.candidate_id, "candidate_id")
         _require_int(proposal.iteration, "iteration", min_value=1)
         _require_hex64(proposal.candidate_artifact_digest, "candidate_artifact_digest")
@@ -861,6 +1019,7 @@ class CognitiveCandidatePipeline:
                 "Candidato não pode sobrescrever ou ser idêntico ao baseline congelado.",
                 reason="candidate_matches_frozen_baseline",
             )
+        return valid_intake
 
     def create_pre_promotion_checkpoint(self, *, recorded_at: int) -> CheckpointRecord:
         """Cria checkpoint imutável ancorado ao baseline congelado antes de qualquer transição."""
@@ -875,7 +1034,7 @@ class CognitiveCandidatePipeline:
 
     def evaluate_candidate(
         self,
-        proposal: CandidateProposal,
+        intake: CanonicalCandidateIntake,
         evaluation_input: BatteryEvaluationInput,
         *,
         measured_at: int,
@@ -885,7 +1044,7 @@ class CognitiveCandidatePipeline:
         """Executa o candidato em modo avaliável isolado e pontua via harness F2."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
-        self._validate_proposal(proposal)
+        valid_intake = self._validate_intake(intake)
 
         if not isinstance(evaluation_input, BatteryEvaluationInput):
             raise CognitivePipelineError(
@@ -900,7 +1059,7 @@ class CognitiveCandidatePipeline:
             self._roster.promotion_governor.credential_id,
         )
         isolated_ctx = build_isolated_evaluable_context(
-            proposal,
+            valid_intake,
             custody_manifest=evaluation_input.custody_manifest,
             forbidden_markers=forbidden_markers,
         )
@@ -914,7 +1073,7 @@ class CognitiveCandidatePipeline:
 
     def decide_promotion(
         self,
-        proposal: CandidateProposal,
+        intake: CanonicalCandidateIntake,
         verdict: BatteryVerdict | None,
         *,
         checkpoint: CheckpointRecord,
@@ -926,7 +1085,8 @@ class CognitiveCandidatePipeline:
         """Decide promoção técnica ou executa rollback atômico verificável em modo fail-closed."""
         assert_four_role_separation(self._roster, manifest=self._manifest)
         verify_frozen_baseline(self._baseline, manifest=self._manifest)
-        self._validate_proposal(proposal)
+        valid_intake = self._validate_intake(intake)
+        proposal = valid_intake.proposal
         ts = _require_int(decided_at, "decided_at", min_value=0)
 
         if not isinstance(checkpoint, CheckpointRecord) or (
@@ -1065,7 +1225,9 @@ class CognitiveCandidatePipeline:
     def run_bounded_cycle(
         self,
         *,
-        candidate_provider: Callable[[int], tuple[CandidateProposal, BatteryEvaluationInput]],
+        candidate_provider: Callable[
+            [int], tuple[CanonicalCandidateIntake | CandidateProposal, BatteryEvaluationInput]
+        ],
         measured_at: int,
         expires_at: int,
         now_fn: Callable[[], int],
@@ -1120,11 +1282,21 @@ class CognitiveCandidatePipeline:
                 )
 
             iterations_executed += 1
-            proposal, eval_input = candidate_provider(iteration)
+            raw_candidate, eval_input = candidate_provider(iteration)
+            if isinstance(raw_candidate, CanonicalCandidateIntake):
+                intake = raw_candidate.validate(expected_manifest=self._manifest)
+            elif isinstance(raw_candidate, CandidateProposal):
+                intake = self.bind_candidate(raw_candidate)
+            else:
+                raise InvalidManifestRequirementError(
+                    "run_bounded_cycle exige CanonicalCandidateIntake vinculado ao "
+                    "ExperimentContract F1 (adaptadores paralelos de candidato são rejeitados).",
+                    reason="canonical_candidate_intake_required",
+                )
             eval_ts = _require_int(now_fn(), "now_fn", min_value=0)
 
             _, verdict = self.evaluate_candidate(
-                proposal,
+                intake,
                 eval_input,
                 measured_at=measured_at,
                 expires_at=expires_at,
@@ -1144,7 +1316,7 @@ class CognitiveCandidatePipeline:
 
             decided_ts = _require_int(now_fn(), "now_fn", min_value=0)
             decision = self.decide_promotion(
-                proposal,
+                intake,
                 verdict,
                 checkpoint=checkpoint,
                 decided_at=decided_ts,
@@ -1235,6 +1407,7 @@ __all__ = [
     "CandidateCycleResult",
     "CandidateProposal",
     "CandidateStage",
+    "CanonicalCandidateIntake",
     "CognitiveCandidatePipeline",
     "CognitivePipelineError",
     "FrozenBaseline",
