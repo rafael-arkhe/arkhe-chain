@@ -19,8 +19,8 @@ import {
   UserPlus,
   XCircle,
 } from 'lucide-react';
-import { api, signLocally } from '@/lib/client';
-import type { User } from '@/lib/types';
+import { api, buildInviteRegistrationLink, signLocally } from '@/lib/client';
+import { canAccessRoute, type User } from '@/lib/types';
 import { CopyButton, Digest, Empty, LoadingCards, Notice, PageTitle } from '@/components/ui';
 import { SlideOverDialog } from '@/components/slide-over-dialog';
 import { ConfirmDialog } from '@/components/confirm-dialog';
@@ -179,7 +179,7 @@ function formatDateShort(iso: string | null): string {
 export default function EquipePage() {
   const queryClient = useQueryClient();
   const user = useQuery({ queryKey: ['me'], queryFn: () => api<User>('me') });
-  const isOwner = user.data?.role === 'owner';
+  const isOwner = canAccessRoute('/equipe', user.data?.role);
 
   const [activeTab, setActiveTab] = useState<EquipeTab>('members');
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -230,6 +230,9 @@ export default function EquipePage() {
   const [confirmAction, setConfirmAction] = useState<EquipeConfirmAction | null>(null);
   const [confirmError, setConfirmError] = useState('');
   const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const confirmFallbackRef = useRef<HTMLElement | null>(null);
+  const inviteSearchRef = useRef<HTMLInputElement | null>(null);
+  const activationsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [copiedId, setCopiedId] = useState('');
 
   // Read optional query params (?tab=activations or ?action=batch) on mount
@@ -558,6 +561,10 @@ export default function EquipePage() {
           <ul className="equipe-issued-list" aria-label="Códigos de convite emitidos">
             {issuedInvites.map(item => {
               const visible = Boolean(revealedTokens[item.id]);
+              const inviteLink = buildInviteRegistrationLink(
+                typeof window !== 'undefined' ? window.location.origin : '',
+                item.token,
+              );
               return (
                 <li className="equipe-issued-item" key={item.id}>
                   <div>
@@ -566,8 +573,8 @@ export default function EquipePage() {
                       {roleLabel(item.role)}
                     </span>
                     <div className="equipe-member-email">
-                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · oriente a
-                      pessoa a abrir <strong>/registro</strong>
+                      Válido até {new Date(item.expiresAt).toLocaleString('pt-BR')} · compartilhe o
+                      link de convite ou o código para <strong>/registro</strong>
                     </div>
                   </div>
                   <div className="equipe-issued-code-wrap">
@@ -595,6 +602,17 @@ export default function EquipePage() {
                       copiedLabel="Copiado"
                       copiedAnnouncement={`Código de convite para ${item.email} copiado.`}
                       failedAnnouncement="Não foi possível copiar o código de convite."
+                      className="button secondary"
+                      onCopyError={() =>
+                        setBatchDrawerError('Não foi possível copiar para a área de transferência.')
+                      }
+                    />
+                    <CopyButton
+                      value={inviteLink}
+                      label="Copiar link"
+                      copiedLabel="Link copiado"
+                      copiedAnnouncement={`Link de convite para ${item.email} copiado.`}
+                      failedAnnouncement="Não foi possível copiar o link de convite."
                       className="button secondary"
                       onCopyError={() =>
                         setBatchDrawerError('Não foi possível copiar para a área de transferência.')
@@ -1153,6 +1171,7 @@ export default function EquipePage() {
               <div className="equipe-search-wrap">
                 <Search size={16} className="equipe-search-icon" aria-hidden="true" />
                 <input
+                  ref={inviteSearchRef}
                   type="search"
                   aria-label="Filtrar convites"
                   placeholder="Filtrar convites por e-mail…"
@@ -1261,6 +1280,7 @@ export default function EquipePage() {
                                   disabled={busy}
                                   onClick={event => {
                                     confirmTriggerRef.current = event.currentTarget;
+                                    confirmFallbackRef.current = inviteSearchRef.current;
                                     setConfirmError('');
                                     setConfirmAction({
                                       kind: 'revoke-invitation',
@@ -1341,7 +1361,7 @@ export default function EquipePage() {
         <div role="tabpanel" id="panel-activations" aria-labelledby="tab-activations">
           <section className="credential-requests">
             <div className="section-heading">
-              <h2>
+              <h2 ref={activationsHeadingRef} tabIndex={-1}>
                 <Clock3 size={20} />
                 Solicitações de ativação
               </h2>
@@ -1452,6 +1472,7 @@ export default function EquipePage() {
                       disabled={busy}
                       onClick={event => {
                         confirmTriggerRef.current = event.currentTarget;
+                        confirmFallbackRef.current = activationsHeadingRef.current;
                         setConfirmError('');
                         setConfirmAction({
                           kind: 'reject-activation',
@@ -1583,6 +1604,7 @@ export default function EquipePage() {
         busy={busy}
         error={confirmError}
         returnFocusTo={confirmTriggerRef}
+        fallbackFocusRef={confirmFallbackRef}
         onConfirm={executeConfirmAction}
       />
     </>

@@ -670,6 +670,139 @@ pub struct SimpleWorkRequest {
     pub human_review: Option<HumanReviewEvidence>,
 }
 
+/// Subestrutura observacional de monitoramento ACAL aninhada em `acal_summary.acal_monitoring`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcalMonitoringSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tau_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_model_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_attended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metacognition_active: Option<bool>,
+}
+
+/// Resumo observacional ACAL retornado em `acal_summary` por `POST /v1/work` e `POST /v1/work/simple`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcalSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tau_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_model_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metacognition_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_monitoring: Option<AcalMonitoringSummary>,
+}
+
+impl AcalSummary {
+    /// Resolve o rótulo epistêmico `τ` diretamente do resumo ou de `acal_monitoring`.
+    #[must_use]
+    pub fn resolved_tau_label(&self) -> Option<&str> {
+        self.tau_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.acal_monitoring
+                    .as_ref()
+                    .and_then(|m| m.tau_label.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    #[must_use]
+    pub fn resolved_schema_active(&self) -> Option<bool> {
+        self.schema_active
+            .or_else(|| self.acal_monitoring.as_ref().and_then(|m| m.schema_active))
+    }
+
+    #[must_use]
+    pub fn resolved_process_model_active(&self) -> Option<bool> {
+        self.process_model_active.or_else(|| {
+            self.acal_monitoring
+                .as_ref()
+                .and_then(|m| m.process_model_active)
+        })
+    }
+
+    #[must_use]
+    pub fn resolved_broadcast_active(&self) -> Option<bool> {
+        self.broadcast_active.or_else(|| {
+            self.acal_monitoring
+                .as_ref()
+                .and_then(|m| m.broadcast_active)
+        })
+    }
+
+    #[must_use]
+    pub fn resolved_metacognition_active(&self) -> Option<bool> {
+        self.metacognition_active.or_else(|| {
+            self.acal_monitoring
+                .as_ref()
+                .and_then(|m| m.metacognition_active)
+        })
+    }
+}
+
+/// Snapshot observacional do monitor ACAL retornado em `acal_snapshot`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AcalSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitored_evaluations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tau_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tau_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_model_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metacognition_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring_authority: Option<String>,
+}
+
+impl AcalSnapshot {
+    /// Resolve o rótulo epistêmico `τ` a partir de `tau_label` ou `last_tau_label`.
+    #[must_use]
+    pub fn resolved_tau_label(&self) -> Option<&str> {
+        self.tau_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.last_tau_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+}
+
 /// Resposta tipada retornada por `POST /v1/work/simple`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimpleWorkResponse {
@@ -692,6 +825,10 @@ pub struct SimpleWorkResponse {
     pub input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_summary: Option<AcalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalSnapshot>,
 }
 
 /// Envelope canônico aceito por `POST /v1/cognition/handoff` no `arkhe-runtime`.
@@ -812,6 +949,10 @@ pub struct WorkExecutionResponse {
     pub input_tokens: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_summary: Option<AcalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalSnapshot>,
 }
 
 /// Erros retornados pelo `ArkheRuntimeClient`.
@@ -1424,6 +1565,8 @@ mod tests {
                             cost: None,
                             input_tokens: None,
                             output_tokens: None,
+                            acal_summary: None,
+                            acal_snapshot: None,
                         })
                     },
                 ),
@@ -1626,5 +1769,69 @@ mod tests {
         assert_eq!(fed["status"], "EXECUTED");
 
         server.abort();
+    }
+
+    #[test]
+    fn work_responses_preserve_acal_summary_and_snapshot_with_serde_default() {
+        let payload = serde_json::json!({
+            "record_hash": "aa".repeat(32),
+            "output": "ok",
+            "acal_summary": {
+                "proposal_digest": "bb".repeat(32),
+                "authority": "observational_only",
+                "acal_monitoring": {
+                    "step_index": 7,
+                    "tau_label": "HIPÓTESE",
+                    "schema_active": true,
+                    "process_model_active": true,
+                    "broadcast_attended": true
+                }
+            },
+            "acal_snapshot": {
+                "step_index": 7,
+                "monitored_evaluations": 1,
+                "last_tau_label": "HIPÓTESE",
+                "schema_active": true,
+                "process_model_active": true,
+                "broadcast_active": true,
+                "metacognition_active": false,
+                "monitoring_authority": "observational_only"
+            }
+        });
+
+        let simple: SimpleWorkResponse = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            simple
+                .acal_summary
+                .as_ref()
+                .and_then(AcalSummary::resolved_tau_label),
+            Some("HIPÓTESE")
+        );
+        assert_eq!(
+            simple
+                .acal_snapshot
+                .as_ref()
+                .and_then(|s| s.metacognition_active),
+            Some(false)
+        );
+
+        let work: WorkExecutionResponse = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            work.acal_summary
+                .as_ref()
+                .and_then(AcalSummary::resolved_tau_label),
+            Some("HIPÓTESE")
+        );
+        assert_eq!(
+            work.acal_snapshot
+                .as_ref()
+                .and_then(|s| s.metacognition_active),
+            Some(false)
+        );
+
+        let minimal: SimpleWorkResponse =
+            serde_json::from_value(serde_json::json!({ "record_hash": "cc".repeat(32) })).unwrap();
+        assert!(minimal.acal_summary.is_none());
+        assert!(minimal.acal_snapshot.is_none());
     }
 }
