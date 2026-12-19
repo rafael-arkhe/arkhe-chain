@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from dataclasses import dataclass
 
-from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.eval_receipt import sha256_canonical
 from arkhe_runtime.experiment_contract import (
     EvaluationOutcome,
     ExperimentManifest,
@@ -230,7 +229,7 @@ class TaskResult:
         if self.ood_perturbation is not None or require_ood_perturbation:
             receipt_payload["ood_violations"] = list(violations)
 
-        receipt_hash = hashlib.sha256(canonical_json_bytes(receipt_payload)).hexdigest()
+        receipt_hash = sha256_canonical(receipt_payload)
         outcome = EvaluationOutcome.PASS if passed else EvaluationOutcome.FAIL
         return sign_measurement(
             measurement_id=measurement_id or f"meas-decomp-{self.task_name}-{measured_at}",

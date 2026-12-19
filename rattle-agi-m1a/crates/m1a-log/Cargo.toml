@@ -1,0 +1,16 @@
+[package]
+name = "m1a-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Orquestrador de log canônico, commit atômico e recuperação integral 1..=N (Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }
+m0-root-policy = { workspace = true }
+m1a-projection = { workspace = true }
+m1a-validation = { workspace = true }
+m1a-store = { workspace = true }
+m1a-tx = { workspace = true }
+m1a-checkpoint = { workspace = true }
