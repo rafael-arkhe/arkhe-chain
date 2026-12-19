@@ -21,8 +21,9 @@ use arkhe_kernel::{
 };
 use arkhe_observability::{
     ACAL_ABLATION_MODULE_ACTIVE_METRIC, ACAL_CALIBRATION_ERROR_METRIC,
-    ACAL_METACOGNITIVE_NOISE_METRIC, ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
-    ACAL_TAU_DECISIONS_TOTAL_METRIC,
+    ACAL_METACOGNITIVE_NOISE_METRIC, ACAL_MODULE_ATTR, ACAL_OTLP_METER_NAME,
+    ACAL_OTLP_REQUIRED_ATTRIBUTES, ACAL_REASON_ATTR, ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+    ACAL_SERVICE_ATTR, ACAL_STATUS_ATTR, ACAL_TAU_DECISIONS_TOTAL_METRIC,
 };
 use arkhe_runtime::{
     acal_monitor::{
@@ -43,13 +44,18 @@ use arkhe_wormgraph::{postgres::PgWormGraph, retention::RetentionPolicy};
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use ed25519_dalek::SigningKey;
+use opentelemetry::global;
+use opentelemetry_sdk::metrics::{
+    data::{AggregatedMetrics, MetricData},
+    InMemoryMetricExporter, SdkMeterProvider,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const TEST_BEARER_TOKEN: &str = "acal-metrics-e2e-bearer-token";
 const TEST_ACTOR: &str = "cognitive-operator";
 
-/// Serializa testes deste binário que compartilham o recorder global Prometheus.
+/// Serializa testes deste binário que compartilham o recorder global Prometheus e o MeterProvider OTLP.
 fn metrics_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -804,6 +810,355 @@ async fn acal_runtime_exports_calibration_ablation_and_schema_invalid_metrics_on
         );
     }
 
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn acal_metrics_exported_via_otlp_meter_match_slo_rules() {
+    let _guard = metrics_test_lock().lock().await;
+    let metric_exporter = InMemoryMetricExporter::default();
+    let meter_provider = SdkMeterProvider::builder()
+        .with_periodic_exporter(metric_exporter.clone())
+        .build();
+    global::set_meter_provider(meter_provider.clone());
+
+    let python_bin = std::env::var("ARKHE_PYTHON_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("python3"));
+    let temp_dir = std::env::temp_dir().join(format!(
+        "arkhe_acal_metrics_otlp_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).expect("deve criar diretório temporário OTLP");
+
+    write_acal_worker(
+        &temp_dir,
+        "acal_otlp_valid_worker",
+        "acal-ipc/v2",
+        "DERIVADO",
+        7_500,
+        7_000,
+    );
+    write_acal_worker(
+        &temp_dir,
+        "acal_otlp_bad_version_worker",
+        "acal-ipc/v1",
+        "DERIVADO",
+        7_500,
+        7_500,
+    );
+    write_acal_worker(
+        &temp_dir,
+        "acal_otlp_bad_tau_worker",
+        "acal-ipc/v2",
+        "CONFIRMADO",
+        7_500,
+        7_500,
+    );
+
+    let intent_valid = sample_intent(b"acal-otlp-e2e-valid-1", 2_000);
+    let intent_bad_version = sample_intent(b"acal-otlp-e2e-bad-ver-2", 2_001);
+    let intent_bad_tau = sample_intent(b"acal-otlp-e2e-bad-tau-3", 2_002);
+    let all_intents = vec![
+        intent_valid.clone(),
+        intent_bad_version.clone(),
+        intent_bad_tau.clone(),
+    ];
+
+    let make_bridge = |module_name: &str| {
+        PythonCognitionBridge::new(BridgeConfig {
+            python_bin: python_bin.clone(),
+            runtime_dir: temp_dir.clone(),
+            worker_module: module_name.into(),
+            wall_timeout: Duration::from_secs(5),
+            ..BridgeConfig::default()
+        })
+    };
+
+    // 1. Execução real POST /v1/work com envelope acal-ipc/v2 válido.
+    let monitor = Arc::new(AcalMonitorService::new());
+    let valid_app = build_router(build_live_state(
+        &all_intents,
+        make_bridge("acal_otlp_valid_worker"),
+        Arc::clone(&monitor),
+    ));
+    let work_resp = valid_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_valid,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work válido deve responder");
+    assert_ne!(work_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Lesões reais nos módulos AST e HOT.
+    assert!(monitor.lesion_attention_schema());
+    assert!(monitor.lesion_metacognition());
+
+    // 3. Rejeições fail-closed ACAL_SCHEMA_INVALID (versão v1 + CONFIRMADO não atestado).
+    let bad_version_app = build_router(build_live_state(
+        &all_intents,
+        make_bridge("acal_otlp_bad_version_worker"),
+        Arc::clone(&monitor),
+    ));
+    let bad_ver_resp = bad_version_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_bad_version,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work (v1) deve responder");
+    assert_eq!(bad_ver_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_tau_app = build_router(build_live_state(
+        &all_intents,
+        make_bridge("acal_otlp_bad_tau_worker"),
+        Arc::clone(&monitor),
+    ));
+    let bad_tau_resp = bad_tau_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/work")
+                .header("authorization", format!("Bearer {TEST_BEARER_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "intent": intent_bad_tau,
+                        "telemetry": sample_telemetry(),
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("POST /v1/work (CONFIRMADO) deve responder");
+    assert_eq!(bad_tau_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. Flush do MeterProvider OTLP e inspeção estruturada das 5 séries arkhe_acal_*.
+    meter_provider
+        .force_flush()
+        .expect("force_flush do SdkMeterProvider deve concluir");
+    let finished = metric_exporter
+        .get_finished_metrics()
+        .expect("InMemoryMetricExporter deve retornar métricas coletadas");
+
+    let mut f64_gauges: std::collections::BTreeMap<(String, Vec<(String, String)>), f64> =
+        std::collections::BTreeMap::new();
+    let mut u64_counters: std::collections::BTreeMap<(String, Vec<(String, String)>), u64> =
+        std::collections::BTreeMap::new();
+
+    for rm in &finished {
+        for sm in rm.scope_metrics() {
+            if sm.scope().name() != ACAL_OTLP_METER_NAME {
+                continue;
+            }
+            for metric in sm.metrics() {
+                let name = metric.name().to_string();
+                match metric.data() {
+                    AggregatedMetrics::F64(MetricData::Gauge(gauge)) => {
+                        for dp in gauge.data_points() {
+                            let mut attrs: Vec<(String, String)> = dp
+                                .attributes()
+                                .map(|kv| {
+                                    (kv.key.as_str().to_string(), kv.value.as_str().to_string())
+                                })
+                                .collect();
+                            attrs.sort();
+                            f64_gauges.insert((name.clone(), attrs), dp.value());
+                        }
+                    }
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                        assert!(
+                            sum.is_monotonic(),
+                            "contador OTLP {name} deve ser monotônico para exportação Prometheus"
+                        );
+                        for dp in sum.data_points() {
+                            let mut attrs: Vec<(String, String)> = dp
+                                .attributes()
+                                .map(|kv| {
+                                    (kv.key.as_str().to_string(), kv.value.as_str().to_string())
+                                })
+                                .collect();
+                            attrs.sort();
+                            let entry = u64_counters.entry((name.clone(), attrs)).or_insert(0);
+                            *entry = (*entry).max(dp.value());
+                        }
+                    }
+                    other => {
+                        panic!("agregação OTLP inesperada para {name}: {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    let lookup_gauge = |metric: &str, labels: &[(&str, &str)]| -> Option<f64> {
+        let mut attrs: Vec<(String, String)> = labels
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        attrs.sort();
+        f64_gauges.get(&(metric.to_string(), attrs)).copied()
+    };
+    let lookup_counter = |metric: &str, labels: &[(&str, &str)]| -> Option<u64> {
+        let mut attrs: Vec<(String, String)> = labels
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        attrs.sort();
+        u64_counters.get(&(metric.to_string(), attrs)).copied()
+    };
+
+    let cal_err = lookup_gauge(
+        ACAL_CALIBRATION_ERROR_METRIC,
+        &[(ACAL_SERVICE_ATTR, ACAL_SERVICE_LABEL)],
+    )
+    .unwrap_or_else(|| {
+        panic!("ausente no exporter OTLP: {ACAL_CALIBRATION_ERROR_METRIC}; gauges={f64_gauges:?}")
+    });
+    assert!(
+        (0.0..=1.0).contains(&cal_err),
+        "arkhe_acal_calibration_error fora de [0.0, 1.0]: {cal_err}"
+    );
+
+    let noise = lookup_gauge(
+        ACAL_METACOGNITIVE_NOISE_METRIC,
+        &[(ACAL_SERVICE_ATTR, ACAL_SERVICE_LABEL)],
+    )
+    .unwrap_or_else(|| {
+        panic!("ausente no exporter OTLP: {ACAL_METACOGNITIVE_NOISE_METRIC}; gauges={f64_gauges:?}")
+    });
+    assert!(
+        (0.0..=1.0).contains(&noise),
+        "arkhe_acal_metacognitive_noise fora de [0.0, 1.0]: {noise}"
+    );
+
+    for (module, expected_value) in [
+        ("attention_schema", 0.0),
+        ("metacognition", 0.0),
+        ("broadcast", 1.0),
+        ("process_self_model", 1.0),
+    ] {
+        let actual = lookup_gauge(
+            ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+            &[
+                (ACAL_SERVICE_ATTR, ACAL_SERVICE_LABEL),
+                (ACAL_MODULE_ATTR, module),
+            ],
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "ausente no exporter OTLP: {ACAL_ABLATION_MODULE_ACTIVE_METRIC}{{module=\"{module}\"}}; gauges={f64_gauges:?}"
+            )
+        });
+        assert_eq!(
+            actual, expected_value,
+            "valor divergente em {ACAL_ABLATION_MODULE_ACTIVE_METRIC}{{module=\"{module}\"}}"
+        );
+    }
+
+    for reason in ["invalid_schema_version", "invalid_provenance_tau"] {
+        let count = lookup_counter(
+            ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+            &[
+                (ACAL_SERVICE_ATTR, ACAL_SERVICE_LABEL),
+                (ACAL_REASON_ATTR, reason),
+            ],
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "ausente no exporter OTLP: {ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC}{{reason=\"{reason}\"}}; counters={u64_counters:?}"
+            )
+        });
+        assert!(
+            count >= 1,
+            "esperava >= 1 em {ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC}{{reason=\"{reason}\"}}"
+        );
+    }
+
+    let tau_count = lookup_counter(
+        ACAL_TAU_DECISIONS_TOTAL_METRIC,
+        &[
+            (ACAL_SERVICE_ATTR, ACAL_SERVICE_LABEL),
+            (ACAL_STATUS_ATTR, "DERIVADO"),
+        ],
+    )
+    .unwrap_or_else(|| {
+        panic!(
+            "ausente no exporter OTLP: {ACAL_TAU_DECISIONS_TOTAL_METRIC}{{status=\"DERIVADO\"}}; counters={u64_counters:?}"
+        )
+    });
+    assert!(tau_count >= 1);
+
+    // 5. Confirma que não houve vazamento de alta cardinalidade / segredos no payload OTLP.
+    let otlp_debug = format!("{finished:?}");
+    for forbidden in [TEST_BEARER_TOKEN, TEST_ACTOR, "sig-primary", "acal-ipc/v1"] {
+        assert!(
+            !otlp_debug.contains(forbidden),
+            "exporter OTLP vazou token/identificador proibido: {forbidden}"
+        );
+    }
+
+    // 6. Valida paridade 1:1 com ops/prometheus/otel-collector.yaml e ops/prometheus/slo-rules.yml.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("deve resolver raiz do workspace arkhe-chain")
+        .to_path_buf();
+
+    let otel_collector_yaml =
+        std::fs::read_to_string(repo_root.join("ops/prometheus/otel-collector.yaml"))
+            .expect("deve ler ops/prometheus/otel-collector.yaml");
+    for required_attr in ACAL_OTLP_REQUIRED_ATTRIBUTES {
+        let delete_stmt = format!("delete_key(attributes, \"{required_attr}\")");
+        assert!(
+            !otel_collector_yaml.contains(&delete_stmt),
+            "transform/drop_high_cardinality_metrics não pode remover o atributo ACAL `{required_attr}`"
+        );
+    }
+
+    let slo_rules_yml = std::fs::read_to_string(repo_root.join("ops/prometheus/slo-rules.yml"))
+        .expect("deve ler ops/prometheus/slo-rules.yml");
+    for slo_metric in [
+        ACAL_CALIBRATION_ERROR_METRIC,
+        ACAL_METACOGNITIVE_NOISE_METRIC,
+        ACAL_ABLATION_MODULE_ACTIVE_METRIC,
+        ACAL_SCHEMA_REJECTIONS_TOTAL_METRIC,
+    ] {
+        assert!(
+            slo_rules_yml.contains(slo_metric),
+            "ops/prometheus/slo-rules.yml deve referenciar `{slo_metric}`"
+        );
+    }
+
+    meter_provider
+        .shutdown()
+        .expect("shutdown do SdkMeterProvider deve concluir");
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 

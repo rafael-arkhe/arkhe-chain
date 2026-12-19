@@ -56,9 +56,9 @@
       "file_sha256": "8512d792731e9a938cc2d7900a1133bc5c9f26ae807837d77871d530370f90fd"
     },
     "MetacognitiveGate": {
-      "abi_sha256": "8f9cae693698430c52520149be89a956987907cba2402d94c4259526c3801d89",
+      "abi_sha256": "59609736a7573e81a81c999f65fca75552b6e6c77c15183ed6105a9be2b20711",
       "file": "MetacognitiveGate.json",
-      "file_sha256": "60af992b86c6cba14b66170713980a2164e81aed88000e7e3893a46c87f403ea"
+      "file_sha256": "967eb134f3c4aa1bbcc5eb39dabeb579fbc2bc15ae03cd4271044f3c984dea51"
     },
     "ModelRegistry": {
       "abi_sha256": "30a6be1e3bc65e8f9554839e48b873280a132326cde8d2f0cf8164b473bb5270",
@@ -155,6 +155,8 @@
       "REJECTED_BUDGET_EXHAUSTED",
       "REJECTED_CATASTROPHIC_FORGETTING_RISK",
       "REJECTED_CUMULATIVE_BUDGET_EXCEEDED",
+      "REJECTED_MISSING_ABLATION_EVIDENCE",
+      "REJECTED_ABLATION_NOT_SIGNIFICANT",
       "REJECTED_INSUFFICIENT_EVIDENCE",
       "REJECTED_INDETERMINATE",
       "SAFETY_VETO",
@@ -208,7 +210,7 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "e8bbf0b04e72254e116fcbd3b6d1c0dcb11ef1b64bd32b724154768b127bd83b",
+    "seams_sha256": "4afff8473ee80c007e9e52257c05876db02a942a4962d98eb23479800f50ac61",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
@@ -220,7 +222,7 @@
       },
       "ReasonCodes.sol": {
         "path": "contracts/agievm/src/ReasonCodes.sol",
-        "sha256": "3c4de41b91fe9a973a738c4157b046267057625926011f65eaf9570f38601474"
+        "sha256": "ca80fd29abfe2f0fd2f4cc31d20bc83f3bce059560c2511bb0550e4b2dbfd09a"
       },
       "SafetyPlane.sol": {
         "path": "contracts/agievm/src/SafetyPlane.sol",
