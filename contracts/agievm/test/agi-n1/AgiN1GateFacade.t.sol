@@ -8,6 +8,7 @@ import {AgiN1GateFacade} from "../../src/AgiN1GateFacade.sol";
 import {BitLlmReceiptValidator} from "../../src/BitLlmReceiptValidator.sol";
 import {ECDSAVerifier} from "../../src/ECDSAVerifier.sol";
 import {IBitLlmReceiptValidator} from "../../src/IBitLlmReceiptValidator.sol";
+import {IGuardianHierarchy} from "../../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../../src/ISignatureVerifier.sol";
 import {MockChatModel} from "../../src/MockChatModel.sol";
@@ -69,15 +70,23 @@ contract RevertingSafetyPlane is ISafetyPlane {
         revert("safety-plane-unavailable");
     }
 
-    function disarmCircuitBreaker() external pure override {
+    function computeRecoveryProofDigest(bytes32, bytes32, uint64) external pure override returns (bytes32) {
         revert("safety-plane-unavailable");
     }
 
-    function unpauseModel(bytes32) external pure override {
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata) external pure override returns (bool) {
         revert("safety-plane-unavailable");
     }
 
-    function releaseProposalHold(bytes32) external pure override {
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function unpauseModel(bytes32, EnvelopeRecoveryProof calldata) external pure override {
+        revert("safety-plane-unavailable");
+    }
+
+    function releaseProposalHold(bytes32, EnvelopeRecoveryProof calldata) external pure override {
         revert("safety-plane-unavailable");
     }
 
@@ -316,9 +325,22 @@ contract AgiN1GateFacadeTest is Test {
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
 
         // releaseProposalHold não pode remover um SAFETY_VETO assinado (nem sob quórum 2-de-3).
+        bytes32 envelopeDigest = keccak256("agi-n1-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("agi-n1-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        (uint8 pv, bytes32 pr, bytes32 ps) = vm.sign(GUARDIAN_PK, proofDigest);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: abi.encodePacked(pr, ps, pv),
+            pubkey: abi.encodePacked(guardian),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(guardian);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, p.proposalHash));
-        safetyPlane.releaseProposalHold(p.proposalHash);
+        safetyPlane.releaseProposalHold(p.proposalHash, proof);
 
         // Outros mutadores de recuperação (desarmar disjuntor / despausar modelo) também não removem o veto.
         bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
@@ -329,7 +351,7 @@ contract AgiN1GateFacadeTest is Test {
         vm.prank(address(0x2002));
         safetyPlane.approveRecoveryAction(disarmHash);
         vm.prank(address(0x2002));
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(proof);
 
         bytes32 unpauseHash = safetyPlane.computeRecoveryActionHash(
             safetyPlane.RECOVERY_UNPAUSE_MODEL(), p.modelId, safetyPlane.recoveryNonce()
@@ -339,7 +361,7 @@ contract AgiN1GateFacadeTest is Test {
         vm.prank(address(0x2002));
         safetyPlane.approveRecoveryAction(unpauseHash);
         vm.prank(address(0x2002));
-        safetyPlane.unpauseModel(p.modelId);
+        safetyPlane.unpauseModel(p.modelId, proof);
         assertTrue(safetyPlane.hasPermanentSafetyVeto(p.proposalHash));
 
         AgiN1GateFacade.FacadeDecision memory decision = facade.evaluateProposalWithCompliance(p, ctx, sig);

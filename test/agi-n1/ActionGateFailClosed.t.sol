@@ -58,15 +58,23 @@ contract RevertingSafetyPlaneFailClosed is ISafetyPlane {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function disarmCircuitBreaker() external pure override {
+    function computeRecoveryProofDigest(bytes32, bytes32, uint64) external pure override returns (bytes32) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function unpauseModel(bytes32) external pure override {
+    function verifyRecoveryProof(EnvelopeRecoveryProof calldata) external pure override returns (bool) {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 
-    function releaseProposalHold(bytes32) external pure override {
+    function disarmCircuitBreaker(EnvelopeRecoveryProof calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function unpauseModel(bytes32, EnvelopeRecoveryProof calldata) external pure override {
+        revert("SAFETY_PLANE_UNAVAILABLE");
+    }
+
+    function releaseProposalHold(bytes32, EnvelopeRecoveryProof calldata) external pure override {
         revert("SAFETY_PLANE_UNAVAILABLE");
     }
 

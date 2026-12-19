@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {AegisPolicyRegistry} from "../src/AegisPolicyRegistry.sol";
 import {ECDSAVerifier} from "../src/ECDSAVerifier.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ReasonCodes} from "../src/ReasonCodes.sol";
 import {SafetyPlane} from "../src/SafetyPlane.sol";
@@ -154,15 +155,16 @@ contract SafetyPlaneVetoHashContractTest is Test {
         prodPlane.approveRecoveryAction(releaseHash);
         vm.prank(warden2);
         prodPlane.approveRecoveryAction(releaseHash);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory dummyProof;
         vm.prank(warden2);
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
-        prodPlane.releaseProposalHold(PROPOSAL_EXPLICIT);
+        prodPlane.releaseProposalHold(PROPOSAL_EXPLICIT, dummyProof);
 
         bytes memory stubSig = _signVetoDigest(address(stubPlane), PROPOSAL_EXPLICIT, bytes32(0));
         stubPlane.recordSignedSafetyVeto(
             PROPOSAL_EXPLICIT, bytes32(0), stubSig, guardianPubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
         vm.expectRevert(abi.encodeWithSelector(SafetyPlaneStub.SignedVetoIrreversible.selector, PROPOSAL_EXPLICIT));
-        stubPlane.releaseProposalHold(PROPOSAL_EXPLICIT);
+        stubPlane.releaseProposalHold(PROPOSAL_EXPLICIT, dummyProof);
     }
 }

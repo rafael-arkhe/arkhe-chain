@@ -10,6 +10,7 @@ import {HtnStepVerifier} from "../src/HtnStepVerifier.sol";
 import {IChatModel} from "../src/IChatModel.sol";
 import {IEd25519Verifier} from "../src/IEd25519Verifier.sol";
 import {IERC1271} from "../src/IERC1271.sol";
+import {IGuardianHierarchy} from "../src/IGuardianHierarchy.sol";
 import {IHTNStepVerifier} from "../src/IHTNStepVerifier.sol";
 import {ISafetyPlane} from "../src/ISafetyPlane.sol";
 import {ISignatureVerifier} from "../src/ISignatureVerifier.sol";
@@ -1180,9 +1181,11 @@ contract Stage3IntegrationTest {
         assert(ungatedS7.proposalFailureCause(PROPOSAL_HASH) == ReasonCodes.REJECTED_CIRCUIT_BREAKER);
 
         // D. Restaurado G0-G4 via quórum 2-de-3 do Warden Triumvirate + conjunção válida S3 && S7 -> E_EXEC com 1 chamada a chat().
-        address warden1 = address(0x2001);
+        uint256 warden1Pk = 0x2001;
+        address warden1 = vm.addr(warden1Pk);
         address warden2 = address(0x2002);
         address warden3 = address(0x2003);
+        safetyPlane.setSignatureVerifier(router);
         safetyPlane.configureWardenTriumvirate(warden1, warden2, warden3);
         bytes32 disarmHash = safetyPlane.computeRecoveryActionHash(
             safetyPlane.RECOVERY_DISARM_CIRCUIT_BREAKER(), bytes32(0), safetyPlane.recoveryNonce()
@@ -1191,8 +1194,20 @@ contract Stage3IntegrationTest {
         safetyPlane.approveRecoveryAction(disarmHash);
         vm.prank(warden2);
         safetyPlane.approveRecoveryAction(disarmHash);
+        bytes32 envelopeDigest = keccak256("stage3-healthy-envelope");
+        bytes32 evidenceDigest = keccak256("stage3-recovery-evidence");
+        uint64 measuredAt = uint64(block.timestamp);
+        bytes32 proofDigest = safetyPlane.computeRecoveryProofDigest(envelopeDigest, evidenceDigest, measuredAt);
+        IGuardianHierarchy.EnvelopeRecoveryProof memory proof = IGuardianHierarchy.EnvelopeRecoveryProof({
+            envelopeDigest: envelopeDigest,
+            recoveryEvidenceDigest: evidenceDigest,
+            measuredAt: measuredAt,
+            signature: _signEcdsa(warden1Pk, proofDigest),
+            pubkey: abi.encodePacked(warden1),
+            signatureScheme: ReasonCodes.SCHEME_ECDSA_SECP256K1
+        });
         vm.prank(warden2);
-        safetyPlane.disarmCircuitBreaker();
+        safetyPlane.disarmCircuitBreaker(proof);
         ActionGate.GateResult memory resOk = ungatedS7.executeAction(
             PROPOSAL_HASH, MODEL_ID, 7, PROMPT, sig, pubkey, ReasonCodes.SCHEME_ECDSA_SECP256K1
         );
