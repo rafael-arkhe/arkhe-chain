@@ -26,7 +26,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     ArtifactKind,
     EpistemicTypeViolationError,
@@ -771,10 +775,6 @@ class BatteryVerdict:
     jagged_frontier_report: JaggedFrontierReport | None = None
 
 
-def _sha256_canonical(payload: Any) -> str:
-    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
-
-
 def _require_non_empty_str(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise AgiEvalProtocolError(
@@ -1217,7 +1217,7 @@ def verify_split_custody_and_contamination(
                     reason="held_out_content_leaked_in_executor_payload",
                 )
 
-    custody_digest = _sha256_canonical(
+    custody_digest = sha256_canonical(
         {
             "custodian_id": custodian_id,
             "dev_hashes": sorted(dev_hashes),
@@ -1476,7 +1476,7 @@ def evaluate_agi_battery(
         )
         metrics_payload["jagged_inter_domain_variance"] = jagged.candidate_domain_variance
         metrics_payload["jagged_relative_floor_ratio"] = jagged.relative_floor_ratio
-    receipt_hash = _sha256_canonical(
+    receipt_hash = sha256_canonical(
         {
             "artifact_digest": valid_manifest.artifact_digest(),
             "custody_digest": contamination.custody_digest,
@@ -1628,7 +1628,7 @@ class AgiEvaluationHarness:
         last_checkpoint = CheckpointRecord(
             checkpoint_id="ckpt-step-0",
             step=0,
-            state_digest=_sha256_canonical(
+            state_digest=sha256_canonical(
                 {"artifact_digest": self._manifest.artifact_digest(), "step": 0}
             ),
             recorded_at=init_ts,
