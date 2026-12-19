@@ -402,7 +402,9 @@ class InProcessShadowBackend:
     def __init__(
         self,
         *,
-        simulator: ShadowSimulator | Callable[[ShadowActionRequest], ShadowEffectSnapshot] | None = None,
+        simulator: ShadowSimulator
+        | Callable[[ShadowActionRequest], ShadowEffectSnapshot]
+        | None = None,
         backend_name: str = "in-process-deterministic",
     ) -> None:
         self._simulator = simulator

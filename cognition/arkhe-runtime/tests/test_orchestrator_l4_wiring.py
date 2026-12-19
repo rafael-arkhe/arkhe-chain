@@ -1021,15 +1021,17 @@ def test_shadow_evaluator_interface_contracts():
 def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
     from arkhe_runtime.shadow_evaluator import (
         SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicEffectSimulator,
         DeterministicShadowEvaluator,
         InProcessShadowBackend,
         ShadowActionRequest,
         ShadowBackendError,
         ShadowEffectSnapshot,
+        build_shadow_evaluator_from_env,
         canonical_effect_digest,
     )
 
-    metrics = {"cpu_usage": 30.0, "network_latency": 20.0}
+    metrics = {"cpu_usage": 35.0, "network_latency": 25.0, "memory_usage": 45.0}
     digest = canonical_effect_digest(
         action="THROTTLE_INGRESS",
         modified_targets=("body.telemetry",),
@@ -1052,8 +1054,16 @@ def test_deterministic_shadow_evaluator_converges_and_detects_divergences():
         expected_effect=expected,
     )
 
-    # 1. Backend in-process converge de forma determinística em < 10 ms
-    evaluator = DeterministicShadowEvaluator(InProcessShadowBackend())
+    # 0. Backend in-process sem simulador ou modo 'echo' em produção falha fechado
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        DeterministicShadowEvaluator(InProcessShadowBackend()).evaluate(req)
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        build_shadow_evaluator_from_env({"ARKHE_SHADOW_BACKEND": "echo"})
+
+    # 1. Backend in-process com simulador determinístico real converge em < 10 ms
+    evaluator = DeterministicShadowEvaluator(
+        InProcessShadowBackend(simulator=DeterministicEffectSimulator())
+    )
     verdict = evaluator.evaluate(req)
     assert verdict.is_converged is True
     assert verdict.elapsed_ms < 10.0
@@ -1419,4 +1429,3 @@ def test_broker_and_bridge_wire_shadow_evaluator_from_env(tmp_path, monkeypatch)
     # bridge_worker instancia AgenticCognitiveCycle usando build_shadow_evaluator_from_env().
     resp = handle_request({"telemetry": NOMINAL})
     assert resp["l4_gate"]["allowed"] is True
-
