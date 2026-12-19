@@ -538,7 +538,10 @@ fn openclaw_rsi_admission_gate_receipt_and_bonded_reputation_contract() {
         DEFAULT_MIN_VALIDATOR_REPUTATION_BPS
     ));
 
-    // Previously probationary validator_4 is now past probation in epoch 2 and can vote!
+    // advance_epoch limpa admitted_proposals da época anterior; re-admitir na época 2
+    // permite validar que validator_4 concluiu a probatória e pode votar na nova época.
+    assert!(!pipeline.is_proposal_admitted(&proposal.proposal_id));
+    pipeline.admit_proposal(&proposal, &bundle).unwrap();
     let matured_vote = BftVote::new_signed(
         pipeline.validator_set(),
         keys[4].0.clone(),

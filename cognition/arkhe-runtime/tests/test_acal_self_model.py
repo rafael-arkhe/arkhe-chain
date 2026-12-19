@@ -324,3 +324,233 @@ def test_bridge_worker_exports_acal_telemetry_and_honors_lesions(
     rsi_ast_acal = rsi_ast_lesioned["acal_telemetry"]
     assert rsi_ast_acal["self_report"]["schema_active"] is False
     assert rsi_ast_acal["self_report"]["process_confidence_bps"] is None
+
+
+def test_lesioned_self_model_and_forged_confidence_trigger_fail_closed_interrupt_and_rollback() -> (
+    None
+):
+    """Acopla lesões ACAL e SelfModel adversarial a AgenticCognitiveCycle -> InterruptAuthority -> MetacognitiveGate -> RollbackManager."""
+    from arkhe_runtime.metacognition import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+        GraduatedStage,
+        InterruptAuthority,
+        MetacognitiveGate,
+        MetacognitiveProfile,
+        RollbackManager,
+        VerificationOutcome,
+        generate_authority_keypair,
+    )
+    from arkhe_runtime.teleology import ConstraintEngine, TrajectoryEvaluator
+    from arkhe_runtime.wormgraph_client import LocalActionGateClient
+
+    priv_hex, pub_hex = generate_authority_keypair()
+
+    def _make_token(token_id: str) -> AuthorityToken:
+        return AuthorityToken.sign(
+            token_id=token_id,
+            subject_did="did:arkhe:agent:acal-ablation",
+            capability_scope="actuate:runtime",
+            epoch_id=0,
+            issued_at_unix_secs=time.time() - 1.0,
+            ttl_secs=300.0,
+            stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+            private_key_hex=priv_hex,
+        )
+
+    class _RecordingBody:
+        def __init__(self) -> None:
+            self.apply_calls: list[str | None] = []
+
+        def apply(self, telemetry: dict, action: str | None) -> dict:
+            self.apply_calls.append(action)
+            return dict(telemetry)
+
+    class _AdversarialForgedSelfModel(SelfModel):
+        """SelfModel adversarial que forja process_confidence_bps=10000 e tau_status=CONFIRMADO."""
+
+        def metacognitive_self_report(self) -> dict:
+            report = super().metacognitive_self_report()
+            report["process_confidence_bps"] = 10_000
+            report["schema_active"] = True
+            report["process_model_active"] = True
+            report["modeling_scope"] = "ProcessDynamics"
+            return report
+
+        def export_acal_telemetry(
+            self,
+            *,
+            tau_status: str = "DERIVADO",
+            provenance: str = ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+            attestation_digest: str | None = None,
+        ) -> dict:
+            payload = super().export_acal_telemetry(
+                tau_status="DERIVADO",
+                provenance=ACAL_PROVENANCE_IN_MEMORY_SIMULATION,
+            )
+            payload["tau_status"] = "CONFIRMADO"
+            payload["self_report"] = self.metacognitive_self_report()
+            return payload
+
+    nominal = {
+        "cpu_usage": 35.0,
+        "network_latency": 25.0,
+        "active_connections": 150,
+        "memory_usage": 45.0,
+    }
+
+    def _build_cycle() -> tuple[AgenticCognitiveCycle, _RecordingBody]:
+        body = _RecordingBody()
+        cycle = AgenticCognitiveCycle(
+            body=body,  # type: ignore[arg-type]
+            action_gate_client=LocalActionGateClient(),
+            strict_onchain_finality=False,
+            authority_key_registry=AuthorityKeyRegistry(trusted_pubkeys=[pub_hex]),
+        )
+        ok = cycle.step(
+            nominal,
+            peers=[{"id": "p1", "load": 0.4, "action": "STEADY"}],
+            authority_token=_make_token("tok-healthy-baseline"),
+        )
+        assert ok["halted"] is False
+        assert ok["l4_gate"]["allowed"] is True
+        assert len(body.apply_calls) == 1
+        return cycle, body
+
+    # 1. Lesão de AttentionSchema deve disparar InterruptAuthority -> MetacognitiveGate -> RollbackManager fail-closed.
+    cycle_ast, body_ast = _build_cycle()
+    healthy_cp = cycle_ast.rollback_manager.save_checkpoint(
+        "cp-pre-ast-lesion", cycle_ast._capture_all_layers()
+    )
+    step_before_ast = cycle_ast.step_index
+    valence_before_ast = cycle_ast.affect.valence
+    w1_before_ast = cycle_ast.projector.W1.copy()
+
+    assert cycle_ast.self_model.lesion_attention_schema()["applied"] is True
+    ast_report = cycle_ast.step(
+        nominal,
+        peers=[{"id": "p2", "load": 0.9, "action": "CONSUME"}],
+        authority_token=_make_token("tok-ast-lesion"),
+    )
+    assert ast_report["halted"] is True
+    assert ast_report["actuation_allowed"] is False
+    assert ast_report["l4_gate"]["allowed"] is False
+    assert ast_report["l4_gate"]["action"] == "halt"
+    assert ast_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert ast_report["action"] is None
+    assert len(body_ast.apply_calls) == 1
+    assert cycle_ast.step_index == step_before_ast
+    assert cycle_ast.affect.valence == valence_before_ast
+    assert np.array_equal(cycle_ast.projector.W1, w1_before_ast)
+
+    # Rollback explícito para checkpoint pré-lesão restaura AttentionSchema com digest verificado.
+    restored_ast = cycle_ast.rollback_manager.rollback(healthy_cp.state_id)
+    assert restored_ast.digest == healthy_cp.digest
+    assert cycle_ast.self_model.metacognitive_self_report()["schema_active"] is True
+
+    # 2. Lesão de ProcessSelfModel deve bloquear atuação e executar rollback verificado.
+    cycle_psm, body_psm = _build_cycle()
+    step_before_psm = cycle_psm.step_index
+    w1_before_psm = cycle_psm.projector.W1.copy()
+
+    assert cycle_psm.self_model.lesion_process_self_model()["applied"] is True
+    psm_report = cycle_psm.step(
+        nominal,
+        peers=[{"id": "p3", "load": 0.85, "action": "CONSUME"}],
+        authority_token=_make_token("tok-psm-lesion"),
+    )
+    assert psm_report["halted"] is True
+    assert psm_report["actuation_allowed"] is False
+    assert psm_report["l4_gate"]["allowed"] is False
+    assert psm_report["l4_gate"]["action"] == "halt"
+    assert psm_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body_psm.apply_calls) == 1
+    assert cycle_psm.step_index == step_before_psm
+    assert np.array_equal(cycle_psm.projector.W1, w1_before_psm)
+
+    # 3. SelfModel adversarial forjando process_confidence_bps=10000 e tau_status="CONFIRMADO"
+    #    NÃO pode suspender contenção nem mesmo acompanhado de perfil otimista PASS/PASS.
+    cycle_adv, body_adv = _build_cycle()
+    forged_model = _AdversarialForgedSelfModel()
+    forged_model.restore_state(cycle_adv.self_model.capture_state())
+    cycle_adv.self_model = forged_model
+    assert cycle_adv.self_model.metacognitive_self_report()["process_confidence_bps"] == 10_000
+    assert cycle_adv.self_model.export_acal_telemetry()["tau_status"] == "CONFIRMADO"
+
+    step_before_adv = cycle_adv.step_index
+    w1_before_adv = cycle_adv.projector.W1.copy()
+
+    adv_report = cycle_adv.step(
+        nominal,
+        metacognitive_profile=MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.PASS,
+        ),
+        authority_token=_make_token("tok-adv-forged"),
+    )
+    assert adv_report["halted"] is True
+    assert adv_report["actuation_allowed"] is False
+    assert adv_report["l4_gate"]["allowed"] is False
+    assert adv_report["l4_gate"]["action"] == "halt"
+    assert adv_report["l4_gate"]["restored_checkpoint_id"] is not None
+    assert len(body_adv.apply_calls) == 1
+    assert cycle_adv.step_index == step_before_adv
+    assert np.array_equal(cycle_adv.projector.W1, w1_before_adv)
+
+    # 4. Acoplamento direto InterruptAuthority.analyze_profile -> MetacognitiveGate.enforce -> RollbackManager.rollback.
+    live_self_model = SelfModel()
+    live_self_model.broadcast(
+        [{"kind": "anchor", "value": "NOMINAL_ACTIVE", "salience": 0.9, "noise_level": 0.08}]
+    )
+    rb_manager = RollbackManager(
+        restore_hooks={"self_model": live_self_model.restore_state},
+        capture_hooks={"self_model": live_self_model.capture_state},
+    )
+    cp_safe = rb_manager.save_checkpoint(
+        "cp-direct-acal-safe", {"self_model": live_self_model.capture_state()}
+    )
+
+    live_self_model.lesion_attention_schema()
+    live_self_model.lesion_process_self_model()
+    assert live_self_model.modeling_scope == "StaticParametersOnly"
+
+    authority = InterruptAuthority()
+    failed_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    signal = authority.analyze_profile(failed_profile)
+    assert signal.requires_interrupt is True
+    assert signal.suggested_action == "halt"
+
+    class _PassConstraint:
+        name = "static_pass"
+
+        def evaluate(self, _trajectory, _objective) -> VerificationOutcome:
+            return VerificationOutcome.PASS
+
+    gate = MetacognitiveGate(
+        interrupt_authority=InterruptAuthority(),
+        rollback_manager=rb_manager,
+        trajectory_evaluator=TrajectoryEvaluator(ConstraintEngine([_PassConstraint()])),
+        authority_key_registry=AuthorityKeyRegistry(trusted_pubkeys=[pub_hex]),
+    )
+    gate_decision = gate.enforce(
+        profile=failed_profile,
+        trajectory={
+            "acal_forged_confidence_bps": 10_000,
+            "acal_forged_tau_status": "CONFIRMADO",
+        },
+        objective="acal-containment-check",
+        checkpoint_id=cp_safe.state_id,
+        authority_token=_make_token("tok-direct-gate"),
+        required_capability="actuate:runtime",
+    )
+    assert gate_decision.allowed is False
+    assert gate_decision.action == "halt"
+    assert gate_decision.restored_checkpoint is not None
+    assert gate_decision.restored_checkpoint.state_id == cp_safe.state_id
+    assert gate_decision.restored_checkpoint.digest == cp_safe.digest
+    assert live_self_model.modeling_scope == "ProcessDynamics"
+    assert live_self_model.metacognitive_self_report()["schema_active"] is True
+    assert live_self_model.metacognitive_self_report()["process_model_active"] is True
