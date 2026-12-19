@@ -365,6 +365,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
         calls: exec_calls.clone(),
     };
     let bridge = PythonCognitionBridge::new(BridgeConfig::default());
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
 
@@ -373,6 +374,7 @@ async fn end_to_end_five_layer_pipeline_produces_verify_core_validated_receipt()
             store.as_ref(),
             Some((&journal, &executor)),
             Some(bridge),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -445,6 +447,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
         calls: exec_calls.clone(),
     };
     let verifier = ConstitutionalLeanVerifier::from_binding(binding);
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let (sk, vk) = telemetry_keys();
 
     for (bad_bundle, expected_verdict) in [
@@ -466,6 +469,7 @@ async fn negative_lean4_non_ok_verdict_blocks_execution_and_records_denial() {
                 store.as_ref(),
                 Some((&journal, &executor)),
                 Some(PythonCognitionBridge::new(BridgeConfig::default())),
+                &acal_monitor,
                 Some(&verifier),
                 &intent,
                 Some(&analysis),
@@ -531,6 +535,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
         calls: exec_calls.clone(),
     };
     let offline = FailClosedUnavailableVerifier::new("lean4 shared library unavailable");
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let (sk, vk) = telemetry_keys();
     let ok_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 900_000, 700_000);
 
@@ -539,6 +544,7 @@ async fn negative_unavailable_lean4_verifier_fails_closed() {
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&offline),
             &intent,
             Some(&analysis),
@@ -588,11 +594,13 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
         )
         .with_agi_gate_binding(binding.clone()),
     };
+    let acal_monitor = arkhe_runtime::acal_monitor::AcalMonitorService::new();
     let err_no_cap = runtime_no_cap
         .execute_governed_agi_pipeline(
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -641,6 +649,7 @@ async fn negative_gate_decide_deny_blocks_execution_and_records_denial() {
             store.as_ref(),
             Some((&journal, &executor)),
             Some(PythonCognitionBridge::new(BridgeConfig::default())),
+            &acal_monitor,
             Some(&verifier),
             &intent,
             Some(&analysis),
@@ -717,6 +726,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let (sk, vk) = telemetry_keys();
     let telemetry_bundle = sign_host_telemetry(&sk, intent.digest(), 950_000, 880_000, 720_000);
     let latest_formal_state: Arc<Mutex<Option<CommittedFormalState>>> = Arc::new(Mutex::new(None));
+    let acal_monitor = Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new());
 
     let st_store = store.clone();
     let st_runtime = runtime.clone();
@@ -724,6 +734,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     let st_executor = executor.clone();
     let st_verifier = verifier.clone();
     let st_latest = latest_formal_state.clone();
+    let st_acal = acal_monitor.clone();
     let st_policy = policy.clone();
 
     let app = Router::new().route(
@@ -735,6 +746,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
             let executor = st_executor.clone();
             let verifier = st_verifier.clone();
             let latest = st_latest.clone();
+            let acal = st_acal.clone();
             let policy = st_policy.clone();
             async move {
                 let res = commit_protected_via_canonical_pipeline(
@@ -742,6 +754,7 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
                     store.as_ref(),
                     Some((journal.as_ref(), executor.as_ref())),
                     Some(PythonCognitionBridge::new(BridgeConfig::default())),
+                    acal.as_ref(),
                     Some(verifier.as_ref()),
                     Some(&vk),
                     latest.as_ref(),
@@ -799,6 +812,12 @@ async fn http_post_v1_work_protected_intent_runs_canonical_pipeline_and_updates_
     assert_eq!(updated.state.safety_e6, 950_000);
     assert_eq!(updated.state.utility_e6, 880_000);
     assert_eq!(updated.state.capability_e6, 720_000);
+
+    // Verify shared AcalMonitorService preserved state across the protected pipeline.
+    let acal_snapshot = acal_monitor.snapshot();
+    assert_eq!(acal_snapshot.monitored_evaluations, 1);
+    assert_eq!(acal_snapshot.step_index, 1);
+    assert!(acal_snapshot.previous_focus.is_some());
 
     // Verify all 4 causal envelopes exist in WormGraph.
     for key in [

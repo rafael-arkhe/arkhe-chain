@@ -163,4 +163,79 @@ test.describe('Arkhe-Intra core routes and document flow', () => {
 
     expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
   });
+
+  test('equipe copies #token invite link and /registro prefills token while clearing URL hash', async ({ page, browserName }) => {
+    const pageErrors = [];
+    page.on('pageerror', (err) => {
+      if (err.message.includes('127.0.0.1:') && err.message.includes('due to access control checks')) return;
+      pageErrors.push(err.message);
+    });
+
+    await loginAs(page, 'owner');
+    await page.goto('/equipe');
+
+    const inviteEmail = `convidado-link-${browserName}-${Date.now()}@empresa.test`;
+    await page.getByRole('button', { name: /Convidar em lote/i }).click();
+    const batchPanel = page.getByRole('dialog', { name: 'Convidar em lote' });
+    await expect(batchPanel).toBeVisible();
+
+    await batchPanel.getByLabel('E-mail do convite 1').fill(inviteEmail);
+    await batchPanel.getByRole('button', { name: /Gerar convites em lote/i }).click();
+
+    const issuedList = batchPanel.locator('.equipe-issued-list');
+    await expect(issuedList).toBeVisible();
+    const issuedItem = issuedList.locator('.equipe-issued-item').filter({ hasText: inviteEmail });
+    await expect(issuedItem).toBeVisible();
+
+    const tokenInput = issuedItem.getByLabel(`Código de convite para ${inviteEmail}`);
+    const issuedToken = await tokenInput.inputValue();
+    expect(issuedToken.length).toBeGreaterThan(10);
+
+    await page.evaluate(() => {
+      window.__copiedInviteLinks = [];
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (text) => {
+            window.__copiedInviteLinks.push(text);
+          },
+        },
+      });
+    });
+
+    const copyLinkBtn = issuedItem.getByRole('button', { name: 'Copiar link' });
+    await expect(copyLinkBtn).toBeVisible();
+    await copyLinkBtn.click();
+    await expect(issuedItem.getByRole('button', { name: 'Link copiado' })).toBeVisible();
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/equipe-copy-invite-link.png', fullPage: true });
+    }
+
+    const copiedLinks = await page.evaluate(() => window.__copiedInviteLinks);
+    expect(copiedLinks).toHaveLength(1);
+    const copiedLink = copiedLinks[0];
+    const parsedLink = new URL(copiedLink);
+    expect(parsedLink.pathname).toBe('/registro');
+    expect(parsedLink.search).toBe('');
+    expect(parsedLink.hash).toBe(`#token=${encodeURIComponent(issuedToken)}`);
+
+    // Open copied invite link and confirm token is prefilled and hash is immediately cleared
+    await page.goto(copiedLink);
+    const registrationTokenInput = page.locator('#invitation-token');
+    await expect(registrationTokenInput).toHaveValue(issuedToken);
+    expect(await page.evaluate(() => window.location.hash)).toBe('');
+    expect(new URL(page.url()).hash).toBe('');
+    expect(new URL(page.url()).pathname).toBe('/registro');
+
+    if (process.env.ARKHE_E2E_SCREENSHOTS && browserName === 'chromium') {
+      await page.screenshot({ path: '/tmp/registro-hash-prefill.png', fullPage: true });
+    }
+
+    // Confirm user can immediately validate the prefilled invite
+    await page.getByRole('button', { name: /Validar meu convite/i }).click();
+    await expect(page.locator('.invitation-summary')).toContainText(inviteEmail);
+
+    expect(pageErrors, `Uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
+  });
 });

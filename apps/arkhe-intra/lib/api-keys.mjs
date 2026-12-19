@@ -9,6 +9,10 @@ const sha256 = value => createHash('sha256').update(value).digest('hex');
 const check = (condition, status, message) => {
   if (!condition) throw Object.assign(new Error(message), { status });
 };
+const requireOwner = user => {
+  check(Boolean(user), 401, 'Entre com sua conta para continuar.');
+  check(user.role === 'owner', 403, 'Chaves de API exigem o papel de governança.');
+};
 const tenantOf = user => (typeof user?.tenantId === 'string' && user.tenantId.trim() ? user.tenantId.trim() : 'local-tenant');
 
 function generateSecret(environment) {
@@ -40,7 +44,7 @@ function publicKeyRow(row) {
 }
 
 export function listApiKeys(user) {
-  check(Boolean(user), 401, 'Entre com sua conta para continuar.');
+  requireOwner(user);
   const tenantId = tenantOf(user);
   const rows = db()
     .prepare('SELECT id, tenant_id, seat, display_name, key_prefix, scopes, status, created_at, expires_at, grace_expires_at, revoked_at, last_used_at, rotated_to_key_id FROM api_keys WHERE tenant_id=? ORDER BY created_at DESC LIMIT 200')
@@ -49,7 +53,7 @@ export function listApiKeys(user) {
 }
 
 export function createApiKey(user, input = {}) {
-  check(Boolean(user), 401, 'Entre com sua conta para continuar.');
+  requireOwner(user);
   const tenantId = tenantOf(user);
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   check(name.length >= 1 && name.length <= 128, 400, 'Informe um nome para a chave (1 a 128 caracteres).');
@@ -88,7 +92,7 @@ export function createApiKey(user, input = {}) {
 }
 
 export function rotateApiKey(user, id, input = {}) {
-  check(Boolean(user), 401, 'Entre com sua conta para continuar.');
+  requireOwner(user);
   const tenantId = tenantOf(user);
   const graceSeconds = input.graceSeconds === undefined ? DEFAULT_GRACE_SECONDS : Number(input.graceSeconds);
   check(Number.isInteger(graceSeconds) && graceSeconds >= 0 && graceSeconds <= MAX_GRACE_SECONDS, 400, 'Janela de carência inválida.');
@@ -118,7 +122,7 @@ export function rotateApiKey(user, id, input = {}) {
 }
 
 export function revokeApiKey(user, id) {
-  check(Boolean(user), 401, 'Entre com sua conta para continuar.');
+  requireOwner(user);
   const tenantId = tenantOf(user);
   return transaction(() => {
     const existing = db().prepare('SELECT id, key_prefix FROM api_keys WHERE id=? AND tenant_id=?').get(id, tenantId);

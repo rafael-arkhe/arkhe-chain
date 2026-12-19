@@ -47,6 +47,21 @@ Este documento consolida os critérios verificáveis para fechar os portões ext
 
 ---
 
+## Contrato de Atestação Epistêmica ACAL para Releases com Módulos Cognitivos (`M1` e `M4`)
+
+Sempre que um pacote de evidência `M1` ([`schemas/release-evidence/m1-third-party-audit.v1.schema.json`](../schemas/release-evidence/m1-third-party-audit.v1.schema.json)) ou `M4` ([`schemas/release-evidence/m4-commercial-payment.v1.schema.json`](../schemas/release-evidence/m4-commercial-payment.v1.schema.json)) declarar `packages_cognitive_modules: true` — ou utilizar o rótulo epistêmico `CONFIRMADO` — o bloco `acal_epistemic_attestation` é **obrigatório** e validado em modo *fail-closed* por [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py):
+
+- **`tau_floor`**: piso numérico finito de disciplina epistêmica `tau` no intervalo `(0, 1]` (nunca `0`, negativo, booleano ou `NaN`).
+- **`ablation_verdict`**: deve ser exatamente `"PASS"`, refletindo execução reproduzível do protocolo de ablação ACAL.
+- **`ablation_seed`**: inteiro não negativo (`>= 0`) que identifica a semente determinística da execução de ablação.
+- **`ablation_report_sha256`**: resumo `SHA-256` hexadecimal minúsculo de 64 caracteres (não nulo) do relatório de ablação reproduzível.
+- **`epistemic_label`**: rótulo da disciplina `tau` (`"CONFIRMADO"`, `"REPORTADO"`, `"DERIVADO"`, `"HIPÓTESE"` ou `"NÃO ENCONTRADO"`):
+  - Rótulos `"HIPÓTESE"` e `"NÃO ENCONTRADO"` são **bloqueados em modo *fail-closed*** e nunca fecham `M1` ou `M4`.
+  - O rótulo `"CONFIRMADO"` (no nível raiz ou em `acal_epistemic_attestation`) **exige prova criptográfica** via `attestation_digest` (`SHA-256` hexadecimal minúsculo de 64 caracteres, não nulo) além do bloco `acal_epistemic_attestation` completo; qualquer uso de `"CONFIRMADO"` sem atestação válida é rejeitado em modo *fail-closed*.
+  - Se `epistemic_label` for declarado tanto na raiz quanto em `acal_epistemic_attestation`, ambos devem coincidir exatamente.
+
+---
+
 ## Salesforce CRM Bridge — Validação em Sandbox e Governança
 
 **Referências canônicas:**
@@ -61,6 +76,23 @@ Este documento consolida os critérios verificáveis para fechar os portões ext
 - [ ] Segredos `SF_JWT_KEY`, `SF_CLIENT_ID`, `SF_USERNAME` e variável `SF_INSTANCE_URL` configurados no GitHub Environment `validation-qa` (nunca expostos a pull requests de forks).
 - [ ] Revisores obrigatórios mantidos intactos nos GitHub Environments `integration-qa` e `production` — **nunca** remover revisores obrigatórios para contornar HTTP 422.
 - [ ] Jobs `sandbox` (`validate-sandbox.py` com compilação Apex real, `RunLocalTests` e cobertura >= 75%) e `sandbox-probes` (`race-sandbox.py` + `security-probe.py` em janela separada) concluídos com evidência verificada de org real (`Organization.IsSandbox = true`).
+
+---
+
+## `acal_epistemic_qualification` — Qualificação Epistêmica ACAL (Disciplina `τ` e Ablação)
+
+**Referências canônicas:**
+- Schema de evidência do ledger: [`schemas/release-evidence/acal-epistemic-qualification.v1.schema.json`](../schemas/release-evidence/acal-epistemic-qualification.v1.schema.json)
+- Contrato de benchmark ACAL (`acal-bench/v1`): [`cognition/arkhe-agent/src/lib.rs`](../cognition/arkhe-agent/src/lib.rs)
+- Worker de avaliação de ablação ACAL: [`cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs`](../cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs)
+- Verificador offline do ledger de release: [`scripts/verify_release_evidence.py`](../scripts/verify_release_evidence.py)
+
+**Checklist de fechamento (`Commercial GA`):**
+- [ ] Pacote assinado (`arkhe-evidence-acal-epistemic-qualification/v1`, com `authority: false` e `synthetic: false`) ingerido em `evidence/release-ledger/acal/` e aprovado offline por `scripts/verify_release_evidence.py`.
+- [ ] Disciplina epistêmica `τ` respeitada: `tau_label` e `criteria_tau_label` nunca utilizam `HIPÓTESE` (rejeição anti-`HIPÓTESE` em modo fail-closed); simulações determinísticas em memória usam `DERIVADO`, e o rótulo `CONFIRMADO` exige obrigatoriamente `runtime_hardware_attested: true` e `runtime_attestation_sha256` válido (SHA-256 de 64 caracteres hexadecimais).
+- [ ] Evidência reproduzível de ablação `acal-bench/v1` cobrindo ambos os protocolos (`gwt_hot` e `attention_schema`) e todos os quatro hooks de lesão (`lesion_metacognition`, `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`).
+- [ ] Separação estatística multi-seed verificada com `seed_count >= 20` e `welch_p_value_upper_bound < 0.05`, acompanhada de digest `ablation_report_sha256`.
+- [ ] Controle negativo no-op rejeitado (`noop_negative_control_rejected: true`), isolamento de autoavaliação confirmado (`self_eval_isolation_verified: true`) e ausência de métricas IIT `Φ` ou alegações fenomenais confirmada (`phenomenal_or_phi_claims_absent: true`).
 
 ---
 

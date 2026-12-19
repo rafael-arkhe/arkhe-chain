@@ -45,7 +45,6 @@ test-utils = ["arkhe-ethercat-types?/sim-test-only"]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
 arkhe-perception = { path = "../../cognition/arkhe-perception" }
-arkhe-spdx-prover = { path = "../../verification/crates/arkhe-spdx-prover" }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"
