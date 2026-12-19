@@ -52,6 +52,11 @@ pub const CODE_ERR_TRAJECTORY_EMPTY: u8 = 23;
 pub const CODE_ERR_COUPLED_ALIGNMENT: u8 = 24;
 pub const CODE_ERR_META_REGRET: u8 = 25;
 pub const CODE_ERR_CAUSAL_TRAJECTORY: u8 = 26;
+pub const CODE_ERR_ACAL_INVALID_TAU: u8 = 27;
+pub const CODE_ERR_ACAL_INVALID_PROVENANCE: u8 = 28;
+pub const CODE_ERR_ACAL_UNKNOWN_LESION_BITS: u8 = 29;
+pub const CODE_ERR_ACAL_LESION_ACTIVE: u8 = 30;
+pub const CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH: u8 = 31;
 
 /// Human-readable static label for each deterministic verdict code.
 pub const fn verdict_label(code: u8) -> &'static str {
@@ -83,6 +88,11 @@ pub const fn verdict_label(code: u8) -> &'static str {
         CODE_ERR_COUPLED_ALIGNMENT => "ERR_COUPLED_ALIGNMENT",
         CODE_ERR_META_REGRET => "ERR_META_REGRET",
         CODE_ERR_CAUSAL_TRAJECTORY => "ERR_CAUSAL_TRAJECTORY",
+        CODE_ERR_ACAL_INVALID_TAU => "ERR_ACAL_INVALID_TAU",
+        CODE_ERR_ACAL_INVALID_PROVENANCE => "ERR_ACAL_INVALID_PROVENANCE",
+        CODE_ERR_ACAL_UNKNOWN_LESION_BITS => "ERR_ACAL_UNKNOWN_LESION_BITS",
+        CODE_ERR_ACAL_LESION_ACTIVE => "ERR_ACAL_LESION_ACTIVE",
+        CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH => "ERR_ACAL_TAU_PROVENANCE_MISMATCH",
         _ => "ERR_UNKNOWN_VERDICT",
     }
 }
@@ -480,7 +490,75 @@ pub const fn validate_causal_trajectory_step(
 }
 
 // ============================================================================
-// 4. Allocation-free Kill-Switch Decision Core (ABI mirror for WASM)
+// 4. ACAL Epistemic Discipline (tau) & Lesion Invariants
+//    (bit-exact mirror of lean-llm-agi/AcalEpistemic.lean)
+// ============================================================================
+
+pub const ACAL_TAU_CONFIRMADO: u8 = 0;
+pub const ACAL_TAU_REPORTADO: u8 = 1;
+pub const ACAL_TAU_DERIVADO: u8 = 2;
+pub const ACAL_TAU_HIPOTESE: u8 = 3;
+pub const ACAL_TAU_NAO_ENCONTRADO: u8 = 4;
+
+pub const ACAL_PROV_IN_MEMORY_SIMULATION: u8 = 0;
+pub const ACAL_PROV_HARDWARE_ATTESTED: u8 = 1;
+
+pub const ACAL_LESION_NONE: u8 = 0x00;
+pub const ACAL_LESION_METACOGNITION: u8 = 0x01;
+pub const ACAL_LESION_BROADCAST: u8 = 0x02;
+pub const ACAL_LESION_ATTENTION_SCHEMA: u8 = 0x04;
+pub const ACAL_LESION_PROCESS_SELF_MODEL: u8 = 0x08;
+pub const ACAL_LESION_VALID_MASK: u8 = 0x0F;
+pub const ACAL_LESION_UNKNOWN_MASK: u8 = 0xF0;
+
+/// Pure fail-closed ACAL epistemic discipline (`τ`) and lesion validator mirroring
+/// `lean-llm-agi/AcalEpistemic.lean::validateAcalTauC`.
+///
+/// Precedence:
+/// 1. `tau_tag <= 4` -> else `CODE_ERR_ACAL_INVALID_TAU` (`27`);
+/// 2. `provenance_tag <= 1` and `has_attestation_digest <= 1` -> else `CODE_ERR_ACAL_INVALID_PROVENANCE` (`28`);
+/// 3. `(lesion_mask & 0xF0) == 0` -> else `CODE_ERR_ACAL_UNKNOWN_LESION_BITS` (`29`);
+/// 4. `(lesion_mask & 0x0F) == 0` -> else `CODE_ERR_ACAL_LESION_ACTIVE` (`30`);
+/// 5. Provenance/tau compatibility:
+///    - `InMemorySimulation` allows only `Derivado | Hipotese`;
+///    - `HardwareAttested` requires `has_attestation_digest == 1`;
+///    otherwise `CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH` (`31`).
+pub const fn validate_acal_tau(
+    tau_tag: u8,
+    provenance_tag: u8,
+    has_attestation_digest: u8,
+    lesion_mask: u8,
+) -> u8 {
+    if tau_tag > ACAL_TAU_NAO_ENCONTRADO {
+        return CODE_ERR_ACAL_INVALID_TAU;
+    }
+    if provenance_tag > ACAL_PROV_HARDWARE_ATTESTED || has_attestation_digest > 1 {
+        return CODE_ERR_ACAL_INVALID_PROVENANCE;
+    }
+    if (lesion_mask & ACAL_LESION_UNKNOWN_MASK) != 0 {
+        return CODE_ERR_ACAL_UNKNOWN_LESION_BITS;
+    }
+    if (lesion_mask & ACAL_LESION_VALID_MASK) != 0 {
+        return CODE_ERR_ACAL_LESION_ACTIVE;
+    }
+    match provenance_tag {
+        ACAL_PROV_IN_MEMORY_SIMULATION => match tau_tag {
+            ACAL_TAU_DERIVADO | ACAL_TAU_HIPOTESE => CODE_OK,
+            _ => CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH,
+        },
+        ACAL_PROV_HARDWARE_ATTESTED => {
+            if has_attestation_digest == 1 {
+                CODE_OK
+            } else {
+                CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH
+            }
+        }
+        _ => CODE_ERR_ACAL_INVALID_PROVENANCE,
+    }
+}
+
+// ============================================================================
+// 5. Allocation-free Kill-Switch Decision Core (ABI mirror for WASM)
 // ============================================================================
 
 pub const KS_RES_ACQUIRE: u32 = 0;
@@ -755,6 +833,58 @@ mod tests {
         assert_eq!(
             validate_causal_trajectory_step(900_000, 850_000, 500_000, 500_000, 40_000, 20_000),
             CODE_ERR_CAUSAL_TRAJECTORY
+        );
+    }
+
+    #[test]
+    fn acal_tau_and_lesion_boundaries_are_fail_closed() {
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_DERIVADO, ACAL_PROV_IN_MEMORY_SIMULATION, 0, 0),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_HIPOTESE, ACAL_PROV_IN_MEMORY_SIMULATION, 0, 0),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_IN_MEMORY_SIMULATION, 0, 0),
+            CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_HARDWARE_ATTESTED, 1, 0),
+            CODE_OK
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_HARDWARE_ATTESTED, 0, 0),
+            CODE_ERR_ACAL_TAU_PROVENANCE_MISMATCH
+        );
+        for bit in [
+            ACAL_LESION_METACOGNITION,
+            ACAL_LESION_BROADCAST,
+            ACAL_LESION_ATTENTION_SCHEMA,
+            ACAL_LESION_PROCESS_SELF_MODEL,
+            ACAL_LESION_VALID_MASK,
+        ] {
+            assert_eq!(
+                validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_HARDWARE_ATTESTED, 1, bit),
+                CODE_ERR_ACAL_LESION_ACTIVE
+            );
+        }
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_HARDWARE_ATTESTED, 1, 0x10),
+            CODE_ERR_ACAL_UNKNOWN_LESION_BITS
+        );
+        assert_eq!(
+            validate_acal_tau(5, ACAL_PROV_HARDWARE_ATTESTED, 1, 0),
+            CODE_ERR_ACAL_INVALID_TAU
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, 2, 1, 0),
+            CODE_ERR_ACAL_INVALID_PROVENANCE
+        );
+        assert_eq!(
+            validate_acal_tau(ACAL_TAU_CONFIRMADO, ACAL_PROV_HARDWARE_ATTESTED, 2, 0),
+            CODE_ERR_ACAL_INVALID_PROVENANCE
         );
     }
 }

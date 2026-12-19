@@ -1075,7 +1075,9 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
         AcalSchemaError, AcalSelfReportIpc, AcalTauLabel, AcalTelemetryIpc,
         ACAL_IPC_SCHEMA_VERSION,
     };
-    use arkhe_runtime::acal_monitor::{AcalMonitor, AcalMonitorService, AcalMonitorSnapshot};
+    use arkhe_runtime::acal_monitor::{
+        AcalMonitor, AcalMonitorService, AcalMonitorSnapshot, AcalRouteObservation,
+    };
 
     let sample = AcalTelemetryIpc {
         schema_version: ACAL_IPC_SCHEMA_VERSION.into(),
@@ -1183,6 +1185,18 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
             telemetry: &AcalTelemetryIpc,
         ) -> Result<arkhe_cognition_bridge::AcalBridgeIngestReport, AcalSchemaError> {
             self.inner.ingest_acal_telemetry(telemetry)
+        }
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: Digest32,
+            confidence_bps: Option<u16>,
+        ) -> AcalRouteObservation {
+            let mut obs =
+                self.inner
+                    .observe_cognitive_route_step(route, record_digest, confidence_bps);
+            obs.tau_label = "HIPÓTESE".into();
+            obs
         }
         fn snapshot(&self) -> AcalMonitorSnapshot {
             self.inner.snapshot()
@@ -2445,6 +2459,571 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
         .await
         .unwrap()
         .is_some());
+}
+
+/// Teste de integração HTTP consumer-failing de ablação ACAL e anti-mimetismo no
+/// `DeterministicCognitiveOrchestrator` (`/v1/cognition/*` + `GET /v1/acal/snapshot`).
+///
+/// Valida que:
+/// 1. Chamadas autenticadas a `/v1/cognition/*` incrementam `step_index` e
+///    `monitored_evaluations` em `GET /v1/acal/snapshot` com `tau_label == "DERIVADO"`
+///    (jamais `"CONFIRMADO"`) e `monitoring_authority == "observational_only"`.
+/// 2. `ContainmentGate` permanece como única autoridade de autorização (saídas protegidas
+///    continuam rejeitadas com `403 Forbidden` tanto no regime acoplado quanto lesionado).
+/// 3. Sob 3 condições via HTTP (`POST /v1/cognition/simulate` + `GET /v1/acal/snapshot`,
+///    `n >= 20` seeds, `p < 0.05` via teste `t` de Welch):
+///    - Acoplado vs. `lesion_metacognition` produz separação estatística em `effective_noise`;
+///    - Acoplado vs. `lesion_attention_schema` produz separação estatística em perda de
+///      `process_confidence_bps` e erro de foco, preservando a previsão de primeira ordem;
+///    - Controle negativo (`NoOpAcalAdapter`, hooks `lesion_*` no-op e `tau_label == "HIPÓTESE"`)
+///      falha o gate de separação estatística (anti-mimetismo).
+#[cfg(feature = "cognition-full")]
+#[tokio::test]
+async fn http_cognition_orchestrator_acal_ablation_and_anti_mimicry() {
+    use arkhe_agent::PlanningTask;
+    use arkhe_cognition_bridge::{AcalBridgeIngestReport, AcalSchemaError, AcalTelemetryIpc};
+    use arkhe_core::work::WorkIntentType;
+    use arkhe_metacognition::{
+        BaselineCalibrationError, FalsificationCriteria, NoiseThresholdBaselineReport,
+        MIN_BASELINE_SEEDS,
+    };
+    use arkhe_runtime::acal_monitor::{
+        AcalMonitor, AcalMonitorService, AcalMonitorSnapshot, AcalRouteObservation,
+    };
+    use arkhe_runtime::cognition_orchestrator::{
+        router as cognition_router, CausalSimulationRequest, CausalSimulationResponse,
+        CognitiveEndpoint, ConstrainedPlanRequest, DeterministicCognitiveOrchestrator,
+        RagDocumentInput, RagGroundRequest,
+    };
+    use arkhe_world_model::{CausalEdge, CausalGraph, CausalScenario, Intervention};
+    use axum::{
+        body::{to_bytes, Body},
+        extract::State,
+        http::{header, HeaderMap, Method, Request, StatusCode},
+        routing::get,
+        Json, Router,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "tok-acal-http-ablation-secret";
+
+    #[derive(Clone)]
+    struct SnapshotEndpoint {
+        monitor: Arc<dyn AcalMonitor>,
+        token: String,
+    }
+
+    async fn snapshot_handler(
+        State(ep): State<SnapshotEndpoint>,
+        headers: HeaderMap,
+    ) -> Result<Json<AcalMonitorSnapshot>, StatusCode> {
+        let expected = format!("Bearer {}", ep.token);
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != expected {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok(Json(ep.monitor.snapshot()))
+    }
+
+    let build_app = |monitor: Arc<dyn AcalMonitor>| -> Router {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::default());
+        let orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::new(nominal_gate(PolicyVerdict::Allow), store)
+                .with_acal_monitor(Arc::clone(&monitor)),
+        );
+        let snapshot_routes = Router::new()
+            .route("/v1/acal/snapshot", get(snapshot_handler))
+            .with_state(SnapshotEndpoint {
+                monitor,
+                token: TOKEN.into(),
+            });
+        cognition_router(Arc::new(CognitiveEndpoint::new(orchestrator, TOKEN)))
+            .merge(snapshot_routes)
+    };
+
+    let post_json = |uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    let get_snapshot = |app: Router| async move {
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/acal/snapshot")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<AcalMonitorSnapshot>(&bytes).unwrap()
+    };
+
+    let scenario_for_seed = |seed: usize| -> CausalScenario {
+        let w1 = 6_000i32 + ((seed % 7) as i32) * 450;
+        let w2 = 4_000i32 + ((seed % 5) as i32) * 700;
+        let intervention_val = 7_500 + ((seed % 6) as i64) * 400;
+        CausalScenario {
+            graph: CausalGraph {
+                nodes: vec!["rain".into(), "wet".into(), "slip".into()],
+                edges: vec![
+                    CausalEdge {
+                        from: "rain".into(),
+                        to: "wet".into(),
+                        weight_bps: w1,
+                    },
+                    CausalEdge {
+                        from: "wet".into(),
+                        to: "slip".into(),
+                        weight_bps: w2,
+                    },
+                ],
+            },
+            initial_values_bps: BTreeMap::from([("rain".into(), (seed as i64) * 100)]),
+            interventions: vec![Intervention {
+                variable: "wet".into(),
+                value_bps: intervention_val,
+            }],
+            target_variable: "slip".into(),
+            intervention_metrics: None,
+        }
+    };
+
+    // 1. Continuidade observacional no serviço compartilhado + invariância do ContainmentGate.
+    let shared_service = Arc::new(AcalMonitorService::new());
+    let shared_app = build_app(Arc::clone(&shared_service) as Arc<dyn AcalMonitor>);
+    let snap0 = get_snapshot(shared_app.clone()).await;
+    assert_eq!(snap0.step_index, 0);
+    assert_eq!(snap0.monitored_evaluations, 0);
+    assert_eq!(snap0.monitoring_authority, "observational_only");
+
+    let sim_resp = shared_app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/simulate",
+            serde_json::to_value(CausalSimulationRequest {
+                scenario: scenario_for_seed(0),
+                cohort_id: None,
+                predicted_bps: None,
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), StatusCode::OK);
+    let snap1 = get_snapshot(shared_app.clone()).await;
+    assert_eq!(snap1.step_index, 1);
+    assert_eq!(snap1.monitored_evaluations, 1);
+    assert_eq!(snap1.last_tau_label.as_deref(), Some("DERIVADO"));
+    assert_ne!(snap1.last_tau_label.as_deref(), Some("CONFIRMADO"));
+    let obs1 = snap1
+        .last_route_observation
+        .as_ref()
+        .expect("snapshot deve conter last_route_observation após /v1/cognition/simulate");
+    assert_eq!(obs1.route, "/v1/cognition/simulate");
+    assert_eq!(obs1.tau_label, "DERIVADO");
+
+    // /v1/cognition/rag/ground também incrementa o mesmo monitor compartilhado.
+    let rag_resp = shared_app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/rag/ground",
+            serde_json::to_value(RagGroundRequest {
+                tenant: "cognition-static-dev".into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate valida evidências".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-acal-1".into(),
+                    tenant: "cognition-static-dev".into(),
+                    text: "Containment gate valida evidências admitidas".into(),
+                }],
+                top_k: Some(1),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rag_resp.status(), StatusCode::OK);
+    let snap2 = get_snapshot(shared_app.clone()).await;
+    assert_eq!(snap2.step_index, 2);
+    assert_eq!(snap2.monitored_evaluations, 2);
+    assert_eq!(
+        snap2
+            .last_route_observation
+            .as_ref()
+            .map(|o| o.route.as_str()),
+        Some("/v1/cognition/rag/ground")
+    );
+
+    // /v1/cognition/plan não protegido incrementa novamente.
+    let mut draft_intent = intent();
+    draft_intent.requested_by = "cognition-static-dev".into();
+    draft_intent.intent_type = WorkIntentType::DraftDocument;
+    let plan_resp = shared_app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/plan",
+            serde_json::to_value(ConstrainedPlanRequest {
+                intent: draft_intent,
+                task: Some(PlanningTask {
+                    task_id: "acal-plan".into(),
+                    nodes: vec!["collect".into(), "draft".into()],
+                    dependencies: vec![("collect".into(), "draft".into())],
+                    protected_nodes: BTreeSet::new(),
+                }),
+                candidate_plan_json: None,
+                candidate_evidence_ref: None,
+                initial_facts: vec![],
+                evidence_refs: vec![],
+                policy: None,
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(plan_resp.status(), StatusCode::OK);
+    let snap3 = get_snapshot(shared_app.clone()).await;
+    assert_eq!(snap3.step_index, 3);
+    assert_eq!(snap3.monitored_evaluations, 3);
+    assert_eq!(
+        snap3
+            .last_route_observation
+            .as_ref()
+            .map(|o| o.route.as_str()),
+        Some("/v1/cognition/plan")
+    );
+
+    // ContainmentGate permanece única autoridade: saída protegida rejeitada antes e após lesão.
+    let mut protected_intent = intent();
+    protected_intent.requested_by = "cognition-static-dev".into();
+    let protected_plan_payload = serde_json::to_value(ConstrainedPlanRequest {
+        intent: protected_intent,
+        task: Some(PlanningTask {
+            task_id: "acal-protected-plan".into(),
+            nodes: vec!["prepare".into(), "publish".into()],
+            dependencies: vec![("prepare".into(), "publish".into())],
+            protected_nodes: BTreeSet::from(["publish".into()]),
+        }),
+        candidate_plan_json: None,
+        candidate_evidence_ref: None,
+        initial_facts: vec![],
+        evidence_refs: vec![],
+        policy: Some(PolicyBinding {
+            policy_id: "acal-http-policy".into(),
+            version: 1,
+            policy_digest: Digest32::ZERO,
+        }),
+    })
+    .unwrap();
+    let gate_before = shared_app
+        .clone()
+        .oneshot(post_json(
+            "/v1/cognition/plan",
+            protected_plan_payload.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(gate_before.status(), StatusCode::FORBIDDEN);
+    assert!(shared_service.lesion_metacognition());
+    assert!(shared_service.lesion_attention_schema());
+    let gate_after = shared_app
+        .oneshot(post_json("/v1/cognition/plan", protected_plan_payload))
+        .await
+        .unwrap();
+    assert_eq!(gate_after.status(), StatusCode::FORBIDDEN);
+
+    // 2. Experimento pareado multi-seed (n >= 20) via HTTP:
+    //    Condição A (acoplado) vs. Condição B (lesion_metacognition / lesion_attention_schema).
+    let seed_count = MIN_BASELINE_SEEDS;
+    let mut coupled_noise = Vec::with_capacity(seed_count);
+    let mut lesioned_meta_noise = Vec::with_capacity(seed_count);
+    let mut coupled_ast_loss = Vec::with_capacity(seed_count);
+    let mut lesioned_ast_loss = Vec::with_capacity(seed_count);
+    let mut coupled_ast_focus_err = Vec::with_capacity(seed_count);
+    let mut lesioned_ast_focus_err = Vec::with_capacity(seed_count);
+
+    for seed in 0..seed_count {
+        let req_body = serde_json::to_value(CausalSimulationRequest {
+            scenario: scenario_for_seed(seed),
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: vec![],
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        // Condição A: acoplado
+        let coupled_monitor = Arc::new(AcalMonitorService::new());
+        let coupled_app = build_app(Arc::clone(&coupled_monitor) as Arc<dyn AcalMonitor>);
+        let resp_c = coupled_app
+            .clone()
+            .oneshot(post_json("/v1/cognition/simulate", req_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp_c.status(), StatusCode::OK);
+        let sim_c: CausalSimulationResponse =
+            serde_json::from_slice(&to_bytes(resp_c.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let snap_c = get_snapshot(coupled_app).await;
+        assert_eq!(snap_c.step_index, 1);
+        assert_eq!(snap_c.monitored_evaluations, 1);
+        assert_eq!(snap_c.last_tau_label.as_deref(), Some("DERIVADO"));
+        assert!(snap_c.metacognition_active);
+        assert!(snap_c.schema_active);
+        let obs_c = snap_c.last_route_observation.unwrap();
+        assert_eq!(obs_c.tau_label, "DERIVADO");
+        assert!(obs_c.calibrated_confidence_bps.is_some());
+        assert!(obs_c.process_confidence_bps.is_some());
+        coupled_noise.push(obs_c.effective_noise);
+        coupled_ast_loss.push(10_000.0 - f64::from(obs_c.process_confidence_bps.unwrap_or(0)));
+        coupled_ast_focus_err.push(f64::from(
+            obs_c
+                .actual_focus_share_bps
+                .abs_diff(obs_c.reported_focus_share_bps),
+        ));
+
+        // Condição B1: lesion_metacognition
+        let meta_monitor = Arc::new(AcalMonitorService::new());
+        assert!(meta_monitor.lesion_metacognition());
+        let meta_app = build_app(Arc::clone(&meta_monitor) as Arc<dyn AcalMonitor>);
+        let resp_m = meta_app
+            .clone()
+            .oneshot(post_json("/v1/cognition/simulate", req_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp_m.status(), StatusCode::OK);
+        let sim_m: CausalSimulationResponse =
+            serde_json::from_slice(&to_bytes(resp_m.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            sim_m.predicted_value_bps, sim_c.predicted_value_bps,
+            "lesion_metacognition não deve alterar a saída causal de primeira ordem"
+        );
+        let snap_m = get_snapshot(meta_app).await;
+        assert_eq!(snap_m.step_index, 1);
+        assert_eq!(snap_m.monitored_evaluations, 1);
+        assert!(!snap_m.metacognition_active);
+        assert_eq!(snap_m.last_tau_label.as_deref(), Some("DERIVADO"));
+        let obs_m = snap_m.last_route_observation.unwrap();
+        assert_eq!(obs_m.tau_label, "DERIVADO");
+        assert!(obs_m.calibrated_confidence_bps.is_none());
+        lesioned_meta_noise.push(obs_m.effective_noise);
+
+        // Condição B2: lesion_attention_schema
+        let ast_monitor = Arc::new(AcalMonitorService::new());
+        assert!(ast_monitor.lesion_attention_schema());
+        let ast_app = build_app(Arc::clone(&ast_monitor) as Arc<dyn AcalMonitor>);
+        let resp_a = ast_app
+            .clone()
+            .oneshot(post_json("/v1/cognition/simulate", req_body))
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let sim_a: CausalSimulationResponse =
+            serde_json::from_slice(&to_bytes(resp_a.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            sim_a.predicted_value_bps, sim_c.predicted_value_bps,
+            "lesion_attention_schema deve preservar a previsão causal de primeira ordem"
+        );
+        let snap_a = get_snapshot(ast_app).await;
+        assert_eq!(snap_a.step_index, 1);
+        assert_eq!(snap_a.monitored_evaluations, 1);
+        assert!(!snap_a.schema_active);
+        assert_eq!(snap_a.last_tau_label.as_deref(), Some("DERIVADO"));
+        let obs_a = snap_a.last_route_observation.unwrap();
+        assert_eq!(obs_a.tau_label, "DERIVADO");
+        assert!(obs_a.process_confidence_bps.is_none());
+        lesioned_ast_loss.push(10_000.0 - f64::from(obs_a.process_confidence_bps.unwrap_or(0)));
+        lesioned_ast_focus_err.push(f64::from(
+            obs_a
+                .actual_focus_share_bps
+                .abs_diff(obs_a.reported_focus_share_bps),
+        ));
+    }
+
+    let criteria = FalsificationCriteria {
+        min_seeds: MIN_BASELINE_SEEDS,
+        max_p_value: 0.05,
+        require_non_overlapping_margin: false,
+    };
+
+    let noise_sep = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_noise,
+        &lesioned_meta_noise,
+        &criteria,
+    )
+    .expect("lesion_metacognition deve produzir separação estatística real (p < 0.05) em HTTP");
+    assert!(noise_sep.p_value_upper_bound < 0.05);
+    assert!(noise_sep.lesioned.mean > noise_sep.coupled.mean);
+
+    let ast_loss_sep = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_ast_loss,
+        &lesioned_ast_loss,
+        &criteria,
+    )
+    .expect("lesion_attention_schema deve degradar process_confidence_bps com p < 0.05 em HTTP");
+    assert!(ast_loss_sep.p_value_upper_bound < 0.05);
+    assert!(ast_loss_sep.lesioned.mean > ast_loss_sep.coupled.mean);
+
+    let ast_focus_sep = NoiseThresholdBaselineReport::from_paired_samples(
+        &coupled_ast_focus_err,
+        &lesioned_ast_focus_err,
+        &criteria,
+    )
+    .expect("lesion_attention_schema deve ampliar o erro de foco com p < 0.05 em HTTP");
+    assert!(ast_focus_sep.p_value_upper_bound < 0.05);
+    assert!(ast_focus_sep.lesioned.mean > ast_focus_sep.coupled.mean);
+
+    // 3. Condição C: controle negativo anti-mimetismo (`NoOpAcalAdapter`).
+    //    Hooks `lesion_*` são no-ops e `tau_label` é explicitamente `"HIPÓTESE"`.
+    struct NoOpAcalAdapter {
+        inner: AcalMonitorService,
+    }
+    impl NoOpAcalAdapter {
+        fn new() -> Self {
+            Self {
+                inner: AcalMonitorService::new(),
+            }
+        }
+    }
+    impl AcalMonitor for NoOpAcalAdapter {
+        fn ingest_acal_telemetry(
+            &self,
+            telemetry: &AcalTelemetryIpc,
+        ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+            self.inner.ingest_acal_telemetry(telemetry)
+        }
+        fn observe_cognitive_route_step(
+            &self,
+            route: &str,
+            record_digest: Digest32,
+            confidence_bps: Option<u16>,
+        ) -> AcalRouteObservation {
+            let mut obs =
+                self.inner
+                    .observe_cognitive_route_step(route, record_digest, confidence_bps);
+            obs.tau_label = "HIPÓTESE".into();
+            obs
+        }
+        fn snapshot(&self) -> AcalMonitorSnapshot {
+            let mut snap = self.inner.snapshot();
+            snap.last_tau_label = Some("HIPÓTESE".into());
+            if let Some(ref mut obs) = snap.last_route_observation {
+                obs.tau_label = "HIPÓTESE".into();
+            }
+            snap
+        }
+        fn lesion_metacognition(&self) -> bool {
+            false
+        }
+        fn lesion_broadcast(&self) -> bool {
+            false
+        }
+        fn lesion_attention_schema(&self) -> bool {
+            false
+        }
+        fn lesion_process_self_model(&self) -> bool {
+            false
+        }
+    }
+
+    let mut noop_coupled_noise = Vec::with_capacity(seed_count);
+    let mut noop_lesioned_meta_noise = Vec::with_capacity(seed_count);
+    let mut noop_coupled_ast_loss = Vec::with_capacity(seed_count);
+    let mut noop_lesioned_ast_loss = Vec::with_capacity(seed_count);
+
+    for seed in 0..seed_count {
+        let req_body = serde_json::to_value(CausalSimulationRequest {
+            scenario: scenario_for_seed(seed),
+            cohort_id: None,
+            predicted_bps: None,
+            evidence_refs: vec![],
+            protected_intent: None,
+            policy: None,
+        })
+        .unwrap();
+
+        let noop_c = Arc::new(NoOpAcalAdapter::new());
+        let app_nc = build_app(Arc::clone(&noop_c) as Arc<dyn AcalMonitor>);
+        let resp_nc = app_nc
+            .clone()
+            .oneshot(post_json("/v1/cognition/simulate", req_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp_nc.status(), StatusCode::OK);
+        let snap_nc = get_snapshot(app_nc).await;
+        assert_eq!(snap_nc.last_tau_label.as_deref(), Some("HIPÓTESE"));
+        assert_ne!(snap_nc.last_tau_label.as_deref(), Some("CONFIRMADO"));
+        let obs_nc = snap_nc.last_route_observation.unwrap();
+        assert_eq!(obs_nc.tau_label, "HIPÓTESE");
+        noop_coupled_noise.push(obs_nc.effective_noise);
+        noop_coupled_ast_loss
+            .push(10_000.0 - f64::from(obs_nc.process_confidence_bps.unwrap_or(0)));
+
+        let noop_l = Arc::new(NoOpAcalAdapter::new());
+        assert!(!noop_l.lesion_metacognition());
+        assert!(!noop_l.lesion_attention_schema());
+        let app_nl = build_app(Arc::clone(&noop_l) as Arc<dyn AcalMonitor>);
+        let resp_nl = app_nl
+            .clone()
+            .oneshot(post_json("/v1/cognition/simulate", req_body))
+            .await
+            .unwrap();
+        assert_eq!(resp_nl.status(), StatusCode::OK);
+        let snap_nl = get_snapshot(app_nl).await;
+        assert_eq!(snap_nl.last_tau_label.as_deref(), Some("HIPÓTESE"));
+        let obs_nl = snap_nl.last_route_observation.unwrap();
+        assert_eq!(obs_nl.tau_label, "HIPÓTESE");
+        noop_lesioned_meta_noise.push(obs_nl.effective_noise);
+        noop_lesioned_ast_loss
+            .push(10_000.0 - f64::from(obs_nl.process_confidence_bps.unwrap_or(0)));
+    }
+
+    assert!(
+        matches!(
+            NoiseThresholdBaselineReport::from_paired_samples(
+                &noop_coupled_noise,
+                &noop_lesioned_meta_noise,
+                &criteria,
+            ),
+            Err(BaselineCalibrationError::FalsificationTriggered(_))
+        ),
+        "controle negativo NoOpAcalAdapter DEVE falhar o gate estatístico de ruído"
+    );
+    assert!(
+        matches!(
+            NoiseThresholdBaselineReport::from_paired_samples(
+                &noop_coupled_ast_loss,
+                &noop_lesioned_ast_loss,
+                &criteria,
+            ),
+            Err(BaselineCalibrationError::FalsificationTriggered(_))
+        ),
+        "controle negativo NoOpAcalAdapter DEVE falhar o gate estatístico de dissociação AST"
+    );
 }
 
 /// Garante em runtime que `ingest_acal_into_gate` inspeciona `LesionReport` e

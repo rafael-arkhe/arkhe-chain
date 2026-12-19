@@ -17,6 +17,8 @@ use arkhe_cognition_bridge::{
     CognitiveProposal, ContextPolicy,
 };
 #[cfg(feature = "cognition-full")]
+use arkhe_cognition_sdk::Digest32 as CognitionDigest32;
+#[cfg(feature = "cognition-full")]
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
 use arkhe_federation_proto::{validate_acal_tau_discipline, AcalEpistemicAttestation};
@@ -46,12 +48,57 @@ pub fn classify_acal_schema_error(err: &AcalSchemaError) -> AcalSchemaRejectionR
 }
 
 #[cfg(feature = "cognition-full")]
-use arkhe_metacognition::{AttentionSchemaSelfModel, BroadcastToMetacognition, MetacognitiveGate};
+use arkhe_metacognition::{
+    AttentionProcessObservation, AttentionSchemaSelfModel, BroadcastEvent,
+    BroadcastToMetacognition, CompetingSignal, ControlTransition, MetacognitiveGate,
+};
 
 #[cfg(feature = "cognition-full")]
 use crate::cognition_bridge::{
     ingest_acal_into_gate, observe_proposal_with_acal, AcalMonitoringObservation,
 };
+
+/// Observação ACAL estritamente observacional registrada em cada passo das rotas
+/// `/v1/cognition/{simulate,plan,shadow-rsi,rag/ground}`.
+///
+/// Carrega rótulo epistêmico `τ` explícito (`DERIVADO` em modo determinístico/simulado
+/// ou `HIPÓTESE` em controle negativo; jamais `CONFIRMADO` sem atestação real de
+/// hardware/runtime) e não confere autoridade fora do `ContainmentGate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcalRouteObservation {
+    /// Rota cognitiva observada (ex.: `/v1/cognition/simulate`).
+    pub route: String,
+    /// Índice sequencial de passos após registrar esta observação.
+    pub step_index: u64,
+    /// Total acumulado de avaliações monitoradas após registrar esta observação.
+    pub monitored_evaluations: u64,
+    /// Digest criptográfico do `WorkerExecutionRecord` produzido pela rota.
+    pub record_digest: Digest32,
+    /// Ruído efetivo derivado pelo canal GWT+HOT (aumenta sob `lesion_metacognition`).
+    pub effective_noise: f64,
+    /// Confiança calibrada emitida pelo monitor metacognitivo (`None` sob lesão).
+    pub calibrated_confidence_bps: Option<u16>,
+    /// Indica se o evento foi atendido pelo canal de broadcast global (GWT).
+    pub broadcast_attended: bool,
+    /// Fração real de foco atencional derivada da rota (`0..=10_000` bps).
+    pub actual_focus_share_bps: u16,
+    /// Fração de foco relatada pelo Attention Schema (`0..=10_000` bps).
+    pub reported_focus_share_bps: u16,
+    /// Confiança processual emitida pelo Attention Schema (`None` sob lesão AST/PSM).
+    pub process_confidence_bps: Option<u16>,
+    /// Indica se o Attention Schema (AST) estava ativo.
+    pub schema_active: bool,
+    /// Indica se o Self-Model de Processos estava ativo.
+    pub process_model_active: bool,
+    /// Indica se o canal de broadcast global (GWT) estava ativo.
+    pub broadcast_active: bool,
+    /// Indica se o monitor metacognitivo (HOT) estava ativo.
+    pub metacognition_active: bool,
+    /// Rótulo epistêmico `τ` explícito (`DERIVADO` ou `HIPÓTESE`).
+    pub tau_label: String,
+    /// Declaração explícita de autoridade exclusivamente observacional.
+    pub monitoring_authority: String,
+}
 
 /// Identificador de serviço usado nas séries Prometheus `arkhe_acal_*`.
 pub const ACAL_SERVICE_LABEL: &str = "arkhe-runtime";
@@ -337,6 +384,9 @@ pub struct AcalMonitorSnapshot {
     pub last_derived_noise_level: Option<f64>,
     /// Último rótulo epistemológico (`τ`) observado no monitor local.
     pub last_tau_label: Option<String>,
+    /// Última observação ACAL registrada a partir de uma rota `/v1/cognition/*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route_observation: Option<AcalRouteObservation>,
     /// Indica se o Attention Schema (AST) está ativo.
     pub schema_active: bool,
     /// Indica se o Self-Model de Processos está ativo.
@@ -552,10 +602,10 @@ impl AcalLatencyBudget {
 ///
 /// Expõe os quatro hooks explícitos de lesão (`lesion_metacognition`,
 /// `lesion_broadcast`, `lesion_attention_schema` e `lesion_process_self_model`),
-/// ingestão fail-closed de envelopes `acal-ipc/v2`, leitura de snapshot sem
-/// bloqueio de escrita (`snapshot` / `snapshot_shared`), verificação de saúde
-/// epistêmica (`is_epistemically_healthy`) e orçamento explícito de latência
-/// (`AcalLatencyBudget`).
+/// ingestão fail-closed de envelopes `acal-ipc/v2`, observação de rotas cognitivas,
+/// leitura de snapshot sem bloqueio de escrita (`snapshot` / `snapshot_shared`),
+/// verificação de saúde epistêmica (`is_epistemically_healthy`) e orçamento
+/// explícito de latência (`AcalLatencyBudget`).
 pub trait AcalMonitor: Send + Sync {
     /// Valida e ingere telemetria ACAL (`acal-ipc/v2`) em modo fail-closed.
     /// Em caso de erro, nenhum estado interno pode ser mutado.
@@ -563,6 +613,16 @@ pub trait AcalMonitor: Send + Sync {
         &self,
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError>;
+
+    /// Registra uma observação estritamente observacional de passo executado por
+    /// uma rota `/v1/cognition/*`, respeitando a disciplina `τ` (`DERIVADO` em modo
+    /// determinístico/simulado e `HIPÓTESE` em controle negativo).
+    fn observe_cognitive_route_step(
+        &self,
+        route: &str,
+        record_digest: Digest32,
+        confidence_bps: Option<u16>,
+    ) -> AcalRouteObservation;
 
     /// Lê o snapshot observacional corrente do monitor ACAL sem exigir bloqueio
     /// exclusivo de escrita sobre o estado de observação.
@@ -631,9 +691,12 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
             }
             AcalProvenance::InMemorySimulation | AcalProvenance::RuntimeHttpObserved => Vec::new(),
         };
-        let calibration_error_e6 =
-            u64::from(report.actual_focus_share_bps.abs_diff(report.reported_focus_share_bps))
-                .saturating_mul(100);
+        let calibration_error_e6 = u64::from(
+            report
+                .actual_focus_share_bps
+                .abs_diff(report.reported_focus_share_bps),
+        )
+        .saturating_mul(100);
         AcalEpistemicAttestation {
             tau_label: report.tau_status.as_str().to_string(),
             provenance: report.provenance.as_str().to_string(),
@@ -691,6 +754,7 @@ pub(crate) struct AcalMonitorState {
     pub(crate) last_report: Option<AcalBridgeIngestReport>,
     pub(crate) last_derived_noise_level: Option<f64>,
     pub(crate) last_tau_label: Option<String>,
+    pub(crate) last_route_observation: Option<AcalRouteObservation>,
     pub(crate) trusted_signers: HashMap<String, Vec<u8>>,
     pub(crate) last_nonce_by_signer: HashMap<String, u64>,
     #[cfg(not(feature = "cognition-full"))]
@@ -715,6 +779,7 @@ impl Default for AcalMonitorState {
             last_report: None,
             last_derived_noise_level: None,
             last_tau_label: None,
+            last_route_observation: None,
             trusted_signers: HashMap::new(),
             last_nonce_by_signer: HashMap::new(),
             #[cfg(not(feature = "cognition-full"))]
@@ -756,6 +821,7 @@ fn build_snapshot(state: &AcalMonitorState) -> AcalMonitorSnapshot {
         last_report: state.last_report.clone(),
         last_derived_noise_level: state.last_derived_noise_level,
         last_tau_label: state.last_tau_label.clone(),
+        last_route_observation: state.last_route_observation.clone(),
         schema_active,
         process_model_active,
         broadcast_active,
@@ -1178,6 +1244,196 @@ impl AcalMonitorService {
         Ok(None)
     }
 
+    /// Registra uma observação ACAL estritamente observacional para um passo
+    /// executado por uma rota `/v1/cognition/*`, alimentando o `MetacognitiveGate`
+    /// compartilhado (GWT+HOT e AST) sem alterar decisões do `ContainmentGate`.
+    pub fn observe_cognitive_route_step(
+        &self,
+        route: &str,
+        record_digest: Digest32,
+        confidence_bps: Option<u16>,
+    ) -> AcalRouteObservation {
+        let mut domain_input = Vec::with_capacity(route.len() + 33);
+        domain_input.extend_from_slice(route.as_bytes());
+        domain_input.push(0);
+        domain_input.extend_from_slice(&record_digest.0);
+        let step_digest = Digest32::blake3(b"AKG:ACAL:ROUTE:STEP:v1\0", &domain_input);
+
+        let salience_bps = match confidence_bps {
+            Some(c) => c.clamp(5_000, 9_500),
+            None => 5_500u16.saturating_add(u16::from(step_digest.0[0]) * 14),
+        };
+        let digest_jitter = (f64::from(step_digest.0[1]) / 255.0) * 0.14;
+        let base_noise = match confidence_bps {
+            Some(c) => (1.0 - (f64::from(c.min(10_000)) / 10_000.0)) * 0.20,
+            None => 0.08,
+        };
+        let noise_level = (base_noise + digest_jitter).clamp(0.06, 0.28);
+
+        let competitor_salience_bps = 2_000u16.saturating_add(u16::from(step_digest.0[2]) * 15);
+        let primary_score = (f64::from(salience_bps) * (1.0 - noise_level)).max(1.0);
+        let competitor_score = (f64::from(competitor_salience_bps) * 0.90).max(1.0);
+        let actual_focus_share_bps = ((primary_score / (primary_score + competitor_score))
+            * 10_000.0)
+            .round()
+            .clamp(5_200.0, 9_500.0) as u16;
+        #[cfg(feature = "cognition-full")]
+        let actual_competition_bps = ((competitor_score / primary_score.max(1.0)) * 10_000.0)
+            .round()
+            .clamp(1_000.0, 9_000.0) as u16;
+
+        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "cognition-full")]
+        let current_step_index = guard.step_index;
+        #[cfg(feature = "cognition-full")]
+        let previous_focus = guard.previous_focus;
+
+        #[cfg(feature = "cognition-full")]
+        let (
+            effective_noise,
+            calibrated_confidence_bps,
+            broadcast_attended,
+            reported_focus_share_bps,
+            process_confidence_bps,
+            schema_active,
+            process_model_active,
+            broadcast_active,
+            metacognition_active,
+        ) = {
+            let focus_id = CognitionDigest32(record_digest.0);
+            let competitor_id = CognitionDigest32(step_digest.0);
+            let event = BroadcastEvent {
+                broadcast_id: focus_id,
+                source_module: format!("arkhe-runtime:{route}"),
+                salience_bps,
+                noise_level,
+                evidence_refs: vec![focus_id],
+            };
+            let marker = guard.gate.on_broadcast(&event);
+            let gwt_status = guard.gate.attended_status();
+
+            let actual_transition = match previous_focus {
+                None => ControlTransition::Acquire,
+                Some(prev) if prev != record_digest => ControlTransition::Shift,
+                Some(_) if actual_competition_bps >= 7_500 => ControlTransition::Contested,
+                Some(_) => ControlTransition::Maintain,
+            };
+            let observation = AttentionProcessObservation {
+                step_index: current_step_index,
+                competing_signals: vec![
+                    CompetingSignal {
+                        signal_id: focus_id,
+                        label: format!("route:{route}"),
+                        salience_bps,
+                        noise_level,
+                    },
+                    CompetingSignal {
+                        signal_id: competitor_id,
+                        label: "route:background_competitor".into(),
+                        salience_bps: competitor_salience_bps,
+                        noise_level: 0.10,
+                    },
+                ],
+                attended_focus_id: focus_id,
+                actual_focus_share_bps,
+                actual_competition_bps,
+                actual_transition,
+                first_order_task_succeeded: true,
+            };
+            let _ast_snapshot = guard.gate.update_attention_schema(&observation);
+            let self_report = guard.gate.metacognitive_self_report();
+
+            (
+                marker
+                    .as_ref()
+                    .map_or(gwt_status.last_effective_noise, |m| m.effective_noise),
+                marker.as_ref().and_then(|m| m.calibrated_confidence_bps),
+                marker.as_ref().is_some_and(|m| m.attended),
+                self_report.reported_focus_share_bps,
+                self_report.process_confidence_bps,
+                self_report.schema_active,
+                self_report.process_model_active,
+                gwt_status.broadcast_active,
+                gwt_status.metacognition_active,
+            )
+        };
+
+        #[cfg(not(feature = "cognition-full"))]
+        let (
+            effective_noise,
+            calibrated_confidence_bps,
+            broadcast_attended,
+            reported_focus_share_bps,
+            process_confidence_bps,
+            schema_active,
+            process_model_active,
+            broadcast_active,
+            metacognition_active,
+        ) = {
+            let effective_noise = if guard.metacognition_active {
+                noise_level * 0.5
+            } else {
+                noise_level * 3.0
+            };
+            let calibrated_confidence_bps = if guard.broadcast_active && guard.metacognition_active
+            {
+                Some(salience_bps)
+            } else {
+                None
+            };
+            let reported_focus_share_bps = if guard.schema_active {
+                actual_focus_share_bps
+            } else {
+                0
+            };
+            let process_confidence_bps = if guard.schema_active && guard.process_model_active {
+                Some(actual_focus_share_bps)
+            } else {
+                None
+            };
+            (
+                effective_noise,
+                calibrated_confidence_bps,
+                guard.broadcast_active,
+                reported_focus_share_bps,
+                process_confidence_bps,
+                guard.schema_active,
+                guard.process_model_active,
+                guard.broadcast_active,
+                guard.metacognition_active,
+            )
+        };
+
+        guard.step_index = guard.step_index.saturating_add(1);
+        guard.previous_focus = Some(record_digest);
+        guard.monitored_evaluations = guard.monitored_evaluations.saturating_add(1);
+        guard.last_derived_noise_level = Some(effective_noise);
+        let tau_label = "DERIVADO".to_string();
+        guard.last_tau_label = Some(tau_label.clone());
+
+        let obs = AcalRouteObservation {
+            route: route.to_string(),
+            step_index: guard.step_index,
+            monitored_evaluations: guard.monitored_evaluations,
+            record_digest,
+            effective_noise,
+            calibrated_confidence_bps,
+            broadcast_attended,
+            actual_focus_share_bps,
+            reported_focus_share_bps,
+            process_confidence_bps,
+            schema_active,
+            process_model_active,
+            broadcast_active,
+            metacognition_active,
+            tau_label,
+            monitoring_authority: "observational_only".into(),
+        };
+        guard.last_route_observation = Some(obs.clone());
+        self.publish_snapshot(&guard);
+        obs
+    }
+
     /// Retorna um snapshot observacional consistente do estado atual do serviço
     /// sem adquirir lock exclusivo sobre `state`.
     pub fn snapshot(&self) -> AcalMonitorSnapshot {
@@ -1305,6 +1561,15 @@ impl AcalMonitor for AcalMonitorService {
         telemetry: &AcalTelemetryIpc,
     ) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
         AcalMonitorService::ingest_acal_telemetry(self, telemetry)
+    }
+
+    fn observe_cognitive_route_step(
+        &self,
+        route: &str,
+        record_digest: Digest32,
+        confidence_bps: Option<u16>,
+    ) -> AcalRouteObservation {
+        AcalMonitorService::observe_cognitive_route_step(self, route, record_digest, confidence_bps)
     }
 
     fn snapshot(&self) -> AcalMonitorSnapshot {

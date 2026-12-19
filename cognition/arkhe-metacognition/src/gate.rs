@@ -2186,7 +2186,8 @@ impl LiveGwtHotTelemetryAdapter for MetacognitiveGate {
         &mut self,
         signal: &LiveTelemetrySignal,
     ) -> LiveBroadcastTelemetryTrace {
-        let derived_noise_level = derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
+        let derived_noise_level =
+            derive_live_noise_from_signal(signal, self.gwt_hot.noise_threshold);
         let event = BroadcastEvent {
             broadcast_id: signal.signal_id,
             source_module: signal.source_module.clone(),

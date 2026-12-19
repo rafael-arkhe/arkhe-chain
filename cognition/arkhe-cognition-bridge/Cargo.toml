@@ -13,3 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 wait-timeout = "0.2"
+
+[dev-dependencies]
+arkhe-verify-core = { path = "../../verification/crates/arkhe-verify-core", default-features = false }
