@@ -16,9 +16,13 @@ use serde::{Deserialize, Serialize};
 pub mod budget_pco;
 pub mod eval_learning;
 pub mod planner;
+pub mod resource_envelope;
 pub mod verified_plan;
 
 pub use planner::{Planner, PlanningError, PlanningTask, TopologicalDagPlanner};
+pub use resource_envelope::{
+    ResourceEnvelopeError, WorkerResourceEnvelope, RESOURCE_ENVELOPE_EXCEEDED_CODE,
+};
 
 /// Versão canônica do contrato de benchmark de ablação ACAL em `cognition-bench/v1`.
 pub const ACAL_BENCH_SCHEMA_VERSION: &str = "acal-bench/v1";

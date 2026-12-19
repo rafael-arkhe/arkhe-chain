@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![deny(unused_must_use)]
 
+use arkhe_agent::resource_envelope::{
+    parse_cli_u64_limit, ResourceEnvelopeError, WorkerResourceEnvelope,
+};
 use arkhe_agent::verified_plan::{plan_schema_digest, plan_verified, PLAN_CANDIDATE_KIND};
 use arkhe_agent::{
     broadcast_plan_to_metacognition, eval_learning, execute_attention_process_step,
@@ -3130,6 +3133,110 @@ fn run_interactive() {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerCliConfig {
+    suite_mode: bool,
+    dataset: Option<PathBuf>,
+    output: Option<PathBuf>,
+    envelope: WorkerResourceEnvelope,
+}
+
+fn parse_cli_args(
+    args: &[String],
+) -> Result<WorkerCliConfig, Result<ResourceEnvelopeError, String>> {
+    let mut suite_mode = false;
+    let mut dataset: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut envelope = WorkerResourceEnvelope::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(raw) = arg.strip_prefix("--max-rss-bytes=") {
+            envelope.max_rss_bytes = parse_cli_u64_limit("--max-rss-bytes", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-case-duration-ms=") {
+            envelope.max_case_duration_ms =
+                parse_cli_u64_limit("--max-case-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+        if let Some(raw) = arg.strip_prefix("--max-suite-duration-ms=") {
+            envelope.max_suite_duration_ms =
+                parse_cli_u64_limit("--max-suite-duration-ms", raw).map_err(Ok)?;
+            i += 1;
+            continue;
+        }
+
+        match arg {
+            "--suite" | "--benchmark" => {
+                suite_mode = true;
+                i += 1;
+            }
+            "--dataset" => {
+                if i + 1 >= args.len() {
+                    return Err(Err("--dataset requires a file path".into()));
+                }
+                dataset = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" => {
+                if i + 1 >= args.len() {
+                    return Err(Err("--output requires a file path".into()));
+                }
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-rss-bytes" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-rss-bytes".into(),
+                        reason: "requer um valor inteiro em bytes".into(),
+                    }));
+                }
+                envelope.max_rss_bytes =
+                    parse_cli_u64_limit("--max-rss-bytes", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-case-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-case-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_case_duration_ms =
+                    parse_cli_u64_limit("--max-case-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            "--max-suite-duration-ms" => {
+                if i + 1 >= args.len() {
+                    return Err(Ok(ResourceEnvelopeError::InvalidLimit {
+                        field: "--max-suite-duration-ms".into(),
+                        reason: "requer um valor inteiro em milissegundos".into(),
+                    }));
+                }
+                envelope.max_suite_duration_ms =
+                    parse_cli_u64_limit("--max-suite-duration-ms", &args[i + 1]).map_err(Ok)?;
+                i += 2;
+            }
+            other => {
+                return Err(Err(format!("unknown argument: {other}")));
+            }
+        }
+    }
+
+    envelope.validate().map_err(Ok)?;
+    Ok(WorkerCliConfig {
+        suite_mode,
+        dataset,
+        output,
+        envelope,
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -3137,47 +3244,28 @@ fn main() {
         return;
     }
 
-    let mut suite_mode = false;
-    let mut dataset: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--suite" | "--benchmark" => {
-                suite_mode = true;
-                i += 1;
-            }
-            "--dataset" => {
-                if i + 1 >= args.len() {
-                    eprintln!("FAIL --dataset requires a file path");
-                    std::process::exit(2);
-                }
-                dataset = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--output" => {
-                if i + 1 >= args.len() {
-                    eprintln!("FAIL --output requires a file path");
-                    std::process::exit(2);
-                }
-                output = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            other => {
-                eprintln!("FAIL unknown argument: {other}");
-                std::process::exit(2);
-            }
+    let cli = match parse_cli_args(&args) {
+        Ok(cfg) => cfg,
+        Err(Ok(env_err)) => {
+            eprintln!("{}", env_err.to_structured_json());
+            std::process::exit(2);
         }
-    }
+        Err(Err(msg)) => {
+            eprintln!("FAIL {msg}");
+            std::process::exit(2);
+        }
+    };
 
-    if !suite_mode {
+    if !cli.suite_mode {
         eprintln!("FAIL expected --suite/--benchmark or no arguments for interactive JSONL mode");
         std::process::exit(2);
     }
 
-    let dataset_path =
-        dataset.unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
-    if let Err(err) = run_suite(&dataset_path, output.as_ref()) {
+    let _envelope = cli.envelope;
+    let dataset_path = cli
+        .dataset
+        .unwrap_or_else(|| PathBuf::from("cognition/benchmarks/v2/suite.jsonl"));
+    if let Err(err) = run_suite(&dataset_path, cli.output.as_ref()) {
         eprintln!("FAIL {err}");
         std::process::exit(1);
     }
