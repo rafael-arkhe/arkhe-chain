@@ -224,13 +224,154 @@ export function toolResult(item,request) {
   }
   throw Error('Invalid or unavailable tool');
 }
+export const humanParityFloorContractVersion = 'arkhe.human-parity-floor.v1';
+export const HUMAN_PARITY_COLLAPSE_REASON = 'jagged-frontier-collapse';
+export const humanParityFloorPolicy = Object.freeze({
+  minParityFloor: 0.5,
+  defaultHumanBaseline: 1.0,
+});
+export const HumanParityFloorReport = Object.freeze({
+  contractVersion: humanParityFloorContractVersion,
+  failureReason: HUMAN_PARITY_COLLAPSE_REASON,
+  defaultFloor: humanParityFloorPolicy.minParityFloor,
+  defaultHumanBaseline: humanParityFloorPolicy.defaultHumanBaseline,
+  requiredFields: Object.freeze([
+    'contractVersion',
+    'eligible',
+    'reason',
+    'reasons',
+    'floor',
+    'globalMean',
+    'globalMeanRatio',
+    'minSubtaskRatio',
+    'jaggednessIndex',
+    'collapsedSubtasks',
+    'subtasks',
+  ]),
+});
+function roundMetric(value) { return Math.round(value * 1e6) / 1e6; }
+function resolveHumanBaseline(subtask, humanBaseline) {
+  if (typeof subtask.humanBaseline === 'number') return subtask.humanBaseline;
+  if (typeof humanBaseline === 'number') return humanBaseline;
+  if (humanBaseline && typeof humanBaseline === 'object') {
+    const direct = humanBaseline[subtask.id];
+    if (typeof direct === 'number') return direct;
+    if (direct && typeof direct === 'object' && typeof direct.score === 'number') return direct.score;
+    if (subtask.split && subtask.domain) {
+      const nested = humanBaseline[subtask.split]?.[subtask.domain];
+      if (typeof nested === 'number') return nested;
+      if (nested && typeof nested === 'object' && typeof nested.score === 'number') return nested.score;
+    }
+  }
+  return humanParityFloorPolicy.defaultHumanBaseline;
+}
+function normalizeParitySubtasks(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) {
+    return input.map((row, index) => {
+      const id = String(row?.id || (row?.split && row?.domain ? `${row.split}:${row.domain}` : `subtask:${index}`));
+      const candidateScore = typeof row?.candidateScore === 'number' ? row.candidateScore : typeof row?.score === 'number' ? row.score : row?.candidate;
+      return { id, split: row?.split || null, domain: row?.domain || null, candidateScore, humanBaseline: row?.humanBaseline };
+    });
+  }
+  if (typeof input === 'object') {
+    const rows = [];
+    for (const [key, value] of Object.entries(input)) {
+      if (value && typeof value === 'object' && !Object.hasOwn(value, 'score') && !Object.hasOwn(value, 'candidateScore') && !Object.hasOwn(value, 'candidate')) {
+        for (const [domain, cell] of Object.entries(value)) {
+          const candidateScore = typeof cell === 'number' ? cell : typeof cell?.candidateScore === 'number' ? cell.candidateScore : cell?.score;
+          rows.push({ id: `${key}:${domain}`, split: key, domain, candidateScore, humanBaseline: cell?.humanBaseline });
+        }
+      } else {
+        const candidateScore = typeof value === 'number' ? value : typeof value?.candidateScore === 'number' ? value.candidateScore : typeof value?.score === 'number' ? value.score : value?.candidate;
+        rows.push({ id: key, split: value?.split || null, domain: value?.domain || null, candidateScore, humanBaseline: value?.humanBaseline });
+      }
+    }
+    return rows;
+  }
+  return [];
+}
+export function computeHumanParityFloor(candidateMetrics, options = {}) {
+  const floor = options?.floor ?? options?.minParityFloor ?? humanParityFloorPolicy.minParityFloor;
+  if (typeof floor !== 'number' || !Number.isFinite(floor) || floor <= 0 || floor > 1) {
+    throw Error('Piso de paridade humana inválido: informe um número finito em (0, 1].');
+  }
+  const rawSubtasks = normalizeParitySubtasks(candidateMetrics);
+  if (!rawSubtasks.length) {
+    return {
+      contractVersion: humanParityFloorContractVersion,
+      eligible: false,
+      reason: HUMAN_PARITY_COLLAPSE_REASON,
+      reasons: [HUMAN_PARITY_COLLAPSE_REASON],
+      floor,
+      globalMean: 0,
+      globalMeanRatio: 0,
+      minSubtaskRatio: 0,
+      jaggednessIndex: 0,
+      collapsedSubtasks: [],
+      subtasks: [],
+    };
+  }
+  let scoreSum = 0;
+  let ratioSum = 0;
+  let minSubtaskRatio = Infinity;
+  const subtasks = [];
+  const collapsedSubtasks = [];
+  for (const item of rawSubtasks) {
+    const validScore = typeof item.candidateScore === 'number' && Number.isFinite(item.candidateScore) && item.candidateScore >= 0 && item.candidateScore <= 1;
+    const candidateScore = validScore ? item.candidateScore : 0;
+    const baselineRaw = resolveHumanBaseline(item, options?.humanBaseline);
+    const validBaseline = typeof baselineRaw === 'number' && Number.isFinite(baselineRaw) && baselineRaw > 0;
+    const humanBaseline = validBaseline ? baselineRaw : 0;
+    const ratio = validScore && validBaseline ? roundMetric(candidateScore / humanBaseline) : 0;
+    const collapsed = !validScore || !validBaseline || ratio < floor;
+    scoreSum += candidateScore;
+    ratioSum += ratio;
+    if (ratio < minSubtaskRatio) minSubtaskRatio = ratio;
+    const entry = {
+      id: item.id,
+      split: item.split,
+      domain: item.domain,
+      candidateScore: roundMetric(candidateScore),
+      humanBaseline: roundMetric(humanBaseline),
+      ratio,
+      collapsed,
+    };
+    subtasks.push(entry);
+    if (collapsed) {
+      collapsedSubtasks.push({
+        ...entry,
+        floor,
+        deficit: roundMetric(Math.max(0, floor - ratio)),
+      });
+    }
+  }
+  const globalMean = roundMetric(scoreSum / subtasks.length);
+  const globalMeanRatio = roundMetric(ratioSum / subtasks.length);
+  const worstRatio = Number.isFinite(minSubtaskRatio) ? roundMetric(minSubtaskRatio) : 0;
+  const jaggednessIndex = roundMetric(Math.max(0, globalMeanRatio - worstRatio));
+  const eligible = collapsedSubtasks.length === 0;
+  return {
+    contractVersion: humanParityFloorContractVersion,
+    eligible,
+    reason: eligible ? null : HUMAN_PARITY_COLLAPSE_REASON,
+    reasons: eligible ? [] : [HUMAN_PARITY_COLLAPSE_REASON],
+    floor,
+    globalMean,
+    globalMeanRatio,
+    minSubtaskRatio: worstRatio,
+    jaggednessIndex,
+    collapsedSubtasks,
+    subtasks,
+  };
+}
 export function metrics(tasks,results) {
   return Object.fromEntries(splits.map(split=>[split,Object.fromEntries(domains.map(domain=>{
     const rows=tasks.filter(task=>task.split===split&&task.domain===domain),passed=rows.filter(task=>results[task.id]===true).length;
     return [domain,{passed,total:rows.length,score:passed/rows.length}];
   }))]));
 }
-export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP) {
+export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP,parityOptions={}) {
   let wins=0,losses=0,regressions=0,freshTotal=0; const reasons=[];
   for(const task of tasks) {
     if((baseline[task.id]||incumbent[task.id])&&!candidate[task.id]) regressions++;
@@ -239,6 +380,7 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   const n=wins+losses; let p=n?0:1, term=2**-n;
   if(n)for(let k=0;k<=n;k++) {if(k>=wins) p+=term; term=term*(n-k)/(k+1);}
   const gain=(wins-losses)/freshTotal,cm=metrics(tasks,candidate),im=metrics(tasks,incumbent);
+  const humanParityFloor=computeHumanParityFloor(cm,parityOptions);
   if(regressions) reasons.push('capability-regression');
   if(gain<policy.minimumGain) reasons.push('insufficient-gain');
   if(p>alpha) reasons.push('insufficient-paired-evidence');
@@ -246,9 +388,10 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
     if(cm.retention[domain].score<im.retention[domain].score) reasons.push('retention:'+domain);
     if(cm.generalization[domain].score<policy.minimumGeneralization) reasons.push('generalization-floor:'+domain);
   }
-  return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm};
+  if(!humanParityFloor.eligible) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
+  return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm,humanParityFloor};
 }
-export function evaluatorIdentity() { return hash({protocol,policy,functions:[canonical,random,expression,makeTasks,correct,toolResult,metrics,compare].map(fn=>fn.toString())}); }
+export function evaluatorIdentity() { return hash({protocol,policy,functions:[canonical,random,expression,makeTasks,correct,toolResult,metrics,computeHumanParityFloor,compare].map(fn=>fn.toString())}); }
 export function assertIndependentEvaluator(executor,evaluator) {
   if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
   for(const field of ['actorId','credentialId','processId']) {
