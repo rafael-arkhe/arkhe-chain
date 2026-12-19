@@ -224,7 +224,7 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     assert.equal(unsignedResult.integrity, 'PASS');
     assert.equal(unsignedResult.state, 'PASS');
     assert.equal(unsignedResult.signatures, 'INCONCLUSIVE');
-    assert.equal(unsignedResult.verdict, 'PASS');
+    assert.equal(unsignedResult.verdict, 'INCONCLUSIVE');
     assert.equal(
       unsignedBundle.events.some(row => row.event.action === 'request_changes' && row.actionLabel === 'Ajustes solicitados'),
       true,
@@ -440,4 +440,81 @@ test('verifiable signed audit bundles, indexed pagination, RBAC, CSV escaping, r
     );
     assert.equal(auditIntegrity(), true);
   });
+});
+
+test('offline_verifier_returns_inconclusive_for_unsigned_or_untrusted_audit_bundle', async () => {
+  const owner = await login('owner');
+  const queued = await request('audit/exports', {
+    method: 'POST',
+    user: 'owner',
+    data: { format: 'bundle-json', filters: {} },
+  });
+  assert.equal(queued.status, 202);
+  const ready = await waitForJob(queued.data.id);
+  assert.equal(ready.status, 'ready');
+
+  const unsignedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+  assert.equal(unsignedDl.status, 200);
+  const unsignedBundle = JSON.parse(unsignedDl.text);
+  const wasm = { blake3_hex: digest };
+
+  // Unsigned bundle -> integrity/state PASS, signatures/verdict INCONCLUSIVE
+  const unsignedResult = await verifyBundle(unsignedBundle, trust, wasm);
+  assert.equal(unsignedResult.integrity, 'PASS');
+  assert.equal(unsignedResult.state, 'PASS');
+  assert.equal(unsignedResult.signatures, 'INCONCLUSIVE');
+  assert.equal(unsignedResult.verdict, 'INCONCLUSIVE');
+
+  // Sign manifest with owner's Ed25519 key
+  const ownerPem = readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'owner.private.pem'));
+  const signature = sign(null, Buffer.from(ready.signStatement), ownerPem).toString('base64');
+  const signedRes = await request(`audit/exports/${ready.id}/sign`, {
+    method: 'POST',
+    user: 'owner',
+    data: { signature },
+  });
+  assert.equal(signedRes.status, 200);
+
+  const signedDl = await request(`audit/exports/${ready.id}/download`, { user: 'owner', raw: true });
+  const signedBundle = JSON.parse(signedDl.text);
+
+  // Signed bundle without trust.json -> INCONCLUSIVE
+  const noTrustResult = await verifyBundle(signedBundle, null, wasm);
+  assert.equal(noTrustResult.integrity, 'PASS');
+  assert.equal(noTrustResult.state, 'PASS');
+  assert.equal(noTrustResult.signatures, 'INCONCLUSIVE');
+  assert.equal(noTrustResult.verdict, 'INCONCLUSIVE');
+  assert.equal(noTrustResult.details[0]?.keyStatus, 'unknown');
+
+  // Signed bundle with unknown key (signer absent from trust.json) -> INCONCLUSIVE
+  const unknownKeyTrust = {
+    ...trust,
+    accounts: trust.accounts.filter(account => account.id !== owner.id),
+  };
+  const unknownKeyResult = await verifyBundle(signedBundle, unknownKeyTrust, wasm);
+  assert.equal(unknownKeyResult.integrity, 'PASS');
+  assert.equal(unknownKeyResult.state, 'PASS');
+  assert.equal(unknownKeyResult.signatures, 'INCONCLUSIVE');
+  assert.equal(unknownKeyResult.verdict, 'INCONCLUSIVE');
+  assert.equal(unknownKeyResult.details[0]?.keyStatus, 'unknown');
+
+  // Signed bundle with revoked key -> INCONCLUSIVE
+  const revokedKeyTrust = {
+    ...trust,
+    accounts: trust.accounts.map(account =>
+      account.id === owner.id ? { ...account, status: 'revoked' } : account,
+    ),
+  };
+  const revokedKeyResult = await verifyBundle(signedBundle, revokedKeyTrust, wasm);
+  assert.equal(revokedKeyResult.integrity, 'PASS');
+  assert.equal(revokedKeyResult.state, 'PASS');
+  assert.equal(revokedKeyResult.signatures, 'INCONCLUSIVE');
+  assert.equal(revokedKeyResult.verdict, 'INCONCLUSIVE');
+  assert.equal(revokedKeyResult.details[0]?.keyStatus, 'revoked');
+
+  // Offline UI guidance explains Ed25519 signature and independent trust.json for INCONCLUSIVE
+  const offlineAppSrc = readFileSync(resolve(cwd, 'public/offline/app.mjs'), 'utf8');
+  assert.ok(offlineAppSrc.includes('INCONCLUSIVE'));
+  assert.ok(offlineAppSrc.includes('Ed25519'));
+  assert.ok(offlineAppSrc.includes('trust.json'));
 });
