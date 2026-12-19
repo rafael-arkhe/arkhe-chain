@@ -478,6 +478,25 @@ def ingest_verified_bundle(
         if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
             sig["cosign_bundle_path"] = dest_sigstore.name
 
+    copied_repl_sigstore: str | None = None
+    repl = raw.get(ev.REPLICATION_BUNDLE_FIELD)
+    if isinstance(repl, dict):
+        repl_sig = repl.get("signature")
+        if (
+            isinstance(repl_sig, dict)
+            and repl_sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3"
+            and isinstance(repl_sig.get("cosign_bundle_path"), str)
+            and repl_sig["cosign_bundle_path"].strip()
+        ):
+            repl_rel = repl_sig["cosign_bundle_path"]
+            repl_src = (bundle_path.parent / repl_rel).resolve()
+            if repl_src.is_file():
+                repl_dest = (ledger_subdir / repl_rel).resolve()
+                if repl_dest.is_relative_to(ledger_subdir.resolve()):
+                    repl_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(repl_src, repl_dest)
+                    copied_repl_sigstore = repl_dest.relative_to(root).as_posix()
+
     dest_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     # Re-verify in-place inside evidence/release-ledger/ (fail-closed rollback on any mismatch)
@@ -486,6 +505,8 @@ def ingest_verified_bundle(
         dest_path.unlink(missing_ok=True)
         if copied_sigstore:
             (root / copied_sigstore).unlink(missing_ok=True)
+        if copied_repl_sigstore:
+            (root / copied_repl_sigstore).unlink(missing_ok=True)
         return {
             "ok": False,
             "ingested_path": None,

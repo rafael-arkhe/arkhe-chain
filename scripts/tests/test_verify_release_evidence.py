@@ -67,6 +67,24 @@ def _make_cosign_dsse_bundle(name: str, digest: str) -> dict:
 
 def _write_signed_bundle(directory: Path, filename: str, bundle: dict) -> Path:
     cosign_name = f"{filename}.sigstore.json"
+    repl = bundle.get(ev.REPLICATION_BUNDLE_FIELD)
+    if isinstance(repl, dict):
+        repl_sig = repl.get("signature")
+        if (
+            isinstance(repl_sig, dict)
+            and repl_sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3"
+        ):
+            repl_cosign_name = f"{filename}.replication.sigstore.json"
+            repl_sig["cosign_bundle_path"] = repl_cosign_name
+            (directory / repl_cosign_name).write_text(
+                json.dumps(
+                    _make_cosign_dsse_bundle(f"{filename}.replication", repl_sig["payload_sha256"])
+                ),
+                encoding="utf-8",
+            )
+            sig = bundle.get("signature")
+            if isinstance(sig, dict):
+                sig["payload_sha256"] = ev.compute_canonical_payload_sha256(bundle)
     sig = bundle.get("signature")
     if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
         sig["cosign_bundle_path"] = cosign_name
@@ -77,6 +95,24 @@ def _write_signed_bundle(directory: Path, filename: str, bundle: dict) -> Path:
     path = directory / filename
     path.write_text(json.dumps(bundle), encoding="utf-8")
     return path
+
+
+def _make_independent_replication_bundle(**overrides) -> dict:
+    base = {
+        "replicator_org": "Independent Replication Lab",
+        "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
+        "no_coi_attestation": True,
+        "replicated_artifact_sha256": VALID_SHA256,
+        "reproduction_report_sha256": VALID_ATTESTATION_DIGEST,
+    }
+    base.update(overrides)
+    if "signature" in overrides:
+        return base
+    return _sign_bundle(
+        base,
+        signer_identity="replicator@independent-lab.org",
+        cosign_bundle_path="replication.json.sigstore.json",
+    )
 
 
 def _make_acal_attestation(**overrides) -> dict:
@@ -338,6 +374,7 @@ def _make_acal_payload(**overrides) -> dict:
         "synthetic": False,
         "ablation_report_sha256": VALID_SHA256,
         "executed_at_utc": "2026-12-12T11:55:00Z",
+        "independent_replication_bundle": _make_independent_replication_bundle(),
     }
     base.update(overrides)
     return base
@@ -766,6 +803,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 builder(
                     packages_cognitive_modules=True,
                     acal_epistemic_attestation=_make_acal_attestation(epistemic_label="DERIVADO"),
+                    independent_replication_bundle=_make_independent_replication_bundle(),
                 ),
                 signer_identity=signer,
             )
@@ -781,6 +819,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                         epistemic_label="CONFIRMADO",
                         attestation_digest=VALID_ATTESTATION_DIGEST,
                     ),
+                    independent_replication_bundle=_make_independent_replication_bundle(),
                 ),
                 signer_identity=signer,
             )
@@ -1001,6 +1040,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             _make_m1_payload(
                 packages_cognitive_modules=True,
                 acal_epistemic_attestation=_make_acal_attestation(tau_floor=0.05),
+                independent_replication_bundle=_make_independent_replication_bundle(),
             ),
             signer_identity="auditor@acme.org",
         )

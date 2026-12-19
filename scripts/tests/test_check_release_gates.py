@@ -63,6 +63,27 @@ def _copy_minimal_repo(tmp: Path) -> Path:
     return tmp
 
 
+def _make_replication_bundle(cosign_bundle_path: str) -> dict:
+    repl = {
+        "replicator_org": "Independent Replication Lab",
+        "coi_declaration_status": ev.REPLICATION_COI_NO_CONFLICT,
+        "no_coi_attestation": True,
+        "replicated_artifact_sha256": VALID_SHA256,
+        "reproduction_report_sha256": VALID_SHA256,
+    }
+    repl["signature"] = {
+        "schema": ev.SIGNATURE_SCHEMA,
+        "signature_scheme": "cosign-oidc-bundle-v0.3",
+        "payload_sha256": ev.compute_canonical_payload_sha256(repl),
+        "signer_identity": "replicator@independent-lab.org",
+        "signed_at_utc": "2026-12-12T12:04:00Z",
+        "oidc_issuer": "https://token.actions.githubusercontent.com",
+        "certificate_identity": "https://github.com/independent-lab/replication/.github/workflows/replicate.yml@refs/heads/main",
+        "cosign_bundle_path": cosign_bundle_path,
+    }
+    return repl
+
+
 def _sign_acal_bundle(
     cosign_bundle_path: str = "valid-acal.json.sigstore.json", **overrides
 ) -> dict:
@@ -93,6 +114,9 @@ def _sign_acal_bundle(
         "synthetic": False,
         "ablation_report_sha256": VALID_SHA256,
         "executed_at_utc": "2026-12-12T12:00:00Z",
+        "independent_replication_bundle": _make_replication_bundle(
+            f"{cosign_bundle_path}.replication.sigstore.json"
+        ),
     }
     payload.update(overrides)
     digest = ev.compute_canonical_payload_sha256(payload)
@@ -176,6 +200,12 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
             valid_acal = _sign_acal_bundle()
             _write_cosign_dsse(
                 acal_dir, "valid-acal.json", valid_acal["signature"]["payload_sha256"]
+            )
+            repl_sig = valid_acal["independent_replication_bundle"]["signature"]
+            _write_cosign_dsse(
+                acal_dir,
+                repl_sig["cosign_bundle_path"].removesuffix(".sigstore.json"),
+                repl_sig["payload_sha256"],
             )
             (acal_dir / "valid-acal.json").write_text(
                 json.dumps(valid_acal),
