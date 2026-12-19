@@ -296,6 +296,7 @@ dependencies = [
 name = "arkhe-afir"
 version = "0.1.0"
 dependencies = [
+ "arkhe-core",
  "arkhe-crypto",
  "arkhe-p2p-core",
  "blake3",

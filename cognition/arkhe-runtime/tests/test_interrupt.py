@@ -1433,6 +1433,81 @@ def test_reconcile_prepared_rollback_rejects_active_cross_owner_and_fences_expir
     assert same_phase == "COMPENSATED"
 
 
+def _crc32c_reference(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+    return (~crc) & 0xFFFFFFFF
+
+
+def test_rollback_manager_split_brain_syncs_shm_kill_switch(tmp_path, monkeypatch):
+    import struct
+
+    db_path = tmp_path / "split_brain_sync.sqlite"
+    shm_path = tmp_path / "custom_kill_switch.shm"
+    monkeypatch.setenv("ARKHE_KILL_SWITCH_SHM_PATH", str(shm_path))
+
+    # Pré-popula a página SHM com epoch 7 DISENGAGED para verificar incremento monotônico.
+    initial = bytearray(64)
+    initial[0:8] = b"ARKHKS01"
+    struct.pack_into("<I", initial, 8, 1)
+    initial[12] = 0  # KS_SHM_DISENGAGED
+    struct.pack_into("<Q", initial, 16, 7)
+    struct.pack_into("<q", initial, 24, 1_000)
+    struct.pack_into("<I", initial, 60, _crc32c_reference(bytes(initial[0:60])))
+    shm_path.write_bytes(bytes(initial))
+
+    live = {"layer1": {"x": 1.0}}
+    fail_restore = False
+
+    def restore_l1(state):
+        if fail_restore:
+            raise RuntimeError("falha de restauração provocando split-brain")
+        live["layer1"].clear()
+        live["layer1"].update(state)
+
+    manager = RollbackManager(
+        db_path=db_path,
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+
+    live["layer1"]["x"] = float("nan")
+    fail_restore = True
+
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        manager.rollback("cp_clean")
+
+    # Confirma HALTED_SPLIT_BRAIN persistido no SQLite.
+    with sqlite3.connect(str(db_path)) as conn:
+        phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert phase == "HALTED_SPLIT_BRAIN"
+
+    # Confirma página SHM de 64 bytes atualizada com ENGAGED (1), epoch > 7 e CRC32C válido.
+    raw = shm_path.read_bytes()
+    assert len(raw) == 64
+    assert raw[0:8] == b"ARKHKS01"
+    version = struct.unpack_from("<I", raw, 8)[0]
+    state = raw[12]
+    epoch = struct.unpack_from("<Q", raw, 16)[0]
+    updated_at_ns = struct.unpack_from("<q", raw, 24)[0]
+    stored_crc = struct.unpack_from("<I", raw, 60)[0]
+
+    assert version == 1
+    assert state == 1  # KS_SHM_ENGAGED
+    assert epoch > 7
+    assert updated_at_ns > 0
+    assert stored_crc == _crc32c_reference(raw[0:60])
+
+
 def test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed():
     import time
 

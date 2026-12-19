@@ -1,8 +1,8 @@
 'use client';
 import Link from 'next/link';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Download, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound } from 'lucide-react';
-import { api } from '@/lib/client';
+import { api, extractInviteTokenFromHash } from '@/lib/client';
 import { generateRegistrationKey, importRegistrationKey, signPossession, downloadPrivateKey } from '@/lib/credential-keys';
 import type { LocalSigningKey } from '@/lib/credential-keys';
 import { Notice, Digest, PasswordField } from '@/components/ui';
@@ -16,6 +16,12 @@ export default function Registration() {
   const [keyMode, setKeyMode] = useState<'generate' | 'import'>('generate');
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const signingKey = useRef<CryptoKey | null>(null);
+  useEffect(() => {
+    const hashToken = extractInviteTokenFromHash(window.location.hash);
+    if (!hashToken) return;
+    setToken(hashToken);
+    window.history.replaceState(null, '', window.location.pathname);
+  }, []);
   async function prepareKey(task: () => Promise<LocalSigningKey>) {
     setKeyBusy(true); setError(''); signingKey.current = null; setPublicKey(''); setPrivatePem(''); setDownloaded(false);
     try { const result = await task(); signingKey.current = result.key; setPublicKey(result.publicKey); setPrivatePem(result.privatePem || ''); }

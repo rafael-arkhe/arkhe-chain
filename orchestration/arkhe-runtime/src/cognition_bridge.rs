@@ -97,27 +97,54 @@ fn digest_from_ipc_id(id: &str) -> CognitionDigest32 {
 }
 
 #[cfg(feature = "cognition-full")]
-pub(crate) fn ingest_acal_into_gate(
-    gate: &mut MetacognitiveGate,
+pub fn ingest_acal_into_gate<G>(
+    gate: &mut G,
     telemetry: &AcalTelemetryIpc,
-) -> Result<AcalBridgeIngestReport, AcalSchemaError> {
+) -> Result<AcalBridgeIngestReport, AcalSchemaError>
+where
+    G: BroadcastToMetacognition + AttentionSchemaSelfModel,
+{
     // Fail-closed antes de qualquer mutação de estado em `gate`.
     telemetry.validate()?;
     let actual_transition = parse_control_transition(&telemetry.observation.actual_transition)?;
     let _ = parse_control_transition(&telemetry.self_report.reported_transition)?;
 
-    // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`.
+    // Espelha lesões explícitas reportadas pelo ciclo Python em `MetacognitiveGate`
+    // com verificação fail-closed de `LesionReport` e `AttentionLesionReport`.
     if !telemetry.broadcast_event.broadcast_active {
-        let _ = gate.lesion_broadcast();
+        let report = gate.lesion_broadcast();
+        if report.active_now || (report.previous_active && !report.applied) {
+            return Err(AcalSchemaError::MalformedField(
+                "lesion_broadcast falhou em desativar o canal de broadcast (fail-closed)".into(),
+            ));
+        }
     }
     if !telemetry.broadcast_event.metacognition_active {
-        let _ = gate.lesion_metacognition();
+        let report = gate.lesion_metacognition();
+        if report.active_now || (report.previous_active && !report.applied) {
+            return Err(AcalSchemaError::MalformedField(
+                "lesion_metacognition falhou em desativar o monitor metacognitivo (fail-closed)"
+                    .into(),
+            ));
+        }
     }
     if !telemetry.self_report.schema_active {
-        let _ = gate.lesion_attention_schema();
+        let report = gate.lesion_attention_schema();
+        if report.active_now || (report.previous_active && !report.applied) {
+            return Err(AcalSchemaError::MalformedField(
+                "lesion_attention_schema falhou em desativar o Attention Schema (fail-closed)"
+                    .into(),
+            ));
+        }
     }
     if !telemetry.self_report.process_model_active {
-        let _ = gate.lesion_process_self_model();
+        let report = gate.lesion_process_self_model();
+        if report.active_now || (report.previous_active && !report.applied) {
+            return Err(AcalSchemaError::MalformedField(
+                "lesion_process_self_model falhou em desativar o Self-Model de Processos (fail-closed)"
+                    .into(),
+            ));
+        }
     }
 
     let broadcast_id = digest_from_ipc_id(&telemetry.broadcast_event.broadcast_id);

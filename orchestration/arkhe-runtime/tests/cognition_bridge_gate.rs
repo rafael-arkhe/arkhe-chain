@@ -589,6 +589,10 @@ async fn acal_monitor_concurrent_latency_budget_and_fail_closed_under_load() {
             },
             focus_dwell_steps: 1,
             focus_transitions_tracked: 0,
+            signature_mldsa65: None,
+            signer_key_id: None,
+            nonce: None,
+            fips204_context: None,
         };
 
     let intent = sample_intent(1_000);
