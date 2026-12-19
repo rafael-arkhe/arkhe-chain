@@ -368,6 +368,7 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),
     });
     let app = build_router(state.clone());

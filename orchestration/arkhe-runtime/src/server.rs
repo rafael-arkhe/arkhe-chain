@@ -480,6 +480,7 @@ pub struct LiveState {
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
     pub calibration: Option<Arc<CalibrationProjectionService>>,
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
+    pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
@@ -518,6 +519,7 @@ impl LiveState {
                     store,
                 )
                 .with_calibration_provider(calibration.clone())
+                .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone())
                 .with_acal_monitor(self.acal_monitor.clone()),
             );
             Self {
@@ -2316,6 +2318,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     state.store.clone(),
                 )
                 .with_calibration_provider(calibration_service.clone())
+                .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
                 .with_acal_monitor(state.acal_monitor.clone()),
             )
         });
@@ -2834,6 +2837,7 @@ mod probe_tests {
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
             calibration: None,
             cognition_orchestrator: None,
+            trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }
