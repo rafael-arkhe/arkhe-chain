@@ -622,12 +622,33 @@ impl PyWindingAccumulatorState {
         }
     }
 
+    #[getter]
+    fn iteration_count(&self) -> u64 {
+        self.inner.iteration_count()
+    }
+
+    fn evaluate_envelope(&self, metrics: &PyStepMetrics) -> PyEnvelopeStatus {
+        self.inner.evaluate_envelope(&metrics.inner).into()
+    }
+
     fn wind_step(&mut self, state_delta: &[u8], metrics: &PyStepMetrics) -> PyResult<String> {
         let next = self
             .inner
             .wind_step(state_delta, &metrics.inner)
             .map_err(ann_spec_error_to_py)?;
         Ok(next.to_hex())
+    }
+
+    fn wind_step_with_status(
+        &mut self,
+        state_delta: &[u8],
+        metrics: &PyStepMetrics,
+    ) -> PyResult<(PyEnvelopeStatus, Option<String>)> {
+        let (status, digest) = self
+            .inner
+            .wind_step_with_status(state_delta, &metrics.inner)
+            .map_err(ann_spec_error_to_py)?;
+        Ok((status.into(), digest.map(|d| d.to_hex())))
     }
 
     fn verify_state_transition(
