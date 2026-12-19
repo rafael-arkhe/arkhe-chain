@@ -80,6 +80,7 @@ from arkhe_runtime.isoflop_scaling_fitter import (
 )
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
+LATENCY_BUDGET_POLICY_VERSION = "arkhe.f4.latency-budget-policy.v1"
 ISOFLOP_PREREGISTRATION_SCHEMA_VERSION = "arkhe.f4.isoflop-preregistration-ladder.v1"
 ISOFLOP_EXCEPTION_SIGNATURE_DOMAIN = b"ARKHE:F4:ISOFLOP_EXCEPTION:v1\x00"
 ISOFLOP_REQUIRED_REFERENCE_RUNGS_M: tuple[int, ...] = (50, 200, 500)
@@ -184,6 +185,33 @@ class IneligibleObservationError(AvcObservatoryError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class LatencyBudgetBreachError(IneligibleObservationError):
+    """Rejeição fail-closed por ausência, inconsistência ou violação do teto de latência p95/p99."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "latency_budget_exceeded",
+        invariant: str = "F0-I05",
+        observation_id: str | None = None,
+        policy_id: str | None = None,
+        p95_ms: float | None = None,
+        p99_ms: float | None = None,
+        max_p95_ms: float | None = None,
+        max_p99_ms: float | None = None,
+        breaches: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+        self.observation_id = observation_id
+        self.policy_id = policy_id
+        self.p95_ms = p95_ms
+        self.p99_ms = p99_ms
+        self.max_p95_ms = max_p95_ms
+        self.max_p99_ms = max_p99_ms
+        self.breaches = tuple(breaches)
+
+
 class TemporalLeakageError(AvcObservatoryError):
     """Rejeição fail-closed de vazamento temporal ou ordem não causal no backtest."""
 
@@ -251,6 +279,43 @@ class AvcProxyVector:
 
 
 @dataclass(frozen=True)
+class LatencyBudgetPolicy:
+    """Contrato pré-registrado de teto de latência (p95/p99 em ms) injetado no Observatório AVC."""
+
+    max_p95_ms: float
+    max_p99_ms: float
+    policy_id: str = "avc-latency-budget-v1"
+    locked_prereg_digest: str | None = None
+    schema_version: str = LATENCY_BUDGET_POLICY_VERSION
+
+    def canonical_digest(self) -> str:
+        """Retorna o digest SHA-256 canônico da política de orçamento de latência."""
+        raise NotImplementedError("LatencyBudgetPolicy.canonical_digest ainda não implementado.")
+
+    def validate(self) -> None:
+        """Valida em modo fail-closed os limites p95/p99, versão e integridade do digest travado."""
+        raise NotImplementedError("LatencyBudgetPolicy.validate ainda não implementado.")
+
+    def lock(self) -> LatencyBudgetPolicy:
+        """Retorna cópia imutável com `locked_prereg_digest` fixado sobre os tetos atuais."""
+        raise NotImplementedError("LatencyBudgetPolicy.lock ainda não implementado.")
+
+
+@dataclass(frozen=True)
+class LatencyBudgetCheckResult:
+    """Resultado determinístico da auditoria fail-closed de latência p95/p99 da série AVC."""
+
+    policy_id: str
+    policy_digest: str
+    max_p95_ms: float
+    max_p99_ms: float
+    observed_max_p95_ms: float
+    observed_max_p99_ms: float
+    checked_observation_ids: tuple[str, ...]
+    within_budget: bool = True
+
+
+@dataclass(frozen=True)
 class AvcObservationInput:
     """Entrada bruta submetida ao portão de admissibilidade F4 (F1/F2/F3)."""
 
@@ -262,6 +327,8 @@ class AvcObservationInput:
     frozen_baseline: FrozenBaseline | None = None
     protocol_tag: str | None = None
     expected_dependency_root_digest: str | None = None
+    p95_ms: float | None = None
+    p99_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -284,6 +351,8 @@ class EligibleAvcObservation:
     protocol_tag: str
     f3_baseline_id: str | None = None
     f3_final_stage: CandidateStage | None = None
+    p95_ms: float | None = None
+    p99_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -387,6 +456,7 @@ class AvcConditionalForecast:
     global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
     global_agi_validated: bool = False
     reasons: tuple[str, ...] = ()
+    latency_budget_check: LatencyBudgetCheckResult | None = None
 
 
 def _clamp_unit(value: float) -> float:
@@ -675,6 +745,26 @@ def normalize_avc_proxies(
     )
 
 
+def validate_observation_latency(
+    p95_ms: float | None,
+    p99_ms: float | None,
+    *,
+    policy: LatencyBudgetPolicy | None = None,
+    observation_id: str | None = None,
+) -> tuple[float | None, float | None]:
+    """Valida em modo fail-closed métricas de latência `p95_ms`/`p99_ms` frente à política."""
+    raise NotImplementedError("validate_observation_latency ainda não implementado.")
+
+
+def validate_series_latency_budget(
+    observations: Sequence[EligibleAvcObservation],
+    *,
+    policy: LatencyBudgetPolicy,
+) -> LatencyBudgetCheckResult:
+    """Valida em modo fail-closed o orçamento de latência `p95_ms`/`p99_ms` de toda a série AVC."""
+    raise NotImplementedError("validate_series_latency_budget ainda não implementado.")
+
+
 def validate_eligible_observation(
     obs: Any,
     *,
@@ -682,6 +772,7 @@ def validate_eligible_observation(
     now: int | None = None,
     active_manifests: Mapping[str, ExperimentManifest] | None = None,
     weights: Mapping[str, float] | None = None,
+    latency_budget_policy: LatencyBudgetPolicy | None = None,
 ) -> EligibleAvcObservation:
     """Valida em modo fail-closed proveniência F1/F2/F3, validade temporal e ausência de forecast."""
     if _is_forecast_artifact(obs):
@@ -1342,6 +1433,7 @@ class AvcViabilityObservatory:
         weights: Mapping[str, float] | None = None,
         min_observations_for_forecast: int = DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST,
         confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+        latency_budget_policy: LatencyBudgetPolicy | None = None,
     ) -> None:
         if not isinstance(key_registry, EvaluatorKeyRegistry):
             raise AvcObservatoryError(
@@ -1364,7 +1456,12 @@ class AvcViabilityObservatory:
         self._weights = _validate_weights(weights)
         self._min_observations_for_forecast = min_observations_for_forecast
         self._confidence_level = float(confidence_level)
+        self._latency_budget_policy = latency_budget_policy
         self._observations: list[EligibleAvcObservation] = []
+
+    @property
+    def latency_budget_policy(self) -> LatencyBudgetPolicy | None:
+        return self._latency_budget_policy
 
     @property
     def observations(self) -> tuple[EligibleAvcObservation, ...]:
@@ -2527,6 +2624,7 @@ __all__ = [
     "ISOFLOP_REQUIRED_REFERENCE_RUNGS_M",
     "ISOFLOP_REQUIRED_RUNG_PARAMS",
     "ISOFLOP_SCALING_FITTER_VERSION",
+    "LATENCY_BUDGET_POLICY_VERSION",
     "REQUIRED_ISOFLOP_LADDER_SCALES_M",
     "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
     "AllocationRegime",
@@ -2557,6 +2655,9 @@ __all__ = [
     "IsoFlopScalingForecast",
     "IsoFlopTargetAllocation",
     "IsoFlopTargetSpec",
+    "LatencyBudgetBreachError",
+    "LatencyBudgetCheckResult",
+    "LatencyBudgetPolicy",
     "RegimeShiftReport",
     "RegimeStatus",
     "RetrospectiveBacktestReport",
@@ -2575,5 +2676,7 @@ __all__ = [
     "validate_eligible_observation",
     "validate_isoflop_f4_gate",
     "validate_isoflop_preregistration",
+    "validate_observation_latency",
+    "validate_series_latency_budget",
     "verify_isoflop_scaling_forecast",
 ]
