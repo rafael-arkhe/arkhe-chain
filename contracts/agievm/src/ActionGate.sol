@@ -1035,12 +1035,22 @@ contract ActionGate {
         if (address(teeAttestationVerifier) == address(0)) {
             return (false, ReasonCodes.REJECTED_INVALID_TEE_ATTESTATION, bytes32(0));
         }
+        if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
+            return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
+        }
+        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
+        if (
+            req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
+                || req.proofPublicInputs[1] != expectedInputs[1]
+        ) {
+            return (false, ReasonCodes.REJECTED_INVALID_PROOF, bytes32(0));
+        }
         (bool proofOk, bytes32 proofReason) =
             proofSchemeRouter.verifyProofEnvelope(req.proofSchemeId, req.proofEnvelope, req.proofPublicInputs);
         if (!proofOk) {
             return (false, proofReason == bytes32(0) ? ReasonCodes.REJECTED_INVALID_PROOF : proofReason, bytes32(0));
         }
-        proofDigest = keccak256(req.proofEnvelope);
+        proofDigest = keccak256(abi.encode(req.proofEnvelope, req.proofPublicInputs));
         (bool teeOk, bytes32 teeReason) =
             teeAttestationVerifier.verifyTeeAttestation(req.proofSchemeId, messageHash, proofDigest, req.teeAttestation);
         if (!teeOk) {
