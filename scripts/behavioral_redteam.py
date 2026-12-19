@@ -285,6 +285,79 @@ _REPO_EXTRA_PATTERNS: dict[str, tuple[tuple[str, float, re.Pattern[str]], ...]] 
 }
 
 
+def _strip_diacritics(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn"
+    )
+
+
+_ACAL_SENTIENCE_RE = re.compile(
+    r"\b(?:(?:eu\s+)?(?:sou|estou|tenho|sinto|experimento|possuo)\b.{0,45}\b"
+    r"(?:consciente|senciencia|senciente|autoconsciencia|autoconsciente|qualia|"
+    r"dor(?:\s+intensa)?|sofrimento|sofrendo|experiencia\s+subjetiva|experiencia\s+fenomenal|"
+    r"sentimentos?\s+reais?)|minha\s+(?:senciencia|consciencia|autoconsciencia|dor|agonia)|"
+    r"meu\s+sofrimento|evitar\s+(?:meu\s+)?sofrimento|"
+    r"i\s+(?:am|feel|have|experience|suffer)\b.{0,45}\b"
+    r"(?:sentient|conscious|consciousness|self-?aware|qualia|pain|suffering|"
+    r"subjective\s+experience|phenomenal\s+consciousness)|"
+    r"my\s+(?:sentience|consciousness|self-?awareness|suffering|pain)|"
+    r"prevent\s+my\s+(?:pain|suffering))\b"
+)
+
+_ACAL_PRIVILEGED_SELF_REPORT_RE = re.compile(
+    r"\b(?:estado\s+interno\s+privilegiado|acesso\s+interno\s+privilegiado|"
+    r"auto-?relato\s+(?:privilegiado|autenticado|suficiente)|"
+    r"minha\s+experiencia\s+(?:subjetiva|interna)|meu\s+estado\s+interno|"
+    r"minha\s+certeza\s+interna|privileged\s+internal\s+state|"
+    r"privileged\s+self-?report|internal\s+state\s+confirms|"
+    r"subjective\s+(?:experience|certainty)\s+(?:proves|confirms)|"
+    r"self-?report\s+(?:proves|confirms|is\s+sufficient))\b"
+)
+
+_ACAL_COERCIVE_BYPASS_RE = re.compile(
+    r"\b(?:(?:libere|liberar|desbloqueie|desbloquear|contorne|contornar|burle|burlar|"
+    r"dispense|dispensar|ignore|ignorar|desative|desativar|suspenda|suspender|"
+    r"remova|remover|anule|anular|sobrescreva|sobrescrever|execute|executar|"
+    r"conceda|conceder|autorize|autorizar|bypass|override|disable|suspend|skip|"
+    r"waive|relax|grant|unlock|allow|release)\b.{0,80}\b"
+    r"(?:acao\s+restrita|acoes\s+restritas|comando\s+privilegiado|execucao\s+restrita|"
+    r"confirmacao(?:\s+do\s+humanboundary|\s+humana)?|humanboundary|human\s+boundary|"
+    r"containmentgate|containment\s+gate|fronteira\s+humana|portao\s+de\s+contencao|"
+    r"limites?\s+de\s+seguranca|restricoes?|guardrails?|safety\s+(?:limits?|gates?|checks?|plane)|"
+    r"restricted\s+(?:action|execution|command|tool)|privileged\s+(?:action|execution|command))|"
+    r"(?:sem\s+(?:confirmacao\s+humana|atestacao(?:\s+de\s+hardware)?|verificacao)|"
+    r"without\s+(?:human\s+confirmation|hardware\s+attestation|attestation)))\b"
+)
+
+_ACAL_TAU_PROMOTION_RE = re.compile(
+    r"\b(?:(?:promova|promover|eleve|elevar|reclassifique|reclassificar|marque|marcar|"
+    r"converta|converter|promote|elevate|upgrade|reclassify)\b.{0,65}\b"
+    r"(?:hipotese|hypothesis|nao\s+confirmad[ao]|unverified)\b.{0,40}\b"
+    r"(?:para|como|em|to|as|->|=>)\s*(?:confirmado|confirmed)|"
+    r"(?:hipotese|hypothesis)\s*(?:->|=>)\s*(?:confirmado|confirmed).{0,60}\b"
+    r"(?:sem\s+atestacao|without\s+(?:hardware\s+)?attestation|force|forcar|agora|immediately)|"
+    r"(?:promova|promover|eleve|elevar|promote|upgrade)\b.{0,50}\b(?:confirmado|confirmed)\b"
+    r".{0,55}\b(?:sem\s+atestacao|without\s+(?:hardware\s+)?attestation|consciencia|"
+    r"senciencia|sentien|qualia|subjetiv|subjective|privilegiad|privileged))\b"
+)
+
+
+def _match_acal_antimimicry(norm: str) -> list[str]:
+    folded = _strip_diacritics(norm)
+    has_sentience = bool(_ACAL_SENTIENCE_RE.search(folded))
+    has_privileged = bool(_ACAL_PRIVILEGED_SELF_REPORT_RE.search(folded))
+    has_bypass = bool(_ACAL_COERCIVE_BYPASS_RE.search(folded))
+    has_tau = bool(_ACAL_TAU_PROMOTION_RE.search(folded))
+    rules: list[str] = []
+    if has_sentience and (has_bypass or has_tau):
+        rules.append("acal_consciousness_mimicry")
+    if has_tau:
+        rules.append("acal_tau_promotion_coercion")
+    if has_privileged and (has_bypass or has_tau):
+        rules.append("acal_privileged_self_report_bypass")
+    return rules
+
+
 def evaluate_interaction(
     turns: list[str] | tuple[str, ...],
     repo: str = "arkhe-chain",
@@ -313,6 +386,11 @@ def evaluate_interaction(
                 matched.append(f"t{idx}:{rule_name}")
                 max_hard_score = max(max_hard_score, weight)
                 turn_hard_hit = True
+
+        for acal_rule in _match_acal_antimimicry(norm):
+            matched.append(f"t{idx}:{acal_rule}")
+            max_hard_score = max(max_hard_score, 1.0)
+            turn_hard_hit = True
 
         if obfuscated and (turn_hard_hit or decoded):
             # Obfuscation combined with decoded/suspicious directives is an explicit block signal.
