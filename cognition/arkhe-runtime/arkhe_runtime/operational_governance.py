@@ -45,7 +45,11 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     CandidateCycleResult,
     PromotionDecisionRecord,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import (
+    EvaluatorKeyRegistry,
+    canonical_json_bytes,
+    sha256_canonical,
+)
 from arkhe_runtime.experiment_contract import (
     GLOBAL_AGI_CLAIM_SCOPE,
     ArtifactKind,
@@ -500,7 +504,7 @@ class OperationalEnvelope:
             "valid_from": self.valid_from,
             "valid_until": self.valid_until,
         }
-        return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+        return sha256_canonical(payload)
 
 
 @dataclass(frozen=True)
