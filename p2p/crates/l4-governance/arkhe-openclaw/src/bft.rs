@@ -4032,4 +4032,137 @@ pub(crate) mod tests {
             })
         );
     }
+
+    #[test]
+    fn tampered_consensus_core_signature_does_not_slash_honest_validator() {
+        let (vset, keys) = make_validator_swarm("arkhe-no-slash-on-tamper", 1, 5, 1);
+        let mut sim = make_enrolled_sim(&vset);
+        let prop = arkhe_core::hash_blake3(b"proposal_tampered_core_sig_no_slash");
+
+        let (honest_id, honest_key) = &keys[0];
+        let honest_pk = honest_key.verifying_key().to_bytes();
+        let bond_before = sim
+            .reputation_tracker()
+            .get(&honest_pk)
+            .unwrap()
+            .bonded_stake();
+
+        let valid_vote =
+            BftVote::new_signed(&vset, honest_id.clone(), prop, true, 1, honest_key).unwrap();
+
+        // Atacante passivo adultera 1 byte de consensus_core_signature (não coberto por VoteSigningPayload).
+        let mut tampered = valid_vote.clone();
+        tampered.consensus_core_signature[0] ^= 0x01;
+
+        assert_eq!(
+            sim.cast_vote(tampered),
+            Err(BftError::InvalidSignature {
+                voter_id: honest_id.clone(),
+            })
+        );
+
+        // Sem EquivocationProof verificado, o validador honesto NÃO pode sofrer jail nem slashing.
+        assert!(
+            !sim.is_jailed(honest_id),
+            "adulteração de consensus_core_signature sem EquivocationProof não pode aplicar jail"
+        );
+        assert!(sim.equivocation_proof(honest_id).is_none());
+        let rep = sim.reputation_tracker().get(&honest_pk).unwrap();
+        assert_eq!(
+            rep.equivocation_slashes(),
+            0,
+            "validador honesto não pode sofrer slashing sem EquivocationProof"
+        );
+        assert_eq!(
+            rep.bonded_stake(),
+            bond_before,
+            "bond do validador honesto deve permanecer intacto"
+        );
+
+        // O validador honesto continua apto a votar legitimamente e selar o QuorumCertificate.
+        sim.cast_vote(valid_vote).unwrap();
+        for (voter_id, signing_key) in &keys[1..4] {
+            let vote =
+                BftVote::new_signed(&vset, voter_id.clone(), prop, true, 1, signing_key).unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert_eq!(
+            sim.evaluate_proposal(&prop, 1),
+            BftRoundState::FinalizedCommit
+        );
+        assert!(sim.quorum_certificate(&prop, 1).is_some());
+    }
+
+    #[test]
+    fn punishing_validator_invalidates_sub_quorum_certificate_when_n_gt_3f_plus_1() {
+        let trusted_privkey = [0x44u8; 32];
+        let (valid_bundle, acc_hash) = make_signed_test_rsi_bundle(&trusted_privkey);
+        let policy = RsiVerificationPolicy::with_training_defaults(vec![valid_bundle
+            .nostr_event
+            .pubkey
+            .clone()]);
+        let prop = SelfImprovementProposal::new(
+            "agent-sub-quorum-qc".into(),
+            "test sub-quorum qc invalidation when n > 3f + 1".into(),
+            "bafk2-sub-quorum-qc".into(),
+            acc_hash,
+            1_770_000_300,
+            ProposalScope::Standard,
+        );
+        let pqc_key = MlDsa65KeyPair::generate();
+        let ed_key = SigningKey::from_bytes(&[0x66u8; 32]);
+
+        // n=10, f=1 -> 3f+1=4, 2f+1=3, mas validator_set.quorum() = floor(20/3)+1 = 7.
+        let (vset, keys) = make_validator_swarm("arkhe-sub-quorum-n10-f1", 1, 10, 1);
+        assert_eq!(vset.byzantine_nodes(), 1);
+        assert_eq!(vset.quorum(), 7);
+
+        let mut sim = BftConsensusSimulator::new_with_rsi_governance(vset.clone(), policy).unwrap();
+        *sim.reputation_tracker_mut() = make_enrolled_tracker(&vset);
+        sim.admit_proposal(&prop, &valid_bundle).unwrap();
+
+        for (voter_id, signing_key) in &keys[0..7] {
+            let vote = BftVote::new_signed(
+                &vset,
+                voter_id.clone(),
+                prop.proposal_id,
+                true,
+                1,
+                signing_key,
+            )
+            .unwrap();
+            sim.cast_vote(vote).unwrap();
+        }
+        assert!(sim.quorum_certificate(&prop.proposal_id, 1).is_some());
+        assert_eq!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::FinalizedCommit
+        );
+
+        // Punição de keys[0] via EquivocationProof reduz os votos elegíveis do QC de 7 para 6 (< quorum=7, embora >= 2f+1=3).
+        let eq_prop = arkhe_core::hash_blake3(b"equivocation-n10-f1");
+        let v_yes =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, true, 2, &keys[0].1).unwrap();
+        let v_no =
+            BftVote::new_signed(&vset, keys[0].0.clone(), eq_prop, false, 2, &keys[0].1).unwrap();
+        let proof = EquivocationProof::new(&vset, v_yes, v_no).unwrap();
+        sim.apply_equivocation_proof(proof).unwrap();
+
+        assert!(
+            sim.quorum_certificate(&prop.proposal_id, 1).is_none(),
+            "QC sub-quórum (6 < quorum=7) deve ser invalidado imediatamente mesmo quando 6 >= 2f+1 (3)"
+        );
+        assert_eq!(
+            sim.evaluate_proposal(&prop.proposal_id, 1),
+            BftRoundState::InProgress,
+            "evaluate_proposal não pode retornar FinalizedCommit após invalidação de QC sub-quórum"
+        );
+        assert_eq!(
+            sim.issue_approval_receipt(&prop.proposal_id, 1, None, &pqc_key, &ed_key),
+            Err(BftError::ProposalNotCommitted {
+                proposal_id: prop.proposal_id,
+                round: 1,
+            })
+        );
+    }
 }

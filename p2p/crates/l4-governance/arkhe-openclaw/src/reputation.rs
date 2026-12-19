@@ -950,4 +950,40 @@ mod tests {
             "Desserialização deve rejeitar reputation_bps que ignora equivocation_slashes"
         );
     }
+
+    #[test]
+    fn test_reputation_state_snapshot_root_covers_min_bond() {
+        let mut tracker = AgentReputationTracker::new();
+        let pk = gen_pubkey();
+        let rep = tracker
+            .enroll_validator(pk, DEFAULT_MIN_VALIDATOR_BOND, 0)
+            .unwrap();
+        rep.record_success();
+
+        let snap_a = ReputationStateSnapshot::from_parts_with_min_bond(
+            tracker.reputations().clone(),
+            DEFAULT_MIN_VALIDATOR_BOND,
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let snap_b = ReputationStateSnapshot::from_parts_with_min_bond(
+            tracker.reputations().clone(),
+            DEFAULT_MIN_VALIDATOR_BOND + 1,
+            BTreeSet::new(),
+        )
+        .unwrap();
+
+        assert_ne!(
+            snap_a.reputation_state_root(),
+            snap_b.reputation_state_root(),
+            "reputation_state_root deve cobrir min_bond para impedir adulteração de snapshot"
+        );
+
+        let mut tampered = snap_a.clone();
+        tampered.min_bond = 0;
+        assert!(matches!(
+            tampered.validate(),
+            Err(ReputationSnapshotError::ReputationStateRootMismatch { .. })
+        ));
+    }
 }
