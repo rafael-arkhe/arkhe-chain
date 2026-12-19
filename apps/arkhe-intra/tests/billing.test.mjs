@@ -286,7 +286,12 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     403,
   );
 
-  // Owner reads local usage rollups and paginated invoices with PDF/hosted URLs.
+  // Owner reads local usage rollups and paginated invoices with PDF/hosted URLs (without cloud gateway configured).
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  const savedBearerToken = process.env.ARKHE_BILLING_BEARER_TOKEN;
+  delete process.env.ARKHE_BILLING_GATEWAY_URL;
+  delete process.env.ARKHE_BILLING_BEARER_TOKEN;
+  try {
   const usageRes = await handle(new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
   assert.equal(usageRes.status, 200);
   const usageBody = await usageRes.json();
@@ -349,7 +354,7 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
   assert.equal(savedAlerts.thresholds.length, 3);
   assert.equal(savedAlerts.destination, 'financeiro@empresa.com.br');
 
-  // Cloud proxy mode forwards usage and invoice reads when ARKHE_BILLING_API_URL is configured.
+  // Cloud proxy fallback mode forwards usage and invoice reads when legacy ARKHE_BILLING_API_URL is configured.
   const originalFetch = globalThis.fetch;
   process.env.ARKHE_BILLING_API_URL = 'https://billing.arkhe.test';
   process.env.ARKHE_BILLING_API_TOKEN = 'tok_test_cloud';
@@ -391,9 +396,15 @@ test('HTTP BFF proxy enforces session, owner role, Origin and routes /api/billin
     delete process.env.ARKHE_BILLING_API_URL;
     delete process.env.ARKHE_BILLING_API_TOKEN;
   }
+  } finally {
+    if (savedGatewayUrl !== undefined) process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
+    if (savedBearerToken !== undefined) process.env.ARKHE_BILLING_BEARER_TOKEN = savedBearerToken;
+  }
 });
 
 test('billingUsage proxies Stripe meter summaries with TTL cache and falls back to stale on 429/5xx', async () => {
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  delete process.env.ARKHE_BILLING_GATEWAY_URL;
   process.env.STRIPE_METER_ID = 'mtr_fixture_001';
   const stamp = Math.floor(Date.now() / 1000);
   let calls = 0;
@@ -426,10 +437,14 @@ test('billingUsage proxies Stripe meter summaries with TTL cache and falls back 
     assert.ok(degraded.localUnits >= 2);
   } finally {
     delete process.env.STRIPE_METER_ID;
+    if (savedGatewayUrl !== undefined) process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
   }
 });
 
 test('quota alerts reject invalid percentages, cross-tenant payloads, and fire idempotently once per cycle', async () => {
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  delete process.env.ARKHE_BILLING_GATEWAY_URL;
+  try {
   assert.throws(
     () => saveBillingAlerts({ channel: 'email', destination: 'fin@arkhe.test', thresholds: [{ thresholdPercent: 0, enabled: true }] }, { role: 'owner' }),
     { status: 400 },
@@ -473,6 +488,9 @@ test('quota alerts reject invalid percentages, cross-tenant payloads, and fire i
   assert.ok(Array.isArray(invoices.invoices));
   const alerts = billingAlerts();
   assert.equal(alerts.thresholds[0].thresholdPercent, 1);
+  } finally {
+    if (savedGatewayUrl !== undefined) process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
+  }
 });
 
 test('Faturamento /faturamento: catálogo self-serve de planos, Stripe Checkout e proteção do portal', async () => {
@@ -585,6 +603,8 @@ test('Faturamento /faturamento: catálogo self-serve de planos, Stripe Checkout 
 });
 
 test('billingUsage agrega série local e Stripe por YYYY-MM quando granularity=month', async () => {
+  const savedGatewayUrl = process.env.ARKHE_BILLING_GATEWAY_URL;
+  delete process.env.ARKHE_BILLING_GATEWAY_URL;
   const sql = billingStore();
   const prevMeterId = process.env.STRIPE_METER_ID;
   process.env.STRIPE_METER_ID = 'mtr_fixture_monthly';
@@ -643,6 +663,7 @@ test('billingUsage agrega série local e Stripe por YYYY-MM quando granularity=m
   } finally {
     if (prevMeterId === undefined) delete process.env.STRIPE_METER_ID;
     else process.env.STRIPE_METER_ID = prevMeterId;
+    if (savedGatewayUrl !== undefined) process.env.ARKHE_BILLING_GATEWAY_URL = savedGatewayUrl;
   }
 });
 
@@ -734,5 +755,161 @@ test('saveBillingAlerts e PUT /api/billing/alerts rejeitam thresholds vazio sem 
       { pct: 100, enabled: false },
     ],
   );
+});
+
+test('billing_usage_invoices_alerts_respect_offline_bypass_and_cloud_gateway', async () => {
+  const { handle } = await import('../lib/http.mjs');
+  const base = 'http://127.0.0.1:3003';
+  const creds = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
+  const ownerCred = creds.find(row => row.email.startsWith('owner@'));
+  const login = await handle(
+    new Request(`${base}/api/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify(ownerCred),
+    }),
+    ['login'],
+  );
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+
+  const savedEnv = {
+    ARKHE_BILLING_ENFORCE: process.env.ARKHE_BILLING_ENFORCE,
+    ARKHE_BILLING_GATEWAY_URL: process.env.ARKHE_BILLING_GATEWAY_URL,
+    ARKHE_BILLING_BEARER_TOKEN: process.env.ARKHE_BILLING_BEARER_TOKEN,
+    ARKHE_BILLING_TENANT_ID: process.env.ARKHE_BILLING_TENANT_ID,
+    ARKHE_BILLING_API_URL: process.env.ARKHE_BILLING_API_URL,
+    ARKHE_BILLING_API_TOKEN: process.env.ARKHE_BILLING_API_TOKEN,
+  };
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. Modo offline-bypass documentado em BILLING.md: ARKHE_BILLING_ENFORCE=false sem gateway nem ARKHE_BILLING_TENANT_ID.
+    process.env.ARKHE_BILLING_ENFORCE = 'false';
+    delete process.env.ARKHE_BILLING_GATEWAY_URL;
+    delete process.env.ARKHE_BILLING_BEARER_TOKEN;
+    delete process.env.ARKHE_BILLING_TENANT_ID;
+    delete process.env.ARKHE_BILLING_API_URL;
+    delete process.env.ARKHE_BILLING_API_TOKEN;
+
+    const offlineStateRes = await handle(new Request(`${base}/api/billing`, { headers: { Cookie: cookie } }), ['billing']);
+    assert.equal(offlineStateRes.status, 200);
+    assert.equal((await offlineStateRes.json()).mode, 'offline-bypass');
+
+    const offlineUsageRes = await handle(new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
+    assert.equal(offlineUsageRes.status, 200);
+    const offlineUsage = await offlineUsageRes.json();
+    assert.equal(offlineUsage.mode, 'offline-bypass');
+    assert.equal(offlineUsage.available, false);
+    assert.deepEqual(offlineUsage.series, []);
+
+    const offlineInvoicesRes = await handle(new Request(`${base}/api/billing/invoices`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+    assert.equal(offlineInvoicesRes.status, 200);
+    const offlineInvoices = await offlineInvoicesRes.json();
+    assert.equal(offlineInvoices.mode, 'offline-bypass');
+    assert.equal(offlineInvoices.available, false);
+    assert.deepEqual(offlineInvoices.invoices, []);
+
+    const offlineAlertsRes = await handle(new Request(`${base}/api/billing/alerts`, { headers: { Cookie: cookie } }), ['billing', 'alerts']);
+    assert.equal(offlineAlertsRes.status, 200);
+    const offlineAlerts = await offlineAlertsRes.json();
+    assert.equal(offlineAlerts.mode, 'offline-bypass');
+    assert.equal(offlineAlerts.available, false);
+    assert.deepEqual(offlineAlerts.thresholds, []);
+
+    // 2. Modo cloud-gateway documentado em BILLING.md: ARKHE_BILLING_GATEWAY_URL + ARKHE_BILLING_BEARER_TOKEN sem ARKHE_BILLING_TENANT_ID nem ARKHE_BILLING_API_URL.
+    process.env.ARKHE_BILLING_ENFORCE = 'true';
+    process.env.ARKHE_BILLING_GATEWAY_URL = 'https://mcp.arkhe.cloud';
+    process.env.ARKHE_BILLING_BEARER_TOKEN = 'jwt_cloud_gateway_only';
+    delete process.env.ARKHE_BILLING_TENANT_ID;
+    delete process.env.ARKHE_BILLING_API_URL;
+    delete process.env.ARKHE_BILLING_API_TOKEN;
+
+    const gatewayCalls = [];
+    globalThis.fetch = async (url, options) => {
+      gatewayCalls.push({
+        url: String(url),
+        auth: options.headers.Authorization,
+        tenantHeader: options.headers['X-Arkhe-Tenant'],
+      });
+      if (String(url).includes('/v1/billing/usage')) {
+        return Response.json({
+          schema: 'arkhe-billing-usage/v1',
+          tenant_id: 'org-derived-from-jwt',
+          plan_tier: 'pro',
+          plan_name: 'Pro',
+          status: 'active',
+          granularity: 'day',
+          from: '2026-12-01T00:00:00Z',
+          to: '2027-01-01T00:00:00Z',
+          currency: 'BRL',
+          total_units: 12345,
+          local_units: 12345,
+          included_units: 100000,
+          overage_units: 0,
+          quota_utilization_pct: 12.35,
+          buckets: [{ bucket: '2026-12-10', units: 12345 }],
+        });
+      }
+      if (String(url).includes('/v1/billing/invoices')) {
+        return Response.json({
+          schema: 'arkhe-billing-invoices/v1',
+          tenant_id: 'org-derived-from-jwt',
+          has_more: false,
+          next_cursor: null,
+          invoices: [
+            {
+              stripe_invoice_id: 'in_gw_01',
+              status: 'paid',
+              currency: 'BRL',
+              total_minor: 149000,
+              settled_at: '2026-12-02T10:00:00Z',
+              updated_at: '2026-12-02T10:00:00Z',
+              hosted_invoice_url: 'https://invoice.stripe.com/gw01',
+              invoice_pdf_url: 'https://invoice.stripe.com/gw01.pdf',
+            },
+          ],
+        });
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    };
+
+    const gwUsageRes = await handle(new Request(`${base}/api/billing/usage?granularity=day`, { headers: { Cookie: cookie } }), ['billing', 'usage']);
+    assert.equal(gwUsageRes.status, 200);
+    const gwUsage = await gwUsageRes.json();
+    assert.equal(gwUsage.mode, 'cloud-gateway');
+    assert.equal(gwUsage.available, true);
+    assert.equal(gwUsage.source, 'cloud');
+    assert.equal(gwUsage.tenantId, 'org-derived-from-jwt');
+    assert.equal(gwUsage.totalUnits, 12345);
+
+    const gwInvoicesRes = await handle(new Request(`${base}/api/billing/invoices?limit=5`, { headers: { Cookie: cookie } }), ['billing', 'invoices']);
+    assert.equal(gwInvoicesRes.status, 200);
+    const gwInvoices = await gwInvoicesRes.json();
+    assert.equal(gwInvoices.mode, 'cloud-gateway');
+    assert.equal(gwInvoices.available, true);
+    assert.equal(gwInvoices.source, 'cloud');
+    assert.equal(gwInvoices.tenantId, 'org-derived-from-jwt');
+    assert.equal(gwInvoices.invoices[0].id, 'in_gw_01');
+
+    const gwAlertsRes = await handle(new Request(`${base}/api/billing/alerts`, { headers: { Cookie: cookie } }), ['billing', 'alerts']);
+    assert.equal(gwAlertsRes.status, 200);
+    const gwAlerts = await gwAlertsRes.json();
+    assert.equal(gwAlerts.mode, 'cloud-gateway');
+    assert.equal(gwAlerts.available, false);
+
+    assert.equal(gatewayCalls.length, 2);
+    assert.ok(gatewayCalls[0].url.startsWith('https://mcp.arkhe.cloud/v1/billing/usage?'));
+    assert.equal(gatewayCalls[0].auth, 'Bearer jwt_cloud_gateway_only');
+    assert.equal(gatewayCalls[0].tenantHeader, undefined);
+    assert.ok(gatewayCalls[1].url.startsWith('https://mcp.arkhe.cloud/v1/billing/invoices?'));
+    assert.equal(gatewayCalls[1].auth, 'Bearer jwt_cloud_gateway_only');
+    assert.equal(gatewayCalls[1].tenantHeader, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, val] of Object.entries(savedEnv)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
 });
 

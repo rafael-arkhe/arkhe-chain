@@ -111,7 +111,6 @@ ONPREM_PROFILE_REF = "packaging/core/deploy/ONPREM-PRODUCTION-PROFILE.md"
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
 DIGITS_RE = re.compile(r"^[0-9]+$")
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
 SF_ORG_ID_RE = re.compile(r"^00D[A-Za-z0-9]{12,15}$")
@@ -151,7 +150,13 @@ ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
         "attestation_digest",
     }
 )
+ACAL_MIN_TAU_FLOOR = 0.05
 ZERO_SHA256 = "0" * 64
+
+EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
+EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
+EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
+EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
@@ -193,6 +198,175 @@ def _add_error(
     message: str,
 ) -> None:
     errors.append({"code": code, "field": field, "message": message})
+
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+
+
+def _ed25519_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED25519_P:
+        return None
+    x2 = ((y * y - 1) * pow((_ED25519_D * y * y + 1) % _ED25519_P, -1, _ED25519_P)) % _ED25519_P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - x2) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if (x * x - x2) % _ED25519_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED25519_P - x
+    return x
+
+
+def _ed25519_point_add(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * t1 * t2 * _ED25519_D) % _ED25519_P
+    dd = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (dd - c) % _ED25519_P
+    g = (dd + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed25519_scalar_mult(s: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    result = (0, 1, 1, 0)
+    addend = point
+    while s > 0:
+        if s & 1:
+            result = _ed25519_point_add(result, addend)
+        addend = _ed25519_point_add(addend, addend)
+        s >>= 1
+    return result
+
+
+def _ed25519_point_equal(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> bool:
+    return (p1[0] * p2[2] - p2[0] * p1[2]) % _ED25519_P == 0 and (
+        p1[1] * p2[2] - p2[1] * p1[2]
+    ) % _ED25519_P == 0
+
+
+def _ed25519_point_decompress(data: bytes) -> tuple[int, int, int, int] | None:
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    x = _ed25519_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+_ED25519_BY = (4 * pow(5, -1, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed25519_recover_x(_ED25519_BY, 0)
+assert _ED25519_BX is not None
+_ED25519_B: tuple[int, int, int, int] = (
+    _ED25519_BX,
+    _ED25519_BY,
+    1,
+    (_ED25519_BX * _ED25519_BY) % _ED25519_P,
+)
+
+
+def _ed25519_verify_raw(pubkey: bytes, message: bytes, signature: bytes) -> bool:
+    if len(pubkey) != 32 or len(signature) != 64:
+        return False
+    if pubkey == b"\x00" * 32 or signature == b"\x00" * 64:
+        return False
+    r_bytes = signature[:32]
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED25519_L:
+        return False
+    point_a = _ed25519_point_decompress(pubkey)
+    point_r = _ed25519_point_decompress(r_bytes)
+    if point_a is None or point_r is None:
+        return False
+    h = int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalar_mult(s, _ED25519_B)
+    rhs = _ed25519_point_add(point_r, _ed25519_scalar_mult(h, point_a))
+    return _ed25519_point_equal(lhs, rhs)
+
+
+def verify_ed25519_envelope(
+    signature: dict[str, Any],
+    payload_sha256: str,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> tuple[bool, str | None]:
+    """Cryptographically verify an `ed25519-detached-v1` signature envelope over `payload_sha256`.
+
+    Contract:
+    - `signature`: signature envelope dict containing `public_key_id` and `signature_hex`.
+    - `payload_sha256`: canonical 64-char lowercase hex SHA-256 digest of the unsigned bundle.
+    - `trusted_pubkeys`: mapping from `public_key_id` to 32-byte raw Ed25519 public key
+      (`bytes` or 64-char hex `str`).
+    - Returns `(True, None)` when the RFC 8032 Ed25519 signature verifies against a trusted key;
+      otherwise `(False, reason)` (fail-closed).
+    """
+    if not isinstance(signature, dict):
+        return False, "Signature envelope must be a JSON object"
+    if (
+        not isinstance(payload_sha256, str)
+        or not HEX64_RE.match(payload_sha256)
+        or payload_sha256 == ZERO_SHA256
+    ):
+        return False, "payload_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest"
+
+    key_id = signature.get("public_key_id")
+    if not isinstance(key_id, str) or len(key_id.strip()) < 3:
+        return False, "ed25519-detached-v1 requires public_key_id"
+
+    sig_hex = signature.get("signature_hex")
+    if not isinstance(sig_hex, str) or len(sig_hex) != 128 or sig_hex != sig_hex.lower():
+        return False, "ed25519-detached-v1 requires 128-char lowercase hex signature_hex"
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+    except ValueError:
+        return False, "ed25519-detached-v1 signature_hex is not valid hexadecimal"
+    if sig_bytes == b"\x00" * 64:
+        return False, "All-zero Ed25519 signature_hex is forbidden"
+
+    if not isinstance(trusted_pubkeys, dict) or key_id not in trusted_pubkeys:
+        return False, f"No trusted Ed25519 public key registered for public_key_id={key_id!r}"
+
+    raw_pubkey = trusted_pubkeys[key_id]
+    if isinstance(raw_pubkey, bytes):
+        pub_bytes = raw_pubkey
+    elif isinstance(raw_pubkey, str):
+        try:
+            pub_bytes = bytes.fromhex(raw_pubkey.strip())
+        except ValueError:
+            return False, f"Trusted Ed25519 public key for {key_id!r} is not valid hexadecimal"
+    else:
+        return False, f"Trusted Ed25519 public key for {key_id!r} must be bytes or hex string"
+
+    if len(pub_bytes) != 32 or pub_bytes == b"\x00" * 32:
+        return False, f"Trusted Ed25519 public key for {key_id!r} must be a non-zero 32-byte key"
+
+    if not _ed25519_verify_raw(pub_bytes, payload_sha256.encode("ascii"), sig_bytes):
+        return (
+            False,
+            f"Ed25519 cryptographic signature verification failed for public_key_id={key_id!r}",
+        )
+    return True, None
 
 
 def _verify_cosign_bundle_offline(
@@ -286,6 +460,7 @@ def _verify_signature_envelope(
     *,
     bundle_dir: Path | None,
     require_independent_signer: bool,
+    trusted_pubkeys: dict[str, str | bytes] | None,
     errors: list[dict[str, Any]],
 ) -> None:
     sig = bundle.get("signature")
@@ -376,17 +551,16 @@ def _verify_signature_envelope(
                 "cosign-oidc-bundle-v0.3 requires certificate_identity",
             )
         bundle_rel = sig.get("cosign_bundle_path")
-        if bundle_rel is not None:
-            if not isinstance(bundle_rel, str) or not bundle_rel.strip():
-                _add_error(
-                    errors,
-                    "EVIDENCE_COSIGN_BUNDLE_PATH_INVALID",
-                    "signature.cosign_bundle_path",
-                    "cosign_bundle_path must be a non-empty string",
-                )
-            elif bundle_dir is not None:
-                resolved = (bundle_dir / bundle_rel).resolve()
-                _verify_cosign_bundle_offline(resolved, expected_sha, errors)
+        if not isinstance(bundle_rel, str) or not bundle_rel.strip():
+            _add_error(
+                errors,
+                "EVIDENCE_COSIGN_BUNDLE_PATH_INVALID",
+                "signature.cosign_bundle_path",
+                "cosign-oidc-bundle-v0.3 requires a non-empty cosign_bundle_path",
+            )
+        elif bundle_dir is not None:
+            resolved = (bundle_dir / bundle_rel).resolve()
+            _verify_cosign_bundle_offline(resolved, expected_sha, errors)
     elif scheme == "ed25519-detached-v1":
         if not isinstance(sig.get("public_key_id"), str) or len(sig["public_key_id"].strip()) < 3:
             _add_error(
@@ -395,34 +569,49 @@ def _verify_signature_envelope(
                 "signature.public_key_id",
                 "ed25519-detached-v1 requires public_key_id",
             )
-        sig_hex = sig.get("signature_hex")
-        if not isinstance(sig_hex, str) or not HEX128_RE.match(sig_hex):
+        crypto_ok, crypto_err = verify_ed25519_envelope(sig, expected_sha, trusted_pubkeys)
+        if not crypto_ok:
             _add_error(
                 errors,
-                "EVIDENCE_SIGNATURE_HEX_INVALID",
+                EVIDENCE_SIGNATURE_CRYPTO_INVALID,
                 "signature.signature_hex",
-                "ed25519-detached-v1 requires 128-char lowercase hex signature_hex",
+                crypto_err or "Ed25519 signature cryptographic verification failed",
             )
 
 
 def _validate_acal_epistemic_attestation(
-    bundle: dict[str, Any], errors: list[dict[str, Any]]
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    require_cognitive_flag: bool = False,
 ) -> None:
     """Fail-closed ACAL epistemic attestation validator for M1/M4 release bundles.
 
     Required whenever `packages_cognitive_modules` is true or `epistemic_label` is
     `CONFIRMADO`, and validated whenever `acal_epistemic_attestation` is present.
+    When `require_cognitive_flag` is True (M1 gate), `packages_cognitive_modules`
+    must be explicitly declared as a boolean.
     """
     has_cognitive_flag = "packages_cognitive_modules" in bundle
-    packages_cognitive = bundle.get("packages_cognitive_modules", False)
-    if has_cognitive_flag and not isinstance(packages_cognitive, bool):
-        _add_error(
-            errors,
-            "EVIDENCE_ACAL_COGNITIVE_FLAG_INVALID",
-            "packages_cognitive_modules",
-            "packages_cognitive_modules must be a boolean",
-        )
-        packages_cognitive = True
+    if not has_cognitive_flag:
+        if require_cognitive_flag:
+            _add_error(
+                errors,
+                EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING,
+                "packages_cognitive_modules",
+                "packages_cognitive_modules must be explicitly declared as a boolean",
+            )
+        packages_cognitive = False
+    else:
+        packages_cognitive = bundle.get("packages_cognitive_modules")
+        if not isinstance(packages_cognitive, bool):
+            _add_error(
+                errors,
+                "EVIDENCE_ACAL_COGNITIVE_FLAG_INVALID",
+                "packages_cognitive_modules",
+                "packages_cognitive_modules must be a boolean",
+            )
+            packages_cognitive = True
 
     top_label_present = "epistemic_label" in bundle
     top_label = bundle.get("epistemic_label")
@@ -502,14 +691,14 @@ def _validate_acal_epistemic_attestation(
         not isinstance(tau_floor, (int, float))
         or isinstance(tau_floor, bool)
         or not math.isfinite(tau_floor)
-        or tau_floor <= 0.0
+        or tau_floor < ACAL_MIN_TAU_FLOOR
         or tau_floor > 1.0
     ):
         _add_error(
             errors,
-            "EVIDENCE_ACAL_TAU_FLOOR_INVALID",
+            EVIDENCE_ACAL_TAU_FLOOR_INVALID,
             "acal_epistemic_attestation.tau_floor",
-            "tau_floor must be a finite number in (0.0, 1.0]",
+            f"tau_floor must be a finite number in [{ACAL_MIN_TAU_FLOOR}, 1.0]",
         )
 
     if attestation.get("ablation_verdict") != "PASS":
@@ -530,6 +719,13 @@ def _validate_acal_epistemic_attestation(
         )
 
     ablation_sha = attestation.get("ablation_report_sha256")
+    if ablation_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "acal_epistemic_attestation.ablation_report_sha256",
+            "ablation_report_sha256 must not be all-zero SHA-256",
+        )
     if (
         not isinstance(ablation_sha, str)
         or not HEX64_RE.match(ablation_sha)
@@ -665,7 +861,7 @@ def _validate_m1_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) ->
         if bundle.get(flag) is not True:
             _add_error(errors, "EVIDENCE_BOOLEAN_REQUIRED", flag, f"{flag} must be true")
 
-    _validate_acal_epistemic_attestation(bundle, errors)
+    _validate_acal_epistemic_attestation(bundle, errors, require_cognitive_flag=True)
 
 
 def _validate_m4_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
@@ -1241,17 +1437,27 @@ def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) 
         runtime_attested = False
 
     attestation_sha = bundle.get("runtime_attestation_sha256")
-    attestation_sha_valid = isinstance(attestation_sha, str) and bool(
-        HEX64_RE.match(attestation_sha)
+    attestation_sha_is_zero = attestation_sha == ZERO_SHA256
+    attestation_sha_valid = (
+        isinstance(attestation_sha, str)
+        and bool(HEX64_RE.match(attestation_sha))
+        and not attestation_sha_is_zero
     )
-    if attestation_sha is not None and not attestation_sha_valid:
+    if attestation_sha_is_zero:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "runtime_attestation_sha256",
+            "runtime_attestation_sha256 must not be all-zero SHA-256",
+        )
+    elif attestation_sha is not None and not attestation_sha_valid:
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
             "runtime_attestation_sha256",
             "runtime_attestation_sha256 must be 64-char lowercase hex when provided",
         )
-    if runtime_attested and not attestation_sha_valid:
+    if runtime_attested and not attestation_sha_valid and not attestation_sha_is_zero:
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
@@ -1350,9 +1556,15 @@ def _validate_acal_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) 
             "synthetic",
             "synthetic must be false for ACAL epistemic qualification evidence",
         )
-    if not isinstance(bundle.get("ablation_report_sha256"), str) or not HEX64_RE.match(
-        bundle["ablation_report_sha256"]
-    ):
+    ablation_sha = bundle.get("ablation_report_sha256")
+    if ablation_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            "ablation_report_sha256",
+            "ablation_report_sha256 must not be all-zero SHA-256",
+        )
+    elif not isinstance(ablation_sha, str) or not HEX64_RE.match(ablation_sha):
         _add_error(
             errors,
             "EVIDENCE_SHA256_INVALID",
@@ -1372,6 +1584,7 @@ def verify_evidence_bundle(
     bundle: dict[str, Any],
     *,
     bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed signed evidence bundle JSON object offline."""
     errors: list[dict[str, Any]] = []
@@ -1411,11 +1624,12 @@ def verify_evidence_bundle(
             errors, "EVIDENCE_AUTHORITY_MUST_BE_FALSE", "authority", "authority must be false"
         )
 
-    require_independent_signer = gate in ("M1", "M4")
+    require_independent_signer = gate in ("M1", "M4", "acal_epistemic_qualification")
     _verify_signature_envelope(
         bundle,
         bundle_dir=bundle_dir,
         require_independent_signer=require_independent_signer,
+        trusted_pubkeys=trusted_pubkeys,
         errors=errors,
     )
 
@@ -1448,7 +1662,11 @@ def verify_evidence_bundle(
     }
 
 
-def verify_evidence_file(path: Path) -> dict[str, Any]:
+def verify_evidence_file(
+    path: Path,
+    *,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> dict[str, Any]:
     """Read and verify a signed evidence bundle JSON file offline."""
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -1462,12 +1680,17 @@ def verify_evidence_file(path: Path) -> dict[str, Any]:
             "error_codes": ["EVIDENCE_PARSE_ERROR"],
             "errors": [{"code": "EVIDENCE_PARSE_ERROR", "field": "$", "message": str(exc)}],
         }
-    res = verify_evidence_bundle(parsed, bundle_dir=path.parent)
+    res = verify_evidence_bundle(parsed, bundle_dir=path.parent, trusted_pubkeys=trusted_pubkeys)
     res["path"] = str(path)
     return res
 
 
-def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[str, Any]:
+def scan_evidence_ledger(
+    ledger_dir: Path,
+    *,
+    root: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> dict[str, Any]:
     """Scan a ledger directory for signed evidence JSON bundles grouped by gate."""
     by_gate: dict[str, list[dict[str, Any]]] = {gate: [] for gate in ALL_LEDGER_GATES}
     invalid_bundles: list[dict[str, Any]] = []
@@ -1476,7 +1699,7 @@ def scan_evidence_ledger(ledger_dir: Path, *, root: Path | None = None) -> dict[
         for json_file in sorted(ledger_dir.rglob("*.json")):
             if json_file.name.endswith(".sigstore.json"):
                 continue
-            result = verify_evidence_file(json_file)
+            result = verify_evidence_file(json_file, trusted_pubkeys=trusted_pubkeys)
             rel_path = (
                 json_file.resolve().relative_to(root.resolve()).as_posix()
                 if root is not None and json_file.resolve().is_relative_to(root.resolve())
@@ -1535,6 +1758,7 @@ def evaluate_release_train(
     release_tag: str = "untagged",
     ledger_dir: Path | None = None,
     tier: str | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> dict[str, Any]:
     """Evaluate required release-train gates offline; fail closed on any missing/invalid gate.
 
@@ -1547,7 +1771,7 @@ def evaluate_release_train(
         raise ValueError(f"Unsupported release tier: {tier!r}")
 
     resolved_ledger = ledger_dir if ledger_dir is not None else (root / DEFAULT_LEDGER_REL)
-    scan = scan_evidence_ledger(resolved_ledger, root=root)
+    scan = scan_evidence_ledger(resolved_ledger, root=root, trusted_pubkeys=trusted_pubkeys)
     valid_by_gate = scan["valid_by_gate"]
     invalid_bundles = scan["invalid_bundles"]
 
@@ -1609,11 +1833,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--report-out", type=Path, help="Optional path to write JSON evaluation report."
     )
+    parser.add_argument(
+        "--trusted-pubkeys",
+        type=Path,
+        help="Optional JSON file mapping Ed25519 public_key_id to 64-char hex public key.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output to stdout.")
     args = parser.parse_args(argv)
 
+    trusted_pubkeys: dict[str, str | bytes] | None = None
+    if args.trusted_pubkeys:
+        loaded_keys = json.loads(args.trusted_pubkeys.read_text(encoding="utf-8"))
+        if not isinstance(loaded_keys, dict):
+            parser.error("--trusted-pubkeys must point to a JSON object")
+            return 2
+        trusted_pubkeys = loaded_keys
+
     if args.bundle:
-        result = verify_evidence_file(args.bundle.resolve())
+        result = verify_evidence_file(args.bundle.resolve(), trusted_pubkeys=trusted_pubkeys)
         ok = bool(result["ok"])
     elif args.evaluate_release_train:
         result = evaluate_release_train(
@@ -1621,6 +1858,7 @@ def main(argv: list[str] | None = None) -> int:
             release_tag=args.tag,
             ledger_dir=args.ledger_dir.resolve() if args.ledger_dir else None,
             tier=args.tier,
+            trusted_pubkeys=trusted_pubkeys,
         )
         ok = bool(result["eligible_for_release"])
     else:

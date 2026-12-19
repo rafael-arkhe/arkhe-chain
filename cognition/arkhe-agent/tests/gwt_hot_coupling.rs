@@ -460,7 +460,8 @@ fn test_derived_noise_threshold_baseline_and_falsification_guardrail() {
         let probe_plan = build_sample_plan(seed_idx as u8);
         let mut mon_a = DecoupledNoOpMonitor::default();
         let mut mon_b = DecoupledNoOpMonitor::default();
-        let _ = mon_b.lesion_metacognition();
+        let noop_lesion = mon_b.lesion_metacognition();
+        assert!(!noop_lesion.applied);
 
         let m_a =
             broadcast_plan_to_metacognition(&probe_plan, &mut mon_a, salience_bps, perturbed_noise)
@@ -557,7 +558,8 @@ fn live_acal_telemetry_adapter_fails_on_lesion_noop_and_enforces_fail_closed_cal
         let sig = make_signal(seed);
         let mut g_c = MetacognitiveGate::default();
         let mut g_l = MetacognitiveGate::default();
-        let _ = g_l.acal_lesion_metacognition();
+        let lesion = g_l.acal_lesion_metacognition();
+        assert!(lesion.applied && !lesion.active_now);
         coupled.push(
             g_c.ingest_live_broadcast_signal(&sig)
                 .access_marker

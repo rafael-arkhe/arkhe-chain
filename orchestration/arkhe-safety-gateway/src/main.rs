@@ -307,6 +307,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             )
         };
 
+    let ready = Arc::new(AtomicBool::new(true));
+
     let relayer = if let Some(ref mesh_cfg) = quarantine_mesh {
         Some(Arc::new(
             HeartbeatRelayer::new(
@@ -318,18 +320,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                     poll_interval: Duration::from_millis(cli.relayer_poll_interval_ms.max(100)),
                 },
             )
-            .with_quarantine_mesh(mesh_cfg.clone()),
+            .with_quarantine_mesh(mesh_cfg.clone())
+            .with_readiness_flag(Arc::clone(&ready)),
         ))
     } else if has_onchain_relayer {
-        Some(Arc::new(HeartbeatRelayer::new(
-            supervisor,
-            onchain,
-            daemon.clone(),
-            RelayerConfig {
-                heartbeat_ttl_secs: cli.relayer_heartbeat_ttl_secs,
-                poll_interval: Duration::from_millis(cli.relayer_poll_interval_ms.max(100)),
-            },
-        )))
+        Some(Arc::new(
+            HeartbeatRelayer::new(
+                supervisor,
+                onchain,
+                daemon.clone(),
+                RelayerConfig {
+                    heartbeat_ttl_secs: cli.relayer_heartbeat_ttl_secs,
+                    poll_interval: Duration::from_millis(cli.relayer_poll_interval_ms.max(100)),
+                },
+            )
+            .with_readiness_flag(Arc::clone(&ready)),
+        ))
     } else {
         None
     };
@@ -348,7 +354,6 @@ async fn run(cli: Cli) -> Result<(), String> {
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let ready = Arc::new(AtomicBool::new(true));
     let ready_flag = Arc::clone(&ready);
     let admin_server = if let Some(bind_addr) = cli.admin_listen {
         let registry = Arc::new(HealthRegistry::new("arkhe-safety-gateway").with_check(
