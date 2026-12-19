@@ -26,6 +26,269 @@ use crate::cognition_bridge::{
     ingest_acal_into_gate, observe_proposal_with_acal, AcalMonitoringObservation,
 };
 
+/// Identificador de serviço usado nas séries Prometheus `arkhe_acal_*`.
+pub const ACAL_SERVICE_LABEL: &str = "arkhe-runtime";
+
+/// Contador Prometheus de envelopes ACAL rejeitados em modo fail-closed (`ACAL_SCHEMA_INVALID`).
+pub const METRIC_ACAL_SCHEMA_INVALID_TOTAL: &str = "arkhe_acal_schema_invalid_total";
+/// Contador Prometheus de avaliações observacionais ACAL concluídas, rotulado por `tau_status`.
+pub const METRIC_ACAL_EVALUATIONS_TOTAL: &str = "arkhe_acal_evaluations_total";
+/// Contador Prometheus de lesões/ablações aplicadas a módulos ACAL.
+pub const METRIC_ACAL_LESIONS_TOTAL: &str = "arkhe_acal_lesions_total";
+/// Gauge Prometheus (`1` = ativo, `0` = lesionado/ablado) para cada flag de ablação ACAL.
+pub const METRIC_ACAL_ABLATION_FLAG: &str = "arkhe_acal_ablation_flag";
+/// Gauge Prometheus (`1` = rótulo `τ` corrente, `0` = inativo) para disciplina epistemológica `τ`.
+pub const METRIC_ACAL_TAU_STATUS: &str = "arkhe_acal_tau_status";
+/// Histograma Prometheus do erro absoluto de calibração de foco (`|actual - reported|` em bps).
+pub const METRIC_ACAL_CALIBRATION_ERROR_BPS: &str = "arkhe_acal_calibration_error_bps";
+/// Histograma Prometheus do nível de ruído derivado/efetivo observado no monitor ACAL.
+pub const METRIC_ACAL_DERIVED_NOISE: &str = "arkhe_acal_derived_noise";
+/// Gauge Prometheus da confiança processual reportada em bps (`0` quando ausente/lesionada).
+pub const METRIC_ACAL_PROCESS_CONFIDENCE_BPS: &str = "arkhe_acal_process_confidence_bps";
+/// Gauge Prometheus do índice sequencial de passos observados pelo `AcalMonitorService`.
+pub const METRIC_ACAL_STEP_INDEX: &str = "arkhe_acal_step_index";
+
+/// Rótulo Prometheus de serviço.
+pub const LABEL_SERVICE: &str = "service";
+/// Rótulo Prometheus do código de erro HTTP/ACAL (`ACAL_SCHEMA_INVALID`).
+pub const LABEL_ERROR_CODE: &str = "error_code";
+/// Rótulo Prometheus de baixa cardinalidade para a causa de rejeição de esquema.
+pub const LABEL_REASON: &str = "reason";
+/// Rótulo Prometheus do módulo ablatável ACAL.
+pub const LABEL_MODULE: &str = "module";
+/// Rótulo Prometheus do status epistemológico `τ`.
+pub const LABEL_TAU_STATUS: &str = "tau_status";
+
+/// Valor do rótulo `error_code` para rejeições de esquema ACAL.
+pub const ERROR_CODE_ACAL_SCHEMA_INVALID: &str = "ACAL_SCHEMA_INVALID";
+
+/// Rótulo do módulo ablatável Attention Schema (AST).
+pub const MODULE_SCHEMA_ACTIVE: &str = "schema_active";
+/// Rótulo do módulo ablatável Self-Model de Processos.
+pub const MODULE_PROCESS_MODEL_ACTIVE: &str = "process_model_active";
+/// Rótulo do módulo ablatável de broadcast global (GWT).
+pub const MODULE_BROADCAST_ACTIVE: &str = "broadcast_active";
+/// Rótulo do módulo ablatável de metacognição (HOT).
+pub const MODULE_METACOGNITION_ACTIVE: &str = "metacognition_active";
+
+const CANONICAL_TAU_LABELS: &[&str] = &[
+    "HIPÓTESE",
+    "DERIVADO",
+    "CONFIRMADO",
+    "REPORTADO",
+    "NÃO ENCONTRADO",
+];
+
+/// Normaliza qualquer rótulo `τ` para o conjunto canônico de baixa cardinalidade.
+pub fn normalize_tau_status_label(raw: &str) -> &'static str {
+    match raw.trim() {
+        "HIPÓTESE" | "HIPOTESE" => "HIPÓTESE",
+        "DERIVADO" => "DERIVADO",
+        "CONFIRMADO" => "CONFIRMADO",
+        "REPORTADO" => "REPORTADO",
+        "NÃO ENCONTRADO" | "NAO_ENCONTRADO" => "NÃO ENCONTRADO",
+        _ => "DESCONHECIDO",
+    }
+}
+
+/// Mapeia `AcalSchemaError` para um rótulo `reason` de baixa cardinalidade.
+pub fn schema_error_reason_label(err: &AcalSchemaError) -> &'static str {
+    match err {
+        AcalSchemaError::InvalidSchemaVersion { .. } => "invalid_schema_version",
+        AcalSchemaError::InvalidProvenanceTau { .. } => "invalid_provenance_tau",
+        AcalSchemaError::MalformedField(_) => "malformed_field",
+    }
+}
+
+/// Contrato de emissão de telemetria ACAL para métricas Prometheus (`arkhe_acal_*`).
+pub trait AcalTelemetryRecorder: Send + Sync {
+    /// Registra métricas de avaliação, calibração, ruído, ablação e `tau_status`.
+    fn record_telemetry(
+        &self,
+        snapshot: &AcalMonitorSnapshot,
+        report: Option<&AcalBridgeIngestReport>,
+        derived_noise_level: Option<f64>,
+        tau_label: Option<&str>,
+    );
+
+    /// Registra uma rejeição fail-closed `ACAL_SCHEMA_INVALID`.
+    fn record_schema_invalid(&self, err: &AcalSchemaError);
+
+    /// Sincroniza os gauges `arkhe_acal_ablation_flag` a partir de um snapshot corrente.
+    fn record_ablation_flags(&self, snapshot: &AcalMonitorSnapshot);
+
+    /// Registra o efeito de uma lesão/ablação em um módulo ACAL.
+    fn record_lesion(&self, module: &'static str, applied: bool);
+}
+
+/// Implementação padrão que emite diretamente para a crate `metrics` no recorder
+/// Prometheus compartilhado do `arkhe-runtime`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PrometheusAcalTelemetryRecorder;
+
+impl AcalTelemetryRecorder for PrometheusAcalTelemetryRecorder {
+    fn record_telemetry(
+        &self,
+        snapshot: &AcalMonitorSnapshot,
+        report: Option<&AcalBridgeIngestReport>,
+        derived_noise_level: Option<f64>,
+        tau_label: Option<&str>,
+    ) {
+        let _ = arkhe_observability::prometheus_handle();
+        let resolved_tau = tau_label
+            .or_else(|| report.map(|r| r.tau_status.as_str()))
+            .or(snapshot.last_tau_label.as_deref())
+            .map(normalize_tau_status_label)
+            .unwrap_or("NÃO ENCONTRADO");
+
+        metrics::counter!(
+            METRIC_ACAL_EVALUATIONS_TOTAL,
+            LABEL_SERVICE => ACAL_SERVICE_LABEL,
+            LABEL_TAU_STATUS => resolved_tau,
+        )
+        .increment(1);
+
+        for &candidate in CANONICAL_TAU_LABELS {
+            let active = if candidate == resolved_tau { 1.0 } else { 0.0 };
+            metrics::gauge!(
+                METRIC_ACAL_TAU_STATUS,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                LABEL_TAU_STATUS => candidate,
+            )
+            .set(active);
+        }
+        if resolved_tau == "DESCONHECIDO" {
+            metrics::gauge!(
+                METRIC_ACAL_TAU_STATUS,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                LABEL_TAU_STATUS => resolved_tau,
+            )
+            .set(1.0);
+        }
+
+        metrics::gauge!(
+            METRIC_ACAL_STEP_INDEX,
+            LABEL_SERVICE => ACAL_SERVICE_LABEL,
+        )
+        .set(snapshot.step_index as f64);
+
+        self.record_ablation_flags(snapshot);
+
+        let noise_sample = derived_noise_level
+            .or_else(|| report.map(|r| r.effective_noise))
+            .or(snapshot.last_derived_noise_level);
+        if let Some(noise) = noise_sample {
+            if noise.is_finite() {
+                metrics::histogram!(
+                    METRIC_ACAL_DERIVED_NOISE,
+                    LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                    LABEL_TAU_STATUS => resolved_tau,
+                )
+                .record(noise);
+            }
+        }
+
+        if let Some(report) = report {
+            let focus_error_bps = f64::from(
+                report
+                    .actual_focus_share_bps
+                    .abs_diff(report.reported_focus_share_bps),
+            );
+            metrics::histogram!(
+                METRIC_ACAL_CALIBRATION_ERROR_BPS,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                LABEL_TAU_STATUS => resolved_tau,
+            )
+            .record(focus_error_bps);
+
+            let process_conf = report.process_confidence_bps.map_or(0.0, f64::from);
+            metrics::gauge!(
+                METRIC_ACAL_PROCESS_CONFIDENCE_BPS,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+            )
+            .set(process_conf);
+        }
+    }
+
+    fn record_schema_invalid(&self, err: &AcalSchemaError) {
+        let _ = arkhe_observability::prometheus_handle();
+        let reason = schema_error_reason_label(err);
+        metrics::counter!(
+            METRIC_ACAL_SCHEMA_INVALID_TOTAL,
+            LABEL_SERVICE => ACAL_SERVICE_LABEL,
+            LABEL_ERROR_CODE => ERROR_CODE_ACAL_SCHEMA_INVALID,
+            LABEL_REASON => reason,
+        )
+        .increment(1);
+    }
+
+    fn record_ablation_flags(&self, snapshot: &AcalMonitorSnapshot) {
+        let _ = arkhe_observability::prometheus_handle();
+        let flags = [
+            (MODULE_SCHEMA_ACTIVE, snapshot.schema_active),
+            (MODULE_PROCESS_MODEL_ACTIVE, snapshot.process_model_active),
+            (MODULE_BROADCAST_ACTIVE, snapshot.broadcast_active),
+            (MODULE_METACOGNITION_ACTIVE, snapshot.metacognition_active),
+        ];
+        for (module, active) in flags {
+            metrics::gauge!(
+                METRIC_ACAL_ABLATION_FLAG,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                LABEL_MODULE => module,
+            )
+            .set(if active { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn record_lesion(&self, module: &'static str, applied: bool) {
+        let _ = arkhe_observability::prometheus_handle();
+        metrics::gauge!(
+            METRIC_ACAL_ABLATION_FLAG,
+            LABEL_SERVICE => ACAL_SERVICE_LABEL,
+            LABEL_MODULE => module,
+        )
+        .set(0.0);
+        if applied {
+            metrics::counter!(
+                METRIC_ACAL_LESIONS_TOTAL,
+                LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                LABEL_MODULE => module,
+            )
+            .increment(1);
+        }
+    }
+}
+
+/// Registra métricas Prometheus `arkhe_acal_*` para uma avaliação observacional ACAL.
+pub fn record_acal_telemetry(
+    snapshot: &AcalMonitorSnapshot,
+    report: Option<&AcalBridgeIngestReport>,
+    derived_noise_level: Option<f64>,
+    tau_label: Option<&str>,
+) {
+    PrometheusAcalTelemetryRecorder.record_telemetry(
+        snapshot,
+        report,
+        derived_noise_level,
+        tau_label,
+    );
+}
+
+/// Registra uma rejeição fail-closed `ACAL_SCHEMA_INVALID` no contador Prometheus.
+pub fn record_acal_schema_invalid(err: &AcalSchemaError) {
+    PrometheusAcalTelemetryRecorder.record_schema_invalid(err);
+}
+
+/// Sincroniza os gauges Prometheus `arkhe_acal_ablation_flag` a partir de um snapshot.
+pub fn record_acal_ablation_flags(snapshot: &AcalMonitorSnapshot) {
+    PrometheusAcalTelemetryRecorder.record_ablation_flags(snapshot);
+}
+
+/// Registra em Prometheus a aplicação de uma lesão/ablação em um módulo ACAL.
+pub fn record_acal_lesion(module: &'static str, applied: bool) {
+    PrometheusAcalTelemetryRecorder.record_lesion(module, applied);
+}
+
 /// Snapshot observacional serializável do estado atual do `AcalMonitorService`.
 ///
 /// Não confere autoridade de autorização nem altera decisões do `ContainmentGate`.
@@ -506,61 +769,77 @@ impl AcalMonitorService {
 
     /// Abla o monitor metacognitivo (HOT), retornando `true` se o estado mudou.
     pub fn lesion_metacognition(&self) -> bool {
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let applied = guard.gate.lesion_metacognition().applied;
-        #[cfg(not(feature = "cognition-full"))]
         let applied = {
-            let prev = guard.metacognition_active;
-            guard.metacognition_active = false;
-            prev
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            #[cfg(feature = "cognition-full")]
+            let applied = guard.gate.lesion_metacognition().applied;
+            #[cfg(not(feature = "cognition-full"))]
+            let applied = {
+                let prev = guard.metacognition_active;
+                guard.metacognition_active = false;
+                prev
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
-        self.publish_snapshot(&guard);
+        record_acal_lesion(MODULE_METACOGNITION_ACTIVE, applied);
         applied
     }
 
     /// Abla o canal de broadcast global (GWT), retornando `true` se o estado mudou.
     pub fn lesion_broadcast(&self) -> bool {
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let applied = guard.gate.lesion_broadcast().applied;
-        #[cfg(not(feature = "cognition-full"))]
         let applied = {
-            let prev = guard.broadcast_active;
-            guard.broadcast_active = false;
-            prev
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            #[cfg(feature = "cognition-full")]
+            let applied = guard.gate.lesion_broadcast().applied;
+            #[cfg(not(feature = "cognition-full"))]
+            let applied = {
+                let prev = guard.broadcast_active;
+                guard.broadcast_active = false;
+                prev
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
-        self.publish_snapshot(&guard);
+        record_acal_lesion(MODULE_BROADCAST_ACTIVE, applied);
         applied
     }
 
     /// Abla o Attention Schema (AST), retornando `true` se o estado mudou.
     pub fn lesion_attention_schema(&self) -> bool {
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let applied = guard.gate.lesion_attention_schema().applied;
-        #[cfg(not(feature = "cognition-full"))]
         let applied = {
-            let prev = guard.schema_active;
-            guard.schema_active = false;
-            prev
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            #[cfg(feature = "cognition-full")]
+            let applied = guard.gate.lesion_attention_schema().applied;
+            #[cfg(not(feature = "cognition-full"))]
+            let applied = {
+                let prev = guard.schema_active;
+                guard.schema_active = false;
+                prev
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
-        self.publish_snapshot(&guard);
+        record_acal_lesion(MODULE_SCHEMA_ACTIVE, applied);
         applied
     }
 
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     pub fn lesion_process_self_model(&self) -> bool {
-        let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
-        #[cfg(feature = "cognition-full")]
-        let applied = guard.gate.lesion_process_self_model().applied;
-        #[cfg(not(feature = "cognition-full"))]
         let applied = {
-            let prev = guard.process_model_active;
-            guard.process_model_active = false;
-            prev
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            #[cfg(feature = "cognition-full")]
+            let applied = guard.gate.lesion_process_self_model().applied;
+            #[cfg(not(feature = "cognition-full"))]
+            let applied = {
+                let prev = guard.process_model_active;
+                guard.process_model_active = false;
+                prev
+            };
+            self.publish_snapshot(&guard);
+            applied
         };
-        self.publish_snapshot(&guard);
+        record_acal_lesion(MODULE_PROCESS_MODEL_ACTIVE, applied);
         applied
     }
 }
