@@ -85,6 +85,7 @@ BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
+REPLICATION_INTEGRITY_BUNDLE_DOMAIN = b"ARKHE:F6:REPLICATION_INTEGRITY_BUNDLE:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
 PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
 PRETRAINING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_DECISION:v1\x00"
@@ -869,6 +870,63 @@ class ContaminationGuardReport:
     signals: tuple[ContaminationEvidence, ...]
     reasons: tuple[str, ...]
     report_digest: str
+
+
+@dataclass(frozen=True)
+class ReplicationIntegrityBundle:
+    """Manifesto imutável de integridade para replicação independente (Fase F6).
+
+    Acopla o relatório fail-closed do `ContaminationGuardCheck` ao manifesto
+    criptográfico de hashes de seeds (`seed_hashes`) e ao custo computacional
+    declarado (`compute_cost_flops` e `compute_cost_digest`).
+    """
+
+    contamination_report: ContaminationGuardReport
+    seed_hashes: tuple[str, ...]
+    compute_cost_flops: float
+    compute_cost_digest: str
+
+    def canonical_payload(self) -> dict[str, Any]:
+        report_digest = (
+            self.contamination_report.report_digest
+            if isinstance(self.contamination_report, ContaminationGuardReport)
+            else None
+        )
+        report_clean = (
+            bool(self.contamination_report.clean)
+            if isinstance(self.contamination_report, ContaminationGuardReport)
+            else False
+        )
+        if isinstance(self.compute_cost_flops, bool) or not isinstance(
+            self.compute_cost_flops, (int, float)
+        ):
+            flops_val: float | str | None = None
+        elif not math.isfinite(float(self.compute_cost_flops)):
+            flops_val = str(self.compute_cost_flops)
+        else:
+            flops_val = round(float(self.compute_cost_flops), 6)
+
+        normalized_seeds = (
+            [str(h).strip().lower() for h in self.seed_hashes]
+            if isinstance(self.seed_hashes, Sequence)
+            and not isinstance(self.seed_hashes, (str, bytes))
+            else []
+        )
+        cost_digest = (
+            self.compute_cost_digest.strip().lower()
+            if isinstance(self.compute_cost_digest, str)
+            else ""
+        )
+        return {
+            "compute_cost_digest": cost_digest,
+            "compute_cost_flops": flops_val,
+            "contamination_report_clean": report_clean,
+            "contamination_report_digest": report_digest,
+            "seed_hashes": normalized_seeds,
+        }
+
+    def compute_digest(self) -> str:
+        return _sha256_domain(REPLICATION_INTEGRITY_BUNDLE_DOMAIN, self.canonical_payload())
 
 
 @dataclass(frozen=True)
