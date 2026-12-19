@@ -2,6 +2,7 @@ import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError} 
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
+  SUBSTRATES,
   SUBSTRATE_LIST,
   substrateAt,
   resolveShortcutAction,
