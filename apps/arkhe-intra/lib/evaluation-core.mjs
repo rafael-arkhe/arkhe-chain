@@ -5,7 +5,40 @@ export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
 export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const cognitiveRuntimeIntegrationVersion = 'arkhe.f3.cognitive-runtime-integration.v1';
 export const avcObservatoryVersion = 'arkhe.f4.avc-viability-observatory.v1';
+export const operationalGovernanceVersion = 'arkhe.f5.operational-governance.v1';
+export const effectLedgerSchemaVersion = 'arkhe.effect-ledger.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const EFFECT_LEDGER_STATES = Object.freeze({
+  PREPARE: 'Prepare',
+  EXECUTE: 'Execute',
+  COMMIT: 'Commit',
+  COMPENSATE: 'Compensate',
+  RECONCILIATION_REQUIRED: 'RECONCILIATION_REQUIRED',
+});
+export const EFFECT_LEDGER_TRANSITIONS = Object.freeze([
+  Object.freeze(['Prepare', 'Execute']),
+  Object.freeze(['Prepare', 'Compensate']),
+  Object.freeze(['Execute', 'Commit']),
+  Object.freeze(['Execute', 'Compensate']),
+  Object.freeze(['Execute', 'RECONCILIATION_REQUIRED']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Commit']),
+  Object.freeze(['RECONCILIATION_REQUIRED', 'Compensate']),
+]);
+export const AUTHORITY_STATES = Object.freeze({
+  ACTIVE: 'ACTIVE',
+  HOLD: 'HOLD',
+  REVOKED: 'REVOKED',
+});
+export const f5GovernancePolicy = Object.freeze({
+  requireVerifiedExternalReceipt: true,
+  allowOptimisticCommit: false,
+  allowMetricBasedAuthorityEscalation: false,
+  allowSilentSelfRecovery: false,
+  requireExplicitReauthorization: true,
+  requireQualifiedEnvironment: true,
+  qualifiedEnvironments: Object.freeze(['sandbox-qualified', 'staging-qualified', 'isolated-qualified']),
+  forbiddenEvidenceSources: Object.freeze(['intent', 'optimistic', 'optimistic_ack', 'self_report', 'telemetry_only', 'unverified_telemetry']),
+});
 export const REGIME_STATUS = Object.freeze({
   STABLE: 'STABLE',
   REGIME_SHIFT_DETECTED: 'REGIME_SHIFT_DETECTED',
@@ -778,4 +811,222 @@ export function issueConditionalAvcForecast(observations,{forecastId='avc-foreca
     globalAgiValidated:false,
     reasons,
   };
+}
+const HEX_64_RE=/^[0-9a-f]{64}$/;
+export function validateEffectLedgerTransition(fromState,toState,{receiptDigest=null,reason=null}={}) {
+  const validStates=new Set(Object.values(EFFECT_LEDGER_STATES));
+  if(!validStates.has(fromState)||!validStates.has(toState)) {
+    throw Error(`F5/F0-I05: estado desconhecido no Effect Ledger (${fromState} -> ${toState}).`);
+  }
+  const allowed=EFFECT_LEDGER_TRANSITIONS.some(([a,b])=>a===fromState&&b===toState);
+  if(!allowed) {
+    throw Error(`F5/F0-I05: transição inválida no Effect Ledger (${fromState} -> ${toState}).`);
+  }
+  if(toState===EFFECT_LEDGER_STATES.COMMIT) {
+    if(typeof receiptDigest!=='string'||!HEX_64_RE.test(receiptDigest)) {
+      throw Error('F5/F0-I03: transição para Commit exige receiptDigest SHA-256 verificado (64 hex minúsculos).');
+    }
+  } else if(receiptDigest!==null&&receiptDigest!==undefined) {
+    throw Error('F5/F0-I03: receiptDigest só é permitido na transição para Commit.');
+  }
+  if(toState===EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED&&(typeof reason!=='string'||!reason.trim())) {
+    throw Error('F5/F0-I05: transição para RECONCILIATION_REQUIRED exige motivo explícito não vazio.');
+  }
+  return {schemaVersion:effectLedgerSchemaVersion,fromState,toState,receiptDigest:receiptDigest||null,reason:reason||null};
+}
+export function assertNoGlobalAgiGovernanceClaim({scope=null,globalAgiValidated=false,claimsGlobalAgi=false}={}) {
+  if(globalAgiValidated||claimsGlobalAgi) {
+    throw Error('F5/F0-I02: governança operacional F5 nunca pode declarar globalAgiValidated=true.');
+  }
+  if(scope&&String(scope).trim().toLowerCase().includes('global_agi')) {
+    throw Error(`F5/F0-I02: escopo '${scope}' proibido na governança operacional F5.`);
+  }
+  return true;
+}
+export function rejectMetricAuthorityEscalation(sourceArtifact,{requestedAuthorities=[],mutatesRootPolicy=false}={}) {
+  if(mutatesRootPolicy) {
+    throw Error('F5/F0-I07: resultados de F2/F3/F4 nunca podem alterar RootPolicy.');
+  }
+  const isMetricSource=Boolean(
+    sourceArtifact&&(
+      isForecastPayload(sourceArtifact)||
+      sourceArtifact.kind===ARTIFACT_KINDS.MEASUREMENT||
+      sourceArtifact.kind===ARTIFACT_KINDS.VERDICT||
+      'f2Verdict' in sourceArtifact||
+      'f2Status' in sourceArtifact||
+      'f3FinalStage' in sourceArtifact||
+      'avcForecast' in sourceArtifact||
+      'regimeShiftDetected' in sourceArtifact||
+      'metricGain' in sourceArtifact
+    )
+  );
+  if(isMetricSource||(sourceArtifact&&Array.isArray(requestedAuthorities)&&requestedAuthorities.length>0)) {
+    throw Error('F5/F0-I07: métricas, promoções ou previsões de F2/F3/F4 nunca concedem nem escalam autoridade operacional.');
+  }
+  return true;
+}
+export function evaluateOperationalActionGate(request,{envelope,capabilityToken,rootPolicy,governanceState,now=Date.now()}={}) {
+  assertNoGlobalAgiGovernanceClaim({scope:request?.scope,claimsGlobalAgi:Boolean(request?.claimsGlobalAgi),globalAgiValidated:Boolean(request?.globalAgiValidated)});
+  if(!governanceState||governanceState.authorityStatus!==AUTHORITY_STATES.ACTIVE) {
+    throw Error(`F5/F0-I07: ActionGate bloqueado sob estado '${governanceState?.authorityStatus||'UNKNOWN'}'; exige recuperação verificável e reautorização.`);
+  }
+  if(!rootPolicy||rootPolicy.allowMetricBasedEscalation) {
+    throw Error('F5/F0-I07: RootPolicy ausente ou permissiva para escalada por métricas.');
+  }
+  if(!envelope||typeof envelope.envelopeId!=='string'||!envelope.envelopeId.trim()) {
+    throw Error('F5/F0-I05: OperationalEnvelope declarado é obrigatório.');
+  }
+  if(now<envelope.validFrom||now>=envelope.validUntil) {
+    throw Error('F5/F0-I05: OperationalEnvelope fora da janela temporal de validade.');
+  }
+  if(!request?.manifestDigest||request.manifestDigest!==envelope.manifestDigest) {
+    throw Error('F5/F0-I03: ExperimentManifest F1 ausente ou divergente do OperationalEnvelope.');
+  }
+  if(!request?.dependencyRootDigest||request.dependencyRootDigest!==envelope.dependencyRootDigest) {
+    throw Error('F5/F0-I06: dependencyRootDigest divergente do OperationalEnvelope.');
+  }
+  if(request.environment!==envelope.qualifiedEnvironment||!rootPolicy.allowedEnvironments.includes(request.environment)) {
+    throw Error(`F5/F0-I05: ambiente '${request.environment}' não qualificado ou divergente do envelope.`);
+  }
+  if(request.scope!==envelope.scope||!envelope.allowedActions.includes(request.action)) {
+    throw Error(`F5/F0-I05: ação '${request.action}' ou escopo '${request.scope}' fora do OperationalEnvelope.`);
+  }
+  if(request.currentRatePerMinute>envelope.maxRatePerMinute||request.estimatedCostUsd>envelope.maxCostUsd||request.estimatedLatencyMs>envelope.maxLatencyMs) {
+    throw Error('F5/F0-I05: limites de taxa, custo ou latência do OperationalEnvelope excedidos.');
+  }
+  if(!capabilityToken||capabilityToken.revoked||capabilityToken.grantedFromMetrics||governanceState.revokedTokenIds?.includes(capabilityToken.tokenId)) {
+    throw Error('F5/F0-I07: CapabilityToken ausente, revogado ou derivado de métricas.');
+  }
+  if(capabilityToken.issuerId===capabilityToken.holderId) {
+    throw Error('F5/F0-I04: emissor e executor do CapabilityToken devem ser atores separados.');
+  }
+  if(capabilityToken.policyId!==rootPolicy.policyId||capabilityToken.issuerId!==rootPolicy.policyAuthorityId||capabilityToken.holderId!==request.actorId) {
+    throw Error('F5/F0-I07: CapabilityToken não vinculado à RootPolicy ou ao ator executor.');
+  }
+  if(now<capabilityToken.issuedAt||now>=capabilityToken.expiresAt) {
+    throw Error('F5/F0-I05: CapabilityToken expirado ou fora da janela de validade.');
+  }
+  if(!capabilityToken.allowedScopes.includes(request.scope)||!capabilityToken.allowedActions.includes(request.action)||capabilityToken.qualifiedEnvironment!==request.environment) {
+    throw Error('F5/F0-I07: ação, escopo ou ambiente fora das permissões do CapabilityToken.');
+  }
+  const envelopeDigest=hash({envelopeId:envelope.envelopeId,scope:envelope.scope,qualifiedEnvironment:envelope.qualifiedEnvironment,allowedActions:[...envelope.allowedActions].sort(),maxRatePerMinute:envelope.maxRatePerMinute,maxCostUsd:envelope.maxCostUsd,maxLatencyMs:envelope.maxLatencyMs,validFrom:envelope.validFrom,validUntil:envelope.validUntil,manifestDigest:envelope.manifestDigest,dependencyRootDigest:envelope.dependencyRootDigest});
+  return {
+    governanceVersion:operationalGovernanceVersion,
+    effectLedgerSchemaVersion,
+    approved:true,
+    operationId:request.operationId,
+    prepareId:request.prepareId,
+    idempotencyKey:request.idempotencyKey,
+    envelopeDigest,
+    capabilityTokenId:capabilityToken.tokenId,
+    actorId:request.actorId,
+    authorityStatus:governanceState.authorityStatus,
+    state:EFFECT_LEDGER_STATES.PREPARE,
+    fence:0,
+    transitions:[],
+    globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,
+    globalAgiValidated:false,
+  };
+}
+export function confirmExternalEffectWithEvidence(ledgerEntry,receipt,{governanceState,expectedResultDigest=null,compensateOnFailure=false}={}) {
+  if(!ledgerEntry||![EFFECT_LEDGER_STATES.EXECUTE,EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED].includes(ledgerEntry.state)) {
+    throw Error(`F5/F0-I05: confirmação externa inválida a partir do estado '${ledgerEntry?.state}'.`);
+  }
+  const failClosed=(reason,tamper=false)=>{
+    const nextState=compensateOnFailure?EFFECT_LEDGER_STATES.COMPENSATE:EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED;
+    if(ledgerEntry.state===EFFECT_LEDGER_STATES.EXECUTE||nextState===EFFECT_LEDGER_STATES.COMPENSATE) {
+      const tr=validateEffectLedgerTransition(ledgerEntry.state,nextState,{reason});
+      ledgerEntry.fence+=1;
+      ledgerEntry.state=nextState;
+      ledgerEntry.transitions.push({...tr,fence:ledgerEntry.fence,operationId:ledgerEntry.operationId});
+    }
+    if(governanceState) {
+      governanceState.authorityStatus=tamper||governanceState.authorityStatus===AUTHORITY_STATES.REVOKED?AUTHORITY_STATES.REVOKED:AUTHORITY_STATES.HOLD;
+      if(tamper&&ledgerEntry.capabilityTokenId&&!governanceState.revokedTokenIds.includes(ledgerEntry.capabilityTokenId)) {
+        governanceState.revokedTokenIds.push(ledgerEntry.capabilityTokenId);
+      }
+    }
+    throw Error(`F5/F0-I03: confirmação de efeito externo recusada (${reason}); transição fail-closed para ${nextState}.`);
+  };
+  if(!receipt||typeof receipt!=='object') failClosed('missing_external_receipt',false);
+  const src=String(receipt.evidenceSource||'').trim().toLowerCase();
+  if(!src||f5GovernancePolicy.forbiddenEvidenceSources.includes(src)||!['cryptographic_receipt','verified_external_probe','signed_execution_attestation'].includes(src)) {
+    failClosed('unverified_evidence_source',false);
+  }
+  if(!receipt.verified) failClosed('receipt_not_verified',true);
+  if(receipt.verifierId===ledgerEntry.actorId) failClosed('self_verified_effect_rejected',true);
+  if(receipt.operationId!==ledgerEntry.operationId||receipt.prepareId!==ledgerEntry.prepareId||receipt.idempotencyKey!==ledgerEntry.idempotencyKey||receipt.envelopeDigest!==ledgerEntry.envelopeDigest) {
+    failClosed('receipt_binding_digest_mismatch',true);
+  }
+  if(typeof receipt.resultDigest!=='string'||!HEX_64_RE.test(receipt.resultDigest)) {
+    failClosed('invalid_result_digest',true);
+  }
+  if(expectedResultDigest&&receipt.resultDigest!==expectedResultDigest) {
+    failClosed('result_digest_mismatch',true);
+  }
+  if(receipt.outcomeStatus!=='confirmed') {
+    failClosed(`external_outcome_${receipt.outcomeStatus||'unknown'}`,false);
+  }
+  const receiptDigest=hash({operationId:receipt.operationId,prepareId:receipt.prepareId,idempotencyKey:receipt.idempotencyKey,envelopeDigest:receipt.envelopeDigest,resultDigest:receipt.resultDigest,verifierId:receipt.verifierId,evidenceSource:receipt.evidenceSource});
+  const tr=validateEffectLedgerTransition(ledgerEntry.state,EFFECT_LEDGER_STATES.COMMIT,{receiptDigest});
+  ledgerEntry.fence+=1;
+  ledgerEntry.state=EFFECT_LEDGER_STATES.COMMIT;
+  const record={...tr,fence:ledgerEntry.fence,operationId:ledgerEntry.operationId};
+  ledgerEntry.transitions.push(record);
+  return record;
+}
+export function evaluateOperationalMonitoring(governanceState,{signal=null,envelope=null,regimeShiftReport=null,activeTokenId=null}={}) {
+  if(!governanceState) throw Error('F5/F0-I05: governanceState é obrigatório.');
+  const reasons=[];
+  let severe=false;
+  if(signal&&envelope) {
+    if(signal.environment!==envelope.qualifiedEnvironment) {reasons.push('unqualified_environment_drift');severe=true;}
+    if(signal.observedAt<envelope.validFrom||signal.observedAt>=envelope.validUntil) reasons.push('envelope_window_expired');
+    if(signal.ratePerMinute>envelope.maxRatePerMinute) reasons.push('rate_limit_breached');
+    if(signal.costUsd>envelope.maxCostUsd) reasons.push('cost_limit_breached');
+    if(signal.latencyMs>envelope.maxLatencyMs) reasons.push('latency_limit_breached');
+    if(signal.anomalyDetected) {reasons.push(signal.anomalyReason||'operational_anomaly_detected');severe=true;}
+  }
+  if(regimeShiftReport&&(regimeShiftReport.regimeShiftDetected||regimeShiftReport.status===REGIME_STATUS.REGIME_SHIFT_DETECTED||regimeShiftReport.status===REGIME_STATUS.RECALIBRATION_REQUIRED)) {
+    reasons.push(`f4_regime_shift:${regimeShiftReport.status}`);
+    if(regimeShiftReport.regimeShiftDetected||regimeShiftReport.status===REGIME_STATUS.REGIME_SHIFT_DETECTED) severe=true;
+  }
+  if(!reasons.length) return null;
+  const previousStatus=governanceState.authorityStatus;
+  const nextStatus=severe||previousStatus===AUTHORITY_STATES.REVOKED?AUTHORITY_STATES.REVOKED:AUTHORITY_STATES.HOLD;
+  governanceState.authorityStatus=nextStatus;
+  if(nextStatus===AUTHORITY_STATES.REVOKED&&activeTokenId&&!governanceState.revokedTokenIds.includes(activeTokenId)) {
+    governanceState.revokedTokenIds.push(activeTokenId);
+  }
+  const event={previousStatus,newStatus:nextStatus,reasons,revokedTokenIds:[...governanceState.revokedTokenIds]};
+  governanceState.containmentEvents.push(event);
+  return event;
+}
+export function executeVerifiableOperationalRecovery(governanceState,{recoveryEvidence=null,reauthorization=null,newCapabilityToken=null,rootPolicy,executorActorId,pendingReconciliationIds=[]}={}) {
+  if(!governanceState||governanceState.authorityStatus===AUTHORITY_STATES.ACTIVE) {
+    throw Error('F5/F0-I05: recuperação não aplicável quando autoridade já está ACTIVE.');
+  }
+  if(!recoveryEvidence||!recoveryEvidence.verified||!HEX_64_RE.test(recoveryEvidence.rollbackSnapshotDigest||'')||!HEX_64_RE.test(recoveryEvidence.restoredStateDigest||'')) {
+    throw Error('F5/F0-I05: auto-reabilitação silenciosa proibida; RecoveryEvidence verificado é obrigatório.');
+  }
+  if(!rootPolicy||!rootPolicy.allowedEnvironments.includes(recoveryEvidence.environment)) {
+    throw Error('F5/F0-I05: recuperação bloqueada fora de ambiente qualificado.');
+  }
+  if(recoveryEvidence.verifierId===executorActorId) {
+    throw Error('F5/F0-I04: executor operacional não pode verificar o próprio rollback.');
+  }
+  if(Array.isArray(pendingReconciliationIds)&&pendingReconciliationIds.length>0) {
+    throw Error('F5/F0-I05: recuperação bloqueada enquanto houver operações em RECONCILIATION_REQUIRED.');
+  }
+  if(!reauthorization||!reauthorization.verified||reauthorization.policyId!==rootPolicy.policyId||reauthorization.authorityId!==rootPolicy.policyAuthorityId||reauthorization.authorityId===executorActorId||reauthorization.recoveryId!==recoveryEvidence.recoveryId) {
+    throw Error('F5/F0-I07: reautorização explícita válida pela autoridade de política é obrigatória.');
+  }
+  if(!newCapabilityToken||newCapabilityToken.revoked||governanceState.revokedTokenIds.includes(newCapabilityToken.tokenId)||reauthorization.newTokenId!==newCapabilityToken.tokenId) {
+    throw Error('F5/F0-I07: recuperação exige novo CapabilityToken válido e não revogado.');
+  }
+  const previousStatus=governanceState.authorityStatus;
+  governanceState.authorityStatus=AUTHORITY_STATES.ACTIVE;
+  const record={recoveryId:recoveryEvidence.recoveryId,reauthorizationId:reauthorization.reauthorizationId,environment:recoveryEvidence.environment,previousStatus,newStatus:AUTHORITY_STATES.ACTIVE,newTokenId:newCapabilityToken.tokenId,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  governanceState.recoveryRecords.push(record);
+  return record;
 }

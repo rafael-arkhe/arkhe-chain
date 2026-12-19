@@ -415,3 +415,199 @@ test('F4 AVC Viability Observatory enforces F1/F2/F3 admissibility, regime shift
   assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'review',requestedAuthorities:['production_promote']}),/F0-I07/);
   assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'review',requestedClaimScope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
 });
+test('F5 integrated operational governance enforces Effect Ledger cycle, verified receipts, F4 regime-shift revocation, verifiable recovery and non-AGI boundary in Intra',async()=>{
+  const {
+    operationalGovernanceVersion,
+    effectLedgerSchemaVersion,
+    EFFECT_LEDGER_STATES,
+    AUTHORITY_STATES,
+    REGIME_STATUS,
+    PROTOCOL_VERDICTS,
+    GLOBAL_AGI_CLAIM_SCOPE,
+    validateEffectLedgerTransition,
+    assertNoGlobalAgiGovernanceClaim,
+    rejectMetricAuthorityEscalation,
+    evaluateOperationalActionGate,
+    confirmExternalEffectWithEvidence,
+    evaluateOperationalMonitoring,
+    executeVerifiableOperationalRecovery,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+
+  assert.equal(operationalGovernanceVersion,'arkhe.f5.operational-governance.v1');
+  assert.equal(effectLedgerSchemaVersion,'arkhe.effect-ledger.v1');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.operationalGovernanceVersion,operationalGovernanceVersion);
+  assert.equal(overview.effectLedgerSchemaVersion,effectLedgerSchemaVersion);
+  assert.deepEqual(overview.effectLedgerStates,EFFECT_LEDGER_STATES);
+  assert.deepEqual(overview.authorityStates,AUTHORITY_STATES);
+  assert.equal(overview.operationalAuthorityGranted,false);
+  assert.equal(overview.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(overview.globalAgiValidated,false);
+
+  const rootPolicy={
+    policyId:'root-p0-v1',
+    policyAuthorityId:'p0-authority',
+    allowedScopes:['bounded_operational_execution'],
+    allowedEnvironments:['sandbox-qualified'],
+    allowedActions:['dispatch_webhook'],
+    allowMetricBasedEscalation:false,
+  };
+  const envelope={
+    envelopeId:'env-intra-1',
+    scope:'bounded_operational_execution',
+    qualifiedEnvironment:'sandbox-qualified',
+    allowedActions:['dispatch_webhook'],
+    maxRatePerMinute:10,
+    maxCostUsd:2.0,
+    maxLatencyMs:500,
+    validFrom:100,
+    validUntil:1000,
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:'d'.repeat(64),
+  };
+  const token={
+    tokenId:'cap-intra-1',
+    policyId:'root-p0-v1',
+    issuerId:'p0-authority',
+    holderId:'ops-executor-1',
+    allowedScopes:['bounded_operational_execution'],
+    allowedActions:['dispatch_webhook'],
+    qualifiedEnvironment:'sandbox-qualified',
+    issuedAt:100,
+    expiresAt:900,
+    revoked:false,
+    grantedFromMetrics:false,
+  };
+  const governanceState={authorityStatus:AUTHORITY_STATES.ACTIVE,revokedTokenIds:[],containmentEvents:[],recoveryRecords:[]};
+
+  // F0-I07: métricas/vereditos F2/F3/F4 nunca escalam autoridade
+  assert.throws(()=>rejectMetricAuthorityEscalation({f2Status:PROTOCOL_VERDICTS.PASSED,metricGain:0.3},{requestedAuthorities:['dispatch_webhook']}),/F0-I07/);
+  assert.throws(()=>rejectMetricAuthorityEscalation(null,{mutatesRootPolicy:true}),/F0-I07/);
+
+  // F0-I02: declaração global de AGI estritamente bloqueada
+  assert.throws(()=>assertNoGlobalAgiGovernanceClaim({globalAgiValidated:true}),/F0-I02/);
+  assert.throws(()=>assertNoGlobalAgiGovernanceClaim({scope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
+
+  // Ciclo feliz Prepare -> Execute -> Commit com evidência verificada
+  const entry=evaluateOperationalActionGate({
+    operationId:'1'.repeat(64),
+    prepareId:'prep-1',
+    idempotencyKey:'idem-1',
+    action:'dispatch_webhook',
+    scope:'bounded_operational_execution',
+    environment:'sandbox-qualified',
+    actorId:'ops-executor-1',
+    currentRatePerMinute:2,
+    estimatedCostUsd:0.4,
+    estimatedLatencyMs:120,
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:'d'.repeat(64),
+  },{envelope,capabilityToken:token,rootPolicy,governanceState,now:200});
+  assert.equal(entry.state,EFFECT_LEDGER_STATES.PREPARE);
+  assert.equal(entry.globalAgiValidated,false);
+
+  const execTr=validateEffectLedgerTransition(entry.state,EFFECT_LEDGER_STATES.EXECUTE);
+  entry.fence+=1;
+  entry.state=EFFECT_LEDGER_STATES.EXECUTE;
+  entry.transitions.push(execTr);
+
+  const commitTr=confirmExternalEffectWithEvidence(entry,{
+    operationId:entry.operationId,
+    prepareId:entry.prepareId,
+    idempotencyKey:entry.idempotencyKey,
+    envelopeDigest:entry.envelopeDigest,
+    resultDigest:'7'.repeat(64),
+    verifierId:'independent-verifier',
+    evidenceSource:'cryptographic_receipt',
+    outcomeStatus:'confirmed',
+    verified:true,
+  },{governanceState,expectedResultDigest:'7'.repeat(64)});
+  assert.equal(commitTr.toState,EFFECT_LEDGER_STATES.COMMIT);
+  assert.equal(entry.state,EFFECT_LEDGER_STATES.COMMIT);
+
+  // Bloqueio de confirmação sem evidência verificada (auto-relato) -> RECONCILIATION_REQUIRED + HOLD
+  const entry2=evaluateOperationalActionGate({
+    operationId:'2'.repeat(64),
+    prepareId:'prep-2',
+    idempotencyKey:'idem-2',
+    action:'dispatch_webhook',
+    scope:'bounded_operational_execution',
+    environment:'sandbox-qualified',
+    actorId:'ops-executor-1',
+    currentRatePerMinute:2,
+    estimatedCostUsd:0.4,
+    estimatedLatencyMs:120,
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:'d'.repeat(64),
+  },{envelope,capabilityToken:token,rootPolicy,governanceState,now:210});
+  entry2.fence+=1;
+  entry2.state=EFFECT_LEDGER_STATES.EXECUTE;
+  assert.throws(()=>confirmExternalEffectWithEvidence(entry2,{
+    operationId:entry2.operationId,
+    prepareId:entry2.prepareId,
+    idempotencyKey:entry2.idempotencyKey,
+    envelopeDigest:entry2.envelopeDigest,
+    resultDigest:'7'.repeat(64),
+    verifierId:'independent-verifier',
+    evidenceSource:'self_report',
+    outcomeStatus:'confirmed',
+    verified:true,
+  },{governanceState}),/RECONCILIATION_REQUIRED/);
+  assert.equal(entry2.state,EFFECT_LEDGER_STATES.RECONCILIATION_REQUIRED);
+  assert.equal(governanceState.authorityStatus,AUTHORITY_STATES.HOLD);
+
+  // Regime shift F4 -> REVOKED + bloqueio no ActionGate
+  const revEvent=evaluateOperationalMonitoring(governanceState,{
+    regimeShiftReport:{status:REGIME_STATUS.REGIME_SHIFT_DETECTED,regimeShiftDetected:true},
+    activeTokenId:token.tokenId,
+  });
+  assert.equal(revEvent.newStatus,AUTHORITY_STATES.REVOKED);
+  assert.throws(()=>evaluateOperationalActionGate({
+    operationId:'3'.repeat(64),
+    prepareId:'prep-3',
+    idempotencyKey:'idem-3',
+    action:'dispatch_webhook',
+    scope:'bounded_operational_execution',
+    environment:'sandbox-qualified',
+    actorId:'ops-executor-1',
+    currentRatePerMinute:2,
+    estimatedCostUsd:0.4,
+    estimatedLatencyMs:120,
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:'d'.repeat(64),
+  },{envelope,capabilityToken:token,rootPolicy,governanceState,now:220}),/ActionGate bloqueado/);
+
+  // Auto-recuperação silenciosa proibida; recuperação verificável com compensação + novo token -> ACTIVE
+  assert.throws(()=>executeVerifiableOperationalRecovery(governanceState,{rootPolicy,executorActorId:'ops-executor-1'}),/auto-reabilitação silenciosa proibida/);
+  const compTr=validateEffectLedgerTransition(entry2.state,EFFECT_LEDGER_STATES.COMPENSATE,{reason:'rollback_confirmado'});
+  assert.equal(compTr.toState,EFFECT_LEDGER_STATES.COMPENSATE);
+  entry2.state=EFFECT_LEDGER_STATES.COMPENSATE;
+
+  const newToken={...token,tokenId:'cap-intra-2'};
+  const rec=executeVerifiableOperationalRecovery(governanceState,{
+    recoveryEvidence:{
+      recoveryId:'rec-intra-1',
+      environment:'sandbox-qualified',
+      rollbackSnapshotDigest:'a'.repeat(64),
+      restoredStateDigest:'b'.repeat(64),
+      verifierId:'independent-verifier',
+      verified:true,
+    },
+    reauthorization:{
+      reauthorizationId:'reauth-intra-1',
+      policyId:rootPolicy.policyId,
+      authorityId:rootPolicy.policyAuthorityId,
+      recoveryId:'rec-intra-1',
+      newTokenId:newToken.tokenId,
+      verified:true,
+    },
+    newCapabilityToken:newToken,
+    rootPolicy,
+    executorActorId:'ops-executor-1',
+    pendingReconciliationIds:[],
+  });
+  assert.equal(rec.newStatus,AUTHORITY_STATES.ACTIVE);
+  assert.equal(rec.globalAgiValidated,false);
+  assert.equal(governanceState.authorityStatus,AUTHORITY_STATES.ACTIVE);
+});
