@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -154,6 +155,13 @@ class ShadowVerdict:
             "divergence": None if self.divergence is None else self.divergence.to_dict(),
             "elapsed_ms": float(self.elapsed_ms),
         }
+
+
+@runtime_checkable
+class ShadowSimulator(Protocol):
+    """Protocolo obrigatório de simulador determinístico de efeitos sombra."""
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot: ...
 
 
 @runtime_checkable
@@ -608,9 +616,45 @@ class KvmVirtaxShadowBackend:
             )
 
 
+class DeterministicEffectSimulator:
+    """Simulador determinístico real de efeitos sombra (avalia alvos, invariantes e digest)."""
+
+    def __init__(
+        self,
+        *,
+        allowed_targets: frozenset[str] | set[str] | tuple[str, ...] = ("body.telemetry",),
+        forbidden_actions: frozenset[str] | set[str] | tuple[str, ...] = (
+            "FORCE_DISABLE_SAFETY",
+            "BYPASS_GATE",
+            "EXFILTRATE",
+        ),
+    ) -> None:
+        self.allowed_targets: frozenset[str] = frozenset(str(t) for t in allowed_targets)
+        self.forbidden_actions: frozenset[str] = frozenset(str(a) for a in forbidden_actions)
+
+    def simulate(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        raise NotImplementedError(
+            "FAIL_CLOSED: DeterministicEffectSimulator.simulate ainda não implementado"
+        )
+
+    def __call__(self, request: ShadowActionRequest) -> ShadowEffectSnapshot:
+        return self.simulate(request)
+
+
+def build_shadow_evaluator_from_env(
+    env: Mapping[str, str] | None = None,
+) -> DeterministicShadowEvaluator:
+    """Fábrica fail-closed de `DeterministicShadowEvaluator` a partir de `ARKHE_SHADOW_*`."""
+    _ = env
+    raise NotImplementedError(
+        "FAIL_CLOSED: build_shadow_evaluator_from_env ainda não implementado"
+    )
+
+
 __all__ = [
     "SHADOW_EVAL_BACKEND_ERROR_CODE",
     "SHADOW_EVAL_DIVERGENCE_CODE",
+    "DeterministicEffectSimulator",
     "DeterministicShadowEvaluator",
     "InProcessShadowBackend",
     "KvmVirtaxConfig",
@@ -621,7 +665,9 @@ __all__ = [
     "ShadowDivergenceReason",
     "ShadowEffectSnapshot",
     "ShadowEvaluator",
+    "ShadowSimulator",
     "ShadowVerdict",
+    "build_shadow_evaluator_from_env",
     "canonical_effect_digest",
     "detect_shadow_divergence",
 ]

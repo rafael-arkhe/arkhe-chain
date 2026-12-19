@@ -941,12 +941,17 @@ def test_step_fails_closed_to_g_fail_when_action_gate_client_or_s7_missing():
 def test_shadow_evaluator_interface_contracts():
     from arkhe_runtime.shadow_evaluator import (
         SHADOW_EVAL_DIVERGENCE_CODE,
+        DeterministicEffectSimulator,
+        InProcessShadowBackend,
         ShadowActionRequest,
         ShadowBackend,
+        ShadowBackendError,
         ShadowDivergenceReason,
         ShadowEffectSnapshot,
         ShadowEvaluator,
+        ShadowSimulator,
         ShadowVerdict,
+        build_shadow_evaluator_from_env,
     )
 
     class _StubBackend:
@@ -968,8 +973,11 @@ def test_shadow_evaluator_interface_contracts():
 
     backend = _StubBackend()
     evaluator = _StubEvaluator()
+    simulator = DeterministicEffectSimulator()
     assert isinstance(backend, ShadowBackend)
     assert isinstance(evaluator, ShadowEvaluator)
+    assert isinstance(simulator, ShadowSimulator)
+    assert callable(build_shadow_evaluator_from_env)
 
     expected = ShadowEffectSnapshot(
         action="THROTTLE_INGRESS",
@@ -984,6 +992,9 @@ def test_shadow_evaluator_interface_contracts():
         telemetry=dict(NOMINAL),
         expected_effect=expected,
     )
+    # Contrato obrigatório: InProcessShadowBackend sem simulador vinculado falha fechado.
+    with pytest.raises(ShadowBackendError, match="FAIL_CLOSED"):
+        InProcessShadowBackend().simulate(req)
     verdict = evaluator.evaluate(req)
     assert verdict.is_converged is True
     assert verdict.status == "Converged"
