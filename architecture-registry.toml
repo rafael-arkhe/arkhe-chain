@@ -277,6 +277,11 @@ reason = "Coprocessador Arbitrum Stylus isolado MetacognitiveGate (Ed25519 e pon
 ci_workflow = ".github/workflows/agievm-contracts.yml"
 
 [[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
+path = "contracts/agievm/stylus-winterfell"
+reason = "Contrato Arbitrum Stylus isolado verificador STARK pós-quântico Winterfell (winter-verifier-0.13) excluído do workspace raiz"
+ci_workflow = ".github/workflows/agievm-contracts.yml"
+
+[[workspaces."rafael-arkhe/arkhe-chain".exceptions]]
 path = "p2p/crates/common/arkhe-zkvm-guest"
 reason = "Programa convidado zkVM isolado (RISC-V/SP1) excluído do workspace raiz"
 ci_workflow = ".github/workflows/governance-meta-gate.yml"

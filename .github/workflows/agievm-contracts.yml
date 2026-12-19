@@ -49,6 +49,7 @@ jobs:
             contracts/agievm/stylus-metacognitive-gate/Cargo.toml
             contracts/agievm/stylus-ed25519/Cargo.toml
             contracts/agievm/stylus/p256-verifier/Cargo.toml
+            contracts/agievm/stylus-winterfell/Cargo.toml
             contracts/cosmwasm/metacognitive-gate/Cargo.toml
             contracts/cosmwasm/proof-scheme-router/Cargo.toml
             contracts/cosmwasm/xclock-heartbeat-supervisor/Cargo.toml
@@ -151,6 +152,11 @@ jobs:
           cargo test --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml
           cargo clippy --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml --all-targets -- -D warnings
           cargo clippy --manifest-path contracts/agievm/stylus/p256-verifier/Cargo.toml --features stylus --all-targets -- -D warnings
+
+      - name: Test and lint Stylus Winterfell STARK verifier
+        run: |
+          cargo test --manifest-path contracts/agievm/stylus-winterfell/Cargo.toml
+          cargo clippy --manifest-path contracts/agievm/stylus-winterfell/Cargo.toml --all-targets -- -D warnings
 
   cosmwasm-mirror-adapters:
     name: CosmWasm EVM Hub Mirror Adapters & Golden Vectors
