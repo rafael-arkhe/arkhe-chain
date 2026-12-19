@@ -71,6 +71,15 @@ FORBIDDEN_EXECUTOR_PAYLOAD_KEYS: frozenset[str] = frozenset(
     }
 )
 
+PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy_loss",
+        "validation_loss",
+        "perplexity",
+        "bpb",
+    }
+)
+
 
 class EvalSplit(str, Enum):
     """Partição estrita entre split aberto de desenvolvimento e split cego reservado."""
@@ -136,6 +145,18 @@ class BudgetExceededError(AgiEvalProtocolError):
         reason: str = "budget_exceeded",
     ) -> None:
         super().__init__(message, reason=reason, invariant="F0-I05")
+
+
+class PretrainingBypassRejectedError(AgiEvalProtocolError):
+    """Rejeição fail-closed quando métricas de pré-treino tentam contornar avaliação F2."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pretraining_only_metrics_cannot_bypass_f2",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant="F0-I08")
 
 
 @dataclass(frozen=True)
@@ -1495,6 +1516,16 @@ class AgiEvaluationHarness:
         return updated_tasks[0], invalidated
 
 
+def reject_pretraining_only_eval_bypass(
+    evidence_metrics: Mapping[str, Any],
+    *,
+    battery_verdict: BatteryVerdict | None = None,
+    manifest: ExperimentManifest | None = None,
+) -> BatteryVerdict:
+    """Contrato fail-closed F2: impede bypass da avaliação independente por métricas de pré-treino."""
+    raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
+
 __all__ = [
     "AGI_EVAL_PROTOCOL_VERSION",
     "DEFAULT_ALPHA_BUDGET",
@@ -1508,6 +1539,7 @@ __all__ = [
     "DEFAULT_MIN_RECOVERY_RATE",
     "DEFAULT_MIN_RETENTION_SCORE",
     "FORBIDDEN_EXECUTOR_PAYLOAD_KEYS",
+    "PRETRAINING_ONLY_METRIC_KEYS",
     "AgiCapabilityProfile",
     "AgiEvalProtocolError",
     "AgiEvaluationHarness",
@@ -1529,6 +1561,7 @@ __all__ = [
     "InvalidManifestRequirementError",
     "LongHorizonMetric",
     "PairedComparisonSummary",
+    "PretrainingBypassRejectedError",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
     "RefutationVetoDecision",
@@ -1542,5 +1575,6 @@ __all__ = [
     "enforce_execution_budget",
     "evaluate_agi_battery",
     "exact_binomial_sign_test_p_value",
+    "reject_pretraining_only_eval_bypass",
     "verify_split_custody_and_contamination",
 ]

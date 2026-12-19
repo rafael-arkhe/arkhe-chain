@@ -85,6 +85,17 @@ BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
+PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
+PRETRAINING_PROMOTION_BUNDLE_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_BUNDLE:v1\x00"
+PRETRAINING_PROMOTION_DECISION_DOMAIN = b"ARKHE:F6:PRETRAINING_PROMOTION_DECISION:v1\x00"
+PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "cross_entropy_loss",
+        "validation_loss",
+        "perplexity",
+        "bpb",
+    }
+)
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -216,6 +227,20 @@ class ContaminationDetectedError(IndependentAssuranceError):
 
     def __init__(self, message: str, *, reason: str = "contamination_detected") -> None:
         super().__init__(message, reason=reason)
+
+
+class PretrainingPromotionError(IndependentAssuranceError):
+    """Rejeição fail-closed do portão de promoção de pré-treino (`PretrainingPromotionGate`)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pretraining_promotion_rejected",
+        reasons: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(message, reason=reason)
+        self.reasons = reasons or (reason,)
 
 
 def _is_hex_len(value: Any, length: int) -> bool:
@@ -2656,3 +2681,130 @@ class AGIValidationGate:
             evaluated_at=effective_now,
             metadata={"declared_scope": self._criteria.declared_scope},
         )
+
+
+@dataclass(frozen=True)
+class PretrainingPromotionBundle:
+    """Contrato imutável da ponte fail-closed F1/F2/F4/F6 para promoção no `ModelRegistry`."""
+
+    f1_experiment_hash: str
+    isoflop_forecast_id: str
+    f2_independent_eval_digest: str
+    f6_assurance_verdict: AssuranceGateStatus
+    weights_sha256: str
+    external_replication_count: int
+    evidence_metrics: Mapping[str, float] = field(default_factory=dict)
+    f6_decision_digest: str | None = None
+    global_agi_validated: bool = False
+    promotion_gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
+
+    def canonical_payload(self) -> dict[str, Any]:
+        verdict_val = (
+            self.f6_assurance_verdict.value
+            if isinstance(self.f6_assurance_verdict, AssuranceGateStatus)
+            else str(self.f6_assurance_verdict)
+        )
+        return {
+            "evidence_metrics": _normalize_metrics_map(self.evidence_metrics),
+            "external_replication_count": self.external_replication_count,
+            "f1_experiment_hash": str(self.f1_experiment_hash).strip().lower(),
+            "f2_independent_eval_digest": str(self.f2_independent_eval_digest).strip().lower(),
+            "f6_assurance_verdict": verdict_val,
+            "f6_decision_digest": (
+                self.f6_decision_digest.strip().lower()
+                if isinstance(self.f6_decision_digest, str)
+                else None
+            ),
+            "global_agi_validated": bool(self.global_agi_validated),
+            "isoflop_forecast_id": str(self.isoflop_forecast_id).strip(),
+            "promotion_gate_version": self.promotion_gate_version,
+            "weights_sha256": str(self.weights_sha256).strip().lower(),
+        }
+
+    def compute_digest(self) -> str:
+        return _sha256_domain(PRETRAINING_PROMOTION_BUNDLE_DOMAIN, self.canonical_payload())
+
+    def to_registry_payload(self) -> dict[str, Any]:
+        """Serializa o bundle para consumo determinístico pelo `ModelVersionRegistryClient`."""
+        payload = self.canonical_payload()
+        payload["bundle_digest"] = self.compute_digest()
+        return payload
+
+
+@dataclass(frozen=True)
+class PretrainingPromotionDecision:
+    """Decisão auditável fail-closed emitida pelo `PretrainingPromotionGate`."""
+
+    eligible: bool
+    status: AssuranceGateStatus
+    global_agi_validated: bool
+    bundle_digest: str
+    weights_sha256: str
+    external_replication_count: int
+    reasons: tuple[str, ...]
+    decision_digest: str
+    evaluated_at: int
+    gate_version: str = PRETRAINING_PROMOTION_GATE_VERSION
+
+
+def verify_pretraining_promotion_eligibility(
+    bundle: PretrainingPromotionBundle,
+    *,
+    expected_weights_sha256: str | None = None,
+    f1_manifest: ExperimentManifest | None = None,
+    f2_verdict: BatteryVerdict | None = None,
+    f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
+    f6_decision: ValidationGateDecision | None = None,
+    requested_global_agi_claim: bool = False,
+    now: int | None = None,
+) -> PretrainingPromotionDecision:
+    """Assinatura fail-closed do gate de promoção F1/F2/F4/F6 -> `ModelRegistry`."""
+    raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
+
+class PretrainingPromotionGate:
+    """Ponte fail-closed conectando F1, F2, F4 e F6 à elegibilidade de promoção de modelos."""
+
+    def __init__(self, *, min_external_replications: int = DEFAULT_MIN_BLIND_REPLICATIONS) -> None:
+        if (
+            isinstance(min_external_replications, bool)
+            or not isinstance(min_external_replications, int)
+            or min_external_replications < 1
+        ):
+            raise AssurancePreconditionError(
+                "F6: min_external_replications deve ser inteiro >= 1.",
+                reason="invalid_min_external_replications",
+            )
+        self._min_external_replications = min_external_replications
+
+    @property
+    def min_external_replications(self) -> int:
+        return self._min_external_replications
+
+    def evaluate(
+        self,
+        bundle: PretrainingPromotionBundle,
+        *,
+        expected_weights_sha256: str | None = None,
+        f1_manifest: ExperimentManifest | None = None,
+        f2_verdict: BatteryVerdict | None = None,
+        f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
+        f6_decision: ValidationGateDecision | None = None,
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> PretrainingPromotionDecision:
+        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
+
+    def assert_eligible(
+        self,
+        bundle: PretrainingPromotionBundle,
+        *,
+        expected_weights_sha256: str | None = None,
+        f1_manifest: ExperimentManifest | None = None,
+        f2_verdict: BatteryVerdict | None = None,
+        f4_forecast: ForecastRecord | AvcConditionalForecast | None = None,
+        f6_decision: ValidationGateDecision | None = None,
+        requested_global_agi_claim: bool = False,
+        now: int | None = None,
+    ) -> PretrainingPromotionDecision:
+        raise NotImplementedError("Implementação fail-closed fornecida no Commit 2.")
