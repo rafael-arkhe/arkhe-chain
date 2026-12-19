@@ -148,6 +148,13 @@ jobs:
             python/packages/arkhe-rsi-jax \
             python/packages/quadratic-agi
 
+      - name: Smoke-build arkhe-ecosystem metapackage wheel
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/arkhe-ecosystem-wheel
+          uv build --wheel . --out-dir /tmp/arkhe-ecosystem-wheel
+          ls -lh /tmp/arkhe-ecosystem-wheel/arkhe_ecosystem-*.whl
+
       - name: Build arkhe-native and arkhe-ann-py release wheels
         if: steps.pyo3-wheels-cache.outputs.cache-hit != 'true'
         run: |

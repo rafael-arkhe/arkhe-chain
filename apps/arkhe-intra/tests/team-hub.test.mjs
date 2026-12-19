@@ -19,6 +19,7 @@ const { accounts } = await import('../lib/auth.mjs');
 const { createDocument, challenge, transition, exportDocument } = await import('../lib/documents.mjs');
 const { verifyBundle } = await import('../public/offline/verify.mjs');
 const { digest } = await import('../lib/crypto.mjs');
+const { buildInviteRegistrationLink, extractInviteTokenFromHash } = await import('../lib/client.ts');
 
 const credentials = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
 const ownerKey = readFileSync(join(dataDir, 'owner.private.pem'));
@@ -310,4 +311,25 @@ test('team hub API: authorization, pagination, batch invites, revocation, and si
 
     assert.equal(auditIntegrity(), true);
   });
+});
+
+test('invite registration link helpers use #token= hash fragment and never query strings', () => {
+  const token = 'inv_tok+1/2=3&4';
+  const link = buildInviteRegistrationLink('http://127.0.0.1:3003/', token);
+  assert.equal(link, 'http://127.0.0.1:3003/registro#token=inv_tok%2B1%2F2%3D3%264');
+  const parsed = new URL(link);
+  assert.equal(parsed.pathname, '/registro');
+  assert.equal(parsed.search, '');
+  assert.equal(parsed.searchParams.has('token'), false);
+  assert.equal(extractInviteTokenFromHash(parsed.hash), token);
+
+  assert.equal(extractInviteTokenFromHash('token=abc123'), 'abc123');
+  assert.equal(extractInviteTokenFromHash('#foo=bar&token=xyz%20789&baz=1'), 'xyz 789');
+  assert.equal(extractInviteTokenFromHash(''), null);
+  assert.equal(extractInviteTokenFromHash('#'), null);
+  assert.equal(extractInviteTokenFromHash('#other=1'), null);
+  assert.equal(extractInviteTokenFromHash('#token='), null);
+  assert.equal(extractInviteTokenFromHash('#token=%E0%A4%A'), null);
+  assert.equal(buildInviteRegistrationLink('http://127.0.0.1:3003', '   '), '');
+  assert.equal(buildInviteRegistrationLink('', 'tok-only'), '/registro#token=tok-only');
 });
