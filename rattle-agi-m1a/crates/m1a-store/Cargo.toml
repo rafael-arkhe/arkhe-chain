@@ -1,0 +1,10 @@
+[package]
+name = "m1a-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface de armazenamento físico seguro (exclusive_write_lock, anti-symlink/TOCTOU, substituição atômica) (Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }
