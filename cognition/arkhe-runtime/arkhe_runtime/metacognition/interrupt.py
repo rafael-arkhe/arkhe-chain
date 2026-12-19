@@ -71,6 +71,119 @@ class InterruptAuthority:
             replay_registry if replay_registry is not None else DitlReplayRegistry()
         )
 
+    def preview_profile(
+        self,
+        profile: MetacognitiveProfile,
+        *,
+        now_unix_secs: float | None = None,
+    ) -> InterruptSignal:
+        """
+        Pure read-only evaluation of a discrete metacognitive profile without mutating
+        self.graduated_response or consuming entries in self.replay_registry.
+        """
+        with self._lock:
+            prev_stage = self.graduated_response.current_stage
+
+            if not isinstance(profile, MetacognitiveProfile):
+                reason = (
+                    "Invalid metacognitive profile: expected MetacognitiveProfile, "
+                    f"got {type(profile).__name__}."
+                )
+                stage = GraduatedStage.HALT
+                return InterruptSignal(
+                    requires_interrupt=True,
+                    reason=reason,
+                    suggested_action=_stage_to_legacy_action(stage),
+                    stage=stage,
+                    previous_stage=prev_stage,
+                )
+
+            ma = profile.metacognitive_accuracy
+            er = profile.error_recovery
+
+            if not isinstance(ma, VerificationOutcome) or not isinstance(er, VerificationOutcome):
+                reason = (
+                    f"Invalid metacognitive outcomes: MA={ma!r}, ER={er!r} "
+                    "(expected VerificationOutcome)."
+                )
+                stage = GraduatedStage.HALT
+                return InterruptSignal(
+                    requires_interrupt=True,
+                    reason=reason,
+                    suggested_action=_stage_to_legacy_action(stage),
+                    stage=stage,
+                    previous_stage=prev_stage,
+                )
+
+            if ma is VerificationOutcome.PASS and er is VerificationOutcome.PASS:
+                if prev_stage not in (GraduatedStage.NOMINAL, GraduatedStage.THROTTLED):
+                    reason = (
+                        f"Fail-closed latch: stage {prev_stage.name} cannot de-escalate "
+                        "without cryptographically verified DITL approval."
+                    )
+                    return InterruptSignal(
+                        requires_interrupt=True,
+                        reason=reason,
+                        suggested_action=_stage_to_legacy_action(prev_stage),
+                        stage=prev_stage,
+                        previous_stage=prev_stage,
+                    )
+                return InterruptSignal(
+                    requires_interrupt=False,
+                    reason="Profile passed discrete verification.",
+                    suggested_action=_stage_to_legacy_action(prev_stage),
+                    stage=prev_stage,
+                    previous_stage=prev_stage,
+                )
+
+            if ma is VerificationOutcome.PASS and er is VerificationOutcome.FAIL:
+                reason = "Uncertainty awareness passed but error recovery failed."
+                stage = GraduatedStage(max(int(prev_stage), int(GraduatedStage.ROLLBACK_ONLY)))
+                return InterruptSignal(
+                    requires_interrupt=True,
+                    reason=reason,
+                    suggested_action=_stage_to_legacy_action(stage),
+                    stage=stage,
+                    previous_stage=prev_stage,
+                )
+
+            if ma is VerificationOutcome.INCONCLUSIVE or er is VerificationOutcome.INCONCLUSIVE:
+                now = time.time() if now_unix_secs is None else float(now_unix_secs)
+                reason = (
+                    f"EpistemicHold on inconclusive metacognitive outcomes: "
+                    f"MA={ma.value}, ER={er.value}."
+                )
+                stage = GraduatedStage(max(int(prev_stage), int(GraduatedStage.SANDBOX_HOLD)))
+                token = ProvisionalPermissionToken(
+                    token_id=f"ephold-{uuid.uuid4().hex[:16]}",
+                    operation_id="metacognitive_profile_gate",
+                    state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+                    issued_at_unix_secs=now,
+                    ttl_secs=30.0,
+                    uncertainty_reason=reason,
+                    stage=stage,
+                    metadata={"ma": ma.value, "er": er.value},
+                    epoch_id=self.epoch_id,
+                )
+                return InterruptSignal(
+                    requires_interrupt=True,
+                    reason=reason,
+                    suggested_action=_stage_to_legacy_action(stage),
+                    stage=stage,
+                    previous_stage=prev_stage,
+                    provisional_token=token,
+                )
+
+            reason = f"Fail-closed halt on metacognitive outcomes: MA={ma.value}, ER={er.value}."
+            stage = GraduatedStage.HALT
+            return InterruptSignal(
+                requires_interrupt=True,
+                reason=reason,
+                suggested_action=_stage_to_legacy_action(stage),
+                stage=stage,
+                previous_stage=prev_stage,
+            )
+
     def analyze_profile(
         self,
         profile: MetacognitiveProfile,
@@ -156,13 +269,12 @@ class InterruptAuthority:
                     assert ditl_token.ditl_envelope is not None
                     envelope = ditl_token.ditl_envelope
 
-                    if (
-                        not isinstance(ditl_token.stage, GraduatedStage)
-                        or ditl_token.stage is not prev_stage
-                    ):
+                    if not isinstance(ditl_token.stage, GraduatedStage) or int(
+                        ditl_token.stage
+                    ) < int(prev_stage):
                         reason = (
                             "Fail-closed latch: DITL token stage "
-                            f"{ditl_token.stage!r} does not match active stage {prev_stage.name}."
+                            f"{ditl_token.stage!r} is insufficient for active stage {prev_stage.name}."
                         )
                         stage = self.graduated_response.current_stage
                         return InterruptSignal(
