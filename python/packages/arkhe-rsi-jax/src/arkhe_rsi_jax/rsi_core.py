@@ -842,9 +842,13 @@ def run_training_loop(
     calibration_evaluator=None,
     calibration_window=1,
     max_ece_regression_bps=None,
+    ood_gate: OodSampleEfficiencyGate | None = None,
+    ood_evaluator=None,
+    ood_key=None,
 ):
     """Executa o loop de treino RSI com guardas de NaN, rollback, clipping,
-    warmup, backtracking e hooks opcionais de EWC/replay e calibração ACAL.
+    warmup, backtracking, portão fail-closed de eficiência amostral OOD e
+    hooks opcionais de EWC/replay e calibração ACAL.
     """
     params = (state.B, state.W1, state.b1, state.W2, state.b2, state.Lambda)
     ewc_enabled = (
@@ -887,6 +891,7 @@ def run_training_loop(
     hist = {k: [] for k in metric_keys}
     hist["aborted"] = False
     hist["abort_reason"] = None
+    hist["ood_efficiency"] = []
     if ewc_enabled:
         hist["ewc_penalty"] = []
     if replay_enabled:
@@ -898,6 +903,41 @@ def run_training_loop(
 
     max_purity_delta = agi_params.PERTURBATION_TOLERANCE - STEP_BOUND_MARGIN
     max_loss_delta = agi_params.MAX_STEP_DELTA - STEP_BOUND_MARGIN
+    active_ood_gate = (
+        ood_gate
+        if ood_gate is not None
+        else OodSampleEfficiencyGate(
+            sample_budget=int(n_samples),
+            max_purity_delta=max_purity_delta,
+            max_loss_delta=max_loss_delta,
+            max_ood_regression=max_loss_delta,
+        )
+    )
+    active_ood_key = random.fold_in(eval_key, OOD_EVAL_KEY_SALT) if ood_key is None else ood_key
+
+    def _default_ood_evaluator(cand_params_arg, eval_ood_key, sample_budget):
+        budget_int = _parse_positive_int(sample_budget)
+        if budget_int is None:
+            return float("nan"), sample_budget
+        b_mat, w1_mat, b1_vec, w2_mat, b2_vec, lam_vec = cand_params_arg
+        ood_pert = float(pert) * float(active_ood_gate.ood_pert_scale)
+        ood_s, ood_p = _eval_ensemble_entropy_and_purity(
+            lam_vec,
+            b_mat,
+            w1_mat,
+            b1_vec,
+            w2_mat,
+            b2_vec,
+            eval_ood_key,
+            budget_int,
+            ood_pert,
+            eig_jitter,
+            density_matrix_fn=density_matrix_fn,
+        )
+        return float(eval_loss_fn(ood_s, ood_p)), budget_int
+
+    active_ood_evaluator = _default_ood_evaluator if ood_evaluator is None else ood_evaluator
+    accepted_ood_loss: float | None = None
 
     for step in range(steps):
         if train_key_mode == "stochastic":
@@ -959,6 +999,7 @@ def run_training_loop(
         cand_opt_state = opt_state
         S_val = None
         eval_loss = None
+        step_verdict: OodGateVerdict | None = None
 
         for _ in range(max_backtrack_steps + 1):
             cand_params, cand_opt_state = opt_update(
@@ -1002,13 +1043,19 @@ def run_training_loop(
                 break
 
             eval_loss = float(eval_loss_fn(S_val, P_val))
-            if prev_P is None:
-                accepted = True
-                break
-
-            purity_ok = abs(float(P_val) - prev_P) <= max_purity_delta
-            loss_ok = (eval_loss - prev_loss) <= max_loss_delta
-            if purity_ok and loss_ok:
+            ood_loss, ood_samples_used = _coerce_ood_eval_result(
+                active_ood_evaluator(cand_params, active_ood_key, active_ood_gate.sample_budget)
+            )
+            step_verdict = active_ood_gate.evaluate(
+                purity_val=float(P_val),
+                prev_purity=prev_P,
+                in_dist_loss=eval_loss,
+                prev_in_dist_loss=prev_loss,
+                ood_loss=ood_loss,
+                prev_ood_loss=accepted_ood_loss,
+                samples_used=ood_samples_used,
+            )
+            if step_verdict.accepted:
                 accepted = True
                 break
 
@@ -1017,10 +1064,29 @@ def run_training_loop(
         if aborted_step:
             break
 
-        if not accepted:
+        if accepted and step_verdict is not None:
+            accepted_ood_loss = step_verdict.ood_loss
+        else:
             cand_params, cand_opt_state = params, opt_state
-            S_val = hist["S"][-1]
-            eval_loss = prev_loss
+            if prev_P is not None:
+                S_val = hist["S"][-1]
+                eval_loss = prev_loss
+            else:
+                b0, w10, b10, w20, b20, lam0 = params
+                S_val, p0_val = _eval_ensemble_entropy_and_purity(
+                    lam0,
+                    b0,
+                    w10,
+                    b10,
+                    w20,
+                    b20,
+                    eval_key,
+                    n_samples,
+                    pert,
+                    eig_jitter,
+                    density_matrix_fn=density_matrix_fn,
+                )
+                eval_loss = float(eval_loss_fn(S_val, p0_val))
 
         params, opt_state = cand_params, cand_opt_state
         B, W1, b1, W2, b2, Lambda = params
@@ -1057,6 +1123,13 @@ def run_training_loop(
         weight_norm = float(jnp.sqrt(jnp.sum(B * B) + jnp.sum(W1 * W1) + jnp.sum(W2 * W2)))
         hist["weight_norm"].append(weight_norm)
         hist["states"].append(st)
+        if step_verdict is not None:
+            hist["ood_efficiency"].append(
+                {
+                    "step": int(step),
+                    **step_verdict.to_dict(),
+                }
+            )
         if ewc_enabled:
             hist["ewc_penalty"].append(step_ewc_penalty)
         if replay_enabled:
