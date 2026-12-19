@@ -1203,7 +1203,9 @@ fn evaluate_suite_case(case: &Value) -> Result<CaseResult, String> {
             )
             .map_err(|e| e.to_string())?;
 
-            let report_payload_bytes = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
+            let report_payload_bytes = report
+                .to_canonical_attestation_bytes()
+                .map_err(|e| e.to_string())?;
             let report_sig = host_signer.sign_for_mode(&report_payload_bytes, sig_mode)?;
             let report_attestation = SignedShadowReportAttestation {
                 report_record_ref: report.report_digest,
