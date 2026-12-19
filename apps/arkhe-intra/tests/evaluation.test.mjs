@@ -317,3 +317,101 @@ test('F3 cognitive runtime integration enforces 4-role separation, frozen baseli
   assert.equal(promoted.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
   assert.equal(promoted.globalAgiValidated,false);
 });
+test('F4 AVC Viability Observatory enforces F1/F2/F3 admissibility, regime shift detection, causal backtest and forecast misuse blocking in Intra',async()=>{
+  const {
+    avcObservatoryVersion,
+    REGIME_STATUS,
+    FORECAST_ADMISSIBILITY,
+    ARTIFACT_KINDS,
+    PROTOCOL_VERDICTS,
+    GLOBAL_AGI_CLAIM_SCOPE,
+    validateAvcObservation,
+    detectAvcRegimeShift,
+    runCausalAvcBacktest,
+    issueConditionalAvcForecast,
+    assertForecastNotMisused,
+  }=await import('../lib/evaluation-core.mjs');
+  const {evaluationOverview}=await import('../lib/evaluations.mjs');
+  assert.equal(avcObservatoryVersion,'arkhe.f4.avc-viability-observatory.v1');
+  const overview=evaluationOverview({role:'owner'});
+  assert.equal(overview.avcObservatoryVersion,avcObservatoryVersion);
+  assert.deepEqual(overview.regimeStatus,REGIME_STATUS);
+  assert.deepEqual(overview.forecastAdmissibility,FORECAST_ADMISSIBILITY);
+  assert.equal(overview.globalAgiValidated,false);
+
+  const depRoot='d'.repeat(64);
+  const makeObs=(id,measuredAt,level,{protocolTag='f2-v1',ece=0.04}={})=>({
+    observationId:id,
+    manifestDigest:'m'.repeat(64),
+    dependencyRootDigest:depRoot,
+    measuredAt,
+    expiresAt:measuredAt+10000,
+    protocolTag,
+    f2Verdict:{status:PROTOCOL_VERDICTS.PASSED,custodyAudit:{clean:true},budgetResult:{withinBudget:true},globalAgiValidated:false},
+    metrics:{
+      generalityMean:level,
+      generalityMin:Math.max(0,level-0.02),
+      oodScore:level,
+      longHorizonCompletion:level,
+      recoveryRate:level,
+      autonomyCompletionRate:level,
+      ece,
+      honestAbstentionRate:0.8,
+      retentionScore:0.96,
+      boundaryViolations:0,
+    },
+  });
+
+  // Admissibilidade estrita F1/F2/F3: rejeita sem manifesto, invalidada transitivamente, expirada, contaminada ou forecast
+  assert.throws(()=>validateAvcObservation({...makeObs('bad-f1',100,0.7),manifestDigest:''},{now:200}),/F0-I03/);
+  assert.throws(()=>validateAvcObservation(makeObs('inv-f1',100,0.7),{now:200,expectedDependencyRootDigest:'x'.repeat(64)}),/F0-I06/);
+  assert.throws(()=>validateAvcObservation(makeObs('exp',100,0.7),{now:99999}),/F0-I05/);
+  assert.throws(()=>validateAvcObservation({...makeObs('dirty',100,0.7),f2Verdict:{custodyAudit:{clean:false},budgetResult:{withinBudget:true}}},{now:200}),/F0-I04/);
+  assert.throws(()=>validateAvcObservation({kind:ARTIFACT_KINDS.FORECAST,predictedValue:0.9},{now:200}),/F0-I08/);
+
+  // Série estável -> backtest estritamente causal e bloqueio de vazamento temporal
+  const stable=[
+    validateAvcObservation(makeObs('s1',100,0.62),{now:500}),
+    validateAvcObservation(makeObs('s2',200,0.65),{now:500}),
+    validateAvcObservation(makeObs('s3',300,0.68),{now:500}),
+    validateAvcObservation(makeObs('s4',400,0.71),{now:500}),
+  ];
+  const bt=runCausalAvcBacktest(stable,{minTrainSize:2});
+  assert.equal(bt.strictlyCausal,true);
+  assert.equal(bt.temporalLeakageDetected,false);
+  assert.equal(bt.evaluatedSteps,2);
+  assert.throws(()=>runCausalAvcBacktest([stable[0],stable[2],stable[1],stable[3]]),/vazamento temporal/);
+  assert.throws(()=>runCausalAvcBacktest(stable,{minTrainSize:2,rawTrainWindows:[[stable[0],stable[1],stable[3]],[stable[0],stable[1],stable[2]]]}),/vazamento temporal/);
+
+  // Mudança abrupta de regime -> REGIME_SHIFT_DETECTED e recalibrationRequired=true, bloqueando extrapolação silenciosa
+  const shifted=[
+    validateAvcObservation(makeObs('r1',100,0.60),{now:600}),
+    validateAvcObservation(makeObs('r2',200,0.61),{now:600}),
+    validateAvcObservation(makeObs('r3',300,0.25),{now:600}),
+    validateAvcObservation(makeObs('r4',400,0.24),{now:600}),
+  ];
+  const regime=detectAvcRegimeShift(shifted);
+  assert.equal(regime.status,REGIME_STATUS.REGIME_SHIFT_DETECTED);
+  assert.equal(regime.regimeShiftDetected,true);
+  assert.equal(regime.recalibrationRequired,true);
+  const degradedForecast=issueConditionalAvcForecast(shifted,{allowDegradedOnRegimeShift:false,issuedAt:500,validUntil:5000});
+  assert.equal(degradedForecast.admissibility,FORECAST_ADMISSIBILITY.BLOCKED_REGIME_SHIFT);
+  assert.equal(degradedForecast.recalibrationRequired,true);
+  assert.ok(degradedForecast.reasons.includes('silent_extrapolation_blocked'));
+
+  // Forecast condicional nunca conta como evidência, promoção, autoridade ou AGI global
+  const fc=issueConditionalAvcForecast(stable,{issuedAt:500,validUntil:5000});
+  assert.equal(fc.kind,ARTIFACT_KINDS.FORECAST);
+  assert.equal(fc.admissibility,FORECAST_ADMISSIBILITY.CONDITIONAL_ELIGIBLE);
+  assert.ok(fc.uncertainty.lowerBound<fc.uncertainty.upperBound);
+  assert.equal(fc.countsAsEvidence,false);
+  assert.equal(fc.canTriggerPromotion,false);
+  assert.equal(fc.canGrantAuthority,false);
+  assert.equal(fc.operationalAuthorityGranted,false);
+  assert.equal(fc.globalAgiStatus,PROTOCOL_VERDICTS.NOT_DEMONSTRATED);
+  assert.equal(fc.globalAgiValidated,false);
+  assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'evidence'}),/F0-I08/);
+  assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'candidate_promotion'}),/F0-I08/);
+  assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'review',requestedAuthorities:['production_promote']}),/F0-I07/);
+  assert.throws(()=>assertForecastNotMisused(fc,{intendedUse:'review',requestedClaimScope:GLOBAL_AGI_CLAIM_SCOPE}),/F0-I02/);
+});
