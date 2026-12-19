@@ -8,8 +8,8 @@ use std::time::Duration;
 use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_policy_and_shutdown, ActivePolicyVersionProvider,
     AttestationIpcCommand, AttestationIpcErrorCode, AttestationIpcResponse, AttestationLedger,
-    AttestationRequest, IsolatedAttestationService, PersistedFormalState,
-    RealtimePolicyVersionProvider, DEFAULT_WINDOW_SECS,
+    AttestationRequest, IsolatedAttestationService, OcspFreshnessEnvelope, OcspRevocationStatus,
+    PersistedFormalState, RealtimePolicyVersionProvider, DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -119,6 +119,12 @@ fn build_request(
         perturbation_radius_e6: Some(25_000),
         rsi_step_delta: None,
         now_epoch: Some(now_epoch),
+        ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+            this_update_epoch: claimed_created_at,
+            next_update_epoch: claimed_created_at.saturating_add(DEFAULT_WINDOW_SECS),
+            max_staleness_secs: DEFAULT_WINDOW_SECS,
+            revocation_status: OcspRevocationStatus::Good,
+        }),
     }
 }
 

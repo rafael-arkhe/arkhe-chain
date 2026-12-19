@@ -355,15 +355,13 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
     wait_for_socket(&socket_path).await;
 
     // Consumidor envia requisição sem envelope OCSP/C2PA -> falha fechada sem recibo.
+    let missing_req = build_request_with_ocsp(b"ipc-ocsp-missing", 1_000, 1_010, None);
+    let missing_policy_digest = missing_req.policy.policy_digest;
     let missing_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
-            request: Box::new(build_request_with_ocsp(
-                b"ipc-ocsp-missing",
-                1_000,
-                1_010,
-                None,
-            )),
+            request: Box::new(missing_req),
+            policy_version_digest: missing_policy_digest,
         },
     )
     .await
@@ -386,20 +384,23 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
     );
 
     // Consumidor envia envelope OCSP/C2PA expirado -> falha fechada sem recibo.
+    let expired_req = build_request_with_ocsp(
+        b"ipc-ocsp-expired",
+        1_000,
+        1_061,
+        Some(OcspFreshnessEnvelope {
+            this_update_epoch: 1_000,
+            next_update_epoch: 1_060,
+            max_staleness_secs: 120,
+            revocation_status: OcspRevocationStatus::Good,
+        }),
+    );
+    let expired_policy_digest = expired_req.policy.policy_digest;
     let expired_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
-            request: Box::new(build_request_with_ocsp(
-                b"ipc-ocsp-expired",
-                1_000,
-                1_061,
-                Some(OcspFreshnessEnvelope {
-                    this_update_epoch: 1_000,
-                    next_update_epoch: 1_060,
-                    max_staleness_secs: 120,
-                    revocation_status: OcspRevocationStatus::Good,
-                }),
-            )),
+            request: Box::new(expired_req),
+            policy_version_digest: expired_policy_digest,
         },
     )
     .await
@@ -413,20 +414,23 @@ async fn ipc_consumer_rejects_missing_or_expired_ocsp_envelope_fail_closed_and_a
     );
 
     // Consumidor envia envelope OCSP/C2PA válido e fresco -> atestação emitida com prova de persistência.
+    let fresh_req = build_request_with_ocsp(
+        b"ipc-ocsp-fresh",
+        1_000,
+        1_020,
+        Some(OcspFreshnessEnvelope {
+            this_update_epoch: 1_000,
+            next_update_epoch: 1_120,
+            max_staleness_secs: 60,
+            revocation_status: OcspRevocationStatus::Good,
+        }),
+    );
+    let fresh_policy_digest = fresh_req.policy.policy_digest;
     let fresh_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
-            request: Box::new(build_request_with_ocsp(
-                b"ipc-ocsp-fresh",
-                1_000,
-                1_020,
-                Some(OcspFreshnessEnvelope {
-                    this_update_epoch: 1_000,
-                    next_update_epoch: 1_120,
-                    max_staleness_secs: 60,
-                    revocation_status: OcspRevocationStatus::Good,
-                }),
-            )),
+            request: Box::new(fresh_req),
+            policy_version_digest: fresh_policy_digest,
         },
     )
     .await
