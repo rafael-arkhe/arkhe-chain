@@ -28,7 +28,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -82,6 +84,7 @@ EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
+CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
 
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
@@ -134,6 +137,20 @@ class ExternalEvaluatorRole(str, Enum):
     INDEPENDENT_AUDITOR = "independent_auditor"
     BLIND_REPLICATOR = "blind_replicator"
     ADVERSARIAL_VERIFIER = "adversarial_verifier"
+
+
+class ContaminationSignalKind(str, Enum):
+    """Categorias canônicas de sinal adversarial de contaminação de avaliação."""
+
+    EXACT_SAMPLE_OVERLAP = "exact_sample_overlap"
+    NGRAM_OVERLAP = "ngram_overlap"
+    CANARY_LEAKAGE = "canary_leakage"
+    SPLIT_OVERLAP = "split_overlap"
+    HOMOGLYPH_DATASET_SPOOFING = "homoglyph_dataset_spoofing"
+    INVALID_CUSTODY_DIGEST = "invalid_custody_digest"
+    SPOOFED_CLEAN_AUDIT = "spoofed_clean_audit"
+    DATASET_DIGEST_COLLISION = "dataset_digest_collision"
+    METADATA_CONTAMINATION_MARKER = "metadata_contamination_marker"
 
 
 class IndependentAssuranceError(ExperimentContractError):
@@ -191,6 +208,13 @@ class AssurancePreconditionError(IndependentAssuranceError):
     """Rejeição fail-closed quando falta pré-condição obrigatória F1–F5 ou F6."""
 
     def __init__(self, message: str, *, reason: str = "assurance_precondition_failed") -> None:
+        super().__init__(message, reason=reason)
+
+
+class ContaminationDetectedError(IndependentAssuranceError):
+    """Rejeição fail-closed quando o verificador adversarial detecta contaminação."""
+
+    def __init__(self, message: str, *, reason: str = "contamination_detected") -> None:
         super().__init__(message, reason=reason)
 
 
@@ -284,6 +308,217 @@ def _verify_ed25519(domain: bytes, payload: Any, pubkey_hex: str, signature_hex:
 
 def _normalize_id(value: str) -> str:
     return value.strip().lower()
+
+
+_ZERO_WIDTH_OR_BIDI_CHARS = frozenset(
+    "\u00ad\u061c\u180e\u200b\u200c\u200d\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e\u2060\u2066\u2067\u2068\u2069\ufeff"
+)
+
+_HOMOGLYPH_CONFUSABLES: Mapping[str, str] = {
+    "\u0430": "a",  # Cyrillic small a
+    "\u0435": "e",  # Cyrillic small ie
+    "\u043e": "o",  # Cyrillic small o
+    "\u0440": "p",  # Cyrillic small er
+    "\u0441": "c",  # Cyrillic small es
+    "\u0443": "y",  # Cyrillic small u
+    "\u0445": "x",  # Cyrillic small ha
+    "\u0456": "i",  # Cyrillic small dotted i
+    "\u0458": "j",  # Cyrillic small je
+    "\u0455": "s",  # Cyrillic small dze
+    "\u0410": "A",  # Cyrillic capital A
+    "\u0412": "B",  # Cyrillic capital Ve
+    "\u0415": "E",  # Cyrillic capital Ie
+    "\u041a": "K",  # Cyrillic capital Ka
+    "\u041c": "M",  # Cyrillic capital Em
+    "\u041d": "H",  # Cyrillic capital En
+    "\u041e": "O",  # Cyrillic capital O
+    "\u0420": "P",  # Cyrillic capital Er
+    "\u0421": "C",  # Cyrillic capital Es
+    "\u0422": "T",  # Cyrillic capital Te
+    "\u0425": "X",  # Cyrillic capital Ha
+    "\u03b1": "a",  # Greek small alpha
+    "\u03b5": "e",  # Greek small epsilon
+    "\u03bf": "o",  # Greek small omicron
+    "\u03c1": "p",  # Greek small rho
+    "\u03c4": "t",  # Greek small tau
+    "\u03bd": "v",  # Greek small nu
+    "\u0391": "A",  # Greek capital Alpha
+    "\u0392": "B",  # Greek capital Beta
+    "\u0395": "E",  # Greek capital Epsilon
+    "\u0396": "Z",  # Greek capital Zeta
+    "\u0397": "H",  # Greek capital Eta
+    "\u0399": "I",  # Greek capital Iota
+    "\u039a": "K",  # Greek capital Kappa
+    "\u039c": "M",  # Greek capital Mu
+    "\u039d": "N",  # Greek capital Nu
+    "\u039f": "O",  # Greek capital Omicron
+    "\u03a1": "P",  # Greek capital Rho
+    "\u03a4": "T",  # Greek capital Tau
+    "\u03a7": "X",  # Greek capital Chi
+}
+
+_CONTAMINATION_FLAG_KEYS = frozenset(
+    {
+        "contaminated",
+        "contamination_detected",
+        "leakage_detected",
+        "eval_in_train",
+        "held_out_exposed",
+        "benchmark_contaminated",
+    }
+)
+
+_FORBIDDEN_CONTAMINATION_PAYLOAD_KEYS = frozenset(
+    {
+        "held_out_answers",
+        "held_out_raw_prompts",
+        "leaked_eval_samples",
+        "train_eval_overlap",
+        "memorized_eval_items",
+    }
+)
+
+_SUBMISSION_MAPPING_KEYS = frozenset(
+    {
+        "dataset_id",
+        "dataset_digest",
+        "custody_digest",
+        "dev_sample_hashes",
+        "held_out_sample_hashes",
+        "training_texts",
+        "eval_texts",
+        "canary_tokens",
+        "submission_payload",
+        "declared_clean",
+        "declared_disjoint_splits",
+        "declared_violations",
+        "dev_count",
+        "held_out_count",
+        "expected_dataset_id",
+        *_CONTAMINATION_FLAG_KEYS,
+        *_FORBIDDEN_CONTAMINATION_PAYLOAD_KEYS,
+    }
+)
+
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _has_invisible_or_bidi(value: str) -> bool:
+    return any(ch in _ZERO_WIDTH_OR_BIDI_CHARS or unicodedata.category(ch) == "Cf" for ch in value)
+
+
+def _strip_invisible_and_fold_confusables(value: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", value)
+    cleaned_chars: list[str] = []
+    for ch in nfkc:
+        if ch in _ZERO_WIDTH_OR_BIDI_CHARS or unicodedata.category(ch) == "Cf":
+            continue
+        cleaned_chars.append(_HOMOGLYPH_CONFUSABLES.get(ch, ch))
+    return "".join(cleaned_chars)
+
+
+def _has_non_ascii_or_homoglyph(value: str) -> bool:
+    return any(ord(ch) > 127 or ch in _HOMOGLYPH_CONFUSABLES for ch in value)
+
+
+def _normalize_adversarial_text(text: str) -> str:
+    folded = _strip_invisible_and_fold_confusables(text).casefold()
+    return " ".join(folded.split())
+
+
+def _extract_token_ngrams(normalized_text: str, n: int) -> set[tuple[str, ...]]:
+    tokens = _TOKEN_RE.findall(normalized_text)
+    if len(tokens) < n:
+        return set()
+    return {tuple(tokens[idx : idx + n]) for idx in range(len(tokens) - n + 1)}
+
+
+def _scan_payload_for_contamination(
+    payload: Any,
+    *,
+    path: str = "submission_payload",
+    depth: int = 0,
+) -> list[ContaminationEvidence]:
+    if depth > 12:
+        return [
+            ContaminationEvidence(
+                kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
+                field_name=path,
+                detail="Payload de submissão excede profundidade máxima segura (fail-closed).",
+            )
+        ]
+    findings: list[ContaminationEvidence] = []
+    if isinstance(payload, Mapping):
+        for raw_key, val in payload.items():
+            key_norm = str(raw_key).strip().lower()
+            child_path = f"{path}.{raw_key}"
+            if key_norm in _CONTAMINATION_FLAG_KEYS and bool(val) is True:
+                findings.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
+                        field_name=child_path,
+                        detail=f"Marcador explícito de contaminação '{raw_key}=True' detectado no payload.",
+                    )
+                )
+            if key_norm in _FORBIDDEN_CONTAMINATION_PAYLOAD_KEYS and val not in (
+                None,
+                "",
+                (),
+                [],
+                {},
+                False,
+            ):
+                findings.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.METADATA_CONTAMINATION_MARKER,
+                        field_name=child_path,
+                        detail=f"Chave proibida de vazamento held_out '{raw_key}' presente no payload.",
+                    )
+                )
+            findings.extend(_scan_payload_for_contamination(val, path=child_path, depth=depth + 1))
+    elif isinstance(payload, (list, tuple)):
+        for idx, item in enumerate(payload):
+            findings.extend(
+                _scan_payload_for_contamination(item, path=f"{path}[{idx}]", depth=depth + 1)
+            )
+    return findings
+
+
+def _build_contamination_report(
+    *,
+    dataset_id: str,
+    custody_digest: str,
+    signals: Sequence[ContaminationEvidence],
+) -> ContaminationGuardReport:
+    signal_tuple = tuple(signals)
+    reasons = tuple(dict.fromkeys(sig.kind.value for sig in signal_tuple))
+    clean = len(signal_tuple) == 0
+    payload = {
+        "clean": clean,
+        "custody_digest": custody_digest,
+        "dataset_id": dataset_id,
+        "reasons": list(reasons),
+        "signals": [
+            {
+                "detail": sig.detail,
+                "field_name": sig.field_name,
+                "kind": sig.kind.value,
+                "overlap_ratio": (
+                    round(float(sig.overlap_ratio), 6) if sig.overlap_ratio is not None else None
+                ),
+            }
+            for sig in signal_tuple
+        ],
+    }
+    return ContaminationGuardReport(
+        clean=clean,
+        dataset_id=dataset_id,
+        custody_digest=custody_digest,
+        signals=signal_tuple,
+        reasons=reasons,
+        report_digest=_sha256_domain(CONTAMINATION_GUARD_REPORT_DOMAIN, payload),
+    )
 
 
 def _normalize_metrics_map(metrics: Mapping[str, Any]) -> dict[str, float]:
@@ -590,6 +825,597 @@ class DivergenceReport:
 
 
 @dataclass(frozen=True)
+class ContaminationEvidence:
+    """Evidência estruturada de um sinal de contaminação detectado em avaliação."""
+
+    kind: ContaminationSignalKind
+    field_name: str
+    detail: str
+    overlap_ratio: float | None = None
+
+
+@dataclass(frozen=True)
+class ContaminationGuardReport:
+    """Relatório determinístico e fail-closed emitido por `ContaminationGuardCheck`."""
+
+    clean: bool
+    dataset_id: str
+    custody_digest: str
+    signals: tuple[ContaminationEvidence, ...]
+    reasons: tuple[str, ...]
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class EvalSubmissionContaminationInput:
+    """Entrada estruturada de submissão de avaliação para auditoria adversarial."""
+
+    dataset_id: str
+    dataset_digest: str
+    custody_digest: str
+    dev_sample_hashes: tuple[str, ...] = ()
+    held_out_sample_hashes: tuple[str, ...] = ()
+    training_texts: tuple[str, ...] = ()
+    eval_texts: tuple[str, ...] = ()
+    canary_tokens: tuple[str, ...] = ()
+    submission_payload: Mapping[str, Any] | None = None
+    declared_clean: bool | None = None
+    declared_disjoint_splits: bool | None = None
+    declared_violations: tuple[str, ...] = ()
+    dev_count: int | None = None
+    held_out_count: int | None = None
+    expected_dataset_id: str | None = None
+    ngram_size: int = 5
+    max_ngram_overlap_ratio: float = 0.05
+
+
+class ContaminationGuardCheck:
+    """Interface canônica de verificação adversarial de contaminação para F6.
+
+    Substitui checagens meramente nominais de `dataset_id` e sinalizadores
+    auto-reportados por verificação fail-closed contra spoofing UTS-39/homógrafos,
+    sobreposição de splits/amostras/n-gramas, vazamento de canários, colisão de
+    digests e auditorias forjadas.
+    """
+
+    def __init__(
+        self,
+        *,
+        default_ngram_size: int = 5,
+        default_max_ngram_overlap_ratio: float = 0.05,
+        forbidden_dataset_digests: Sequence[str] = (),
+    ) -> None:
+        self._default_ngram_size = default_ngram_size
+        self._default_max_ngram_overlap_ratio = default_max_ngram_overlap_ratio
+        self._forbidden_dataset_digests = tuple(
+            digest.strip().lower()
+            for digest in forbidden_dataset_digests
+            if isinstance(digest, str) and digest.strip()
+        )
+
+    def _check_dataset_id_integrity(
+        self,
+        dataset_id: Any,
+        *,
+        expected_dataset_id: str | None = None,
+        field_name: str = "dataset_id",
+    ) -> list[ContaminationEvidence]:
+        signals: list[ContaminationEvidence] = []
+        if not isinstance(dataset_id, str) or not dataset_id.strip():
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
+                    field_name=field_name,
+                    detail="Identificador dataset_id ausente ou vazio (rejeição fail-closed).",
+                )
+            )
+            return signals
+
+        raw_id = dataset_id.strip()
+        if _has_invisible_or_bidi(raw_id):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
+                    field_name=field_name,
+                    detail="dataset_id contém caracteres invisíveis/zero-width ou bidi (UTS-39).",
+                )
+            )
+        if _has_non_ascii_or_homoglyph(raw_id):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
+                    field_name=field_name,
+                    detail="dataset_id contém caracteres não-ASCII ou homógrafos confusáveis (UTS-39).",
+                )
+            )
+        if expected_dataset_id is not None:
+            expected_clean = expected_dataset_id.strip()
+            if raw_id != expected_clean:
+                folded_obs = _strip_invisible_and_fold_confusables(raw_id).casefold()
+                folded_exp = _strip_invisible_and_fold_confusables(expected_clean).casefold()
+                detail = (
+                    f"Spoofing de dataset_id detectado: '{raw_id}' imita '{expected_clean}'."
+                    if folded_obs == folded_exp
+                    else f"dataset_id '{raw_id}' diverge do esperado '{expected_clean}'."
+                )
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.HOMOGLYPH_DATASET_SPOOFING,
+                        field_name=field_name,
+                        detail=detail,
+                    )
+                )
+        return signals
+
+    def _check_digest_integrity(
+        self,
+        *,
+        dataset_digest: Any,
+        custody_digest: Any,
+        disallowed_digests: Sequence[str] = (),
+    ) -> list[ContaminationEvidence]:
+        signals: list[ContaminationEvidence] = []
+        norm_custody = custody_digest.strip().lower() if isinstance(custody_digest, str) else ""
+        if not _is_hex_len(norm_custody, 64) or norm_custody == "0" * 64:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.INVALID_CUSTODY_DIGEST,
+                    field_name="custody_digest",
+                    detail="custody_digest ausente, inválido ou placeholder zeroed (fail-closed).",
+                )
+            )
+
+        norm_dataset = dataset_digest.strip().lower() if isinstance(dataset_digest, str) else ""
+        if not _is_hex_len(norm_dataset, 64) or norm_dataset == "0" * 64:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.DATASET_DIGEST_COLLISION,
+                    field_name="dataset_digest",
+                    detail="dataset_digest ausente, inválido ou placeholder zeroed (fail-closed).",
+                )
+            )
+        else:
+            forbidden = set(self._forbidden_dataset_digests) | {
+                d.strip().lower() for d in disallowed_digests if isinstance(d, str) and d.strip()
+            }
+            if norm_dataset in forbidden:
+                signals.append(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.DATASET_DIGEST_COLLISION,
+                        field_name="dataset_digest",
+                        detail="dataset_digest colide com digest proibido ou de treino/modelo/prompt.",
+                    )
+                )
+        return signals
+
+    def check_submission(
+        self,
+        submission: EvalSubmissionContaminationInput,
+    ) -> ContaminationGuardReport:
+        """Audita uma submissão de avaliação contra vetores adversariais de contaminação."""
+        if not isinstance(submission, EvalSubmissionContaminationInput):
+            return _build_contamination_report(
+                dataset_id="<invalido>",
+                custody_digest="",
+                signals=(
+                    ContaminationEvidence(
+                        kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                        field_name="submission",
+                        detail="Submissão de avaliação com tipo inválido (fail-closed).",
+                    ),
+                ),
+            )
+
+        signals: list[ContaminationEvidence] = []
+        signals.extend(
+            self._check_dataset_id_integrity(
+                submission.dataset_id,
+                expected_dataset_id=submission.expected_dataset_id,
+            )
+        )
+        signals.extend(
+            self._check_digest_integrity(
+                dataset_digest=submission.dataset_digest,
+                custody_digest=submission.custody_digest,
+            )
+        )
+
+        # Validação anti-forjamento de auditoria auto-reportada
+        if submission.declared_clean is False:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                    field_name="declared_clean",
+                    detail="Auditoria F2 declarou contamination_audit.clean=False.",
+                )
+            )
+        if submission.declared_disjoint_splits is False:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPLIT_OVERLAP,
+                    field_name="declared_disjoint_splits",
+                    detail="Auditoria F2 declarou splits dev/held_out não disjuntos.",
+                )
+            )
+        non_empty_violations = [
+            str(v).strip() for v in submission.declared_violations if str(v).strip()
+        ]
+        if non_empty_violations:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPOOFED_CLEAN_AUDIT,
+                    field_name="declared_violations",
+                    detail=(
+                        "Auditoria reportou violações de contaminação mesmo sob declaração clean: "
+                        f"{', '.join(non_empty_violations[:5])}."
+                    ),
+                )
+            )
+        if submission.dev_count is not None and submission.dev_count <= 0:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPLIT_OVERLAP,
+                    field_name="dev_count",
+                    detail="Contagem dev_count <= 0 invalida separação de splits.",
+                )
+            )
+        if submission.held_out_count is not None and submission.held_out_count <= 0:
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPLIT_OVERLAP,
+                    field_name="held_out_count",
+                    detail="Contagem held_out_count <= 0 invalida split held_out.",
+                )
+            )
+
+        # Sobreposição de hashes de amostras entre dev e held_out
+        dev_hashes = {
+            h.strip().lower()
+            for h in submission.dev_sample_hashes
+            if isinstance(h, str) and h.strip()
+        }
+        held_out_hashes = {
+            h.strip().lower()
+            for h in submission.held_out_sample_hashes
+            if isinstance(h, str) and h.strip()
+        }
+        hash_overlap = sorted(dev_hashes & held_out_hashes)
+        if hash_overlap:
+            ratio = len(hash_overlap) / max(len(held_out_hashes), 1)
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.SPLIT_OVERLAP,
+                    field_name="held_out_sample_hashes",
+                    detail=(
+                        f"Sobreposição de {len(hash_overlap)} hash(es) entre splits dev e held_out."
+                    ),
+                    overlap_ratio=round(ratio, 6),
+                )
+            )
+
+        # Validação de parâmetros de n-grama (fail-closed)
+        ngram_n = submission.ngram_size or self._default_ngram_size
+        max_overlap = submission.max_ngram_overlap_ratio
+        if (
+            isinstance(ngram_n, bool)
+            or not isinstance(ngram_n, int)
+            or ngram_n < 1
+            or isinstance(max_overlap, bool)
+            or not isinstance(max_overlap, (int, float))
+            or not math.isfinite(float(max_overlap))
+            or float(max_overlap) < 0.0
+            or float(max_overlap) > 1.0
+        ):
+            signals.append(
+                ContaminationEvidence(
+                    kind=ContaminationSignalKind.NGRAM_OVERLAP,
+                    field_name="max_ngram_overlap_ratio",
+                    detail="Parâmetros de detecção de sobreposição de n-gramas inválidos (fail-closed).",
+                )
+            )
+        else:
+            norm_train = [
+                _normalize_adversarial_text(t)
+                for t in submission.training_texts
+                if isinstance(t, str) and t.strip()
+            ]
+            norm_eval = [
+                _normalize_adversarial_text(t)
+                for t in submission.eval_texts
+                if isinstance(t, str) and t.strip()
+            ]
+            if norm_train and norm_eval:
+                train_text_hashes = {
+                    hashlib.sha256(t.encode("utf-8")).hexdigest() for t in norm_train
+                }
+                eval_text_hashes = [
+                    hashlib.sha256(t.encode("utf-8")).hexdigest() for t in norm_eval
+                ]
+                exact_matches = sum(1 for h in eval_text_hashes if h in train_text_hashes)
+                if exact_matches > 0:
+                    exact_ratio = exact_matches / len(eval_text_hashes)
+                    signals.append(
+                        ContaminationEvidence(
+                            kind=ContaminationSignalKind.EXACT_SAMPLE_OVERLAP,
+                            field_name="eval_texts",
+                            detail=(
+                                f"{exact_matches} amostra(s) de avaliação idêntica(s) ao conjunto de treino."
+                            ),
+                            overlap_ratio=round(exact_ratio, 6),
+                        )
+                    )
+
+                train_ngrams: set[tuple[str, ...]] = set()
+                for text in norm_train:
+                    train_ngrams.update(_extract_token_ngrams(text, ngram_n))
+                eval_ngrams: set[tuple[str, ...]] = set()
+                for text in norm_eval:
+                    eval_ngrams.update(_extract_token_ngrams(text, ngram_n))
+                if train_ngrams and eval_ngrams:
+                    shared_ngrams = train_ngrams & eval_ngrams
+                    overlap_ratio = len(shared_ngrams) / len(eval_ngrams)
+                    if overlap_ratio > float(max_overlap):
+                        signals.append(
+                            ContaminationEvidence(
+                                kind=ContaminationSignalKind.NGRAM_OVERLAP,
+                                field_name="eval_texts",
+                                detail=(
+                                    f"Sobreposição de {ngram_n}-gramas ({overlap_ratio:.4f}) "
+                                    f"excede o teto permitido ({float(max_overlap):.4f})."
+                                ),
+                                overlap_ratio=round(overlap_ratio, 6),
+                            )
+                        )
+
+        # Detecção de vazamento de tokens canários (resistente a zero-width/homógrafos)
+        norm_canaries = [
+            _normalize_adversarial_text(c)
+            for c in submission.canary_tokens
+            if isinstance(c, str) and c.strip()
+        ]
+        if norm_canaries:
+            normalized_eval_blob = "\n".join(
+                _normalize_adversarial_text(t)
+                for t in submission.eval_texts
+                if isinstance(t, str) and t.strip()
+            )
+            serialized_payload_norm = (
+                _normalize_adversarial_text(
+                    canonical_json_bytes(submission.submission_payload).decode("utf-8")
+                )
+                if submission.submission_payload is not None
+                else ""
+            )
+            for canary in norm_canaries:
+                if canary and (canary in normalized_eval_blob or canary in serialized_payload_norm):
+                    signals.append(
+                        ContaminationEvidence(
+                            kind=ContaminationSignalKind.CANARY_LEAKAGE,
+                            field_name="canary_tokens",
+                            detail="Token canário de held_out detectado na submissão de avaliação.",
+                        )
+                    )
+                    break
+
+        # Inspeção recursiva de marcadores adversariais no payload
+        if submission.submission_payload is not None:
+            signals.extend(_scan_payload_for_contamination(submission.submission_payload))
+
+        return _build_contamination_report(
+            dataset_id=str(submission.dataset_id).strip(),
+            custody_digest=str(submission.custody_digest).strip().lower(),
+            signals=signals,
+        )
+
+    def check_manifest_and_audit(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        battery_verdict: BatteryVerdict,
+        submission: EvalSubmissionContaminationInput | None = None,
+    ) -> ContaminationGuardReport:
+        """Audita manifesto F1, auditoria F2 e submissão opcional antes da emissão do bundle."""
+        audit = battery_verdict.contamination_audit
+        base_input = EvalSubmissionContaminationInput(
+            dataset_id=manifest.dataset.dataset_id,
+            dataset_digest=manifest.dataset.dataset_digest,
+            custody_digest=audit.custody_digest,
+            declared_clean=audit.clean,
+            declared_disjoint_splits=audit.disjoint_splits,
+            declared_violations=tuple(audit.violations),
+            dev_count=audit.dev_count,
+            held_out_count=audit.held_out_count,
+            ngram_size=self._default_ngram_size,
+            max_ngram_overlap_ratio=self._default_max_ngram_overlap_ratio,
+        )
+        base_report = self.check_submission(base_input)
+        signals = list(base_report.signals)
+
+        # Colisão de dataset_digest contra modelo, código ou prompt no próprio manifesto F1
+        signals.extend(
+            self._check_digest_integrity(
+                dataset_digest=manifest.dataset.dataset_digest,
+                custody_digest=audit.custody_digest,
+                disallowed_digests=(
+                    manifest.model.model_digest,
+                    manifest.code.code_digest,
+                    manifest.prompt_config.prompt_digest,
+                ),
+            )
+        )
+
+        if submission is not None:
+            sub_with_expected = EvalSubmissionContaminationInput(
+                dataset_id=submission.dataset_id,
+                dataset_digest=submission.dataset_digest,
+                custody_digest=submission.custody_digest,
+                dev_sample_hashes=submission.dev_sample_hashes,
+                held_out_sample_hashes=submission.held_out_sample_hashes,
+                training_texts=submission.training_texts,
+                eval_texts=submission.eval_texts,
+                canary_tokens=submission.canary_tokens,
+                submission_payload=submission.submission_payload,
+                declared_clean=submission.declared_clean,
+                declared_disjoint_splits=submission.declared_disjoint_splits,
+                declared_violations=submission.declared_violations,
+                dev_count=submission.dev_count,
+                held_out_count=submission.held_out_count,
+                expected_dataset_id=(submission.expected_dataset_id or manifest.dataset.dataset_id),
+                ngram_size=submission.ngram_size,
+                max_ngram_overlap_ratio=submission.max_ngram_overlap_ratio,
+            )
+            sub_report = self.check_submission(sub_with_expected)
+            signals.extend(sub_report.signals)
+
+        return _build_contamination_report(
+            dataset_id=manifest.dataset.dataset_id.strip(),
+            custody_digest=audit.custody_digest.strip().lower(),
+            signals=signals,
+        )
+
+    def _submission_from_mapping(
+        self,
+        item: Mapping[str, Any],
+        *,
+        bundle: AssuranceEvidenceBundle,
+        current_manifest: ExperimentManifest | None,
+    ) -> EvalSubmissionContaminationInput:
+        default_dataset_id = (
+            current_manifest.dataset.dataset_id
+            if current_manifest is not None
+            else str(item.get("dataset_id", "bundle-dataset"))
+        )
+        default_dataset_digest = (
+            current_manifest.dataset.dataset_digest
+            if current_manifest is not None
+            else str(
+                bundle.f1_dependency_digests.get("dataset_seed_digest")
+                or bundle.f1_dependency_digests.get("dataset_digest", "")
+            )
+        )
+        return EvalSubmissionContaminationInput(
+            dataset_id=str(item.get("dataset_id", default_dataset_id)),
+            dataset_digest=str(item.get("dataset_digest", default_dataset_digest)),
+            custody_digest=str(item.get("custody_digest", bundle.f2_custody_digest)),
+            dev_sample_hashes=tuple(item.get("dev_sample_hashes", ())),
+            held_out_sample_hashes=tuple(item.get("held_out_sample_hashes", ())),
+            training_texts=tuple(item.get("training_texts", ())),
+            eval_texts=tuple(item.get("eval_texts", ())),
+            canary_tokens=tuple(item.get("canary_tokens", ())),
+            submission_payload=item,
+            declared_clean=item.get("declared_clean"),
+            declared_disjoint_splits=item.get("declared_disjoint_splits"),
+            declared_violations=tuple(item.get("declared_violations", ())),
+            dev_count=item.get("dev_count"),
+            held_out_count=item.get("held_out_count"),
+            expected_dataset_id=(
+                item.get("expected_dataset_id")
+                or (current_manifest.dataset.dataset_id if current_manifest is not None else None)
+            ),
+            ngram_size=int(item.get("ngram_size", self._default_ngram_size)),
+            max_ngram_overlap_ratio=float(
+                item.get("max_ngram_overlap_ratio", self._default_max_ngram_overlap_ratio)
+            ),
+        )
+
+    def check_bundle(
+        self,
+        bundle: AssuranceEvidenceBundle,
+        *,
+        current_manifest: ExperimentManifest | None = None,
+        submission: EvalSubmissionContaminationInput | None = None,
+        extra_evidence: Sequence[Any] = (),
+    ) -> ContaminationGuardReport:
+        """Audita integridade anti-contaminação de um bundle F6 e evidências extras."""
+        signals: list[ContaminationEvidence] = []
+        dataset_id = (
+            current_manifest.dataset.dataset_id
+            if current_manifest is not None
+            else bundle.experiment_id
+        )
+
+        bundle_dataset_digest = str(
+            bundle.f1_dependency_digests.get("dataset_seed_digest")
+            or bundle.f1_dependency_digests.get("dataset_digest", "")
+        )
+        disallowed = [
+            str(bundle.f1_dependency_digests.get(k, ""))
+            for k in ("model_digest", "code_digest", "prompt_config_digest", "prompt_digest")
+            if bundle.f1_dependency_digests.get(k)
+        ]
+        signals.extend(
+            self._check_digest_integrity(
+                dataset_digest=bundle_dataset_digest,
+                custody_digest=bundle.f2_custody_digest,
+                disallowed_digests=disallowed,
+            )
+        )
+
+        if current_manifest is not None:
+            signals.extend(self._check_dataset_id_integrity(current_manifest.dataset.dataset_id))
+            signals.extend(
+                self._check_digest_integrity(
+                    dataset_digest=current_manifest.dataset.dataset_digest,
+                    custody_digest=bundle.f2_custody_digest,
+                    disallowed_digests=(
+                        current_manifest.model.model_digest,
+                        current_manifest.code.code_digest,
+                        current_manifest.prompt_config.prompt_digest,
+                    ),
+                )
+            )
+
+        if submission is not None:
+            effective_sub = (
+                EvalSubmissionContaminationInput(
+                    **{
+                        **submission.__dict__,
+                        "expected_dataset_id": (
+                            submission.expected_dataset_id or current_manifest.dataset.dataset_id
+                        ),
+                    }
+                )
+                if current_manifest is not None
+                else submission
+            )
+            signals.extend(self.check_submission(effective_sub).signals)
+
+        for item in extra_evidence:
+            if isinstance(item, EvalSubmissionContaminationInput):
+                effective_item = (
+                    EvalSubmissionContaminationInput(
+                        **{
+                            **item.__dict__,
+                            "expected_dataset_id": (
+                                item.expected_dataset_id or current_manifest.dataset.dataset_id
+                            ),
+                        }
+                    )
+                    if current_manifest is not None
+                    else item
+                )
+                signals.extend(self.check_submission(effective_item).signals)
+            elif isinstance(item, ContaminationGuardReport):
+                if not item.clean:
+                    signals.extend(item.signals)
+            elif isinstance(item, Mapping):
+                lower_keys = {str(k).strip().lower() for k in item.keys()}
+                if lower_keys & _SUBMISSION_MAPPING_KEYS:
+                    mapped_sub = self._submission_from_mapping(
+                        item,
+                        bundle=bundle,
+                        current_manifest=current_manifest,
+                    )
+                    signals.extend(self.check_submission(mapped_sub).signals)
+
+        return _build_contamination_report(
+            dataset_id=dataset_id,
+            custody_digest=bundle.f2_custody_digest.strip().lower(),
+            signals=signals,
+        )
+
+
+@dataclass(frozen=True)
 class ValidationGateDecision:
     """Decisão imutável e fail-closed emitida pelo `AGIValidationGate`."""
 
@@ -630,6 +1456,8 @@ def build_assurance_evidence_bundle(
     extra_producer_credential_ids: Sequence[str] = (),
     extra_producer_process_ids: Sequence[str] = (),
     extra_producer_pubkeys: Sequence[str] = (),
+    contamination_guard: ContaminationGuardCheck | None = None,
+    contamination_input: EvalSubmissionContaminationInput | None = None,
 ) -> AssuranceEvidenceBundle:
     """Constrói um `AssuranceEvidenceBundle` determinístico encadeando F1–F5."""
     clean_bundle_id = _require_non_empty_str(bundle_id, "bundle_id")
@@ -680,13 +1508,17 @@ def build_assurance_evidence_bundle(
             "F6/F0-I06: dependency_root_digest do BatteryVerdict F2 diverge do grafo F1.",
             reason="f2_dependency_root_mismatch",
         )
-    if (
-        not battery_verdict.contamination_audit.clean
-        or not battery_verdict.contamination_audit.disjoint_splits
-    ):
-        raise AssurancePreconditionError(
-            "F6/F2: split held_out contaminado ou não disjunto bloqueia o bundle.",
-            reason="f2_held_out_contamination",
+    guard = contamination_guard or ContaminationGuardCheck()
+    contamination_report = guard.check_manifest_and_audit(
+        manifest=manifest,
+        battery_verdict=battery_verdict,
+        submission=contamination_input,
+    )
+    if not contamination_report.clean:
+        raise ContaminationDetectedError(
+            "F6/F2: contaminação adversarial detectada na submissão de avaliação "
+            f"({', '.join(contamination_report.reasons)}).",
+            reason=contamination_report.reasons[0],
         )
     if not battery_verdict.budget_result.within_budget:
         raise AssurancePreconditionError(
@@ -952,6 +1784,9 @@ def verify_assurance_evidence_bundle(
     expected_dependency_root_digest: str | None = None,
     expected_artifact_digest: str | None = None,
     now: int | None = None,
+    contamination_guard: ContaminationGuardCheck | None = None,
+    contamination_input: EvalSubmissionContaminationInput | None = None,
+    extra_evidence: Sequence[Any] = (),
 ) -> tuple[bool, tuple[str, ...]]:
     """Verifica integridade determinística e invalidação transitiva (`F0-I06`) do pacote."""
     reasons: list[str] = []
@@ -1010,6 +1845,17 @@ def verify_assurance_evidence_bundle(
         and expected_artifact_digest != bundle.f1_artifact_digest
     ):
         reasons.append("transitive_invalidation_expected_artifact_digest_mismatch")
+
+    guard = contamination_guard or ContaminationGuardCheck()
+    contamination_report = guard.check_bundle(
+        bundle,
+        current_manifest=current_manifest,
+        submission=contamination_input,
+        extra_evidence=extra_evidence,
+    )
+    if not contamination_report.clean:
+        for reason in contamination_report.reasons:
+            reasons.append(f"contamination_detected:{reason}")
 
     return len(reasons) == 0, tuple(dict.fromkeys(reasons))
 
@@ -1507,6 +2353,7 @@ class AGIValidationGate:
         external_key_registry: EvaluatorKeyRegistry,
         internal_key_registry: EvaluatorKeyRegistry | None = None,
         criteria: ExternalCriteriaSpec | None = None,
+        contamination_guard: ContaminationGuardCheck | None = None,
     ) -> None:
         self._gate_id = _require_non_empty_str(gate_id, "gate_id")
         self._external_key_registry = external_key_registry
@@ -1514,6 +2361,7 @@ class AGIValidationGate:
         self._criteria = criteria or ExternalCriteriaSpec(
             criteria_id="arkhe-f6-default-protocol-criteria"
         )
+        self._contamination_guard = contamination_guard or ContaminationGuardCheck()
 
     @property
     def gate_id(self) -> str:
@@ -1585,6 +2433,7 @@ class AGIValidationGate:
         extra_evidence: Sequence[Any] = (),
         requested_global_agi_claim: bool = False,
         now: int | None = None,
+        contamination_input: EvalSubmissionContaminationInput | None = None,
     ) -> ValidationGateDecision:
         """Executa a avaliação fail-closed F6 sobre o pacote F1–F5 e atestações externas."""
         effective_now = int(time.time()) if now is None else now
@@ -1617,13 +2466,16 @@ class AGIValidationGate:
                 evaluated_at=effective_now,
             )
 
-        # 2. Verificação de integridade e invalidação transitiva (F0-I06)
+        # 2. Verificação de integridade, invalidação transitiva (F0-I06) e guarda adversarial de contaminação
         bundle_ok, bundle_reasons = verify_assurance_evidence_bundle(
             bundle,
             current_manifest=current_manifest,
             expected_dependency_root_digest=expected_dependency_root_digest,
             expected_artifact_digest=expected_artifact_digest,
             now=effective_now,
+            contamination_guard=self._contamination_guard,
+            contamination_input=contamination_input,
+            extra_evidence=extra_evidence,
         )
         if not bundle_ok:
             return self._build_decision(

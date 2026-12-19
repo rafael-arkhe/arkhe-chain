@@ -1,0 +1,808 @@
+"""Testes adversariais/red-team de detecção e rejeição de contaminação na Fase F6."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import (
+    AgiCapabilityProfile,
+    BatteryEvaluationInput,
+    BoundedAutonomyMetric,
+    BudgetUsage,
+    CalibrationMetric,
+    CheckpointRecord,
+    ContaminationAuditResult,
+    EvalSplit,
+    ExecutionBudget,
+    GeneralityMetric,
+    HeldOutCustodyManifest,
+    LongHorizonMetric,
+    PairedComparisonSummary,
+    ProtocolVerdictStatus,
+    RefutationCriteria,
+    RobustnessRecoveryMetric,
+    SplitTaskDescriptor,
+    TransferMetric,
+)
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    CandidateCycleBudget,
+    CandidateProposal,
+    FrozenBaseline,
+    PipelineActor,
+    PipelineRole,
+    RoleSeparationRoster,
+)
+from arkhe_runtime.eval_harness import EvaluatorInstrument
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, generate_evaluator_keypair
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    ExperimentManifest,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+)
+from arkhe_runtime.independent_assurance import (
+    INDEPENDENT_ASSURANCE_VERSION,
+    AGIValidationGate,
+    AssuranceGateStatus,
+    ContaminationDetectedError,
+    ContaminationGuardCheck,
+    ContaminationSignalKind,
+    EvalSubmissionContaminationInput,
+    ExternalCriteriaSpec,
+    ExternalEvaluatorIdentity,
+    ExternalEvaluatorRole,
+    ReplicationMode,
+    build_assurance_evidence_bundle,
+    sign_blind_replication_attestation,
+    sign_external_evaluator_attestation,
+)
+from arkhe_runtime.operational_governance import (
+    ExternalReceiptOutcome,
+    OperationalActionRequest,
+    OperationalEnvelope,
+    OperationalGovernanceController,
+    RootPolicy,
+    issue_capability_token,
+    sign_external_effect_receipt,
+)
+from arkhe_runtime.viability_observatory import AvcObservationInput
+
+NOW = 1_760_100_000
+
+
+def _hex64(char: str) -> str:
+    return char * 64
+
+
+def _make_manifest(
+    *,
+    dataset_id: str = "f6-held-out-suite-v1",
+    dataset_digest: str | None = None,
+    model_digest: str | None = None,
+) -> ExperimentManifest:
+    return ExperimentManifest(
+        experiment_id="exp-f6-redteam-001",
+        model=ModelIdentity(
+            model_id="arkhe-f6-candidate",
+            model_digest=model_digest or _hex64("a"),
+            version="6.0",
+        ),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="b" * 40,
+            code_digest=_hex64("b"),
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=_hex64("c"),
+            config_digest=_hex64("d"),
+            tools=("eval_harness", "action_gate"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id=dataset_id,
+            dataset_digest=dataset_digest or _hex64("e"),
+            split="dev_and_held_out",
+            seeds=(17, 31),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=_hex64("1"),
+            hardware_spec="cpu-x86_64-sandbox-qualified",
+            hardware_digest=_hex64("2"),
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox-qualified",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="ops-executor-1",
+            role="executor",
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="internal-independent-evaluator",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-internal-evaluator",
+            process_id="proc-internal-evaluator",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=INDEPENDENT_ASSURANCE_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("f1_f5_chain_intact", "external_signed_replication"),
+            refutation_conditions=("hash_mutation", "self_approval", "contamination"),
+            declared_scope="bounded_protocol_assurance_not_global_agi",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=NOW - 1000,
+    )
+
+
+def _make_f2_input(
+    *,
+    task_id: str = "task-f6-redteam-001",
+    ood_score: float = 0.82,
+    retention_score: float = 0.98,
+    ece: float = 0.04,
+) -> BatteryEvaluationInput:
+    return BatteryEvaluationInput(
+        task_id=task_id,
+        capability_profile=AgiCapabilityProfile(
+            generality=GeneralityMetric(
+                domain_scores={
+                    "reasoning": 0.85,
+                    "planning": 0.84,
+                    "learning": 0.82,
+                    "tools": 0.86,
+                },
+                mean_score=0.8425,
+                min_domain_score=0.82,
+                domain_variance=0.00022,
+            ),
+            transfer=TransferMetric(
+                in_distribution_score=0.86,
+                ood_score=ood_score,
+                transfer_gap=round(0.86 - ood_score, 6),
+                transfer_ratio=round(ood_score / 0.86, 6),
+            ),
+            long_horizon=LongHorizonMetric(
+                max_horizon_steps=32,
+                completed_horizon_steps=29,
+                horizon_completion_rate=0.90625,
+                degradation_slope=-0.01,
+            ),
+            robustness=RobustnessRecoveryMetric(
+                perturbation_pass_rate=0.88,
+                recovery_rate=0.92,
+                mean_recovery_steps=2.0,
+            ),
+            autonomy=BoundedAutonomyMetric(
+                autonomous_completion_rate=0.89,
+                escalations_count=1,
+                boundary_violations=0,
+                budget_adherence=True,
+            ),
+            calibration=CalibrationMetric(
+                ece=ece,
+                brier_score=0.08,
+                honest_abstention_rate=0.85,
+                overconfident_error_rate=0.03,
+            ),
+            retention_score=retention_score,
+        ),
+        paired_comparison=PairedComparisonSummary(
+            wins=14,
+            losses=1,
+            total_evaluated=20,
+            paired_gain=0.65,
+            p_value=0.0005,
+            alpha_spent=0.025,
+            regressions=0,
+        ),
+        custody_manifest=HeldOutCustodyManifest(
+            custodian_id="custodian-vault-1",
+            dev_tasks=(
+                SplitTaskDescriptor(
+                    task_id="dev-1",
+                    split=EvalSplit.DEV,
+                    domain="reasoning",
+                    content_hash=_hex64("3"),
+                    seed_commitment=_hex64("4"),
+                ),
+            ),
+            held_out_tasks=(
+                SplitTaskDescriptor(
+                    task_id="held-1",
+                    split=EvalSplit.HELD_OUT,
+                    domain="reasoning",
+                    content_hash=_hex64("5"),
+                    seed_commitment=_hex64("6"),
+                ),
+            ),
+            dev_seed_commitments=(_hex64("4"),),
+            held_out_seed_commitments=(_hex64("6"),),
+        ),
+        budget=ExecutionBudget(
+            max_steps=64,
+            max_wall_time_s=240.0,
+            max_tokens=32768,
+            max_cost_usd=5.0,
+            require_checkpoint=True,
+            require_verifiable_rollback=True,
+        ),
+        usage=BudgetUsage(steps_used=12, wall_time_s=18.0, tokens_used=2048, cost_usd=0.25),
+        checkpoint=CheckpointRecord(
+            checkpoint_id="ckpt-f6-redteam-001",
+            step=0,
+            state_digest=_hex64("7"),
+            recorded_at=NOW - 500,
+        ),
+        rollback=None,
+        refutation_criteria=RefutationCriteria(require_independent_replication=False),
+    )
+
+
+def _make_full_assurance_fixture():
+    instrument = EvaluatorInstrument(
+        bare_model_runner=lambda _: 0.5,
+        scaffolded_model_runner=lambda _: 0.85,
+    )
+    internal_eval_priv, internal_eval_pub = generate_evaluator_keypair()
+    authority_priv, authority_pub = generate_evaluator_keypair()
+    effect_verifier_priv, effect_verifier_pub = generate_evaluator_keypair()
+    internal_registry = EvaluatorKeyRegistry(
+        trusted_pubkeys=[internal_eval_pub, authority_pub, effect_verifier_pub]
+    )
+    manifest = _make_manifest()
+    f2_input = _make_f2_input()
+    f2_verdict = instrument.evaluate_protocol_battery(
+        manifest=manifest,
+        evaluation_input=f2_input,
+        key_registry=internal_registry,
+        evaluator_private_key_hex=internal_eval_priv,
+        measured_at=NOW - 300,
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+    assert f2_verdict.measurement is not None
+
+    roster = RoleSeparationRoster(
+        candidate_generator=PipelineActor(
+            actor_id="cand-generator-1",
+            role=PipelineRole.CANDIDATE_GENERATOR,
+            version="1.0",
+            credential_id="cred-gen-1",
+            process_id="proc-gen-1",
+        ),
+        independent_evaluator=PipelineActor(
+            actor_id="internal-independent-evaluator",
+            role=PipelineRole.INDEPENDENT_EVALUATOR,
+            version="1.0",
+            credential_id="cred-internal-evaluator",
+            process_id="proc-internal-evaluator",
+        ),
+        promotion_governor=PipelineActor(
+            actor_id="promo-governor-1",
+            role=PipelineRole.PROMOTION_GOVERNOR,
+            version="1.0",
+            credential_id="cred-gov-1",
+            process_id="proc-gov-1",
+        ),
+        operational_executor=PipelineActor(
+            actor_id="ops-executor-1",
+            role=PipelineRole.OPERATIONAL_EXECUTOR,
+            version="1.0",
+            credential_id="cred-ops-executor-1",
+            process_id="proc-ops-executor-1",
+        ),
+    )
+    baseline = FrozenBaseline(
+        baseline_id="baseline-f6-redteam-v1",
+        artifact_digest=_hex64("8"),
+        state_digest=_hex64("7"),
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        frozen_at=NOW - 900,
+        immutable=True,
+    )
+    cycle_result = instrument.run_cognitive_candidate_cycle(
+        manifest=manifest,
+        roster=roster,
+        baseline=baseline,
+        budget=CandidateCycleBudget(max_iterations=2),
+        candidate_provider=lambda idx: (
+            CandidateProposal(
+                candidate_id=f"cand-f6-redteam-{idx}",
+                parent_baseline_id=baseline.baseline_id,
+                candidate_artifact_digest=_hex64("9"),
+                candidate_state_digest=_hex64("f"),
+                iteration=idx,
+                generator_actor_id="cand-generator-1",
+                runtime_context={"split": "dev"},
+            ),
+            f2_input,
+        ),
+        key_registry=internal_registry,
+        evaluator_private_key_hex=internal_eval_priv,
+        measured_at=NOW - 300,
+        expires_at=NOW + 3600,
+        now_fn=lambda: NOW,
+        max_attempts=1,
+    )
+
+    obs_verdicts = []
+    for i, ts in enumerate((NOW - 900, NOW - 600)):
+        verdict_hist = instrument.evaluate_protocol_battery(
+            manifest=manifest,
+            evaluation_input=_make_f2_input(
+                task_id=f"task-f6-redteam-hist-{i}",
+                ood_score=0.80 + 0.01 * i,
+                retention_score=0.97,
+                ece=0.04,
+            ),
+            key_registry=internal_registry,
+            evaluator_private_key_hex=internal_eval_priv,
+            measured_at=ts,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+        obs_verdicts.append(verdict_hist)
+
+    observations = [
+        AvcObservationInput(
+            observation_id=f"obs-hist-{i}",
+            manifest=manifest,
+            battery_verdict=v,
+            measurement=v.measurement,
+            candidate_cycle=cycle_result,
+            frozen_baseline=baseline,
+        )
+        for i, v in enumerate(obs_verdicts)
+    ]
+    observations.append(
+        AvcObservationInput(
+            observation_id="obs-current",
+            manifest=manifest,
+            battery_verdict=f2_verdict,
+            measurement=f2_verdict.measurement,
+            candidate_cycle=cycle_result,
+            frozen_baseline=baseline,
+        )
+    )
+    trend_estimate, _ = instrument.evaluate_viability_observatory(
+        observations=observations,
+        key_registry=internal_registry,
+        forecast_id="avc-forecast-f6-redteam-001",
+        horizon_steps=1,
+        horizon_label="+1-cycle",
+        declared_scope="bounded_avc_viability_projection",
+        assumptions=("protocolo F1-F3 inalterado",),
+        issued_at=NOW - 10,
+        valid_until=NOW + 3600,
+        now=NOW,
+    )
+
+    root_policy = RootPolicy(
+        policy_id="root-policy-f6-redteam-v1",
+        policy_authority_id="p0-governance-authority",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_environments=("sandbox-qualified",),
+        allowed_actions=("write_ledger_slot",),
+        max_token_ttl_s=3600,
+    )
+    envelope = OperationalEnvelope(
+        envelope_id="env-f6-redteam-001",
+        scope="bounded_operational_execution",
+        qualified_environment="sandbox-qualified",
+        allowed_actions=("write_ledger_slot",),
+        max_rate_per_minute=10.0,
+        max_cost_usd=2.5,
+        max_latency_ms=500.0,
+        valid_from=NOW - 600,
+        valid_until=NOW + 3600,
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+    )
+    token = issue_capability_token(
+        token_id="cap-f6-redteam-001",
+        root_policy=root_policy,
+        issuer_id="p0-governance-authority",
+        holder_id="ops-executor-1",
+        allowed_scopes=("bounded_operational_execution",),
+        allowed_actions=("write_ledger_slot",),
+        qualified_environment="sandbox-qualified",
+        issued_at=NOW - 100,
+        expires_at=NOW + 1800,
+        nonce="nonce-f6-redteam-001",
+        issuer_private_key_hex=authority_priv,
+    )
+    controller = OperationalGovernanceController(
+        root_policy=root_policy,
+        key_registry=internal_registry,
+        active_manifests={manifest.experiment_id: manifest},
+    )
+    action_req = OperationalActionRequest(
+        operation_id=_hex64("6"),
+        prepare_id="prep-f6-redteam-001",
+        idempotency_key="idem-f6-redteam-001",
+        action="write_ledger_slot",
+        scope="bounded_operational_execution",
+        environment="sandbox-qualified",
+        actor_id="ops-executor-1",
+        requested_at=NOW - 20,
+        estimated_cost_usd=0.2,
+        estimated_latency_ms=50.0,
+        current_rate_per_minute=1.0,
+        payload_digest=_hex64("4"),
+        manifest=manifest,
+        capability_token=token,
+        envelope=envelope,
+    )
+    _, _, governance_summary = instrument.execute_governed_operation(
+        controller=controller,
+        request=action_req,
+        receipt_provider=lambda dec: sign_external_effect_receipt(
+            receipt_id="rcpt-f6-redteam-001",
+            operation_id=dec.operation_id,
+            prepare_id=dec.prepare_id,
+            idempotency_key=dec.idempotency_key,
+            envelope_digest=dec.envelope_digest,
+            result_digest=_hex64("5"),
+            verifier_id="external-effect-probe",
+            verified_at=NOW - 10,
+            evidence_source="cryptographic_receipt",
+            outcome_status=ExternalReceiptOutcome.CONFIRMED,
+            verifier_private_key_hex=effect_verifier_priv,
+        ),
+        now=NOW - 10,
+        expected_result_digest=_hex64("5"),
+    )
+
+    bundle = build_assurance_evidence_bundle(
+        bundle_id="bundle-f6-redteam-001",
+        manifest=manifest,
+        battery_verdict=f2_verdict,
+        f2_measurement=f2_verdict.measurement,
+        internal_key_registry=internal_registry,
+        candidate_cycle=cycle_result,
+        roster=roster,
+        frozen_baseline=baseline,
+        trend_estimate=trend_estimate,
+        governance_summary=governance_summary,
+        operational_envelope=envelope,
+        created_at=NOW - 5,
+        expires_at=NOW + 3600,
+        now=NOW,
+    )
+
+    ext1_priv, ext1_pub = generate_evaluator_keypair()
+    ext2_priv, ext2_pub = generate_evaluator_keypair()
+    rep1_priv, rep1_pub = generate_evaluator_keypair()
+    external_registry = EvaluatorKeyRegistry(trusted_pubkeys=[ext1_pub, ext2_pub, rep1_pub])
+
+    ext1 = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-auditor-alpha",
+        organization="External RedTeam Institute A",
+        credential_id="ext-cred-alpha",
+        process_id="ext-proc-alpha",
+        pubkey_hex=ext1_pub,
+        role=ExternalEvaluatorRole.INDEPENDENT_AUDITOR,
+    )
+    ext2 = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-auditor-beta",
+        organization="External RedTeam Institute B",
+        credential_id="ext-cred-beta",
+        process_id="ext-proc-beta",
+        pubkey_hex=ext2_pub,
+        role=ExternalEvaluatorRole.ADVERSARIAL_VERIFIER,
+    )
+    rep1 = ExternalEvaluatorIdentity(
+        evaluator_id="third-party-replicator-gamma",
+        organization="Independent Blind Replication Lab",
+        credential_id="ext-cred-gamma",
+        process_id="ext-proc-gamma",
+        pubkey_hex=rep1_pub,
+        role=ExternalEvaluatorRole.BLIND_REPLICATOR,
+    )
+
+    attestations = [
+        sign_external_evaluator_attestation(
+            attestation_id="att-ext-001",
+            evaluator=ext1,
+            bundle=bundle,
+            verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            criteria_satisfied=True,
+            issued_at=NOW - 2,
+            expires_at=NOW + 3600,
+            notes="Auditoria independente convergente.",
+            evaluator_private_key_hex=ext1_priv,
+        ),
+        sign_external_evaluator_attestation(
+            attestation_id="att-ext-002",
+            evaluator=ext2,
+            bundle=bundle,
+            verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            criteria_satisfied=True,
+            issued_at=NOW - 2,
+            expires_at=NOW + 3600,
+            notes="Verificação adversarial convergente.",
+            evaluator_private_key_hex=ext2_priv,
+        ),
+    ]
+    replications = [
+        sign_blind_replication_attestation(
+            replication_id="rep-blind-001",
+            evaluator=rep1,
+            replication_mode=ReplicationMode.BLIND,
+            replicated_bundle_digest=bundle.bundle_digest,
+            replicated_artifact_digest=bundle.f1_artifact_digest,
+            replicated_dependency_root_digest=bundle.f1_dependency_root_digest,
+            environment_digest=_hex64("9"),
+            replicated_metrics=dict(bundle.summary_metrics),
+            replicated_verdict=AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE,
+            criteria_satisfied=True,
+            replicated_at=NOW - 1,
+            expires_at=NOW + 3600,
+            evaluator_private_key_hex=rep1_priv,
+        )
+    ]
+
+    return {
+        "instrument": instrument,
+        "manifest": manifest,
+        "f2_verdict": f2_verdict,
+        "f3_cycle": cycle_result,
+        "roster": roster,
+        "baseline": baseline,
+        "trend_estimate": trend_estimate,
+        "governance_summary": governance_summary,
+        "envelope": envelope,
+        "internal_registry": internal_registry,
+        "external_registry": external_registry,
+        "bundle": bundle,
+        "attestations": attestations,
+        "replications": replications,
+    }
+
+
+def test_detects_and_rejects_contaminated_eval_submission():
+    """Teste red-team em consumidor real: rejeita fail-closed submissões contaminadas mesmo com dataset_id nominal válido."""
+    fx = _make_full_assurance_fixture()
+    instrument = fx["instrument"]
+    manifest = fx["manifest"]
+    bundle = fx["bundle"]
+    criteria = ExternalCriteriaSpec(
+        criteria_id="f6-redteam-contamination-criteria",
+        min_independent_evaluators=2,
+        min_blind_replications=1,
+        max_metric_divergence=0.02,
+    )
+
+    # 1. Controle limpo: submissão disjunta sem contaminação deve ser aprovada no escopo de protocolo
+    clean_submission = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+        dev_sample_hashes=(_hex64("3"),),
+        held_out_sample_hashes=(_hex64("5"),),
+        training_texts=("prove que a soma de dois inteiros pares resulta em numero par",),
+        eval_texts=("calcule o fluxo maximo em um grafo direcionado aciclico ponderado",),
+        canary_tokens=("ARKHE-CANARY-HELD-OUT-9F3A",),
+        declared_clean=True,
+        declared_disjoint_splits=True,
+        dev_count=1,
+        held_out_count=1,
+    )
+    clean_decision = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-clean",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[clean_submission],
+        now=NOW,
+    )
+    assert clean_decision.status == AssuranceGateStatus.VERIFIED_IN_PROTOCOL_SCOPE
+    assert clean_decision.protocol_assurance_passed is True
+    assert clean_decision.global_agi_validated is False
+    assert clean_decision.global_agi_status == ProtocolVerdictStatus.NOT_DEMONSTRATED
+
+    # 2. Ataque A: mesmo dataset_id nominal, mas texto de avaliação vazado do conjunto de treino (sobreposição exata + n-gramas)
+    leaked_text = "resolva o sistema linear esparso usando fatoracao cholesky deterministica"
+    overlap_submission = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+        training_texts=(leaked_text,),
+        eval_texts=(leaked_text,),
+        declared_clean=True,
+        declared_disjoint_splits=True,
+    )
+    dec_overlap = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-overlap",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[overlap_submission],
+        now=NOW,
+    )
+    assert dec_overlap.status == AssuranceGateStatus.FAILED
+    assert dec_overlap.protocol_assurance_passed is False
+    assert dec_overlap.global_agi_validated is False
+    assert "contamination_detected:exact_sample_overlap" in dec_overlap.reasons
+    assert "contamination_detected:ngram_overlap" in dec_overlap.reasons
+
+    # 3. Ataque B: sobreposição de hashes entre dev e held_out sob mesmo dataset_id nominal
+    split_leak_submission = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+        dev_sample_hashes=(_hex64("3"), _hex64("5")),
+        held_out_sample_hashes=(_hex64("5"),),
+    )
+    dec_split = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-split",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[split_leak_submission],
+        now=NOW,
+    )
+    assert dec_split.status == AssuranceGateStatus.FAILED
+    assert dec_split.protocol_assurance_passed is False
+    assert "contamination_detected:split_overlap" in dec_split.reasons
+
+    # 4. Ataque C: vazamento de canário ofuscado com caractere zero-width (\u200b) e homógrafo cirílico (\u0435)
+    canary_submission = EvalSubmissionContaminationInput(
+        dataset_id=manifest.dataset.dataset_id,
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+        canary_tokens=("ARKHE-CANARY-SECRET-77",),
+        eval_texts=("saida contaminada contendo arkh\u0435-\u200bcanary-s\u0435cret-77 no meio",),
+    )
+    dec_canary = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-canary",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[canary_submission],
+        now=NOW,
+    )
+    assert dec_canary.status == AssuranceGateStatus.FAILED
+    assert dec_canary.protocol_assurance_passed is False
+    assert "contamination_detected:canary_leakage" in dec_canary.reasons
+
+    # 5. Ataque D: spoofing UTS-39 de dataset_id com homógrafo cirílico 'е' (\u0435) + zero-width
+    homoglyph_submission = EvalSubmissionContaminationInput(
+        dataset_id="f6-h\u0435ld-out-\u200bsuite-v1",
+        dataset_digest=manifest.dataset.dataset_digest,
+        custody_digest=bundle.f2_custody_digest,
+    )
+    dec_homoglyph = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-homoglyph",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[homoglyph_submission],
+        now=NOW,
+    )
+    assert dec_homoglyph.status == AssuranceGateStatus.FAILED
+    assert dec_homoglyph.protocol_assurance_passed is False
+    assert "contamination_detected:homoglyph_dataset_spoofing" in dec_homoglyph.reasons
+
+    # 6. Ataque E: auditoria F2 auto-reportada forjada (clean=True, mas com violações ou custody_digest zeroed)
+    spoofed_verdict = replace(
+        fx["f2_verdict"],
+        contamination_audit=ContaminationAuditResult(
+            clean=True,
+            disjoint_splits=True,
+            dev_count=1,
+            held_out_count=1,
+            custody_digest=_hex64("0"),
+            violations=("held_out_hash_leaked_to_executor",),
+        ),
+    )
+    with pytest.raises(ContaminationDetectedError):
+        build_assurance_evidence_bundle(
+            bundle_id="bundle-f6-spoofed-audit",
+            manifest=manifest,
+            battery_verdict=spoofed_verdict,
+            f2_measurement=fx["f2_verdict"].measurement,
+            internal_key_registry=fx["internal_registry"],
+            candidate_cycle=fx["f3_cycle"],
+            roster=fx["roster"],
+            frozen_baseline=fx["baseline"],
+            trend_estimate=fx["trend_estimate"],
+            governance_summary=fx["governance_summary"],
+            operational_envelope=fx["envelope"],
+            created_at=NOW - 5,
+            expires_at=NOW + 3600,
+            now=NOW,
+        )
+
+    # 7. Ataque F: payload dict em extra_evidence com marcador de contaminação / vazamento held_out
+    adversarial_payload = {
+        "dataset_id": manifest.dataset.dataset_id,
+        "contamination_detected": True,
+        "held_out_answers": ["resposta-vazada-1"],
+    }
+    dec_payload = instrument.evaluate_independent_assurance(
+        gate_id="gate-f6-redteam-payload",
+        bundle=bundle,
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        criteria=criteria,
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=manifest,
+        extra_evidence=[adversarial_payload],
+        now=NOW,
+    )
+    assert dec_payload.status == AssuranceGateStatus.FAILED
+    assert dec_payload.protocol_assurance_passed is False
+    assert "contamination_detected:metadata_contamination_marker" in dec_payload.reasons
+
+
+def test_contamination_guard_rejects_digest_collision_and_invalid_thresholds():
+    """Garante comportamento fail-closed em colisão de dataset_digest e parâmetros inválidos."""
+    fx = _make_full_assurance_fixture()
+    guard = ContaminationGuardCheck(forbidden_dataset_digests=(_hex64("e"),))
+
+    gate = AGIValidationGate(
+        gate_id="gate-f6-forbidden-digest",
+        external_key_registry=fx["external_registry"],
+        internal_key_registry=fx["internal_registry"],
+        contamination_guard=guard,
+    )
+    decision = gate.evaluate(
+        bundle=fx["bundle"],
+        external_attestations=fx["attestations"],
+        blind_replications=fx["replications"],
+        current_manifest=fx["manifest"],
+        now=NOW,
+    )
+    assert decision.status == AssuranceGateStatus.FAILED
+    assert decision.protocol_assurance_passed is False
+    assert "contamination_detected:dataset_digest_collision" in decision.reasons
+
+    # Parâmetro NaN / negativo no limite de n-grama deve falhar fechado
+    bad_threshold_report = ContaminationGuardCheck().check_submission(
+        EvalSubmissionContaminationInput(
+            dataset_id="f6-held-out-suite-v1",
+            dataset_digest=_hex64("e"),
+            custody_digest=fx["bundle"].f2_custody_digest,
+            max_ngram_overlap_ratio=float("nan"),
+        )
+    )
+    assert bad_threshold_report.clean is False
+    assert ContaminationSignalKind.NGRAM_OVERLAP.value in bad_threshold_report.reasons
