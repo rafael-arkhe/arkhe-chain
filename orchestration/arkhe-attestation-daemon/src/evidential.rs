@@ -18,6 +18,7 @@ use arkhe_core::{
     Digest32,
 };
 use arkhe_mmr::Mmr;
+pub use arkhe_wormgraph::akg_mmr::WorkloadIdentity;
 use arkhe_wormgraph::WormGraph;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
@@ -102,6 +103,10 @@ pub enum EvidentialError {
     InvalidKeyMaterial(String),
     #[error("FAIL_CLOSED: erro de transporte IPC evidencial: {0}")]
     Ipc(String),
+    #[error("FAIL_CLOSED: identidade de workload inválida no pedido/recibo evidencial: {0}")]
+    InvalidWorkloadIdentity(String),
+    #[error("FAIL_CLOSED: identidade de workload divergente no recibo evidencial")]
+    WorkloadIdentityMismatch,
 }
 
 /// Sincroniza o descritor do diretório pai (`fsync`) para garantir durabilidade de arquivos
@@ -332,6 +337,7 @@ impl AnchorPersistence for FileAnchorStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedEvidentialReceipt {
     pub record_hash: Digest32,
+    pub workload_id: WorkloadIdentity,
     pub mmr_root: Digest32,
     pub mmr_len: usize,
     pub leaf_index: usize,
@@ -396,12 +402,17 @@ impl SignedEvidentialReceipt {
 
 /// Comandos NDJSON aceitos no Unix domain socket evidencial dedicado (`0o600`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EvidentialIpcCommand {
     Health,
     GetPublicKey,
-    Append { envelope: EvidenceEnvelope },
-    Get { record_hash: Digest32 },
+    Append {
+        envelope: EvidenceEnvelope,
+        workload_id: WorkloadIdentity,
+    },
+    Get {
+        record_hash: Digest32,
+    },
 }
 
 /// Resposta NDJSON estruturada da superfície IPC evidencial.
@@ -651,6 +662,7 @@ impl EvidentialService {
     pub async fn append(
         &self,
         envelope: EvidenceEnvelope,
+        workload_id: WorkloadIdentity,
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
         let _write_guard = self.write_lock.lock().await;
 
@@ -670,7 +682,7 @@ impl EvidentialService {
             }
             let (mmr_root, leaf_index, anchor_ref) = self.load_persisted_meta(id)?;
             let mmr_len = self.graph.mmr_len().await;
-            return self.sign_receipt(id, mmr_root, mmr_len, leaf_index, anchor_ref);
+            return self.sign_receipt(id, workload_id, mmr_root, mmr_len, leaf_index, anchor_ref);
         }
 
         // Calcula a próxima raiz MMR determinística antes de abrir a transação WAL.
@@ -747,6 +759,7 @@ impl EvidentialService {
 
         self.sign_receipt(
             id,
+            workload_id,
             committed_root,
             next_mmr_len,
             next_leaf_index,
@@ -840,6 +853,7 @@ impl EvidentialService {
     fn sign_receipt(
         &self,
         record_hash: Digest32,
+        workload_id: WorkloadIdentity,
         mmr_root: Digest32,
         mmr_len: usize,
         leaf_index: usize,
@@ -847,6 +861,7 @@ impl EvidentialService {
     ) -> Result<SignedEvidentialReceipt, EvidentialError> {
         let mut receipt = SignedEvidentialReceipt {
             record_hash,
+            workload_id,
             mmr_root,
             mmr_len,
             leaf_index,
@@ -1100,7 +1115,10 @@ async fn handle_evidential_connection(
                     error: None,
                 }
             }
-            Ok(EvidentialIpcCommand::Append { envelope }) => match service.append(envelope).await {
+            Ok(EvidentialIpcCommand::Append {
+                envelope,
+                workload_id,
+            }) => match service.append(envelope, workload_id).await {
                 Ok(receipt) => EvidentialIpcResponse {
                     ok: true,
                     mldsa65_public_key_hex: Some(receipt.public_key_hex.clone()),

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_evidential_ipc_command_pinned, EvidentialError, EvidentialIpcCommand,
-    EvidentialSigningKey, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
+    EvidentialSigningKey, WorkloadIdentity, EVIDENTIAL_MLDSA65_PK_LEN, EVIDENTIAL_MLDSA65_SIG_LEN,
 };
 use arkhe_core::Digest32;
 use arkhe_wormgraph::WormGraph;
@@ -91,6 +91,13 @@ fn current_uid(dir: &Path) -> u32 {
 
 fn current_pid() -> i32 {
     i32::try_from(std::process::id()).expect("pid cabe em i32")
+}
+
+fn sample_workload_id(tag: &[u8]) -> WorkloadIdentity {
+    WorkloadIdentity::new(
+        Digest32::blake3(b"EV:WORKLOAD", tag),
+        "7402f315e0000000000000000000000000000000",
+    )
 }
 
 async fn wait_for_socket(socket: &Path) {
@@ -277,6 +284,7 @@ async fn pinned_mldsa65_key_enforcement_and_tamper_rejection_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env1.clone(),
+            workload_id: sample_workload_id(b"pqc-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -303,7 +311,10 @@ async fn pinned_mldsa65_key_enforcement_and_tamper_rejection_out_of_process() {
     );
     let wrong_pin_err = send_evidential_ipc_command_pinned(
         &ev_sock,
-        &EvidentialIpcCommand::Append { envelope: env2 },
+        &EvidentialIpcCommand::Append {
+            envelope: env2,
+            workload_id: sample_workload_id(b"pqc-2"),
+        },
         &[wrong_key.public_key_bytes()],
     )
     .await
@@ -393,6 +404,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: rolled_back_env.clone(),
+            workload_id: sample_workload_id(b"rollback-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -464,6 +476,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: rolled_back_env.clone(),
+            workload_id: sample_workload_id(b"rollback-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -484,6 +497,7 @@ async fn anchor_before_wal_rollback_and_restart_durability_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: child_env.clone(),
+            workload_id: sample_workload_id(b"child-2"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -575,6 +589,7 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env1.clone(),
+            workload_id: sample_workload_id(b"reconcile-1"),
         },
         std::slice::from_ref(&pinned_pk),
     )
@@ -639,6 +654,7 @@ async fn reconciles_orphaned_anchor_on_restart_out_of_process() {
         &ev_sock,
         &EvidentialIpcCommand::Append {
             envelope: env2.clone(),
+            workload_id: sample_workload_id(b"reconcile-2"),
         },
         std::slice::from_ref(&pinned_pk),
     )
