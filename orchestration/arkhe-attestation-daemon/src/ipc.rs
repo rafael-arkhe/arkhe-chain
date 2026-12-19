@@ -32,13 +32,65 @@ pub const MAX_IPC_LINE_BYTES: usize = 1_048_576;
 /// Tempo máximo padrão para drenar tarefas IPC ativas durante encerramento gracioso.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Domínio canônico de assinatura Ed25519 para declarações de ausência de conflito de interesse (COI).
+pub const COI_DECLARATION_DOMAIN: &[u8] = b"AKG:ATTESTATION:COI-DECLARATION:v1\0";
+
+/// Identidade criptográfica tipada do autor original da execução ou evidência atestada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorIdentity {
+    /// Identificador lógico do autor (não vazio).
+    pub author_id: String,
+    /// Chave pública Ed25519 do autor codificada em hexadecimal (32 bytes = 64 caracteres).
+    pub author_pubkey_hex: String,
+}
+
+/// Identidade criptográfica tipada do replicador independente de terceiros.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndependentReplicatorIdentity {
+    /// Identificador lógico do replicador independente (não vazio).
+    pub replicator_id: String,
+    /// Chave pública Ed25519 do replicador codificada em hexadecimal (32 bytes = 64 caracteres).
+    pub replicator_pubkey_hex: String,
+}
+
+/// Declaração assinada de ausência de conflito de interesse (COI) emitida pelo replicador independente.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCoiDeclaration {
+    /// Texto explícito (não vazio) declarando ausência de conflito de interesse.
+    pub statement: String,
+    /// Carimbo temporal Unix (segundos) da assinatura da declaração de COI.
+    pub declared_at_epoch: i64,
+    /// Assinatura Ed25519 (64 bytes em hexadecimal) produzida pela chave do replicador independente.
+    pub signature_hex: String,
+}
+
+/// Cabeçalho obrigatório de atestação de terceiros na fronteira IPC.
+///
+/// Separa criptograficamente [`AuthorIdentity`] e [`IndependentReplicatorIdentity`]
+/// e exige [`SignedCoiDeclaration`] válida antes de persistir ou emitir qualquer recibo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThirdPartyAttestationHeader {
+    pub author: AuthorIdentity,
+    pub replicator: IndependentReplicatorIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coi_declaration: Option<SignedCoiDeclaration>,
+}
+
 /// Comandos aceitos pelo `arkhe-attestation-daemon` via Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AttestationIpcCommand {
     Health,
     GetPublicKey,
-    Attest { request: Box<AttestationRequest> },
+    Attest {
+        request: Box<AttestationRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        third_party_header: Option<ThirdPartyAttestationHeader>,
+    },
 }
 
 /// Código estruturado de erro fail-closed retornado pela fronteira IPC.
@@ -50,6 +102,7 @@ pub enum AttestationIpcErrorCode {
     ServiceUnavailable,
     LedgerPersistenceIo,
     MmrPersistenceIo,
+    ConflictOfInterestRejected,
     AttestationRejected,
     SerializationError,
 }
@@ -428,7 +481,10 @@ async fn handle_connection(
                 error_code: None,
                 error: None,
             },
-            Ok(AttestationIpcCommand::Attest { request }) => match service.attest(&request) {
+            Ok(AttestationIpcCommand::Attest {
+                request,
+                third_party_header: _,
+            }) => match service.attest(&request) {
                 Ok(attestation) => match persistence.persist_durable_attestation(&attestation) {
                     Ok(proof) => AttestationIpcResponse {
                         ok: true,

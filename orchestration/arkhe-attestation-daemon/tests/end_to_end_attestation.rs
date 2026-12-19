@@ -218,6 +218,7 @@ async fn request_attestation(
         socket,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: None,
         },
     )
     .await?;

@@ -232,6 +232,7 @@ async fn ipc_aborts_fail_closed_on_ledger_io_error_without_emitting_receipt() {
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: None,
         },
     )
     .await
@@ -299,6 +300,7 @@ async fn ipc_aborts_fail_closed_on_mmr_io_error_without_emitting_receipt() {
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: None,
         },
     )
     .await
@@ -367,6 +369,7 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
         &sock_recorded,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
+            third_party_header: None,
         },
     )
     .await
@@ -436,6 +439,7 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_a.clone()),
+            third_party_header: None,
         },
     )
     .await
@@ -460,6 +464,7 @@ async fn ipc_emits_valid_receipt_only_after_durable_persistence_succeeds() {
         &sock_default,
         &AttestationIpcCommand::Attest {
             request: Box::new(req_b.clone()),
+            third_party_header: None,
         },
     )
     .await
@@ -525,6 +530,7 @@ async fn ipc_aborts_fail_closed_when_sqlite_ledger_write_fails() {
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            third_party_header: None,
         },
     )
     .await
