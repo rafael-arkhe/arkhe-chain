@@ -1446,29 +1446,6 @@ impl ArkheRuntimeClient {
         parse_json_response(resp).await
     }
 
-    /// Consulta o snapshot observacional ACAL corrente via `GET /v1/acal/snapshot`.
-    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        self.get_acal_snapshot_for_actor(&self.default_actor).await
-    }
-
-    /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
-    pub async fn get_acal_snapshot_for_actor(
-        &self,
-        actor: &str,
-    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        let url = format!("{}/v1/acal/snapshot", self.base_url);
-        let resp = self
-            .apply_auth(self.http.get(&url), actor)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp).await
-    }
-
     /// Consulta um `EvidenceEnvelope` persistido no `PgWormGraph` via `GET /v1/evidence/{digest}`.
     pub async fn get_evidence(
         &self,
@@ -2240,7 +2217,24 @@ mod tests {
             "step_index": 7,
             "previous_focus": "aa".repeat(32),
             "monitored_evaluations": 7,
-            "last_report": { "verdict": "degraded" },
+            "last_report": {
+                "provenance": { "provenance": "in_memory_simulation" },
+                "tau_status": "DERIVADO",
+                "modeling_scope": "ProcessDynamics",
+                "broadcast_attended": true,
+                "effective_noise": 0.125,
+                "calibrated_confidence_bps": 7500,
+                "exceeds_noise_threshold": false,
+                "actual_focus_share_bps": 8000,
+                "reported_focus_share_bps": 8000,
+                "reported_competition_bps": 2000,
+                "reported_transition": "Maintain",
+                "process_confidence_bps": 7500,
+                "schema_active": true,
+                "process_model_active": true,
+                "focus_dwell_steps": 2,
+                "focus_transitions_tracked": 1
+            },
             "last_derived_noise_level": 0.125,
             "last_tau_label": "DERIVADO",
             "schema_active": true,
@@ -2319,7 +2313,10 @@ mod tests {
         assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
-        assert_eq!(fetched, simple_snap);
+        assert_eq!(fetched.resolved_tau_label(), Some("DERIVADO"));
+        assert!(fetched.is_degraded());
+        assert_eq!(fetched.degraded_modules(), vec!["metacognition"]);
+        assert_eq!(AcalSnapshot::from(&fetched), simple_snap);
 
         server.abort();
     }
