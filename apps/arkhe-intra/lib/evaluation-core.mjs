@@ -2,7 +2,38 @@
 import { createHash, createHmac } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
 export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
+export const agiEvalProtocolVersion = 'arkhe.f2.agi-eval-protocol.v1';
 export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const EVAL_SPLITS = Object.freeze({
+  DEV: 'dev',
+  HELD_OUT: 'held_out',
+});
+export const PROTOCOL_VERDICTS = Object.freeze({
+  PASSED: 'PASSED',
+  FAILED: 'FAILED',
+  INCONCLUSIVE: 'INCONCLUSIVE',
+  NOT_DEMONSTRATED: 'NOT_DEMONSTRATED',
+  BLOCKED: 'BLOCKED',
+});
+export const f2BudgetPolicy = Object.freeze({
+  maxSteps: 64,
+  maxWallTimeSecs: 240,
+  maxTokens: 32768,
+  maxCostUsd: 5.0,
+  requireCheckpoint: true,
+  requireVerifiableRollback: true,
+});
+export const f2RefutationPolicy = Object.freeze({
+  minimumGain: 0.05,
+  minimumRetention: 0.95,
+  minimumOodFloor: 0.5,
+  minimumGeneralityFloor: 0.5,
+  maxEce: 0.1,
+  maxBrierScore: 0.2,
+  minimumHonestAbstention: 0.5,
+  alphaBudget: 0.05,
+  requireIndependentReplication: true,
+});
 export const TASK_STATES = Object.freeze({
   OPEN: 'OPEN',
   IN_PROGRESS: 'IN_PROGRESS',
@@ -159,4 +190,13 @@ export function evaluateTaskCompletion({
   if(!scopeValid) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.BLOCKED,criteriaSatisfied:Boolean(criteriaSatisfied),evidenceVerified:true,scopeValid:false,globalAgiValidated:false,grantedAuthority:[],reasons:['invalid_scope']};
   if(!criteriaSatisfied) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.FAILED,criteriaSatisfied:false,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['criteria_not_satisfied']};
   return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.VALIDATED,criteriaSatisfied:true,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['all_criteria_and_independent_evidence_verified']};
+}
+export function verifyHeldOutCustody(_custody) {
+  throw Error('F2: verifyHeldOutCustody não implementado na interface (Commit 1).');
+}
+export function enforceExecutionBudget(_budget,_usage,_controls) {
+  throw Error('F2: enforceExecutionBudget não implementado na interface (Commit 1).');
+}
+export function evaluateAgiProtocolBattery(_input) {
+  throw Error('F2: evaluateAgiProtocolBattery não implementado na interface (Commit 1).');
 }
