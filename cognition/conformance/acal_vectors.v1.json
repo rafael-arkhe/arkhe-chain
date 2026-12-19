@@ -1,0 +1,170 @@
+{
+  "schema_version": "arkhe.cognition.acal_tau.v1",
+  "formal_reference": "rafael-arkhe/arkhe:lean-llm-agi/AcalTau.lean",
+  "constants": {
+    "ipc_schema_version": "acal-ipc/v2",
+    "min_baseline_seeds": 20,
+    "canonical_baseline_seeds": 32,
+    "valid_tau_labels": [
+      "CONFIRMADO",
+      "REPORTADO",
+      "DERIVADO",
+      "HIPÓTESE",
+      "NÃO ENCONTRADO"
+    ],
+    "in_memory_allowed_tau_labels": [
+      "DERIVADO",
+      "HIPÓTESE"
+    ]
+  },
+  "tau_provenance_vectors": [
+    {
+      "name": "in_memory_derivado_ok",
+      "provenance": "in_memory_simulation",
+      "attestation_digest": null,
+      "tau_status": "DERIVADO",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.inMemory_derivado_accepted"
+    },
+    {
+      "name": "in_memory_hipotese_ok",
+      "provenance": "in_memory_simulation",
+      "attestation_digest": null,
+      "tau_status": "HIPÓTESE",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.inMemory_hipotese_accepted"
+    },
+    {
+      "name": "in_memory_confirmado_fail_closed",
+      "provenance": "in_memory_simulation",
+      "attestation_digest": null,
+      "tau_status": "CONFIRMADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.inMemory_confirmado_rejected"
+    },
+    {
+      "name": "in_memory_reportado_fail_closed",
+      "provenance": "in_memory_simulation",
+      "attestation_digest": null,
+      "tau_status": "REPORTADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.inMemory_reportado_rejected"
+    },
+    {
+      "name": "in_memory_nao_encontrado_fail_closed",
+      "provenance": "in_memory_simulation",
+      "attestation_digest": null,
+      "tau_status": "NÃO ENCONTRADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.inMemory_naoEncontrado_rejected"
+    },
+    {
+      "name": "hardware_empty_digest_confirmado_fail_closed",
+      "provenance": "hardware_attested",
+      "attestation_digest": "",
+      "tau_status": "CONFIRMADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.hardware_empty_digest_rejected"
+    },
+    {
+      "name": "hardware_whitespace_digest_confirmado_fail_closed",
+      "provenance": "hardware_attested",
+      "attestation_digest": "   ",
+      "tau_status": "CONFIRMADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.hardware_whitespace_digest_rejected"
+    },
+    {
+      "name": "hardware_whitespace_digest_derivado_fail_closed",
+      "provenance": "hardware_attested",
+      "attestation_digest": "\t \n",
+      "tau_status": "DERIVADO",
+      "expected_valid": false,
+      "lean_theorem": "Arkhe.AcalTau.hardware_whitespace_digest_rejected"
+    },
+    {
+      "name": "hardware_attested_confirmado_ok",
+      "provenance": "hardware_attested",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tau_status": "CONFIRMADO",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
+    },
+    {
+      "name": "hardware_attested_derivado_ok",
+      "provenance": "hardware_attested",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tau_status": "DERIVADO",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
+    },
+    {
+      "name": "hardware_attested_hipotese_ok",
+      "provenance": "hardware_attested",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tau_status": "HIPÓTESE",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
+    },
+    {
+      "name": "hardware_attested_reportado_ok",
+      "provenance": "hardware_attested",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tau_status": "REPORTADO",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
+    },
+    {
+      "name": "hardware_attested_nao_encontrado_ok",
+      "provenance": "hardware_attested",
+      "attestation_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "tau_status": "NÃO ENCONTRADO",
+      "expected_valid": true,
+      "lean_theorem": "Arkhe.AcalTau.hardware_nonempty_digest_accepted"
+    }
+  ],
+  "schema_version_vectors": [
+    {
+      "name": "acal_ipc_v2_ok",
+      "schema_version": "acal-ipc/v2",
+      "expected_valid": true
+    },
+    {
+      "name": "acal_ipc_v1_legacy_fail_closed",
+      "schema_version": "acal-ipc/v1",
+      "expected_valid": false
+    }
+  ],
+  "seed_gate_vectors": [
+    {
+      "name": "seeds_zero_fail_closed",
+      "seed_count": 0,
+      "expected_sufficient": false,
+      "lean_theorem": "Arkhe.AcalTau.insufficient_seeds_rejected"
+    },
+    {
+      "name": "seeds_below_floor_19_fail_closed",
+      "seed_count": 19,
+      "expected_sufficient": false,
+      "lean_theorem": "Arkhe.AcalTau.insufficient_seeds_rejected"
+    },
+    {
+      "name": "seeds_exact_floor_20_ok",
+      "seed_count": 20,
+      "expected_sufficient": true,
+      "lean_theorem": "Arkhe.AcalTau.min_baseline_seeds_sufficient"
+    },
+    {
+      "name": "seeds_ast_protocol_24_ok",
+      "seed_count": 24,
+      "expected_sufficient": true,
+      "lean_theorem": "Arkhe.AcalTau.acal_claim_requires_min_seeds"
+    },
+    {
+      "name": "seeds_canonical_32_ok",
+      "seed_count": 32,
+      "expected_sufficient": true,
+      "lean_theorem": "Arkhe.AcalTau.canonical_seeds_sufficient"
+    }
+  ]
+}

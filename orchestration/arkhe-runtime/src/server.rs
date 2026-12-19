@@ -587,6 +587,7 @@ pub struct LiveState {
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
     pub calibration: Option<Arc<CalibrationProjectionService>>,
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
+    pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
@@ -624,7 +625,9 @@ impl LiveState {
                     WeakLiveStateGate(weak_state.clone()),
                     store,
                 )
-                .with_calibration_provider(calibration.clone()),
+                .with_calibration_provider(calibration.clone())
+                .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone())
+                .with_acal_monitor(self.acal_monitor.clone()),
             );
             Self {
                 calibration: Some(calibration),
@@ -903,6 +906,7 @@ async fn execute_protected_via_canonical_pipeline(
             s.store.as_ref(),
             Some((journal, executor)),
             Some(bridge),
+            s.acal_monitor.as_ref(),
             formal_verifier,
             intent,
             Some(admitted_analysis),
@@ -972,7 +976,19 @@ fn map_pipeline_error(err: GovernedPipelineError, locale: Locale) -> ApiError {
             "http.error.COGNITION_BRIDGE_UNAVAILABLE",
         ),
         GovernedPipelineError::AcalSchemaInvalid(err) => {
+            let reason = crate::acal_monitor::classify_acal_schema_error(&err);
+            arkhe_observability::record_acal_schema_rejection(
+                crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
+                reason,
+            );
             record_acal_schema_invalid(&err);
+            tracing::warn!(
+                service = crate::acal_monitor::ACAL_RUNTIME_SERVICE_NAME,
+                error_code = "ACAL_SCHEMA_INVALID",
+                rejection_reason = reason.as_str(),
+                error = %err,
+                "fail-closed: envelope ACAL rejeitado no pipeline governado"
+            );
             HttpApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 locale,
@@ -1061,6 +1077,7 @@ pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
     store: &S,
     dispatch: Option<(&J, &X)>,
     cognition_bridge: Option<PythonCognitionBridge>,
+    acal_monitor: &AcalMonitorService,
     formal_verifier: Option<&dyn FormalKernelVerifier>,
     telemetry_verifying_key: Option<&ed25519_dalek::VerifyingKey>,
     latest_formal_state: &std::sync::Mutex<Option<CommittedFormalState>>,
@@ -1080,6 +1097,7 @@ where
             store,
             dispatch,
             cognition_bridge,
+            acal_monitor,
             formal_verifier,
             &work.intent,
             work.worker_record.as_ref(),
@@ -1188,6 +1206,7 @@ async fn commit_proposed_work_inner(
             s.store.as_ref(),
             legacy_dispatch,
             s.cognition_bridge.clone(),
+            s.acal_monitor.as_ref(),
             s.formal_verifier.as_deref(),
             s.telemetry_verifying_key.as_ref(),
             s.latest_formal_state.as_ref(),
@@ -1327,13 +1346,8 @@ async fn commit_proposed_work_inner(
             )
             .await
             .map_err(|err| {
+                s.acal_monitor.record_schema_rejection(&err);
                 record_acal_schema_invalid(&err);
-                tracing::warn!(
-                    service = "arkhe-runtime",
-                    error_code = "ACAL_SCHEMA_INVALID",
-                    error = %err,
-                    "fail-closed: envelope ACAL rejeitado durante avaliação cognitiva"
-                );
                 HttpApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     locale,
@@ -1344,37 +1358,19 @@ async fn commit_proposed_work_inner(
             })?;
         let snapshot = s.acal_monitor.snapshot();
         #[cfg(feature = "cognition-full")]
-        {
-            record_acal_telemetry(
-                &snapshot,
-                eval.acal_evaluation.as_ref(),
-                Some(eval.acal_monitoring.derived_noise_level),
-                Some(eval.acal_monitoring.tau_label.as_str()),
-            );
-            tracing::info!(
-                service = "arkhe-runtime",
-                acal_step_index = snapshot.step_index,
-                acal_tau_label = %eval.acal_monitoring.tau_label,
-                acal_derived_noise = eval.acal_monitoring.derived_noise_level,
-                acal_report_present = eval.acal_evaluation.is_some(),
-                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-            );
-        }
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            Some(eval.acal_monitoring.derived_noise_level),
+            Some(eval.acal_monitoring.tau_label.as_str()),
+        );
         #[cfg(not(feature = "cognition-full"))]
-        {
-            record_acal_telemetry(
-                &snapshot,
-                eval.acal_evaluation.as_ref(),
-                snapshot.last_derived_noise_level,
-                snapshot.last_tau_label.as_deref(),
-            );
-            tracing::info!(
-                service = "arkhe-runtime",
-                acal_step_index = snapshot.step_index,
-                acal_report_present = eval.acal_evaluation.is_some(),
-                "avaliação observacional ACAL registrada sem alterar ContainmentGate"
-            );
-        }
+        record_acal_telemetry(
+            &snapshot,
+            eval.acal_evaluation.as_ref(),
+            snapshot.last_derived_noise_level,
+            snapshot.last_tau_label.as_deref(),
+        );
         let committed = persist_cognitive_acal_and_commit_work(
             &s.runtime,
             &*s.store,
@@ -2409,7 +2405,9 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     WeakLiveStateGate(Arc::downgrade(&state)),
                     state.store.clone(),
                 )
-                .with_calibration_provider(calibration_service.clone()),
+                .with_calibration_provider(calibration_service.clone())
+                .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
+                .with_acal_monitor(state.acal_monitor.clone()),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
@@ -2483,6 +2481,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                 }),
             ),
         );
+    state.acal_monitor.sync_ablation_metrics();
     let protected_routes = http_routes::versioned_routes_raw(
         get(health),
         post(commit),
@@ -2927,6 +2926,7 @@ mod probe_tests {
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
             calibration: None,
             cognition_orchestrator: None,
+            trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
         })
     }

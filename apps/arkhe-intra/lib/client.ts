@@ -30,3 +30,29 @@ export async function signHexLocally(pem: string, hex: string) {
   const payload = Uint8Array.from(hex.match(/../g)!, value => parseInt(value,16));
   return base64(await crypto.subtle.sign('Ed25519', key, payload));
 }
+
+export function buildInviteRegistrationLink(origin: string, token: string): string {
+  const normalizedToken = token.trim();
+  if (!normalizedToken) return '';
+  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+  return `${normalizedOrigin}/registro#token=${encodeURIComponent(normalizedToken)}`;
+}
+
+export function extractInviteTokenFromHash(hash: string | null | undefined): string | null {
+  if (!hash) return null;
+  const trimmed = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!trimmed) return null;
+  for (const segment of trimmed.split('&')) {
+    const eqIndex = segment.indexOf('=');
+    if (eqIndex === -1) continue;
+    if (segment.slice(0, eqIndex) !== 'token') continue;
+    const rawValue = segment.slice(eqIndex + 1);
+    try {
+      const decoded = decodeURIComponent(rawValue).trim();
+      return decoded || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}

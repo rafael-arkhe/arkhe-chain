@@ -892,6 +892,128 @@ mod tests {
         assert_eq!(hw_decoded, hw);
     }
 
+    #[test]
+    fn conformance_acal_vectors_v1_matches_tau_and_seed_contracts() {
+        let vectors_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../conformance/acal_vectors.v1.json");
+        let raw = std::fs::read_to_string(&vectors_path)
+            .expect("ler manifesto canônico acal_vectors.v1.json");
+        let suite: serde_json::Value =
+            serde_json::from_str(&raw).expect("parsear JSON de acal_vectors.v1.json");
+
+        assert_eq!(
+            suite["schema_version"].as_str(),
+            Some("arkhe.cognition.acal_tau.v1")
+        );
+        assert_eq!(
+            suite["constants"]["ipc_schema_version"].as_str(),
+            Some(ACAL_IPC_SCHEMA_VERSION)
+        );
+        let min_seeds = suite["constants"]["min_baseline_seeds"]
+            .as_u64()
+            .expect("min_baseline_seeds inteiro");
+        assert_eq!(min_seeds, 20);
+        assert_eq!(
+            suite["constants"]["canonical_baseline_seeds"].as_u64(),
+            Some(32)
+        );
+
+        let tau_vectors = suite["tau_provenance_vectors"]
+            .as_array()
+            .expect("tau_provenance_vectors presente");
+        assert!(
+            tau_vectors.len() >= 13,
+            "cobertura mínima de vetores τ/proveniência"
+        );
+
+        let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+
+        for vec_entry in tau_vectors {
+            let name = vec_entry["name"].as_str().expect("nome do vetor");
+            let expected_valid = vec_entry["expected_valid"]
+                .as_bool()
+                .expect("expected_valid booleano");
+            let tau_status: AcalTauLabel = serde_json::from_value(vec_entry["tau_status"].clone())
+                .unwrap_or_else(|e| panic!("tau_status inválido no vetor {name}: {e}"));
+            let provenance = match vec_entry["provenance"].as_str().expect("provenance string") {
+                "in_memory_simulation" => AcalProvenance::InMemorySimulation,
+                "hardware_attested" => AcalProvenance::HardwareAttested {
+                    attestation_digest: vec_entry["attestation_digest"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                },
+                other => panic!("proveniência desconhecida no vetor {name}: {other}"),
+            };
+
+            let direct = provenance.validate_tau(tau_status);
+            let mut envelope = sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance, tau_status);
+            if expected_valid && tau_status == AcalTauLabel::Confirmado {
+                envelope
+                    .sign_mldsa65("hw-tee-signer-1", 1, &sk)
+                    .expect("assinatura ML-DSA-65 de vetor CONFIRMADO válido");
+            }
+            let full = envelope.validate();
+
+            if expected_valid {
+                direct.unwrap_or_else(|e| panic!("vetor {name} deveria ser válido: {e}"));
+                full.unwrap_or_else(|e| panic!("envelope {name} deveria ser válido: {e}"));
+            } else {
+                assert!(
+                    matches!(direct, Err(AcalSchemaError::InvalidProvenanceTau { .. })),
+                    "vetor {name} deveria falhar fechado em validate_tau, obtido {direct:?}"
+                );
+                assert!(
+                    matches!(full, Err(AcalSchemaError::InvalidProvenanceTau { .. })),
+                    "envelope {name} deveria falhar fechado em validate(), obtido {full:?}"
+                );
+            }
+        }
+
+        let schema_vectors = suite["schema_version_vectors"]
+            .as_array()
+            .expect("schema_version_vectors presente");
+        assert!(schema_vectors.len() >= 2);
+        for vec_entry in schema_vectors {
+            let name = vec_entry["name"].as_str().expect("nome do vetor");
+            let schema_ver = vec_entry["schema_version"]
+                .as_str()
+                .expect("schema_version string");
+            let expected_valid = vec_entry["expected_valid"]
+                .as_bool()
+                .expect("expected_valid booleano");
+            let payload = sample_telemetry(
+                schema_ver,
+                AcalProvenance::InMemorySimulation,
+                AcalTauLabel::Derivado,
+            );
+            assert_eq!(
+                payload.validate().is_ok(),
+                expected_valid,
+                "divergência de esquema no vetor {name}"
+            );
+        }
+
+        let seed_vectors = suite["seed_gate_vectors"]
+            .as_array()
+            .expect("seed_gate_vectors presente");
+        assert!(seed_vectors.len() >= 5);
+        for vec_entry in seed_vectors {
+            let name = vec_entry["name"].as_str().expect("nome do vetor");
+            let seed_count = vec_entry["seed_count"]
+                .as_u64()
+                .expect("seed_count inteiro");
+            let expected_sufficient = vec_entry["expected_sufficient"]
+                .as_bool()
+                .expect("expected_sufficient booleano");
+            assert_eq!(
+                seed_count >= min_seeds,
+                expected_sufficient,
+                "divergência no gate de seeds no vetor {name}"
+            );
+        }
+    }
+
     #[derive(Debug, Deserialize)]
     struct LeanAcalVectorFile {
         schema_version: String,
@@ -932,6 +1054,7 @@ mod tests {
         let mut saw_empty_digest_rejected = false;
         let mut saw_whitespace_digest_rejected = false;
         let mut saw_lesion_rejections = [false; 4];
+        let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
 
         for vec in &parsed.vectors {
             let provenance = match vec.provenance.as_str() {
@@ -967,10 +1090,9 @@ mod tests {
             let mut payload =
                 sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance.clone(), vec.tau_status);
             if vec.expected_tau_ok && vec.tau_status == AcalTauLabel::Confirmado {
-                let (_pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x55u8; 32]);
                 payload
-                    .sign_mldsa65("lean-vector-signer", 1, &sk)
-                    .expect("assinatura ML-DSA-65 para vetor CONFIRMADO deve suceder");
+                    .sign_mldsa65("hw-tee-signer-1", 1, &sk)
+                    .expect("assinatura ML-DSA-65 de vetor CONFIRMADO válido");
             }
             assert_eq!(
                 payload.validate().is_ok(),
