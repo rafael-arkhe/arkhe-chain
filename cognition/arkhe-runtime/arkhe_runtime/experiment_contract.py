@@ -18,7 +18,10 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from arkhe_runtime.pretraining_arch_contract import PretrainingArchitectureOptimizerContract
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -564,6 +567,7 @@ class ExperimentManifest:
     criteria: AcceptanceCriteria
     created_at: int
     schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    pretraining_arch_contract: PretrainingArchitectureOptimizerContract | None = None
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -581,6 +585,12 @@ class ExperimentManifest:
         self.environment.to_canonical_dict()
         self.criteria.to_canonical_dict()
         assert_independent_evaluator(self.executor, self.evaluator)
+        if self.pretraining_arch_contract is not None:
+            from arkhe_runtime.pretraining_arch_contract import (
+                validate_arch_optimizer_contract,
+            )
+
+            validate_arch_optimizer_contract(self.pretraining_arch_contract)
 
     def dependency_graph(self) -> DependencyGraph:
         self.validate()
@@ -596,7 +606,7 @@ class ExperimentManifest:
     def to_canonical_dict(self) -> dict[str, Any]:
         self.validate()
         dep_graph = self.dependency_graph()
-        return {
+        canonical: dict[str, Any] = {
             "code": self.code.to_canonical_dict(),
             "created_at": int(self.created_at),
             "criteria": self.criteria.to_canonical_dict(),
@@ -611,9 +621,21 @@ class ExperimentManifest:
             "prompt_config": self.prompt_config.to_canonical_dict(),
             "schema_version": self.schema_version,
         }
+        if self.pretraining_arch_contract is not None:
+            canonical["pretraining_arch_contract"] = (
+                self.pretraining_arch_contract.to_canonical_dict()
+            )
+        return canonical
 
     def artifact_digest(self) -> str:
         return _sha256_canonical(self.to_canonical_dict())
+
+    def experiment_hash(self) -> str:
+        """Retorna o digest SHA-256 canônico do contrato de experimento (inclui pretraining_arch_contract)."""
+        return self.artifact_digest()
+
+
+ExperimentContract = ExperimentManifest
 
 
 @dataclass(frozen=True)
@@ -1314,6 +1336,7 @@ __all__ = [
     "EpistemicTypeViolationError",
     "EvaluationOutcome",
     "EvidenceVerificationError",
+    "ExperimentContract",
     "ExperimentContractError",
     "ExperimentManifest",
     "ForecastRecord",

@@ -1,0 +1,593 @@
+"""Contrato executável de arquitetura, parametrização μP e otimização de pré-treinamento (F1).
+
+Implementa a validação fail-closed acoplada ao `ExperimentContract` (`experiment_contract.py`)
+para arquiteturas por faixa de escala (`10M–300M`, `1B–8B` local-first, `30B–70B+` MoE/híbrido),
+coordinate check μP com escada de transferência de LR (`50M -> 200M -> 500M`), schedule `WSD`,
+partição disjunta `Muon`/`AdamW` e disciplina numérica `BF16`/`FP8` com acumuladores `FP32` e
+`z-loss`.
+
+Sem acoplamento a PyTorch/JAX e sem replicar acumuladores de `arkhe-rsi-jax`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+from arkhe_runtime.eval_receipt import canonical_json_bytes
+from arkhe_runtime.experiment_contract import ExperimentContractError
+
+PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION = "arkhe.f1.pretraining-arch-contract.v1"
+
+ALLOWED_COMPUTE_DTYPES: frozenset[str] = frozenset({"BF16", "FP8"})
+REQUIRED_MASTER_ACCUMULATOR_DTYPE = "FP32"
+REQUIRED_LR_SCHEDULE = "WSD"
+REQUIRED_LOCAL_FIRST_ATTENTION = "GQA"
+ALLOWED_FRONTIER_MOE_FAMILIES: frozenset[str] = frozenset({"moe", "hybrid_moe"})
+REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M: tuple[int, ...] = (50, 200, 500)
+
+DEBUG_MUP_MIN_PARAMS = 10_000_000
+DEBUG_MUP_MAX_PARAMS = 300_000_000
+LOCAL_FIRST_MIN_PARAMS = 1_000_000_000
+LOCAL_FIRST_MAX_PARAMS = 8_000_000_000
+FRONTIER_MOE_MIN_PARAMS = 30_000_000_000
+
+FORBIDDEN_MUON_GROUP_TOKENS: tuple[str, ...] = (
+    "embed",
+    "lm_head",
+    "1d",
+    "norm",
+    "bias",
+    "layernorm",
+    "rmsnorm",
+)
+
+
+class ScaleTier(str, Enum):
+    """Faixas de escala suportadas pelo contrato de pré-treinamento."""
+
+    DEBUG_MUP = "debug_mup"
+    LOCAL_FIRST = "local_first"
+    FRONTIER_MOE = "frontier_moe"
+
+
+class PretrainingArchContractError(ExperimentContractError):
+    """Erro fail-closed de violação do contrato de arquitetura e otimização."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "pretraining_arch_contract_violation",
+        invariant: str = "F0-I03",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+def _require_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise PretrainingArchContractError(
+            f"Campo booleano '{field_name}' inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return value
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise PretrainingArchContractError(
+            f"Campo obrigatório '{field_name}' ausente ou vazio.",
+            reason=f"invalid_{field_name}",
+        )
+    return value.strip()
+
+
+def _require_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PretrainingArchContractError(
+            f"Campo inteiro '{field_name}' deve ser estritamente positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return int(value)
+
+
+def _require_finite_float(
+    value: Any,
+    field_name: str,
+    *,
+    min_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PretrainingArchContractError(
+            f"Campo numérico '{field_name}' inválido: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise PretrainingArchContractError(
+            f"Campo numérico '{field_name}' deve ser finito: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    if strictly_positive and fval <= 0.0:
+        raise PretrainingArchContractError(
+            f"Campo numérico '{field_name}' deve ser estritamente positivo: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    if min_value is not None and fval < min_value:
+        raise PretrainingArchContractError(
+            f"Campo numérico '{field_name}' abaixo do mínimo {min_value}: {value!r}.",
+            reason=f"invalid_{field_name}",
+        )
+    return fval
+
+
+def _normalize_param_groups(groups: Any, field_name: str) -> tuple[str, ...]:
+    if not isinstance(groups, (tuple, list)) or not groups:
+        raise PretrainingArchContractError(
+            f"Partição '{field_name}' deve ser uma sequência não vazia de grupos.",
+            reason=f"empty_{field_name}",
+        )
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in groups:
+        clean = _require_non_empty_str(raw, field_name).lower()
+        if clean in seen:
+            raise PretrainingArchContractError(
+                f"Grupo duplicado '{clean}' em '{field_name}'.",
+                reason=f"duplicate_{field_name}",
+            )
+        seen.add(clean)
+        normalized.append(clean)
+    return tuple(sorted(normalized))
+
+
+def _validate_strictly_increasing_ints(values: Any, field_name: str) -> tuple[int, ...]:
+    if not isinstance(values, (tuple, list)):
+        raise PretrainingArchContractError(
+            f"Campo '{field_name}' deve ser uma tupla ou lista de inteiros positivos.",
+            reason=f"invalid_{field_name}",
+        )
+    cleaned = tuple(_require_positive_int(v, field_name) for v in values)
+    for prev, curr in zip(cleaned, cleaned[1:]):
+        if curr <= prev:
+            raise PretrainingArchContractError(
+                f"Progressão '{field_name}' deve ser estritamente crescente: {cleaned!r}.",
+                reason=f"unordered_{field_name}",
+            )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ArchitectureSpec:
+    """Especificação imutável de arquitetura por faixa de escala."""
+
+    scale_tier: ScaleTier
+    architecture_family: str
+    total_params: int
+    active_params: int
+    attention_type: str
+    qk_norm: bool
+    qat_or_bitllm_compatible: bool
+    mup_enabled: bool = True
+    router_z_loss_coeff: float = 0.0
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a especificação arquitetural em formato canônico determinístico."""
+        if not isinstance(self.scale_tier, ScaleTier):
+            raise PretrainingArchContractError(
+                f"scale_tier inválido: {self.scale_tier!r}.",
+                reason="invalid_scale_tier",
+            )
+        family = _require_non_empty_str(self.architecture_family, "architecture_family").lower()
+        total_params = _require_positive_int(self.total_params, "total_params")
+        active_params = _require_positive_int(self.active_params, "active_params")
+        if active_params > total_params:
+            raise PretrainingArchContractError(
+                f"active_params ({active_params}) não pode exceder total_params ({total_params}).",
+                reason="active_params_exceeds_total",
+            )
+        attention = _require_non_empty_str(self.attention_type, "attention_type")
+        qk_norm = _require_bool(self.qk_norm, "qk_norm")
+        qat_compatible = _require_bool(self.qat_or_bitllm_compatible, "qat_or_bitllm_compatible")
+        mup_enabled = _require_bool(self.mup_enabled, "mup_enabled")
+        router_z_loss = _require_finite_float(
+            self.router_z_loss_coeff, "router_z_loss_coeff", min_value=0.0
+        )
+        return {
+            "active_params": active_params,
+            "architecture_family": family,
+            "attention_type": attention,
+            "mup_enabled": mup_enabled,
+            "qat_or_bitllm_compatible": qat_compatible,
+            "qk_norm": qk_norm,
+            "router_z_loss_coeff": round(router_z_loss, 9),
+            "scale_tier": self.scale_tier.value,
+            "total_params": total_params,
+        }
+
+
+@dataclass(frozen=True)
+class MuPCoordinateCheckSpec:
+    """Evidência imutável do coordinate check μP e escada de transferência de LR."""
+
+    mup_enabled: bool
+    coordinate_check_passed: bool
+    transfer_ladder_scales_m: tuple[int, ...] = ()
+    transfer_ladder_widths: tuple[int, ...] = ()
+    optimal_lr_drift: float = 0.0
+    max_optimal_lr_drift: float = 0.15
+    hyperparams_exported: bool = False
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a especificação de coordinate check μP em formato canônico."""
+        mup_enabled = _require_bool(self.mup_enabled, "mup_enabled")
+        coord_passed = _require_bool(self.coordinate_check_passed, "coordinate_check_passed")
+        scales = _validate_strictly_increasing_ints(
+            self.transfer_ladder_scales_m, "transfer_ladder_scales_m"
+        )
+        widths = _validate_strictly_increasing_ints(
+            self.transfer_ladder_widths, "transfer_ladder_widths"
+        )
+        if widths and scales and len(widths) != len(scales):
+            raise PretrainingArchContractError(
+                "transfer_ladder_widths deve ter o mesmo comprimento que transfer_ladder_scales_m.",
+                reason="mup_ladder_width_scale_length_mismatch",
+            )
+        drift = _require_finite_float(self.optimal_lr_drift, "optimal_lr_drift", min_value=0.0)
+        max_drift = _require_finite_float(
+            self.max_optimal_lr_drift, "max_optimal_lr_drift", strictly_positive=True
+        )
+        exported = _require_bool(self.hyperparams_exported, "hyperparams_exported")
+        return {
+            "coordinate_check_passed": coord_passed,
+            "hyperparams_exported": exported,
+            "max_optimal_lr_drift": round(max_drift, 9),
+            "mup_enabled": mup_enabled,
+            "optimal_lr_drift": round(drift, 9),
+            "transfer_ladder_scales_m": list(scales),
+            "transfer_ladder_widths": list(widths),
+        }
+
+
+@dataclass(frozen=True)
+class OptimizerPartitionSpec:
+    """Especificação imutável de schedule WSD e partição disjunta Muon/AdamW."""
+
+    lr_schedule: str
+    warmup_steps: int
+    stable_steps: int
+    decay_steps: int
+    muon_param_groups: tuple[str, ...]
+    adamw_param_groups: tuple[str, ...]
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a partição de otimizadores e schedule em formato canônico."""
+        schedule = _require_non_empty_str(self.lr_schedule, "lr_schedule")
+        warmup = _require_positive_int(self.warmup_steps, "warmup_steps")
+        stable = _require_positive_int(self.stable_steps, "stable_steps")
+        decay = _require_positive_int(self.decay_steps, "decay_steps")
+        muon_groups = _normalize_param_groups(self.muon_param_groups, "muon_param_groups")
+        adamw_groups = _normalize_param_groups(self.adamw_param_groups, "adamw_param_groups")
+        return {
+            "adamw_param_groups": list(adamw_groups),
+            "decay_steps": decay,
+            "lr_schedule": schedule,
+            "muon_param_groups": list(muon_groups),
+            "stable_steps": stable,
+            "warmup_steps": warmup,
+        }
+
+
+@dataclass(frozen=True)
+class NumericPrecisionSpec:
+    """Especificação imutável de precisão numérica e estabilização por z-loss."""
+
+    compute_dtype: str
+    master_accumulator_dtype: str
+    z_loss_coeff: float
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa a especificação numérica em formato canônico."""
+        compute_dtype = _require_non_empty_str(self.compute_dtype, "compute_dtype")
+        master_dtype = _require_non_empty_str(
+            self.master_accumulator_dtype, "master_accumulator_dtype"
+        )
+        z_loss = _require_finite_float(self.z_loss_coeff, "z_loss_coeff", min_value=0.0)
+        return {
+            "compute_dtype": compute_dtype,
+            "master_accumulator_dtype": master_dtype,
+            "z_loss_coeff": round(z_loss, 9),
+        }
+
+
+@dataclass(frozen=True)
+class PretrainingArchitectureOptimizerContract:
+    """Contrato agregador imutável de arquitetura, μP, otimização e precisão numérica."""
+
+    architecture: ArchitectureSpec
+    mup_coordinate_check: MuPCoordinateCheckSpec
+    optimizer_partition: OptimizerPartitionSpec
+    numeric_precision: NumericPrecisionSpec
+    schema_version: str = PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Serializa o contrato completo em dicionário canônico determinístico."""
+        validate_arch_optimizer_contract(self)
+        return {
+            "architecture": self.architecture.to_canonical_dict(),
+            "mup_coordinate_check": self.mup_coordinate_check.to_canonical_dict(),
+            "numeric_precision": self.numeric_precision.to_canonical_dict(),
+            "optimizer_partition": self.optimizer_partition.to_canonical_dict(),
+            "schema_version": self.schema_version,
+        }
+
+    def contract_digest(self) -> str:
+        """Calcula o digest SHA-256 canônico do contrato validado."""
+        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+
+
+def _validate_scale_tier_and_architecture(
+    arch: ArchitectureSpec,
+    mup: MuPCoordinateCheckSpec,
+) -> None:
+    arch_dict = arch.to_canonical_dict()
+    mup_dict = mup.to_canonical_dict()
+    tier = arch.scale_tier
+    total_params = arch_dict["total_params"]
+    active_params = arch_dict["active_params"]
+
+    if arch_dict["mup_enabled"] != mup_dict["mup_enabled"]:
+        raise PretrainingArchContractError(
+            "Divergência fail-closed entre architecture.mup_enabled e "
+            "mup_coordinate_check.mup_enabled.",
+            reason="mup_enabled_mismatch",
+        )
+
+    if mup_dict["optimal_lr_drift"] > mup_dict["max_optimal_lr_drift"]:
+        raise PretrainingArchContractError(
+            f"Drift de LR ótimo μP ({mup_dict['optimal_lr_drift']}) excede a tolerância "
+            f"fail-closed ({mup_dict['max_optimal_lr_drift']}).",
+            reason="mup_optimal_lr_drift_exceeded",
+        )
+
+    if mup_dict["hyperparams_exported"] and not (
+        mup_dict["mup_enabled"] and mup_dict["coordinate_check_passed"]
+    ):
+        raise PretrainingArchContractError(
+            "Exportação de hiperparâmetros exige mup_enabled=True e coordinate_check_passed=True.",
+            reason="mup_hyperparam_export_without_coordinate_check",
+        )
+
+    if tier is ScaleTier.DEBUG_MUP:
+        if not (DEBUG_MUP_MIN_PARAMS <= total_params <= DEBUG_MUP_MAX_PARAMS):
+            raise PretrainingArchContractError(
+                f"Faixa DEBUG_MUP exige total_params entre {DEBUG_MUP_MIN_PARAMS} e "
+                f"{DEBUG_MUP_MAX_PARAMS}; recebido {total_params}.",
+                reason="params_out_of_debug_mup_bounds",
+            )
+        if not arch_dict["mup_enabled"]:
+            raise PretrainingArchContractError(
+                "Faixa DEBUG_MUP (10M–300M) exige mup_enabled=True.",
+                reason="debug_mup_requires_mup_enabled",
+            )
+        if not mup_dict["coordinate_check_passed"]:
+            raise PretrainingArchContractError(
+                "Faixa DEBUG_MUP (10M–300M) exige evidência de coordinate_check_passed=True "
+                "antes de exportar hiperparâmetros.",
+                reason="debug_mup_coordinate_check_not_passed",
+            )
+        return
+
+    if tier is ScaleTier.LOCAL_FIRST:
+        if not (LOCAL_FIRST_MIN_PARAMS <= total_params <= LOCAL_FIRST_MAX_PARAMS):
+            raise PretrainingArchContractError(
+                f"Faixa LOCAL_FIRST exige total_params entre {LOCAL_FIRST_MIN_PARAMS} e "
+                f"{LOCAL_FIRST_MAX_PARAMS}; recebido {total_params}.",
+                reason="params_out_of_local_first_bounds",
+            )
+        if arch_dict["attention_type"] != REQUIRED_LOCAL_FIRST_ATTENTION:
+            raise PretrainingArchContractError(
+                f"Faixa LOCAL_FIRST (1B–8B) exige attention_type=='{REQUIRED_LOCAL_FIRST_ATTENTION}'; "
+                f"recebido {arch_dict['attention_type']!r}.",
+                reason="local_first_requires_gqa",
+            )
+        if not arch_dict["qk_norm"]:
+            raise PretrainingArchContractError(
+                "Faixa LOCAL_FIRST (1B–8B) exige qk_norm=True.",
+                reason="local_first_requires_qk_norm",
+            )
+        if not arch_dict["qat_or_bitllm_compatible"]:
+            raise PretrainingArchContractError(
+                "Faixa LOCAL_FIRST (1B–8B) exige qat_or_bitllm_compatible=True "
+                "(prontidão BitLLM/GGUF local-first).",
+                reason="local_first_requires_qat_or_bitllm_compatibility",
+            )
+        if not mup_dict["mup_enabled"] or not mup_dict["coordinate_check_passed"]:
+            raise PretrainingArchContractError(
+                "Salto para faixa LOCAL_FIRST (1B–8B) exige mup_enabled=True e "
+                "coordinate_check_passed=True.",
+                reason="local_first_requires_mup_coordinate_check",
+            )
+        scales = tuple(mup_dict["transfer_ladder_scales_m"])
+        required_subseq = tuple(s for s in scales if s in REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M)
+        if required_subseq != REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M:
+            raise PretrainingArchContractError(
+                "Salto para LOCAL_FIRST (1B–8B) exige escada de transferência de LR μP "
+                f"validada com progressão {REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M} (M); "
+                f"recebido {scales!r}.",
+                reason="local_first_missing_mup_transfer_ladder",
+            )
+        if scales[-1] * 1_000_000 >= total_params:
+            raise PretrainingArchContractError(
+                "Escalas da escada de transferência μP devem preceder estritamente o "
+                "total_params alvo de 1B–8B.",
+                reason="mup_transfer_ladder_not_below_target_scale",
+            )
+        return
+
+    if tier is ScaleTier.FRONTIER_MOE:
+        if total_params < FRONTIER_MOE_MIN_PARAMS:
+            raise PretrainingArchContractError(
+                f"Faixa FRONTIER_MOE (30B–70B+) exige total_params >= {FRONTIER_MOE_MIN_PARAMS}; "
+                f"recebido {total_params}.",
+                reason="params_out_of_frontier_moe_bounds",
+            )
+        if arch_dict["architecture_family"] not in ALLOWED_FRONTIER_MOE_FAMILIES:
+            raise PretrainingArchContractError(
+                "Faixa FRONTIER_MOE (30B–70B+) exige architecture_family em "
+                f"{sorted(ALLOWED_FRONTIER_MOE_FAMILIES)}; recebido "
+                f"{arch_dict['architecture_family']!r}.",
+                reason="frontier_moe_requires_moe_family",
+            )
+        if active_params >= total_params:
+            raise PretrainingArchContractError(
+                "Faixa FRONTIER_MOE exige active_params < total_params "
+                f"(recebido active={active_params}, total={total_params}).",
+                reason="frontier_moe_requires_sparse_active_params",
+            )
+        if arch_dict["router_z_loss_coeff"] <= 0.0:
+            raise PretrainingArchContractError(
+                "Faixa FRONTIER_MOE exige router_z_loss_coeff > 0.",
+                reason="frontier_moe_requires_router_z_loss",
+            )
+        if mup_dict["mup_enabled"] and not mup_dict["coordinate_check_passed"]:
+            raise PretrainingArchContractError(
+                "Coordinate check μP deve ser aprovado quando mup_enabled=True.",
+                reason="frontier_moe_mup_coordinate_check_not_passed",
+            )
+        return
+
+    raise PretrainingArchContractError(
+        f"Faixa de escala não suportada: {tier!r}.",
+        reason="unsupported_scale_tier",
+    )
+
+
+def _validate_optimizer_partition(opt: OptimizerPartitionSpec) -> None:
+    opt_dict = opt.to_canonical_dict()
+    if opt_dict["lr_schedule"] != REQUIRED_LR_SCHEDULE:
+        raise PretrainingArchContractError(
+            f"Contrato exige lr_schedule=='{REQUIRED_LR_SCHEDULE}'; "
+            f"recebido {opt_dict['lr_schedule']!r}.",
+            reason="non_wsd_lr_schedule_rejected",
+        )
+
+    muon_groups = tuple(opt_dict["muon_param_groups"])
+    adamw_groups = tuple(opt_dict["adamw_param_groups"])
+
+    overlap = sorted(set(muon_groups) & set(adamw_groups))
+    if overlap:
+        raise PretrainingArchContractError(
+            f"Partição Muon/AdamW deve ser estritamente disjunta; sobreposição em: {overlap}.",
+            reason="overlapping_optimizer_param_groups",
+        )
+
+    for group in muon_groups:
+        if any(token in group for token in FORBIDDEN_MUON_GROUP_TOKENS):
+            raise PretrainingArchContractError(
+                f"Muon é permitido exclusivamente para matrizes 2D ocultas; grupo proibido "
+                f"detectado em muon_param_groups: {group!r}.",
+                reason="muon_forbidden_param_group",
+            )
+
+    has_embeddings = any("embed" in g for g in adamw_groups)
+    has_lm_head = any("lm_head" in g for g in adamw_groups)
+    has_1d_or_norm_bias = any(("1d" in g or "norm" in g or "bias" in g) for g in adamw_groups)
+    if not (has_embeddings and has_lm_head and has_1d_or_norm_bias):
+        raise PretrainingArchContractError(
+            "AdamW deve cobrir explicitamente embeddings, lm_head e parâmetros 1D "
+            f"(normas/bias); recebido {adamw_groups!r}.",
+            reason="incomplete_adamw_param_coverage",
+        )
+
+
+def _validate_numeric_precision(precision: NumericPrecisionSpec) -> None:
+    prec_dict = precision.to_canonical_dict()
+    if prec_dict["compute_dtype"] not in ALLOWED_COMPUTE_DTYPES:
+        raise PretrainingArchContractError(
+            f"compute_dtype deve estar em {sorted(ALLOWED_COMPUTE_DTYPES)}; "
+            f"recebido {prec_dict['compute_dtype']!r}.",
+            reason="invalid_compute_dtype",
+        )
+    if prec_dict["master_accumulator_dtype"] != REQUIRED_MASTER_ACCUMULATOR_DTYPE:
+        raise PretrainingArchContractError(
+            f"master_accumulator_dtype deve ser '{REQUIRED_MASTER_ACCUMULATOR_DTYPE}'; "
+            f"recebido {prec_dict['master_accumulator_dtype']!r}.",
+            reason="non_fp32_master_accumulator_rejected",
+        )
+    if prec_dict["z_loss_coeff"] <= 0.0:
+        raise PretrainingArchContractError(
+            f"z_loss_coeff deve ser estritamente positivo (> 0); "
+            f"recebido {prec_dict['z_loss_coeff']!r}.",
+            reason="missing_or_non_positive_z_loss",
+        )
+
+
+def validate_arch_optimizer_contract(
+    contract: PretrainingArchitectureOptimizerContract,
+) -> PretrainingArchitectureOptimizerContract:
+    """Valida em modo fail-closed o contrato de arquitetura, μP, WSD, Muon/AdamW e precisão."""
+    if not isinstance(contract, PretrainingArchitectureOptimizerContract):
+        raise PretrainingArchContractError(
+            "Contrato deve ser uma instância válida de PretrainingArchitectureOptimizerContract.",
+            reason="invalid_pretraining_arch_contract_type",
+        )
+    if contract.schema_version != PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION:
+        raise PretrainingArchContractError(
+            f"schema_version não suportada: {contract.schema_version!r}.",
+            reason="unsupported_pretraining_contract_schema_version",
+        )
+    if not isinstance(contract.architecture, ArchitectureSpec):
+        raise PretrainingArchContractError(
+            "architecture deve ser uma instância válida de ArchitectureSpec.",
+            reason="invalid_architecture_spec",
+        )
+    if not isinstance(contract.mup_coordinate_check, MuPCoordinateCheckSpec):
+        raise PretrainingArchContractError(
+            "mup_coordinate_check deve ser uma instância válida de MuPCoordinateCheckSpec.",
+            reason="invalid_mup_coordinate_check_spec",
+        )
+    if not isinstance(contract.optimizer_partition, OptimizerPartitionSpec):
+        raise PretrainingArchContractError(
+            "optimizer_partition deve ser uma instância válida de OptimizerPartitionSpec.",
+            reason="invalid_optimizer_partition_spec",
+        )
+    if not isinstance(contract.numeric_precision, NumericPrecisionSpec):
+        raise PretrainingArchContractError(
+            "numeric_precision deve ser uma instância válida de NumericPrecisionSpec.",
+            reason="invalid_numeric_precision_spec",
+        )
+
+    _validate_scale_tier_and_architecture(contract.architecture, contract.mup_coordinate_check)
+    _validate_optimizer_partition(contract.optimizer_partition)
+    _validate_numeric_precision(contract.numeric_precision)
+    return contract
+
+
+__all__ = [
+    "ALLOWED_COMPUTE_DTYPES",
+    "ALLOWED_FRONTIER_MOE_FAMILIES",
+    "DEBUG_MUP_MAX_PARAMS",
+    "DEBUG_MUP_MIN_PARAMS",
+    "FORBIDDEN_MUON_GROUP_TOKENS",
+    "FRONTIER_MOE_MIN_PARAMS",
+    "LOCAL_FIRST_MAX_PARAMS",
+    "LOCAL_FIRST_MIN_PARAMS",
+    "PRETRAINING_ARCH_CONTRACT_SCHEMA_VERSION",
+    "REQUIRED_LOCAL_FIRST_ATTENTION",
+    "REQUIRED_LOCAL_FIRST_TRANSFER_LADDER_M",
+    "REQUIRED_LR_SCHEDULE",
+    "REQUIRED_MASTER_ACCUMULATOR_DTYPE",
+    "ArchitectureSpec",
+    "MuPCoordinateCheckSpec",
+    "NumericPrecisionSpec",
+    "OptimizerPartitionSpec",
+    "PretrainingArchContractError",
+    "PretrainingArchitectureOptimizerContract",
+    "ScaleTier",
+    "validate_arch_optimizer_contract",
+]

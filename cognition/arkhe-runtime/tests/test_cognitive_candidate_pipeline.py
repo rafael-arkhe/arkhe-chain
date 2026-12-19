@@ -64,6 +64,15 @@ from arkhe_runtime.experiment_contract import (
     PromptConfigIdentity,
     ScopeAuthorityViolationError,
 )
+from arkhe_runtime.pretraining_arch_contract import (
+    ArchitectureSpec,
+    MuPCoordinateCheckSpec,
+    NumericPrecisionSpec,
+    OptimizerPartitionSpec,
+    PretrainingArchContractError,
+    PretrainingArchitectureOptimizerContract,
+    ScaleTier,
+)
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
@@ -934,3 +943,158 @@ def test_pipeline_requires_canonical_experiment_contract() -> None:
     assert cycle_result.final_stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
     assert cycle_result.global_agi_validated is False
     assert cycle_result.operational_authority_granted is False
+
+
+def test_candidate_pipeline_rejects_unvalidated_pretraining_arch_contract() -> None:
+    """Pipeline consumidor F3 rejeita fail-closed manifesto com contrato de pré-treinamento ausente ou inválido."""
+    roster = _make_roster()
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+
+    valid_contract = PretrainingArchitectureOptimizerContract(
+        architecture=ArchitectureSpec(
+            scale_tier=ScaleTier.LOCAL_FIRST,
+            architecture_family="dense_transformer",
+            total_params=3_000_000_000,
+            active_params=3_000_000_000,
+            attention_type="GQA",
+            qk_norm=True,
+            qat_or_bitllm_compatible=True,
+            mup_enabled=True,
+        ),
+        mup_coordinate_check=MuPCoordinateCheckSpec(
+            mup_enabled=True,
+            coordinate_check_passed=True,
+            transfer_ladder_scales_m=(50, 200, 500),
+            transfer_ladder_widths=(512, 1024, 2048),
+            optimal_lr_drift=0.05,
+            max_optimal_lr_drift=0.15,
+            hyperparams_exported=True,
+        ),
+        optimizer_partition=OptimizerPartitionSpec(
+            lr_schedule="WSD",
+            warmup_steps=1_000,
+            stable_steps=20_000,
+            decay_steps=4_000,
+            muon_param_groups=("hidden_2d_attn", "hidden_2d_mlp"),
+            adamw_param_groups=("embeddings", "lm_head", "norm_1d", "bias_1d"),
+        ),
+        numeric_precision=NumericPrecisionSpec(
+            compute_dtype="FP8",
+            master_accumulator_dtype="FP32",
+            z_loss_coeff=1e-4,
+        ),
+    )
+
+    # 1. Pipeline com require_pretraining_arch_contract=True rejeita manifesto sem contrato
+    manifest_without_contract = _make_manifest()
+    baseline_without = _make_baseline(manifest_without_contract)
+    with pytest.raises(PretrainingArchContractError) as exc_missing:
+        CognitiveCandidatePipeline(
+            manifest=manifest_without_contract,
+            roster=roster,
+            baseline=baseline_without,
+            budget=CandidateCycleBudget(),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+            require_pretraining_arch_contract=True,
+        )
+    assert exc_missing.value.reason == "missing_pretraining_arch_contract"
+
+    # 2. Manifesto com contrato inválido (sem escada 50M->200M->500M ou Muon em embeddings) é rejeitado
+    unvalidated_ladder_contract = replace(
+        valid_contract,
+        mup_coordinate_check=replace(
+            valid_contract.mup_coordinate_check,
+            coordinate_check_passed=False,
+            transfer_ladder_scales_m=(50, 200),
+            transfer_ladder_widths=(512, 1024),
+        ),
+    )
+    bad_manifest = replace(
+        manifest_without_contract,
+        pretraining_arch_contract=unvalidated_ladder_contract,
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_pipeline_bad:
+        CognitiveCandidatePipeline(
+            manifest=bad_manifest,
+            roster=roster,
+            baseline=baseline_without,
+            budget=CandidateCycleBudget(),
+            key_registry=registry,
+            evaluator_private_key_hex=priv_hex,
+        )
+    assert exc_pipeline_bad.value.reason == "mup_hyperparam_export_without_coordinate_check"
+
+    with pytest.raises(PretrainingArchContractError):
+        CanonicalCandidateIntake.from_experiment_contract(
+            _make_proposal(baseline_without),
+            bad_manifest,
+        )
+
+    # 3. Contrato válido passa ponta a ponta e decide_promotion rejeita current_manifest inválido/sem contrato
+    valid_manifest = replace(manifest_without_contract, pretraining_arch_contract=valid_contract)
+    valid_baseline = _make_baseline(valid_manifest)
+    pipeline = CognitiveCandidatePipeline(
+        manifest=valid_manifest,
+        roster=roster,
+        baseline=valid_baseline,
+        budget=CandidateCycleBudget(),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+        require_pretraining_arch_contract=True,
+    )
+    ckpt = pipeline.create_pre_promotion_checkpoint(recorded_at=1_700_000_050)
+    intake = pipeline.bind_candidate(_make_proposal(valid_baseline))
+    _, verdict = pipeline.evaluate_candidate(
+        intake,
+        _make_eval_input(),
+        measured_at=1_700_000_100,
+        expires_at=1_700_003_600,
+        now=1_700_000_120,
+    )
+    assert verdict.status is ProtocolVerdictStatus.PASSED
+
+    muon_bad_manifest = replace(
+        valid_manifest,
+        pretraining_arch_contract=replace(
+            valid_contract,
+            optimizer_partition=replace(
+                valid_contract.optimizer_partition,
+                muon_param_groups=("hidden_2d_mlp", "embeddings"),
+            ),
+        ),
+    )
+    with pytest.raises(PretrainingArchContractError) as exc_decide_bad:
+        pipeline.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            current_manifest=muon_bad_manifest,
+        )
+    assert exc_decide_bad.value.reason in {
+        "overlapping_optimizer_param_groups",
+        "muon_forbidden_param_group",
+    }
+
+    with pytest.raises(PretrainingArchContractError) as exc_decide_missing:
+        pipeline.decide_promotion(
+            intake,
+            verdict,
+            checkpoint=ckpt,
+            decided_at=1_700_000_200,
+            current_manifest=manifest_without_contract,
+        )
+    assert exc_decide_missing.value.reason == "missing_pretraining_arch_contract"
+
+    decision = pipeline.decide_promotion(
+        intake,
+        verdict,
+        checkpoint=ckpt,
+        decided_at=1_700_000_200,
+    )
+    assert decision.promoted is True
+    assert decision.stage is CandidateStage.PROMOTED_TECHNICAL_SCOPE
+    assert decision.global_agi_validated is False
+    assert decision.operational_authority_granted is False
