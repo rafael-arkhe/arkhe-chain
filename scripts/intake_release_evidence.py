@@ -329,6 +329,8 @@ def build_podman_bundle_from_report(
             raw.get("executed_at_utc") or raw.get("verified_at_utc") or _utc_now_iso()
         ),
     }
+    if ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY in raw:
+        payload[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY] = raw[ev.TARGET_SANDBOX_OOD_EVIDENCE_KEY]
     return attach_signature_metadata(
         payload,
         signature_scheme="cosign-oidc-bundle-v0.3",

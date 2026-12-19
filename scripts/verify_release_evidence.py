@@ -1417,6 +1417,189 @@ def _validate_windows_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]
         )
 
 
+def validate_target_sandbox_ood_evidence(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+) -> TargetSandboxOodEvidence | None:
+    """Valida fail-closed a evidência OOD e recuperação autônoma no sandbox alvo.
+
+    Remove qualquer dispensa de evidência OOD em modo release, exigindo
+    `target_sandbox_ood_evidence` com backend de sandbox alvo aprovado, cenários de
+    falha OOD aprovados, recuperação autônoma verificada, fallback desabilitado e
+    digest SHA-256 não-zero.
+    """
+    initial_error_count = len(errors)
+
+    for waiver_flag in OOD_WAIVER_FLAGS:
+        if bundle.get(waiver_flag) is True:
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN,
+                waiver_flag,
+                f"OOD sandbox recovery waiver flag {waiver_flag!r} is forbidden in release mode",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+                TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+                "Release mode forbids waiving TargetSandboxOodEvidence",
+            )
+
+    raw = bundle.get(TARGET_SANDBOX_OOD_EVIDENCE_KEY)
+    if not isinstance(raw, dict) or not raw:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            "Missing required target_sandbox_ood_evidence proving autonomous OOD recovery in target sandbox",
+        )
+        return None
+
+    for waiver_flag in OOD_WAIVER_FLAGS:
+        if raw.get(waiver_flag) is True:
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN,
+                f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.{waiver_flag}",
+                f"OOD sandbox recovery waiver flag {waiver_flag!r} is forbidden in release mode",
+            )
+            _add_error(
+                errors,
+                EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+                TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+                "Release mode forbids waiving TargetSandboxOodEvidence",
+            )
+
+    pre_telemetry_errors = len(errors)
+    _validate_not_observational_telemetry(raw, errors)
+    if len(errors) > pre_telemetry_errors:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            "Observational telemetry cannot substitute TargetSandboxOodEvidence",
+        )
+
+    extra_keys = sorted(set(raw.keys()) - TARGET_SANDBOX_OOD_EVIDENCE_ALLOWED_KEYS)
+    if extra_keys:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            TARGET_SANDBOX_OOD_EVIDENCE_KEY,
+            f"Unexpected properties in target_sandbox_ood_evidence: {extra_keys!r}",
+        )
+
+    backend = raw.get("sandbox_backend")
+    if (
+        not isinstance(backend, str)
+        or backend not in OOD_SANDBOX_ALLOWED_BACKENDS
+        or _contains_forbidden_token(backend) is not None
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_BACKEND_INVALID,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.sandbox_backend",
+            f"sandbox_backend must be one of {OOD_SANDBOX_ALLOWED_BACKENDS!r} (got {backend!r})",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.sandbox_backend",
+            "Target sandbox backend is missing or invalid for OOD recovery evidence",
+        )
+
+    scenarios_passed = raw.get("ood_fault_scenarios_passed")
+    if (
+        not isinstance(scenarios_passed, int)
+        or isinstance(scenarios_passed, bool)
+        or scenarios_passed < OOD_SANDBOX_MIN_FAULT_SCENARIOS
+    ):
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.ood_fault_scenarios_passed",
+            f"ood_fault_scenarios_passed must be an integer >= {OOD_SANDBOX_MIN_FAULT_SCENARIOS}",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.ood_fault_scenarios_passed",
+            "Target sandbox OOD fault scenarios are missing or insufficient",
+        )
+
+    recovery_verified = raw.get("autonomous_recovery_verified")
+    if recovery_verified is not True:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.autonomous_recovery_verified",
+            "autonomous_recovery_verified must be true",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.autonomous_recovery_verified",
+            "Autonomous OOD recovery in target sandbox is not verified",
+        )
+
+    fallback_disabled = raw.get("fallback_disabled")
+    if fallback_disabled is not True:
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.fallback_disabled",
+            "fallback_disabled must be true (permissive fallback forbidden in release mode)",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.fallback_disabled",
+            "Target sandbox OOD evidence requires fallback_disabled=true",
+        )
+
+    ev_sha = raw.get("evidence_sha256")
+    if ev_sha == ZERO_SHA256:
+        _add_error(
+            errors,
+            EVIDENCE_ZERO_SHA256_FORBIDDEN,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "evidence_sha256 must not be all-zero SHA-256",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "Target sandbox OOD evidence_sha256 cannot be all-zero placeholder",
+        )
+    elif not isinstance(ev_sha, str) or not HEX64_RE.match(ev_sha):
+        _add_error(
+            errors,
+            "EVIDENCE_SHA256_INVALID",
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "evidence_sha256 must be a non-zero 64-char lowercase hex SHA-256 digest",
+        )
+        _add_error(
+            errors,
+            EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING,
+            f"{TARGET_SANDBOX_OOD_EVIDENCE_KEY}.evidence_sha256",
+            "Target sandbox OOD evidence_sha256 is missing or invalid",
+        )
+
+    if len(errors) > initial_error_count:
+        return None
+
+    assert isinstance(backend, str)
+    assert isinstance(scenarios_passed, int)
+    assert isinstance(ev_sha, str)
+    return TargetSandboxOodEvidence(
+        sandbox_backend=backend,
+        ood_fault_scenarios_passed=scenarios_passed,
+        autonomous_recovery_verified=True,
+        fallback_disabled=True,
+        evidence_sha256=ev_sha,
+    )
+
+
 def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]) -> None:
     if bundle.get("gate") != "podman_runtime_containment":
         _add_error(
@@ -1496,6 +1679,7 @@ def _validate_podman_bundle(bundle: dict[str, Any], errors: list[dict[str, Any]]
             "executed_at_utc",
             "Invalid UTC ISO-8601 timestamp",
         )
+    validate_target_sandbox_ood_evidence(bundle, errors)
 
 
 def _validate_acal_tau_label(

@@ -509,6 +509,13 @@ class EvidenceHarnessesTests(unittest.TestCase):
                         "vectors": [{"id": f"v-{i}", "status": "PASS"} for i in range(22)],
                         "seccomp": {"actual_sha256": ev.PODMAN_PINNED_SECCOMP_SHA256},
                         "teardown": {"clean": True},
+                        "target_sandbox_ood_evidence": {
+                            "sandbox_backend": "podman-rootless",
+                            "ood_fault_scenarios_passed": 6,
+                            "autonomous_recovery_verified": True,
+                            "fallback_disabled": True,
+                            "evidence_sha256": "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812",
+                        },
                     }
                 ),
                 encoding="utf-8",
