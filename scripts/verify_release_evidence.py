@@ -27,7 +27,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 EVALUATION_SCHEMA = "arkhe-release-train-evaluation/v1"
 SIGNATURE_SCHEMA = "arkhe-evidence-signature/v1"
@@ -243,6 +243,57 @@ EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+
+TARGET_SANDBOX_OOD_EVIDENCE_KEY = "target_sandbox_ood_evidence"
+OOD_SANDBOX_ALLOWED_BACKENDS: tuple[str, ...] = (
+    "landlock-lsm",
+    "firecracker-microvm",
+    "podman-rootless",
+)
+OOD_SANDBOX_MIN_FAULT_SCENARIOS = 1
+TARGET_SANDBOX_OOD_EVIDENCE_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "sandbox_backend",
+        "ood_fault_scenarios_passed",
+        "autonomous_recovery_verified",
+        "fallback_disabled",
+        "evidence_sha256",
+    }
+)
+OOD_WAIVER_FLAGS: tuple[str, ...] = (
+    "skip_ood_evidence",
+    "waive_ood_evidence",
+    "allow_missing_ood_evidence",
+    "ood_evidence_waived",
+    "bypass_ood_sandbox_check",
+)
+
+EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING = "EVIDENCE_OOD_SANDBOX_RECOVERY_MISSING"
+EVIDENCE_OOD_SANDBOX_BACKEND_INVALID = "EVIDENCE_OOD_SANDBOX_BACKEND_INVALID"
+EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT = "EVIDENCE_OOD_SANDBOX_SCENARIOS_INSUFFICIENT"
+EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED = "EVIDENCE_OOD_SANDBOX_RECOVERY_UNVERIFIED"
+EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED = "EVIDENCE_OOD_SANDBOX_FALLBACK_ENABLED"
+EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN = "EVIDENCE_OOD_SANDBOX_WAIVER_FORBIDDEN"
+
+
+class TargetSandboxOodEvidence(NamedTuple):
+    """Contrato de evidência OOD e recuperação autônoma no sandbox alvo para release."""
+
+    sandbox_backend: str
+    ood_fault_scenarios_passed: int
+    autonomous_recovery_verified: bool
+    fallback_disabled: bool
+    evidence_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa a evidência OOD no sandbox alvo para dicionário JSON."""
+        return {
+            "sandbox_backend": self.sandbox_backend,
+            "ood_fault_scenarios_passed": self.ood_fault_scenarios_passed,
+            "autonomous_recovery_verified": self.autonomous_recovery_verified,
+            "fallback_disabled": self.fallback_disabled,
+            "evidence_sha256": self.evidence_sha256,
+        }
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
