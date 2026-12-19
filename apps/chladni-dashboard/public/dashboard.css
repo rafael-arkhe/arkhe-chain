@@ -279,13 +279,25 @@ header p {
 .evidence-row {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
   padding: 6px 0;
   border-bottom: 1px solid var(--border);
   font-size: 0.78em;
 }
 .evidence-row:last-child { border-bottom: none; }
 .evidence-label { color: var(--text-dim); }
-.evidence-value { color: var(--evidence); font-family: monospace; font-size: 0.9em; }
+.evidence-value { color: var(--evidence); font-family: monospace; font-size: 0.9em; text-align: right; }
+.evidence-value.text-success { color: var(--success); }
+.evidence-value.text-warning { color: var(--warning); }
+.evidence-value.text-danger { color: var(--danger); }
+.evidence-value.text-dim { color: var(--text-dim); }
+#nominalSuccessRate, #oodRecoveryRate, #oodRecoveryEpisodes, #oodRecoveryStatus {
+  white-space: nowrap;
+  flex-shrink: 0;
+  overflow-wrap: normal;
+  max-width: none;
+}
 .fail-closed-indicator {
   display: flex;
   align-items: center;

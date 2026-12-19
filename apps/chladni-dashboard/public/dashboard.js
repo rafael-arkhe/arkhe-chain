@@ -1,4 +1,4 @@
-import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError} from './protocol.js';
+import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError,OOD_RECOVERY_STATUS,normalizeOodRecoveryMetric} from './protocol.js';
 import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
@@ -47,35 +47,129 @@ async function loadI18nBundle() {
 // ═══════════════════════════════════════════════════════════════
 // STATE — centralized, observable, validated
 // ═══════════════════════════════════════════════════════════════
-const state = {
-  connection: 'disconnected', // disconnected | connecting | connected | reconnecting
-  reconnectAttempts: 0,
-  lastMessageAt: 0,
-  messageRate: 0,
-  latencySamples: [],
-  phiHistory: [],
-  dsaHistory: [],
-  confHistory: [],
-  latencyHistory: [],
-  evidence: {
-    count: null,
-    verified: null,
-    pending: null,
-    rejected: null,
-    werCount: null,
-    lastHash: null,
-    linked: null,
-    mmrRoot: null,
-    mmrLeaves: null,
+const hasDom = typeof document !== 'undefined' && typeof window !== 'undefined';
+
+export function createDashboardState() {
+  return {
+    connection: 'disconnected', // disconnected | connecting | connected | reconnecting
+    reconnectAttempts: 0,
+    lastMessageAt: 0,
+    messageRate: 0,
+    latencySamples: [],
+    phiHistory: [],
+    dsaHistory: [],
+    confHistory: [],
+    latencyHistory: [],
+    evidence: {
+      count: null,
+      pending: null,
+      rejected: null,
+      werCount: null,
+      lastHash: null,
+      linked: null,
+      mmrRoot: null,
+      mmrLeaves: null,
+    },
+    oodRecovery: normalizeOodRecoveryMetric(null),
+    gate: {
+      status: 'UNKNOWN',
+      reason: '',
+      failClosed: null,
+      authority: 'none',
+      updatedAt: 0,
+    },
+  };
+}
+
+const state = createDashboardState();
+
+const OOD_STATUS_I18N = {
+  [OOD_RECOVERY_STATUS.NO_EVIDENCE]: {
+    key: 'chladni.runtime.ood_status_no_evidence',
+    fallback: 'Sem evidência OOD',
+    className: 'evidence-value text-warning',
   },
-  gate: {
-    status: 'UNKNOWN',
-    reason: '',
-    failClosed: null,
-    authority: 'none',
-    updatedAt: 0,
+  [OOD_RECOVERY_STATUS.HEALTHY]: {
+    key: 'chladni.runtime.ood_status_healthy',
+    fallback: 'Recuperação OOD estável',
+    className: 'evidence-value text-success',
+  },
+  [OOD_RECOVERY_STATUS.DEGRADED]: {
+    key: 'chladni.runtime.ood_status_degraded',
+    fallback: 'Recuperação OOD degradada',
+    className: 'evidence-value text-warning',
+  },
+  [OOD_RECOVERY_STATUS.CRITICAL]: {
+    key: 'chladni.runtime.ood_status_critical',
+    fallback: 'Regressão crítica OOD',
+    className: 'evidence-value text-danger',
   },
 };
+
+export function applyOodRecoveryMetric(targetState, rawMetric) {
+  const normalized = normalizeOodRecoveryMetric(rawMetric);
+  targetState.oodRecovery = normalized;
+  return normalized;
+}
+
+export function formatOodRecoveryView(rawMetric, lookup = translateIfLoaded) {
+  const metric = normalizeOodRecoveryMetric(rawMetric);
+  const resolve = (key, fallback) => (typeof lookup === 'function' ? lookup(key) : null) || fallback;
+  const statusMeta = OOD_STATUS_I18N[metric.status] || OOD_STATUS_I18N[OOD_RECOVERY_STATUS.NO_EVIDENCE];
+  const nominalRateText = metric.nominalSuccessRate === null
+    ? '—'
+    : `${(metric.nominalSuccessRate * 100).toFixed(1)}%`;
+  const nominalClassName = metric.nominalSuccessRate === null
+    ? 'evidence-value text-dim'
+    : metric.nominalSuccessRate >= 0.9
+      ? 'evidence-value text-success'
+      : metric.nominalSuccessRate >= 0.7
+        ? 'evidence-value text-warning'
+        : 'evidence-value text-danger';
+  const hasOodEvidence = metric.status !== OOD_RECOVERY_STATUS.NO_EVIDENCE && metric.oodRecoveryRate !== null;
+  const oodRecoveryRateText = hasOodEvidence
+    ? `${(metric.oodRecoveryRate * 100).toFixed(1)}%`
+    : OOD_RECOVERY_STATUS.NO_EVIDENCE;
+  return {
+    metric,
+    nominalRateText,
+    nominalClassName,
+    oodRecoveryRateText,
+    oodRecoveryClassName: statusMeta.className,
+    oodEpisodesText: `${metric.oodRecovered}/${metric.oodEpisodes}`,
+    statusCode: metric.status,
+    statusLabel: resolve(statusMeta.key, statusMeta.fallback),
+    statusClassName: statusMeta.className,
+  };
+}
+
+export function renderOodRecoveryPanel(rawMetric, doc = hasDom ? document : null, lookup = translateIfLoaded) {
+  const view = formatOodRecoveryView(rawMetric, lookup);
+  if (!doc || typeof doc.getElementById !== 'function') return view;
+  const nominalEl = doc.getElementById('nominalSuccessRate');
+  const oodRateEl = doc.getElementById('oodRecoveryRate');
+  const oodEpisodesEl = doc.getElementById('oodRecoveryEpisodes');
+  const oodStatusEl = doc.getElementById('oodRecoveryStatus');
+  if (nominalEl) {
+    nominalEl.textContent = view.nominalRateText;
+    nominalEl.className = view.nominalClassName;
+  }
+  if (oodRateEl) {
+    oodRateEl.textContent = view.oodRecoveryRateText;
+    oodRateEl.className = view.oodRecoveryClassName;
+  }
+  if (oodEpisodesEl) {
+    oodEpisodesEl.textContent = view.oodEpisodesText;
+  }
+  if (oodStatusEl) {
+    oodStatusEl.textContent = view.statusLabel;
+    oodStatusEl.className = view.statusClassName;
+    if (typeof oodStatusEl.setAttribute === 'function') {
+      oodStatusEl.setAttribute('data-ood-status', view.statusCode);
+    }
+  }
+  return view;
+}
 
 const MAX_HISTORY = 60;
 
@@ -213,7 +307,7 @@ function drawTree(ctx, x0, x1, y, levelH, r) {
 // ═══════════════════════════════════════════════════════════════
 // CHLADNI VISUALIZER — Three.js with particle flow + 2D fallback
 // ═══════════════════════════════════════════════════════════════
-const canvas = document.getElementById('chladniCanvas');
+const canvas = hasDom ? document.getElementById('chladniCanvas') : null;
 let ctx2d = null;
 let animFrame;
 const viz = { time: 0, r: 0.5, phi: 0.8, threat: 0, mode: '2d' };
@@ -470,9 +564,11 @@ function drawChladni(t, r) {
   ctx2d.putImageData(imageData, 0, 0);
 }
 
-initVisualizer();
-onResize();
-window.addEventListener('resize', onResize);
+if (hasDom) {
+  initVisualizer();
+  onResize();
+  window.addEventListener('resize', onResize);
+}
 
 // ═══════════════════════════════════════════════════════════════
 // HOVER & KEYBOARD SUBSTRATE INSPECTOR (WCAG 2.2 SC 2.1.1 / G202)
@@ -565,8 +661,10 @@ function initSubstrateInspector() {
   }
 }
 
-initSubstrateInspector();
-if (viz.mode === 'three') initHover();
+if (hasDom) {
+  initSubstrateInspector();
+  if (viz.mode === 'three') initHover();
+}
 function initHover() {
   if (!raycaster) return;
   const tip = document.getElementById('conceptTip');
@@ -604,7 +702,7 @@ let ws = null;
 let reconnectTimer = null;
 let intentionalClose=false, probeStartedAt=null, probeTimer=null, staleTimer=null, connectDeadline=null, openedAt=0;
 const replayedTopics=new Set();
-const log = document.getElementById('event-log');
+const log = hasDom ? document.getElementById('event-log') : null;
 const MAX_LOG_ENTRIES = 100;
 const streamBuffer = new LiveStreamBuffer({ maxSize: MAX_LOG_ENTRIES });
 const streamFilterState = {
@@ -1050,6 +1148,11 @@ function handleCathedralStats(data) {
     case 'contingency_status':
       renderStats({ contingency_status: v });
       break;
+    case 'ood_recovery':
+    case 'oodRecovery':
+      applyOodRecoveryMetric(state, v);
+      renderOodRecoveryPanel(state.oodRecovery);
+      break;
   }
 }
 
@@ -1062,8 +1165,18 @@ function handleEvidenceSignal(data) {
       el('evidenceCount').textContent = v;
       break;
     case 'evidence_verified':
-      state.evidence.verified = v;
-      el('evidenceVerified').textContent = v;
+      if (Number.isSafeInteger(state.evidence.count) && state.evidence.count > 0 && v <= state.evidence.count) {
+        applyOodRecoveryMetric(state, {
+          ...state.oodRecovery,
+          nominalSuccessRate: v / state.evidence.count,
+        });
+        renderOodRecoveryPanel(state.oodRecovery);
+      }
+      break;
+    case 'ood_recovery':
+    case 'oodRecovery':
+      applyOodRecoveryMetric(state, v);
+      renderOodRecoveryPanel(state.oodRecovery);
       break;
     case 'evidence_pending':
       state.evidence.pending = v;
@@ -1287,6 +1400,10 @@ function renderStats(s) {
     el('cathStatus').textContent = s.orchestrator_status;
     el('cathStatus').className = 'value ' + (s.orchestrator_status === 'NOMINAL' ? 'green' : s.orchestrator_status === 'DEGRADED' ? 'red' : 'yellow');
   }
+  if (Object.prototype.hasOwnProperty.call(s, 'ood_recovery') || Object.prototype.hasOwnProperty.call(s, 'oodRecovery')) {
+    applyOodRecoveryMetric(state, Object.prototype.hasOwnProperty.call(s, 'ood_recovery') ? s.ood_recovery : s.oodRecovery);
+    renderOodRecoveryPanel(state.oodRecovery);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1374,6 +1491,7 @@ function toggleShortcuts() {
   syncShortcutToggleUI();
 }
 
+if (hasDom) {
 document.addEventListener('keydown', (e) => {
   // Require Alt+Shift modifiers per WCAG 2.2 SC 2.1.4 and ignore when typing in interactive controls
   if (e.repeat || e.ctrlKey || e.metaKey || !e.altKey || !e.shiftKey || e.target?.closest?.('input,textarea,select,button,a,[contenteditable]')) return;
@@ -1417,6 +1535,7 @@ document.addEventListener('keydown', (e) => {
       break;
   }
 });
+}
 
 // ═══════════════════════════════════════════════════════════════
 // UTILITIES: export, copy, theme
@@ -1429,6 +1548,7 @@ function exportState() {
     exported_at: new Date().toISOString(),
     connection: state.connection,
     evidence: state.evidence,
+    oodRecovery: state.oodRecovery,
     gate: state.gate,
     history: {
       phi: state.phiHistory,
@@ -1461,6 +1581,7 @@ function toggleTheme() {
   try { localStorage.setItem('arkhe-theme', document.body.classList.contains('light') ? 'light' : 'dark'); } catch (e) {}
 }
 
+if (hasDom) {
 // Restore theme preference
 try {
   if (localStorage.getItem('arkhe-theme') === 'light') document.body.classList.add('light');
@@ -1471,6 +1592,7 @@ try {
 // ═══════════════════════════════════════════════════════════════
 renderSubstratesList();
 initEventStreamControls();
+renderOodRecoveryPanel(state.oodRecovery);
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 const shortcutToggleEl = document.getElementById('shortcutToggle');
@@ -1491,9 +1613,11 @@ loadI18nBundle().finally(() => {
   document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
   syncShortcutToggleUI();
   syncEventStreamControls();
+  renderOodRecoveryPanel(state.oodRecovery);
   updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
   refreshIntegration();
   staleTimer=setInterval(refreshIntegration,15000);
   connect();
 });
 animate();
+}
