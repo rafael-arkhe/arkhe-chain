@@ -804,6 +804,18 @@ pub trait PaginatedEpisodicReceiptReader: EpisodicReceiptReader {
     ) -> Result<EpisodeWindowPage, String>;
 }
 
+fn is_eval_result_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "episodicevalresult"
+            | "episodic_eval_result"
+            | "episodic-eval-result"
+            | "evalresult"
+            | "eval_result"
+            | "eval-result"
+    )
+}
+
 /// Índice operacional externo de metadados episódicos sustentado por `BoundedEpisodeWindow`.
 ///
 /// Mantém `EpisodicReceiptMetadata` fora do armazenamento evidencial (`WormGraph`),
@@ -813,6 +825,7 @@ pub trait PaginatedEpisodicReceiptReader: EpisodicReceiptReader {
 pub struct EpisodicReceiptIndex {
     graph: Arc<WormGraph>,
     window: RwLock<BoundedEpisodeWindow>,
+    prereg_manifests: RwLock<HashMap<Digest32, SignedPreregManifest>>,
 }
 
 impl EpisodicReceiptIndex {
@@ -821,6 +834,7 @@ impl EpisodicReceiptIndex {
         Self {
             graph,
             window: RwLock::new(BoundedEpisodeWindow::with_default_config()),
+            prereg_manifests: RwLock::new(HashMap::new()),
         }
     }
 
@@ -833,6 +847,7 @@ impl EpisodicReceiptIndex {
         Ok(Self {
             graph,
             window: RwLock::new(window),
+            prereg_manifests: RwLock::new(HashMap::new()),
         })
     }
 
@@ -846,7 +861,113 @@ impl EpisodicReceiptIndex {
         self.window.read().await.stats()
     }
 
+    /// Admite no `WormGraph` um nó de pré-registro assinado (Ed25519) e registra seu manifesto
+    /// verificado para validação posterior de `EpisodicEvalRecord`.
+    pub async fn append_signed_prereg_manifest(
+        &self,
+        manifest: SignedPreregManifest,
+        causal_parents: Vec<Digest32>,
+    ) -> Result<Digest32, EpisodicPreregError> {
+        let envelope = manifest.to_envelope(causal_parents);
+        manifest.verify_signature(envelope.record_hash)?;
+        let record_hash = self
+            .graph
+            .append_verified(envelope)
+            .await
+            .map_err(EpisodicPreregError::StorageError)?;
+        self.prereg_manifests
+            .write()
+            .await
+            .insert(record_hash, manifest);
+        Ok(record_hash)
+    }
+
+    /// Recupera o manifesto de pré-registro assinado associado a `record_hash`, se registrado.
+    pub async fn get_signed_prereg_manifest(
+        &self,
+        record_hash: Digest32,
+    ) -> Option<SignedPreregManifest> {
+        self.prereg_manifests
+            .read()
+            .await
+            .get(&record_hash)
+            .cloned()
+    }
+
+    /// Valida a cadeia ancestral de pré-registro assinado com `timestamp < eval_timestamp`,
+    /// admite o `EpisodicEvalRecord` no `WormGraph` e indexa seus metadados na janela limitada.
+    pub async fn append_eval_result(
+        &self,
+        record: EpisodicEvalRecord,
+    ) -> Result<Digest32, EpisodicPreregError> {
+        let prereg_hash = record.prereg_manifest_hash;
+        if prereg_hash == Digest32::ZERO {
+            return Err(EpisodicPreregError::MissingPreregManifestHash);
+        }
+
+        let parent_env = self
+            .graph
+            .get(prereg_hash)
+            .await
+            .map_err(EpisodicPreregError::StorageError)?
+            .ok_or(EpisodicPreregError::PreregParentNotFound {
+                prereg_manifest_hash: prereg_hash,
+            })?;
+
+        if parent_env.kind != PREREG_MANIFEST_KIND {
+            return Err(EpisodicPreregError::ParentNotSignedPrereg {
+                prereg_manifest_hash: prereg_hash,
+                actual_kind: parent_env.kind,
+            });
+        }
+
+        let prereg_manifest = self
+            .prereg_manifests
+            .read()
+            .await
+            .get(&prereg_hash)
+            .cloned()
+            .ok_or_else(|| EpisodicPreregError::ParentNotSignedPrereg {
+                prereg_manifest_hash: prereg_hash,
+                actual_kind: format!("{} (sem assinatura verificada)", parent_env.kind),
+            })?;
+
+        prereg_manifest.verify_signature(prereg_hash)?;
+        if parent_env.payload_digest != prereg_manifest.payload_digest() {
+            return Err(EpisodicPreregError::InvalidPreregSignature {
+                prereg_manifest_hash: prereg_hash,
+                reason: "payload_digest do envelope no WormGraph diverge do manifesto assinado"
+                    .into(),
+            });
+        }
+
+        if prereg_manifest.timestamp >= record.eval_timestamp {
+            return Err(EpisodicPreregError::NonPriorPreregTimestamp {
+                prereg_manifest_hash: prereg_hash,
+                prereg_timestamp: prereg_manifest.timestamp,
+                eval_timestamp: record.eval_timestamp,
+            });
+        }
+
+        let envelope = record.to_envelope();
+        let causal_parents = envelope.causal_parents.clone();
+        let record_hash = self
+            .graph
+            .append_verified(envelope)
+            .await
+            .map_err(EpisodicPreregError::StorageError)?;
+        self.window
+            .write()
+            .await
+            .insert(record_hash, record.metadata, causal_parents)
+            .map_err(EpisodicPreregError::StorageError)?;
+        Ok(record_hash)
+    }
+
     /// Associa metadados episódicos operacionais a um `record_hash` já admitido no `WormGraph`.
+    ///
+    /// Rejeita em modo fail-closed envelopes de resultado de avaliação, que exigem
+    /// `append_eval_result` com `EpisodicEvalRecord` e ancestral de pré-registro válido.
     pub async fn index_metadata(
         &self,
         record_hash: Digest32,
@@ -855,6 +976,11 @@ impl EpisodicReceiptIndex {
         let Some(env) = self.graph.get(record_hash).await? else {
             return Err("cannot index metadata for unknown record_hash".into());
         };
+        if is_eval_result_kind(&env.kind) {
+            return Err(
+                EpisodicPreregError::EvalResultRequiresPreregRecord { kind: env.kind }.to_string(),
+            );
+        }
         self.window
             .write()
             .await
@@ -863,11 +989,20 @@ impl EpisodicReceiptIndex {
     }
 
     /// Admite um envelope no `WormGraph` e indexa seus metadados episódicos na janela limitada.
+    ///
+    /// Rejeita em modo fail-closed envelopes de resultado de avaliação, que exigem
+    /// `append_eval_result` com `EpisodicEvalRecord` e `prereg_manifest_hash` ancestral válido.
     pub async fn append_and_index(
         &self,
         evidence: EvidenceEnvelope,
         metadata: EpisodicReceiptMetadata,
     ) -> Result<Digest32, String> {
+        if is_eval_result_kind(&evidence.kind) {
+            return Err(EpisodicPreregError::EvalResultRequiresPreregRecord {
+                kind: evidence.kind,
+            }
+            .to_string());
+        }
         let causal_parents = evidence.causal_parents.clone();
         let id = self.graph.append_verified(evidence).await?;
         self.window
