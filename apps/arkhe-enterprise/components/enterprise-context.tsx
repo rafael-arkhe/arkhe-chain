@@ -4,10 +4,10 @@ import { usePathname } from 'next/navigation';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { LogOut, ShieldCheck } from 'lucide-react';
 import {
-  ArkheFooter,
-  ArkheTopbar,
+  AppLauncher,
   resolveSurfaceUrls,
-  userInitials,
+  type ArkheSurfaceId,
+  type SurfaceUrlOverrides,
 } from '@arkhe/ui';
 import { api } from '@intra/lib/client';
 import type { EnterpriseState, Persona, Preferences } from '@intra/lib/enterprise-types';
@@ -22,6 +22,103 @@ type Context = {
 };
 
 const EnterpriseContext = createContext<Context | null>(null);
+
+type TopbarNavItem = {
+  readonly key: string;
+  readonly label: string;
+  readonly href?: string;
+  readonly active?: boolean;
+  readonly onClick?: () => void;
+};
+
+function userInitials(name: string): string {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map(part => part[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+function ArkheTopbar({
+  currentSurface,
+  brandTitle,
+  brandHref = '/',
+  brandIcon,
+  navItems,
+  navLabel = 'Navegação principal',
+  rightSlot,
+  surfaceUrls,
+}: {
+  currentSurface: ArkheSurfaceId;
+  brandTitle: string;
+  brandHref?: string;
+  brandIcon: React.ReactNode;
+  navItems?: readonly TopbarNavItem[];
+  navLabel?: string;
+  rightSlot?: React.ReactNode;
+  surfaceUrls?: SurfaceUrlOverrides;
+}) {
+  return (
+    <header className="arkhe-topbar">
+      <div className="arkhe-topbar-inner">
+        <div className="arkhe-topbar-left">
+          <AppLauncher current={currentSurface} urls={surfaceUrls} />
+          <a className="arkhe-brand" href={brandHref}>
+            <span className="arkhe-brand-badge" aria-hidden="true">
+              {brandIcon}
+            </span>
+            <span className="arkhe-brand-title">{brandTitle}</span>
+          </a>
+        </div>
+        {navItems && navItems.length > 0 ? (
+          <nav className="arkhe-nav" aria-label={navLabel}>
+            {navItems.map(item =>
+              item.href ? (
+                <a
+                  key={item.key}
+                  href={item.href}
+                  className={`arkhe-nav-link${item.active ? ' active' : ''}`}
+                  aria-current={item.active ? 'page' : undefined}
+                >
+                  {item.label}
+                </a>
+              ) : (
+                <button
+                  key={item.key}
+                  type="button"
+                  className={`arkhe-nav-link${item.active ? ' active' : ''}`}
+                  aria-current={item.active ? 'page' : undefined}
+                  onClick={item.onClick}
+                >
+                  {item.label}
+                </button>
+              ),
+            )}
+          </nav>
+        ) : null}
+        {rightSlot ? <div className="arkhe-topbar-right">{rightSlot}</div> : null}
+      </div>
+    </header>
+  );
+}
+
+function ArkheFooter({
+  left,
+  right,
+}: {
+  left: React.ReactNode;
+  right?: React.ReactNode;
+}) {
+  return (
+    <footer className="arkhe-footer">
+      <div className="arkhe-footer-inner">
+        <span>{left}</span>
+        {right ? <span>{right}</span> : null}
+      </div>
+    </footer>
+  );
+}
 
 export function useEnterprise() {
   const value = useContext(EnterpriseContext);
@@ -39,6 +136,8 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
   const path = usePathname();
   const [logoutError, setLogoutError] = useState('');
   const urls = resolveSurfaceUrls();
+  const coreUrl = urls.core || 'http://127.0.0.1:3003';
+  const enterpriseUrl = urls.enterprise || 'http://127.0.0.1:3004';
 
   const userQuery = useQuery({
     queryKey: ['me'],
@@ -70,7 +169,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
   }
 
   if (!userQuery.data) {
-    const loginHref = `${urls.core}/login?next=${encodeURIComponent(urls.enterprise)}`;
+    const loginHref = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
     return (
       <main className="loading">
         <ShieldCheck size={40} />
@@ -119,7 +218,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
     {
       key: 'verificador',
       label: 'Verificador E02',
-      href: `${urls.core}/verificar/e02`,
+      href: `${coreUrl}/verificar/e02`,
       active: false,
     },
     {
@@ -164,7 +263,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
             await api('logout', {});
             clearOnboardingDraft();
             queryClient.clear();
-            window.location.href = `${urls.core}/login?next=${encodeURIComponent(urls.enterprise)}`;
+            window.location.href = `${coreUrl}/login?next=${encodeURIComponent(enterpriseUrl)}`;
           } catch {
             setLogoutError('Não foi possível encerrar a sessão. Tente novamente.');
           }
@@ -208,7 +307,7 @@ export function EnterpriseProvider({ children }: { children: React.ReactNode }) 
         </main>
         <ArkheFooter
           left="Arkhe Enterprise · Evidência verificável · A visualização se adapta ao seu perfil."
-          right={<a href={`${urls.core}/verificar`}>Verificador offline</a>}
+          right={<a href={`${coreUrl}/verificar`}>Verificador offline</a>}
         />
       </div>
     </EnterpriseContext.Provider>
