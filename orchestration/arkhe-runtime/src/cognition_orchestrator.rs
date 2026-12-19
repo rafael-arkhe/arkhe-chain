@@ -8,6 +8,7 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
+    acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{
         authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
@@ -63,7 +64,7 @@ pub struct PerceptionObservationSummary {
 }
 
 /// Resumo serializável da avaliação metacognitiva produzida por `arkhe-metacognition`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetacognitiveAssessmentSummary {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
@@ -73,6 +74,10 @@ pub struct MetacognitiveAssessmentSummary {
     pub sample_count: u32,
     pub uncertainty: String,
     pub assessment_record_digest: Digest32,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
@@ -195,6 +200,10 @@ pub struct CausalSimulationResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Passo resumido de um plano determinístico produzido pelo `arkhe-agent`.
@@ -326,6 +335,10 @@ pub struct RagGroundResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Trait de integração dos motores cognitivos determinísticos no `arkhe-runtime`.
@@ -573,6 +586,7 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+    acal_monitor: Option<Arc<dyn AcalMonitor>>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -597,6 +611,7 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
+            acal_monitor: None,
         }
     }
 
@@ -611,6 +626,15 @@ where
     ) -> Self {
         self.calibration = Some(provider);
         self
+    }
+
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = Some(monitor);
+        self
+    }
+
+    fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
+        self.acal_monitor.as_ref().map(|m| m.snapshot())
     }
 
     fn enforce_containment(
@@ -706,6 +730,9 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(outcome.calibration_status, acal_snapshot.as_ref());
+
         Ok(CausalSimulationResponse {
             target_variable: outcome.target_variable,
             predicted_value_bps: outcome.predicted_value_bps,
@@ -721,6 +748,8 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
     }
 
@@ -867,6 +896,8 @@ where
         }
         record.confidence_bps = assessment.confidence_bps;
         record.uncertainty_note = Some(assessment.uncertainty.clone());
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(assessment.calibration_status, acal_snapshot.as_ref());
         let metacognitive_assessment = MetacognitiveAssessmentSummary {
             confidence_bps: assessment.confidence_bps,
             evidence_coverage_bps: assessment.evidence_coverage_bps,
@@ -876,6 +907,8 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
+            tau_label,
+            acal_snapshot,
         };
 
         let proposal_digest = record.output_digest;
@@ -1025,6 +1058,21 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = acal_snapshot
+            .as_ref()
+            .and_then(|s| s.last_tau_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if rag_response.grounded {
+                    "DERIVADO".to_string()
+                } else {
+                    "NÃO ENCONTRADO".to_string()
+                }
+            });
+
         Ok(RagGroundResponse {
             answer_digest: rag_response.answer_digest,
             grounded: rag_response.grounded,
@@ -1036,7 +1084,23 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
+    }
+}
+
+fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
+    if let Some(label) = acal_snapshot
+        .and_then(|s| s.last_tau_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
+    match status {
+        HistoryStatus::DescriptiveMetricsAvailable => "DERIVADO".to_string(),
+        HistoryStatus::InsufficientHistory => "HIPÓTESE".to_string(),
     }
 }
 

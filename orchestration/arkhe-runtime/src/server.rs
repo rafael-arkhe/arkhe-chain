@@ -517,7 +517,8 @@ impl LiveState {
                     WeakLiveStateGate(weak_state.clone()),
                     store,
                 )
-                .with_calibration_provider(calibration.clone()),
+                .with_calibration_provider(calibration.clone())
+                .with_acal_monitor(self.acal_monitor.clone()),
             );
             Self {
                 calibration: Some(calibration),
@@ -796,6 +797,7 @@ async fn execute_protected_via_canonical_pipeline(
             s.store.as_ref(),
             Some((journal, executor)),
             Some(bridge),
+            s.acal_monitor.as_ref(),
             formal_verifier,
             intent,
             Some(admitted_analysis),
@@ -954,6 +956,7 @@ pub async fn commit_protected_via_canonical_pipeline<R, S, J, X>(
     store: &S,
     dispatch: Option<(&J, &X)>,
     cognition_bridge: Option<PythonCognitionBridge>,
+    acal_monitor: &AcalMonitorService,
     formal_verifier: Option<&dyn FormalKernelVerifier>,
     telemetry_verifying_key: Option<&ed25519_dalek::VerifyingKey>,
     latest_formal_state: &std::sync::Mutex<Option<CommittedFormalState>>,
@@ -973,6 +976,7 @@ where
             store,
             dispatch,
             cognition_bridge,
+            acal_monitor,
             formal_verifier,
             &work.intent,
             work.worker_record.as_ref(),
@@ -1081,6 +1085,7 @@ async fn commit_proposed_work_inner(
             s.store.as_ref(),
             legacy_dispatch,
             s.cognition_bridge.clone(),
+            s.acal_monitor.as_ref(),
             s.formal_verifier.as_deref(),
             s.telemetry_verifying_key.as_ref(),
             s.latest_formal_state.as_ref(),
@@ -2310,7 +2315,8 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
                     WeakLiveStateGate(Arc::downgrade(&state)),
                     state.store.clone(),
                 )
-                .with_calibration_provider(calibration_service.clone()),
+                .with_calibration_provider(calibration_service.clone())
+                .with_acal_monitor(state.acal_monitor.clone()),
             )
         });
     let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
