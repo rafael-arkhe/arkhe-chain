@@ -1,4 +1,5 @@
 import {parseFrame,reconnectDelay,mmrPeaks,localizeBusError,localizeFrameError} from './protocol.js';
+import {filterLiveEvents,LiveStreamBuffer} from './event-filter.mjs';
 import {
   SHORTCUTS_STORAGE_KEY,
   SUBSTRATE_LIST,
@@ -604,15 +605,136 @@ let intentionalClose=false, probeStartedAt=null, probeTimer=null, staleTimer=nul
 const replayedTopics=new Set();
 const log = document.getElementById('event-log');
 const MAX_LOG_ENTRIES = 100;
+const streamBuffer = new LiveStreamBuffer({ maxSize: MAX_LOG_ENTRIES });
+const streamFilterState = {
+  query: '',
+  eventType: 'all',
+  paused: false,
+  bufferedCount: 0,
+};
 
-function addLog(entry, kind = '') {
-  const div = document.createElement('div');
-  div.className = 'entry' + (kind ? ' ' + kind : '');
+function syncEventStreamControls() {
+  streamFilterState.paused = streamBuffer.paused;
+  streamFilterState.bufferedCount = streamBuffer.bufferedCount;
+
+  const pauseBtn = document.getElementById('eventPauseToggle');
+  const pauseLabel = document.getElementById('eventPauseLabel');
+  const badge = document.getElementById('eventBufferedBadge');
+  if (!pauseBtn) return;
+
+  const isPaused = streamFilterState.paused;
+  const pending = streamFilterState.bufferedCount;
+  pauseBtn.setAttribute('aria-pressed', isPaused ? 'true' : 'false');
+  pauseBtn.classList.toggle('paused', isPaused);
+
+  if (pauseLabel) {
+    pauseLabel.textContent = isPaused
+      ? (translateIfLoaded('chladni.log.resume') || 'Retomar')
+      : (translateIfLoaded('chladni.log.pause') || 'Pausar');
+  }
+
+  if (badge) {
+    if (isPaused && pending > 0) {
+      badge.textContent = `+${pending}`;
+      badge.hidden = false;
+    } else {
+      badge.textContent = '0';
+      badge.hidden = true;
+    }
+  }
+
+  const ariaLabel = isPaused
+    ? (pending > 0
+      ? (translateIfLoaded('chladni.log.resume_pending_aria', { count: pending }) || `Retomar fluxo ao vivo de eventos (${pending} pendentes)`)
+      : (translateIfLoaded('chladni.log.resume_aria') || 'Retomar fluxo ao vivo de eventos'))
+    : (translateIfLoaded('chladni.log.pause_aria') || 'Pausar fluxo ao vivo de eventos');
+  pauseBtn.setAttribute('aria-label', ariaLabel);
+}
+
+function renderEventLog({ scrollToBottom = false } = {}) {
+  if (!log) return;
+  const allEvents = streamBuffer.getEvents();
+  const visibleEvents = filterLiveEvents(allEvents, {
+    query: streamFilterState.query,
+    eventType: streamFilterState.eventType,
+  });
+
+  const fragment = document.createDocumentFragment();
+  if (visibleEvents.length === 0 && allEvents.length > 0) {
+    const empty = document.createElement('div');
+    empty.className = 'event-log-empty';
+    empty.textContent = translateIfLoaded('chladni.log.empty_filtered') || 'Nenhum evento corresponde ao filtro atual.';
+    fragment.appendChild(empty);
+  } else {
+    for (const item of visibleEvents) {
+      const div = document.createElement('div');
+      div.className = 'entry' + (item.kind ? ' ' + item.kind : '');
+      const tsSpan = document.createElement('span');
+      tsSpan.className = 'ts';
+      tsSpan.textContent = `[${item.timestamp}]`;
+      div.append(tsSpan, ` ${item.message}`);
+      fragment.appendChild(div);
+    }
+  }
+
+  log.replaceChildren(fragment);
+  if (scrollToBottom) {
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function toggleEventStreamPause() {
+  if (streamBuffer.paused) {
+    streamBuffer.resume();
+    syncEventStreamControls();
+    renderEventLog({ scrollToBottom: true });
+  } else {
+    streamBuffer.pause();
+    syncEventStreamControls();
+  }
+}
+
+function initEventStreamControls() {
+  const searchInput = document.getElementById('eventSearch');
+  const typeSelect = document.getElementById('eventTypeFilter');
+  const pauseBtn = document.getElementById('eventPauseToggle');
+
+  if (searchInput) {
+    searchInput.addEventListener('input', (e) => {
+      streamFilterState.query = e.target.value || '';
+      renderEventLog({ scrollToBottom: !streamBuffer.paused });
+    });
+  }
+  if (typeSelect) {
+    typeSelect.addEventListener('change', (e) => {
+      streamFilterState.eventType = e.target.value || 'all';
+      renderEventLog({ scrollToBottom: !streamBuffer.paused });
+    });
+  }
+  if (pauseBtn) {
+    pauseBtn.addEventListener('click', toggleEventStreamPause);
+  }
+  syncEventStreamControls();
+}
+
+function addLog(entry, kind = '', meta = {}) {
   const ts = new Date().toLocaleTimeString('pt-BR');
-  div.innerHTML = `<span class="ts">[${ts}]</span> ${escapeHtml(entry)}`;
-  log.appendChild(div);
-  log.scrollTop = log.scrollHeight;
-  while (log.children.length > MAX_LOG_ENTRIES) log.removeChild(log.firstChild);
+  const eventType = meta.eventType || kind || 'info';
+  const record = {
+    timestamp: ts,
+    message: String(entry),
+    kind: kind || '',
+    eventType,
+    topic: meta.topic || '',
+    source: meta.source || '',
+    metric: meta.metric || '',
+  };
+  const result = streamBuffer.push(record);
+  if (result.rendered) {
+    renderEventLog({ scrollToBottom: true });
+  } else {
+    syncEventStreamControls();
+  }
 }
 
 function escapeHtml(s) {
@@ -793,7 +915,11 @@ function updateSignal(data) {
   if (!data || typeof data !== 'object' || !data.topic) return;
   const val = typeof data.value === 'number' ? data.value.toFixed(4) :
     (typeof data.value === 'object' ? JSON.stringify(data.value) : String(data.value));
-  addLog(`${data.source || '?'} → ${data.topic}: ${data.metric}=${val}`);
+  addLog(`${data.source || '?'} → ${data.topic}: ${data.metric}=${val}`, '', {
+    topic: data.topic,
+    source: data.source || '',
+    metric: data.metric || '',
+  });
 
   switch (data.topic) {
     case '/cathedral/stats':
@@ -1343,6 +1469,7 @@ try {
 // BOOT
 // ═══════════════════════════════════════════════════════════════
 renderSubstratesList();
+initEventStreamControls();
 document.getElementById('themeToggle').addEventListener('click', toggleTheme);
 document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
 const shortcutToggleEl = document.getElementById('shortcutToggle');
@@ -1362,6 +1489,7 @@ async function refreshIntegration(){
 loadI18nBundle().finally(() => {
   document.getElementById('themeToggle').setAttribute('aria-label', t('chladni.runtime.theme_toggle_aria'));
   syncShortcutToggleUI();
+  syncEventStreamControls();
   updateSubstrateInspector(activeSubstrateIndex, { showTip: tipPinnedByKeyboard });
   refreshIntegration();
   staleTimer=setInterval(refreshIntegration,15000);
