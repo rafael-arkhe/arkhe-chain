@@ -1,0 +1,12 @@
+[package]
+name = "m1a-validation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interface de validação de invariantes M1A-I1..I8 e política M0 sem acesso a store (ARC-05, Fases 0-1)."
+
+[dependencies]
+m1a-types = { workspace = true }
+m1a-crypto = { workspace = true }
+m0-root-policy = { workspace = true }
+m1a-projection = { workspace = true }
