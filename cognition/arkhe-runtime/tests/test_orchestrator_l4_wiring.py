@@ -495,6 +495,9 @@ def test_evaluate_l4_gate_readonly_fails_closed_on_kill_switch_halt_latch_and_in
     cycle_latch.l4_gate.graduated_response.deescalate_to(
         GraduatedStage.NOMINAL, reason="operator_recovery"
     )
+    cycle_latch.l4_gate.interrupt_authority.graduated_response.deescalate_to(
+        GraduatedStage.NOMINAL, reason="operator_recovery"
+    )
     assert cycle_latch.evaluate_l4_gate_readonly(dec_latch)["allowed"] is True
     resumed = cycle_latch.step(NOMINAL, authority_token=_orch_authority_token())
     assert resumed["halted"] is False

@@ -956,6 +956,10 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
                 },
                 focus_dwell_steps: 1,
                 focus_transitions_tracked: 0,
+                signature_mldsa65: None,
+                signer_key_id: None,
+                nonce: None,
+                fips204_context: None,
             }
         };
 
@@ -1046,8 +1050,8 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
     assert!(matches!(noise_err, AcalSchemaError::MalformedField(_)));
     assert_eq!(service.snapshot(), initial_snapshot);
 
-    // 5. Aceita `acal-ipc/v2` válido (`hardware_attested` com digest + vínculos AFiR/MMR + `CONFIRMADO`).
-    let attested_hw = make_payload(
+    // 5. Sem assinatura ML-DSA-65, `hardware_attested` + `CONFIRMADO` degrada para `INDETERMINADO`.
+    let unsigned_hw = make_payload(
         ACAL_IPC_SCHEMA_VERSION,
         AcalProvenance::HardwareAttested {
             attestation_digest: format!("sha256:{}", "9f86d081884c7d659a2feaa0c55ad015".repeat(2)),
@@ -1056,13 +1060,33 @@ fn acal_monitor_service_rejects_v1_and_unattested_confirmado_fail_closed() {
         },
         AcalTauLabel::Confirmado,
     );
+    let degraded = service
+        .ingest_acal_telemetry(&unsigned_hw)
+        .expect("payload sem assinatura deve degradar para INDETERMINADO");
+    assert_eq!(degraded.tau_status, AcalTauLabel::Indeterminado);
+
+    // 6. Com chave ML-DSA-65 registrada, contexto FIPS 204 e nonce monotônico, promove para `CONFIRMADO`.
+    let (pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x33u8; 32]);
+    service.register_trusted_signer("tee-conformance-1", pk.to_bytes().to_vec());
+    let mut attested_hw = make_payload(
+        ACAL_IPC_SCHEMA_VERSION,
+        AcalProvenance::HardwareAttested {
+            attestation_digest: format!("sha256:{}", "9f86d081884c7d659a2feaa0c55ad015".repeat(2)),
+            afir_receipt_digest: Some(format!("blake3:{}", "a".repeat(64))),
+            mmr_leaf_digest: Some(format!("blake3:{}", "b".repeat(64))),
+        },
+        AcalTauLabel::Confirmado,
+    );
+    attested_hw
+        .sign_mldsa65("tee-conformance-1", 1, &sk)
+        .expect("assinatura ML-DSA-65 deve suceder");
     let report = service
         .ingest_acal_telemetry(&attested_hw)
-        .expect("payload hardware_attested com digest deve ser aceito");
+        .expect("payload hardware_attested assinado deve ser aceito");
     assert_eq!(report.tau_status, AcalTauLabel::Confirmado);
     let after = service.snapshot();
-    assert_eq!(after.step_index, 1);
-    assert_eq!(after.monitored_evaluations, 1);
+    assert_eq!(after.step_index, 2);
+    assert_eq!(after.monitored_evaluations, 2);
     assert!(after.previous_focus.is_some());
     assert!(after.last_report.is_some());
 }
@@ -1127,6 +1151,10 @@ fn acal_monitor_service_fails_when_lesion_hooks_are_noop() {
         },
         focus_dwell_steps: 1,
         focus_transitions_tracked: 0,
+        signature_mldsa65: None,
+        signer_key_id: None,
+        nonce: None,
+        fips204_context: None,
     };
 
     let evaluate_lesion_effects = |monitor: &dyn AcalMonitor| -> bool {
@@ -2145,20 +2173,20 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
             "/v1/cognition/rag/ground",
             Some(token),
             serde_json::to_value(RagGroundRequest {
-                tenant: "tenant-alpha".into(),
+                tenant: "cognition-static-dev".into(),
                 subject: "auditor".into(),
                 query: "containment gate".into(),
                 answer: "ContainmentGate exige evidências admitidas".into(),
                 documents: vec![
                     RagDocumentInput {
                         id: "doc-alpha-1".into(),
-                        tenant: "tenant-alpha".into(),
+                        tenant: "cognition-static-dev".into(),
                         text: "Containment gate exige evidências admitidas antes da execução"
                             .into(),
                     },
                     RagDocumentInput {
                         id: "doc-alpha-2".into(),
-                        tenant: "tenant-alpha".into(),
+                        tenant: "cognition-static-dev".into(),
                         text: "telemetria auxiliar sem relação com política".into(),
                     },
                 ],
@@ -2190,6 +2218,7 @@ async fn runtime_cognitive_orchestrator_executes_deterministic_engines_and_enfor
 
     // 4a. Planejamento determinístico (intent não protegida): executa TopologicalDagPlanner.
     let mut summarize_intent = intent();
+    summarize_intent.requested_by = "cognition-static-dev".into();
     summarize_intent.intent_type = WorkIntentType::DraftDocument;
     let plan_ok_resp = app
         .clone()
