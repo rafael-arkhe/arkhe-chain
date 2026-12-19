@@ -46,7 +46,9 @@ REQUIRED_TOKENIZER_KIND = "byte_level_bpe"
 REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
 PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
 PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
+DEFAULT_BENCHMARK_VOCAB_SIZES: tuple[int, ...] = (32_000, 64_000, 128_000)
 DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
+TOKENIZER_FERTILITY_REPORT_SCHEMA_VERSION = "arkhe.f1.tokenizer-fertility-report.v1"
 REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
 
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
@@ -613,6 +615,263 @@ class FrozenBpeTokenizerSpec:
             "supported_domains": normalized_domains,
             "vocab_size": vocab_size,
         }
+
+
+@dataclass(frozen=True)
+class TokenizerFertilityEntry:
+    """Resultado individual de benchmark de fertilidade BPE para um tamanho de vocabulário."""
+
+    vocab_label: str
+    vocab_size: int
+    pt_br_fertility: float
+    code_fertility: float
+    frozen_sha256: str
+    actual_vocab_size: int | None = None
+    tokenizer_path: str | None = None
+    supported_domains: tuple[str, ...] = ("pt-BR", "code")
+    max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+
+    def to_frozen_spec(
+        self,
+        *,
+        max_pt_br_fertility: float | None = None,
+    ) -> FrozenBpeTokenizerSpec:
+        """Converte o candidato avaliado em `FrozenBpeTokenizerSpec` validado fail-closed."""
+        resolved_max = (
+            self.max_pt_br_fertility if max_pt_br_fertility is None else max_pt_br_fertility
+        )
+        spec = FrozenBpeTokenizerSpec(
+            kind=REQUIRED_TOKENIZER_KIND,
+            vocab_size=self.vocab_size,
+            frozen_sha256=self.frozen_sha256,
+            supported_domains=self.supported_domains,
+            pt_br_fertility=self.pt_br_fertility,
+            max_pt_br_fertility=resolved_max,
+        )
+        spec.to_canonical_dict()
+        return spec
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        vocab_label = _require_non_empty_str(self.vocab_label, "vocab_label")
+        vocab_size = _require_strict_pos_int(self.vocab_size, "vocab_size", min_value=1)
+        if self.actual_vocab_size is None:
+            actual_vocab_size = vocab_size
+        else:
+            actual_vocab_size = _require_strict_pos_int(
+                self.actual_vocab_size, "actual_vocab_size", min_value=1
+            )
+            if actual_vocab_size > vocab_size:
+                raise ExperimentContractError(
+                    f"actual_vocab_size ({actual_vocab_size}) não pode exceder "
+                    f"vocab_size ({vocab_size}).",
+                    reason="invalid_actual_vocab_size",
+                    invariant="F0-I03",
+                )
+        pt_br_fertility = _require_finite_number(
+            self.pt_br_fertility, "pt_br_fertility", strictly_positive=True
+        )
+        code_fertility = _require_finite_number(
+            self.code_fertility, "code_fertility", strictly_positive=True
+        )
+        frozen_sha256 = _require_hex(self.frozen_sha256, 64, "frozen_sha256")
+        max_fertility = _require_finite_number(
+            self.max_pt_br_fertility, "max_pt_br_fertility", strictly_positive=True
+        )
+        if isinstance(self.supported_domains, (str, bytes)) or not isinstance(
+            self.supported_domains, Sequence
+        ):
+            raise ExperimentContractError(
+                "supported_domains deve ser sequência não vazia de domínios suportados.",
+                reason="invalid_supported_domains",
+                invariant="F0-I03",
+            )
+        normalized_domains = sorted(
+            {
+                _require_non_empty_str(domain, "supported_domain").lower()
+                for domain in self.supported_domains
+            }
+        )
+        missing_domains = sorted(REQUIRED_TOKENIZER_DOMAINS - set(normalized_domains))
+        if missing_domains:
+            raise ExperimentContractError(
+                "Candidato de tokenizer deve declarar suporte obrigatório a 'pt-BR' e 'code'; "
+                f"ausentes: {', '.join(missing_domains)}.",
+                reason="missing_required_tokenizer_domain",
+                invariant="F0-I03",
+            )
+        payload: dict[str, Any] = {
+            "actual_vocab_size": actual_vocab_size,
+            "code_fertility": round(code_fertility, 6),
+            "frozen_sha256": frozen_sha256,
+            "max_pt_br_fertility": round(max_fertility, 6),
+            "pt_br_fertility": round(pt_br_fertility, 6),
+            "supported_domains": normalized_domains,
+            "vocab_label": vocab_label,
+            "vocab_size": vocab_size,
+        }
+        if self.tokenizer_path is not None:
+            payload["tokenizer_path"] = _require_non_empty_str(
+                self.tokenizer_path, "tokenizer_path"
+            )
+        return payload
+
+
+@dataclass(frozen=True)
+class TokenizerFertilityReport:
+    """Relatório comparativo fail-closed de fertilidade BPE (32k/64k/128k) sobre corpus congelado."""
+
+    corpus_id: str
+    corpus_sha256: str
+    shards: tuple[ShardManifestEntry, ...]
+    results: tuple[TokenizerFertilityEntry, ...]
+    selected_vocab_size: int
+    model_scale_billions: float
+    schema_version: str = TOKENIZER_FERTILITY_REPORT_SCHEMA_VERSION
+
+    def selected_entry(self) -> TokenizerFertilityEntry:
+        """Retorna a entrada correspondente a `selected_vocab_size` ou falha fechado."""
+        target = _require_strict_pos_int(
+            self.selected_vocab_size, "selected_vocab_size", min_value=1
+        )
+        for entry in self.results:
+            if isinstance(entry, TokenizerFertilityEntry) and entry.vocab_size == target:
+                return entry
+        raise ExperimentContractError(
+            f"selected_vocab_size ({target}) não encontrado nos resultados do benchmark.",
+            reason="selected_vocab_size_not_in_results",
+            invariant="F0-I03",
+        )
+
+    def selected_tokenizer_spec(
+        self,
+        *,
+        max_pt_br_fertility: float | None = None,
+    ) -> FrozenBpeTokenizerSpec:
+        """Emite `FrozenBpeTokenizerSpec` validado e compatível com a faixa de escala do modelo."""
+        model_scale = _require_finite_number(
+            self.model_scale_billions, "model_scale_billions", strictly_positive=True
+        )
+        entry = self.selected_entry()
+        spec = entry.to_frozen_spec(max_pt_br_fertility=max_pt_br_fertility)
+        min_vocab, max_vocab = (
+            PRETRAINING_SUB_1B_VOCAB_RANGE if model_scale < 1.0 else PRETRAINING_1B_PLUS_VOCAB_RANGE
+        )
+        if not (min_vocab <= spec.vocab_size <= max_vocab):
+            scale_band = "<1B" if model_scale < 1.0 else "1B-70B+"
+            raise ExperimentContractError(
+                f"vocab_size ({spec.vocab_size}) fora da faixa obrigatória "
+                f"[{min_vocab}, {max_vocab}] para escala {scale_band} ({model_scale}B).",
+                reason="vocab_size_out_of_scale_band",
+                invariant="F0-I03",
+            )
+        return spec
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        schema_version = _require_non_empty_str(self.schema_version, "schema_version")
+        corpus_id = _require_non_empty_str(self.corpus_id, "corpus_id")
+        corpus_sha256 = _require_hex(self.corpus_sha256, 64, "corpus_sha256")
+        model_scale = _require_finite_number(
+            self.model_scale_billions, "model_scale_billions", strictly_positive=True
+        )
+
+        if isinstance(self.shards, (str, bytes)) or not isinstance(self.shards, Sequence):
+            raise ExperimentContractError(
+                "shards deve ser sequência não vazia de ShardManifestEntry.",
+                reason="invalid_shards",
+                invariant="F0-I03",
+            )
+        if not self.shards:
+            raise ExperimentContractError(
+                "Relatório de fertilidade exige ao menos um shard F1 com SHA-256 válido.",
+                reason="empty_shards",
+                invariant="F0-I03",
+            )
+
+        canonical_shards: list[dict[str, Any]] = []
+        seen_shard_ids: set[str] = set()
+        seen_shard_hashes: set[str] = set()
+        for shard in self.shards:
+            if not isinstance(shard, ShardManifestEntry):
+                raise ExperimentContractError(
+                    "Cada shard deve ser instância válida de ShardManifestEntry.",
+                    reason="invalid_shard_entry",
+                    invariant="F0-I03",
+                )
+            shard_dict = shard.to_canonical_dict()
+            if shard_dict["shard_id"] in seen_shard_ids:
+                raise ExperimentContractError(
+                    f"shard_id duplicado no relatório de fertilidade: {shard_dict['shard_id']!r}",
+                    reason="duplicate_shard_id",
+                    invariant="F0-I03",
+                )
+            if shard_dict["sha256"] in seen_shard_hashes:
+                raise ExperimentContractError(
+                    f"SHA-256 de shard duplicado no relatório: {shard_dict['sha256']}",
+                    reason="duplicate_shard_sha256",
+                    invariant="F0-I03",
+                )
+            seen_shard_ids.add(shard_dict["shard_id"])
+            seen_shard_hashes.add(shard_dict["sha256"])
+            canonical_shards.append(shard_dict)
+        canonical_shards.sort(key=lambda item: item["shard_id"])
+
+        if isinstance(self.results, (str, bytes)) or not isinstance(self.results, Sequence):
+            raise ExperimentContractError(
+                "results deve ser sequência não vazia de TokenizerFertilityEntry.",
+                reason="invalid_fertility_results",
+                invariant="F0-I03",
+            )
+        if not self.results:
+            raise ExperimentContractError(
+                "Relatório de fertilidade exige ao menos um resultado de vocabulário.",
+                reason="empty_fertility_results",
+                invariant="F0-I03",
+            )
+
+        canonical_results: list[dict[str, Any]] = []
+        seen_vocab_sizes: set[int] = set()
+        seen_vocab_labels: set[str] = set()
+        for entry in self.results:
+            if not isinstance(entry, TokenizerFertilityEntry):
+                raise ExperimentContractError(
+                    "Cada resultado deve ser instância válida de TokenizerFertilityEntry.",
+                    reason="invalid_fertility_entry",
+                    invariant="F0-I03",
+                )
+            entry_dict = entry.to_canonical_dict()
+            if entry_dict["vocab_size"] in seen_vocab_sizes:
+                raise ExperimentContractError(
+                    f"vocab_size duplicado no relatório: {entry_dict['vocab_size']}",
+                    reason="duplicate_vocab_size",
+                    invariant="F0-I03",
+                )
+            if entry_dict["vocab_label"] in seen_vocab_labels:
+                raise ExperimentContractError(
+                    f"vocab_label duplicado no relatório: {entry_dict['vocab_label']!r}",
+                    reason="duplicate_vocab_label",
+                    invariant="F0-I03",
+                )
+            seen_vocab_sizes.add(entry_dict["vocab_size"])
+            seen_vocab_labels.add(entry_dict["vocab_label"])
+            canonical_results.append(entry_dict)
+        canonical_results.sort(key=lambda item: item["vocab_size"])
+
+        selected_spec = self.selected_tokenizer_spec()
+        by_vocab_size = {entry["vocab_label"]: entry for entry in canonical_results}
+        return {
+            "by_vocab_size": by_vocab_size,
+            "corpus_id": corpus_id,
+            "corpus_sha256": corpus_sha256,
+            "model_scale_billions": round(model_scale, 6),
+            "results": canonical_results,
+            "schema_version": schema_version,
+            "selected_tokenizer_spec": selected_spec.to_canonical_dict(),
+            "selected_vocab_size": selected_spec.vocab_size,
+            "shards": canonical_shards,
+        }
+
+    def canonical_digest(self) -> str:
+        return _sha256_canonical(self.to_canonical_dict())
 
 
 @dataclass(frozen=True)
@@ -1797,6 +2056,7 @@ def measurement_from_eval_receipt(
 
 __all__ = [
     "ALLOWED_TASK_TRANSITIONS",
+    "DEFAULT_BENCHMARK_VOCAB_SIZES",
     "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
@@ -1808,6 +2068,7 @@ __all__ = [
     "REQUIRED_CONTAMINATION_EVAL_FAMILIES",
     "REQUIRED_TOKENIZER_DOMAINS",
     "REQUIRED_TOKENIZER_KIND",
+    "TOKENIZER_FERTILITY_REPORT_SCHEMA_VERSION",
     "AcceptanceCriteria",
     "ActorIdentity",
     "ArtifactKind",
@@ -1837,6 +2098,8 @@ __all__ = [
     "ShardManifestEntry",
     "TaskRecord",
     "TaskState",
+    "TokenizerFertilityEntry",
+    "TokenizerFertilityReport",
     "VerdictRecord",
     "assert_independent_evaluator",
     "evaluate_task_completion",
