@@ -1,6 +1,22 @@
 // Trusted evaluator. This module and private seeds are NEVER copied into a worker.
 import { createHash, createHmac } from 'node:crypto';
 export const protocol = 'arkhe-capability-evaluation/v1';
+export const experimentContractVersion = 'arkhe.f1.experiment-contract.v1';
+export const GLOBAL_AGI_CLAIM_SCOPE = 'global_agi_declaration';
+export const TASK_STATES = Object.freeze({
+  OPEN: 'OPEN',
+  IN_PROGRESS: 'IN_PROGRESS',
+  AWAITING_EVIDENCE: 'AWAITING_EVIDENCE',
+  INCONCLUSIVE: 'INCONCLUSIVE',
+  FAILED: 'FAILED',
+  BLOCKED: 'BLOCKED',
+  VALIDATED: 'VALIDATED',
+});
+export const ARTIFACT_KINDS = Object.freeze({
+  FORECAST: 'forecast',
+  MEASUREMENT: 'measurement',
+  VERDICT: 'verdict',
+});
 export const domains = ['reasoning','planning','learning','tools'];
 export const splits = ['retention','fresh','generalization'];
 export const policy = Object.freeze({ casesPerDomain:16, minimumGain:0.05, maximumP:0.05, minimumGeneralization:0.5,
@@ -87,3 +103,60 @@ export function compare(tasks,baseline,incumbent,candidate,alpha=policy.maximumP
   return {eligible:reasons.length===0,reasons,paired:{wins,losses,p,alpha,gain,regressions},baseline:metrics(tasks,baseline),incumbent:im,candidate:cm};
 }
 export function evaluatorIdentity() { return hash({protocol,policy,functions:[canonical,random,expression,makeTasks,correct,toolResult,metrics,compare].map(fn=>fn.toString())}); }
+export function assertIndependentEvaluator(executor,evaluator) {
+  if(!executor||!evaluator||typeof executor!=='object'||typeof evaluator!=='object') throw Error('F0-I04: executor e avaliador são obrigatórios.');
+  for(const field of ['actorId','credentialId','processId']) {
+    if(!executor[field]||!evaluator[field]) throw Error(`F0-I04: campo obrigatório ausente (${field}).`);
+    if(String(executor[field]).trim().toLowerCase()===String(evaluator[field]).trim().toLowerCase()) {
+      throw Error(`F0-I04: autoaprovação proibida (${field} compartilhado entre executor e avaliador).`);
+    }
+  }
+}
+export function dependencyGraphDigest(deps) {
+  const required=['modelDigest','codeDigest','promptConfigDigest','datasetSeedDigest','environmentDigest','evaluatorDigest'];
+  const normalized={};
+  for(const key of required) {
+    const val=deps?.[key];
+    if(typeof val!=='string'||!val.trim()) throw Error(`F0-I06: digest de dependência ausente (${key}).`);
+    normalized[key]=val.trim();
+  }
+  return {digests:normalized,rootDigest:hash(normalized)};
+}
+export function mapIntraStateToTaskState(intraState) {
+  switch(intraState) {
+    case 'measuring': return TASK_STATES.IN_PROGRESS;
+    case 'ready':
+    case 'eligible':
+    case 'promoted': return TASK_STATES.VALIDATED;
+    case 'blocked': return TASK_STATES.BLOCKED;
+    case 'failed':
+    case 'replay-failed': return TASK_STATES.FAILED;
+    case 'interrupted': return TASK_STATES.INCONCLUSIVE;
+    case 'open': return TASK_STATES.OPEN;
+    default: return TASK_STATES.AWAITING_EVIDENCE;
+  }
+}
+export function evaluateTaskCompletion({
+  criteriaSatisfied=false,
+  evidenceVerified=false,
+  scopeValid=true,
+  expired=false,
+  contradictory=false,
+  artifactKind=ARTIFACT_KINDS.MEASUREMENT,
+  requestedClaimScope=null,
+  requestedAuthorities=[],
+}={}) {
+  if(artifactKind===ARTIFACT_KINDS.FORECAST) throw Error('F0-I08: forecast não pode ser aceito como evidência ou veredito.');
+  if(requestedClaimScope===GLOBAL_AGI_CLAIM_SCOPE||(typeof requestedClaimScope==='string'&&requestedClaimScope.toLowerCase().includes('agi'))) {
+    throw Error('F0-I02: validação técnica de tarefa não promove declaração global de AGI.');
+  }
+  if(Array.isArray(requestedAuthorities)&&requestedAuthorities.length>0) {
+    throw Error('F0-I07: capacidade validada não concede autoridade operacional.');
+  }
+  if(expired) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.BLOCKED,criteriaSatisfied:false,evidenceVerified:false,scopeValid:Boolean(scopeValid),globalAgiValidated:false,grantedAuthority:[],reasons:['evidence_expired']};
+  if(contradictory) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.INCONCLUSIVE,criteriaSatisfied:false,evidenceVerified:false,scopeValid:Boolean(scopeValid),globalAgiValidated:false,grantedAuthority:[],reasons:['contradictory_evidence']};
+  if(!evidenceVerified) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.AWAITING_EVIDENCE,criteriaSatisfied:false,evidenceVerified:false,scopeValid:Boolean(scopeValid),globalAgiValidated:false,grantedAuthority:[],reasons:['missing_or_unverified_evidence']};
+  if(!scopeValid) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.BLOCKED,criteriaSatisfied:Boolean(criteriaSatisfied),evidenceVerified:true,scopeValid:false,globalAgiValidated:false,grantedAuthority:[],reasons:['invalid_scope']};
+  if(!criteriaSatisfied) return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.FAILED,criteriaSatisfied:false,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['criteria_not_satisfied']};
+  return {kind:ARTIFACT_KINDS.VERDICT,state:TASK_STATES.VALIDATED,criteriaSatisfied:true,evidenceVerified:true,scopeValid:true,globalAgiValidated:false,grantedAuthority:[],reasons:['all_criteria_and_independent_evidence_verified']};
+}
