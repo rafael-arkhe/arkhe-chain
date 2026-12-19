@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - "ops/prometheus/**"
+      - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
       - ".github/workflows/prometheus-config-check.yml"
   push:
     branches:
       - main
     paths:
       - "ops/prometheus/**"
+      - "docker-compose.yml"
+      - "scripts/check_telemetry_deps.py"
       - ".github/workflows/prometheus-config-check.yml"
   workflow_dispatch:
 
@@ -54,3 +58,6 @@ jobs:
 
       - name: Test Prometheus SLO rules
         run: promtool test rules ops/prometheus/slo-rules.test.yml
+
+      - name: Check Prometheus scrape adherence with ACAL SLO rules
+        run: python3 scripts/check_telemetry_deps.py

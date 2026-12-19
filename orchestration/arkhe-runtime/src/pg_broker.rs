@@ -3,6 +3,7 @@
 //! Uses `arkhe-sql` transaction-local tenant binding (`set_tenant`) with
 //! `FORCE ROW LEVEL SECURITY` and the restricted `arkhe_broker` role.
 //! Rejects login roles with superuser, bypassrls, createrole, or createdb privileges.
+use crate::effect_ledger::{validate_effect_transition, EffectLedgerState};
 use arkhe_core::Digest32;
 use arkhe_kernel::{
     broker::{AsyncDispatchJournal, DispatchJournal, Reservation},
@@ -476,12 +477,15 @@ impl PgDispatchJournal {
                 if old_binding != &binding.0 {
                     SlotState::BindingConflict
                 } else {
-                    match (status.as_str(), receipt) {
-                        ("COMPLETED", Some(_)) => SlotState::Completed,
-                        ("UNCERTAIN", None) => SlotState::Uncertain {
+                    match EffectLedgerState::from_persisted_slot_status(
+                        status.as_str(),
+                        receipt.is_some(),
+                    ) {
+                        Ok(EffectLedgerState::Commit) => SlotState::Completed,
+                        Ok(EffectLedgerState::Execute) => SlotState::Uncertain {
                             owner_matches: false,
                         },
-                        ("RECONCILIATION_REQUIRED", None) => {
+                        Ok(EffectLedgerState::ReconciliationRequired) => {
                             return Err("dispatch requires manual reconciliation".into());
                         }
                         _ => return Err("invalid persisted broker state".into()),
@@ -511,11 +515,20 @@ impl PgDispatchJournal {
                 )
                 .await?;
                 let result = match old_tuple {
-                    Some((_, status, Some(receipt))) if status == "COMPLETED" => {
-                        Reservation::Replay(receipt)
+                    Some((_, status, receipt)) => {
+                        match EffectLedgerState::from_persisted_slot_status(
+                            status.as_str(),
+                            receipt.is_some(),
+                        ) {
+                            Ok(EffectLedgerState::Commit) => Reservation::Replay(
+                                receipt
+                                    .ok_or_else(|| "invalid persisted broker state".to_string())?,
+                            ),
+                            Ok(EffectLedgerState::Execute) => Reservation::Uncertain,
+                            _ => return Err("invalid persisted broker state".into()),
+                        }
                     }
-                    Some((_, status, None)) if status == "UNCERTAIN" => Reservation::Uncertain,
-                    _ => return Err("invalid persisted broker state".into()),
+                    None => return Err("invalid persisted broker state".into()),
                 };
                 tx.commit().await.map_err(|e| e.to_string())?;
                 return Ok(result);
@@ -569,10 +582,15 @@ impl PgDispatchJournal {
                 nonce,
             )
             .await?;
-            let result = match (status.as_str(), receipt) {
-                ("COMPLETED", Some(r)) => Reservation::Replay(r),
-                ("UNCERTAIN", None) => Reservation::Uncertain,
-                ("RECONCILIATION_REQUIRED", None) => {
+            let result = match EffectLedgerState::from_persisted_slot_status(
+                status.as_str(),
+                receipt.is_some(),
+            ) {
+                Ok(EffectLedgerState::Commit) => Reservation::Replay(
+                    receipt.ok_or_else(|| "invalid persisted broker state".to_string())?,
+                ),
+                Ok(EffectLedgerState::Execute) => Reservation::Uncertain,
+                Ok(EffectLedgerState::ReconciliationRequired) => {
                     return Err("dispatch requires manual reconciliation".into());
                 }
                 _ => return Err("invalid persisted broker state".into()),
@@ -683,13 +701,17 @@ impl PgDispatchJournal {
         );
         let fence = u64::try_from(fence_raw)
             .map_err(|_| format!("corrupted negative fence in broker_dispatches: {fence_raw}"))?;
+        let status: String = row.get("status");
+        let receipt: Option<Vec<u8>> = row.get("receipt");
+        EffectLedgerState::from_persisted_slot_status(status.as_str(), receipt.is_some())
+            .map_err(|e| e.to_string())?;
         Ok(PgDispatchSlot {
             caller: row.get("caller"),
             operation_id,
             binding_digest,
             fence,
-            status: row.get("status"),
-            receipt: row.get("receipt"),
+            status,
+            receipt,
             reconciliation_reason: row.get("reconciliation_reason"),
         })
     }
@@ -716,6 +738,8 @@ impl PgDispatchJournal {
             .await
             .map(|(k, _)| k)
             .unwrap_or(ObservedKillSwitch::Unavailable);
+        validate_effect_transition(EffectLedgerState::Execute, EffectLedgerState::Commit)
+            .map_err(|e| e.to_string())?;
         let current_slot = SlotState::Uncertain {
             owner_matches: true,
         };
@@ -767,6 +791,13 @@ impl PgDispatchJournal {
         if expected_fence == 0 {
             return Err("expected_fence must be >= 1".into());
         }
+        validate_effect_transition(EffectLedgerState::Execute, EffectLedgerState::Commit)
+            .map_err(|e| e.to_string())?;
+        validate_effect_transition(
+            EffectLedgerState::ReconciliationRequired,
+            EffectLedgerState::Commit,
+        )
+        .map_err(|e| e.to_string())?;
         let expected_fence_i64 =
             i64::try_from(expected_fence).map_err(|_| "expected_fence overflow".to_string())?;
         let mut tx = self.begin_broker_tx().await?;
@@ -819,6 +850,11 @@ impl PgDispatchJournal {
         if reason.trim().is_empty() {
             return Err("reconciliation reason is required".into());
         }
+        validate_effect_transition(
+            EffectLedgerState::Execute,
+            EffectLedgerState::ReconciliationRequired,
+        )
+        .map_err(|e| e.to_string())?;
         let expected_fence_i64 =
             i64::try_from(expected_fence).map_err(|_| "expected_fence overflow".to_string())?;
         let mut tx = self.begin_broker_tx().await?;

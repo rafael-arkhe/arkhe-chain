@@ -2,17 +2,15 @@
 //! `PgWormGraph`, `ContainmentGate::authorize_admitted` / `authorize_routed_admitted`,
 //! and optional PostgreSQL `PgDispatchJournal` execution.
 
+#[cfg(feature = "cognition-full")]
+use crate::acal_monitor::AcalMonitor;
 use crate::{
     acal_monitor::{
         record_acal_ablation_flags, record_acal_schema_invalid, record_acal_telemetry,
         AcalMonitorService, AcalMonitorSnapshot,
     },
-    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
-    cognition_orchestrator::{
-        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
-        DeterministicCognitiveOrchestrator,
-    },
     control_plane::{BrokerDispatchEnqueue, DispatchStatusView, FencedDispatchJob},
+    effect_ledger::{validate_effect_transition, EffectLedgerState},
     federation::FederationCoordinator,
     http_auth::{auth_middleware, AuthenticatedActor, HttpAuthConfig},
     http_error::{resolve_locale, HttpApiError},
@@ -27,6 +25,14 @@ use crate::{
     task_admission::{self, TaskEndpoint},
     GovernedPipelineError, ProtectedWorkStore, Runtime, WorkCommitError, KIND_FORMAL_VERDICT,
     KIND_WORK_AUTHORIZATION,
+};
+#[cfg(feature = "cognition-full")]
+use crate::{
+    calibration::{self, CalibrationEndpoint, CalibrationProjectionService},
+    cognition_orchestrator::{
+        self, CognitiveEndpoint, CognitiveOrchestrationEngine, ContainmentAuthorizer,
+        DeterministicCognitiveOrchestrator,
+    },
 };
 use arkhe_cognition_bridge::{PythonCognitionBridge, TelemetryInput};
 use arkhe_core::{
@@ -57,8 +63,10 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(feature = "cognition-full")]
+use std::sync::Weak;
 use std::{
-    sync::{Arc, Weak},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -230,6 +238,11 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
         match executor.probe_status(caller, operation_id, binding).await {
             None => {
                 let reason = "executor lacks idempotent status probe".to_string();
+                validate_effect_transition(
+                    EffectLedgerState::Execute,
+                    EffectLedgerState::ReconciliationRequired,
+                )
+                .map_err(|e| e.to_string())?;
                 journal
                     .escalate_manual_reconciliation(
                         caller,
@@ -242,6 +255,8 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
                 return Ok(ReconciliationOutcome::EscalatedToManual { reason });
             }
             Some(Ok(UpstreamStatus::Completed(receipt))) => {
+                validate_effect_transition(EffectLedgerState::Execute, EffectLedgerState::Commit)
+                    .map_err(|e| e.to_string())?;
                 journal
                     .complete_reconciled(caller, operation_id, binding, expected_fence, &receipt)
                     .await?;
@@ -259,6 +274,11 @@ pub async fn reconcile_uncertain_dispatch<J: AsyncDispatchJournal + ?Sized>(
             }
         }
     }
+    validate_effect_transition(
+        EffectLedgerState::Execute,
+        EffectLedgerState::ReconciliationRequired,
+    )
+    .map_err(|e| e.to_string())?;
     journal
         .escalate_manual_reconciliation(caller, operation_id, binding, expected_fence, &last_reason)
         .await?;
@@ -318,65 +338,90 @@ where
             match slot {
                 Some(PgDispatchSlot {
                     status,
-                    receipt: Some(receipt),
-                    ..
-                }) if status == "COMPLETED" => Ok(receipt),
-                Some(PgDispatchSlot {
-                    status,
+                    fence,
+                    receipt,
                     reconciliation_reason,
                     ..
-                }) if status == "RECONCILIATION_REQUIRED" => Err(HttpApiError::new(
-                    StatusCode::CONFLICT,
-                    locale,
-                    "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                    "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                )
-                .with_field(
-                    "reconciliation_status",
-                    Value::String("RECONCILIATION_REQUIRED".into()),
-                )
-                .with_field(
-                    "reconciliation_reason",
-                    Value::String(
-                        reconciliation_reason
-                            .unwrap_or_else(|| "manual reconciliation required".into()),
-                    ),
-                )),
-                Some(PgDispatchSlot { status, fence, .. }) if status == "UNCERTAIN" => {
-                    match reconcile_uncertain_dispatch(
-                        journal,
-                        executor,
-                        &intent.requested_by,
-                        op_id,
-                        binding,
-                        fence,
-                        max_probes,
-                    )
-                    .await
+                }) => {
+                    match EffectLedgerState::from_persisted_slot_status(&status, receipt.is_some())
                     {
-                        Ok(ReconciliationOutcome::Completed(receipt)) => Ok(receipt),
-                        Ok(ReconciliationOutcome::EscalatedToManual { reason }) => {
+                        Ok(EffectLedgerState::Commit) => match receipt {
+                            Some(receipt) => Ok(receipt),
+                            None => Err(HttpApiError::new(
+                                StatusCode::CONFLICT,
+                                locale,
+                                "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            )),
+                        },
+                        Ok(EffectLedgerState::ReconciliationRequired) => Err(HttpApiError::new(
+                            StatusCode::CONFLICT,
+                            locale,
+                            "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                            "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                        )
+                        .with_field(
+                            "reconciliation_status",
+                            Value::String(
+                                EffectLedgerState::ReconciliationRequired.as_str().into(),
+                            ),
+                        )
+                        .with_field(
+                            "reconciliation_reason",
+                            Value::String(
+                                reconciliation_reason
+                                    .unwrap_or_else(|| "manual reconciliation required".into()),
+                            ),
+                        )),
+                        Ok(EffectLedgerState::Execute) => {
+                            match reconcile_uncertain_dispatch(
+                                journal,
+                                executor,
+                                &intent.requested_by,
+                                op_id,
+                                binding,
+                                fence,
+                                max_probes,
+                            )
+                            .await
+                            {
+                                Ok(ReconciliationOutcome::Completed(receipt)) => Ok(receipt),
+                                Ok(ReconciliationOutcome::EscalatedToManual { reason }) => {
+                                    Err(HttpApiError::new(
+                                        StatusCode::CONFLICT,
+                                        locale,
+                                        "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                        "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
+                                    )
+                                    .with_field(
+                                        "reconciliation_status",
+                                        Value::String(
+                                            EffectLedgerState::ReconciliationRequired
+                                                .as_str()
+                                                .into(),
+                                        ),
+                                    )
+                                    .with_field("reconciliation_reason", Value::String(reason)))
+                                }
+                                Err(_) => Err(HttpApiError::new(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    locale,
+                                    "DISPATCH_RECEIPT_COMMIT_FAILED",
+                                    "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
+                                )),
+                            }
+                        }
+                        Ok(EffectLedgerState::Prepare | EffectLedgerState::Compensate) | Err(_) => {
                             Err(HttpApiError::new(
                                 StatusCode::CONFLICT,
                                 locale,
                                 "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
                                 "http.error.DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
-                            )
-                            .with_field(
-                                "reconciliation_status",
-                                Value::String("RECONCILIATION_REQUIRED".into()),
-                            )
-                            .with_field("reconciliation_reason", Value::String(reason)))
+                            ))
                         }
-                        Err(_) => Err(HttpApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            locale,
-                            "DISPATCH_RECEIPT_COMMIT_FAILED",
-                            "http.error.DISPATCH_RECEIPT_COMMIT_FAILED",
-                        )),
                     }
                 }
-                _ => Err(HttpApiError::new(
+                None => Err(HttpApiError::new(
                     StatusCode::CONFLICT,
                     locale,
                     "DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED",
@@ -478,14 +523,20 @@ pub struct LiveState {
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    #[cfg(feature = "cognition-full")]
+    pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
+    #[cfg(feature = "cognition-full")]
     pub calibration: Option<Arc<CalibrationProjectionService>>,
+    #[cfg(feature = "cognition-full")]
     pub cognition_orchestrator: Option<Arc<dyn CognitiveOrchestrationEngine>>,
     pub trusted_evaluator_keys: std::collections::HashMap<String, [u8; 32]>,
     pub acal_monitor: Arc<AcalMonitorService>,
 }
 
+#[cfg(feature = "cognition-full")]
 struct WeakLiveStateGate(Weak<LiveState>);
 
+#[cfg(feature = "cognition-full")]
 impl ContainmentAuthorizer for WeakLiveStateGate {
     fn authorize_cognition(
         &self,
@@ -507,12 +558,14 @@ impl ContainmentAuthorizer for WeakLiveStateGate {
 impl LiveState {
     /// Constrói `Arc<LiveState>` compartilhando `CalibrationProjectionService` e
     /// `DeterministicCognitiveOrchestrator` sobre o mesmo `PgWormGraph` e `ContainmentGate`.
+    #[cfg(feature = "cognition-full")]
     pub fn into_shared_with_cognition(
         self,
         calibration: Arc<CalibrationProjectionService>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_state| {
             let store = Arc::clone(&self.store);
+            let acal_monitor: Arc<dyn AcalMonitor> = self.acal_monitor.clone();
             let orchestrator: Arc<dyn CognitiveOrchestrationEngine> = Arc::new(
                 DeterministicCognitiveOrchestrator::with_authorizer(
                     WeakLiveStateGate(weak_state.clone()),
@@ -520,7 +573,7 @@ impl LiveState {
                 )
                 .with_calibration_provider(calibration.clone())
                 .with_trusted_evaluator_keys(self.trusted_evaluator_keys.clone())
-                .with_acal_monitor(self.acal_monitor.clone()),
+                .with_acal_monitor(acal_monitor),
             );
             Self {
                 calibration: Some(calibration),
@@ -2259,6 +2312,7 @@ async fn federated_work(
                 | FederationError::InvalidConfig(_) => StatusCode::BAD_REQUEST,
                 FederationError::FormalVerdictRejected { .. }
                 | FederationError::ContainmentRejected(_)
+                | FederationError::AcalEpistemicViolation { .. }
                 | FederationError::EmergentInvariantViolated { .. } => StatusCode::FORBIDDEN,
                 FederationError::NetworkQuarantined { .. }
                 | FederationError::QuorumNotMet { .. }
@@ -2290,39 +2344,47 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
-    let calibration_service = state.calibration.clone().unwrap_or_else(|| {
-        Arc::new(
-            CalibrationProjectionService::new(
-                state.store.clone(),
-                arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
-            )
-            .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
-        )
-    });
-    let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
-        state.cognition_orchestrator.clone().unwrap_or_else(|| {
+    #[cfg(feature = "cognition-full")]
+    let cognitive_routes: Option<Router> = if let Some(surface) = state.cognitive_surface.clone() {
+        Some(surface.router())
+    } else if state.calibration.is_some() || state.cognition_orchestrator.is_some() {
+        let calibration_service = state.calibration.clone().unwrap_or_else(|| {
             Arc::new(
-                DeterministicCognitiveOrchestrator::with_authorizer(
-                    WeakLiveStateGate(Arc::downgrade(&state)),
+                CalibrationProjectionService::new(
                     state.store.clone(),
+                    arkhe_world_model::DEFAULT_MINIMUM_SAMPLES,
                 )
-                .with_calibration_provider(calibration_service.clone())
-                .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
-                .with_acal_monitor(state.acal_monitor.clone()),
+                .expect("DEFAULT_MINIMUM_SAMPLES é válido para CalibrationProjectionService"),
             )
         });
-    let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
-        service: calibration_service,
-        token: state.token.clone(),
-        delegation_key: state.delegation_key.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-    }));
-    let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
-        engine: cognition_orchestrator,
-        token: state.token.clone(),
-        delegation_key: state.delegation_key.clone(),
-        allow_static_dev_token: state.allow_static_dev_token,
-    }));
+        let cognition_orchestrator: Arc<dyn CognitiveOrchestrationEngine> =
+            state.cognition_orchestrator.clone().unwrap_or_else(|| {
+                Arc::new(
+                    DeterministicCognitiveOrchestrator::with_authorizer(
+                        WeakLiveStateGate(Arc::downgrade(&state)),
+                        state.store.clone(),
+                    )
+                    .with_calibration_provider(calibration_service.clone())
+                    .with_trusted_evaluator_keys(state.trusted_evaluator_keys.clone())
+                    .with_acal_monitor(state.acal_monitor.clone()),
+                )
+            });
+        let calibration_routes = calibration::router_raw(Arc::new(CalibrationEndpoint {
+            service: calibration_service,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
+            engine: cognition_orchestrator,
+            token: state.token.clone(),
+            delegation_key: state.delegation_key.clone(),
+            allow_static_dev_token: state.allow_static_dev_token,
+        }));
+        Some(calibration_routes.merge(cognition_routes))
+    } else {
+        None
+    };
     let auth_config = Arc::new(HttpAuthConfig {
         static_token: state.token.clone(),
         static_actor: state.actor.clone(),
@@ -2403,10 +2465,14 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     let router = protected_routes
         .merge(arkhe_health::axum::router(health_registry))
         .merge(runs)
-        .merge(tasks)
-        .merge(calibration_routes)
-        .merge(cognition_routes)
-        .layer(DefaultBodyLimit::max(262144));
+        .merge(tasks);
+    #[cfg(feature = "cognition-full")]
+    let router = if let Some(cognition_surface) = cognitive_routes {
+        router.merge(cognition_surface)
+    } else {
+        router
+    };
+    let router = router.layer(DefaultBodyLimit::max(262144));
     http_routes::instrument_with_metrics(router, "arkhe-runtime")
 }
 
@@ -2533,10 +2599,15 @@ mod probe_tests {
                 _binding: Digest32,
             ) -> Result<Reservation, String> {
                 let slot = self.slot.lock().unwrap();
-                match (slot.status.as_str(), slot.receipt.clone()) {
-                    ("COMPLETED", Some(r)) => Ok(Reservation::Replay(r)),
-                    ("UNCERTAIN", None) => Ok(Reservation::Uncertain),
-                    ("RECONCILIATION_REQUIRED", None) => {
+                match EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                ) {
+                    Ok(EffectLedgerState::Commit) => Ok(Reservation::Replay(
+                        slot.receipt.clone().expect("Commit exige receipt"),
+                    )),
+                    Ok(EffectLedgerState::Execute) => Ok(Reservation::Uncertain),
+                    Ok(EffectLedgerState::ReconciliationRequired) => {
                         Err("dispatch requires manual reconciliation".into())
                     }
                     _ => Err("invalid state".into()),
@@ -2562,16 +2633,26 @@ mod probe_tests {
                 receipt: &[u8],
             ) -> Result<(), String> {
                 let mut slot = self.slot.lock().unwrap();
+                let current = EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                )
+                .map_err(|e| e.to_string())?;
                 if slot.caller != caller
                     || slot.operation_id != operation
                     || slot.binding_digest != binding
                     || slot.fence != expected_fence
-                    || slot.status != "UNCERTAIN"
+                    || current != EffectLedgerState::Execute
                 {
                     return Err("fence mismatch".into());
                 }
+                validate_effect_transition(current, EffectLedgerState::Commit)
+                    .map_err(|e| e.to_string())?;
                 slot.fence += 1;
-                slot.status = "COMPLETED".into();
+                slot.status = EffectLedgerState::Commit
+                    .to_pg_slot_status()
+                    .map_err(|e| e.to_string())?
+                    .into();
                 slot.receipt = Some(receipt.to_vec());
                 slot.reconciliation_reason = None;
                 Ok(())
@@ -2586,16 +2667,23 @@ mod probe_tests {
                 reason: &str,
             ) -> Result<(), String> {
                 let mut slot = self.slot.lock().unwrap();
+                let current = EffectLedgerState::from_persisted_slot_status(
+                    slot.status.as_str(),
+                    slot.receipt.is_some(),
+                )
+                .map_err(|e| e.to_string())?;
                 if slot.caller != caller
                     || slot.operation_id != operation
                     || slot.binding_digest != binding
                     || slot.fence != expected_fence
-                    || slot.status != "UNCERTAIN"
+                    || current != EffectLedgerState::Execute
                 {
                     return Err("fence mismatch".into());
                 }
+                validate_effect_transition(current, EffectLedgerState::ReconciliationRequired)
+                    .map_err(|e| e.to_string())?;
                 slot.fence += 1;
-                slot.status = "RECONCILIATION_REQUIRED".into();
+                slot.status = EffectLedgerState::ReconciliationRequired.as_str().into();
                 slot.reconciliation_reason = Some(reason.to_owned());
                 Ok(())
             }
@@ -2825,7 +2913,11 @@ mod probe_tests {
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            #[cfg(feature = "cognition-full")]
+            cognitive_surface: None,
+            #[cfg(feature = "cognition-full")]
             calibration: None,
+            #[cfg(feature = "cognition-full")]
             cognition_orchestrator: None,
             trusted_evaluator_keys: std::collections::HashMap::new(),
             acal_monitor: Arc::new(AcalMonitorService::new()),
@@ -3737,6 +3829,7 @@ mod probe_tests {
             arkhe_runtime_client::sign_delegated_runtime_token(&write_only_evidence_claims, &key)
                 .unwrap();
         let evidence_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -3759,6 +3852,64 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(evidence_resp.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(evidence_body["code"], "INSUFFICIENT_SCOPE");
+
+        // GET /v1/acal/snapshot exige escopo explícito `acal:read` (rejeita `evidence:read`).
+        let acal_denied_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: arkhe_runtime_client::RUNTIME_SCOPE_EVIDENCE_READ.into(),
+            jti: "jti-acal-denied".into(),
+            ..write_only_evidence_claims.clone()
+        };
+        let acal_denied_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&acal_denied_claims, &key).unwrap();
+        let acal_denied_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/acal/snapshot")
+                    .header("authorization", format!("Bearer {acal_denied_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            acal_denied_resp.status(),
+            StatusCode::FORBIDDEN,
+            "token evidence:read deve ser bloqueado em GET /v1/acal/snapshot"
+        );
+        let acal_denied_body: Value =
+            serde_json::from_slice(&to_bytes(acal_denied_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(acal_denied_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(
+            acal_denied_body["required_scope"],
+            crate::http_auth::SCOPE_ACAL_READ
+        );
+
+        let acal_allowed_claims = arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+            scope: crate::http_auth::SCOPE_ACAL_READ.into(),
+            jti: "jti-acal-allowed".into(),
+            ..write_only_evidence_claims
+        };
+        let acal_allowed_token =
+            arkhe_runtime_client::sign_delegated_runtime_token(&acal_allowed_claims, &key).unwrap();
+        let acal_allowed_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/acal/snapshot")
+                    .header("authorization", format!("Bearer {acal_allowed_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            acal_allowed_resp.status(),
+            StatusCode::OK,
+            "token acal:read deve acessar GET /v1/acal/snapshot"
+        );
     }
 
     #[tokio::test]
