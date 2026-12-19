@@ -52,24 +52,18 @@ contract ProofSchemeMigrationTest is Test {
 
     bytes32 private constant BLS_IMAGE_ID = 0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
+    bytes32 private constant PQ_PREREG_MANIFEST_DIGEST = keccak256("arkhe-pq-stark-prereg-manifest-v1");
 
-    uint256 private constant BN254_R =
-        21888242871839275222246405745257275088548364400416034343698204186575808495617;
-    uint256 private constant INV_17_BN =
-        0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
-    uint256 private constant BLS12_381_R =
-        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
-    uint256 private constant INV_17_BLS =
-        0x1b46fa31af7059b6a2a432d4b6f8e788c868db4bffff9d2cf0f0f0f0b4b4b4b5;
-    uint256 private constant STARK_P =
-        0x0800000000000011000000000000000000000000000000000000000000000001;
+    uint256 private constant BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant INV_17_BN = 0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
+    uint256 private constant BLS12_381_R = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 private constant INV_17_BLS = 0x1b46fa31af7059b6a2a432d4b6f8e788c868db4bffff9d2cf0f0f0f0b4b4b4b5;
+    uint256 private constant STARK_P = 0x0800000000000011000000000000000000000000000000000000000000000001;
 
     // Geradores canônicos BLS12-381 no formato EIP-2537 (G1: 128B, G2: 256B).
-    bytes private constant BLS12_G1_GEN =
-        hex"0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+    bytes private constant BLS12_G1_GEN = hex"0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
         hex"0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1";
-    bytes private constant BLS12_G2_GEN =
-        hex"00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
+    bytes private constant BLS12_G2_GEN = hex"00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
         hex"0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e"
         hex"000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801"
         hex"000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be";
@@ -428,7 +422,8 @@ contract ProofSchemeMigrationTest is Test {
         view
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
-        publicInputs = gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, modelId);
+        publicInputs =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, modelId);
         uint256 in0 = uint256(publicInputs[0]);
         uint256 in1 = uint256(publicInputs[1]);
 
@@ -485,7 +480,8 @@ contract ProofSchemeMigrationTest is Test {
 
         bytes memory a = _blsG1Mul(BLS12_G1_GEN, 37);
         bytes memory b = _blsG2Mul(BLS12_G2_GEN, 41);
-        uint256 vkXS = addmod(19, addmod(mulmod(23, in0, BLS12_381_R), mulmod(29, in1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
+        uint256 vkXS =
+            addmod(19, addmod(mulmod(23, in0, BLS12_381_R), mulmod(29, in1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
         uint256 rhs = addmod(77, mulmod(vkXS, 13, BLS12_381_R), BLS12_381_R);
         uint256 diff = addmod(37 * 41, BLS12_381_R - rhs, BLS12_381_R);
         uint256 cScalar = mulmod(diff, INV_17_BLS, BLS12_381_R);
@@ -499,7 +495,9 @@ contract ProofSchemeMigrationTest is Test {
         returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
     {
         (proofEnvelope,) = _loadRealPqStarkProof();
-        publicInputs = gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId);
+        publicInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId, PQ_PREREG_MANIFEST_DIGEST
+        );
         winterfellExternalVerifier.registerCanonicalProof(proofEnvelope, publicInputs);
     }
 
@@ -522,6 +520,9 @@ contract ProofSchemeMigrationTest is Test {
         req.skillId = skillId;
         req.skillHash = skillHash;
         req.proofSchemeId = proofSchemeId;
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            req.preregManifestDigest = PQ_PREREG_MANIFEST_DIGEST;
+        }
 
         messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
@@ -840,10 +841,7 @@ contract ProofSchemeMigrationTest is Test {
         );
         (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _makeBoundPqStarkProof(msgPq, MODEL_PQ);
         bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-            msgPq,
-            _proofDigest(pqEnvelope, pqInputs),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, _proofDigest(pqEnvelope, pqInputs), uint64(block.timestamp)
         );
         pqReq.proofEnvelope = pqEnvelope;
         pqReq.proofPublicInputs = pqInputs;
@@ -859,10 +857,7 @@ contract ProofSchemeMigrationTest is Test {
         );
         (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
         bytes memory bnTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            msgBn,
-            _proofDigest(bnEnvelope, bnInputs),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, _proofDigest(bnEnvelope, bnInputs), uint64(block.timestamp)
         );
         bnReq.proofEnvelope = bnEnvelope;
         bnReq.proofPublicInputs = bnInputs;
@@ -1207,8 +1202,9 @@ contract ProofSchemeMigrationTest is Test {
         (ActionGate.ActionRequestV2 memory pqReqUnrouted, bytes32 msgPqUnrouted) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        bytes32[] memory expectedPqUnroutedInputs =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, MODEL_PQ);
+        bytes32[] memory expectedPqUnroutedInputs = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, MODEL_PQ, PQ_PREREG_MANIFEST_DIGEST
+        );
         pqReqUnrouted.proofEnvelope = pqEnvelope;
         pqReqUnrouted.proofPublicInputs = expectedPqUnroutedInputs;
         pqReqUnrouted.teeAttestation = _makeTeeAttestation(
@@ -1230,17 +1226,16 @@ contract ProofSchemeMigrationTest is Test {
         bnReq.proofEnvelope = bnEnvelope;
         bnReq.proofPublicInputs = bnInputs;
         bnReq.teeAttestation = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
-            msgBn,
-            _proofDigest(bnEnvelope, bnInputs),
-            uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, _proofDigest(bnEnvelope, bnInputs), uint64(block.timestamp)
         );
         ActionGate.GateResult memory bnRes = gate.executeRequestV2(bnReq);
         assertTrue(bnRes.approved, "BN254 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
         assertEq(bnRes.reasonCode, ReasonCodes.APPROVED);
 
         // 6. BLS12-381 Groth16 continua operando normalmente no ActionGate (com inputs vinculados).
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(_deployBoundBls12381Adapter()));
+        router.registerSchemeVerifier(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(_deployBoundBls12381Adapter())
+        );
         (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             304,
@@ -1307,11 +1302,18 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(expBls[0], bytes32(uint256(sampleMsg) % BLS12_381_R));
         assertEq(expBls[1], bytes32(uint256(MODEL_BLS12) % BLS12_381_R));
 
-        bytes32[] memory expPq =
-            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ);
+        vm.expectRevert(abi.encodeWithSelector(ActionGate.InvalidPreregManifestDigest.selector, bytes32(0), bytes32(0)));
+        gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ);
+
+        bytes32[] memory expPq = gate.computeExpectedProofPublicInputs(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ, PQ_PREREG_MANIFEST_DIGEST
+        );
         assertEq(expPq.length, 2);
-        assertEq(expPq[0], bytes32(uint256(sampleMsg) % STARK_P));
-        assertEq(expPq[1], bytes32(uint256(MODEL_PQ) % STARK_P));
+        assertLt(uint256(expPq[0]), STARK_P);
+        assertLt(uint256(expPq[1]), STARK_P);
+        assertTrue(
+            expPq[0] != bytes32(uint256(sampleMsg) % STARK_P), "PQ-STARK nao pode usar caminho legado sem prereg"
+        );
 
         vm.expectRevert(ActionGate.InvalidScheme.selector);
         gate.computeExpectedProofPublicInputs(keccak256("UNSUPPORTED_SCHEME"), sampleMsg, MODEL_PQ);
@@ -1342,16 +1344,15 @@ contract ProofSchemeMigrationTest is Test {
 
         // 1a. Replay alterando proposalHash (com TEE forjado/assinado para a nova ação).
         {
-            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) =
-                _buildProofEnvelopeRequestV2WithProposal(
-                    altProposal,
-                    MODEL_BLS12,
-                    2,
-                    ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
-                    gate.CAP_PROOF_ENVELOPE(),
-                    bytes32(0),
-                    bytes32(0)
-                );
+            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) = _buildProofEnvelopeRequestV2WithProposal(
+                altProposal,
+                MODEL_BLS12,
+                2,
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0)
+            );
             replayProp.proofEnvelope = blsEnvelope;
             replayProp.proofPublicInputs = blsInputs;
             replayProp.teeAttestation = _makeTeeAttestation(
@@ -1413,9 +1414,8 @@ contract ProofSchemeMigrationTest is Test {
         bytes32 pqDigest = _proofDigest(pqEnvelope, pqInputs);
         pqValidReq.proofEnvelope = pqEnvelope;
         pqValidReq.proofPublicInputs = pqInputs;
-        pqValidReq.teeAttestation = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqValid, pqDigest, uint64(block.timestamp)
-        );
+        pqValidReq.teeAttestation =
+            _makeTeeAttestation(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqValid, pqDigest, uint64(block.timestamp));
         ActionGate.GateResult memory pqOk = gate.executeRequestV2(pqValidReq);
         assertTrue(pqOk.approved, "execucao PQ-STARK vinculada deve aprovar");
         assertEq(pqOk.reasonCode, ReasonCodes.APPROVED);
@@ -1423,16 +1423,15 @@ contract ProofSchemeMigrationTest is Test {
 
         // 2a. Replay PQ-STARK alterando proposalHash.
         {
-            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) =
-                _buildProofEnvelopeRequestV2WithProposal(
-                    altProposal,
-                    MODEL_PQ,
-                    3,
-                    ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-                    gate.CAP_PROOF_ENVELOPE(),
-                    bytes32(0),
-                    bytes32(0)
-                );
+            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) = _buildProofEnvelopeRequestV2WithProposal(
+                altProposal,
+                MODEL_PQ,
+                3,
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0)
+            );
             replayProp.proofEnvelope = pqEnvelope;
             replayProp.proofPublicInputs = pqInputs;
             replayProp.teeAttestation = _makeTeeAttestation(
@@ -1463,12 +1462,7 @@ contract ProofSchemeMigrationTest is Test {
         // 2c. Replay PQ-STARK alterando modelId.
         {
             (ActionGate.ActionRequestV2 memory replayModel, bytes32 msgReplayModel) = _buildProofEnvelopeRequestV2(
-                modelPqAlt,
-                3,
-                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
-                gate.CAP_PROOF_ENVELOPE(),
-                bytes32(0),
-                bytes32(0)
+                modelPqAlt, 3, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
             );
             replayModel.proofEnvelope = pqEnvelope;
             replayModel.proofPublicInputs = pqInputs;

@@ -1146,7 +1146,8 @@ contract ActionGateTest is Test {
             actionScope: bytes32(0),
             planId: bytes32(0),
             stepIndex: 0,
-            parentReceiptHash: bytes32(0)
+            parentReceiptHash: bytes32(0),
+            preregManifestDigest: bytes32(0)
         });
         messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);

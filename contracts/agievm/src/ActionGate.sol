@@ -204,6 +204,7 @@ contract ActionGate {
     uint256 internal constant LN2_WAD = 693_147_180_559_945_309;
     uint256 internal constant MAX_DECAY_X = 42 * 1e18;
     bytes32 internal constant TRUST_ATTESTATION_DOMAIN = keccak256("ARKHE_ACTION_GATE_TRUST_ATTESTATION_V1");
+    bytes32 internal constant PQ_STARK_PREREG_DOMAIN = keccak256("ARKHE_PQ_STARK_PREREG_V1");
 
     // Rótulos epistêmicos `τ` alinhados ao enum `AcalTauLabel` em `cognition/arkhe-cognition-bridge/src/acal.rs`.
     uint8 public constant TAU_CONFIRMADO = 0;
@@ -627,6 +628,9 @@ contract ActionGate {
     /// @notice Calcula o digest canônico separado por domínio para assinatura de `ActionRequestV2`.
     function computeRequestV2MessageHash(ActionRequestV2 memory req) public view returns (bytes32) {
         bytes32 htnDigest = keccak256(abi.encode(req.actionScope, req.planId, req.stepIndex, req.parentReceiptHash));
+        if (req.preregManifestDigest != bytes32(0)) {
+            htnDigest = keccak256(abi.encode(htnDigest, req.preregManifestDigest));
+        }
         return keccak256(
             abi.encode(
                 block.chainid,
@@ -678,10 +682,18 @@ contract ActionGate {
         if (modulus == 0) {
             revert InvalidScheme();
         }
-        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
-            revert InvalidPreregManifestDigest(bytes32(0), preregManifestDigest);
-        }
         expectedInputs = new bytes32[](2);
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            if (preregManifestDigest == bytes32(0)) {
+                revert InvalidPreregManifestDigest(bytes32(0), bytes32(0));
+            }
+            bytes32 tripleCommitment =
+                keccak256(abi.encode(PQ_STARK_PREREG_DOMAIN, messageHash, modelId, preregManifestDigest));
+            bytes32 modelPreregCommitment = keccak256(abi.encode(PQ_STARK_PREREG_DOMAIN, modelId, preregManifestDigest));
+            expectedInputs[0] = bytes32(uint256(tripleCommitment) % modulus);
+            expectedInputs[1] = bytes32(uint256(modelPreregCommitment) % modulus);
+            return expectedInputs;
+        }
         expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
         expectedInputs[1] = bytes32(uint256(modelId) % modulus);
     }
@@ -1220,7 +1232,17 @@ contract ActionGate {
         if (_proofSchemeScalarModulus(req.proofSchemeId) == 0) {
             return (false, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME, bytes32(0));
         }
-        bytes32[] memory expectedInputs = computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId);
+        if (req.proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            if (req.preregManifestDigest == bytes32(0)) {
+                return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+            }
+            bytes32 expectedManifest = expectedPreregManifestDigest;
+            if (expectedManifest != bytes32(0) && req.preregManifestDigest != expectedManifest) {
+                return (false, ReasonCodes.REJECTED_INDETERMINATE, bytes32(0));
+            }
+        }
+        bytes32[] memory expectedInputs =
+            computeExpectedProofPublicInputs(req.proofSchemeId, messageHash, req.modelId, req.preregManifestDigest);
         if (
             req.proofPublicInputs.length != 2 || req.proofPublicInputs[0] != expectedInputs[0]
                 || req.proofPublicInputs[1] != expectedInputs[1]
