@@ -30,8 +30,9 @@ pub use gate::{
 pub use pipeline::{L4GovernancePipeline, L4PipelineError};
 pub use proposal::{ProposalVerdict, SelfImprovementProposal};
 pub use reputation::{
-    compute_reputation_bps, AgentReputation, AgentReputationTracker, ReputationError,
-    ReputationSnapshot, ValidatorPubkey, DEFAULT_MIN_VALIDATOR_BOND,
+    compute_reputation_bps, AgentReputation, AgentReputationTracker, PeerTelemetrySample,
+    ReputationError, ReputationProofKind, ReputationSnapshot, SignedReputationClaim,
+    ValidatorPubkey, VerifiedReputationProof, DEFAULT_MIN_VALIDATOR_BOND,
     DEFAULT_MIN_VALIDATOR_REPUTATION_BPS, DEFAULT_PROBATION_EPOCHS, MAX_REPUTATION_BPS,
-    REPUTATION_SNAPSHOT_DOMAIN,
+    REPUTATION_PROOF_DOMAIN, REPUTATION_SNAPSHOT_DOMAIN,
 };
