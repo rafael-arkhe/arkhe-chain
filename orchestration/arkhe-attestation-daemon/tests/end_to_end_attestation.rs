@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use arkhe_attestation_daemon::{
     send_ipc_command, AttestationIpcCommand, AttestationRequest, AuthorIdentity,
-    ThirdPartyAttestationHeader,
+    OcspFreshnessEnvelope, OcspRevocationStatus, ThirdPartyAttestationHeader,
 };
 use arkhe_core::{
     evidence::{EvidenceEnvelope, EvidenceReader},
@@ -319,6 +319,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_loss_delta_e6: 50_000,
             }),
             now_epoch: Some(1_010),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_000,
+                next_update_epoch: 1_300,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await
@@ -387,6 +393,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
             now_epoch: Some(1_040),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_030,
+                next_update_epoch: 1_330,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await
@@ -493,6 +505,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
                 max_loss_delta_e6: 50_000,
             }),
             now_epoch: Some(1_055),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_050,
+                next_update_epoch: 1_350,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await
@@ -519,6 +537,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             perturbation_radius_e6: None,
             rsi_step_delta: None,
             now_epoch: Some(1_065),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_060,
+                next_update_epoch: 1_360,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await
@@ -550,6 +574,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             perturbation_radius_e6: None,
             rsi_step_delta: None,
             now_epoch: Some(1_070),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_065,
+                next_update_epoch: 1_365,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await
@@ -575,6 +605,12 @@ async fn out_of_process_daemon_enforces_attested_flow_tamper_replay_expiry_and_f
             perturbation_radius_e6: Some(25_000),
             rsi_step_delta: None,
             now_epoch: Some(1_085),
+            ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+                this_update_epoch: 1_080,
+                next_update_epoch: 1_380,
+                max_staleness_secs: 60,
+                revocation_status: OcspRevocationStatus::Good,
+            }),
         },
     )
     .await

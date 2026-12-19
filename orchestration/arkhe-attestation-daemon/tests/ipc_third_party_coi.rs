@@ -17,8 +17,9 @@ use arkhe_attestation_daemon::{
     send_ipc_command, serve_unix_socket_with_persistence_and_shutdown, AttestationIpcCommand,
     AttestationIpcErrorCode, AttestationLedger, AttestationPersistence,
     AttestationPersistenceError, AttestationRequest, AuthorIdentity, DurablePersistenceProof,
-    IndependentReplicatorIdentity, IsolatedAttestationService, PersistedFormalState,
-    SignedCoiDeclaration, ThirdPartyAttestationHeader, DEFAULT_WINDOW_SECS,
+    IndependentReplicatorIdentity, IsolatedAttestationService, OcspFreshnessEnvelope,
+    OcspRevocationStatus, PersistedFormalState, SignedCoiDeclaration, ThirdPartyAttestationHeader,
+    DEFAULT_WINDOW_SECS,
 };
 use arkhe_core::{
     evidence::EvidenceEnvelope,
@@ -156,6 +157,12 @@ fn build_valid_request(
         perturbation_radius_e6: Some(25_000),
         rsi_step_delta: None,
         now_epoch: Some(now_epoch),
+        ocsp_freshness_envelope: Some(OcspFreshnessEnvelope {
+            this_update_epoch: claimed_created_at,
+            next_update_epoch: claimed_created_at.saturating_add(DEFAULT_WINDOW_SECS),
+            max_staleness_secs: DEFAULT_WINDOW_SECS,
+            revocation_status: OcspRevocationStatus::Good,
+        }),
     }
 }
 
