@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
     FrozenBaseline,
     RoleSeparationRoster,
 )
-from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, canonical_json_bytes
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry, sha256_canonical
 from arkhe_runtime.experiment_contract import ExperimentManifest
 from arkhe_runtime.independent_assurance import (
     AGIValidationGate,
@@ -226,7 +225,20 @@ class EpisodeComputeLedger:
 
     def ledger_digest(self) -> str:
         """Calcula o digest SHA-256 canônico do ledger do episódio."""
-        return hashlib.sha256(canonical_json_bytes(self.to_canonical_dict())).hexdigest()
+        return sha256_canonical(self.to_canonical_dict())
+
+
+__all__ = [
+    "COMPUTE_GATE_HOLD",
+    "COMPUTE_GATE_READY",
+    "EPISTEMIC_LABEL_CONFIRMED",
+    "EPISTEMIC_LABEL_DERIVED",
+    "EPISTEMIC_LABEL_HYPOTHESIS",
+    "ComputeLedgerAuditError",
+    "EpisodeComputeLedger",
+    "EvaluatorInstrument",
+    "sha256_canonical",
+]
 
 
 class EvaluatorInstrument:

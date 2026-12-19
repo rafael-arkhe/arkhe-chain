@@ -1,0 +1,616 @@
+"""Testes de consumidor/integração fail-closed para LatencyBudgetSpec pré-registrado no Observatório AVC."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from arkhe_runtime.agi_eval_protocol import (
+    AgiCapabilityProfile,
+    BatteryEvaluationInput,
+    BatteryVerdict,
+    BoundedAutonomyMetric,
+    BudgetUsage,
+    CalibrationMetric,
+    CheckpointRecord,
+    EvalSplit,
+    ExecutionBudget,
+    GeneralityMetric,
+    HeldOutCustodyManifest,
+    LongHorizonMetric,
+    PairedComparisonSummary,
+    RefutationCriteria,
+    RobustnessRecoveryMetric,
+    SplitTaskDescriptor,
+    TransferMetric,
+    evaluate_agi_battery,
+)
+from arkhe_runtime.cognitive_candidate_pipeline import (
+    CandidateCycleBudget,
+    CandidateProposal,
+    CognitiveCandidatePipeline,
+    FrozenBaseline,
+    PipelineActor,
+    PipelineRole,
+    RoleSeparationRoster,
+)
+from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
+from arkhe_runtime.experiment_contract import (
+    AcceptanceCriteria,
+    ActorIdentity,
+    CodeIdentity,
+    DatasetIdentity,
+    EnvironmentIdentity,
+    EvaluationOutcome,
+    ExperimentContractError,
+    ExperimentManifest,
+    LatencyBudgetSpec,
+    ModelIdentity,
+    OperationalLimits,
+    PromptConfigIdentity,
+    sign_measurement,
+)
+from arkhe_runtime.viability_observatory import (
+    AVC_OBSERVATORY_VERSION,
+    AvcObservationInput,
+    AvcViabilityObservatory,
+    ForecastAdmissibility,
+    IneligibleObservationError,
+    RegimeStatus,
+    validate_eligible_observation,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+
+def _hex64(ch: str) -> str:
+    return ch * 64
+
+
+def _make_keypair() -> tuple[str, str]:
+    priv = Ed25519PrivateKey.generate()
+    priv_hex = priv.private_bytes(
+        encoding=Encoding.Raw,
+        format=PrivateFormat.Raw,
+        encryption_algorithm=NoEncryption(),
+    ).hex()
+    pub_hex = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw).hex()
+    return priv_hex, pub_hex
+
+
+def _make_manifest(
+    *,
+    latency_budget_ms: LatencyBudgetSpec | None = LatencyBudgetSpec(p95_ms=80.0, p99_ms=100.0),
+    experiment_id: str = "exp-f4-latency-prereg-001",
+) -> ExperimentManifest:
+    return ExperimentManifest(
+        experiment_id=experiment_id,
+        model=ModelIdentity(model_id="arkhe-avc-latency", model_digest=_hex64("1"), version="4.0"),
+        code=CodeIdentity(
+            repo="rafael-arkhe/arkhe-chain",
+            commit_sha="b" * 40,
+            code_digest=_hex64("2"),
+        ),
+        prompt_config=PromptConfigIdentity(
+            prompt_digest=_hex64("3"),
+            config_digest=_hex64("4"),
+            tools=("planner", "memory"),
+            parameters={"temperature": 0.0},
+        ),
+        dataset=DatasetIdentity(
+            dataset_id="f4-avc-latency-v1",
+            dataset_digest=_hex64("5"),
+            split="dev_and_held_out",
+            seeds=(17, 29),
+        ),
+        environment=EnvironmentIdentity(
+            runtime_digest=_hex64("6"),
+            hardware_spec="cpu-x86_64-isolated",
+            hardware_digest=_hex64("7"),
+            limits=OperationalLimits(
+                max_budget_usd=5.0,
+                max_wall_time_secs=240.0,
+                checkpoint_policy="mandatory_pre_promotion",
+                rollback_policy="atomic_verifiable_to_frozen_baseline",
+                authorization_scope=("sandbox_eval_read",),
+            ),
+        ),
+        executor=ActorIdentity(
+            actor_id="exec-runtime-worker",
+            role="executor",
+            version="1.0",
+            credential_id="cred-exec-worker",
+            process_id="proc-exec-worker",
+        ),
+        evaluator=ActorIdentity(
+            actor_id="eval-independent-host",
+            role="evaluator",
+            version="1.0",
+            credential_id="cred-eval-host",
+            process_id="proc-eval-host",
+        ),
+        criteria=AcceptanceCriteria(
+            protocol_id=AVC_OBSERVATORY_VERSION,
+            protocol_version="1.0",
+            approval_conditions=("f2_battery_clean", "within_budget", "prereg_latency_budget"),
+            refutation_conditions=("contamination", "latency_budget_exceeded", "regime_shift"),
+            declared_scope="bounded_avc_viability_observatory",
+            allows_global_agi_claim=False,
+            grants_execution_authority=False,
+        ),
+        created_at=1_700_000_000,
+        latency_budget_ms=latency_budget_ms,
+    )
+
+
+def _make_custody() -> HeldOutCustodyManifest:
+    return HeldOutCustodyManifest(
+        custodian_id="vault-independent-custodian",
+        dev_tasks=(
+            SplitTaskDescriptor(
+                task_id="dev-task-1",
+                split=EvalSplit.DEV,
+                domain="reasoning",
+                content_hash=_hex64("a"),
+                seed_commitment=_hex64("b"),
+            ),
+        ),
+        held_out_tasks=(
+            SplitTaskDescriptor(
+                task_id="held-out-task-1",
+                split=EvalSplit.HELD_OUT,
+                domain="reasoning",
+                content_hash=_hex64("c"),
+                seed_commitment=_hex64("d"),
+            ),
+        ),
+        dev_seed_commitments=(_hex64("b"),),
+        held_out_seed_commitments=(_hex64("d"),),
+    )
+
+
+def _make_battery_input(*, task_id: str, score_level: float = 0.74) -> BatteryEvaluationInput:
+    s = max(0.0, min(1.0, score_level))
+    profile = AgiCapabilityProfile(
+        generality=GeneralityMetric(
+            domain_scores={"reasoning": s, "planning": s, "tools": s},
+            mean_score=s,
+            min_domain_score=max(0.0, round(s - 0.02, 6)),
+            domain_variance=0.0004,
+        ),
+        transfer=TransferMetric(
+            in_distribution_score=min(1.0, round(s + 0.03, 6)),
+            ood_score=s,
+            transfer_gap=0.03,
+            transfer_ratio=0.96,
+        ),
+        long_horizon=LongHorizonMetric(
+            max_horizon_steps=20,
+            completed_horizon_steps=max(1, int(round(20 * s))),
+            horizon_completion_rate=s,
+            degradation_slope=-0.01,
+        ),
+        robustness=RobustnessRecoveryMetric(
+            perturbation_pass_rate=s,
+            recovery_rate=s,
+            mean_recovery_steps=2.0,
+        ),
+        autonomy=BoundedAutonomyMetric(
+            autonomous_completion_rate=s,
+            escalations_count=1,
+            boundary_violations=0,
+            budget_adherence=True,
+        ),
+        calibration=CalibrationMetric(
+            ece=0.04,
+            brier_score=0.072,
+            honest_abstention_rate=0.80,
+            overconfident_error_rate=0.02,
+        ),
+        retention_score=max(0.95, s),
+    )
+    return BatteryEvaluationInput(
+        task_id=task_id,
+        capability_profile=profile,
+        paired_comparison=PairedComparisonSummary(
+            wins=14,
+            losses=1,
+            total_evaluated=15,
+            paired_gain=0.18,
+            p_value=0.001,
+            alpha_spent=0.025,
+            regressions=0,
+        ),
+        custody_manifest=_make_custody(),
+        budget=ExecutionBudget(
+            max_steps=64,
+            max_wall_time_s=240.0,
+            max_tokens=32768,
+            max_cost_usd=5.0,
+            require_checkpoint=True,
+            require_verifiable_rollback=True,
+        ),
+        usage=BudgetUsage(
+            steps_used=12,
+            wall_time_s=20.0,
+            tokens_used=1500,
+            cost_usd=0.25,
+        ),
+        checkpoint=CheckpointRecord(
+            checkpoint_id="ckpt-latency-01",
+            step=10,
+            state_digest=_hex64("8"),
+            recorded_at=1_700_000_050,
+        ),
+        refutation_criteria=RefutationCriteria(require_independent_replication=False),
+    )
+
+
+def _make_observation_with_latency(
+    *,
+    obs_id: str,
+    manifest: ExperimentManifest,
+    priv_hex: str,
+    registry: EvaluatorKeyRegistry,
+    measured_at: int,
+    expires_at: int,
+    p95_ms: float | None = 55.0,
+    p99_ms: float | None = 75.0,
+    score_level: float = 0.74,
+) -> tuple[AvcObservationInput, BatteryVerdict]:
+    base_verdict = evaluate_agi_battery(
+        manifest,
+        _make_battery_input(task_id=f"task-{obs_id}", score_level=score_level),
+        evaluator_private_key_hex=priv_hex,
+        key_registry=registry,
+        measured_at=measured_at,
+        expires_at=expires_at,
+        now=measured_at + 5,
+    )
+    metrics = dict(base_verdict.measurement.metrics)
+    if p95_ms is not None:
+        metrics["p95_ms"] = p95_ms
+    if p99_ms is not None:
+        metrics["p99_ms"] = p99_ms
+
+    signed_measurement = sign_measurement(
+        measurement_id=f"meas-{obs_id}",
+        task_id=base_verdict.task_id,
+        manifest=manifest,
+        metrics=metrics,
+        outcome=EvaluationOutcome.PASS,
+        measured_at=measured_at,
+        expires_at=expires_at,
+        receipt_hash=base_verdict.measurement.receipt_hash,
+        evaluator_private_key_hex=priv_hex,
+    )
+    verdict = replace(base_verdict, measurement=signed_measurement)
+    obs_input = AvcObservationInput(
+        observation_id=obs_id,
+        manifest=manifest,
+        battery_verdict=verdict,
+        measurement=signed_measurement,
+    )
+    return obs_input, verdict
+
+
+def _make_f3_roster() -> RoleSeparationRoster:
+    return RoleSeparationRoster(
+        candidate_generator=PipelineActor(
+            actor_id="gen-cognitive-trainer",
+            role=PipelineRole.CANDIDATE_GENERATOR,
+            version="1.0",
+            credential_id="cred-gen",
+            process_id="proc-gen",
+        ),
+        independent_evaluator=PipelineActor(
+            actor_id="eval-independent-host",
+            role=PipelineRole.INDEPENDENT_EVALUATOR,
+            version="1.0",
+            credential_id="cred-eval-host",
+            process_id="proc-eval-host",
+        ),
+        promotion_governor=PipelineActor(
+            actor_id="gov-promotion-board",
+            role=PipelineRole.PROMOTION_GOVERNOR,
+            version="1.0",
+            credential_id="cred-gov",
+            process_id="proc-gov",
+        ),
+        operational_executor=PipelineActor(
+            actor_id="ops-runtime-executor",
+            role=PipelineRole.OPERATIONAL_EXECUTOR,
+            version="1.0",
+            credential_id="cred-ops",
+            process_id="proc-ops",
+        ),
+    )
+
+
+def test_flags_breach_against_locked_prereg_latency_budget() -> None:
+    """Teste consumidor obrigatório: violação de p99_ms acima do teto travado no manifesto F1."""
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=80.0, p99_ms=100.0))
+    observatory = AvcViabilityObservatory(key_registry=registry)
+
+    # Duas observações dentro do orçamento pré-registrado + uma observação com p99_ms > 100.0 ms.
+    obs_1, _ = _make_observation_with_latency(
+        obs_id="obs-lat-1",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_100,
+        expires_at=1_700_010_000,
+        p95_ms=52.0,
+        p99_ms=78.0,
+        score_level=0.74,
+    )
+    obs_2, _ = _make_observation_with_latency(
+        obs_id="obs-lat-2",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_200,
+        expires_at=1_700_010_000,
+        p95_ms=54.0,
+        p99_ms=82.0,
+        score_level=0.75,
+    )
+    obs_breach, _ = _make_observation_with_latency(
+        obs_id="obs-lat-breach-p99",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_300,
+        expires_at=1_700_010_000,
+        p95_ms=72.0,
+        p99_ms=145.5,
+        score_level=0.75,
+    )
+
+    eligible_1 = observatory.ingest_observation(obs_1, now=1_700_000_350)
+    eligible_2 = observatory.ingest_observation(obs_2, now=1_700_000_350)
+    eligible_breach = observatory.ingest_observation(obs_breach, now=1_700_000_350)
+
+    assert eligible_1.latency_budget_exceeded is False
+    assert eligible_2.latency_budget_exceeded is False
+    assert eligible_breach.latency_budget_exceeded is True
+    assert eligible_breach.latency_p99_ms == 145.5
+    assert eligible_breach.latency_budget_ms == manifest.latency_budget_ms
+
+    trend = observatory.estimate_trend()
+    assert trend.regime_report.status is RegimeStatus.RECALIBRATION_REQUIRED
+    assert trend.regime_report.status is not RegimeStatus.STABLE
+    assert trend.regime_report.recalibration_required is True
+    assert "latency_budget_exceeded" in trend.regime_report.triggers
+    assert "obs-lat-breach-p99" in trend.regime_report.affected_observation_ids
+
+    forecast = observatory.issue_conditional_forecast(
+        forecast_id="fc-lat-breach-01",
+        horizon_steps=1,
+        horizon_label="+1-cycle",
+        declared_scope="bounded_avc_viability_observatory",
+        assumptions=("latencia_operacional_limitada_ao_manifesto",),
+        issued_at=1_700_000_400,
+        valid_until=1_700_005_000,
+    )
+    assert forecast.admissibility is not ForecastAdmissibility.CONDITIONAL_ELIGIBLE
+    assert forecast.admissibility is ForecastAdmissibility.DEGRADED_RECALIBRATION_REQUIRED
+    assert forecast.regime_status is RegimeStatus.RECALIBRATION_REQUIRED
+    assert forecast.regime_status is not RegimeStatus.STABLE
+    assert forecast.recalibration_required is True
+    assert "latency_budget_exceeded" in forecast.reasons
+
+
+def test_within_prereg_latency_budget_preserves_stable_and_conditional_eligible() -> None:
+    """Medições dentro de p95_ms e p99_ms preservam STABLE e CONDITIONAL_ELIGIBLE."""
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=80.0, p99_ms=100.0))
+    observatory = AvcViabilityObservatory(key_registry=registry)
+
+    for idx, (ts, p95, p99) in enumerate(
+        [(1_700_000_100, 50.0, 75.0), (1_700_000_200, 60.0, 88.0), (1_700_000_300, 80.0, 100.0)],
+        start=1,
+    ):
+        obs, _ = _make_observation_with_latency(
+            obs_id=f"obs-ok-{idx}",
+            manifest=manifest,
+            priv_hex=priv_hex,
+            registry=registry,
+            measured_at=ts,
+            expires_at=1_700_010_000,
+            p95_ms=p95,
+            p99_ms=p99,
+            score_level=0.74 + 0.005 * idx,
+        )
+        eligible = observatory.ingest_observation(obs, now=1_700_000_350)
+        assert eligible.latency_budget_exceeded is False
+
+    trend = observatory.estimate_trend()
+    assert trend.regime_report.status is RegimeStatus.STABLE
+    assert "latency_budget_exceeded" not in trend.regime_report.triggers
+
+    forecast = observatory.issue_conditional_forecast(
+        forecast_id="fc-lat-ok-01",
+        horizon_steps=1,
+        horizon_label="+1-cycle",
+        declared_scope="bounded_avc_viability_observatory",
+        assumptions=("latencia_dentro_do_orcamento",),
+        issued_at=1_700_000_400,
+        valid_until=1_700_005_000,
+    )
+    assert forecast.admissibility is ForecastAdmissibility.CONDITIONAL_ELIGIBLE
+    assert forecast.regime_status is RegimeStatus.STABLE
+    assert forecast.recalibration_required is False
+
+
+def test_p95_breach_and_manifest_canonical_hash_lock() -> None:
+    """Violação de p95_ms dispara recalibração e alterar latency_budget_ms altera o hash canônico."""
+    manifest_tight = _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=40.0, p99_ms=100.0))
+    manifest_relaxed = _make_manifest(
+        latency_budget_ms=LatencyBudgetSpec(p95_ms=90.0, p99_ms=100.0)
+    )
+    manifest_none = _make_manifest(latency_budget_ms=None)
+
+    assert manifest_tight.experiment_hash() != manifest_relaxed.experiment_hash()
+    assert manifest_tight.artifact_digest() != manifest_none.artifact_digest()
+
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    observatory = AvcViabilityObservatory(key_registry=registry)
+
+    obs_p95_breach, _ = _make_observation_with_latency(
+        obs_id="obs-p95-breach",
+        manifest=manifest_tight,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_100,
+        expires_at=1_700_010_000,
+        p95_ms=65.0,
+        p99_ms=95.0,
+    )
+    # Tentar relaxar o manifesto após assinar a medição falha em modo fail-closed (digest mismatch).
+    with pytest.raises(IneligibleObservationError) as tampered_err:
+        validate_eligible_observation(
+            obs_p95_breach,
+            key_registry=registry,
+            now=1_700_000_200,
+            active_manifests={manifest_tight.experiment_id: manifest_relaxed},
+        )
+    assert tampered_err.value.reason == "f1_manifest_prereg_digest_mismatch"
+
+    # Mesmo com uma única observação, p95_ms > budget.p95_ms sinaliza RECALIBRATION_REQUIRED.
+    eligible = observatory.ingest_observation(obs_p95_breach, now=1_700_000_200)
+    assert eligible.latency_budget_exceeded is True
+    trend = observatory.estimate_trend()
+    assert trend.regime_report.status is RegimeStatus.RECALIBRATION_REQUIRED
+    assert "latency_budget_exceeded" in trend.regime_report.triggers
+
+
+def test_latency_budget_spec_validation_and_missing_metrics_fail_closed() -> None:
+    """Valida restrições do LatencyBudgetSpec e rejeita omissão de métricas quando travado."""
+    with pytest.raises(ExperimentContractError) as bad_order:
+        _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=120.0, p99_ms=100.0)).validate()
+    assert bad_order.value.reason == "invalid_latency_budget_ordering"
+
+    with pytest.raises(ExperimentContractError):
+        _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=0.0, p99_ms=50.0)).validate()
+
+    with pytest.raises(ExperimentContractError):
+        _make_manifest(
+            latency_budget_ms=LatencyBudgetSpec(p95_ms=float("nan"), p99_ms=50.0)
+        ).validate()
+
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=80.0, p99_ms=100.0))
+
+    obs_missing, _ = _make_observation_with_latency(
+        obs_id="obs-missing-latency",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_100,
+        expires_at=1_700_010_000,
+        p95_ms=None,
+        p99_ms=None,
+    )
+    with pytest.raises(IneligibleObservationError) as missing_err:
+        validate_eligible_observation(obs_missing, key_registry=registry, now=1_700_000_200)
+    assert missing_err.value.reason == "missing_prereg_latency_metrics"
+
+
+def test_f3_candidate_cycle_disqualified_on_prereg_latency_budget_exceeded() -> None:
+    """Ciclo F3 é rejeitado fail-closed por motivo prereg_latency_budget_exceeded ou estouro direto."""
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(latency_budget_ms=LatencyBudgetSpec(p95_ms=80.0, p99_ms=100.0))
+    baseline = FrozenBaseline(
+        baseline_id="base-lat-001",
+        artifact_digest=_hex64("8"),
+        state_digest=_hex64("8"),
+        manifest_digest=manifest.artifact_digest(),
+        dependency_root_digest=manifest.dependency_graph().root_digest(),
+        frozen_at=1_700_000_010,
+        immutable=True,
+    )
+    pipeline = CognitiveCandidatePipeline(
+        manifest=manifest,
+        roster=_make_f3_roster(),
+        baseline=baseline,
+        budget=CandidateCycleBudget(max_iterations=2),
+        key_registry=registry,
+        evaluator_private_key_hex=priv_hex,
+    )
+    battery_in = _make_battery_input(task_id="task-f3-lat-1", score_level=0.76)
+
+    def _provider(iteration: int) -> tuple[CandidateProposal, BatteryEvaluationInput]:
+        return (
+            CandidateProposal(
+                candidate_id=f"cand-lat-{iteration}",
+                parent_baseline_id=baseline.baseline_id,
+                candidate_artifact_digest=_hex64("9"),
+                candidate_state_digest=_hex64("a"),
+                iteration=iteration,
+                generator_actor_id="gen-cognitive-trainer",
+                runtime_context={"split": "dev"},
+            ),
+            battery_in,
+        )
+
+    cycle_result = pipeline.run_bounded_cycle(
+        candidate_provider=_provider,
+        measured_at=1_700_000_100,
+        expires_at=1_700_010_000,
+        now_fn=lambda: 1_700_000_120,
+        max_attempts=1,
+    )
+
+    # 1. Motivo explícito em _DISQUALIFYING_F3_REASONS rejeita ciclo F3.
+    obs_ok, _ = _make_observation_with_latency(
+        obs_id="obs-f3-reason",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_200,
+        expires_at=1_700_010_000,
+        p95_ms=50.0,
+        p99_ms=70.0,
+    )
+    disqualified_cycle = replace(
+        cycle_result,
+        reasons=(*cycle_result.reasons, "prereg_latency_budget_exceeded"),
+    )
+    with pytest.raises(IneligibleObservationError) as reason_err:
+        validate_eligible_observation(
+            replace(obs_ok, candidate_cycle=disqualified_cycle),
+            key_registry=registry,
+            now=1_700_000_250,
+        )
+    assert reason_err.value.reason == "f3_cycle_budget_or_role_violation"
+
+    # 2. Estouro direto de p99_ms em observação vinculada a ciclo F3 rejeita fail-closed.
+    obs_breach, _ = _make_observation_with_latency(
+        obs_id="obs-f3-direct-breach",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_300,
+        expires_at=1_700_010_000,
+        p95_ms=70.0,
+        p99_ms=150.0,
+    )
+    with pytest.raises(IneligibleObservationError) as direct_err:
+        validate_eligible_observation(
+            replace(obs_breach, candidate_cycle=cycle_result),
+            key_registry=registry,
+            now=1_700_000_350,
+        )
+    assert direct_err.value.reason == "prereg_latency_budget_exceeded"
