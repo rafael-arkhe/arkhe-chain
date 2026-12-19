@@ -87,6 +87,7 @@ name = "arkhe-ap2-role"
 path = "src/bin/arkhe-ap2-role.rs"
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 uuid.workspace = true
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
