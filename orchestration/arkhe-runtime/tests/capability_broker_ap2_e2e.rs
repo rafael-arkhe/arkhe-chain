@@ -976,8 +976,43 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         .await
         .is_err());
 
-    // Case 3: Expired challenge nonce (now past challenge expires_at) must be rejected.
-    let expiring_challenge = connector.request_challenge("tenant-test").await.unwrap();
+    // Case 3: Expired challenge nonce (real server clock past challenge expires_at) must be rejected.
+    let mut short_ttl_issuers = BTreeMap::new();
+    short_ttl_issuers.insert(
+        "https://cp.arkhe.test".into(),
+        keys.issuer.verifying_key().to_bytes(),
+    );
+    let mut short_ttl_checkouts = BTreeMap::new();
+    short_ttl_checkouts.insert(
+        "https://merchant.arkhe.test".into(),
+        keys.merchant.verifying_key().to_bytes(),
+    );
+    let short_ttl_verifier = Arc::new(
+        Ap2RoleVerifier::new(Ap2RoleVerifierConfig {
+            role_id: "arkhe-ap2-role-1".into(),
+            role_signing_key: keys.role.clone(),
+            trusted_issuer_keys: short_ttl_issuers,
+            trusted_checkout_keys: short_ttl_checkouts,
+        })
+        .unwrap()
+        .with_challenge_ttl(1)
+        .unwrap(),
+    );
+    let short_ttl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let short_ttl_addr = short_ttl_listener.local_addr().unwrap();
+    let short_ttl_app = ap2_role_service_router(short_ttl_verifier, test_ap2_auth_config());
+    let short_ttl_task = tokio::spawn(async move {
+        let _ = axum::serve(short_ttl_listener, short_ttl_app).await;
+    });
+    let short_ttl_connector = HttpAp2RoleConnector::new(
+        format!("http://{short_ttl_addr}"),
+        TEST_AP2_DELEGATION_KEY.to_vec(),
+    )
+    .unwrap();
+    let expiring_challenge = short_ttl_connector
+        .request_challenge("tenant-test")
+        .await
+        .unwrap();
     let expiring_sd_jwt = build_signed_sd_jwt(
         &keys.issuer,
         &keys.holder,
@@ -991,10 +1026,10 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         now - 1,
     )
     .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let mut expired_nonce_req = base_req.clone();
     expired_nonce_req.closed_sd_jwt = expiring_sd_jwt;
-    expired_nonce_req.now = expiring_challenge.expires_at + 10;
-    let expired_err = connector
+    let expired_err = short_ttl_connector
         .request_attestation("tenant-test", &expired_nonce_req)
         .await
         .expect_err("expired kb+jwt challenge nonce must be rejected");
@@ -1002,6 +1037,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         expired_err.contains("422") && expired_err.contains("AP2_ATTESTATION_REJECTED"),
         "unexpected error: {expired_err}"
     );
+    short_ttl_task.abort();
 
     // Case 4: Tampered SD-JWT, tampered checkout_jwt, and missing KB-JWT are rejected.
     let mut bad_sig = base_req.clone();
@@ -1027,7 +1063,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         .is_err());
 
     // Case 5: Runtime proxy router (`ap2_role_client_router`) delegates /v1/ap2/challenge and
-    // /v1/ap2/attest to `arkhe-ap2-role` via `HttpAp2RoleConnector` (authenticated with Bearer token).
+    // /v1/ap2/attest to `arkhe-ap2-role` via `HttpAp2RoleConnector` (authenticated with delegated token).
     let runtime_token = "runtime-api-token-test-0123456789";
     let proxy_app = ap2_role_client_router(
         HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap(),
@@ -1039,10 +1075,31 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
         let _ = axum::serve(proxy_listener, proxy_app).await;
     });
     let http = reqwest::Client::new();
+    let mint_proxy_token = |tenant: &str, scope: &str| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        arkhe_runtime_client::sign_delegated_runtime_token(
+            &arkhe_runtime_client::DelegatedRuntimeTokenClaims {
+                tenant_id: tenant.to_owned(),
+                iss: "arkhe-test-client".to_owned(),
+                aud: arkhe_runtime_client::RUNTIME_TOKEN_AUDIENCE.to_owned(),
+                scope: scope.to_owned(),
+                iat: ts,
+                exp: ts + 60,
+                jti: uuid::Uuid::new_v4().to_string(),
+            },
+            TEST_AP2_DELEGATION_KEY,
+        )
+        .unwrap()
+    };
     let challenge: Ap2ChallengeResponse = http
         .post(format!("http://{proxy_addr}/v1/ap2/challenge"))
-        .bearer_auth(runtime_token)
-        .header("x-tenant-id", "tenant-test")
+        .bearer_auth(mint_proxy_token(
+            "tenant-test",
+            arkhe_runtime::ap2_role_connector::AP2_SCOPE_ATTEST,
+        ))
         .send()
         .await
         .unwrap()
@@ -1076,8 +1133,10 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     };
     let proxy_attest: Ap2AttestResponse = http
         .post(format!("http://{proxy_addr}/v1/ap2/attest"))
-        .bearer_auth(runtime_token)
-        .header("x-tenant-id", "tenant-test")
+        .bearer_auth(mint_proxy_token(
+            "tenant-test",
+            arkhe_runtime::ap2_role_connector::AP2_SCOPE_ATTEST,
+        ))
         .json(&proxy_attest_req)
         .send()
         .await
@@ -1090,6 +1149,270 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
     assert_eq!(proxy_attest.role.role_id, "arkhe-ap2-role-1");
 
     proxy_task.abort();
+    role_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
+    use arkhe_runtime::ap2_role_connector::{AP2_MAX_BODY_BYTES, AP2_SCOPE_ATTEST};
+    use arkhe_runtime_client::{
+        sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_SCOPE_WORK_SUBMIT,
+        RUNTIME_TOKEN_AUDIENCE,
+    };
+
+    let keys = TestKeys::deterministic();
+    let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let http = reqwest::Client::new();
+
+    let mint_token = |tenant: &str, scope: &str, jti: &str| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        sign_delegated_runtime_token(
+            &DelegatedRuntimeTokenClaims {
+                tenant_id: tenant.to_owned(),
+                iss: "arkhe-runtime-test".to_owned(),
+                aud: RUNTIME_TOKEN_AUDIENCE.to_owned(),
+                scope: scope.to_owned(),
+                iat: now,
+                exp: now + 60,
+                jti: jti.to_owned(),
+            },
+            TEST_AP2_DELEGATION_KEY,
+        )
+        .unwrap()
+    };
+
+    // 1. Sem Authorization (mesmo com x-tenant-id livre) -> 401 AUTH_REQUIRED.
+    let unauth_challenge = http
+        .post(format!("{role_url}/v1/ap2/challenge"))
+        .header("x-tenant-id", "tenant-victim")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_challenge.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_body: serde_json::Value = unauth_challenge.json().await.unwrap();
+    assert_eq!(unauth_body["code"], "AUTH_REQUIRED");
+
+    let unauth_attest = http
+        .post(format!("{role_url}/v1/ap2/attest"))
+        .header("x-tenant-id", "tenant-victim")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_attest.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Token delegado sem escopo `ap2:attest` -> 403 INSUFFICIENT_SCOPE.
+    let wrong_scope_token = mint_token("tenant-a", RUNTIME_SCOPE_WORK_SUBMIT, "jti-wrong-scope");
+    let wrong_scope_resp = http
+        .post(format!("{role_url}/v1/ap2/challenge"))
+        .bearer_auth(&wrong_scope_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_scope_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let wrong_scope_body: serde_json::Value = wrong_scope_resp.json().await.unwrap();
+    assert_eq!(wrong_scope_body["code"], "INSUFFICIENT_SCOPE");
+
+    // 3. Token delegado válido para `tenant-a` + cabeçalho `x-tenant-id` forjado (`tenant-victim`) -> 403 TENANT_MISMATCH.
+    let forged_header_token = mint_token("tenant-a", AP2_SCOPE_ATTEST, "jti-forged-tenant");
+    let forged_resp = http
+        .post(format!("{role_url}/v1/ap2/challenge"))
+        .bearer_auth(&forged_header_token)
+        .header("x-tenant-id", "tenant-victim")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let forged_body: serde_json::Value = forged_resp.json().await.unwrap();
+    assert_eq!(forged_body["code"], "TENANT_MISMATCH");
+
+    // 4. Token delegado válido sem cabeçalho `x-tenant-id` deriva `tenant_id` do ator autenticado.
+    let valid_token = mint_token("tenant-a", AP2_SCOPE_ATTEST, "jti-valid-challenge");
+    let ok_resp = http
+        .post(format!("{role_url}/v1/ap2/challenge"))
+        .bearer_auth(&valid_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let _challenge: Ap2ChallengeResponse = ok_resp.json().await.unwrap();
+
+    // 5. Replay do mesmo token delegado (mesmo `jti`) -> 401 AUTH_REQUIRED.
+    let replay_resp = http
+        .post(format!("{role_url}/v1/ap2/challenge"))
+        .bearer_auth(&valid_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 6. Payload acima de `AP2_MAX_BODY_BYTES` -> 413 Payload Too Large.
+    let oversized_token = mint_token("tenant-a", AP2_SCOPE_ATTEST, "jti-oversized-body");
+    let oversized_resp = http
+        .post(format!("{role_url}/v1/ap2/attest"))
+        .bearer_auth(&oversized_token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(vec![b' '; AP2_MAX_BODY_BYTES + 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized_resp.status(),
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    role_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ap2_role_attest_ignores_backdated_client_now_for_expired_sd_jwt() {
+    use arkhe_runtime::ap2_role_connector::AP2_SCOPE_ATTEST;
+    use arkhe_runtime_client::{
+        sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_TOKEN_AUDIENCE,
+    };
+
+    let keys = TestKeys::deterministic();
+    let (role_url, role_task) = spawn_local_ap2_role_service(&keys).await;
+    let connector = HttpAp2RoleConnector::new(&role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
+    let http = reqwest::Client::new();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let challenge = connector
+        .request_challenge("tenant-clock-test")
+        .await
+        .expect("challenge must succeed");
+
+    let instrument_digest = Digest32([0x42; 32]);
+    let checkout_jwt = sign_eddsa_jws(
+        Some("jwt"),
+        &json!({
+            "iss": "https://merchant.arkhe.test",
+            "payee": "merchant-acquirer-01",
+            "currency": "BRL",
+            "amount_minor": 12500,
+            "network": "pix-sandbox",
+            "iat": now - 600
+        }),
+        &keys.merchant,
+    )
+    .unwrap();
+    let checkout_sha256 = sha256(checkout_jwt.as_bytes());
+    let disclosures = vec![
+        make_sd_disclosure("s1", "network", json!("pix-sandbox")).unwrap(),
+        make_sd_disclosure("s2", "payee", json!("merchant-acquirer-01")).unwrap(),
+        make_sd_disclosure("s3", "currency", json!("BRL")).unwrap(),
+        make_sd_disclosure("s4", "amount_minor", json!(12500)).unwrap(),
+        make_sd_disclosure(
+            "s5",
+            "instrument_digest",
+            json!(hex::encode(instrument_digest.0)),
+        )
+        .unwrap(),
+        make_sd_disclosure("s6", "checkout_sha256", json!(hex::encode(checkout_sha256))).unwrap(),
+    ];
+
+    // SD-JWT já expirado em relação ao relógio UTC do servidor (`exp = now - 60`),
+    // mas o cliente envia `"now": now - 120` retrodatado no JSON.
+    let expired_sd_jwt = build_signed_sd_jwt(
+        &keys.issuer,
+        &keys.holder,
+        "https://cp.arkhe.test",
+        "cred-expired-backdated",
+        now - 600,
+        now - 60,
+        &disclosures,
+        "arkhe-ap2-role-1",
+        &challenge.nonce,
+        now - 120,
+    )
+    .unwrap();
+
+    let backdated_req = Ap2AttestRequest {
+        flow: Ap2Flow::Direct,
+        principal: "sandbox-agent-01".into(),
+        operation_id: Digest32([77; 32]),
+        policy_digest: policy_binding().policy_digest,
+        closed_sd_jwt: expired_sd_jwt,
+        open_sd_jwt: None,
+        checkout_jwt: checkout_jwt.clone(),
+        now: now - 120,
+    };
+
+    let token = sign_delegated_runtime_token(
+        &DelegatedRuntimeTokenClaims {
+            tenant_id: "tenant-clock-test".to_owned(),
+            iss: "arkhe-runtime-test".to_owned(),
+            aud: RUNTIME_TOKEN_AUDIENCE.to_owned(),
+            scope: AP2_SCOPE_ATTEST.to_owned(),
+            iat: now,
+            exp: now + 60,
+            jti: uuid::Uuid::new_v4().to_string(),
+        },
+        TEST_AP2_DELEGATION_KEY,
+    )
+    .unwrap();
+
+    let expired_resp = http
+        .post(format!("{role_url}/v1/ap2/attest"))
+        .bearer_auth(&token)
+        .json(&backdated_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        expired_resp.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "SD-JWT expirado deve ser rejeitado mesmo com req.now retrodatado"
+    );
+    let err_body: serde_json::Value = expired_resp.json().await.unwrap();
+    assert_eq!(err_body["code"], "AP2_ATTESTATION_REJECTED");
+
+    // Também comprova que uma atestação válida com `req.now` retrodatado (`1`)
+    // carimba `validated_at` com o relógio UTC do servidor, e não com o valor do cliente.
+    let fresh_challenge = connector
+        .request_challenge("tenant-clock-test")
+        .await
+        .expect("fresh challenge must succeed");
+    let valid_sd_jwt = build_signed_sd_jwt(
+        &keys.issuer,
+        &keys.holder,
+        "https://cp.arkhe.test",
+        "cred-valid-server-clock",
+        now - 10,
+        now + 300,
+        &disclosures,
+        "arkhe-ap2-role-1",
+        &fresh_challenge.nonce,
+        now - 1,
+    )
+    .unwrap();
+    let valid_req_with_backdated_now = Ap2AttestRequest {
+        flow: Ap2Flow::Direct,
+        principal: "sandbox-agent-01".into(),
+        operation_id: Digest32([78; 32]),
+        policy_digest: policy_binding().policy_digest,
+        closed_sd_jwt: valid_sd_jwt,
+        open_sd_jwt: None,
+        checkout_jwt,
+        now: 1,
+    };
+    let attested = connector
+        .request_attestation("tenant-clock-test", &valid_req_with_backdated_now)
+        .await
+        .expect("valid SD-JWT must succeed under server clock");
+    assert!(
+        attested.role.validated_at >= now - 5,
+        "validated_at ({}) deve refletir o relógio do servidor (~{now}), não req.now=1",
+        attested.role.validated_at
+    );
+
     role_task.abort();
 }
 
