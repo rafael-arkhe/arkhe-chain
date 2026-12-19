@@ -29,7 +29,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -718,6 +718,8 @@ impl ConsensusStateStore for SqliteConsensusStateStore {
 const SUBMITTER_REPLAY_DOMAIN: &[u8] = b"ARKHE-HYPERSPACE-SUBMITTER-V1";
 const MAX_BROADCAST_CONCURRENCY: usize = 16;
 const DEFAULT_REPLAY_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_HANDSHAKE_RATE_LIMIT_CAPACITY: u32 = 64;
+const DEFAULT_HANDSHAKE_RATE_LIMIT_REFILL_PER_SEC: f64 = 16.0;
 
 /// Proposal metadata admitted into Mysticeti consensus after L4 Gateway verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +839,7 @@ pub struct MysticetiConsensusEngine {
     peers: Arc<Mutex<Vec<PeerEndpoint>>>,
     submitter_acl: SubmitterAcl,
     rate_limiter: TokenBucketRateLimiter<[u8; 32]>,
+    handshake_rate_limiter: TokenBucketRateLimiter<IpAddr>,
     worker_pool: BoundedWorkerPool,
     trusted_afir_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
     trusted_mmr_pqc_keys: Arc<Mutex<Vec<MlDsa65PublicKey>>>,
@@ -870,13 +873,43 @@ impl P2pHandshakeValidator for MysticetiConsensusEngine {
         if !self.is_authorized_submitter(&handshake.sender_pubkey) {
             return Err(HandshakeError::Unauthorized);
         }
+        handshake.verify_signature()?;
         if !self
             .rate_limiter
             .check_and_consume(&handshake.sender_pubkey)
         {
             return Err(HandshakeError::RateLimited);
         }
-        handshake.verify_signature()?;
+        Ok(handshake.sender_pubkey)
+    }
+
+    fn validate_handshake_from_ip(
+        &self,
+        handshake: &P2pHandshakeV2,
+        source_ip: IpAddr,
+        now_secs: u64,
+    ) -> Result<[u8; 32], HandshakeError> {
+        if !self.handshake_rate_limiter.check_and_consume(&source_ip) {
+            return Err(HandshakeError::RateLimited);
+        }
+        handshake.verify_timestamp(
+            now_secs,
+            self.replay_policy.max_age_secs,
+            self.replay_policy.max_future_skew_secs,
+        )?;
+        if !self.is_authorized_submitter(&handshake.sender_pubkey) {
+            return Err(HandshakeError::Unauthorized);
+        }
+        if let Err(err) = handshake.verify_signature() {
+            self.ip_limiter.record_signature_failure(source_ip);
+            return Err(err);
+        }
+        if !self
+            .rate_limiter
+            .check_and_consume(&handshake.sender_pubkey)
+        {
+            return Err(HandshakeError::RateLimited);
+        }
         Ok(handshake.sender_pubkey)
     }
 }
@@ -1043,6 +1076,11 @@ impl MysticetiConsensusEngine {
             peers: Arc::new(Mutex::new(Vec::new())),
             submitter_acl: SubmitterAcl::empty(),
             rate_limiter: TokenBucketRateLimiter::from_policy(&guard_policy),
+            handshake_rate_limiter: TokenBucketRateLimiter::with_max_buckets(
+                DEFAULT_HANDSHAKE_RATE_LIMIT_CAPACITY,
+                DEFAULT_HANDSHAKE_RATE_LIMIT_REFILL_PER_SEC,
+                guard_policy.rate_limit_max_buckets,
+            ),
             worker_pool: BoundedWorkerPool::from_policy(&guard_policy),
             trusted_afir_keys: Arc::new(Mutex::new(Vec::new())),
             trusted_mmr_pqc_keys: Arc::new(Mutex::new(Vec::new())),
@@ -1089,6 +1127,12 @@ impl MysticetiConsensusEngine {
     /// Configura o limite máximo de conexões TCP concorrentes por endereço IP.
     pub fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
         self.ip_limiter = IpConnectionLimiter::new(max_per_ip, DEFAULT_MAX_TOTAL_CONNECTIONS);
+        self
+    }
+
+    /// Configura o limitador de taxa de admissão de handshakes por endereço IP de origem.
+    pub fn with_handshake_rate_limit(mut self, capacity: u32, refill_per_sec: f64) -> Self {
+        self.handshake_rate_limiter = TokenBucketRateLimiter::new(capacity, refill_per_sec);
         self
     }
 
@@ -1587,17 +1631,22 @@ impl MysticetiConsensusEngine {
         }
     }
 
-    async fn handle_connection(&self, mut stream: TcpStream) -> Result<(), P2pError> {
+    async fn handle_connection(
+        &self,
+        mut stream: TcpStream,
+        source_ip: IpAddr,
+    ) -> Result<(), P2pError> {
         let _ = stream.set_nodelay(true);
         let timeouts = self.p2p_timeouts;
 
         // Fase 1: Handshake binário P2P v2 de tamanho fixo (128 bytes <= 256 bytes) sob timeout de 2s.
         // Nenhum frame JSON de 4 MiB é alocado e nenhum slot de `worker_pool` é consumido antes
-        // de autenticação Ed25519, ACL fail-closed e rate limit.
+        // de rate limit pré-autenticação por IP, ACL fail-closed, autenticação Ed25519 e rate limit por pubkey.
         let handshake = tokio::time::timeout(timeouts.handshake, read_handshake_v2(&mut stream))
             .await
             .map_err(|_| P2pError::Handshake(HandshakeError::Timeout(timeouts.handshake)))??;
-        let authenticated_pubkey = self.validate_handshake(&handshake, Self::now_unix_secs())?;
+        let authenticated_pubkey =
+            self.validate_handshake_from_ip(&handshake, source_ip, Self::now_unix_secs())?;
 
         // Fase 2: Loop autenticado de frames JSON (até 4 MiB), adquirindo `worker_pool`
         // exclusivamente durante `process_authenticated_frame`.
@@ -2082,9 +2131,10 @@ impl MysticetiConsensusEngine {
                                     continue;
                                 };
                                 let conn_engine = engine.clone();
+                                let source_ip = remote.ip();
                                 tokio::spawn(async move {
                                     let _ip_guard = ip_guard;
-                                    let _ = conn_engine.handle_connection(stream).await;
+                                    let _ = conn_engine.handle_connection(stream, source_ip).await;
                                 });
                             }
                             Err(_) => {
@@ -2681,14 +2731,15 @@ mod tests {
         let reset_bg = Arc::clone(&reset_notify);
 
         let handle = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            while let Ok((mut stream, remote)) = listener.accept().await {
                 accepts_bg.fetch_add(1, Ordering::SeqCst);
                 let conn_engine = engine.clone();
                 let conn_reset = Arc::clone(&reset_bg);
+                let source_ip = remote.ip();
                 tokio::spawn(async move {
                     if delay.is_zero() {
                         tokio::select! {
-                            _ = conn_engine.handle_connection(stream) => {}
+                            _ = conn_engine.handle_connection(stream, source_ip) => {}
                             _ = conn_reset.notified() => {}
                         }
                     } else {
@@ -2702,8 +2753,9 @@ mod tests {
                         else {
                             return;
                         };
-                        let Ok(authenticated_pubkey) = conn_engine.validate_handshake(
+                        let Ok(authenticated_pubkey) = conn_engine.validate_handshake_from_ip(
                             &handshake,
+                            source_ip,
                             MysticetiConsensusEngine::now_unix_secs(),
                         ) else {
                             return;
@@ -4596,5 +4648,79 @@ mod tests {
             3,
             "esperadas 3 escritas SQLite em spawn_blocking (record_replay_entry, append_dag_block, put_anchored_mmr_root)"
         );
+    }
+
+    #[test]
+    fn spoofed_handshake_flood_throttles_source_ip_without_blocking_validator_pubkey() {
+        use std::net::Ipv4Addr;
+
+        let mut engine = MysticetiConsensusEngine::new("node-spoof-guard".into())
+            .with_handshake_rate_limit(3, 0.0);
+        // Balde autenticado de frames de consenso com apenas 2 tokens e sem recarga:
+        // qualquer débito indevido antes de verify_signature() bloquearia o validador legítimo.
+        engine.rate_limiter = TokenBucketRateLimiter::new(2, 0.0);
+
+        let validator_sk = SigningKey::generate(&mut OsRng);
+        let validator_pubkey = validator_sk.verifying_key().to_bytes();
+        engine.allow_client(validator_pubkey);
+
+        let now = MysticetiConsensusEngine::now_unix_secs();
+        let attacker_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let validator_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42));
+
+        // 1. Flood de handshakes forjados reivindicando a pubkey do validador autorizado.
+        let mut spoofed = P2pHandshakeV2::new_signed(&validator_sk, now, [0xAA; 16]);
+        spoofed.signature[0] ^= 0xFF;
+
+        for attempt in 1..=3 {
+            let err = engine
+                .validate_handshake_from_ip(&spoofed, attacker_ip, now)
+                .expect_err("handshake forjado deve ser rejeitado");
+            assert!(
+                matches!(err, HandshakeError::InvalidSignature),
+                "tentativa {attempt} deveria falhar com InvalidSignature, obteve {err:?}"
+            );
+        }
+        assert_eq!(
+            engine.ip_limiter.signature_failures_for_ip(attacker_ip),
+            3,
+            "falhas de assinatura devem ser contabilizadas para o IP atacante"
+        );
+
+        // A partir da 4ª tentativa do mesmo IP atacante, o balde pré-autenticação por IP limita a taxa.
+        for attempt in 4..=5 {
+            let err = engine
+                .validate_handshake_from_ip(&spoofed, attacker_ip, now)
+                .expect_err("IP atacante deve ser limitado por taxa");
+            assert!(
+                matches!(err, HandshakeError::RateLimited),
+                "tentativa {attempt} do IP atacante deveria retornar RateLimited, obteve {err:?}"
+            );
+        }
+
+        // Chamada direta a validate_handshake também não deve debitar o balde por pubkey antes de verify_signature().
+        let direct_err = engine
+            .validate_handshake(&spoofed, now)
+            .expect_err("assinatura forjada deve falhar em validate_handshake");
+        assert!(matches!(direct_err, HandshakeError::InvalidSignature));
+
+        // 2. O validador legítimo vindo de seu IP próprio continua sendo admitido normalmente
+        // tanto no handshake quanto no balde autenticado de frames de consenso.
+        let valid_hs = P2pHandshakeV2::new_signed(&validator_sk, now, [0xBB; 16]);
+        let authed = engine
+            .validate_handshake_from_ip(&valid_hs, validator_ip, now)
+            .expect("validador legítimo não pode ser bloqueado por flood forjado de outro IP");
+        assert_eq!(authed, validator_pubkey);
+        assert_eq!(engine.ip_limiter.signature_failures_for_ip(validator_ip), 0);
+
+        let consensus_frame = sign_frame(
+            "validator-legit",
+            &validator_sk,
+            serde_json::to_vec(&HyperspaceMessage::QueryStatus).unwrap(),
+            now,
+        );
+        engine
+            .validate_submitter_frame_in_memory(&consensus_frame, now, now)
+            .expect("balde autenticado de frames de consenso do validador deve permanecer intacto");
     }
 }
