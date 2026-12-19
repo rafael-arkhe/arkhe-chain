@@ -99,6 +99,8 @@ pub fn schema_error_reason_label(err: &AcalSchemaError) -> &'static str {
         AcalSchemaError::InvalidSchemaVersion { .. } => "invalid_schema_version",
         AcalSchemaError::InvalidProvenanceTau { .. } => "invalid_provenance_tau",
         AcalSchemaError::MalformedField(_) => "malformed_field",
+        AcalSchemaError::InvalidAttestationSignature(_) => "invalid_attestation_signature",
+        AcalSchemaError::ReplayDetected { .. } => "replay_detected",
     }
 }
 
