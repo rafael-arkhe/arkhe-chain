@@ -50,6 +50,27 @@ from arkhe_runtime.experiment_contract import (
     MeasurementRecord,
     verify_measurement,
 )
+from arkhe_runtime.isoflop_scaling_fitter import (
+    DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+    ISOFLOP_SCALING_FITTER_VERSION,
+    REQUIRED_ISOFLOP_LADDER_SCALES_M,
+    TARGET_RUN_LADDER_GATE_MIN_PARAMS,
+    AllocationRegime,
+    IsoFlopGateDecision,
+    IsoFlopGateStatus,
+    IsoFlopPoint,
+    IsoFlopPowerLawFit,
+    IsoFlopRungOptimum,
+    IsoFlopRungSpec,
+    IsoFlopScalingError,
+    IsoFlopScalingForecast,
+    IsoFlopTargetAllocation,
+    IsoFlopTargetSpec,
+    evaluate_isoflop_f4_gate,
+    fit_isoflop_rung_optimum,
+    fit_isoflop_scaling_and_emit_forecast,
+    verify_isoflop_scaling_forecast,
+)
 
 AVC_OBSERVATORY_VERSION = "arkhe.f4.avc-viability-observatory.v1"
 
@@ -168,6 +189,19 @@ class ForecastMisuseError(AvcObservatoryError):
         message: str,
         *,
         reason: str = "forecast_misuse_rejected",
+        invariant: str = "F0-I08",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
+class IsoFlopGateError(AvcObservatoryError):
+    """Rejeição fail-closed do Gate F4 de escada IsoFLOP (50M -> 200M -> 500M) e forecast congelado."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "isoflop_f4_gate_blocked",
         invariant: str = "F0-I08",
     ) -> None:
         super().__init__(message, reason=reason, invariant=invariant)
@@ -331,7 +365,7 @@ def _clamp_unit(value: float) -> float:
 
 
 def _is_forecast_artifact(artifact: Any) -> bool:
-    if isinstance(artifact, (ForecastRecord, AvcConditionalForecast)):
+    if isinstance(artifact, (ForecastRecord, AvcConditionalForecast, IsoFlopScalingForecast)):
         return True
     kind = getattr(artifact, "kind", None)
     artifact_kind = getattr(artifact, "artifact_kind", None)
@@ -1211,6 +1245,64 @@ def guard_forecast_against_misuse(
         )
 
 
+def emit_isoflop_scaling_forecast(
+    *,
+    manifest: ExperimentManifest,
+    ladder_rungs: Sequence[IsoFlopRungSpec],
+    target: IsoFlopTargetSpec,
+    forecast_id: str,
+    issued_at: int,
+    valid_until: int,
+    confidence_level: float = DEFAULT_CONFIDENCE_LEVEL,
+    compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+) -> IsoFlopScalingForecast:
+    """Ajusta a escada IsoFLOP e emite automaticamente o `ForecastRecord` F4 congelado."""
+    try:
+        return fit_isoflop_scaling_and_emit_forecast(
+            manifest=manifest,
+            ladder_rungs=ladder_rungs,
+            target=target,
+            forecast_id=forecast_id,
+            issued_at=issued_at,
+            valid_until=valid_until,
+            confidence_level=confidence_level,
+            compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+    except IsoFlopScalingError as exc:
+        raise IsoFlopGateError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or "F0-I08",
+        ) from exc
+
+
+def validate_isoflop_f4_gate(
+    *,
+    manifest: ExperimentManifest,
+    target: IsoFlopTargetSpec,
+    ladder_rungs: Sequence[IsoFlopRungSpec],
+    frozen_forecast: IsoFlopScalingForecast | None,
+    target_run_started_at: int,
+    compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+) -> IsoFlopGateDecision:
+    """Valida em modo fail-closed o Gate F4 de pré-lançamento IsoFLOP (50M -> 200M -> 500M)."""
+    try:
+        return evaluate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target,
+            ladder_rungs=ladder_rungs,
+            frozen_forecast=frozen_forecast,
+            target_run_started_at=target_run_started_at,
+            compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+    except IsoFlopScalingError as exc:
+        raise IsoFlopGateError(
+            str(exc),
+            reason=exc.reason,
+            invariant=exc.invariant or "F0-I08",
+        ) from exc
+
+
 class AvcViabilityObservatory:
     """Observatório fail-closed da Arkhe Viability Curve (Fase F4)."""
 
@@ -1509,10 +1601,54 @@ class AvcViabilityObservatory:
             requested_authorities=requested_authorities,
         )
 
+    def emit_isoflop_scaling_forecast(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        ladder_rungs: Sequence[IsoFlopRungSpec],
+        target: IsoFlopTargetSpec,
+        forecast_id: str,
+        issued_at: int,
+        valid_until: int,
+        compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+    ) -> IsoFlopScalingForecast:
+        """Emite `ForecastRecord` F4 congelado via ajustador determinístico IsoFLOP."""
+        return emit_isoflop_scaling_forecast(
+            manifest=manifest,
+            ladder_rungs=ladder_rungs,
+            target=target,
+            forecast_id=forecast_id,
+            issued_at=issued_at,
+            valid_until=valid_until,
+            confidence_level=self._confidence_level,
+            compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+
+    def validate_isoflop_f4_gate(
+        self,
+        *,
+        manifest: ExperimentManifest,
+        target: IsoFlopTargetSpec,
+        ladder_rungs: Sequence[IsoFlopRungSpec],
+        frozen_forecast: IsoFlopScalingForecast | None,
+        target_run_started_at: int,
+        compute_consistency_tolerance: float = DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE,
+    ) -> IsoFlopGateDecision:
+        """Aplica o Gate F4 fail-closed exigindo escada 50M -> 200M -> 500M e forecast congelado."""
+        return validate_isoflop_f4_gate(
+            manifest=manifest,
+            target=target,
+            ladder_rungs=ladder_rungs,
+            frozen_forecast=frozen_forecast,
+            target_run_started_at=target_run_started_at,
+            compute_consistency_tolerance=compute_consistency_tolerance,
+        )
+
 
 __all__ = [
     "AVC_OBSERVATORY_VERSION",
     "DEFAULT_CALIBRATION_ECE_BREAK_THRESHOLD",
+    "DEFAULT_COMPUTE_CONSISTENCY_TOLERANCE",
     "DEFAULT_CONFIDENCE_LEVEL",
     "DEFAULT_MIN_OBSERVATIONS_FOR_FORECAST",
     "DEFAULT_PROXY_WEIGHTS",
@@ -1520,6 +1656,10 @@ __all__ = [
     "DEFAULT_REGIME_VARIANCE_RATIO_THRESHOLD",
     "DEFAULT_REGIME_Z_SCORE_THRESHOLD",
     "FORBIDDEN_FORECAST_USES",
+    "ISOFLOP_SCALING_FITTER_VERSION",
+    "REQUIRED_ISOFLOP_LADDER_SCALES_M",
+    "TARGET_RUN_LADDER_GATE_MIN_PARAMS",
+    "AllocationRegime",
     "AvcConditionalForecast",
     "AvcObservationInput",
     "AvcObservatoryError",
@@ -1531,14 +1671,31 @@ __all__ = [
     "ForecastAdmissibility",
     "ForecastMisuseError",
     "IneligibleObservationError",
+    "IsoFlopGateDecision",
+    "IsoFlopGateError",
+    "IsoFlopGateStatus",
+    "IsoFlopPoint",
+    "IsoFlopPowerLawFit",
+    "IsoFlopRungOptimum",
+    "IsoFlopRungSpec",
+    "IsoFlopScalingError",
+    "IsoFlopScalingForecast",
+    "IsoFlopTargetAllocation",
+    "IsoFlopTargetSpec",
     "RegimeShiftReport",
     "RegimeStatus",
     "RetrospectiveBacktestReport",
     "TemporalLeakageError",
     "UncertaintyBand",
     "detect_regime_shift",
+    "emit_isoflop_scaling_forecast",
+    "evaluate_isoflop_f4_gate",
+    "fit_isoflop_rung_optimum",
+    "fit_isoflop_scaling_and_emit_forecast",
     "guard_forecast_against_misuse",
     "normalize_avc_proxies",
     "run_causal_backtest",
     "validate_eligible_observation",
+    "validate_isoflop_f4_gate",
+    "verify_isoflop_scaling_forecast",
 ]
