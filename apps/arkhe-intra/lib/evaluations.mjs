@@ -7,7 +7,7 @@ import { demand } from './documents.mjs';
 import { verifySignature } from './crypto.mjs';
 import { sourceSnapshot, sandboxReady, getRun, validateProposal, catalog } from './development.mjs';
 import { evaluationTables, freezeArtifact, checkoutArtifact, artifactManifest } from './evaluation-artifacts.mjs';
-import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, hash, canonical, makeTasks, metrics, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
+import { protocol, experimentContractVersion, agiEvalProtocolVersion, cognitiveRuntimeIntegrationVersion, avcObservatoryVersion, operationalGovernanceVersion, independentAssuranceVersion, effectLedgerSchemaVersion, humanParityFloorContractVersion, HUMAN_PARITY_COLLAPSE_REASON, humanParityFloorPolicy, HumanParityFloorReport, TASK_STATES, PROTOCOL_VERDICTS, PIPELINE_ROLES, CANDIDATE_STAGES, REGIME_STATUS, FORECAST_ADMISSIBILITY, EFFECT_LEDGER_STATES, AUTHORITY_STATES, ASSURANCE_GATE_STATUS, DIVERGENCE_SEVERITY, REPLICATION_MODES, policy, f2BudgetPolicy, f2RefutationPolicy, f3CycleBudgetPolicy, f4ObservatoryPolicy, f5GovernancePolicy, f6AssurancePolicy, hash, canonical, makeTasks, metrics, computeHumanParityFloor, compare, evaluatorIdentity, mapIntraStateToTaskState } from './evaluation-core.mjs';
 import { evaluateWorker } from './evaluation-worker.mjs';
 import { claimLab, labBusy } from './lab-lock.mjs';
 const boot=randomUUID(),now=()=>new Date().toISOString(),secret=()=>randomBytes(32).toString('hex');
@@ -36,7 +36,7 @@ export function evaluationOverview(user) {
   const cycles=db().prepare('SELECT value FROM evaluation_cycles ORDER BY rowid DESC LIMIT 100').all().map(row=>{
     const cycle=JSON.parse(row.value);if(cycle.state==='measuring'&&cycle.boot!==boot){cycle.state='interrupted';saveCycle(cycle);}return {...cycle,canonicalState:mapIntraStateToTaskState(cycle.state),globalAgiValidated:false};
   });
-  return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,forecastAdmissibility:FORECAST_ADMISSIBILITY,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
+  return {studies,cycles,busy:labBusy(),policy,protocol,experimentContractVersion,agiEvalProtocolVersion,cognitiveRuntimeIntegrationVersion,avcObservatoryVersion,operationalGovernanceVersion,independentAssuranceVersion,effectLedgerSchemaVersion,humanParityFloorContractVersion,humanParityFloorPolicy,humanParityFloorReportContract:HumanParityFloorReport,taskStates:TASK_STATES,protocolVerdicts:PROTOCOL_VERDICTS,pipelineRoles:PIPELINE_ROLES,candidateStages:CANDIDATE_STAGES,regimeStatus:REGIME_STATUS,forecastAdmissibility:FORECAST_ADMISSIBILITY,effectLedgerStates:EFFECT_LEDGER_STATES,authorityStates:AUTHORITY_STATES,assuranceGateStatus:ASSURANCE_GATE_STATUS,divergenceSeverity:DIVERGENCE_SEVERITY,replicationModes:REPLICATION_MODES,f2BudgetPolicy,f2RefutationPolicy,f3CycleBudgetPolicy,f4ObservatoryPolicy,f5GovernancePolicy,f6AssurancePolicy,scope:'synthetic-capabilities-not-agi',grantedAuthorities:[],operationalAuthorityGranted:false,globalAgiStatus:PROTOCOL_VERDICTS.NOT_DEMONSTRATED,globalAgiValidated:false};
 }
 export function readEvaluation(user,id) {
   owner(user);const study=get('evaluation_studies',id);return {study,cycles:db().prepare('SELECT value FROM evaluation_cycles WHERE study_id=? ORDER BY rowid').all(id).map(row=>JSON.parse(row.value)),history:history(id).map(row=>({...row,event:JSON.parse(row.value)}))};
@@ -65,7 +65,8 @@ export async function createStudy(user,input) {
       try {
         const seeds=get('evaluation_secrets',study.id),tasks=makeTasks(seeds.retentionSeed,seeds.initialSeed);
         const result=await measured(artifact,image,tasks,count=>{study.progress='baseline '+count+'/'+policy.repetitions;saveStudy(study);});
-        study.baselineReport={taskCommitment:hash(tasks),metrics:metrics(tasks,result.outcomes),receipts:result.receipts,evaluator:study.evaluator,image,policy};
+        const baselineMetrics=metrics(tasks,result.outcomes);
+        study.baselineReport={taskCommitment:hash(tasks),metrics:baselineMetrics,humanParityFloor:computeHumanParityFloor(baselineMetrics),receipts:result.receipts,evaluator:study.evaluator,image,policy};
         study.baselineReportDigest=hash(study.baselineReport);study.state='ready';study.progress='baseline concluído';
       }catch{study.state='failed';study.failure='baseline-evaluation-failed';}
       finally{study.finishedAt=now();saveStudy(study);record(study.id,{action:'baseline-measured',state:study.state,reportDigest:study.baselineReportDigest||null});appendEvent(user.id,'evaluation_baseline_measured','evaluation:'+study.id,{state:study.state});}
@@ -97,6 +98,14 @@ export async function replayBaseline(user,input) {
     throw error;
   }finally{release();}
 }
+export function buildCycleReport({tasks,baselineOutcomes,incumbentOutcomes,candidateOutcomes,alpha,study,candidate,receipts={},humanParityOptions={}}) {
+  const comparison=compare(tasks,baselineOutcomes,incumbentOutcomes,candidateOutcomes,alpha,humanParityOptions);
+  const humanParityFloor=computeHumanParityFloor(comparison.candidate,humanParityOptions);
+  const reasons=[...comparison.reasons];
+  if(!humanParityFloor.eligible&&!reasons.includes(HUMAN_PARITY_COLLAPSE_REASON)) reasons.push(HUMAN_PARITY_COLLAPSE_REASON);
+  const gatedComparison={...comparison,eligible:Boolean(comparison.eligible&&humanParityFloor.eligible),reasons,humanParityFloor};
+  return {protocol,evaluator:study.evaluator,policy,image:study.image,baseline:study.baseline,incumbent:study.head,candidate,taskCommitment:hash(tasks),comparison:gatedComparison,humanParityFloor,receipts,reproducible:true};
+}
 export async function createCycle(user,input) {
   owner(user);const study=get('evaluation_studies',input.studyId);
   demand(study.state==='ready'&&study.evaluator===evaluator(),409,'Baseline indisponível ou avaliador alterado.');
@@ -121,8 +130,8 @@ export async function createCycle(user,input) {
           if(!measuredArtifacts[artifactId])measuredArtifacts[artifactId]=await measured(artifactId,image,tasks,count=>{cycle.progress=role+' '+count+'/'+policy.repetitions;saveCycle(cycle);});
         }
         const baseline=measuredArtifacts[study.baseline],incumbent=measuredArtifacts[study.head],candidate=measuredArtifacts[artifact];
-        cycle.report={protocol,evaluator:study.evaluator,policy,image,baseline:study.baseline,incumbent:study.head,candidate:artifact,taskCommitment:hash(tasks),comparison:compare(tasks,baseline.outcomes,incumbent.outcomes,candidate.outcomes,cycle.alpha),receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),reproducible:true};
-        cycle.evidenceDigest=hash(cycle.report);cycle.state=cycle.report.comparison.eligible?'eligible':'blocked';cycle.progress='comparação concluída';
+        cycle.report=buildCycleReport({tasks,baselineOutcomes:baseline.outcomes,incumbentOutcomes:incumbent.outcomes,candidateOutcomes:candidate.outcomes,alpha:cycle.alpha,study,candidate:artifact,receipts:Object.fromEntries(Object.entries(measuredArtifacts).map(([id,value])=>[id,value.receipts])),humanParityOptions:input.humanParityOptions||{}});
+        cycle.evidenceDigest=hash(cycle.report);cycle.state=cycle.report.comparison.eligible&&cycle.report.humanParityFloor.eligible?'eligible':'blocked';cycle.progress='comparação concluída';
       }catch{cycle.state='failed';cycle.failure='independent-evaluation-failed';}
       finally{cycle.finishedAt=now();saveCycle(cycle);record(study.id,{action:'cycle-measured',cycleId:cycle.id,state:cycle.state,evidenceDigest:cycle.evidenceDigest||null});appendEvent(user.id,'evaluation_cycle_measured','evaluation:'+study.id,{cycleId:cycle.id,state:cycle.state});}
     })().catch(()=>console.error('Cycle evidence persistence failed')).finally(release);
@@ -134,7 +143,8 @@ function decision(user,input) {
   demand(study.evaluator===evaluator(),409,'O avaliador mudou.');
   if(input.action==='promote') {
     const cycle=get('evaluation_cycles',input.cycleId);
-    demand(cycle.studyId===study.id&&cycle.state==='eligible'&&cycle.report?.comparison.eligible&&hash(cycle.report)===cycle.evidenceDigest,409,'O ciclo não é elegível ou a evidência foi alterada.');
+    const parityOk=cycle.report?.humanParityFloor?cycle.report.humanParityFloor.eligible===true:true;
+    demand(cycle.studyId===study.id&&cycle.state==='eligible'&&cycle.report?.comparison.eligible&&parityOk&&hash(cycle.report)===cycle.evidenceDigest,409,'O ciclo não é elegível ou a evidência foi alterada.');
     demand(cycle.incumbent===study.head&&cycle.revision===study.revision,409,'O baseline ativo mudou; execute outra comparação.');
     artifactManifest(cycle.candidate);
     return {study,cycle,target:cycle.candidate,evidence:cycle.evidenceDigest};
