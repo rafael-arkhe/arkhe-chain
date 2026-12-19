@@ -219,6 +219,9 @@ impl IsolatedAttestationService {
         let operation_id = req.intent.operation_id();
         let worker_digest = req.worker.digest();
 
+        // 0. Validar separação criptográfica de chaves autor/replicador e declaração de COI.
+        self.validate_identity_and_coi(req)?;
+
         // 1. Verificar identidade e diário durável de replay (INV-ARKHE-07).
         if req.intent.request_identity.0 == Digest32::ZERO {
             return Err(VerifierError::ConstitutionalViolation(
@@ -326,6 +329,62 @@ impl IsolatedAttestationService {
         };
         SignedConstitutionalAttestation::sign(payload, &self.signing_key)
             .map_err(|err| VerifierError::Signing(err.to_string()))
+    }
+
+    fn validate_identity_and_coi(&self, req: &AttestationRequest) -> Result<(), VerifierError> {
+        match &req.identity {
+            AttestationIdentity::Internal => Ok(()),
+            AttestationIdentity::ThirdPartyReplication {
+                author_key_hex,
+                replicator_key_hex,
+                coi,
+            } => {
+                let author_vk = Self::parse_ed25519_key_hex("autor", author_key_hex)?;
+                let replicator_vk = Self::parse_ed25519_key_hex("replicador", replicator_key_hex)?;
+                if author_vk.to_bytes() == replicator_vk.to_bytes() {
+                    return Err(VerifierError::SameAuthorAndReplicatorKey {
+                        key_hex: hex::encode(author_vk.to_bytes()),
+                    });
+                }
+                if coi.has_conflict {
+                    return Err(VerifierError::CoiViolation(
+                        "conflito de interesse declarado (has_conflict = true) impede atestação de replicação independente"
+                            .into(),
+                    ));
+                }
+                if coi.statement.trim().is_empty() {
+                    return Err(VerifierError::CoiViolation(
+                        "declaração de ausência de COI vazia ou ausente".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn parse_ed25519_key_hex(role: &'static str, raw: &str) -> Result<VerifyingKey, VerifierError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(VerifierError::InvalidReplicationKey {
+                role,
+                reason: "chave hexadecimal ausente".into(),
+            });
+        }
+        let bytes = hex::decode(trimmed).map_err(|err| VerifierError::InvalidReplicationKey {
+            role,
+            reason: format!("hexadecimal inválido: {err}"),
+        })?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| VerifierError::InvalidReplicationKey {
+                role,
+                reason: "chave pública Ed25519 deve ter exatamente 32 bytes (64 caracteres hex)"
+                    .into(),
+            })?;
+        VerifyingKey::from_bytes(&arr).map_err(|err| VerifierError::InvalidReplicationKey {
+            role,
+            reason: format!("ponto Ed25519 inválido: {err}"),
+        })
     }
 
     fn verify_evidence_binding(&self, req: &AttestationRequest, worker_digest: Digest32) -> bool {

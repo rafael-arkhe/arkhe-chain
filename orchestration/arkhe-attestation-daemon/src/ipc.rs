@@ -451,6 +451,14 @@ async fn handle_connection(
                     AttestationIpcErrorCode::LedgerPersistenceIo,
                     err.to_string(),
                 ),
+                Err(
+                    err @ (VerifierError::InvalidReplicationKey { .. }
+                    | VerifierError::SameAuthorAndReplicatorKey { .. }
+                    | VerifierError::CoiViolation(_)),
+                ) => AttestationIpcResponse::fail_closed(
+                    AttestationIpcErrorCode::CoiViolation,
+                    err.to_string(),
+                ),
                 Err(err) => AttestationIpcResponse::fail_closed(
                     AttestationIpcErrorCode::AttestationRejected,
                     err.to_string(),
