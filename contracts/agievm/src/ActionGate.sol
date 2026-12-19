@@ -36,6 +36,7 @@ contract ActionGate {
     error InvalidTrustConfig();
     error InvalidTrustAttestation();
     error NonProductionOpenACVerifier();
+    error InvalidPreregManifestDigest(bytes32 expected, bytes32 actual);
 
     enum ActionType {
         CHAT,
@@ -89,6 +90,7 @@ contract ActionGate {
         bytes32 planId;
         uint256 stepIndex;
         bytes32 parentReceiptHash;
+        bytes32 preregManifestDigest;
     }
 
     struct _ExecutionDigests {
@@ -111,8 +113,13 @@ contract ActionGate {
     event TeeAttestationVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event DualFactorVerifiersUpdated(address indexed zkVerifier, address indexed teeVerifier);
     event HighValueActionVerified(
-        bytes32 indexed receiptHash, bytes32 indexed modelId, bytes32 indexed proofSchemeId, bytes32 proofDigest
+        bytes32 indexed receiptHash,
+        bytes32 indexed modelId,
+        bytes32 indexed proofSchemeId,
+        bytes32 proofDigest,
+        bytes32 preregManifestDigest
     );
+    event ExpectedPreregManifestDigestUpdated(bytes32 indexed previousDigest, bytes32 indexed newDigest);
     event PolicyRegistryUpdated(address indexed previousRegistry, address indexed newRegistry);
     event OpenACVerifierUpdated(address indexed previousVerifier, address indexed newVerifier);
     event OpenACRequiredUpdated(bool required);
@@ -237,6 +244,7 @@ contract ActionGate {
     ISeamS6 public seamS6;
     bool public seamS6Required;
     bytes32 public expectedConstitutionalRoot;
+    bytes32 public expectedPreregManifestDigest;
     ISeamS7 public seamS7;
     bytes32 public lastTerminalState;
     bytes32 public lastFailureCause;
@@ -433,6 +441,13 @@ contract ActionGate {
         bytes32 previous = expectedConstitutionalRoot;
         expectedConstitutionalRoot = root_;
         emit ExpectedConstitutionalRootUpdated(previous, root_);
+    }
+
+    /// @notice Configura o digest canônico do manifesto pré-registrado exigido na rota PQ-STARK (`PROOF_SCHEME_PQ_STARK_HASH`).
+    function setExpectedPreregManifestDigest(bytes32 digest_) external onlyGovernance {
+        bytes32 previous = expectedPreregManifestDigest;
+        expectedPreregManifestDigest = digest_;
+        emit ExpectedPreregManifestDigestUpdated(previous, digest_);
     }
 
     /// @notice Configura o verificador canônico do Seam S7 (`ISeamS7`) exigido em conjunção `S3 && S7 -> E_EXEC`.
@@ -633,17 +648,38 @@ contract ActionGate {
         );
     }
 
-    /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
+    /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para esquemas não-PQ-STARK,
     ///         vinculando `(messageHash, modelId)` no corpo escalar do esquema ativo.
-    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado.
+    /// @dev Reverte com `InvalidPreregManifestDigest` para `PROOF_SCHEME_PQ_STARK_HASH` (caminho legado sem
+    ///      `preregManifestDigest` removido em modo fail-closed) e com `InvalidScheme()` para esquema desconhecido.
     function computeExpectedProofPublicInputs(bytes32 proofSchemeId, bytes32 messageHash, bytes32 modelId)
         public
         pure
         returns (bytes32[] memory expectedInputs)
     {
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            revert InvalidPreregManifestDigest(bytes32(0), bytes32(0));
+        }
+        return computeExpectedProofPublicInputs(proofSchemeId, messageHash, modelId, bytes32(0));
+    }
+
+    /// @notice Calcula os dois `proofPublicInputs` canônicos esperados para um esquema de prova,
+    ///         vinculando `(messageHash, modelId, preregManifestDigest)` na rota PQ-STARK e
+    ///         `(messageHash, modelId)` nos esquemas BN254/BLS12-381.
+    /// @dev Reverte com `InvalidScheme()` quando `proofSchemeId` não possui módulo escalar canônico registrado,
+    ///      e com `InvalidPreregManifestDigest` quando `PROOF_SCHEME_PQ_STARK_HASH` recebe `preregManifestDigest == bytes32(0)`.
+    function computeExpectedProofPublicInputs(
+        bytes32 proofSchemeId,
+        bytes32 messageHash,
+        bytes32 modelId,
+        bytes32 preregManifestDigest
+    ) public pure returns (bytes32[] memory expectedInputs) {
         uint256 modulus = _proofSchemeScalarModulus(proofSchemeId);
         if (modulus == 0) {
             revert InvalidScheme();
+        }
+        if (proofSchemeId == ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH) {
+            revert InvalidPreregManifestDigest(bytes32(0), preregManifestDigest);
         }
         expectedInputs = new bytes32[](2);
         expectedInputs[0] = bytes32(uint256(messageHash) % modulus);
@@ -1009,7 +1045,9 @@ contract ActionGate {
 
         if (digests.hasProofEnvelope || digests.hasDualFactor) {
             // forge-lint: disable-next-line(reentrancy-events)
-            emit HighValueActionVerified(receiptHash, req.modelId, req.proofSchemeId, digests.proofDigest);
+            emit HighValueActionVerified(
+                receiptHash, req.modelId, req.proofSchemeId, digests.proofDigest, req.preregManifestDigest
+            );
         }
 
         if (digests.enforceG0) {
