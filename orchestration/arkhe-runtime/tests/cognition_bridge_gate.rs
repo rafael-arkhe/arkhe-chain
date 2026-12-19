@@ -456,6 +456,7 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
         calibration: None,
         cognition_orchestrator: None,
+        trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::clone(&monitor),
     });
 
@@ -482,6 +483,10 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert_eq!(snap_1.step_index, 1);
     assert_eq!(snap_1.monitored_evaluations, 1);
     assert!(snap_1.previous_focus.is_some());
+    assert!(snap_1.metacognition_active);
+
+    // Lesão aplicada no monitor compartilhado deve persistir na 2ª avaliação consecutiva.
+    assert!(state.acal_monitor.lesion_metacognition());
 
     // 2ª avaliação assíncrona consecutiva: step_index deve avançar e previous_focus persistir.
     let _eval_2 = state
@@ -499,8 +504,71 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     assert_eq!(snap_2.step_index, 2);
     assert_eq!(snap_2.monitored_evaluations, 2);
     assert!(snap_2.previous_focus.is_some());
+    assert!(!snap_2.metacognition_active);
 
-    // Valida exposição do snapshot observacional via rota HTTP em `server.rs`.
+    // 3ª avaliação via pipeline protegido `execute_governed_agi_pipeline` usando o mesmo
+    // `state.acal_monitor` compartilhado: comprova que o caminho protegido não usa monitor efêmero.
+    struct TestEvidenceStore;
+    #[async_trait::async_trait]
+    impl arkhe_core::evidence::EvidenceReader for TestEvidenceStore {
+        async fn get(
+            &self,
+            _record_hash: Digest32,
+        ) -> Result<Option<arkhe_core::evidence::EvidenceEnvelope>, String> {
+            Ok(None)
+        }
+    }
+    #[async_trait::async_trait]
+    impl arkhe_core::evidence::EvidenceCommitter for TestEvidenceStore {
+        async fn append_verified(
+            &self,
+            envelope: arkhe_core::evidence::EvidenceEnvelope,
+        ) -> Result<Digest32, String> {
+            Ok(envelope.record_hash)
+        }
+    }
+    #[async_trait::async_trait]
+    impl arkhe_runtime::ProtectedWorkStore for TestEvidenceStore {}
+
+    let mut intent_3 = sample_intent(1_002);
+    intent_3.target = Digest32::blake3(b"TEST:COG:TARGET", b"doc-44");
+    let pipeline_err = state
+        .runtime
+        .execute_governed_agi_pipeline::<
+            _,
+            dyn arkhe_kernel::broker::AsyncDispatchJournal,
+            dyn arkhe_kernel::broker::AsyncCapabilityExecutor,
+        >(
+            &TestEvidenceStore,
+            None,
+            Some(fallback_bridge()),
+            state.acal_monitor.as_ref(),
+            None,
+            &intent_3,
+            None,
+            Some(sample_telemetry()),
+            None,
+            None,
+            &state.policy,
+            None,
+            None,
+            1_002,
+        )
+        .await
+        .expect_err("sem atestação de telemetria a camada 2 deve falhar fechado após a camada 1");
+    assert!(matches!(
+        pipeline_err,
+        arkhe_runtime::GovernedPipelineError::TelemetryAttestationRejected(_)
+    ));
+
+    let snap_3 = state.acal_snapshot();
+    assert_eq!(snap_3.step_index, 3);
+    assert_eq!(snap_3.monitored_evaluations, 3);
+    assert!(snap_3.previous_focus.is_some());
+    assert!(!snap_3.metacognition_active);
+
+    // Valida exposição do snapshot observacional via rota HTTP em `server.rs`
+    // e roundtrip tipado com `arkhe_runtime_client::AcalSnapshotResponse`.
     let app = build_router(state);
     let resp = app
         .oneshot(
@@ -517,10 +585,18 @@ async fn acal_monitor_service_preserves_state_across_async_http_evaluations() {
     let body = to_bytes(resp.into_body(), 64 * 1024)
         .await
         .expect("leitura do corpo HTTP");
+    let typed: arkhe_runtime_client::AcalSnapshotResponse =
+        serde_json::from_slice(&body).expect("JSON observacional válido para SDK");
+    assert_eq!(typed.step_index, 3);
+    assert_eq!(typed.monitored_evaluations, 3);
+    assert!(typed.previous_focus.is_some());
+    assert!(!typed.metacognition_active);
+    assert_eq!(typed.monitoring_authority, "observational_only");
     let json: Value = serde_json::from_slice(&body).expect("JSON observacional válido");
-    assert_eq!(json["step_index"], 2);
-    assert_eq!(json["monitored_evaluations"], 2);
+    assert_eq!(json["step_index"], 3);
+    assert_eq!(json["monitored_evaluations"], 3);
     assert!(json["previous_focus"].is_string());
+    assert_eq!(json["metacognition_active"], false);
     assert_eq!(json["monitoring_authority"], "observational_only");
 }
 

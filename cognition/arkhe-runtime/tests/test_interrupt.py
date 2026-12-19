@@ -1433,6 +1433,81 @@ def test_reconcile_prepared_rollback_rejects_active_cross_owner_and_fences_expir
     assert same_phase == "COMPENSATED"
 
 
+def _crc32c_reference(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+    return (~crc) & 0xFFFFFFFF
+
+
+def test_rollback_manager_split_brain_syncs_shm_kill_switch(tmp_path, monkeypatch):
+    import struct
+
+    db_path = tmp_path / "split_brain_sync.sqlite"
+    shm_path = tmp_path / "custom_kill_switch.shm"
+    monkeypatch.setenv("ARKHE_KILL_SWITCH_SHM_PATH", str(shm_path))
+
+    # Pré-popula a página SHM com epoch 7 DISENGAGED para verificar incremento monotônico.
+    initial = bytearray(64)
+    initial[0:8] = b"ARKHKS01"
+    struct.pack_into("<I", initial, 8, 1)
+    initial[12] = 0  # KS_SHM_DISENGAGED
+    struct.pack_into("<Q", initial, 16, 7)
+    struct.pack_into("<q", initial, 24, 1_000)
+    struct.pack_into("<I", initial, 60, _crc32c_reference(bytes(initial[0:60])))
+    shm_path.write_bytes(bytes(initial))
+
+    live = {"layer1": {"x": 1.0}}
+    fail_restore = False
+
+    def restore_l1(state):
+        if fail_restore:
+            raise RuntimeError("falha de restauração provocando split-brain")
+        live["layer1"].clear()
+        live["layer1"].update(state)
+
+    manager = RollbackManager(
+        db_path=db_path,
+        restore_hooks={"layer1": restore_l1},
+        capture_hooks={"layer1": lambda: dict(live["layer1"])},
+    )
+    manager.save_checkpoint("cp_clean", {"layer1": {"x": 1.0}})
+
+    live["layer1"]["x"] = float("nan")
+    fail_restore = True
+
+    with pytest.raises(KillSwitchEngagedError, match="kill switch engaged"):
+        manager.rollback("cp_clean")
+
+    # Confirma HALTED_SPLIT_BRAIN persistido no SQLite.
+    with sqlite3.connect(str(db_path)) as conn:
+        phase = conn.execute(
+            "SELECT phase FROM cognitive_rollback_journal ORDER BY rollback_id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert phase == "HALTED_SPLIT_BRAIN"
+
+    # Confirma página SHM de 64 bytes atualizada com ENGAGED (1), epoch > 7 e CRC32C válido.
+    raw = shm_path.read_bytes()
+    assert len(raw) == 64
+    assert raw[0:8] == b"ARKHKS01"
+    version = struct.unpack_from("<I", raw, 8)[0]
+    state = raw[12]
+    epoch = struct.unpack_from("<Q", raw, 16)[0]
+    updated_at_ns = struct.unpack_from("<q", raw, 24)[0]
+    stored_crc = struct.unpack_from("<I", raw, 60)[0]
+
+    assert version == 1
+    assert state == 1  # KS_SHM_ENGAGED
+    assert epoch > 7
+    assert updated_at_ns > 0
+    assert stored_crc == _crc32c_reference(raw[0:60])
+
+
 def test_provisional_permission_token_is_frozen_and_revalidates_ed25519_in_is_actuation_allowed():
     import time
 
@@ -1652,13 +1727,87 @@ def test_interrupt_authority_halt_latches_on_pass_without_ditl():
     assert sig_hold_latched.stage is GraduatedStage.SANDBOX_HOLD
     assert hold_authority.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
 
-    # 3. Cryptographically verified Ed25519 DITL token allows step-by-step recovery to NOMINAL
-    pending = ProvisionalPermissionToken(
-        token_id="ephold-recovery-halt",
+    # 3. Stage confusion (SANDBOX_HOLD token) and wrong operation_id cannot unlock HALT
+    from arkhe_runtime.metacognition import HALT_RECOVERY_OPERATION_ID
+
+    sandbox_pending = ProvisionalPermissionToken(
+        token_id="ephold-sandbox-only",
         operation_id="metacognitive_profile_gate",
         state=ProvisionalPermissionState.EPISTEMIC_HOLD,
         issued_at_unix_secs=now - 1.0,
         ttl_secs=60.0,
+        stage=GraduatedStage.SANDBOX_HOLD,
+        epoch_id=7,
+    )
+    sandbox_env = DitlApprovalEnvelope.sign(
+        token_id=sandbox_pending.token_id,
+        operation_id=sandbox_pending.operation_id,
+        epoch_id=7,
+        nonce="nonce-sandbox-only",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    sandbox_approved = sandbox_pending.approve_ditl(
+        sandbox_env,
+        key_registry=registry,
+        expected_epoch_id=7,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_wrong_stage = authority.analyze_profile(
+        pass_profile,
+        ditl_token=sandbox_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_wrong_stage.requires_interrupt is True
+    assert sig_wrong_stage.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    wrong_op_pending = ProvisionalPermissionToken(
+        token_id="ephold-halt-wrong-op",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=7,
+    )
+    wrong_op_env = DitlApprovalEnvelope.sign(
+        token_id=wrong_op_pending.token_id,
+        operation_id=wrong_op_pending.operation_id,
+        epoch_id=7,
+        nonce="nonce-halt-wrong-op",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    wrong_op_approved = wrong_op_pending.approve_ditl(
+        wrong_op_env,
+        key_registry=registry,
+        expected_epoch_id=7,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_wrong_op = authority.analyze_profile(
+        pass_profile,
+        ditl_token=wrong_op_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_wrong_op.requires_interrupt is True
+    assert sig_wrong_op.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    # 3b. Cryptographically verified HALT recovery DITL token allows single-use recovery to NOMINAL
+    pending = ProvisionalPermissionToken(
+        token_id="ephold-recovery-halt",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
         epoch_id=7,
     )
     valid_env = DitlApprovalEnvelope.sign(
@@ -1691,6 +1840,19 @@ def test_interrupt_authority_halt_latches_on_pass_without_ditl():
         abs(int(tr.next_stage) - int(tr.previous_stage)) <= 1
         for tr in authority.graduated_response.history
     )
+
+    # 3c. Replaying the exact same HALT recovery token after re-entering HALT is rejected fail-closed
+    sig_rehalted = authority.analyze_profile(fail_profile)
+    assert sig_rehalted.stage is GraduatedStage.HALT
+    sig_replay = authority.analyze_profile(
+        pass_profile,
+        ditl_token=approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_replay.requires_interrupt is True
+    assert sig_replay.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
 
     # 4. Concurrent analyze_profile calls remain serialized via RLock without stage-jump races
     concurrent_authority = InterruptAuthority(epoch_id=7)

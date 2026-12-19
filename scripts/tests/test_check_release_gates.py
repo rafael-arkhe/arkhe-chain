@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import sys
@@ -62,7 +63,9 @@ def _copy_minimal_repo(tmp: Path) -> Path:
     return tmp
 
 
-def _sign_acal_bundle(**overrides) -> dict:
+def _sign_acal_bundle(
+    cosign_bundle_path: str = "valid-acal.json.sigstore.json", **overrides
+) -> dict:
     payload = {
         "schema": ev.SCHEMA_ACAL,
         "authority": False,
@@ -101,8 +104,28 @@ def _sign_acal_bundle(**overrides) -> dict:
         "signed_at_utc": "2026-12-12T12:05:00Z",
         "oidc_issuer": "https://token.actions.githubusercontent.com",
         "certificate_identity": "https://github.com/rafael-arkhe/arkhe-chain/.github/workflows/release-train-gate.yml@refs/tags/v0.2.0",
+        "cosign_bundle_path": cosign_bundle_path,
     }
     return payload
+
+
+def _write_cosign_dsse(directory: Path, name: str, digest: str) -> None:
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": name, "digest": {"sha256": digest}}],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {},
+    }
+    cosign = {
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
+            "signatures": [],
+        },
+    }
+    (directory / f"{name}.sigstore.json").write_text(json.dumps(cosign), encoding="utf-8")
 
 
 class CheckReleaseGatesAcalTests(unittest.TestCase):
@@ -150,8 +173,12 @@ class CheckReleaseGatesAcalTests(unittest.TestCase):
 
             # Valid signed DERIVADO bundle closes acal_epistemic_qualification
             (acal_dir / "bad-hipotese.json").unlink()
+            valid_acal = _sign_acal_bundle()
+            _write_cosign_dsse(
+                acal_dir, "valid-acal.json", valid_acal["signature"]["payload_sha256"]
+            )
             (acal_dir / "valid-acal.json").write_text(
-                json.dumps(_sign_acal_bundle()),
+                json.dumps(valid_acal),
                 encoding="utf-8",
             )
             manifest_good = rg.build_release_gate_manifest(repo)

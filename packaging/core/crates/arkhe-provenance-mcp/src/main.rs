@@ -1,6 +1,7 @@
 use arkhe_flow::{read_json, sha256_hex, AnchorCheckpoint, AnchorInclusionProof, Receipt, Trust};
 use arkhe_provenance_mcp::{
-    connect_if_configured, judge, router_with, serve_stdio, AppState, TenantRosters, VerifyRequest,
+    connect_if_configured, judge, router_with, runtime_client_from_env, serve_stdio_async,
+    AppState, TenantRosters, VerifyRequest,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -735,7 +736,7 @@ async fn main() -> anyhow::Result<()> {
             );
             arkhe_platform::telemetry::shutdown(telemetry).await;
         }
-        Command::Mcp => serve_stdio()?,
+        Command::Mcp => serve_stdio_async(runtime_client_from_env()).await?,
     }
     Ok(())
 }

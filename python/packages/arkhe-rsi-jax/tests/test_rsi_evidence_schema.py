@@ -1041,3 +1041,228 @@ def test_rust_verifier_accepts_real_v3_3_v2_envelope_with_ext_digest(tmp_path):
             require_neural_certificate=True,
         )
     assert exc_ext.value.reason == "ext_digest_mismatch"
+
+
+def test_dream_rsi_calibrates_via_rust_acal_ipc_v2(tmp_path, monkeypatch):
+    """Envelope acal-ipc/v2 gerado por dream_rsi_eval.py deve ser aceito pelo validador Rust
+    e rejeitado fail-closed quando tau_status='CONFIRMADO' sem hardware ou quando ece_bps regride."""
+    if not rsi_evidence.has_rust_verifier():
+        if rsi_evidence.require_rust_verifier_enabled():
+            pytest.fail("ARKHE_REQUIRE_RUST_VERIFIER=1 is set but arkhe_ann_py is not installed")
+        pytest.skip("arkhe_ann_py not installed in local environment")
+
+    from arkhe_rsi_jax import dream_rsi_eval, validate_rsi_artifacts
+
+    monkeypatch.setenv("ARKHE_REQUIRE_RUST_VERIFIER", "1")
+    monkeypatch.setenv("JAX_PLATFORMS", "cpu")
+
+    result = dream_rsi_eval.run_dream_rsi_evaluation(
+        seed=42,
+        dim=12,
+        out_dim=3,
+        base_steps=16,
+        adapt_steps=10,
+        dream_steps=5,
+        nostr_private_key_hex=TEST_NOSTR_PRIVKEY_HEX,
+        created_at=1770000900,
+    )
+
+    bundle = result["evidence_bundle"]
+    extensions = result["extensions"]
+    acal_block = result["acal_calibration"]
+
+    assert "acal_ipc_calibration" in extensions
+    assert acal_block["acal_ipc"]["schema_version"] == rsi_evidence.ACAL_IPC_SCHEMA_VERSION
+    assert acal_block["acal_ipc"]["provenance"] == "in_memory_simulation"
+    assert acal_block["acal_ipc"]["tau_status"] == "DERIVADO"
+    assert acal_block["attestation"]["scheme"] == "bip340"
+    assert acal_block["attestation"]["pubkey"] == TEST_NOSTR_PUBKEY_HEX
+
+    # 1. Validador Rust aceita o envelope gerado por dream_rsi_eval.py
+    rust_report = rsi_evidence._arkhe_ann_py.verify_acal_rsi_calibration(
+        json.dumps(acal_block["acal_ipc"]),
+        [(int(p), bool(o)) for p, o in acal_block["predictions"]],
+        cohort_label=acal_block["cohort_label"],
+        minimum_samples=acal_block["minimum_samples"],
+        baseline_ece_bps=acal_block["baseline_ece_bps"],
+        max_ece_regression_bps=acal_block["max_ece_regression_bps"],
+    )
+    assert rust_report["schema_version"] == "acal-ipc/v2"
+    assert rust_report["provenance"] == "in_memory_simulation"
+    assert rust_report["tau_status"] == "DERIVADO"
+    assert rust_report["ece_bps"] == acal_block["calibration_report"]["ece_bps"]
+    assert rust_report["brier_ppm"] == acal_block["calibration_report"]["brier_ppm"]
+    assert rust_report["report_digest"] == acal_block["calibration_report"]["report_digest"]
+
+    # 2. validate_rsi_artifacts aceita o bundle + anexo assinado sob ARKHE_REQUIRE_RUST_VERIFIER=1
+    artifact_dir = tmp_path / "valid_artifacts"
+    ev_path = artifact_dir / "evidence" / "dream_rsi.json"
+    ext_path = rsi_evidence.default_extensions_path(ev_path)
+    rsi_evidence.write_evidence_bundle(ev_path, bundle)
+    rsi_evidence.write_extensions_attachment(ext_path, extensions)
+
+    summary = validate_rsi_artifacts.validate_artifact_bundle(
+        artifact_dir,
+        require_checkpoints=False,
+        require_evidence=False,
+        require_ablation=False,
+        require_acal_calibration=True,
+        trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+    )
+    assert len(summary["evidence_bundles"]) == 1
+    assert summary["evidence_bundles"][0]["acal_calibration"]["ece_bps"] == rust_report["ece_bps"]
+
+    # 3. Rejeição fail-closed quando tau_status="CONFIRMADO" sem atestação de hardware
+    bad_tau_ipc = copy.deepcopy(acal_block["acal_ipc"])
+    bad_tau_ipc["tau_status"] = "CONFIRMADO"
+    with pytest.raises(rsi_evidence.SchemaValidationError) as exc_tau:
+        rsi_evidence.verify_acal_rsi_calibration(
+            bad_tau_ipc,
+            acal_block["predictions"],
+            cohort_label=acal_block["cohort_label"],
+            minimum_samples=acal_block["minimum_samples"],
+            require_rust=True,
+        )
+    assert exc_tau.value.reason == "invalid_provenance_tau"
+
+    # Também rejeita hardware_attested com attestation_digest vazio
+    empty_hw_ipc = copy.deepcopy(acal_block["acal_ipc"])
+    empty_hw_ipc["provenance"] = "hardware_attested"
+    empty_hw_ipc["attestation_digest"] = "   "
+    empty_hw_ipc["tau_status"] = "CONFIRMADO"
+    with pytest.raises(rsi_evidence.SchemaValidationError) as exc_hw:
+        rsi_evidence.verify_acal_rsi_calibration(
+            empty_hw_ipc,
+            acal_block["predictions"],
+            cohort_label=acal_block["cohort_label"],
+            minimum_samples=acal_block["minimum_samples"],
+            require_rust=True,
+        )
+    assert exc_hw.value.reason == "invalid_provenance_tau"
+
+    # 4. Rejeição fail-closed quando ece_bps regride (predições inversas -> ECE ~ 10_000 bps)
+    regressed_preds = [(10_000, False) for _ in range(max(16, len(acal_block["predictions"])))]
+    with pytest.raises(rsi_evidence.SchemaValidationError) as exc_ece:
+        rsi_evidence.verify_acal_rsi_calibration(
+            acal_block["acal_ipc"],
+            regressed_preds,
+            cohort_label=acal_block["cohort_label"],
+            minimum_samples=acal_block["minimum_samples"],
+            baseline_ece_bps=acal_block["baseline_ece_bps"],
+            max_ece_regression_bps=acal_block["max_ece_regression_bps"],
+            require_rust=True,
+        )
+    assert exc_ece.value.reason == "ece_regression"
+
+    # 5. Rejeição fail-closed no validate_rsi_artifacts se o bloco gravado tentar forjar CONFIRMADO
+    forged_dir = tmp_path / "forged_tau_artifacts"
+    forged_ev_path = forged_dir / "evidence" / "dream_rsi_forged.json"
+    forged_ext_path = rsi_evidence.default_extensions_path(forged_ev_path)
+    forged_ext = copy.deepcopy(extensions)
+    forged_ext["acal_ipc_calibration"]["acal_ipc"]["tau_status"] = "CONFIRMADO"
+    forged_body = {
+        k: v
+        for k, v in forged_ext["acal_ipc_calibration"].items()
+        if k not in ("acal_digest", "attestation")
+    }
+    forged_digest = rsi_evidence.compute_acal_calibration_digest(forged_body)
+    forged_ext["acal_ipc_calibration"]["acal_digest"] = forged_digest
+    forged_ext["acal_ipc_calibration"]["attestation"]["sig"] = rsi_evidence.bip340_sign(
+        bytes.fromhex(forged_digest),
+        TEST_NOSTR_PRIVKEY_HEX,
+        aux_rand=b"\x01" * 32,
+    )
+    forged_ext_digest = rsi_evidence.compute_extensions_digest(forged_ext)
+    forged_bundle = copy.deepcopy(bundle)
+    forged_content = rsi_evidence.parse_nostr_content(forged_bundle["nostr_event"])
+    forged_tags = [
+        t for t in forged_bundle["nostr_event"]["tags"] if not (t and t[0] == "ext_digest")
+    ]
+    forged_tags.append(["ext_digest", forged_ext_digest])
+    forged_bundle["nostr_event"] = rsi_evidence.sign_nostr_event(
+        forged_content,
+        TEST_NOSTR_PRIVKEY_HEX,
+        created_at=forged_bundle["nostr_event"]["created_at"],
+        kind=forged_bundle["nostr_event"]["kind"],
+        tags=forged_tags,
+        aux_rand=b"\x02" * 32,
+    )
+    rsi_evidence.write_evidence_bundle(forged_ev_path, forged_bundle)
+    forged_ext_path.write_bytes(rsi_evidence.canonical_json_bytes(forged_ext) + b"\n")
+
+    with pytest.raises(
+        validate_rsi_artifacts.ArtifactValidationError, match="invalid_provenance_tau"
+    ):
+        validate_rsi_artifacts.validate_artifact_bundle(
+            forged_dir,
+            require_checkpoints=False,
+            require_evidence=False,
+            require_ablation=False,
+            require_acal_calibration=True,
+            trusted_pubkeys=[TEST_NOSTR_PUBKEY_HEX],
+        )
+
+
+def test_rsi_evidence_rejects_confirmado_tau_from_in_memory_simulation():
+    """Falha fechado para qualquer bundle/anexo in_memory_simulation com tau_status='CONFIRMADO'."""
+    valid_acal = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=120,
+        brier_ppm=45_000,
+        ablation_delta_e6=25_000,
+        seed_count=20,
+        provenance="in_memory_simulation",
+        tau_status="DERIVADO",
+    )
+    ext_valid = rsi_evidence.build_extensions_attachment(acal_calibration=valid_acal)
+    assert "acal_calibration" in ext_valid
+    digest = rsi_evidence.validate_extensions_attachment(ext_valid, require_acal_calibration=True)
+    assert digest == rsi_evidence.compute_extensions_digest(ext_valid)
+
+    # HIPÓTESE também é permitida para in_memory_simulation
+    hyp_acal = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=120,
+        brier_ppm=45_000,
+        ablation_delta_e6=25_000,
+        seed_count=20,
+        provenance="in_memory_simulation",
+        tau_status="HIPÓTESE",
+    )
+    hyp_acal.validate()
+
+    # CONFIRMADO com in_memory_simulation deve falhar fechado na construção, anexo e validação
+    for forbidden_tau in ("CONFIRMADO", "REPORTADO", "NÃO ENCONTRADO"):
+        forged_payload = {
+            "ablation_delta_e6": 25_000,
+            "brier_ppm": 45_000,
+            "ece_bps": 120,
+            "provenance": "in_memory_simulation",
+            "seed_count": 20,
+            "tau_status": forbidden_tau,
+        }
+        with pytest.raises(rsi_evidence.SchemaValidationError) as exc_metrics:
+            rsi_evidence.AcalCalibrationMetrics.from_mapping(forged_payload)
+        assert exc_metrics.value.reason == "invalid_provenance_tau"
+
+        with pytest.raises(rsi_evidence.SchemaValidationError) as exc_build:
+            rsi_evidence.build_extensions_attachment(acal_calibration=forged_payload)
+        assert exc_build.value.reason == "invalid_provenance_tau"
+
+        forged_ext = {
+            "schema_version": rsi_evidence.EXTENSIONS_SCHEMA_VERSION,
+            "acal_calibration": forged_payload,
+        }
+        with pytest.raises(rsi_evidence.SchemaValidationError) as exc_val:
+            rsi_evidence.validate_extensions_attachment(forged_ext, require_acal_calibration=True)
+        assert exc_val.value.reason == "invalid_provenance_tau"
+
+    # CONFIRMADO só é aceito quando provenance == "hardware_attested"
+    hw_acal = rsi_evidence.AcalCalibrationMetrics(
+        ece_bps=120,
+        brier_ppm=45_000,
+        ablation_delta_e6=25_000,
+        seed_count=20,
+        provenance="hardware_attested",
+        tau_status="CONFIRMADO",
+    )
+    hw_ext = rsi_evidence.build_extensions_attachment(acal_calibration=hw_acal)
+    rsi_evidence.validate_extensions_attachment(hw_ext, require_acal_calibration=True)
