@@ -113,6 +113,7 @@ class MmrVerifier:
         pass
 
     def verify(self, leaf: bytes, proof: dict, trusted_root: bytes) -> bool:
+        assert_verifier_tcb_isolated()
         if not isinstance(leaf, (bytes, bytearray)):
             raise VerificationError("leaf must be bytes")
         if len(leaf) > 65536:
@@ -121,6 +122,7 @@ class MmrVerifier:
             raise VerificationError("trusted_root must contain 32 bytes")
         if not isinstance(proof, dict):
             raise VerificationError("proof must be an AKG-MMR-v2 InclusionProof object")
+        reject_observational_telemetry_payload(proof)
         expected_keys = {"profile", "leaf_index", "total_leaves", "hashes", "directions"}
         if set(proof.keys()) != expected_keys:
             raise VerificationError("proof must contain exact AKG-MMR-v2 InclusionProof fields")

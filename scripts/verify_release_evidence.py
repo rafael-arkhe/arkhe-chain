@@ -764,6 +764,7 @@ def _validate_acal_epistemic_attestation(
         return
 
     extra_keys = sorted(set(attestation.keys()) - ACAL_ATTESTATION_ALLOWED_KEYS)
+    _validate_not_observational_telemetry(attestation, errors)
     if extra_keys:
         _add_error(
             errors,
@@ -1673,6 +1674,7 @@ def verify_evidence_bundle(
     trusted_pubkeys: dict[str, str | bytes] | None = None,
 ) -> dict[str, Any]:
     """Validate a parsed signed evidence bundle JSON object offline."""
+    assert_verifier_tcb_isolated()
     errors: list[dict[str, Any]] = []
     if not isinstance(bundle, dict):
         _add_error(
@@ -1686,6 +1688,8 @@ def verify_evidence_bundle(
             "error_codes": ["EVIDENCE_INVALID_JSON_OBJECT"],
             "errors": errors,
         }
+
+    _validate_not_observational_telemetry(bundle, errors)
 
     schema = bundle.get("schema")
     gate = SUPPORTED_SCHEMAS.get(str(schema))
