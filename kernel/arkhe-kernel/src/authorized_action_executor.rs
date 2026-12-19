@@ -4454,4 +4454,121 @@ except KillSwitchEngagedError:
 
         cleanup_aae_files(&db_path);
     }
+
+    #[test]
+    fn verify_health_and_global_state_fail_closed_when_shm_epoch_is_newer_and_engaged() {
+        let db_path = std::env::temp_dir().join(format!(
+            "arkhe-aae-verify-health-shm-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let shm_path = kill_switch_shm_path_for_db(&db_path);
+        let key = SigningKey::from_bytes(&[0x66; 32]);
+        let store = Ed25519AuthorizationStore::from_signing_key(&key);
+        let mcu = McuSafetyPlaneClient::new_loopback_energized_for_test(SafetyLimits::default());
+        let executor =
+            AuthorizedActionExecutor::open_halted(&db_path, mcu, store, CountingDispatcher::new())
+                .expect("abertura do AuthorizedActionExecutor deve ter sucesso");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&shm_path)
+                .expect("arquivo SHM deve existir após open_halted")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "página SHM do kill switch deve ser criada com permissão 0o600 em Unix"
+            );
+        }
+
+        let op = AuthenticatedOperator::from_verified_boundary("operator:health-shm-test").unwrap();
+        let disengaged = executor
+            .disengage_kill_switch(
+                &op,
+                "liberando executor para teste de reconciliação SHM",
+                1_000,
+            )
+            .expect("disengage inicial deve ter sucesso");
+        assert!(!disengaged.engaged);
+        assert_eq!(executor.verify_health(), Ok(()));
+
+        // Avança apenas o SHM para KS_ENGAGED em epoch mais novo (50), mantendo SQLite desengajado.
+        let shm_handle = KillSwitchShm::open_existing(&shm_path).unwrap();
+        shm_handle
+            .write_state_monotonic(KS_ENGAGED, 50, 2_000)
+            .expect("avanço monotônico do SHM para KS_ENGAGED epoch 50 deve ter sucesso");
+
+        // 1. verify_health() deve falhar fechado com BlockedKillSwitch e não sobrescrever kill_switch_state.
+        let health_err = executor.verify_health().expect_err(
+            "verify_health() deve falhar fechado quando SHM está engajado em epoch mais novo",
+        );
+        assert_eq!(
+            health_err.0,
+            BlockedCode::BlockedKillSwitch,
+            "verify_health() deve reportar BlockedKillSwitch: {health_err:?}"
+        );
+        assert_eq!(
+            executor.kill_switch_state.load(Ordering::Acquire),
+            KS_ENGAGED,
+            "verify_health() não deve sobrescrever kill_switch_state com SQLite obsoleto"
+        );
+
+        // 2. global_kill_switch_state() deve devolver o estado reconciliado (engaged=true, epoch=50).
+        let reconciled = executor
+            .global_kill_switch_state()
+            .expect("global_kill_switch_state() deve retornar estado reconciliado para KS_ENGAGED");
+        assert!(
+            reconciled.engaged,
+            "global_kill_switch_state() deve refletir SHM engajado: {reconciled:?}"
+        );
+        assert_eq!(
+            reconciled.epoch, 50,
+            "global_kill_switch_state() deve refletir shm_epoch=50: {reconciled:?}"
+        );
+
+        // 3. SHM em KS_UNAVAILABLE (epoch 51) deve falhar fechado em verify_health() e global_kill_switch_state().
+        shm_handle
+            .write_state_monotonic(KS_UNAVAILABLE, 51, 3_000)
+            .expect("avanço monotônico do SHM para KS_UNAVAILABLE epoch 51 deve ter sucesso");
+        let unavailable_health = executor
+            .verify_health()
+            .expect_err("verify_health() deve falhar fechado para KS_UNAVAILABLE no SHM");
+        assert_eq!(
+            unavailable_health.0,
+            BlockedCode::BlockedDependencyUnavailable,
+            "verify_health() deve reportar BlockedDependencyUnavailable para KS_UNAVAILABLE: {unavailable_health:?}"
+        );
+        assert!(
+            executor.global_kill_switch_state().is_err(),
+            "global_kill_switch_state() deve retornar Err quando SHM está em KS_UNAVAILABLE"
+        );
+
+        // 4. SHM corrompido (CRC32C inválido) deve falhar fechado em verify_health() e global_kill_switch_state().
+        {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&shm_path)
+                .unwrap();
+            let corrupted = [0xFFu8; crate::kill_switch_shm::KS_SHM_PAGE_BYTES];
+            write_exact_at(&file, &corrupted, 0).unwrap();
+            file.sync_data().unwrap();
+        }
+        let corrupted_health = executor
+            .verify_health()
+            .expect_err("verify_health() deve falhar fechado quando SHM está corrompido");
+        assert_eq!(
+            corrupted_health.0,
+            BlockedCode::BlockedDependencyUnavailable,
+            "verify_health() deve reportar BlockedDependencyUnavailable para SHM corrompido: {corrupted_health:?}"
+        );
+        assert!(
+            executor.global_kill_switch_state().is_err(),
+            "global_kill_switch_state() deve retornar Err quando leitura SHM falha"
+        );
+
+        cleanup_aae_files(&db_path);
+    }
 }
