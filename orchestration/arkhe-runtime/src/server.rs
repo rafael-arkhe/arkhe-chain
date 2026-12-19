@@ -21,6 +21,10 @@ use crate::{
     },
     pg_broker::{PgDispatchJournal, PgDispatchSlot},
     policy::RuntimePolicyResolver,
+    readiness_barrier::{
+        health_and_readyz_router, PostCrashReconciliationBarrier, PostCrashReconciliationSource,
+        RuntimeReadinessGate,
+    },
     run_report::{self, RunEndpoint},
     task_admission::{self, TaskEndpoint},
     GovernedPipelineError, ProtectedWorkStore, Runtime, WorkCommitError, KIND_FORMAL_VERDICT,
@@ -214,6 +218,29 @@ impl LiveDispatchPipeline {
             max_probes,
         )
         .await
+    }
+}
+
+#[async_trait::async_trait]
+impl PostCrashReconciliationSource for LiveDispatchPipeline {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        match &self.mode {
+            LiveDispatchMode::AsyncDaemon { queue, .. } => {
+                queue.pending_reconciliation_count().await
+            }
+            LiveDispatchMode::LegacySync { journal, .. } => {
+                journal
+                    .count_pending_reconciliation_dispatches_async()
+                    .await
+            }
+            LiveDispatchMode::DualRollout { queue, journal, .. } => {
+                let queued = queue.pending_reconciliation_count().await?;
+                let persisted = journal
+                    .count_pending_reconciliation_dispatches_async()
+                    .await?;
+                Ok(queued.saturating_add(persisted))
+            }
+        }
     }
 }
 
@@ -780,43 +807,6 @@ fn current_unix_secs(locale: Locale) -> Result<i64, ApiError> {
             "http.error.CLOCK_OVERFLOW",
         )
     })
-}
-
-#[cfg(test)]
-async fn healthz() -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "ok",
-            "service": "arkhe-runtime",
-        })),
-    )
-}
-
-#[cfg(test)]
-async fn evaluate_readiness<F>(fut: F, timeout: Duration) -> (StatusCode, Json<Value>)
-where
-    F: std::future::Future<Output = Result<(), String>>,
-{
-    let probe = tokio::time::timeout(timeout, fut).await;
-    match probe {
-        Ok(Ok(())) => (
-            StatusCode::OK,
-            Json(json!({
-                "ready": true,
-                "service": "arkhe-runtime",
-                "store": "ready",
-            })),
-        ),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "ready": false,
-                "service": "arkhe-runtime",
-                "store": "unavailable",
-            })),
-        ),
-    }
 }
 
 async fn health(
@@ -2443,6 +2433,37 @@ async fn federated_work(
 }
 
 pub fn build_router(state: Arc<LiveState>) -> Router {
+    let health_store = state.store.clone();
+    let health_registry =
+        Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
+                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
+                    let store = Arc::clone(&health_store);
+                    async move {
+                        arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
+                    }
+                }),
+            ),
+        );
+    let reconciliation_barrier = match state.dispatch.as_ref() {
+        Some(pipeline) => Arc::new(PostCrashReconciliationBarrier::new(
+            Arc::clone(pipeline) as Arc<dyn PostCrashReconciliationSource>
+        )),
+        None => Arc::new(PostCrashReconciliationBarrier::no_dispatch_pipeline()),
+    };
+    let readiness_gate = Arc::new(RuntimeReadinessGate::new(
+        health_registry,
+        reconciliation_barrier,
+    ));
+    build_router_with_readiness(state, readiness_gate)
+}
+
+/// Constrói o router completo do `arkhe-runtime` com um [`RuntimeReadinessGate`]
+/// explícito para `/healthz` e `/readyz`.
+pub fn build_router_with_readiness(
+    state: Arc<LiveState>,
+    readiness_gate: Arc<RuntimeReadinessGate>,
+) -> Router {
     #[cfg(feature = "cognition-full")]
     let cognitive_routes: Option<Router> = if let Some(surface) = state.cognitive_surface.clone() {
         Some(surface.router())
@@ -2531,18 +2552,6 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
             jti_replay_cache: Arc::clone(&state.jti_replay_cache),
         },
     );
-    let health_store = state.store.clone();
-    let health_registry =
-        Arc::new(
-            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
-                arkhe_health::AsyncHealthCheck::new("evidence_store", move || {
-                    let store = Arc::clone(&health_store);
-                    async move {
-                        arkhe_health::ComponentStatus::from_ready(store.health().await.is_ok())
-                    }
-                }),
-            ),
-        );
     state.acal_monitor.sync_ablation_metrics();
     let protected_routes = http_routes::versioned_routes_raw(
         get(health),
@@ -2562,7 +2571,7 @@ pub fn build_router(state: Arc<LiveState>) -> Router {
     .with_state(state)
     .layer(from_fn_with_state(auth_config, auth_middleware));
     let router = protected_routes
-        .merge(arkhe_health::axum::router(health_registry))
+        .merge(health_and_readyz_router(readiness_gate))
         .merge(runs)
         .merge(tasks);
     #[cfg(feature = "cognition-full")]
@@ -2584,39 +2593,56 @@ mod probe_tests {
 
     #[tokio::test]
     async fn healthz_and_readyz_contract_handles_ok_error_and_timeout() {
-        let app = Router::new()
-            .route("/healthz", get(healthz))
-            .route(
-                "/readyz/ok",
-                get(|| async {
-                    evaluate_readiness(async { Ok(()) }, Duration::from_secs(1)).await
-                }),
-            )
-            .route(
-                "/readyz/err",
-                get(|| async {
-                    evaluate_readiness(
-                        async { Err("postgres://secret-cred@db:5432 failed".into()) },
-                        Duration::from_secs(1),
-                    )
-                    .await
-                }),
-            )
-            .route(
-                "/readyz/timeout",
-                get(|| async {
-                    evaluate_readiness(
-                        async {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            Ok(())
-                        },
-                        Duration::from_millis(50),
-                    )
-                    .await
-                }),
-            );
+        use crate::readiness_barrier::DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED;
 
-        let health = app
+        struct StaticBarrierSource(Result<usize, String>);
+
+        #[async_trait::async_trait]
+        impl PostCrashReconciliationSource for StaticBarrierSource {
+            async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+                self.0.clone()
+            }
+        }
+
+        struct SlowBarrierSource;
+
+        #[async_trait::async_trait]
+        impl PostCrashReconciliationSource for SlowBarrierSource {
+            async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(0)
+            }
+        }
+
+        let ready_registry = Arc::new(
+            arkhe_health::HealthRegistry::new("arkhe-runtime").with_check(
+                arkhe_health::SyncHealthCheck::new("evidence_store", || true),
+            ),
+        );
+
+        let ok_app = health_and_readyz_router(Arc::new(RuntimeReadinessGate::new(
+            Arc::clone(&ready_registry),
+            Arc::new(PostCrashReconciliationBarrier::new(Arc::new(
+                StaticBarrierSource(Ok(0)),
+            ))),
+        )));
+
+        let err_app = health_and_readyz_router(Arc::new(RuntimeReadinessGate::new(
+            Arc::clone(&ready_registry),
+            Arc::new(PostCrashReconciliationBarrier::new(Arc::new(
+                StaticBarrierSource(Err("postgres://secret-cred@db:5432 failed".into())),
+            ))),
+        )));
+
+        let timeout_app = health_and_readyz_router(Arc::new(RuntimeReadinessGate::new(
+            Arc::clone(&ready_registry),
+            Arc::new(
+                PostCrashReconciliationBarrier::new(Arc::new(SlowBarrierSource))
+                    .with_timeout(Duration::from_millis(50)),
+            ),
+        )));
+
+        let health = ok_app
             .clone()
             .oneshot(
                 Request::builder()
@@ -2632,11 +2658,10 @@ mod probe_tests {
         assert_eq!(body["status"], "ok");
         assert_eq!(body["service"], "arkhe-runtime");
 
-        let ok = app
-            .clone()
+        let ok = ok_app
             .oneshot(
                 Request::builder()
-                    .uri("/readyz/ok")
+                    .uri("/readyz")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2647,11 +2672,10 @@ mod probe_tests {
             serde_json::from_slice(&to_bytes(ok.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ready"], true);
 
-        let err = app
-            .clone()
+        let err = err_app
             .oneshot(
                 Request::builder()
-                    .uri("/readyz/err")
+                    .uri("/readyz")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2661,12 +2685,16 @@ mod probe_tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(err.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ready"], false);
+        assert_eq!(
+            body["reconciliation_barrier"]["state_code"],
+            DISPATCH_UNCERTAIN_RECONCILIATION_REQUIRED
+        );
         assert!(!body.to_string().contains("secret-cred"));
 
-        let timed_out = app
+        let timed_out = timeout_app
             .oneshot(
                 Request::builder()
-                    .uri("/readyz/timeout")
+                    .uri("/readyz")
                     .body(Body::empty())
                     .unwrap(),
             )

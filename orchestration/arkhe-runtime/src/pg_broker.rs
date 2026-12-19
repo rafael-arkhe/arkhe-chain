@@ -4,6 +4,7 @@
 //! `FORCE ROW LEVEL SECURITY` and the restricted `arkhe_broker` role.
 //! Rejects login roles with superuser, bypassrls, createrole, or createdb privileges.
 use crate::effect_ledger::{validate_effect_transition, EffectLedgerState};
+use crate::readiness_barrier::PostCrashReconciliationSource;
 use arkhe_core::Digest32;
 use arkhe_kernel::{
     broker::{AsyncDispatchJournal, DispatchJournal, Reservation},
@@ -685,6 +686,26 @@ impl PgDispatchJournal {
         rows.into_iter().map(Self::row_to_dispatch_slot).collect()
     }
 
+    /// Conta slots persistidos em `broker_dispatches` que ainda exigem reconciliação
+    /// pós-crash (`UNCERTAIN` ou `RECONCILIATION_REQUIRED`).
+    pub async fn count_pending_reconciliation_dispatches_async(&self) -> Result<usize, String> {
+        let mut tx = self.begin_broker_tx().await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT
+             FROM broker_dispatches
+             WHERE tenant_id = $1
+               AND status IN ('UNCERTAIN', 'RECONCILIATION_REQUIRED')",
+        )
+        .bind(&self.tenant)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        usize::try_from(count).map_err(|_| {
+            format!("contagem negativa inválida de pendências de reconciliação: {count}")
+        })
+    }
+
     fn row_to_dispatch_slot(row: sqlx::postgres::PgRow) -> Result<PgDispatchSlot, String> {
         let op_bytes: Vec<u8> = row.get("operation_id");
         let binding_bytes: Vec<u8> = row.get("binding_digest");
@@ -1111,5 +1132,12 @@ impl DispatchJournal for PgDispatchJournal {
                 reason,
             ))
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl PostCrashReconciliationSource for PgDispatchJournal {
+    async fn pending_reconciliation_count(&self) -> Result<usize, String> {
+        self.count_pending_reconciliation_dispatches_async().await
     }
 }
