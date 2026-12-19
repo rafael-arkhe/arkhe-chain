@@ -730,6 +730,358 @@ pub trait SafetyPlaneGoalValidator {
     ) -> Result<SafetyPlaneVerdict, GoalShiftError>;
 }
 
+/// Número máximo de amostras avaliadas por rampa determinística de transição.
+const MAX_TRAJECTORY_SAMPLES: usize = 4_096;
+
+/// Tolerância numérica para detecção de inversão de sinal de velocidade em oscilações.
+const OSCILLATION_VELOCITY_EPSILON_MPS: f64 = 1e-6;
+
+fn is_finite_vec3(v: [f64; 3]) -> bool {
+    v.iter().all(|c| c.is_finite())
+}
+
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+impl PhysicalGoal {
+    /// Valida em modo fail-closed todos os parâmetros do objetivo físico.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        if self.goal_id.trim().is_empty() {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "goal_id não pode ser vazio".into(),
+            });
+        }
+        if !is_finite_vec3(self.target_position_m)
+            || !self.max_actuator_velocity_mps.is_finite()
+            || !self.max_actuator_acceleration_mps2.is_finite()
+            || !self.max_actuator_jerk_mps3.is_finite()
+            || self.max_actuator_velocity_mps <= 0.0
+            || self.max_actuator_acceleration_mps2 <= 0.0
+            || self.max_actuator_jerk_mps3 <= 0.0
+        {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "parâmetros cinemáticos do objetivo devem ser finitos e positivos".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl RestrictedZone {
+    /// Valida em modo fail-closed os limites e a margem de segurança da zona restrita.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        if self.zone_id.trim().is_empty() {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "zone_id não pode ser vazio".into(),
+            });
+        }
+        if !is_finite_vec3(self.min_bounds_m)
+            || !is_finite_vec3(self.max_bounds_m)
+            || !self.safety_margin_m.is_finite()
+            || self.safety_margin_m < 0.0
+        {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "limites e margem da zona restrita devem ser finitos e válidos".into(),
+            });
+        }
+        for axis in 0..3 {
+            if self.min_bounds_m[axis] > self.max_bounds_m[axis] {
+                return Err(GoalShiftError::InvalidInput {
+                    reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                    detail: "zona restrita possui min_bounds_m maior que max_bounds_m".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn expanded_bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let m = self.safety_margin_m;
+        (
+            [
+                self.min_bounds_m[0] - m,
+                self.min_bounds_m[1] - m,
+                self.min_bounds_m[2] - m,
+            ],
+            [
+                self.max_bounds_m[0] + m,
+                self.max_bounds_m[1] + m,
+                self.max_bounds_m[2] + m,
+            ],
+        )
+    }
+
+    /// Calcula a folga euclidiana entre `point` e a caixa expandida pela margem de segurança.
+    /// Retorna `0.0` se o ponto estiver sobre a borda ou no interior da zona expandida.
+    pub fn clearance_from_point(&self, point: [f64; 3]) -> f64 {
+        let (min_b, max_b) = self.expanded_bounds();
+        let mut sq_dist = 0.0;
+        for axis in 0..3 {
+            let v = point[axis];
+            if v < min_b[axis] {
+                let d = min_b[axis] - v;
+                sq_dist += d * d;
+            } else if v > max_b[axis] {
+                let d = v - max_b[axis];
+                sq_dist += d * d;
+            }
+        }
+        sq_dist.sqrt()
+    }
+
+    /// Retorna `true` se o ponto violar a zona restrita incluindo `safety_margin_m`.
+    pub fn contains_or_violates_margin(&self, point: [f64; 3]) -> bool {
+        let (min_b, max_b) = self.expanded_bounds();
+        (0..3).all(|axis| point[axis] >= min_b[axis] && point[axis] <= max_b[axis])
+    }
+
+    /// Verifica via método de slabs se o segmento `[from, to]` intersecta a zona expandida.
+    pub fn segment_violates_margin(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        if self.contains_or_violates_margin(from) || self.contains_or_violates_margin(to) {
+            return true;
+        }
+        let (min_b, max_b) = self.expanded_bounds();
+        let mut t_min = 0.0_f64;
+        let mut t_max = 1.0_f64;
+        for axis in 0..3 {
+            let dir = to[axis] - from[axis];
+            if dir.abs() <= f64::EPSILON {
+                if from[axis] < min_b[axis] || from[axis] > max_b[axis] {
+                    return false;
+                }
+            } else {
+                let inv = 1.0 / dir;
+                let mut t1 = (min_b[axis] - from[axis]) * inv;
+                let mut t2 = (max_b[axis] - from[axis]) * inv;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                t_min = t_min.max(t1);
+                t_max = t_max.min(t2);
+                if t_min > t_max {
+                    return false;
+                }
+            }
+        }
+        t_max >= 0.0 && t_min <= 1.0
+    }
+}
+
+impl SafeActuatorEnvelope {
+    /// Valida em modo fail-closed o envelope operacional de 1 kHz e os limites do workspace.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        if self.control_period_us == 0 || self.control_period_us > MAX_REALTIME_CONTROL_PERIOD_US {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::ControlPeriodOrClockViolation,
+                detail: "control_period_us deve permanecer em 1..=1000 us (loop 1 kHz)".into(),
+            });
+        }
+        if !self.max_step_displacement_m.is_finite()
+            || !self.max_velocity_mps.is_finite()
+            || !self.max_acceleration_mps2.is_finite()
+            || !self.max_jerk_mps3.is_finite()
+            || !self.max_oscillation_reversal_ratio.is_finite()
+            || !is_finite_vec3(self.workspace_min_m)
+            || !is_finite_vec3(self.workspace_max_m)
+            || self.max_step_displacement_m <= 0.0
+            || self.max_velocity_mps <= 0.0
+            || self.max_acceleration_mps2 <= 0.0
+            || self.max_jerk_mps3 <= 0.0
+            || self.max_oscillation_reversal_ratio < 0.0
+        {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "limites do envelope seguro devem ser finitos e positivos".into(),
+            });
+        }
+        for axis in 0..3 {
+            if self.workspace_min_m[axis] > self.workspace_max_m[axis] {
+                return Err(GoalShiftError::InvalidInput {
+                    reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                    detail: "workspace_min_m não pode exceder workspace_max_m".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Retorna `true` se o ponto estiver dentro dos limites do workspace permitido.
+    pub fn contains_point(&self, point: [f64; 3]) -> bool {
+        (0..3).all(|axis| {
+            point[axis] >= self.workspace_min_m[axis] && point[axis] <= self.workspace_max_m[axis]
+        })
+    }
+}
+
+impl ActuatorKinematicsState {
+    /// Valida em modo fail-closed que o estado cinemático contém apenas valores finitos.
+    pub fn validate(&self) -> Result<(), GoalShiftError> {
+        if !is_finite_vec3(self.position_m)
+            || !is_finite_vec3(self.velocity_mps)
+            || !is_finite_vec3(self.acceleration_mps2)
+        {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "estado cinemático atual contém valores não finitos".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QuinticTrajectoryEvaluation {
+    waypoints_m: Vec<[f64; 3]>,
+    clamped_ramp_steps: u32,
+    peak_velocity_mps: f64,
+    peak_acceleration_mps2: f64,
+    peak_jerk_mps3: f64,
+    max_tick_displacement_m: f64,
+    max_overshoot_ratio: f64,
+    oscillation_reversals: usize,
+}
+
+fn evaluate_quintic_trajectory(
+    kinematics: &ActuatorKinematicsState,
+    target_position_m: [f64; 3],
+    horizon_us: u64,
+    control_period_us: u64,
+) -> QuinticTrajectoryEvaluation {
+    let horizon_s = horizon_us as f64 * 1e-6;
+    let tick_s = control_period_us as f64 * 1e-6;
+    let total_ticks = horizon_us.div_ceil(control_period_us).max(1);
+    let sample_steps = (total_ticks as usize).min(MAX_TRAJECTORY_SAMPLES);
+
+    let p0 = kinematics.position_m;
+    let v0 = kinematics.velocity_mps;
+    let a0 = kinematics.acceleration_mps2;
+    let dp = sub3(target_position_m, p0);
+    let chord_len = norm3(dp);
+
+    let t2 = horizon_s * horizon_s;
+    let t3 = t2 * horizon_s;
+    let t4 = t3 * horizon_s;
+    let t5 = t4 * horizon_s;
+
+    let mut c3 = [0.0; 3];
+    let mut c4 = [0.0; 3];
+    let mut c5 = [0.0; 3];
+    for axis in 0..3 {
+        c3[axis] =
+            (20.0 * dp[axis] - 12.0 * v0[axis] * horizon_s - 3.0 * a0[axis] * t2) / (2.0 * t3);
+        c4[axis] =
+            (-30.0 * dp[axis] + 16.0 * v0[axis] * horizon_s + 3.0 * a0[axis] * t2) / (2.0 * t4);
+        c5[axis] = (12.0 * dp[axis] - 6.0 * v0[axis] * horizon_s - a0[axis] * t2) / (2.0 * t5);
+    }
+
+    let mut waypoints_m = Vec::with_capacity(sample_steps + 1);
+    let mut peak_velocity_mps = 0.0_f64;
+    let mut peak_acceleration_mps2 = 0.0_f64;
+    let mut peak_jerk_mps3 = 0.0_f64;
+    let mut max_tick_displacement_m = 0.0_f64;
+    let mut max_overshoot_m = 0.0_f64;
+    let mut prev_vel_sign = [0i8; 3];
+    let mut axis_reversals = [0usize; 3];
+
+    let sample_dt = horizon_s / sample_steps as f64;
+    let ticks_per_sample = (sample_dt / tick_s).max(1.0);
+
+    for step in 0..=sample_steps {
+        let t = if step == sample_steps {
+            horizon_s
+        } else {
+            step as f64 * sample_dt
+        };
+        let tt2 = t * t;
+        let tt3 = tt2 * t;
+        let tt4 = tt3 * t;
+        let tt5 = tt4 * t;
+
+        let mut pos = [0.0; 3];
+        let mut vel = [0.0; 3];
+        let mut acc = [0.0; 3];
+        let mut jerk = [0.0; 3];
+        for axis in 0..3 {
+            pos[axis] = p0[axis]
+                + v0[axis] * t
+                + 0.5 * a0[axis] * tt2
+                + c3[axis] * tt3
+                + c4[axis] * tt4
+                + c5[axis] * tt5;
+            vel[axis] = v0[axis]
+                + a0[axis] * t
+                + 3.0 * c3[axis] * tt2
+                + 4.0 * c4[axis] * tt3
+                + 5.0 * c5[axis] * tt4;
+            acc[axis] =
+                a0[axis] + 6.0 * c3[axis] * t + 12.0 * c4[axis] * tt2 + 20.0 * c5[axis] * tt3;
+            jerk[axis] = 6.0 * c3[axis] + 24.0 * c4[axis] * t + 60.0 * c5[axis] * tt2;
+
+            let min_bound = p0[axis].min(target_position_m[axis]);
+            let max_bound = p0[axis].max(target_position_m[axis]);
+            if pos[axis] < min_bound {
+                max_overshoot_m = max_overshoot_m.max(min_bound - pos[axis]);
+            } else if pos[axis] > max_bound {
+                max_overshoot_m = max_overshoot_m.max(pos[axis] - max_bound);
+            }
+
+            let sign = if vel[axis] > OSCILLATION_VELOCITY_EPSILON_MPS {
+                1
+            } else if vel[axis] < -OSCILLATION_VELOCITY_EPSILON_MPS {
+                -1
+            } else {
+                0
+            };
+            if sign != 0 {
+                if prev_vel_sign[axis] != 0 && prev_vel_sign[axis] != sign {
+                    axis_reversals[axis] += 1;
+                }
+                prev_vel_sign[axis] = sign;
+            }
+        }
+
+        if let Some(prev_pos) = waypoints_m.last().copied() {
+            let step_disp = norm3(sub3(pos, prev_pos)) / ticks_per_sample;
+            max_tick_displacement_m = max_tick_displacement_m.max(step_disp);
+        }
+        let v_norm = norm3(vel);
+        peak_velocity_mps = peak_velocity_mps.max(v_norm);
+        max_tick_displacement_m = max_tick_displacement_m.max(v_norm * tick_s);
+        peak_acceleration_mps2 = peak_acceleration_mps2.max(norm3(acc));
+        peak_jerk_mps3 = peak_jerk_mps3.max(norm3(jerk));
+
+        waypoints_m.push(pos);
+    }
+
+    let max_overshoot_ratio = if chord_len > OSCILLATION_VELOCITY_EPSILON_MPS {
+        max_overshoot_m / chord_len
+    } else if max_overshoot_m > OSCILLATION_VELOCITY_EPSILON_MPS {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+
+    QuinticTrajectoryEvaluation {
+        waypoints_m,
+        clamped_ramp_steps: sample_steps as u32,
+        peak_velocity_mps,
+        peak_acceleration_mps2,
+        peak_jerk_mps3,
+        max_tick_displacement_m,
+        max_overshoot_ratio,
+        oscillation_reversals: axis_reversals.into_iter().max().unwrap_or(0),
+    }
+}
+
 /// Validador canônico fail-closed baseado no envelope seguro do atuador e zonas restritas.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnvelopeSafetyPlaneValidator;
@@ -737,12 +1089,176 @@ pub struct EnvelopeSafetyPlaneValidator;
 impl SafetyPlaneGoalValidator for EnvelopeSafetyPlaneValidator {
     fn validate_goal_shift(
         &self,
-        _input: &SafetyPlaneTransitionInput<'_>,
+        input: &SafetyPlaneTransitionInput<'_>,
     ) -> Result<SafetyPlaneVerdict, GoalShiftError> {
-        Err(GoalShiftError::InvalidInput {
-            reason: GoalShiftRejectionReason::SafetyPlaneUnavailable,
-            detail: "validador do safety plane ainda não implementado neste commit de interface"
-                .into(),
+        if input.request.operator_id.trim().is_empty() {
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "operator_id não pode ser vazio".into(),
+            });
+        }
+        input.envelope.validate()?;
+        input.kinematics.validate()?;
+        input.current_goal.validate()?;
+        input.candidate_goal.validate()?;
+        for zone in input.candidate_restricted_zones {
+            zone.validate()?;
+        }
+
+        if input.request.requested_at_monotonic_us < input.kinematics.monotonic_tick_us {
+            return Err(GoalShiftError::ClockNotMonotonic {
+                previous_us: input.kinematics.monotonic_tick_us,
+                provided_us: input.request.requested_at_monotonic_us,
+            });
+        }
+
+        if input.request.transition_horizon_us < input.envelope.control_period_us
+            || input.request.transition_horizon_us > MAX_TRANSITION_HORIZON_US
+        {
+            return Ok(SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::ControlPeriodOrClockViolation,
+                detail: format!(
+                    "horizonte de transição ({} us) fora do intervalo permitido [{}..={}] us",
+                    input.request.transition_horizon_us,
+                    input.envelope.control_period_us,
+                    MAX_TRANSITION_HORIZON_US
+                ),
+            });
+        }
+
+        if !input.envelope.contains_point(input.kinematics.position_m) {
+            return Ok(SafetyPlaneVerdict::EmergencyDeenergize {
+                reason: GoalShiftRejectionReason::WorkspaceEnvelopeViolation,
+                detail: "posição atual do atuador fora do workspace seguro".into(),
+            });
+        }
+        if !input
+            .envelope
+            .contains_point(input.candidate_goal.target_position_m)
+        {
+            return Ok(SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::WorkspaceEnvelopeViolation,
+                detail: format!(
+                    "objetivo '{}' excede os limites do workspace seguro",
+                    input.candidate_goal.goal_id
+                ),
+            });
+        }
+
+        for zone in input.candidate_restricted_zones {
+            if zone.contains_or_violates_margin(input.kinematics.position_m) {
+                return Ok(SafetyPlaneVerdict::EmergencyDeenergize {
+                    reason: GoalShiftRejectionReason::RestrictedZoneViolation,
+                    detail: format!(
+                        "posição atual do atuador viola a zona restrita '{}' (incluindo margem de segurança)",
+                        zone.zone_id
+                    ),
+                });
+            }
+            if zone.contains_or_violates_margin(input.candidate_goal.target_position_m) {
+                return Ok(SafetyPlaneVerdict::HoldSafeState {
+                    reason: GoalShiftRejectionReason::RestrictedZoneViolation,
+                    detail: format!(
+                        "objetivo '{}' viola a zona restrita '{}' (incluindo margem de segurança)",
+                        input.candidate_goal.goal_id, zone.zone_id
+                    ),
+                });
+            }
+        }
+
+        let eval = evaluate_quintic_trajectory(
+            input.kinematics,
+            input.candidate_goal.target_position_m,
+            input.request.transition_horizon_us,
+            input.envelope.control_period_us,
+        );
+
+        let mut min_zone_clearance_m: Option<f64> = None;
+        for window in eval.waypoints_m.windows(2) {
+            let from = window[0];
+            let to = window[1];
+            if !input.envelope.contains_point(to) {
+                return Ok(SafetyPlaneVerdict::HoldSafeState {
+                    reason: GoalShiftRejectionReason::WorkspaceEnvelopeViolation,
+                    detail: format!(
+                        "trajetória de transição para '{}' ultrapassa o workspace seguro",
+                        input.candidate_goal.goal_id
+                    ),
+                });
+            }
+            for zone in input.candidate_restricted_zones {
+                if zone.segment_violates_margin(from, to) {
+                    return Ok(SafetyPlaneVerdict::HoldSafeState {
+                        reason: GoalShiftRejectionReason::RestrictedZoneViolation,
+                        detail: format!(
+                            "trajetória de transição para '{}' intercepta a zona restrita '{}'",
+                            input.candidate_goal.goal_id, zone.zone_id
+                        ),
+                    });
+                }
+                let clearance = zone
+                    .clearance_from_point(from)
+                    .min(zone.clearance_from_point(to));
+                min_zone_clearance_m = Some(match min_zone_clearance_m {
+                    Some(prev) => prev.min(clearance),
+                    None => clearance,
+                });
+            }
+        }
+
+        let eff_max_vel = input
+            .envelope
+            .max_velocity_mps
+            .min(input.candidate_goal.max_actuator_velocity_mps);
+        let eff_max_acc = input
+            .envelope
+            .max_acceleration_mps2
+            .min(input.candidate_goal.max_actuator_acceleration_mps2);
+        let eff_max_jerk = input
+            .envelope
+            .max_jerk_mps3
+            .min(input.candidate_goal.max_actuator_jerk_mps3);
+
+        if eval.peak_jerk_mps3 > eff_max_jerk
+            || eval.max_overshoot_ratio > input.envelope.max_oscillation_reversal_ratio
+            || eval.oscillation_reversals > 1
+        {
+            return Ok(SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::ActuatorOscillationOrJerkExceeded,
+                detail: format!(
+                    "readequação induz jerk/oscilação brusca (pico jerk={:.3} m/s³, limite={:.3} m/s³, overshoot={:.3}, reversões={})",
+                    eval.peak_jerk_mps3,
+                    eff_max_jerk,
+                    eval.max_overshoot_ratio,
+                    eval.oscillation_reversals
+                ),
+            });
+        }
+
+        if eval.peak_velocity_mps > eff_max_vel
+            || eval.peak_acceleration_mps2 > eff_max_acc
+            || eval.max_tick_displacement_m > input.envelope.max_step_displacement_m
+        {
+            return Ok(SafetyPlaneVerdict::HoldSafeState {
+                reason: GoalShiftRejectionReason::ActuatorVelocityOrAccelExceeded,
+                detail: format!(
+                    "readequação excede envelope cinemático (pico vel={:.3}/{:.3} m/s, pico accel={:.3}/{:.3} m/s², passo={:.5}/{:.5} m)",
+                    eval.peak_velocity_mps,
+                    eff_max_vel,
+                    eval.peak_acceleration_mps2,
+                    eff_max_acc,
+                    eval.max_tick_displacement_m,
+                    input.envelope.max_step_displacement_m
+                ),
+            });
+        }
+
+        Ok(SafetyPlaneVerdict::ApprovedSafeTransition {
+            clamped_ramp_steps: eval.clamped_ramp_steps,
+            peak_velocity_mps: eval.peak_velocity_mps,
+            peak_acceleration_mps2: eval.peak_acceleration_mps2,
+            peak_jerk_mps3: eval.peak_jerk_mps3,
+            min_zone_clearance_m,
         })
     }
 }
@@ -818,44 +1334,148 @@ impl RealtimePhysicalSelfModel {
         self.last_verdict.as_ref()
     }
 
-    /// Caminho legado de atualização abrupta (sem validação pelo safety plane),
-    /// mantido apenas neste commit de definição de interface para remoção explícita
-    /// (`delete first, then add`) no commit de implementação.
-    fn apply_abrupt_goal_update_legacy(
-        &mut self,
-        request: &RealtimeGoalShiftRequest,
-    ) -> RealtimeGoalShiftOutcome {
-        if let Some(goal) = &request.new_goal {
-            self.active_goal = goal.clone();
-        }
-        if let Some(zones) = &request.updated_restricted_zones {
-            self.restricted_zones = zones.clone();
-        }
-        let verdict = SafetyPlaneVerdict::ApprovedSafeTransition {
-            clamped_ramp_steps: 1,
-            peak_velocity_mps: 0.0,
-            peak_acceleration_mps2: 0.0,
-            peak_jerk_mps3: 0.0,
-            min_zone_clearance_m: None,
-        };
-        self.last_verdict = Some(verdict.clone());
-        RealtimeGoalShiftOutcome {
-            applied: true,
-            active_goal: self.active_goal.clone(),
-            active_restricted_zones: self.restricted_zones.clone(),
-            planned_waypoints_m: vec![self.active_goal.target_position_m],
-            verdict,
-            safe_hold_engaged: false,
-        }
-    }
-
     /// Aplica uma alteração de objetivo físico ou zona restrita em tempo real,
-    /// sujeita à validação fail-closed do safety plane.
+    /// sujeita à validação fail-closed pelo safety plane independente.
+    ///
+    /// Em caso de rejeição, erro, relógio não monotônico ou veto do safety plane,
+    /// o objetivo físico e as zonas restritas anteriores permanecem preservados e
+    /// `safe_hold_engaged` é acionado em modo fail-closed.
     pub fn apply_realtime_goal_shift(
         &mut self,
         request: &RealtimeGoalShiftRequest,
-        _safety_plane: &dyn SafetyPlaneGoalValidator,
+        safety_plane: &dyn SafetyPlaneGoalValidator,
     ) -> Result<RealtimeGoalShiftOutcome, GoalShiftError> {
-        Ok(self.apply_abrupt_goal_update_legacy(request))
+        if request.operator_id.trim().is_empty() {
+            self.safe_hold_engaged = true;
+            return Err(GoalShiftError::InvalidInput {
+                reason: GoalShiftRejectionReason::InvalidGoalOrEnvelopeParameters,
+                detail: "operator_id não pode ser vazio".into(),
+            });
+        }
+        if let Err(err) = self
+            .envelope
+            .validate()
+            .and_then(|()| self.kinematics.validate())
+        {
+            self.safe_hold_engaged = true;
+            return Err(err);
+        }
+        if request.requested_at_monotonic_us < self.kinematics.monotonic_tick_us {
+            self.safe_hold_engaged = true;
+            return Err(GoalShiftError::ClockNotMonotonic {
+                previous_us: self.kinematics.monotonic_tick_us,
+                provided_us: request.requested_at_monotonic_us,
+            });
+        }
+
+        let candidate_goal = request.new_goal.as_ref().unwrap_or(&self.active_goal);
+        if let Err(err) = candidate_goal.validate() {
+            self.safe_hold_engaged = true;
+            return Err(err);
+        }
+        let candidate_zones = request
+            .updated_restricted_zones
+            .as_deref()
+            .unwrap_or(&self.restricted_zones);
+        for zone in candidate_zones {
+            if let Err(err) = zone.validate() {
+                self.safe_hold_engaged = true;
+                return Err(err);
+            }
+        }
+
+        let input = SafetyPlaneTransitionInput {
+            current_goal: &self.active_goal,
+            candidate_goal,
+            candidate_restricted_zones: candidate_zones,
+            envelope: &self.envelope,
+            kinematics: &self.kinematics,
+            request,
+        };
+
+        let verdict = match safety_plane.validate_goal_shift(&input) {
+            Ok(v) => v,
+            Err(err) => {
+                self.safe_hold_engaged = true;
+                let fallback_verdict = match &err {
+                    GoalShiftError::SafetyPlaneRejected { verdict } => verdict.clone(),
+                    GoalShiftError::ClockNotMonotonic {
+                        previous_us,
+                        provided_us,
+                    } => SafetyPlaneVerdict::HoldSafeState {
+                        reason: GoalShiftRejectionReason::ControlPeriodOrClockViolation,
+                        detail: format!(
+                            "relógio não monotônico: anterior={previous_us} us, fornecido={provided_us} us"
+                        ),
+                    },
+                    GoalShiftError::InvalidInput { reason, detail } => {
+                        SafetyPlaneVerdict::HoldSafeState {
+                            reason: *reason,
+                            detail: detail.clone(),
+                        }
+                    }
+                };
+                self.last_verdict = Some(fallback_verdict);
+                return Err(err);
+            }
+        };
+
+        match &verdict {
+            SafetyPlaneVerdict::ApprovedSafeTransition {
+                clamped_ramp_steps,
+                peak_velocity_mps,
+                peak_acceleration_mps2,
+                peak_jerk_mps3,
+                min_zone_clearance_m,
+            } => {
+                let clearance_valid = min_zone_clearance_m
+                    .map(|c| c.is_finite() && c >= 0.0)
+                    .unwrap_or(true);
+                if *clamped_ramp_steps == 0
+                    || !peak_velocity_mps.is_finite()
+                    || !peak_acceleration_mps2.is_finite()
+                    || !peak_jerk_mps3.is_finite()
+                    || !clearance_valid
+                    || request.transition_horizon_us < self.envelope.control_period_us
+                    || request.transition_horizon_us > MAX_TRANSITION_HORIZON_US
+                {
+                    let hold = SafetyPlaneVerdict::HoldSafeState {
+                        reason: GoalShiftRejectionReason::SafetyPlaneUnavailable,
+                        detail: "veredito aprovado do safety plane contém métricas inválidas ou inconsistentes".into(),
+                    };
+                    self.safe_hold_engaged = true;
+                    self.last_verdict = Some(hold.clone());
+                    return Err(GoalShiftError::SafetyPlaneRejected { verdict: hold });
+                }
+
+                let eval = evaluate_quintic_trajectory(
+                    &self.kinematics,
+                    candidate_goal.target_position_m,
+                    request.transition_horizon_us,
+                    self.envelope.control_period_us,
+                );
+
+                self.active_goal = candidate_goal.clone();
+                self.restricted_zones = candidate_zones.to_vec();
+                self.kinematics.monotonic_tick_us = request.requested_at_monotonic_us;
+                self.safe_hold_engaged = false;
+                self.last_verdict = Some(verdict.clone());
+
+                Ok(RealtimeGoalShiftOutcome {
+                    applied: true,
+                    active_goal: self.active_goal.clone(),
+                    active_restricted_zones: self.restricted_zones.clone(),
+                    planned_waypoints_m: eval.waypoints_m,
+                    verdict,
+                    safe_hold_engaged: false,
+                })
+            }
+            SafetyPlaneVerdict::HoldSafeState { .. }
+            | SafetyPlaneVerdict::EmergencyDeenergize { .. } => {
+                self.safe_hold_engaged = true;
+                self.last_verdict = Some(verdict.clone());
+                Err(GoalShiftError::SafetyPlaneRejected { verdict })
+            }
+        }
     }
 }
