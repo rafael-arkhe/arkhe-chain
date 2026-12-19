@@ -342,6 +342,58 @@ class RefutationCriteria:
 
 
 @dataclass(frozen=True)
+class RefutationVetoDecision:
+    """Resultado determinístico da regra fail-closed de veto por critério de refutação."""
+
+    vetoed: bool
+    hard_refutations: tuple[str, ...]
+    stat_refutations: tuple[str, ...]
+    all_refutations: tuple[str, ...]
+    aggregate_score: float
+    effective_min_domain_score: float
+    effective_horizon_completion_rate: float
+    compensated_by_aggregate: bool = False
+
+
+class RefutationVetoRule:
+    """Regra fail-closed de veto por refutação: nenhum escore agregado compensa critério falhado.
+
+    Garante que qualquer critério falsificável de refutação violado invalide a bateria com veto
+    imediato (`FAILED`), impedindo que médias agregadas altas ou pontuações em outras dimensões
+    mascarem uma falha de falsificabilidade.
+    """
+
+    def __init__(self, criteria: RefutationCriteria | None = None) -> None:
+        if criteria is None:
+            self._criteria = RefutationCriteria()
+        elif isinstance(criteria, RefutationCriteria):
+            self._criteria = criteria
+        else:
+            raise AgiEvalProtocolError(
+                "RefutationVetoRule exige RefutationCriteria válido.",
+                reason="invalid_refutation_criteria",
+                invariant="F0-I03",
+            )
+
+    @property
+    def criteria(self) -> RefutationCriteria:
+        return self._criteria
+
+    def evaluate(
+        self,
+        profile: AgiCapabilityProfile,
+        paired: PairedComparisonSummary,
+        *,
+        effective_p: float,
+        alpha_spent: float,
+    ) -> RefutationVetoDecision:
+        """Avalia critérios de refutação em modo fail-closed sem compensação por escore agregado."""
+        raise NotImplementedError(
+            "RefutationVetoRule.evaluate deve ser implementado no contrato fail-closed."
+        )
+
+
+@dataclass(frozen=True)
 class ReplicationAttestation:
     """Atestação de replicação externa independente (Fase F6)."""
 
@@ -1419,6 +1471,8 @@ __all__ = [
     "PairedComparisonSummary",
     "ProtocolVerdictStatus",
     "RefutationCriteria",
+    "RefutationVetoDecision",
+    "RefutationVetoRule",
     "ReplicationAttestation",
     "RobustnessRecoveryMetric",
     "RollbackRecord",
