@@ -83,6 +83,7 @@ ASSURANCE_BUNDLE_HASH_DOMAIN = b"ARKHE:F6:ASSURANCE_BUNDLE:v1\x00"
 EXTERNAL_ATTESTATION_SIGNATURE_DOMAIN = b"ARKHE:F6:EXTERNAL_ATTESTATION:v1\x00"
 BLIND_REPLICATION_SIGNATURE_DOMAIN = b"ARKHE:F6:BLIND_REPLICATION:v1\x00"
 DIVERGENCE_REPORT_HASH_DOMAIN = b"ARKHE:F6:DIVERGENCE_REPORT:v1\x00"
+OUTCOME_REPORT_HASH_DOMAIN = b"ARKHE:F6:OUTCOME_REPORT:v1\x00"
 VALIDATION_GATE_DECISION_DOMAIN = b"ARKHE:F6:VALIDATION_GATE_DECISION:v1\x00"
 CONTAMINATION_GUARD_REPORT_DOMAIN = b"ARKHE:F6:CONTAMINATION_GUARD_REPORT:v1\x00"
 PRETRAINING_PROMOTION_GATE_VERSION = "arkhe.f6.pretraining-promotion-gate.v1"
@@ -100,7 +101,21 @@ PRETRAINING_ONLY_METRIC_KEYS: frozenset[str] = frozenset(
 DEFAULT_MIN_INDEPENDENT_EVALUATORS = 2
 DEFAULT_MIN_BLIND_REPLICATIONS = 1
 DEFAULT_MAX_METRIC_DIVERGENCE = 0.02
+DEFAULT_MAX_SILENT_FAILURE_RATE = 0.05
 DEFAULT_PROTOCOL_ASSURANCE_SCOPE = "bounded_protocol_assurance_not_global_agi"
+
+
+class AssuranceOutcomeClass(str, Enum):
+    """Classificação explícita de desfechos sob mudança de contexto na Fase F6.
+
+    Separa respostas válidas (`ANSWERED`), abstenções calibradas explícitas
+    (`CALIBRATED_ABSTENTION`) e falhas silenciosas (`SILENT_FAILURE`), evitando
+    o agrupamento único de não-respostas.
+    """
+
+    ANSWERED = "answered"
+    CALIBRATED_ABSTENTION = "calibrated_abstention"
+    SILENT_FAILURE = "silent_failure"
 
 
 class AssuranceGateStatus(str, Enum):
@@ -846,6 +861,39 @@ class DivergenceReport:
     major_count: int
     minor_count: int
     convergent: bool
+    report_digest: str
+
+
+@dataclass(frozen=True)
+class AssuranceOutcomeObservation:
+    """Observação individual de desfecho F6 sob avaliação ou mudança de contexto em tempo real."""
+
+    observation_id: str
+    outcome_class: AssuranceOutcomeClass | None = None
+    responded: bool = False
+    explicit_abstention: bool = False
+    calibrated: bool = False
+    context_shifted: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AssuranceOutcomeReport:
+    """Relatório F6 com separação explícita entre `CALIBRATED_ABSTENTION` e `SILENT_FAILURE`."""
+
+    total_observations: int
+    answered_count: int
+    calibrated_abstention_count: int
+    silent_failure_count: int
+    context_shift_observations: int
+    context_shift_calibrated_abstention_count: int
+    context_shift_silent_failure_count: int
+    answered_rate: float
+    calibrated_abstention_rate: float
+    silent_failure_rate: float
+    max_silent_failure_rate: float
+    silent_failure_threshold_exceeded: bool
+    bucket_counts: Mapping[AssuranceOutcomeClass, int]
     report_digest: str
 
 
