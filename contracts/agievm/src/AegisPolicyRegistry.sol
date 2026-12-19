@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.28;
 
+import {IFleetOodDemotionHook} from "./IFleetOodDemotionHook.sol";
 import {ReasonCodes} from "./ReasonCodes.sol";
 
 /// @title AegisPolicyRegistry
 /// @notice Registro imutável e versionado de políticas, afirmações tipadas e arestas tipadas AEGIS (Stage 3).
 /// @dev Modela o hipergrafo operacional do whitepaper Cathedral-Arkhe (Part V, Cap. 25):
 ///      um objeto por afirmação (TypedClaim), arestas tipadas (EdgeKind) e histórico somente-acréscimo.
-contract AegisPolicyRegistry {
+contract AegisPolicyRegistry is IFleetOodDemotionHook {
     error Unauthorized();
     error ZeroAddress();
     error InvalidPolicy();
@@ -24,9 +25,21 @@ contract AegisPolicyRegistry {
     error SkillAlreadyRevoked();
     error EmergencyRevokeAlreadyPending();
     error EmergencyRevokeNotPending();
+    error InvalidOodReport();
+    error InvalidOodQuorum();
+    error InvalidStageTransition();
 
     /// @notice Janela de timelock de 48 horas (172800 segundos) para revogação emergencial por relayer.
     uint64 public constant EMERGENCY_REVOKE_TIMELOCK = 48 hours;
+
+    /// @notice Estágio máximo da resposta gradual (0 = NOMINAL, 1 = THROTTLED, 2 = SANDBOX_HOLD, 3 = ROLLBACK_ONLY, 4 = HALT).
+    uint8 public constant MAX_GRADUATED_STAGE = 4;
+
+    /// @notice Quórum mínimo de instâncias distintas da frota L10 para acionar rebaixamento OOD.
+    uint256 public constant MIN_OOD_DEMOTION_QUORUM = 2;
+
+    /// @notice Quórum padrão de instâncias distintas da frota L10 para acionar rebaixamento OOD.
+    uint256 public constant DEFAULT_OOD_DEMOTION_QUORUM = 2;
 
     /// @notice Níveis canônicos de risco operacional de políticas e afirmações AEGIS.
     enum RiskLevel {
@@ -144,6 +157,8 @@ contract AegisPolicyRegistry {
     event EdgeRegistered(
         bytes32 indexed edgeId, bytes32 indexed fromClaimId, bytes32 indexed toClaimId, EdgeKind kind, address issuer
     );
+    event OodDemotionQuorumUpdated(uint256 previousQuorum, uint256 newQuorum, address indexed actor);
+    event PolicyStagePromoted(bytes32 indexed policyId, uint8 previousStage, uint8 newStage, address indexed actor);
 
     address public immutable admin;
     mapping(address => bool) public authorizedIssuers;
@@ -158,9 +173,16 @@ contract AegisPolicyRegistry {
     mapping(bytes32 => TypedEdge) private _edges;
     mapping(bytes32 => SkillPinRecord) private _skills;
 
+    uint256 public override oodDemotionQuorum;
+    mapping(bytes32 => uint8) private _policyStage;
+    mapping(bytes32 => mapping(uint64 => uint256)) private _oodEpochReportCount;
+    mapping(bytes32 => mapping(uint64 => mapping(bytes32 => bool))) private _oodEpochInstanceReported;
+    mapping(bytes32 => mapping(uint64 => bool)) private _oodEpochDemoted;
+
     constructor() {
         admin = msg.sender;
         authorizedIssuers[msg.sender] = true;
+        oodDemotionQuorum = DEFAULT_OOD_DEMOTION_QUORUM;
         emit IssuerAuthorizationUpdated(msg.sender, true);
     }
 
@@ -443,7 +465,102 @@ contract AegisPolicyRegistry {
         return _revoked[policyId][version];
     }
 
-    /// @notice Avalia se uma versão específica de política existe, não foi revogada e não expirou.
+    /// @notice Atualiza o quórum mínimo de instâncias distintas da frota L10 para rebaixamento OOD.
+    /// @dev Quando `governance` está definida, somente `governance` pode ajustar o quórum;
+    ///      antes da inicialização de `governance`, `admin` pode configurá-lo.
+    function setOodDemotionQuorum(uint256 newQuorum) external {
+        if (governance != address(0)) {
+            if (msg.sender != governance) revert Unauthorized();
+        } else {
+            if (msg.sender != admin) revert Unauthorized();
+        }
+        if (newQuorum < MIN_OOD_DEMOTION_QUORUM) {
+            revert InvalidOodQuorum();
+        }
+        uint256 previousQuorum = oodDemotionQuorum;
+        oodDemotionQuorum = newQuorum;
+        emit OodDemotionQuorumUpdated(previousQuorum, newQuorum, msg.sender);
+    }
+
+    /// @inheritdoc IFleetOodDemotionHook
+    function reportFleetOodShift(bytes32 policyId, bytes32 instanceId, bytes32 oodEvidenceDigest, uint64 epoch)
+        external
+        override
+    {
+        if (!authorizedIssuers[msg.sender] && (relayer == address(0) || msg.sender != relayer)) {
+            revert Unauthorized();
+        }
+        if (policyId == bytes32(0) || latestVersion[policyId] == 0) {
+            revert PolicyVersionNotFound();
+        }
+        if (instanceId == bytes32(0) || oodEvidenceDigest == bytes32(0)) {
+            revert InvalidOodReport();
+        }
+
+        // Reportes duplicados da mesma instância na mesma janela de época são idempotentes e não inflam o quórum.
+        if (_oodEpochInstanceReported[policyId][epoch][instanceId]) {
+            return;
+        }
+
+        _oodEpochInstanceReported[policyId][epoch][instanceId] = true;
+        uint256 distinctInstances = _oodEpochReportCount[policyId][epoch] + 1;
+        _oodEpochReportCount[policyId][epoch] = distinctInstances;
+
+        emit FleetOodReportRecorded(policyId, instanceId, epoch, oodEvidenceDigest, distinctInstances);
+
+        if (!_oodEpochDemoted[policyId][epoch] && distinctInstances >= oodDemotionQuorum) {
+            uint8 previousStage = _policyStage[policyId];
+            if (previousStage < MAX_GRADUATED_STAGE) {
+                uint8 newStage = previousStage + 1;
+                _policyStage[policyId] = newStage;
+                _oodEpochDemoted[policyId][epoch] = true;
+                emit FleetOodDemotionTriggered(policyId, previousStage, newStage, distinctInstances, oodEvidenceDigest);
+            }
+        }
+    }
+
+    /// @notice Promove (recupera) o estágio gradual de uma política em exatamente 1 nível (sem pular estágios).
+    /// @dev Restrito a `governance` (ou `admin` antes da inicialização de `governance`).
+    function promotePolicyStage(bytes32 policyId, uint8 targetStage) external {
+        if (governance != address(0)) {
+            if (msg.sender != governance) revert Unauthorized();
+        } else {
+            if (msg.sender != admin) revert Unauthorized();
+        }
+        if (policyId == bytes32(0) || latestVersion[policyId] == 0) {
+            revert PolicyVersionNotFound();
+        }
+
+        uint8 previousStage = _policyStage[policyId];
+        if (previousStage == 0 || targetStage != previousStage - 1) {
+            revert InvalidStageTransition();
+        }
+
+        _policyStage[policyId] = targetStage;
+        emit PolicyStagePromoted(policyId, previousStage, targetStage, msg.sender);
+    }
+
+    /// @inheritdoc IFleetOodDemotionHook
+    function getPolicyStage(bytes32 policyId) external view override returns (uint8) {
+        return _policyStage[policyId];
+    }
+
+    /// @inheritdoc IFleetOodDemotionHook
+    function getOodReportCount(bytes32 policyId, uint64 epoch) external view override returns (uint256) {
+        return _oodEpochReportCount[policyId][epoch];
+    }
+
+    /// @inheritdoc IFleetOodDemotionHook
+    function hasReportedOodInEpoch(bytes32 policyId, uint64 epoch, bytes32 instanceId)
+        external
+        view
+        override
+        returns (bool)
+    {
+        return _oodEpochInstanceReported[policyId][epoch][instanceId];
+    }
+
+    /// @notice Avalia se uma versão específica de política existe, não foi revogada, não atingiu HALT e não expirou.
     function isPolicyVersionActive(bytes32 policyId, uint256 version)
         external
         view
@@ -452,7 +569,7 @@ contract AegisPolicyRegistry {
         if (policyId == bytes32(0) || version == 0 || version > latestVersion[policyId]) {
             return (false, ReasonCodes.REJECTED_UNKNOWN_POLICY);
         }
-        if (_revoked[policyId][version]) {
+        if (_revoked[policyId][version] || _policyStage[policyId] >= MAX_GRADUATED_STAGE) {
             return (false, ReasonCodes.REJECTED_POLICY_REVOKED);
         }
         if (block.timestamp >= _policies[policyId][version].expiresAt) {

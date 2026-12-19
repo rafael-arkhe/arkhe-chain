@@ -7,12 +7,51 @@
     },
     {
       "inputs": [],
+      "name": "DEFAULT_OOD_DEMOTION_QUORUM",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
       "name": "EMERGENCY_REVOKE_TIMELOCK",
       "outputs": [
         {
           "internalType": "uint64",
           "name": "",
           "type": "uint64"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "MAX_GRADUATED_STAGE",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [],
+      "name": "MIN_OOD_DEMOTION_QUORUM",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
         }
       ],
       "stateMutability": "view",
@@ -267,6 +306,49 @@
           "type": "bytes32"
         },
         {
+          "internalType": "uint64",
+          "name": "epoch",
+          "type": "uint64"
+        }
+      ],
+      "name": "getOodReportCount",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "getPolicyStage",
+      "outputs": [
+        {
+          "internalType": "uint8",
+          "name": "",
+          "type": "uint8"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "uint256",
           "name": "version",
           "type": "uint256"
@@ -417,6 +499,35 @@
           "type": "bytes32"
         },
         {
+          "internalType": "uint64",
+          "name": "epoch",
+          "type": "uint64"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "instanceId",
+          "type": "bytes32"
+        }
+      ],
+      "name": "hasReportedOodInEpoch",
+      "outputs": [
+        {
+          "internalType": "bool",
+          "name": "",
+          "type": "bool"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "uint256",
           "name": "version",
           "type": "uint256"
@@ -482,6 +593,19 @@
       "type": "function"
     },
     {
+      "inputs": [],
+      "name": "oodDemotionQuorum",
+      "outputs": [
+        {
+          "internalType": "uint256",
+          "name": "",
+          "type": "uint256"
+        }
+      ],
+      "stateMutability": "view",
+      "type": "function"
+    },
+    {
       "inputs": [
         {
           "internalType": "bytes32",
@@ -495,6 +619,24 @@
         }
       ],
       "name": "pinSkill",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint8",
+          "name": "targetStage",
+          "type": "uint8"
+        }
+      ],
+      "name": "promotePolicyStage",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -631,6 +773,34 @@
           "type": "bytes32"
         },
         {
+          "internalType": "bytes32",
+          "name": "instanceId",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "bytes32",
+          "name": "oodEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "internalType": "uint64",
+          "name": "epoch",
+          "type": "uint64"
+        }
+      ],
+      "name": "reportFleetOodShift",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
           "internalType": "uint256",
           "name": "version",
           "type": "uint256"
@@ -686,6 +856,19 @@
         }
       ],
       "name": "setGovernance",
+      "outputs": [],
+      "stateMutability": "nonpayable",
+      "type": "function"
+    },
+    {
+      "inputs": [
+        {
+          "internalType": "uint256",
+          "name": "newQuorum",
+          "type": "uint256"
+        }
+      ],
+      "name": "setOodDemotionQuorum",
       "outputs": [],
       "stateMutability": "nonpayable",
       "type": "function"
@@ -873,6 +1056,80 @@
       "inputs": [
         {
           "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "previousStage",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "newStage",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "distinctInstances",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "evidenceDigest",
+          "type": "bytes32"
+        }
+      ],
+      "name": "FleetOodDemotionTriggered",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "instanceId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": true,
+          "internalType": "uint64",
+          "name": "epoch",
+          "type": "uint64"
+        },
+        {
+          "indexed": false,
+          "internalType": "bytes32",
+          "name": "oodEvidenceDigest",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "distinctInstances",
+          "type": "uint256"
+        }
+      ],
+      "name": "FleetOodReportRecorded",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
           "internalType": "address",
           "name": "previousGovernance",
           "type": "address"
@@ -904,6 +1161,31 @@
         }
       ],
       "name": "IssuerAuthorizationUpdated",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "previousQuorum",
+          "type": "uint256"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint256",
+          "name": "newQuorum",
+          "type": "uint256"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "actor",
+          "type": "address"
+        }
+      ],
+      "name": "OodDemotionQuorumUpdated",
       "type": "event"
     },
     {
@@ -990,6 +1272,37 @@
         }
       ],
       "name": "PolicyRevoked",
+      "type": "event"
+    },
+    {
+      "anonymous": false,
+      "inputs": [
+        {
+          "indexed": true,
+          "internalType": "bytes32",
+          "name": "policyId",
+          "type": "bytes32"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "previousStage",
+          "type": "uint8"
+        },
+        {
+          "indexed": false,
+          "internalType": "uint8",
+          "name": "newStage",
+          "type": "uint8"
+        },
+        {
+          "indexed": true,
+          "internalType": "address",
+          "name": "actor",
+          "type": "address"
+        }
+      ],
+      "name": "PolicyStagePromoted",
       "type": "event"
     },
     {
@@ -1093,12 +1406,27 @@
     },
     {
       "inputs": [],
+      "name": "InvalidOodQuorum",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidOodReport",
+      "type": "error"
+    },
+    {
+      "inputs": [],
       "name": "InvalidPolicy",
       "type": "error"
     },
     {
       "inputs": [],
       "name": "InvalidSkill",
+      "type": "error"
+    },
+    {
+      "inputs": [],
+      "name": "InvalidStageTransition",
       "type": "error"
     },
     {
@@ -1142,7 +1470,7 @@
       "type": "error"
     }
   ],
-  "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
+  "abi_sha256": "7bab9aaf867f182beac35fab2bdf5641dcd997abf2ad5e58290a889214d50d98",
   "contract": "AegisPolicyRegistry",
   "evm_version": "cancun",
   "schema_version": "agievm-abi-v1",
