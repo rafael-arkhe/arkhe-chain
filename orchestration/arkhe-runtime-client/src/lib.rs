@@ -763,83 +763,6 @@ impl AcalSummary {
     }
 }
 
-/// Snapshot observacional do monitor ACAL retornado por `GET /v1/acal/snapshot` e em `acal_snapshot`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AcalSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_index: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_focus: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monitored_evaluations: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_report: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_derived_noise_level: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_tau_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tau_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schema_active: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_model_active: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broadcast_active: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metacognition_active: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monitoring_authority: Option<String>,
-}
-
-/// Alias de compatibilidade para o snapshot observacional do monitor ACAL.
-pub type AcalMonitorSnapshot = AcalSnapshot;
-
-impl AcalSnapshot {
-    /// Resolve o rótulo epistêmico `τ` a partir de `tau_label` ou `last_tau_label`.
-    #[must_use]
-    pub fn resolved_tau_label(&self) -> Option<&str> {
-        self.tau_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.last_tau_label
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-    }
-
-    /// Retorna `true` quando qualquer módulo ACAL monitorado (AST, self-model, GWT ou HOT) está ablatado.
-    #[must_use]
-    pub fn is_degraded(&self) -> bool {
-        !(self.schema_active.unwrap_or(false)
-            && self.process_model_active.unwrap_or(false)
-            && self.broadcast_active.unwrap_or(false)
-            && self.metacognition_active.unwrap_or(false))
-    }
-
-    /// Lista os nomes dos módulos ACAL atualmente inativos/ablatados.
-    #[must_use]
-    pub fn degraded_modules(&self) -> Vec<&'static str> {
-        let mut degraded = Vec::new();
-        if !self.schema_active.unwrap_or(false) {
-            degraded.push("schema");
-        }
-        if !self.process_model_active.unwrap_or(false) {
-            degraded.push("process_model");
-        }
-        if !self.broadcast_active.unwrap_or(false) {
-            degraded.push("broadcast");
-        }
-        if !self.metacognition_active.unwrap_or(false) {
-            degraded.push("metacognition");
-        }
-        degraded
-    }
-}
-
 /// Resposta tipada retornada por `POST /v1/work/simple`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimpleWorkResponse {
@@ -1065,23 +988,76 @@ pub struct AcalBridgeIngestReport {
     pub focus_transitions_tracked: u64,
 }
 
-/// Snapshot observacional retornado por `GET /v1/acal/snapshot` no `arkhe-runtime`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Snapshot observacional canônico do monitor ACAL retornado por `GET /v1/acal/snapshot` e em `acal_snapshot`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AcalMonitorSnapshot {
+    #[serde(default)]
     pub step_index: u64,
+    #[serde(default)]
     pub previous_focus: Option<String>,
+    #[serde(default)]
     pub monitored_evaluations: u64,
+    #[serde(default)]
     pub last_report: Option<AcalBridgeIngestReport>,
+    #[serde(default)]
     pub last_derived_noise_level: Option<f64>,
+    #[serde(default, alias = "tau_label")]
     pub last_tau_label: Option<String>,
+    #[serde(default)]
     pub schema_active: bool,
+    #[serde(default)]
     pub process_model_active: bool,
+    #[serde(default)]
     pub broadcast_active: bool,
+    #[serde(default)]
     pub metacognition_active: bool,
+    #[serde(default)]
     pub monitoring_authority: String,
 }
 
 impl AcalMonitorSnapshot {
+    /// Resolve o rótulo epistêmico `τ` a partir de `last_tau_label` ou de `last_report.tau_status`.
+    #[must_use]
+    pub fn resolved_tau_label(&self) -> Option<&str> {
+        self.last_tau_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.last_report
+                    .as_ref()
+                    .map(|report| report.tau_status.as_str())
+            })
+    }
+
+    /// Retorna `true` quando qualquer módulo ACAL monitorado (AST, self-model, GWT ou HOT) está ablatado.
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        !(self.schema_active
+            && self.process_model_active
+            && self.broadcast_active
+            && self.metacognition_active)
+    }
+
+    /// Lista os nomes dos módulos ACAL atualmente inativos/ablatados.
+    #[must_use]
+    pub fn degraded_modules(&self) -> Vec<&'static str> {
+        let mut degraded = Vec::new();
+        if !self.schema_active {
+            degraded.push("schema");
+        }
+        if !self.process_model_active {
+            degraded.push("process_model");
+        }
+        if !self.broadcast_active {
+            degraded.push("broadcast");
+        }
+        if !self.metacognition_active {
+            degraded.push("metacognition");
+        }
+        degraded
+    }
+
     /// Valida invariantes mínimos de integridade e disciplina `τ` em modo fail-closed.
     pub fn validate(&self) -> Result<(), RuntimeClientError> {
         if self.monitoring_authority.trim().is_empty() {
@@ -1122,6 +1098,9 @@ impl AcalMonitorSnapshot {
         Ok(())
     }
 }
+
+/// Alias de compatibilidade para o snapshot observacional do monitor ACAL.
+pub type AcalSnapshot = AcalMonitorSnapshot;
 
 /// Alias compatível para o snapshot observacional retornado por `GET /v1/acal/snapshot`.
 pub type AcalSnapshotResponse = AcalMonitorSnapshot;
@@ -1379,29 +1358,6 @@ impl ArkheRuntimeClient {
         let url = format!("{}/v1/federated/work", self.base_url);
         let resp = self
             .apply_auth(self.http.post(&url).json(req), &req.requested_by)
-            .await?
-            .send()
-            .await
-            .map_err(|source| RuntimeClientError::Transport {
-                url: url.clone(),
-                source,
-            })?;
-        parse_json_response(resp).await
-    }
-
-    /// Consulta o snapshot observacional ACAL corrente via `GET /v1/acal/snapshot`.
-    pub async fn get_acal_snapshot(&self) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        self.get_acal_snapshot_for_actor(&self.default_actor).await
-    }
-
-    /// Consulta `GET /v1/acal/snapshot` autenticando com credencial delegada para `actor`.
-    pub async fn get_acal_snapshot_for_actor(
-        &self,
-        actor: &str,
-    ) -> Result<AcalMonitorSnapshot, RuntimeClientError> {
-        let url = format!("{}/v1/acal/snapshot", self.base_url);
-        let resp = self
-            .apply_auth(self.http.get(&url), actor)
             .await?
             .send()
             .await
@@ -1959,7 +1915,7 @@ mod tests {
                     "previous_focus": null,
                     "monitored_evaluations": 1,
                     "last_report": {
-                        "provenance": "in_memory_simulation",
+                        "provenance": { "provenance": "in_memory_simulation" },
                         "tau_status": "CONFIRMADO",
                         "modeling_scope": "ProcessDynamics",
                         "broadcast_attended": true,
@@ -1999,8 +1955,8 @@ mod tests {
             .await
             .expect_err("simulação em memória com CONFIRMADO deve falhar fechado");
         assert!(
-            matches!(err, RuntimeClientError::InvalidResponse(_)),
-            "esperado InvalidResponse, obtido {err:?}"
+            matches!(err, RuntimeClientError::InvalidResponse(ref msg) if msg.contains("CONFIRMADO")),
+            "esperado InvalidResponse rejeitando CONFIRMADO, obtido {err:?}"
         );
 
         server.abort();
@@ -2183,7 +2139,24 @@ mod tests {
             "step_index": 7,
             "previous_focus": "aa".repeat(32),
             "monitored_evaluations": 7,
-            "last_report": { "verdict": "degraded" },
+            "last_report": {
+                "provenance": { "provenance": "in_memory_simulation" },
+                "tau_status": "DERIVADO",
+                "modeling_scope": "ProcessDynamics",
+                "broadcast_attended": true,
+                "effective_noise": 0.125,
+                "calibrated_confidence_bps": 7200,
+                "exceeds_noise_threshold": false,
+                "actual_focus_share_bps": 7500,
+                "reported_focus_share_bps": 7500,
+                "reported_competition_bps": 2500,
+                "reported_transition": "Maintain",
+                "process_confidence_bps": 7200,
+                "schema_active": true,
+                "process_model_active": true,
+                "focus_dwell_steps": 3,
+                "focus_transitions_tracked": 2
+            },
             "last_derived_noise_level": 0.125,
             "last_tau_label": "DERIVADO",
             "schema_active": true,
@@ -2262,6 +2235,9 @@ mod tests {
         assert_eq!(simple_snap.degraded_modules(), vec!["metacognition"]);
 
         let fetched = client.get_acal_snapshot().await.unwrap();
+        assert_eq!(fetched.resolved_tau_label(), Some("DERIVADO"));
+        assert!(fetched.is_degraded());
+        assert_eq!(fetched.degraded_modules(), vec!["metacognition"]);
         assert_eq!(fetched, simple_snap);
 
         server.abort();
@@ -2307,7 +2283,7 @@ mod tests {
             simple
                 .acal_snapshot
                 .as_ref()
-                .and_then(|s| s.metacognition_active),
+                .map(|s| s.metacognition_active),
             Some(false)
         );
 
@@ -2319,9 +2295,7 @@ mod tests {
             Some("HIPÓTESE")
         );
         assert_eq!(
-            work.acal_snapshot
-                .as_ref()
-                .and_then(|s| s.metacognition_active),
+            work.acal_snapshot.as_ref().map(|s| s.metacognition_active),
             Some(false)
         );
 

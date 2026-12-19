@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 
 REQUIRED_MESSAGES = [
+    "message AcalEpistemicAttestation",
+    "message AuthorityToken",
     "message WorkIntent",
     "message CognitiveProposal",
     "message FormalVerdict",
@@ -20,6 +22,14 @@ REQUIRED_MESSAGES = [
     "message CorrelatedAuditRecord",
     "message EffectVector",
     "message EmergentInvariantVerdict",
+]
+
+REQUIRED_ACAL_ATTESTATION_FIELDS = [
+    "string tau_label = 1;",
+    "string provenance = 2;",
+    "bool ablation_integrity_ok = 3;",
+    "uint64 calibration_error_e6 = 4;",
+    "bytes attestation_digest = 5;",
 ]
 
 REQUIRED_SERVICES = [
@@ -89,6 +99,15 @@ def main() -> int:
         for msg in REQUIRED_MESSAGES:
             if msg not in content:
                 errors.append(f"missing required canonical message '{msg}' in federation.proto")
+        for field in REQUIRED_ACAL_ATTESTATION_FIELDS:
+            if field not in content:
+                errors.append(
+                    f"missing required AcalEpistemicAttestation field '{field}' in federation.proto"
+                )
+        if content.count("AcalEpistemicAttestation acal_attestation =") < 3:
+            errors.append(
+                "AcalEpistemicAttestation acal_attestation must be embedded in AuthorityToken, CoherenceReport, and CorrelatedAuditRecord"
+            )
         for svc in REQUIRED_SERVICES:
             if svc not in content:
                 errors.append(f"missing required canonical service '{svc}' in federation.proto")

@@ -366,7 +366,11 @@ async fn postgres_concurrent_enqueue_and_work_status_e2e() {
         latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
         federation: None,
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        #[cfg(feature = "cognition-full")]
+        cognitive_surface: None,
+        #[cfg(feature = "cognition-full")]
         calibration: None,
+        #[cfg(feature = "cognition-full")]
         cognition_orchestrator: None,
         trusted_evaluator_keys: std::collections::HashMap::new(),
         acal_monitor: Arc::new(arkhe_runtime::acal_monitor::AcalMonitorService::new()),

@@ -145,6 +145,16 @@ pub struct CommitCertificateClaim {
     pub canonical_digest: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcalEpistemicAttestationClaim {
+    pub tau_label: String,
+    pub provenance: String,
+    pub ablation_integrity_ok: bool,
+    pub calibration_error_e6: u64,
+    #[serde(default)]
+    pub attestation_digest: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthorityTokenClaim {
     pub protocol_version: String,
@@ -160,6 +170,8 @@ pub struct AuthorityTokenClaim {
     pub canonical_digest: Vec<u8>,
     pub signer_public_key: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default)]
+    pub acal_attestation: Option<AcalEpistemicAttestationClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -647,6 +659,27 @@ pub fn verify_federated_execution_receipt(
     push_len_prefixed(&mut abuf, &bundle.authority_token.policy_digest);
     push_str(&mut abuf, &bundle.authority_token.kernel_mode);
     push_logical_clock(&mut abuf, bundle.authority_token.issued_clock.as_ref());
+    if let Some(att) = bundle.authority_token.acal_attestation.as_ref() {
+        let tau = att.tau_label.trim();
+        let prov = att.provenance.trim();
+        if !att.ablation_integrity_ok {
+            return Err(FederationVerifyError::InvalidAuthorityToken(
+                "AuthorityToken rejected: ACAL ablation_integrity_ok is false",
+            ));
+        }
+        if tau == "CONFIRMADO" && (prov != "hardware_attested" || att.attestation_digest.is_empty())
+        {
+            return Err(FederationVerifyError::InvalidAuthorityToken(
+                "AuthorityToken rejected: tau_label CONFIRMADO requires hardware_attested with digest",
+            ));
+        }
+        abuf.push(1);
+        push_str(&mut abuf, &att.tau_label);
+        push_str(&mut abuf, &att.provenance);
+        push_bool(&mut abuf, att.ablation_integrity_ok);
+        push_u64(&mut abuf, att.calibration_error_e6);
+        push_len_prefixed(&mut abuf, &att.attestation_digest);
+    }
     let authority_token_digest = verify_layer(
         "AuthorityToken",
         DOMAIN_AUTHORITY_TOKEN,
