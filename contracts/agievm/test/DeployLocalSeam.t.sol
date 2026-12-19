@@ -138,14 +138,20 @@ contract DeployLocalSeamTest is Test {
             address(realPlane.policyRegistry()) != address(0),
             "SafetyPlane deve apontar para um AegisPolicyRegistry valido"
         );
-        assertTrue(address(gate.seamS6()) != address(0), "DeployLocal deve conectar SeamS6AxiomaticCore");
-        assertTrue(gate.seamS6Required(), "DeployLocal deve exigir Seam S6 em modo fail-closed");
+        // Confirma fiação ativa de SeamS6AxiomaticCore e SeamS7AuthorityVerifier no ActionGate.
+        assertTrue(address(gate.seamS6()) != address(0), "DeployLocal deve implantar e configurar SeamS6");
+        assertTrue(gate.seamS6Required(), "DeployLocal deve ativar seamS6Required");
+        SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));
         assertEq(
             gate.expectedConstitutionalRoot(),
-            deployLocal.CANONICAL_CONSTITUTIONAL_ROOT(),
+            seamS6.CANONICAL_CONSTITUTIONAL_ROOT(),
             "DeployLocal deve ancorar a raiz constitucional canonica"
         );
-        assertTrue(address(gate.seamS7()) != address(0), "DeployLocal deve conectar SeamS7AuthorityVerifier");
+        assertEq(seamS6.governance(), anvilDeployer, "governanca do SeamS6 deve ser a conta #0 do Anvil");
+
+        assertTrue(address(gate.seamS7()) != address(0), "DeployLocal deve implantar e configurar SeamS7");
+        SeamS7AuthorityVerifier seamS7 = SeamS7AuthorityVerifier(address(gate.seamS7()));
+        assertEq(seamS7.governance(), anvilDeployer, "governanca do SeamS7 deve ser a conta #0 do Anvil");
     }
 
     /// @notice Verifica que o `SafetyPlane` real impõe allowlist fail-closed e controles de guardião.
@@ -238,7 +244,6 @@ contract DeployLocalSeamTest is Test {
         );
 
         bytes memory sig = _signAction(PROPOSAL_OK, modelId, 1);
-
         // Sem registro do AuthorityToken L9, o Seam S7 real falha fechado em G_FAIL (nunca REJECTED_SEAM_S7_MISSING).
         // Ao final do teste (rejeição + aprovação), chat() deve ser invocado exatamente 1 vez.
         vm.expectCall(address(mockModel), abi.encodeWithSelector(IChatModel.chat.selector, PROMPT), 1);
@@ -323,15 +328,15 @@ contract DeployLocalSeamTest is Test {
         vm.expectRevert(abi.encodeWithSelector(SafetyPlane.SignedVetoIrreversible.selector, PROPOSAL_VETOED));
         SafetyPlane(address(safetyPlane)).releaseProposalHold(PROPOSAL_VETOED);
 
-        // Aprova Seam S6 para PROPOSAL_VETOED para validar que o veto assinado no SafetyPlane bloqueia antes de chat().
+        // Aprova o Seam S6 para a proposta vetada a fim de exercitar o bloqueio pelo SAFETY_VETO no SafetyPlane.
         SeamS6AxiomaticCore seamS6 = SeamS6AxiomaticCore(address(gate.seamS6()));
-        bytes32 constitutionalRoot = seamS6.constitutionalRoot();
+        bytes32 canonicalRoot = seamS6.CANONICAL_CONSTITUTIONAL_ROOT();
         vm.prank(anvilDeployer);
         seamS6.recordQuorumDecision(
             PROPOSAL_VETOED,
             ISeamS6.Verdict.APPROVED,
-            constitutionalRoot,
-            keccak256("quorum-deploy-local-veto-check"),
+            canonicalRoot,
+            keccak256("deploy-local-quorum-vetoed"),
             ReasonCodes.APPROVED
         );
 

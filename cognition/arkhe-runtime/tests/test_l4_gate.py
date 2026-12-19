@@ -1196,7 +1196,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert hold_decision.provisional_token is not None
     pending_token = hold_decision.provisional_token
     assert pending_token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
-    assert pending_token.is_actuation_allowed(now_unix_secs=now) is False
+    assert pending_token.is_actuation_allowed(registry, now_unix_secs=now) is False
 
     # Arbitrary non-empty ditl_approval_hash is rejected fail-closed
     arb_ditl_decision = gate.enforce(
@@ -1250,12 +1250,14 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert gate.graduated_response.current_stage is GraduatedStage.THROTTLED
     assert ditl_decision.provisional_token is not None
     assert ditl_decision.provisional_token.state is ProvisionalPermissionState.APPROVED
-    assert ditl_decision.provisional_token.is_actuation_allowed() is True
+    assert ditl_decision.provisional_token.is_actuation_allowed() is False
+    assert ditl_decision.provisional_token.is_actuation_allowed(registry) is True
     assert (
         ditl_decision.provisional_token.is_actuation_allowed(
+            registry,
             now_unix_secs=ditl_decision.provisional_token.issued_at_unix_secs
             + ditl_decision.provisional_token.ttl_secs
-            + 1.0
+            + 1.0,
         )
         is False
     )

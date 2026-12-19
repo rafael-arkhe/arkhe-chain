@@ -6,6 +6,24 @@ pragma solidity 0.8.28;
 /// @dev Qualquer ausência de verificador, falha de verificação ou reversão deve fazer
 ///      curto-circuito fail-closed para o estado terminal `ReasonCodes.G_FAIL`.
 interface ISeamS7 {
+    error ZeroAddress();
+    error Unauthorized();
+    error InvalidAuthorityBinding();
+    error AuthorityAlreadyRevoked(bytes32 bindingKey);
+
+    event GovernanceUpdated(address indexed previousGovernance, address indexed newGovernance);
+    event GlobalPauseUpdated(bool paused);
+    event AuthorityRegistered(
+        bytes32 indexed bindingKey,
+        bytes32 indexed proposalHash,
+        bytes32 indexed modelId,
+        bytes32 messageHash,
+        bytes32 signerKey,
+        bytes32 tokenDigest,
+        uint64 expiresAt
+    );
+    event AuthorityRevoked(bytes32 indexed bindingKey, bytes32 indexed proposalHash, bytes32 reasonCode);
+
     /// @notice Emitido quando um atestado de `AuthorityToken` L9 é ancorado para o contexto S7.
     event AuthorityTokenRegistered(
         bytes32 indexed authorityDigest,
