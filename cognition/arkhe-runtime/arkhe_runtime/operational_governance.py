@@ -32,6 +32,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
@@ -107,6 +108,14 @@ TARGET_TRAINING_LAUNCH_ACTIONS: frozenset[str] = frozenset(
         "launch_target_training",
         "start_pretraining_run",
         "launch_pretraining_target",
+    }
+)
+
+PROMOTION_AUTHORITY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "promote_candidate",
+        "grant_authority_token",
+        "authorize_promotion",
     }
 )
 
@@ -288,6 +297,19 @@ class RecoveryVerificationError(OperationalGovernanceError):
         super().__init__(message, reason=reason, invariant=invariant)
 
 
+class FrontierStabilityViolationError(OperationalGovernanceError):
+    """Recusa fail-closed por colapso de domínio ou queda sob mudança de contexto (*jagged frontier*)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "frontier_stability_violation",
+        invariant: str = "F0-I05",
+    ) -> None:
+        super().__init__(message, reason=reason, invariant=invariant)
+
+
 def _require_non_empty_str(
     value: Any,
     field_name: str,
@@ -367,6 +389,103 @@ def _require_non_negative_finite(
             invariant=invariant,
         )
     return fval
+
+
+def _require_unit_interval_finite(
+    value: Any,
+    field_name: str,
+    *,
+    error_cls: type[ExperimentContractError] = FrontierStabilityViolationError,
+    invariant: str = "F0-I05",
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise error_cls(
+            f"Campo numérico '{field_name}' inválido: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise error_cls(
+            f"Campo numérico '{field_name}' deve ser finito em [0.0, 1.0]: {value!r}",
+            reason=f"invalid_{field_name}",
+            invariant=invariant,
+        )
+    return fval
+
+
+@dataclass(frozen=True)
+class FrontierStabilityRequirement:
+    """Contrato imutável exigindo piso mínimo por domínio e estabilidade sob mudança de contexto."""
+
+    domain_floors: Mapping[str, float]
+    max_context_shift_drop: float
+    human_parity_floor: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.domain_floors, Mapping) or not self.domain_floors:
+            raise FrontierStabilityViolationError(
+                "FrontierStabilityRequirement exige ao menos um domínio crítico em domain_floors.",
+                reason="empty_domain_floors",
+            )
+        frozen_floors: dict[str, float] = {}
+        for raw_domain, raw_floor in self.domain_floors.items():
+            domain = _require_non_empty_str(
+                raw_domain,
+                "domain_floors_key",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+            frozen_floors[domain] = _require_unit_interval_finite(
+                raw_floor,
+                f"domain_floors[{domain}]",
+                error_cls=FrontierStabilityViolationError,
+                invariant="F0-I05",
+            )
+        max_drop = _require_unit_interval_finite(
+            self.max_context_shift_drop,
+            "max_context_shift_drop",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        parity_floor = _require_unit_interval_finite(
+            self.human_parity_floor,
+            "human_parity_floor",
+            error_cls=FrontierStabilityViolationError,
+            invariant="F0-I05",
+        )
+        object.__setattr__(self, "domain_floors", MappingProxyType(frozen_floors))
+        object.__setattr__(self, "max_context_shift_drop", max_drop)
+        object.__setattr__(self, "human_parity_floor", parity_floor)
+
+
+@dataclass(frozen=True)
+class FrontierStabilityReport:
+    """Relatório imutável da verificação fail-closed de estabilidade de fronteira."""
+
+    stable: bool
+    evaluated_domains: tuple[str, ...]
+    min_domain_score: float
+    min_shifted_score: float
+    max_observed_drop: float
+    human_parity_floor: float
+    max_context_shift_drop: float
+    global_agi_status: ProtocolVerdictStatus = ProtocolVerdictStatus.NOT_DEMONSTRATED
+    global_agi_validated: Literal[False] = False
+
+    def __post_init__(self) -> None:
+        if self.global_agi_validated is not False:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: FrontierStabilityReport nunca pode emitir global_agi_validated=True.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
+        if self.global_agi_status != ProtocolVerdictStatus.NOT_DEMONSTRATED:
+            raise ScopeAuthorityViolationError(
+                "F0-I02: global_agi_status deve permanecer NOT_DEMONSTRATED.",
+                reason="global_agi_declaration_blocked",
+                invariant="F0-I02",
+            )
 
 
 def _sign_payload_ed25519(
@@ -675,6 +794,9 @@ class OperationalActionRequest:
     claims_global_agi: bool = False
     isoflop_ladder_spec: IsoFlopLadderSpec | None = None
     isoflop_forecast: ForecastRecord | None = None
+    frontier_stability_requirement: FrontierStabilityRequirement | None = None
+    domain_scores: Mapping[str, float] | None = None
+    shifted_domain_scores: Mapping[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -1533,6 +1655,15 @@ def sign_reauthorization_attestation(
         reason=reason_clean,
         signature_hex=sig_hex,
     )
+
+
+def verify_frontier_stability(
+    domain_scores: Mapping[str, float],
+    shifted_domain_scores: Mapping[str, float],
+    requirement: FrontierStabilityRequirement,
+) -> FrontierStabilityReport:
+    """Valida estabilidade de fronteira por domínio sob mudança de contexto (fail-closed)."""
+    raise NotImplementedError("verify_frontier_stability será implementado no commit de validação.")
 
 
 @dataclass(frozen=True)
