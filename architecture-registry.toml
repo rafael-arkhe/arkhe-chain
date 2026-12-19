@@ -442,6 +442,23 @@ kind = "python"
 directory_names = ["causal-topological-blockchain"]
 description = "Protótipo de pesquisa de camada física quântica (ICO-QKD, Wegman-Carter MACs e consenso DAG Mysticeti) consolidado no workspace uv de rafael-arkhe/arkhe-chain"
 
+# --- Módulos Python canônicos de avaliação empírica F1–F6 (rafael-arkhe/arkhe-chain) ---
+
+[reserved_python_modules.empirical_eval_f1_f6]
+owner_repo = "rafael-arkhe/arkhe-chain"
+canonical_path = "cognition/arkhe-runtime/arkhe_runtime"
+kind = "python"
+layer = "empirical_eval"
+modules = [
+    "experiment_contract.py",
+    "agi_eval_protocol.py",
+    "cognitive_candidate_pipeline.py",
+    "isoflop_scaling_fitter.py",
+    "independent_assurance.py",
+    "pretraining_arch_contract.py",
+]
+description = "Camada canônica de avaliação empírica F1–F6 em cognition/arkhe-runtime/arkhe_runtime/ (experiment_contract, agi_eval_protocol, cognitive_candidate_pipeline, isoflop_scaling_fitter, independent_assurance e pretraining_arch_contract)"
+
 # --- Subárvores Foundry e contratos Solidity canônicos (rafael-arkhe/arkhe-chain) ---
 
 [reserved_solidity_subtrees.agievm]
