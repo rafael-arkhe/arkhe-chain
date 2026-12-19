@@ -98,6 +98,154 @@ impl AnchoredReceiptRecord {
     }
 }
 
+/// Tipo canônico de envelope que registra uma anomalia OOD admitida no `WormGraph`.
+pub const OOD_FAULT_ENVELOPE_KIND: &str = "OodFault";
+
+/// Tipo canônico de envelope que registra uma decisão de recuperação autônoma após anomalia OOD.
+pub const OOD_RECOVERY_DECISION_ENVELOPE_KIND: &str = "OodRecoveryDecision";
+
+/// Tipo canônico de envelope que registra o estado pós-recuperação verificado no `WormGraph`.
+pub const OOD_VERIFIED_STATE_ENVELOPE_KIND: &str = "OodVerifiedState";
+
+const OOD_RECOVERY_EDGE_DOMAIN: &[u8] = b"AKG:WORMGRAPH:OOD_RECOVERY_EDGE:v1\0";
+
+/// Aresta causal tipada que encadeia uma anomalia OOD, a decisão de recuperação
+/// e o estado pós-recuperação verificado no `WormGraph`.
+///
+/// Substitui registros soltos de evento de erro em metadados episódicos por uma
+/// cadeia causal explícita e verificável:
+/// `ood_fault_hash -> recovery_decision_hash -> verified_state_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OodRecoveryEdge {
+    /// `record_hash` do envelope de anomalia OOD (`OodFault`) já admitido no `WormGraph`.
+    pub ood_fault_hash: Digest32,
+    /// `record_hash` do envelope de decisão de recuperação cujo pai causal inclui `ood_fault_hash`.
+    pub recovery_decision_hash: Digest32,
+    /// `record_hash` do envelope de estado verificado cujo pai causal inclui `recovery_decision_hash`.
+    pub verified_state_hash: Digest32,
+}
+
+impl OodRecoveryEdge {
+    /// Constrói e valida estruturalmente uma aresta causal de recuperação OOD em modo fail-closed.
+    pub fn new(
+        ood_fault_hash: Digest32,
+        recovery_decision_hash: Digest32,
+        verified_state_hash: Digest32,
+    ) -> Result<Self, String> {
+        let edge = Self {
+            ood_fault_hash,
+            recovery_decision_hash,
+            verified_state_hash,
+        };
+        edge.validate()?;
+        Ok(edge)
+    }
+
+    /// Valida invariantes estruturais da aresta causal; rejeita hashes zerados ou nós repetidos.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ood_fault_hash == Digest32::ZERO {
+            return Err("OodRecoveryEdge::ood_fault_hash não pode ser zero".into());
+        }
+        if self.recovery_decision_hash == Digest32::ZERO {
+            return Err("OodRecoveryEdge::recovery_decision_hash não pode ser zero".into());
+        }
+        if self.verified_state_hash == Digest32::ZERO {
+            return Err("OodRecoveryEdge::verified_state_hash não pode ser zero".into());
+        }
+        if self.ood_fault_hash == self.recovery_decision_hash
+            || self.recovery_decision_hash == self.verified_state_hash
+            || self.ood_fault_hash == self.verified_state_hash
+        {
+            return Err(
+                "OodRecoveryEdge exige três nós distintos na cadeia causal (ood_fault -> recovery_decision -> verified_state)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Computa o resumo canônico BLAKE3 da aresta causal `OodRecoveryEdge`.
+    pub fn edge_digest(&self) -> Digest32 {
+        let mut buf = [0u8; 96];
+        buf[..32].copy_from_slice(&self.ood_fault_hash.0);
+        buf[32..64].copy_from_slice(&self.recovery_decision_hash.0);
+        buf[64..96].copy_from_slice(&self.verified_state_hash.0);
+        Digest32::blake3(OOD_RECOVERY_EDGE_DOMAIN, &buf)
+    }
+}
+
+/// Critérios de filtro para consulta verificável de cadeias de recuperação OOD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OodRecoveryQuery {
+    pub ood_fault_hash: Option<Digest32>,
+    pub recovery_decision_hash: Option<Digest32>,
+    pub verified_state_hash: Option<Digest32>,
+    /// Modo fail-closed por padrão: exige finalização on-chain do estado verificado.
+    #[serde(default = "default_require_onchain_finality")]
+    pub require_onchain_finality: bool,
+    #[serde(default = "default_query_limit")]
+    pub limit: usize,
+}
+
+impl Default for OodRecoveryQuery {
+    fn default() -> Self {
+        Self {
+            ood_fault_hash: None,
+            recovery_decision_hash: None,
+            verified_state_hash: None,
+            require_onchain_finality: true,
+            limit: default_query_limit(),
+        }
+    }
+}
+
+/// Registro verificável de uma cadeia de recuperação OOD persistida na `BoundedEpisodeWindow`
+/// e validada contra os envelopes imutáveis do `WormGraph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedOodRecoveryRecord {
+    pub edge: OodRecoveryEdge,
+    pub edge_digest: Digest32,
+    pub ood_fault_kind: String,
+    pub recovery_decision_kind: String,
+    pub verified_state_kind: String,
+    pub mmr_leaf_count: Option<u64>,
+    pub mmr_root: Option<String>,
+    pub action_gate_receipt_hash: Option<String>,
+    pub evm_tx_hash: Option<String>,
+    pub evm_block_number: Option<u64>,
+    pub finalized_onchain: bool,
+}
+
+impl VerifiedOodRecoveryRecord {
+    /// Verifica em modo fail-closed se o estado pós-recuperação possui finalização on-chain.
+    pub fn is_onchain_finalized(&self) -> bool {
+        self.finalized_onchain
+            && self.evm_tx_hash.as_deref().is_some_and(|tx| !tx.is_empty())
+            && self
+                .mmr_root
+                .as_deref()
+                .is_some_and(|root| !root.is_empty())
+    }
+}
+
+/// Contrato assíncrono de consulta e verificação de proveniência de recuperações OOD.
+#[async_trait]
+pub trait OodRecoveryProvenanceReader: Send + Sync {
+    /// Consulta cadeias de recuperação OOD indexadas na janela, revalidando os elos causais
+    /// contra o `WormGraph`.
+    async fn query_ood_recoveries(
+        &self,
+        query: &OodRecoveryQuery,
+    ) -> Result<Vec<VerifiedOodRecoveryRecord>, String>;
+
+    /// Verifica a cadeia causal completa `ood_fault -> recovery_decision -> verified_state`
+    /// associada a um `verified_state_hash` presente na janela episódica.
+    async fn verify_ood_recovery_chain(
+        &self,
+        verified_state_hash: Digest32,
+    ) -> Result<Option<VerifiedOodRecoveryRecord>, String>;
+}
+
 /// Teto padrão de episódios mantidos simultaneamente na janela em memória.
 pub const DEFAULT_EPISODE_WINDOW_MAX_ENTRIES: usize = 1024;
 
@@ -847,5 +995,26 @@ mod tests {
         };
         let (old_candidates, _, _) = window.select_candidates(&old_query, None, 4);
         assert!(old_candidates.is_empty());
+    }
+
+    #[test]
+    fn ood_recovery_edge_rejects_zero_and_duplicate_hashes_fail_closed() {
+        let fault = Digest32([0x11; 32]);
+        let decision = Digest32([0x22; 32]);
+        let verified = Digest32([0x33; 32]);
+
+        assert!(OodRecoveryEdge::new(Digest32::ZERO, decision, verified).is_err());
+        assert!(OodRecoveryEdge::new(fault, Digest32::ZERO, verified).is_err());
+        assert!(OodRecoveryEdge::new(fault, decision, Digest32::ZERO).is_err());
+        assert!(OodRecoveryEdge::new(fault, fault, verified).is_err());
+        assert!(OodRecoveryEdge::new(fault, decision, decision).is_err());
+        assert!(OodRecoveryEdge::new(fault, decision, fault).is_err());
+
+        let edge = OodRecoveryEdge::new(fault, decision, verified)
+            .expect("três hashes distintos e não nulos devem ser aceitos");
+        let swapped = OodRecoveryEdge::new(decision, fault, verified)
+            .expect("ordem diferente produz digest diferente");
+        assert_ne!(edge.edge_digest(), Digest32::ZERO);
+        assert_ne!(edge.edge_digest(), swapped.edge_digest());
     }
 }
