@@ -66,8 +66,14 @@ pub struct Config {
     pub max_bn254_gas_budget: u64,
 }
 
+#[cw_serde]
+pub struct VerifiedDigestRecord {
+    pub scheme_id: String,
+    pub workload_id: String,
+}
+
 pub const CONFIG: Item<Config> = Item::new("config");
 pub const VERIFYING_KEY: Item<VerifyingKeyHex> = Item::new("verifying_key");
 pub const TEE_POLICY: Item<TeePolicy> = Item::new("tee_policy");
 pub const PROOF_SCHEMES: Map<&str, ProofSchemeRecord> = Map::new("proof_schemes");
-pub const VERIFIED_DIGESTS: Map<&str, String> = Map::new("verified_digests");
+pub const VERIFIED_DIGESTS: Map<&str, VerifiedDigestRecord> = Map::new("verified_digests");

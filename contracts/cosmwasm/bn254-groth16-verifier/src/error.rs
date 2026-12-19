@@ -7,6 +7,10 @@ pub const CODE_REJECTED_HIGH_S_SIGNATURE: &str = "REJECTED_HIGH_S_SIGNATURE";
 pub const CODE_REJECTED_DEPRECATED_PROOF_SCHEME: &str = "REJECTED_DEPRECATED_PROOF_SCHEME";
 /// Código canônico de rejeição para esquema de prova não suportado pelo verificador BN254.
 pub const CODE_REJECTED_UNSUPPORTED_PROOF_SCHEME: &str = "REJECTED_UNSUPPORTED_PROOF_SCHEME";
+/// Código canônico de rejeição quando o `workload_id` está ausente, vazio, zerado ou malformado.
+pub const CODE_REJECTED_MISSING_WORKLOAD_ID: &str = "REJECTED_MISSING_WORKLOAD_ID";
+/// Código canônico de rejeição quando o `workload_id` diverge entre a prova BN254 e a atestação TEE.
+pub const CODE_REJECTED_WORKLOAD_ID_MISMATCH: &str = "REJECTED_WORKLOAD_ID_MISMATCH";
 
 /// Códigos de erro fail-closed do verificador CosmWasm BN254 + TEE.
 #[derive(Error, Debug, PartialEq)]
@@ -28,6 +32,14 @@ pub enum ContractError {
 
     #[error("REJECTED_MISSING_TEE_ATTESTATION: atestação TEE WAVS/SGX ausente")]
     MissingTeeAttestation {},
+
+    #[error("REJECTED_MISSING_WORKLOAD_ID: workload_id ausente ou inválido: {reason}")]
+    MissingWorkloadId { reason: String },
+
+    #[error(
+        "REJECTED_WORKLOAD_ID_MISMATCH: divergência de workload_id entre prova BN254 e atestação TEE: {reason}"
+    )]
+    WorkloadIdMismatch { reason: String },
 
     /// Rejeita explicitamente assinaturas secp256k1 com componente `s > SECP256K1_HALF_N`
     /// estritamente antes da chamada `deps.api.secp256k1_verify`.
