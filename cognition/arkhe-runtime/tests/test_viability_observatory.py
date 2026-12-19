@@ -70,16 +70,21 @@ from arkhe_runtime.experiment_contract import (
     DatasetIdentity,
     EnvironmentIdentity,
     EpistemicTypeViolationError,
+    EvaluationOutcome,
     ExperimentManifest,
     ModelIdentity,
     OperationalLimits,
+    PreregMetricBinding,
+    PreregMetricDriftError,
     PromptConfigIdentity,
     TaskRecord,
     TaskState,
     evaluate_task_completion,
+    sign_measurement,
 )
 from arkhe_runtime.viability_observatory import (
     ISOFLOP_SCALING_FITTER_VERSION,
+    PREREG_SCHEMA_DRIFT_EVENT_TYPE,
     REQUIRED_ISOFLOP_LADDER_SCALES_M,
     AllocationRegime,
     IsoFlopGateError,
@@ -87,6 +92,8 @@ from arkhe_runtime.viability_observatory import (
     IsoFlopPoint,
     IsoFlopRungSpec,
     IsoFlopTargetSpec,
+    PreregSchemaBreachEvent,
+    build_default_avc_prereg_metric_bindings,
     validate_isoflop_f4_gate,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1482,3 +1489,154 @@ def test_isoflop_fitter_rejects_non_convex_curve_and_compute_budget_mismatch() -
             valid_until=1_700_050_000,
         )
     assert ratio_err.value.reason == "inference_optimal_ratio_not_overtrained"
+
+
+def test_observatory_emits_breach_on_prereg_schema_drift() -> None:
+    priv_hex, pub_hex = _make_keypair()
+    registry = EvaluatorKeyRegistry(trusted_pubkeys=frozenset({pub_hex}))
+    manifest = _make_manifest(experiment_id="exp-f4-prereg-schema-drift")
+    expected_digest = manifest.artifact_digest()
+
+    bindings = build_default_avc_prereg_metric_bindings(contract_digest=expected_digest)
+    bindings["ece"] = PreregMetricBinding(
+        metric_name="ece",
+        unit="ratio",
+        min_threshold=0.0,
+        max_threshold=0.05,
+        contract_digest=expected_digest,
+    )
+
+    emitted_events: list[PreregSchemaBreachEvent] = []
+    observatory = AvcViabilityObservatory(
+        key_registry=registry,
+        prereg_metric_bindings=bindings,
+        breach_sink=emitted_events.append,
+    )
+
+    # 1. Observação aderente ao contrato pré-registrado -> admitida sem violações.
+    valid_obs, valid_verdict = _make_observation(
+        obs_id="obs-prereg-ok",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_100,
+        expires_at=1_700_050_000,
+        score_level=0.74,
+        ece=0.03,
+    )
+    admitted = observatory.ingest_observation(
+        replace(
+            valid_obs,
+            metric_units={"ece": "ratio", "ood_score": "ratio"},
+            metric_thresholds={"ece": (0.0, 0.05), "ood_score": (0.0, 1.0)},
+        ),
+        now=1_700_000_200,
+    )
+    assert admitted.observation_id == "obs-prereg-ok"
+    assert len(observatory.observations) == 1
+    assert observatory.breach_events == ()
+    assert emitted_events == []
+
+    # 2. Métrica não declarada no mapa PreregMetricBinding -> rejeição fail-closed + breach.
+    undeclared_metrics = dict(valid_verdict.measurement.metrics)
+    undeclared_metrics["rogue_unregistered_kpi"] = 0.91
+    undeclared_measurement = sign_measurement(
+        measurement_id="meas-undeclared-kpi",
+        task_id=valid_verdict.task_id,
+        manifest=manifest,
+        metrics=undeclared_metrics,
+        outcome=EvaluationOutcome.PASS,
+        measured_at=1_700_000_200,
+        expires_at=1_700_050_000,
+        receipt_hash=_hex64("d"),
+        evaluator_private_key_hex=priv_hex,
+    )
+    undeclared_verdict = replace(valid_verdict, measurement=undeclared_measurement)
+    undeclared_obs = AvcObservationInput(
+        observation_id="obs-undeclared-metric",
+        manifest=manifest,
+        battery_verdict=undeclared_verdict,
+        measurement=undeclared_measurement,
+    )
+    with pytest.raises(PreregMetricDriftError) as undeclared_err:
+        observatory.ingest_observation(undeclared_obs, now=1_700_000_300)
+    assert undeclared_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert undeclared_err.value.metric_name == "rogue_unregistered_kpi"
+    assert undeclared_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    assert len(observatory.breach_events) == 1
+    ev_undeclared = observatory.breach_events[-1]
+    assert ev_undeclared.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_undeclared.drift_kind == "undeclared_metric"
+    assert ev_undeclared.metric_name == "rogue_unregistered_kpi"
+    assert ev_undeclared.expected_contract_digest == expected_digest
+
+    # 3. Divergência de unidade -> rejeição fail-closed + breach estruturado.
+    unit_obs, _ = _make_observation(
+        obs_id="obs-unit-drift",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_300,
+        expires_at=1_700_050_000,
+        score_level=0.75,
+        ece=0.03,
+    )
+    with pytest.raises(PreregMetricDriftError) as unit_err:
+        observatory.ingest_observation(
+            replace(unit_obs, metric_units={"ece": "percent"}),
+            now=1_700_000_400,
+        )
+    assert unit_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert unit_err.value.metric_name == "ece"
+    assert unit_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    ev_unit = observatory.breach_events[-1]
+    assert ev_unit.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_unit.drift_kind == "unit_mismatch"
+    assert ev_unit.expected_unit == "ratio"
+    assert ev_unit.observed_unit == "percent"
+    assert ev_unit.expected_contract_digest == expected_digest
+
+    # 4. Divergência de limiares declarados -> rejeição fail-closed + breach estruturado.
+    with pytest.raises(PreregMetricDriftError) as thr_schema_err:
+        observatory.ingest_observation(
+            replace(unit_obs, metric_thresholds={"ece": (0.0, 0.25)}),
+            now=1_700_000_400,
+        )
+    assert thr_schema_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert thr_schema_err.value.expected_contract_digest == expected_digest
+    ev_thr_schema = observatory.breach_events[-1]
+    assert ev_thr_schema.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_thr_schema.drift_kind == "threshold_mismatch"
+    assert ev_thr_schema.expected_max_threshold == 0.05
+    assert ev_thr_schema.observed_max_threshold == 0.25
+    assert ev_thr_schema.expected_contract_digest == expected_digest
+
+    # 5. Valor observado violando limiar máximo pré-registrado (ece=0.09 > 0.05) -> breach.
+    breach_obs, _ = _make_observation(
+        obs_id="obs-threshold-breach",
+        manifest=manifest,
+        priv_hex=priv_hex,
+        registry=registry,
+        measured_at=1_700_000_400,
+        expires_at=1_700_050_000,
+        score_level=0.75,
+        ece=0.09,
+    )
+    with pytest.raises(PreregMetricDriftError) as thr_val_err:
+        observatory.ingest_observation(breach_obs, now=1_700_000_500)
+    assert thr_val_err.value.reason == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert thr_val_err.value.metric_name == "ece"
+    assert thr_val_err.value.expected_contract_digest == expected_digest
+    assert len(observatory.observations) == 1
+    ev_thr_val = observatory.breach_events[-1]
+    assert ev_thr_val.event_type == PREREG_SCHEMA_DRIFT_EVENT_TYPE
+    assert ev_thr_val.drift_kind == "threshold_breach"
+    assert ev_thr_val.observed_value == pytest.approx(0.09, abs=1e-6)
+    assert ev_thr_val.expected_max_threshold == 0.05
+    assert ev_thr_val.expected_contract_digest == expected_digest
+
+    # Todos os 4 eventos estruturados foram emitidos tanto no histórico quanto no sink.
+    assert len(observatory.breach_events) == 4
+    assert emitted_events == list(observatory.breach_events)
