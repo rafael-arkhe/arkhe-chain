@@ -9,11 +9,14 @@ from dataclasses import dataclass
 from ..teleology.constraint_engine import VerificationOutcome
 from .graduated_response import (
     AuthorityKeyRegistry,
+    DitlReplayRegistry,
     GraduatedResponse,
     GraduatedStage,
     ProvisionalPermissionState,
     ProvisionalPermissionToken,
 )
+
+HALT_RECOVERY_OPERATION_ID = "metacognitive_halt_recovery"
 
 
 @dataclass
@@ -53,10 +56,19 @@ class InterruptAuthority:
         initial_stage: GraduatedStage = GraduatedStage.NOMINAL,
         *,
         epoch_id: int = 0,
+        replay_registry: DitlReplayRegistry | None = None,
     ) -> None:
+        if replay_registry is not None and not isinstance(replay_registry, DitlReplayRegistry):
+            raise ValueError(
+                "invalid_ditl_replay_registry: expected DitlReplayRegistry or None, "
+                f"got {type(replay_registry).__name__}."
+            )
         self._lock = threading.RLock()
         self.graduated_response = GraduatedResponse(initial_stage)
         self.epoch_id = int(epoch_id)
+        self.replay_registry: DitlReplayRegistry = (
+            replay_registry if replay_registry is not None else DitlReplayRegistry()
+        )
 
     def analyze_profile(
         self,
@@ -65,6 +77,7 @@ class InterruptAuthority:
         ditl_token: ProvisionalPermissionToken | None = None,
         trusted_keys: AuthorityKeyRegistry | Iterable[str] | None = None,
         now_unix_secs: float | None = None,
+        replay_registry: DitlReplayRegistry | None = None,
     ) -> InterruptSignal:
         """
         Analyzes the discrete metacognitive profile with fail-closed validation.
