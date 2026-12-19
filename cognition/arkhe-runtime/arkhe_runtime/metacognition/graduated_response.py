@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import time
 from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
+from types import MappingProxyType
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -648,9 +650,9 @@ class ProvisionalPermissionState(str, Enum):
     REJECTED = "rejected"
 
 
-@dataclass
+@dataclass(frozen=True)
 class ProvisionalPermissionToken:
-    """Fail-closed provisional token emitted under epistemic uncertainty (EpistemicHold)."""
+    """Fail-closed immutable provisional token emitted under epistemic uncertainty (EpistemicHold)."""
 
     token_id: str
     operation_id: str
@@ -660,8 +662,13 @@ class ProvisionalPermissionToken:
     uncertainty_reason: str = ""
     ditl_approval_hash: str | None = None
     stage: GraduatedStage = GraduatedStage.SANDBOX_HOLD
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
     epoch_id: int = 0
+    ditl_envelope: DitlApprovalEnvelope | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metadata, MappingProxyType):
+            object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
     def is_expired(self, now_unix_secs: float | None = None) -> bool:
         now = time.time() if now_unix_secs is None else float(now_unix_secs)
@@ -676,14 +683,76 @@ class ProvisionalPermissionToken:
             return True
         return now >= (self.issued_at_unix_secs + self.ttl_secs)
 
-    def is_actuation_allowed(self, now_unix_secs: float | None = None) -> bool:
+    @staticmethod
+    def _is_approver_key_trusted(
+        trusted_keys: AuthorityKeyRegistry | Iterable[str] | None,
+        approver_pubkey_hex: str,
+    ) -> bool:
+        if trusted_keys is None:
+            return False
+        if isinstance(trusted_keys, AuthorityKeyRegistry):
+            if not trusted_keys.trusted_pubkeys:
+                return False
+            if trusted_keys.is_revoked(approver_pubkey_hex):
+                return False
+            return trusted_keys.is_trusted(approver_pubkey_hex)
+        if isinstance(trusted_keys, Iterable) and not isinstance(
+            trusted_keys, (str, bytes, bytearray, Mapping)
+        ):
+            normalized_keys: set[str] = set()
+            for pk in trusted_keys:
+                if not isinstance(pk, str):
+                    return False
+                norm = pk.strip().lower()
+                if not _is_hex_len(norm, 64):
+                    return False
+                normalized_keys.add(norm)
+            return bool(normalized_keys) and approver_pubkey_hex in normalized_keys
+        return False
+
+    def is_actuation_allowed(
+        self,
+        trusted_keys: AuthorityKeyRegistry | Iterable[str] | None = None,
+        *,
+        now_unix_secs: float | None = None,
+        expected_epoch_id: int | None = None,
+    ) -> bool:
         if self.state is not ProvisionalPermissionState.APPROVED:
             return False
         if not isinstance(self.ditl_approval_hash, str) or not _is_hex_len(
             self.ditl_approval_hash.strip().lower(), 64
         ):
             return False
-        return not self.is_expired(now_unix_secs=now_unix_secs)
+        if self.is_expired(now_unix_secs=now_unix_secs):
+            return False
+        if not isinstance(self.ditl_envelope, DitlApprovalEnvelope):
+            return False
+        try:
+            envelope = DitlApprovalEnvelope.from_mapping(self.ditl_envelope.to_dict())
+        except ValueError:
+            return False
+        if not self._is_approver_key_trusted(trusted_keys, envelope.approver_pubkey_hex):
+            return False
+        if envelope.is_expired(now_unix_secs=now_unix_secs):
+            return False
+        if envelope.token_id != self.token_id or envelope.operation_id != self.operation_id:
+            return False
+        if not _is_strict_non_neg_int(self.epoch_id) or envelope.epoch_id != int(self.epoch_id):
+            return False
+        if expected_epoch_id is not None and (
+            not _is_strict_non_neg_int(expected_epoch_id) or envelope.epoch_id != expected_epoch_id
+        ):
+            return False
+        if not hmac.compare_digest(
+            envelope.approval_hash(), self.ditl_approval_hash.strip().lower()
+        ):
+            return False
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(envelope.approver_pubkey_hex))
+            pub.verify(bytes.fromhex(envelope.signature_hex), envelope.signing_bytes())
+        except (InvalidSignature, ValueError):
+            return False
+        return True
 
     def approve_ditl(
         self,
@@ -693,13 +762,12 @@ class ProvisionalPermissionToken:
         expected_epoch_id: int | None = None,
         replay_registry: DitlReplayRegistry | None = None,
         now_unix_secs: float | None = None,
-    ) -> str:
+    ) -> ProvisionalPermissionToken:
         if self.state is ProvisionalPermissionState.REJECTED:
             raise ValueError("provisional_token_rejected: cannot approve a rejected token.")
         if self.state is ProvisionalPermissionState.APPROVED:
             raise ValueError("provisional_token_already_approved: token already approved.")
         if self.is_expired(now_unix_secs=now_unix_secs):
-            self.state = ProvisionalPermissionState.EXPIRED
             raise ValueError("provisional_token_expired: DITL approval arrived after TTL expiry.")
         if not isinstance(key_registry, AuthorityKeyRegistry) or not key_registry.trusted_pubkeys:
             raise ValueError(
@@ -750,9 +818,12 @@ class ProvisionalPermissionToken:
 
         replay_registry.consume(envelope.replay_key())
         approval_digest = envelope.approval_hash()
-        self.ditl_approval_hash = approval_digest
-        self.state = ProvisionalPermissionState.APPROVED
-        return approval_digest
+        return replace(
+            self,
+            state=ProvisionalPermissionState.APPROVED,
+            ditl_approval_hash=approval_digest,
+            ditl_envelope=envelope,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
