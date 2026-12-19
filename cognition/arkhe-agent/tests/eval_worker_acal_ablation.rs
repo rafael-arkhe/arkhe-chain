@@ -11,8 +11,29 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn run_eval_worker_from_path(dataset_path: &Path, tag: &str) -> String {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("arkhe-acal-eval-test-{}-{tag}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let output_path: PathBuf = tmp_dir.join("output.jsonl");
+
+    let status = Command::new(env!("CARGO_BIN_EXE_arkhe-eval-worker"))
+        .arg("--suite")
+        .arg("--dataset")
+        .arg(dataset_path)
+        .arg("--output")
+        .arg(&output_path)
+        .status()
+        .expect("spawn arkhe-eval-worker");
+    assert!(status.success(), "arkhe-eval-worker exited with {status}");
+
+    let out = fs::read_to_string(&output_path).expect("read worker output");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    out
+}
 
 fn run_eval_worker(dataset_jsonl: &str, tag: &str) -> String {
     let tmp_dir =
@@ -53,6 +74,14 @@ fn eval_worker_acal_domain_fails_on_noop_lesion() {
         assert!(
             worker_src.contains(required_symbol),
             "arkhe-eval-worker.rs dropped required ACAL contract symbol: {required_symbol}"
+        );
+    }
+    for (idx, line) in worker_src.lines().enumerate() {
+        let trimmed = line.trim();
+        assert!(
+            !(trimmed.starts_with("let _ =") && trimmed.contains("lesion_")),
+            "arkhe-eval-worker.rs:{} silently discards a LesionReport via `let _ =`: {trimmed}",
+            idx + 1
         );
     }
 
@@ -235,6 +264,25 @@ fn eval_worker_acal_domain_fails_on_noop_lesion() {
         assert_eq!(rec["score_bps"], json!(0));
         assert_eq!(rec["details"]["fail_closed_triggered"], json!(true));
     }
+
+    // No-op controls MUST fail closed inside calibration/error-recovery when LesionReport
+    // does not confirm the requested lesion, before producing baseline_comparison metrics.
+    for (neg_id, expected_lesion) in [
+        ("neg-01-gwt-hot-noop-must-fail", "lesion_metacognition"),
+        ("neg-02-ast-noop-must-fail", "lesion_attention_schema"),
+    ] {
+        let details = &by_id[neg_id]["details"];
+        assert!(
+            details["baseline_comparison"].is_null(),
+            "{neg_id}: unconfirmed LesionReport must fail closed before emitting baseline_comparison: {details}"
+        );
+        let notes = details["notes"].as_str().unwrap_or("");
+        assert!(
+            notes.contains("calibration/error-recovery evaluation failed")
+                && notes.contains(expected_lesion),
+            "{neg_id}: expected fail-closed LesionReport rejection for {expected_lesion}, got notes: {notes}"
+        );
+    }
 }
 
 #[test]
@@ -355,6 +403,20 @@ fn acal_ablation_reports_calibration_and_error_recovery_vs_baseline() {
     let noop = &by_id["rec-03-noop-negative-control"];
     assert_eq!(noop["passed"], json!(true));
     assert_eq!(noop["details"]["fail_closed_triggered"], json!(true));
+    assert!(
+        noop["details"]["baseline_comparison"].is_null(),
+        "no-op LesionReport must fail closed before emitting baseline_comparison: {noop}"
+    );
+    assert!(
+        noop["details"]["brier_score_ppm"].is_null(),
+        "no-op LesionReport must fail closed before emitting brier_score_ppm: {noop}"
+    );
+    let noop_notes = noop["details"]["notes"].as_str().unwrap_or("");
+    assert!(
+        noop_notes.contains("calibration/error-recovery evaluation failed")
+            && noop_notes.contains("lesion_metacognition"),
+        "no-op LesionReport must fail closed with explicit rejection notes, got: {noop_notes}"
+    );
     let noop_cmp = &noop["details"]["baseline_comparison"];
     assert_eq!(
         noop_cmp["coupled_brier_score_ppm"],
@@ -368,5 +430,104 @@ fn acal_ablation_reports_calibration_and_error_recovery_vs_baseline() {
     assert_eq!(
         noop_cmp["coupled_error_recovery_rate_bps"],
         noop_cmp["baseline_error_recovery_rate_bps"]
+    );
+}
+
+#[test]
+fn eval_worker_v2_suite_digest_matches_baseline_json() {
+    // Contrato de paridade consumidor: exige igualdade exata entre o `suite_digest`
+    // emitido por `arkhe-eval-worker` sobre `cognition/benchmarks/v2/suite.jsonl`
+    // e o `expected_suite_digest` fixado em `cognition/benchmarks/v2/baseline.json`.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("diretório cognition")
+        .parent()
+        .expect("raiz do repositório");
+    let baseline_path = repo_root.join("cognition/benchmarks/v2/baseline.json");
+    let baseline_raw = fs::read_to_string(&baseline_path)
+        .unwrap_or_else(|e| panic!("falha ao ler {}: {e}", baseline_path.display()));
+    let baseline: Value =
+        serde_json::from_str(&baseline_raw).expect("baseline.json deve ser JSON válido");
+
+    let dataset_rel = baseline["dataset"]
+        .as_str()
+        .expect("baseline.json deve definir dataset");
+    let dataset_path = repo_root.join(dataset_rel);
+    let expected_digest = baseline["expected_suite_digest"]
+        .as_str()
+        .expect("baseline.json deve definir expected_suite_digest");
+    assert!(
+        expected_digest.len() == 64
+            && expected_digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected_suite_digest inválido em baseline.json: {expected_digest}"
+    );
+
+    let run_a = run_eval_worker_from_path(&dataset_path, "v2-baseline-a");
+    let run_b = run_eval_worker_from_path(&dataset_path, "v2-baseline-b");
+    assert_eq!(
+        run_a, run_b,
+        "saída JSONL de cognition-bench/v2 deve ser determinística entre execuções"
+    );
+
+    // Disciplina epistêmica: zero alegações de CONFIRMADO em runtime e zero referências a IIT Φ.
+    assert!(
+        !run_a.to_lowercase().contains("confirmado"),
+        "saída JSONL de cognition-bench/v2 não pode conter alegação CONFIRMADO"
+    );
+    assert!(
+        !run_a.contains('Φ') && !run_a.to_lowercase().contains("integrated information"),
+        "saída JSONL de cognition-bench/v2 não pode conter referências a IIT Φ"
+    );
+
+    let mut summaries = Vec::new();
+    for line in run_a.lines() {
+        let rec: Value = serde_json::from_str(line).expect("registro JSONL válido");
+        if rec["record_type"] == "summary" {
+            summaries.push(rec);
+        }
+    }
+    assert_eq!(
+        summaries.len(),
+        1,
+        "cognition-bench/v2 deve emitir exatamente 1 registro summary"
+    );
+    let summary = &summaries[0];
+
+    assert_eq!(
+        summary["suite_version"], baseline["suite_version"],
+        "suite_version divergente do baseline.json"
+    );
+    let total_cases = summary["total_cases"].as_u64().expect("total_cases");
+    let passed_cases = summary["passed_cases"].as_u64().expect("passed_cases");
+    let min_total_cases = baseline["min_total_cases"]
+        .as_u64()
+        .expect("min_total_cases");
+    assert_eq!(
+        passed_cases, total_cases,
+        "todos os casos de cognition-bench/v2 devem passar ({passed_cases}/{total_cases})"
+    );
+    assert!(
+        total_cases >= min_total_cases,
+        "total_cases ({total_cases}) < min_total_cases ({min_total_cases})"
+    );
+    let overall_score_bps = summary["overall_score_bps"]
+        .as_u64()
+        .expect("overall_score_bps");
+    let min_overall_score_bps = baseline["min_overall_score_bps"]
+        .as_u64()
+        .expect("min_overall_score_bps");
+    assert!(
+        overall_score_bps >= min_overall_score_bps,
+        "overall_score_bps ({overall_score_bps}) < min_overall_score_bps ({min_overall_score_bps})"
+    );
+
+    let actual_digest = summary["suite_digest"]
+        .as_str()
+        .expect("summary deve conter suite_digest");
+    assert_eq!(
+        actual_digest, expected_digest,
+        "suite_digest emitido por arkhe-eval-worker divergiu de cognition/benchmarks/v2/baseline.json"
     );
 }

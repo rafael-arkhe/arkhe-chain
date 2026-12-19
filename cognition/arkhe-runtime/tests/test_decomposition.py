@@ -38,3 +38,14 @@ def test_evaluator_instrument():
     assert result.task_name == "task1"
     assert result.bare_model_score == 0.5
     assert result.scaffolded_model_score == 0.8
+
+
+def test_sha256_canonical_reexport():
+    from arkhe_runtime.eval_harness.instrument import sha256_canonical as instrument_sha256
+    from arkhe_runtime.eval_receipt import sha256_canonical as receipt_sha256
+
+    assert instrument_sha256 is receipt_sha256
+    digest_a = instrument_sha256({"b": 2, "a": 1})
+    digest_b = receipt_sha256({"a": 1, "b": 2})
+    assert digest_a == digest_b
+    assert len(digest_a) == 64
