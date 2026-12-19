@@ -28,14 +28,16 @@ use arkhe_core::{
 };
 use arkhe_federation_proto::{
     advance_logical_clock, canonical_commit_certificate_digest, connect_mtls_channel,
-    ensure_protocol_version, logical_clock_lt, sign_attestation, sign_authority_token,
-    sign_correlated_audit_record, sign_evidence, sign_quarantine_ack, sign_quarantine_order,
-    sign_receipt, validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
+    contains_phenomenal_consciousness_claim, ensure_protocol_version, logical_clock_lt,
+    sign_attestation, sign_authority_token, sign_correlated_audit_record, sign_evidence,
+    sign_quarantine_ack, sign_quarantine_order, sign_receipt, validate_acal_tau_discipline,
+    validate_request_peer_identity, verify_anchor_response, verify_coherence_report,
     verify_commit_certificate, verify_prepare_vote, verify_proposal, verify_quarantine_ack,
-    verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent, AgiVerdictCode,
-    AnchorReceiptRequest, AuthorityToken as ProtoAuthorityToken, CognitionServiceClient,
-    CognitiveProposal, CoherenceReport, CommitCertificate, CommitVerdictRequest, ContractError,
-    CorrelatedAuditRecord, CrossValidationAttestation, EffectVector, EvidenceAnchorServiceClient,
+    verify_quarantine_order_any_trusted, verify_verdict, verify_work_intent,
+    AcalEpistemicAttestation, AgiVerdictCode, AnchorReceiptRequest,
+    AuthorityToken as ProtoAuthorityToken, CognitionServiceClient, CognitiveProposal,
+    CoherenceReport, CommitCertificate, CommitVerdictRequest, ContractError, CorrelatedAuditRecord,
+    CrossValidationAttestation, EffectVector, EvidenceAnchorServiceClient,
     EvidenceEnvelope as ProtoEvidenceEnvelope, ExecutionReceipt, FederationQuarantineService,
     FederationQuarantineServiceClient, FederationQuarantineServiceServer, FormalVerdict,
     FormalVerificationServiceClient, HubChannelConfig, HubClientRegistry, HubEndpointSpec,
@@ -49,15 +51,15 @@ use arkhe_kernel::{
     AuthorizationDecision, ContainmentGate,
 };
 use arkhe_verify_core::federation::{
-    verify_federated_execution_receipt, AuthorityTokenClaim, CognitiveProposalClaim,
-    CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim, FederatedIntentClaim,
-    FederatedReceiptBundle, FederatedTrustAnchor, FormalVerdictClaim, LogicalClockClaim,
-    PrepareVoteClaim, VectorClockEntryClaim, VerifiedFederatedReceipt,
+    verify_federated_execution_receipt, AcalEpistemicAttestationClaim, AuthorityTokenClaim,
+    CognitiveProposalClaim, CommitCertificateClaim, EvidenceEnvelopeClaim, ExecutionReceiptClaim,
+    FederatedIntentClaim, FederatedReceiptBundle, FederatedTrustAnchor, FormalVerdictClaim,
+    LogicalClockClaim, PrepareVoteClaim, VectorClockEntryClaim, VerifiedFederatedReceipt,
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     env,
     net::SocketAddr,
     path::PathBuf,
@@ -637,6 +639,8 @@ pub enum FederationError {
     FormalVerdictRejected { code: i32, reason: String },
     #[error("FAIL_CLOSED: containment gate rejected work: {0}")]
     ContainmentRejected(String),
+    #[error("FAIL_CLOSED: ACAL epistemic gate rejected authority issuance: {reason}")]
+    AcalEpistemicViolation { reason: String },
     #[error("FAIL_CLOSED: emergent fleet invariant violated: {reason}")]
     EmergentInvariantViolated { reason: String },
     #[error("FAIL_CLOSED: evidence persistence failed: {0}")]
@@ -661,6 +665,7 @@ impl FederationError {
             Self::QuorumNotMet { .. } => "QUORUM_NOT_MET",
             Self::FormalVerdictRejected { .. } => "FORMAL_VERDICT_REJECTED",
             Self::ContainmentRejected(_) => "CONTAINMENT_REJECTED",
+            Self::AcalEpistemicViolation { .. } => "ACAL_EPISTEMIC_VIOLATION",
             Self::EmergentInvariantViolated { .. } => "EMERGENT_INVARIANT_VIOLATED",
             Self::EvidenceCommitFailed(_) => "EVIDENCE_COMMIT_FAILED",
             Self::AuditSinkFailed(_) => "AUDIT_SINK_FAILED",
@@ -700,6 +705,12 @@ impl Default for EffectProfile {
     }
 }
 
+/// Limiar padrão de erro de calibração anti-mimetismo ACAL por instância (`150_000` = 15%).
+pub const DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6: u64 = 150_000;
+
+/// Limiar padrão de divergência de calibração anti-mimetismo entre instâncias da frota (`100_000` = 10%).
+pub const DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6: u64 = 100_000;
+
 /// Coordinator executing the 5-layer multi-hub `k-of-n` mTLS gRPC pipeline in fail-closed mode.
 pub struct FederationCoordinator {
     config: FederationConfig,
@@ -707,6 +718,9 @@ pub struct FederationCoordinator {
     audit_sink: Arc<dyn CorrelatedAuditSink>,
     emergent_aggregator: Arc<dyn EmergentEffectAggregator>,
     acal_monitor: Arc<dyn AcalMonitor>,
+    instance_calibration_errors_e6: Mutex<HashMap<String, u64>>,
+    max_acal_calibration_error_e6: u64,
+    max_cross_instance_calibration_divergence_e6: u64,
     effect_profile: EffectProfile,
     quarantine_state: RwLock<Option<NetworkQuarantineOrder>>,
     logical_clock: AtomicU64,
@@ -742,6 +756,10 @@ impl FederationCoordinator {
                 EmergentPolicyBudget::default(),
             )),
             acal_monitor: Arc::new(AcalMonitorService::new()),
+            instance_calibration_errors_e6: Mutex::new(HashMap::new()),
+            max_acal_calibration_error_e6: DEFAULT_MAX_ACAL_CALIBRATION_ERROR_E6,
+            max_cross_instance_calibration_divergence_e6:
+                DEFAULT_MAX_CROSS_INSTANCE_CALIBRATION_DIVERGENCE_E6,
             effect_profile: EffectProfile::default(),
             quarantine_state: RwLock::new(None),
             logical_clock: AtomicU64::new(0),
@@ -1146,6 +1164,7 @@ impl FederationCoordinator {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            acal_attestation: Some(self.acal_monitor.epistemic_attestation()),
         };
         let digest = sign_correlated_audit_record(&mut record, &self.config.runtime_signing_key);
         self.audit_sink
@@ -1844,6 +1863,64 @@ impl FederationCoordinator {
             return Err(err);
         }
 
+        // Layer 4: Fail-closed ACAL epistemic discipline (τ), anti-mimicry & attestation gate
+        // BEFORE emitting AuthorityToken conditioned on approved lean4-ffi FormalVerdict + CommitCertificate.
+        if contains_phenomenal_consciousness_claim(&proposal.proposed_output)
+            || contains_phenomenal_consciousness_claim(&verdict.reason)
+        {
+            let err = FederationError::AcalEpistemicViolation {
+                reason: "phenomenal consciousness claim detected in cognitive proposal or verdict"
+                    .into(),
+            };
+            self.record_block(
+                store,
+                &correlation_id,
+                intent_digest,
+                policy.policy_digest,
+                "acal_epistemic_gate",
+                err.error_code(),
+                &err.to_string(),
+            )
+            .await;
+            return Err(err);
+        }
+        let acal_attestation = match self.acal_monitor.verify_authority_eligibility() {
+            Ok(att) if att.calibration_error_e6 <= self.max_acal_calibration_error_e6 => att,
+            Ok(att) => {
+                let err = FederationError::AcalEpistemicViolation {
+                    reason: format!(
+                        "ACAL anti-mimicry calibration error {} exceeds max {}",
+                        att.calibration_error_e6, self.max_acal_calibration_error_e6
+                    ),
+                };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "acal_epistemic_gate",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+            Err(reason) => {
+                let err = FederationError::AcalEpistemicViolation { reason };
+                self.record_block(
+                    store,
+                    &correlation_id,
+                    intent_digest,
+                    policy.policy_digest,
+                    "acal_epistemic_gate",
+                    err.error_code(),
+                    &err.to_string(),
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
         // Layer 4: Emit typed AuthorityToken conditioned on approved lean4-ffi FormalVerdict + CommitCertificate,
         // then authorize via ContainmentGate and commit provenance.
         let core_intent =
@@ -1865,6 +1942,7 @@ impl FederationCoordinator {
             canonical_digest: Vec::new(),
             signer_public_key: Vec::new(),
             signature: Vec::new(),
+            acal_attestation: Some(acal_attestation),
         };
         let authority_token_digest =
             sign_authority_token(&mut proto_authority_token, &self.config.runtime_signing_key);
@@ -2474,19 +2552,60 @@ impl FederationQuarantineService for CoordinatorQuarantineService {
         }
 
         let now = current_unix_secs();
+        let mut quarantine_triggers: Vec<String> = Vec::new();
         if report.coherence_score_e6 < report.threshold_e6 || report.circuit_breaker_tripped {
+            quarantine_triggers.push(format!(
+                "coherence_drop:score={}<threshold={}:cb={}",
+                report.coherence_score_e6, report.threshold_e6, report.circuit_breaker_tripped
+            ));
+        }
+        if contains_phenomenal_consciousness_claim(&report.reason) {
+            quarantine_triggers.push("acal_phenomenal_claim_rejected".to_string());
+        }
+        if let Err(local_err) = self.coordinator.acal_monitor.verify_authority_eligibility() {
+            quarantine_triggers.push(format!("local_acal_violation:{local_err}"));
+        }
+        if let Some(att) = report.acal_attestation.as_ref() {
+            if let Err(tau_err) = validate_acal_tau_discipline(att) {
+                quarantine_triggers.push(format!("acal_tau_violation:{tau_err}"));
+            }
+            if !att.ablation_integrity_ok {
+                quarantine_triggers.push(format!(
+                    "acal_ablation_lesion:instance={}",
+                    report.instance_id
+                ));
+            }
+            if att.calibration_error_e6 > self.coordinator.max_acal_calibration_error_e6 {
+                quarantine_triggers.push(format!(
+                    "acal_calibration_error_exceeded:instance={}:err={}>max={}",
+                    report.instance_id,
+                    att.calibration_error_e6,
+                    self.coordinator.max_acal_calibration_error_e6
+                ));
+            }
+            if let Ok(mut guard) = self.coordinator.instance_calibration_errors_e6.lock() {
+                guard.insert(report.instance_id.clone(), att.calibration_error_e6);
+                if guard.len() >= 2 {
+                    let min_err = guard.values().copied().min().unwrap_or(0);
+                    let max_err = guard.values().copied().max().unwrap_or(0);
+                    let spread = max_err.saturating_sub(min_err);
+                    if spread > self.coordinator.max_cross_instance_calibration_divergence_e6 {
+                        quarantine_triggers.push(format!(
+                            "acal_cross_instance_calibration_divergence:spread={spread}>max={}",
+                            self.coordinator.max_cross_instance_calibration_divergence_e6
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !quarantine_triggers.is_empty() {
             let mut order = NetworkQuarantineOrder {
                 protocol_version: PROTOCOL_VERSION.into(),
                 order_id: format!("q-{}", Uuid::new_v4()),
                 issuer_hub_id: self.coordinator.config.instance_id.clone(),
                 region_id: self.coordinator.config.region_id.clone(),
-                reason: format!(
-                    "coherence_drop:score={}<threshold={}:cb={}:{}",
-                    report.coherence_score_e6,
-                    report.threshold_e6,
-                    report.circuit_breaker_tripped,
-                    report.reason
-                ),
+                reason: format!("{}:{}", quarantine_triggers.join(";"), report.reason),
                 coherence_score_e6: report.coherence_score_e6,
                 threshold_e6: report.threshold_e6,
                 issued_at_unix: now,
@@ -2685,6 +2804,16 @@ fn clock_to_claim(clock: Option<&LogicalClock>) -> Option<LogicalClockClaim> {
     })
 }
 
+fn acal_attestation_to_claim(att: &AcalEpistemicAttestation) -> AcalEpistemicAttestationClaim {
+    AcalEpistemicAttestationClaim {
+        tau_label: att.tau_label.clone(),
+        provenance: att.provenance.clone(),
+        ablation_integrity_ok: att.ablation_integrity_ok,
+        calibration_error_e6: att.calibration_error_e6,
+        attestation_digest: att.attestation_digest.clone(),
+    }
+}
+
 fn build_verify_bundle(
     intent: &ProtoWorkIntent,
     proposal: &CognitiveProposal,
@@ -2786,6 +2915,10 @@ fn build_verify_bundle(
             canonical_digest: authority_token.canonical_digest.clone(),
             signer_public_key: authority_token.signer_public_key.clone(),
             signature: authority_token.signature.clone(),
+            acal_attestation: authority_token
+                .acal_attestation
+                .as_ref()
+                .map(acal_attestation_to_claim),
         },
         evidence: EvidenceEnvelopeClaim {
             protocol_version: evidence.protocol_version.clone(),

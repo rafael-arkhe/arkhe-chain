@@ -53,6 +53,27 @@ contract ProofSchemeMigrationTest is Test {
     bytes32 private constant BLS_IMAGE_ID = 0x4a2c8e1f9b3d5a7c0e2f4a6b8c0d2e4f6a8b0c2d4e6f8a0b2c4d6e8f0a2b4c6d;
     bytes32 private constant PQ_IMAGE_ID = 0x1111111111111111111111111111111111111111111111111111111111111111;
 
+    uint256 private constant BN254_R =
+        21888242871839275222246405745257275088548364400416034343698204186575808495617;
+    uint256 private constant INV_17_BN =
+        0x111457ec4f7aed3be6b2eb6d971e97a8688aca73eeb9eb7e906dde3436969697;
+    uint256 private constant BLS12_381_R =
+        0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001;
+    uint256 private constant INV_17_BLS =
+        0x1b46fa31af7059b6a2a432d4b6f8e788c868db4bffff9d2cf0f0f0f0b4b4b4b5;
+    uint256 private constant STARK_P =
+        0x0800000000000011000000000000000000000000000000000000000000000001;
+
+    // Geradores canônicos BLS12-381 no formato EIP-2537 (G1: 128B, G2: 256B).
+    bytes private constant BLS12_G1_GEN =
+        hex"0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+        hex"0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1";
+    bytes private constant BLS12_G2_GEN =
+        hex"00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
+        hex"0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e"
+        hex"000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801"
+        hex"000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be";
+
     SafetyPlaneStub private safetyPlane;
     ECDSAVerifier private sigVerifier;
     ModelRegistry private registry;
@@ -330,7 +351,160 @@ contract ProofSchemeMigrationTest is Test {
         assertEq(reasonUnknown, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
     }
 
-    function _buildProofEnvelopeRequestV2(
+    function _proofDigest(bytes memory proofEnvelope, bytes32[] memory publicInputs) internal pure returns (bytes32) {
+        return keccak256(abi.encode(proofEnvelope, publicInputs));
+    }
+
+    function _blsG1Mul(bytes memory point, uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(point, bytes32(scalar));
+        (bool ok, bytes memory ret) = address(0x0c).staticcall(input);
+        require(ok && ret.length == 128, "EIP-2537 G1MSM failed");
+        return ret;
+    }
+
+    function _blsG2Mul(bytes memory point, uint256 scalar) internal view returns (bytes memory out) {
+        bytes memory input = abi.encodePacked(point, bytes32(scalar));
+        (bool ok, bytes memory ret) = address(0x0e).staticcall(input);
+        require(ok && ret.length == 256, "EIP-2537 G2MSM failed");
+        return ret;
+    }
+
+    function _deployBoundBn254Adapter() internal returns (Bn254Groth16Adapter) {
+        Groth16Verifier boundGroth16 = new Groth16Verifier(address(this));
+        uint256[2] memory alpha1 = [
+            uint256(0x17072b2ed3bb8d759a5325f477629386cb6fc6ecb801bd76983a6b86abffe078),
+            uint256(0x168ada6cd130dd52017bb54bfa19377aadfe3bf05d18f41b77809f7f60d4af9e)
+        ];
+        uint256[2][2] memory beta2 = [
+            [
+                uint256(0x228b515a17f28b89920873207477f8c7fc05582debaf3184febf1cfdedc5ce88),
+                uint256(0x12bb1156a9f6b360fcb2614e15d8a3ff07f2c699dc69ca830b20d2df91fe9cd3)
+            ],
+            [
+                uint256(0x2b15dc62a5c9e36597914ddbbfde48806a8eabe45c8d3cccf9578ad08e058f92),
+                uint256(0x02a4fd764f52470e2fcfff325fb9692f55d6b8b077eefeaa04e07152b4d1fa94)
+            ]
+        ];
+        uint256[2][2] memory gamma2 = [
+            [
+                uint256(0x009edaf0698a8c56f51139588acc094cee3c37d427bb6d2eab830aae529097d1),
+                uint256(0x23ad66f3a7cca9dc75049635faebd124316244b91de5fb2764cd151572a905f7)
+            ],
+            [
+                uint256(0x2700e8a29b7bb45f3022a18a07bdc66d0254559e17cce64e3b4ad21578fcf410),
+                uint256(0x1ad4f87d3b4375a39988ac099b042b1e7c0c715678e4c2bea8905f607cf950f8)
+            ]
+        ];
+        uint256[2][2] memory delta2 = [
+            [
+                uint256(0x227071bba5ff3b47ed8b504bb5b215bc701d7a3259b933bff1a4164eae499c2c),
+                uint256(0x0c51a367b61d3119677b29739ddccbb78002b5558d8f49ff16e299c1b41f8098)
+            ],
+            [
+                uint256(0x08bb188b2a6187bb1e87834c85a6a917763d65b98febf2c45ea339dd77fac415),
+                uint256(0x18fd2fd13be8494c39e8a91325d1ef3ba7d1a205d10788e38bc9e09d9be87769)
+            ]
+        ];
+        uint256[2][3] memory ic = [
+            [
+                uint256(0x15514de6a136158ef7b2bc22bed59866743bc401edd63ae857d44f4c71edc28d),
+                uint256(0x095e28f5ba5d73440c0e504b624afabfedb9387320817b62e9168b6868d8952e)
+            ],
+            [
+                uint256(0x1e28260f0ee971dec1e84cf81ff2776ad314d2cfb9ef81d4c970620c29b811f1),
+                uint256(0x28fc8a72d4ff12654c3c39dab54eaef9638d28de738959779fcd3e7ac918b396)
+            ],
+            [
+                uint256(0x1605ffc1ea2e1aef15d774d3207176420c5cc454b19b55558562b0c7ddf00a7d),
+                uint256(0x0cf605873faa8028df38ec2d0800d5ddc67f1776338d675491fe87f6bb7354b3)
+            ]
+        ];
+        boundGroth16.setVerifyingKey(alpha1, beta2, gamma2, delta2, ic);
+        return new Bn254Groth16Adapter(address(boundGroth16));
+    }
+
+    function _makeBoundBn254Proof(bytes32 messageHash, bytes32 modelId)
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        publicInputs = gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, modelId);
+        uint256 in0 = uint256(publicInputs[0]);
+        uint256 in1 = uint256(publicInputs[1]);
+
+        uint256[2] memory a = [
+            uint256(0x24f253a56d4badbe5f105ae102f14cf23ecb3a3892640ed1edb49c9d9e45d063),
+            uint256(0x1392ab50e020ade3c6069f16bf09d1ac4ebe686a3063ce392a0ea2b7ec03f6b1)
+        ];
+        uint256[2][2] memory b = [
+            [
+                uint256(0x112481cb92f08c33f3b41dd04d01cccc74ea26dd31f17f3da66b624dd5ccc074),
+                uint256(0x14550237c376595b16cb8a6107729731c341634464ba1a15c239e2047f0cc083)
+            ],
+            [
+                uint256(0x2d6a1707745972d09054b5098b7abe2433d727e336a1f9933f9aa14748ad594e),
+                uint256(0x255420d4a7200beb753a7ea90439f5790e06d7082c75c77ea40771acdc81643e)
+            ]
+        ];
+        uint256 vkXS = addmod(19, addmod(mulmod(23, in0, BN254_R), mulmod(29, in1, BN254_R), BN254_R), BN254_R);
+        uint256 rhs = addmod(77, mulmod(vkXS, 13, BN254_R), BN254_R);
+        uint256 diff = addmod(37 * 41, BN254_R - rhs, BN254_R);
+        uint256 cScalar = mulmod(diff, INV_17_BN, BN254_R);
+
+        uint256[2] memory c;
+        uint256[3] memory mulIn = [uint256(1), uint256(2), cScalar];
+        bool ok;
+        assembly {
+            ok := staticcall(gas(), 0x07, mulIn, 0x60, c, 0x40)
+        }
+        require(ok, "BN254 ecMul failed");
+        proofEnvelope = abi.encode(a, b, c);
+    }
+
+    function _deployBoundBls12381Adapter() internal returns (Bls12381VerifierAdapter) {
+        bytes memory alpha1 = _blsG1Mul(BLS12_G1_GEN, 7);
+        bytes memory beta2 = _blsG2Mul(BLS12_G2_GEN, 11);
+        bytes memory gamma2 = _blsG2Mul(BLS12_G2_GEN, 13);
+        bytes memory delta2 = _blsG2Mul(BLS12_G2_GEN, 17);
+        bytes[] memory ic = new bytes[](3);
+        ic[0] = _blsG1Mul(BLS12_G1_GEN, 19);
+        ic[1] = _blsG1Mul(BLS12_G1_GEN, 23);
+        ic[2] = _blsG1Mul(BLS12_G1_GEN, 29);
+        return new Bls12381VerifierAdapter(BLS_IMAGE_ID, alpha1, beta2, gamma2, delta2, ic);
+    }
+
+    function _makeBoundBls12381Proof(bytes32 messageHash, bytes32 modelId)
+        internal
+        view
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        publicInputs =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, messageHash, modelId);
+        uint256 in0 = uint256(publicInputs[0]);
+        uint256 in1 = uint256(publicInputs[1]);
+
+        bytes memory a = _blsG1Mul(BLS12_G1_GEN, 37);
+        bytes memory b = _blsG2Mul(BLS12_G2_GEN, 41);
+        uint256 vkXS = addmod(19, addmod(mulmod(23, in0, BLS12_381_R), mulmod(29, in1, BLS12_381_R), BLS12_381_R), BLS12_381_R);
+        uint256 rhs = addmod(77, mulmod(vkXS, 13, BLS12_381_R), BLS12_381_R);
+        uint256 diff = addmod(37 * 41, BLS12_381_R - rhs, BLS12_381_R);
+        uint256 cScalar = mulmod(diff, INV_17_BLS, BLS12_381_R);
+        bytes memory c = _blsG1Mul(BLS12_G1_GEN, cScalar);
+
+        proofEnvelope = abi.encode(BLS_IMAGE_ID, a, b, c);
+    }
+
+    function _makeBoundPqStarkProof(bytes32 messageHash, bytes32 modelId)
+        internal
+        returns (bytes memory proofEnvelope, bytes32[] memory publicInputs)
+    {
+        (proofEnvelope,) = _loadRealPqStarkProof();
+        publicInputs = gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, messageHash, modelId);
+        winterfellExternalVerifier.registerCanonicalProof(proofEnvelope, publicInputs);
+    }
+
+    function _buildProofEnvelopeRequestV2WithProposal(
+        bytes32 proposalHash,
         bytes32 modelId,
         uint256 nonce,
         bytes32 proofSchemeId,
@@ -338,7 +512,7 @@ contract ProofSchemeMigrationTest is Test {
         bytes32 skillId,
         bytes32 skillHash
     ) internal view returns (ActionGate.ActionRequestV2 memory req, bytes32 messageHash) {
-        req.proposalHash = PROPOSAL_HASH;
+        req.proposalHash = proposalHash;
         req.modelId = modelId;
         req.nonce = nonce;
         req.prompt = PROMPT;
@@ -352,6 +526,19 @@ contract ProofSchemeMigrationTest is Test {
         messageHash = gate.computeRequestV2MessageHash(req);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, messageHash);
         req.signature = abi.encodePacked(r, s, v);
+    }
+
+    function _buildProofEnvelopeRequestV2(
+        bytes32 modelId,
+        uint256 nonce,
+        bytes32 proofSchemeId,
+        uint256 capabilityFlags,
+        bytes32 skillId,
+        bytes32 skillHash
+    ) internal view returns (ActionGate.ActionRequestV2 memory req, bytes32 messageHash) {
+        return _buildProofEnvelopeRequestV2WithProposal(
+            PROPOSAL_HASH, modelId, nonce, proofSchemeId, capabilityFlags, skillId, skillHash
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -469,12 +656,18 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase2_action_gate_and_bridge_require_both_zk_and_tee() public {
+        Bn254Groth16Adapter boundBn254 = _deployBoundBn254Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(boundBn254));
+
         (ActionGate.ActionRequestV2 memory baseReq, bytes32 messageHash) = _buildProofEnvelopeRequestV2(
             MODEL_BN254, 1, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _loadRealBn254Proof();
+        (bytes memory proofEnvelope, bytes32[] memory publicInputs) = _makeBoundBn254Proof(messageHash, MODEL_BN254);
         bytes memory validTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, messageHash, keccak256(proofEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            messageHash,
+            _proofDigest(proofEnvelope, publicInputs),
+            uint64(block.timestamp)
         );
 
         // 1. Apenas ZK (sem TEE) falha fechado com REJECTED_MISSING_TEE_ATTESTATION.
@@ -596,7 +789,8 @@ contract ProofSchemeMigrationTest is Test {
     // -------------------------------------------------------------------------
 
     function test_phase4_staged_bls12_381_and_pq_stark_cutover_drill() public {
-        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(blsAdapter));
+        Bls12381VerifierAdapter boundBls = _deployBoundBls12381Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(boundBls));
         router.setSchemePolicy(
             ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
         );
@@ -616,7 +810,7 @@ contract ProofSchemeMigrationTest is Test {
 
         registry.deprecateProofScheme(ReasonCodes.PROOF_SCHEME_BN254_GROTH16);
 
-        // 1. Modelo migrado para BLS12-381 executa com prova real + co-atestacao TEE.
+        // 1. Modelo migrado para BLS12-381 executa com prova vinculada a (msgBls, MODEL_BLS12) + co-atestacao TEE.
         (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             1,
@@ -625,9 +819,12 @@ contract ProofSchemeMigrationTest is Test {
             bytes32(0),
             bytes32(0)
         );
-        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeBoundBls12381Proof(msgBls, MODEL_BLS12);
         bytes memory blsTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msgBls,
+            _proofDigest(blsEnvelope, blsInputs),
+            uint64(block.timestamp)
         );
         blsReq.proofEnvelope = blsEnvelope;
         blsReq.proofPublicInputs = blsInputs;
@@ -637,13 +834,16 @@ contract ProofSchemeMigrationTest is Test {
         assertTrue(blsRes.approved);
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 2. Modelo PQ STARK executa com prova Winterfell canonica + co-atestacao TEE.
+        // 2. Modelo PQ STARK executa com prova Winterfell vinculada a (msgPq, MODEL_PQ) + co-atestacao TEE.
         (ActionGate.ActionRequestV2 memory pqReq, bytes32 msgPq) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _loadRealPqStarkProof();
+        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _makeBoundPqStarkProof(msgPq, MODEL_PQ);
         bytes memory pqTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPq, keccak256(pqEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgPq,
+            _proofDigest(pqEnvelope, pqInputs),
+            uint64(block.timestamp)
         );
         pqReq.proofEnvelope = pqEnvelope;
         pqReq.proofPublicInputs = pqInputs;
@@ -659,7 +859,10 @@ contract ProofSchemeMigrationTest is Test {
         );
         (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
         bytes memory bnTee = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            msgBn,
+            _proofDigest(bnEnvelope, bnInputs),
+            uint64(block.timestamp)
         );
         bnReq.proofEnvelope = bnEnvelope;
         bnReq.proofPublicInputs = bnInputs;
@@ -1004,30 +1207,40 @@ contract ProofSchemeMigrationTest is Test {
         (ActionGate.ActionRequestV2 memory pqReqUnrouted, bytes32 msgPqUnrouted) = _buildProofEnvelopeRequestV2(
             MODEL_PQ, 302, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
+        bytes32[] memory expectedPqUnroutedInputs =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, MODEL_PQ);
         pqReqUnrouted.proofEnvelope = pqEnvelope;
-        pqReqUnrouted.proofPublicInputs = pqInputs;
+        pqReqUnrouted.proofPublicInputs = expectedPqUnroutedInputs;
         pqReqUnrouted.teeAttestation = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqUnrouted, keccak256(pqEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+            msgPqUnrouted,
+            _proofDigest(pqEnvelope, expectedPqUnroutedInputs),
+            uint64(block.timestamp)
         );
         ActionGate.GateResult memory pqUnroutedRes = gate.executeRequestV2(pqReqUnrouted);
         assertFalse(pqUnroutedRes.approved, "ActionGate deve falhar fechado quando PQ-STARK foi removido do roteador");
         assertEq(pqUnroutedRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
 
-        // 5. BN254 Groth16 continua operando normalmente no ActionGate.
+        // 5. BN254 Groth16 continua operando normalmente no ActionGate (com inputs vinculados).
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, address(_deployBoundBn254Adapter()));
         (ActionGate.ActionRequestV2 memory bnReq, bytes32 msgBn) = _buildProofEnvelopeRequestV2(
             MODEL_BN254, 303, ReasonCodes.PROOF_SCHEME_BN254_GROTH16, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
         );
-        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _loadRealBn254Proof();
+        (bytes memory bnEnvelope, bytes32[] memory bnInputs) = _makeBoundBn254Proof(msgBn, MODEL_BN254);
         bnReq.proofEnvelope = bnEnvelope;
         bnReq.proofPublicInputs = bnInputs;
         bnReq.teeAttestation = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BN254_GROTH16, msgBn, keccak256(bnEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BN254_GROTH16,
+            msgBn,
+            _proofDigest(bnEnvelope, bnInputs),
+            uint64(block.timestamp)
         );
         ActionGate.GateResult memory bnRes = gate.executeRequestV2(bnReq);
         assertTrue(bnRes.approved, "BN254 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
         assertEq(bnRes.reasonCode, ReasonCodes.APPROVED);
 
-        // 6. BLS12-381 Groth16 continua operando normalmente no ActionGate.
+        // 6. BLS12-381 Groth16 continua operando normalmente no ActionGate (com inputs vinculados).
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(_deployBoundBls12381Adapter()));
         (ActionGate.ActionRequestV2 memory blsReq, bytes32 msgBls) = _buildProofEnvelopeRequestV2(
             MODEL_BLS12,
             304,
@@ -1036,15 +1249,274 @@ contract ProofSchemeMigrationTest is Test {
             bytes32(0),
             bytes32(0)
         );
-        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _loadRealBls12381Proof();
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeBoundBls12381Proof(msgBls, MODEL_BLS12);
         blsReq.proofEnvelope = blsEnvelope;
         blsReq.proofPublicInputs = blsInputs;
         blsReq.teeAttestation = _makeTeeAttestation(
-            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBls, keccak256(blsEnvelope), uint64(block.timestamp)
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            msgBls,
+            _proofDigest(blsEnvelope, blsInputs),
+            uint64(block.timestamp)
         );
         ActionGate.GateResult memory blsRes = gate.executeRequestV2(blsReq);
         assertTrue(blsRes.approved, "BLS12-381 Groth16 deve continuar aprovado durante quarentena de PQ-STARK");
         assertEq(blsRes.reasonCode, ReasonCodes.APPROVED);
+    }
+
+    /// @notice Garante que `ActionGate._verifyProofEnvelopeCapability` bloqueia replay cross-action
+    ///         de `proposalHash`, `nonce` e `modelId` para BLS12-381 e PQ-STARK mesmo sob enclave TEE comprometido.
+    ///         Este teste consumidor falha deterministicamente se o vínculo de `proofPublicInputs` for removido.
+    function test_proof_envelope_rejects_cross_action_replay() public {
+        Bls12381VerifierAdapter boundBls = _deployBoundBls12381Adapter();
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, address(boundBls));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        router.registerSchemeVerifier(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, address(pqAdapter));
+        router.setSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ProofSchemeRouter.ProofSchemeStatus.ACTIVE, 0, true
+        );
+
+        bytes32 modelBlsAlt = keccak256("model-bls12-381-alt-replay");
+        bytes32 modelPqAlt = keccak256("model-pq-stark-alt-replay");
+        registry.setModel(modelBlsAlt, address(modelBls12));
+        registry.setModel(modelPqAlt, address(modelPq));
+
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.setProofSchemePolicy(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true
+        );
+        registry.bindModelProofScheme(MODEL_BLS12, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.bindModelProofScheme(modelBlsAlt, ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16);
+        registry.bindModelProofScheme(MODEL_PQ, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+        registry.bindModelProofScheme(modelPqAlt, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH);
+
+        // 0. Verifica `computeExpectedProofPublicInputs` para os 3 esquemas canônicos e falha fechada para desconhecido.
+        bytes32 sampleMsg = keccak256("sample-message-hash");
+        bytes32[] memory expBn =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BN254_GROTH16, sampleMsg, MODEL_BN254);
+        assertEq(expBn.length, 2);
+        assertEq(expBn[0], bytes32(uint256(sampleMsg) % BN254_R));
+        assertEq(expBn[1], bytes32(uint256(MODEL_BN254) % BN254_R));
+
+        bytes32[] memory expBls =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, sampleMsg, MODEL_BLS12);
+        assertEq(expBls.length, 2);
+        assertEq(expBls[0], bytes32(uint256(sampleMsg) % BLS12_381_R));
+        assertEq(expBls[1], bytes32(uint256(MODEL_BLS12) % BLS12_381_R));
+
+        bytes32[] memory expPq =
+            gate.computeExpectedProofPublicInputs(ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, sampleMsg, MODEL_PQ);
+        assertEq(expPq.length, 2);
+        assertEq(expPq[0], bytes32(uint256(sampleMsg) % STARK_P));
+        assertEq(expPq[1], bytes32(uint256(MODEL_PQ) % STARK_P));
+
+        vm.expectRevert(ActionGate.InvalidScheme.selector);
+        gate.computeExpectedProofPublicInputs(keccak256("UNSUPPORTED_SCHEME"), sampleMsg, MODEL_PQ);
+
+        bytes32 signerKey = keccak256(abi.encodePacked(ReasonCodes.SCHEME_ECDSA_SECP256K1, abi.encodePacked(signer)));
+        bytes32 altProposal = keccak256("proposal-cross-action-replay-002");
+
+        // 1. BLS12-381: ação legítima aprova; replay de proposalHash, nonce e modelId rejeitam com REJECTED_INVALID_PROOF.
+        (ActionGate.ActionRequestV2 memory blsValidReq, bytes32 msgBlsValid) = _buildProofEnvelopeRequestV2(
+            MODEL_BLS12,
+            1,
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+            gate.CAP_PROOF_ENVELOPE(),
+            bytes32(0),
+            bytes32(0)
+        );
+        (bytes memory blsEnvelope, bytes32[] memory blsInputs) = _makeBoundBls12381Proof(msgBlsValid, MODEL_BLS12);
+        bytes32 blsDigest = _proofDigest(blsEnvelope, blsInputs);
+        blsValidReq.proofEnvelope = blsEnvelope;
+        blsValidReq.proofPublicInputs = blsInputs;
+        blsValidReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgBlsValid, blsDigest, uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory blsOk = gate.executeRequestV2(blsValidReq);
+        assertTrue(blsOk.approved, "execucao BLS12-381 vinculada deve aprovar");
+        assertEq(blsOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 1);
+
+        // 1a. Replay alterando proposalHash (com TEE forjado/assinado para a nova ação).
+        {
+            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) =
+                _buildProofEnvelopeRequestV2WithProposal(
+                    altProposal,
+                    MODEL_BLS12,
+                    2,
+                    ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                    gate.CAP_PROOF_ENVELOPE(),
+                    bytes32(0),
+                    bytes32(0)
+                );
+            replayProp.proofEnvelope = blsEnvelope;
+            replayProp.proofPublicInputs = blsInputs;
+            replayProp.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgReplayProp, blsDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayProp);
+            assertFalse(res.approved, "replay BLS12-381 de proposalHash deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
+
+        // 1b. Replay alterando nonce (com TEE assinado para a nova ação).
+        {
+            (ActionGate.ActionRequestV2 memory replayNonce, bytes32 msgReplayNonce) = _buildProofEnvelopeRequestV2(
+                MODEL_BLS12,
+                2,
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0)
+            );
+            replayNonce.proofEnvelope = blsEnvelope;
+            replayNonce.proofPublicInputs = blsInputs;
+            replayNonce.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgReplayNonce, blsDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayNonce);
+            assertFalse(res.approved, "replay BLS12-381 de nonce deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
+
+        // 1c. Replay alterando modelId (com TEE assinado para a nova ação).
+        {
+            (ActionGate.ActionRequestV2 memory replayModel, bytes32 msgReplayModel) = _buildProofEnvelopeRequestV2(
+                modelBlsAlt,
+                2,
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0)
+            );
+            replayModel.proofEnvelope = blsEnvelope;
+            replayModel.proofPublicInputs = blsInputs;
+            replayModel.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_BLS12_381_GROTH16, msgReplayModel, blsDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayModel);
+            assertFalse(res.approved, "replay BLS12-381 de modelId deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 1);
+        }
+
+        // 2. PQ-STARK: ação legítima aprova; replay de proposalHash, nonce e modelId rejeitam com REJECTED_INVALID_PROOF.
+        (ActionGate.ActionRequestV2 memory pqValidReq, bytes32 msgPqValid) = _buildProofEnvelopeRequestV2(
+            MODEL_PQ, 2, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+        );
+        (bytes memory pqEnvelope, bytes32[] memory pqInputs) = _makeBoundPqStarkProof(msgPqValid, MODEL_PQ);
+        bytes32 pqDigest = _proofDigest(pqEnvelope, pqInputs);
+        pqValidReq.proofEnvelope = pqEnvelope;
+        pqValidReq.proofPublicInputs = pqInputs;
+        pqValidReq.teeAttestation = _makeTeeAttestation(
+            ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgPqValid, pqDigest, uint64(block.timestamp)
+        );
+        ActionGate.GateResult memory pqOk = gate.executeRequestV2(pqValidReq);
+        assertTrue(pqOk.approved, "execucao PQ-STARK vinculada deve aprovar");
+        assertEq(pqOk.reasonCode, ReasonCodes.APPROVED);
+        assertEq(gate.lastNonce(signerKey), 2);
+
+        // 2a. Replay PQ-STARK alterando proposalHash.
+        {
+            (ActionGate.ActionRequestV2 memory replayProp, bytes32 msgReplayProp) =
+                _buildProofEnvelopeRequestV2WithProposal(
+                    altProposal,
+                    MODEL_PQ,
+                    3,
+                    ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                    gate.CAP_PROOF_ENVELOPE(),
+                    bytes32(0),
+                    bytes32(0)
+                );
+            replayProp.proofEnvelope = pqEnvelope;
+            replayProp.proofPublicInputs = pqInputs;
+            replayProp.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgReplayProp, pqDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayProp);
+            assertFalse(res.approved, "replay PQ-STARK de proposalHash deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
+
+        // 2b. Replay PQ-STARK alterando nonce.
+        {
+            (ActionGate.ActionRequestV2 memory replayNonce, bytes32 msgReplayNonce) = _buildProofEnvelopeRequestV2(
+                MODEL_PQ, 3, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+            );
+            replayNonce.proofEnvelope = pqEnvelope;
+            replayNonce.proofPublicInputs = pqInputs;
+            replayNonce.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgReplayNonce, pqDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayNonce);
+            assertFalse(res.approved, "replay PQ-STARK de nonce deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
+
+        // 2c. Replay PQ-STARK alterando modelId.
+        {
+            (ActionGate.ActionRequestV2 memory replayModel, bytes32 msgReplayModel) = _buildProofEnvelopeRequestV2(
+                modelPqAlt,
+                3,
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                gate.CAP_PROOF_ENVELOPE(),
+                bytes32(0),
+                bytes32(0)
+            );
+            replayModel.proofEnvelope = pqEnvelope;
+            replayModel.proofPublicInputs = pqInputs;
+            replayModel.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgReplayModel, pqDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory res = gate.executeRequestV2(replayModel);
+            assertFalse(res.approved, "replay PQ-STARK de modelId deve ser rejeitado");
+            assertEq(res.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+            assertEq(gate.lastNonce(signerKey), 2);
+        }
+
+        // 3. Rejeição fail-closed para proofPublicInputs com comprimento != 2 e esquema sem módulo escalar registrado.
+        {
+            (ActionGate.ActionRequestV2 memory badLenReq, bytes32 msgBadLen) = _buildProofEnvelopeRequestV2(
+                MODEL_PQ, 3, ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+            );
+            bytes32[] memory singleInput = new bytes32[](1);
+            singleInput[0] = bytes32(uint256(msgBadLen) % STARK_P);
+            badLenReq.proofEnvelope = pqEnvelope;
+            badLenReq.proofPublicInputs = singleInput;
+            badLenReq.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH,
+                msgBadLen,
+                _proofDigest(pqEnvelope, singleInput),
+                uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory badLenRes = gate.executeRequestV2(badLenReq);
+            assertFalse(badLenRes.approved, "proofPublicInputs com length != 2 deve falhar fechado");
+            assertEq(badLenRes.reasonCode, ReasonCodes.REJECTED_INVALID_PROOF);
+
+            bytes32 unknownScheme = keccak256("PROOF_SCHEME_CUSTOM_NO_MODULUS");
+            bytes32 modelUnknown = keccak256("model-custom-no-modulus");
+            registry.setModel(modelUnknown, address(modelPq));
+            registry.setProofSchemePolicy(unknownScheme, ModelRegistry.ProofSchemeStatus.ACTIVE, 0, true);
+            registry.bindModelProofScheme(modelUnknown, unknownScheme);
+            (ActionGate.ActionRequestV2 memory unknownReq, bytes32 msgUnknown) = _buildProofEnvelopeRequestV2(
+                modelUnknown, 3, unknownScheme, gate.CAP_PROOF_ENVELOPE(), bytes32(0), bytes32(0)
+            );
+            unknownReq.proofEnvelope = pqEnvelope;
+            unknownReq.proofPublicInputs = pqInputs;
+            unknownReq.teeAttestation = _makeTeeAttestation(
+                ReasonCodes.PROOF_SCHEME_PQ_STARK_HASH, msgUnknown, pqDigest, uint64(block.timestamp)
+            );
+            ActionGate.GateResult memory unknownRes = gate.executeRequestV2(unknownReq);
+            assertFalse(unknownRes.approved, "esquema sem modulo escalar canonico deve falhar fechado");
+            assertEq(unknownRes.reasonCode, ReasonCodes.REJECTED_UNSUPPORTED_PROOF_SCHEME);
+        }
     }
 
     /// @notice Garante que `ProofSchemeRouter.verifyProofEnvelope` falha fechado com

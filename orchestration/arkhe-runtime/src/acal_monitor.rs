@@ -13,12 +13,13 @@ use std::time::Instant;
 #[cfg(feature = "cognition-full")]
 use arkhe_cognition_bridge::TelemetryInput;
 use arkhe_cognition_bridge::{
-    AcalBridgeIngestReport, AcalSchemaError, AcalTauLabel, AcalTelemetryIpc, CognitiveProposal,
-    ContextPolicy,
+    AcalBridgeIngestReport, AcalProvenance, AcalSchemaError, AcalTauLabel, AcalTelemetryIpc,
+    CognitiveProposal, ContextPolicy,
 };
 #[cfg(feature = "cognition-full")]
 use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
+use arkhe_federation_proto::{validate_acal_tau_discipline, AcalEpistemicAttestation};
 use arkhe_observability::{
     record_acal_ablation_state, record_acal_schema_rejection, record_acal_snapshot,
     AcalAblationModule, AcalMetricSnapshot, AcalSchemaRejectionReason, AcalTauDecisionStatus,
@@ -39,7 +40,8 @@ pub fn classify_acal_schema_error(err: &AcalSchemaError) -> AcalSchemaRejectionR
         }
         AcalSchemaError::MalformedField(_) => AcalSchemaRejectionReason::MalformedField,
         AcalSchemaError::InvalidAttestationSignature(_)
-        | AcalSchemaError::ReplayDetected { .. } => AcalSchemaRejectionReason::Other,
+        | AcalSchemaError::ReplayDetected { .. }
+        | AcalSchemaError::UngroundedSelfReport(_) => AcalSchemaRejectionReason::Other,
     }
 }
 
@@ -121,6 +123,7 @@ pub fn schema_error_reason_label(err: &AcalSchemaError) -> &'static str {
     match err {
         AcalSchemaError::InvalidSchemaVersion { .. } => "invalid_schema_version",
         AcalSchemaError::InvalidProvenanceTau { .. } => "invalid_provenance_tau",
+        AcalSchemaError::UngroundedSelfReport(_) => "ungrounded_self_report",
         AcalSchemaError::MalformedField(_) => "malformed_field",
         AcalSchemaError::InvalidAttestationSignature(_) => "invalid_attestation_signature",
         AcalSchemaError::ReplayDetected { .. } => "replay_detected",
@@ -593,6 +596,84 @@ pub trait AcalMonitor: Send + Sync {
 
     /// Abla o Self-Model de Processos, retornando `true` se o estado mudou.
     fn lesion_process_self_model(&self) -> bool;
+
+    /// Emite a atestação epistêmica ACAL (`AcalEpistemicAttestation`) derivada do estado corrente.
+    fn epistemic_attestation(&self) -> AcalEpistemicAttestation {
+        let snap = self.snapshot();
+        attestation_from_snapshot(&snap)
+    }
+
+    /// Valida em modo fail-closed se o estado ACAL corrente autoriza a emissão de `AuthorityToken`.
+    ///
+    /// Rejeita qualquer módulo ablatável lesionado (`!ablation_integrity_ok`), violação de
+    /// disciplina `τ` (`CONFIRMADO` sem `hardware_attested`) ou alegação textual de consciência fenomenal.
+    fn verify_authority_eligibility(&self) -> Result<AcalEpistemicAttestation, String> {
+        let attestation = self.epistemic_attestation();
+        verify_acal_attestation_for_authority(&attestation)?;
+        Ok(attestation)
+    }
+}
+
+/// Deriva uma [`AcalEpistemicAttestation`] canônica a partir de um [`AcalMonitorSnapshot`].
+#[must_use]
+pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAttestation {
+    let local_modules_ok = snap.schema_active
+        && snap.process_model_active
+        && snap.broadcast_active
+        && snap.metacognition_active;
+
+    if let Some(report) = snap.last_report.as_ref() {
+        let attestation_digest = match &report.provenance {
+            AcalProvenance::HardwareAttested { attestation_digest } => {
+                hex::decode(attestation_digest.trim())
+                    .unwrap_or_else(|_| attestation_digest.as_bytes().to_vec())
+            }
+            AcalProvenance::InMemorySimulation => Vec::new(),
+        };
+        let calibration_error_e6 =
+            u64::from(report.actual_focus_share_bps.abs_diff(report.reported_focus_share_bps))
+                .saturating_mul(100);
+        AcalEpistemicAttestation {
+            tau_label: report.tau_status.as_str().to_string(),
+            provenance: report.provenance.as_str().to_string(),
+            ablation_integrity_ok: local_modules_ok
+                && report.schema_active
+                && report.process_model_active
+                && report.broadcast_attended,
+            calibration_error_e6,
+            attestation_digest,
+        }
+    } else {
+        let tau_label = snap
+            .last_tau_label
+            .clone()
+            .unwrap_or_else(|| "DERIVADO".to_string());
+        let calibration_error_e6 = snap
+            .last_derived_noise_level
+            .map(|n| (n.clamp(0.0, 1.0) * 1_000_000.0) as u64)
+            .unwrap_or(0);
+        AcalEpistemicAttestation {
+            tau_label,
+            provenance: "in_memory_simulation".to_string(),
+            ablation_integrity_ok: local_modules_ok,
+            calibration_error_e6,
+            attestation_digest: Vec::new(),
+        }
+    }
+}
+
+/// Valida uma [`AcalEpistemicAttestation`] em modo fail-closed para emissão de `AuthorityToken`.
+pub fn verify_acal_attestation_for_authority(
+    attestation: &AcalEpistemicAttestation,
+) -> Result<(), String> {
+    validate_acal_tau_discipline(attestation).map_err(|e| e.to_string())?;
+    if !attestation.ablation_integrity_ok {
+        return Err(
+            "ACAL ablation integrity violated (ablation_integrity_ok=false): AuthorityToken emission blocked fail-closed"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Alias explícito de porta para o contrato observacional [`AcalMonitor`].

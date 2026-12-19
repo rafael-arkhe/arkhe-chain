@@ -14,8 +14,6 @@ pub use constitutional::{
     ConstitutionalEnvelope, ConstitutionalUpdatePackage, ConstitutionalValidationEvidence,
     ConstitutionalVerifier, GuardrailPolicyDelta, MAX_EPOCH_WINDOW, MIN_CONSTITUTIONAL_QUORUM,
 };
-#[allow(deprecated)]
-pub use gate::MetacognitiveGate;
 pub use gate::{
     evaluate_teleological_constraints, GateAction, GateDecision, InterruptAuthority,
     InterruptSignal, L4GovernanceGate, MetacognitiveProfile, TeleologicalVerdict,

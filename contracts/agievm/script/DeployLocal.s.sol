@@ -14,7 +14,7 @@ import {WormGraphCheckpointAnchor} from "../src/WormGraphCheckpointAnchor.sol";
 import {WormGraphReceiptAnchor} from "../src/WormGraphReceiptAnchor.sol";
 
 /// @title DeployLocal
-/// @notice Script Foundry determinístico para deploy local do AGIEVM com `SafetyPlane` real no Anvil.
+/// @notice Script Foundry determinístico para deploy local do AGIEVM com `SafetyPlane`, `SeamS6AxiomaticCore` e `SeamS7AuthorityVerifier` reais no Anvil.
 contract DeployLocal is Script {
     // Chave padrão da conta #0 do Anvil (uso exclusivo em desenvolvimento local).
     uint256 internal constant ANVIL_DEFAULT_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;

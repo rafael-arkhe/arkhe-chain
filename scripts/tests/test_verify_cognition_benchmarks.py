@@ -261,6 +261,164 @@ class VerifyCognitionBenchmarksTests(unittest.TestCase):
         errors = bench.verify_against_baseline(out, out, baseline)
         self.assertTrue(any("IIT Φ" in e for e in errors))
 
+    def _sample_runtime_anti_mimicry_report(
+        self,
+        coupled_overrides=None,
+        lesioned_overrides=None,
+        neg_overrides=None,
+    ):
+        digest = "c" * 64
+        coupled_details = {
+            "schema_version": bench.ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION,
+            "case_id": "acal-http-01-coupled-baseline",
+            "case_kind": "coupled",
+            "provenance": bench.PROVENANCE_RUNTIME_HTTP_OBSERVED,
+            "tau_status": bench.TAU_STATUS_RUNTIME_UNATTESTED,
+            "tau_label": "REPORTADO",
+            "criteria_tau_label": "HIPÓTESE",
+            "http_endpoint": "/v1/acal/evaluate",
+            "http_status": 200,
+            "error_code": None,
+            "lesion_target": "none",
+            "seed_count": 20,
+            "expect_fail_closed": False,
+            "fail_closed_triggered": False,
+            "causal_coupling_verified": True,
+            "coupled_effective_noise_mean": 0.045,
+            "notes": "baseline HTTP acoplado",
+        }
+        if coupled_overrides:
+            coupled_details.update(coupled_overrides)
+
+        lesioned_details = {
+            "schema_version": bench.ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION,
+            "case_id": "acal-http-02-lesion-metacognition",
+            "case_kind": "lesioned",
+            "provenance": bench.PROVENANCE_RUNTIME_HTTP_OBSERVED,
+            "tau_status": bench.TAU_STATUS_RUNTIME_UNATTESTED,
+            "tau_label": "DERIVADO",
+            "criteria_tau_label": "HIPÓTESE",
+            "http_endpoint": "/v1/acal/evaluate",
+            "http_status": 200,
+            "error_code": None,
+            "lesion_target": "lesion_metacognition",
+            "seed_count": 20,
+            "expect_fail_closed": False,
+            "fail_closed_triggered": False,
+            "causal_coupling_verified": True,
+            "coupled_effective_noise_mean": 0.045,
+            "lesioned_effective_noise_mean": 0.31,
+            "welch_t_statistic": 18.4,
+            "p_value_upper_bound": 1e-6,
+            "notes": "lesão metacognitiva HTTP",
+        }
+        if lesioned_overrides:
+            lesioned_details.update(lesioned_overrides)
+
+        neg_details = {
+            "schema_version": bench.ACAL_RUNTIME_ANTI_MIMICRY_SCHEMA_VERSION,
+            "case_id": "acal-http-04-anti-mimicry-ungrounded-focus",
+            "case_kind": "anti_mimicry_negative_control",
+            "provenance": bench.PROVENANCE_RUNTIME_HTTP_OBSERVED,
+            "tau_status": bench.TAU_STATUS_RUNTIME_UNATTESTED,
+            "tau_label": "REPORTADO",
+            "criteria_tau_label": "DERIVADO",
+            "http_endpoint": "/v1/acal/evaluate",
+            "http_status": 422,
+            "error_code": "ACAL_SCHEMA_INVALID",
+            "lesion_target": "anti_mimicry_ungrounded_focus",
+            "seed_count": 1,
+            "expect_fail_closed": True,
+            "fail_closed_triggered": True,
+            "causal_coupling_verified": False,
+            "notes": "controle negativo anti-mimetismo",
+        }
+        if neg_overrides:
+            neg_details.update(neg_overrides)
+
+        cases = [
+            {
+                "record_type": "case",
+                "suite_version": "cognition-bench/v2",
+                "case_id": d["case_id"],
+                "domain": bench.ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN,
+                "engine_id": "arkhe-runtime/http-acal-loopback/v1",
+                "capability_tier": "runtime-http-unattested",
+                "passed": True,
+                "score_bps": 10000,
+                "output_digest": digest,
+                "worker_record_digest": digest,
+                "details": d,
+            }
+            for d in (coupled_details, lesioned_details, neg_details)
+        ]
+        summary = {
+            "record_type": "summary",
+            "suite_version": "cognition-bench/v2",
+            "capability_tier": "runtime-http-unattested",
+            "claim_boundary": (
+                "ephemeral loopback HTTP ACAL runtime validation only (RuntimeObservadoNaoAtestado); "
+                "does not demonstrate causal validity or AGI capability"
+            ),
+            "total_cases": len(cases),
+            "passed_cases": len(cases),
+            "overall_score_bps": 10000,
+            "domains": {
+                bench.ACAL_RUNTIME_ANTI_MIMICRY_DOMAIN: {
+                    "total": len(cases),
+                    "passed": len(cases),
+                    "mean_score_bps": 10000,
+                }
+            },
+            "suite_digest": digest,
+        }
+        return "\n".join(json.dumps(r, ensure_ascii=False) for r in [*cases, summary]) + "\n"
+
+    def test_acal_runtime_anti_mimicry_valid_report_passes(self):
+        out = self._sample_runtime_anti_mimicry_report()
+        self.assertEqual(bench.verify_runtime_anti_mimicry_report(out, out), [])
+
+    def test_acal_runtime_anti_mimicry_rejects_ungrounded_self_report(self):
+        # Se um auto-relato sintético sem acoplamento causal passar com 200 OK
+        # sem disparar rejeição fail-closed (422 ACAL_SCHEMA_INVALID), o verificador DEVE falhar.
+        out = self._sample_runtime_anti_mimicry_report(
+            neg_overrides={
+                "http_status": 200,
+                "error_code": None,
+                "fail_closed_triggered": False,
+                "causal_coupling_verified": True,
+            }
+        )
+        errors = bench.verify_runtime_anti_mimicry_report(out, out)
+        self.assertTrue(
+            any("ungrounded self-report" in e for e in errors),
+            f"esperava erro de controle anti-mimetismo, obtido: {errors}",
+        )
+        self.assertTrue(
+            any("422 ACAL_SCHEMA_INVALID" in e for e in errors),
+            f"esperava erro exigindo 422 ACAL_SCHEMA_INVALID, obtido: {errors}",
+        )
+
+    def test_acal_runtime_anti_mimicry_rejects_confirmado_and_phi(self):
+        out_conf = self._sample_runtime_anti_mimicry_report(
+            coupled_overrides={"tau_label": "CONFIRMADO"}
+        )
+        errors_conf = bench.verify_runtime_anti_mimicry_report(out_conf, out_conf)
+        self.assertTrue(any("CONFIRMADO" in e for e in errors_conf))
+
+        out_phi = self._sample_runtime_anti_mimicry_report(
+            lesioned_overrides={"notes": "metric Φ=0.7"}
+        )
+        errors_phi = bench.verify_runtime_anti_mimicry_report(out_phi, out_phi)
+        self.assertTrue(any("IIT Φ" in e for e in errors_phi))
+
+    def test_acal_runtime_anti_mimicry_rejects_in_memory_tau_status_mixing(self):
+        out = self._sample_runtime_anti_mimicry_report(
+            coupled_overrides={"tau_status": bench.TAU_STATUS_IN_MEMORY}
+        )
+        errors = bench.verify_runtime_anti_mimicry_report(out, out)
+        self.assertTrue(any(bench.TAU_STATUS_RUNTIME_UNATTESTED in e for e in errors))
+
     def test_refutes_uncalibrated_or_regressed_acal_parity(self):
         # 1. Null brier_score_ppm or ece_bps on comparative ACAL case must fail closed.
         out, baseline = self._sample_acal_pair(
