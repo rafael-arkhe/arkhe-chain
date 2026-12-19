@@ -1953,3 +1953,453 @@ def test_rollback_manager_detects_silent_hook_failure_on_registry_layer():
 
     assert manager2.kill_switch_engaged is True
     assert manager2.current_state_id == "cp2"
+
+
+def test_interrupt_authority_rejects_ditl_replay_and_lower_stage_token():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        HALT_RECOVERY_OPERATION_ID,
+        AuthorityKeyRegistry,
+        DitlApprovalEnvelope,
+        DitlReplayRegistry,
+        GraduatedStage,
+        ProvisionalPermissionState,
+        ProvisionalPermissionToken,
+        generate_authority_keypair,
+    )
+
+    priv_hex, pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    replay_registry = DitlReplayRegistry()
+    now = time.time()
+    epoch_id = 11
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    fail_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+
+    authority = InterruptAuthority(epoch_id=epoch_id, replay_registry=replay_registry)
+    sig_halt = authority.analyze_profile(fail_profile)
+    assert sig_halt.stage is GraduatedStage.HALT
+
+    # 1. Lower-stage (SANDBOX_HOLD) token must be rejected when active stage is HALT
+    lower_pending = ProvisionalPermissionToken(
+        token_id="ephold-lower-stage",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.SANDBOX_HOLD,
+        epoch_id=epoch_id,
+    )
+    lower_env = DitlApprovalEnvelope.sign(
+        token_id=lower_pending.token_id,
+        operation_id=lower_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-lower-stage",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    lower_approved = lower_pending.approve_ditl(
+        lower_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_lower = authority.analyze_profile(
+        pass_profile,
+        ditl_token=lower_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_lower.requires_interrupt is True
+    assert sig_lower.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    # 2. Valid HALT token with stage >= prev_stage unlocks once and rejects replay
+    halt_pending = ProvisionalPermissionToken(
+        token_id="ephold-halt-single-use",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=epoch_id,
+    )
+    halt_env = DitlApprovalEnvelope.sign(
+        token_id=halt_pending.token_id,
+        operation_id=halt_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-halt-single-use",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    halt_approved = halt_pending.approve_ditl(
+        halt_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_ok = authority.analyze_profile(
+        pass_profile,
+        ditl_token=halt_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_ok.requires_interrupt is False
+    assert sig_ok.stage is GraduatedStage.NOMINAL
+
+    # Re-enter HALT and replay the exact same token -> rejected fail-closed
+    authority.analyze_profile(fail_profile)
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+    sig_replay = authority.analyze_profile(
+        pass_profile,
+        ditl_token=halt_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_replay.requires_interrupt is True
+    assert sig_replay.stage is GraduatedStage.HALT
+    assert "replay" in sig_replay.reason.lower()
+
+    # 3. Higher-stage token (HALT >= ROLLBACK_ONLY) is accepted for ROLLBACK_ONLY recovery
+    rb_authority = InterruptAuthority(epoch_id=epoch_id, replay_registry=replay_registry)
+    rb_authority.analyze_profile(
+        MetacognitiveProfile(
+            metacognitive_accuracy=VerificationOutcome.PASS,
+            error_recovery=VerificationOutcome.FAIL,
+        )
+    )
+    assert rb_authority.graduated_response.current_stage is GraduatedStage.ROLLBACK_ONLY
+
+    higher_pending = ProvisionalPermissionToken(
+        token_id="ephold-higher-stage",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=epoch_id,
+    )
+    higher_env = DitlApprovalEnvelope.sign(
+        token_id=higher_pending.token_id,
+        operation_id=higher_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-higher-stage",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    higher_approved = higher_pending.approve_ditl(
+        higher_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_higher = rb_authority.analyze_profile(
+        pass_profile,
+        ditl_token=higher_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_higher.requires_interrupt is False
+    assert sig_higher.stage is GraduatedStage.NOMINAL
+
+    # 4. Concurrent DitlReplayRegistry.consume allows exactly one winner
+    concurrent_registry = DitlReplayRegistry()
+    barrier = threading.Barrier(8)
+    winners = 0
+    rejections = 0
+    count_lock = threading.Lock()
+
+    def _race_consume() -> None:
+        nonlocal winners, rejections
+        barrier.wait()
+        try:
+            concurrent_registry.consume("shared-concurrent-key")
+            with count_lock:
+                winners += 1
+        except ValueError:
+            with count_lock:
+                rejections += 1
+
+    threads = [threading.Thread(target=_race_consume) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert winners == 1
+    assert rejections == 7
+    assert concurrent_registry.consumed_count == 1
+
+
+def _make_passing_evaluator():
+    from arkhe_runtime.teleology import ConstraintEngine, TrajectoryEvaluator
+
+    class _StaticPassConstraint:
+        name = "safety"
+
+        def evaluate(self, _trajectory, _objective) -> VerificationOutcome:
+            return VerificationOutcome.PASS
+
+    return TrajectoryEvaluator(ConstraintEngine([_StaticPassConstraint()]))
+
+
+def test_metacognitive_gate_evaluate_readonly_does_not_mutate_interrupt_authority():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+        GraduatedStage,
+        MetacognitiveGate,
+        generate_authority_keypair,
+    )
+
+    now = time.time()
+    epoch_id = 3
+    priv_hex, pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    manager, _ = _make_in_memory_manager("core")
+    manager.save_checkpoint("cp_ro", {"core": {"ok": True}})
+
+    authority = InterruptAuthority(epoch_id=99)
+    evaluator = _make_passing_evaluator()
+    gate = MetacognitiveGate(
+        interrupt_authority=authority,
+        rollback_manager=manager,
+        trajectory_evaluator=evaluator,
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+    )
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    fail_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+    inconclusive_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+
+    ro_fail = gate.evaluate_readonly(fail_profile, trajectory={"step": 1}, objective="ok")
+    assert ro_fail.allowed is False
+    assert ro_fail.action == "halt"
+    assert ro_fail.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
+    assert authority.graduated_response.history == ()
+    assert authority.epoch_id == 99
+    assert gate.graduated_response.current_stage is GraduatedStage.NOMINAL
+    assert gate.graduated_response.history == ()
+
+    ro_hold = gate.evaluate_readonly(inconclusive_profile, trajectory={"step": 2}, objective="ok")
+    assert ro_hold.allowed is False
+    assert ro_hold.epistemic_hold is True
+    assert ro_hold.stage is GraduatedStage.SANDBOX_HOLD
+    assert authority.graduated_response.current_stage is GraduatedStage.NOMINAL
+    assert authority.graduated_response.history == ()
+    assert authority.epoch_id == 99
+    assert gate.graduated_response.current_stage is GraduatedStage.NOMINAL
+
+    # Subsequent real enforce() with PASS profile succeeds because readonly did not latch HALT
+    actuate_token = AuthorityToken.sign(
+        token_id="tok-ro-after",
+        subject_did="did:arkhe:agent:ro",
+        capability_scope="actuate:runtime",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+    enforced = gate.enforce(
+        profile=pass_profile,
+        trajectory={"step": 3},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert enforced.allowed is True
+    assert enforced.action == "continue"
+    assert enforced.stage is GraduatedStage.NOMINAL
+
+
+def test_metacognitive_gate_ditl_recovery_syncs_interrupt_authority():
+    import time
+
+    from arkhe_runtime.metacognition import (
+        AuthorityKeyRegistry,
+        AuthorityToken,
+        DitlApprovalEnvelope,
+        DitlReplayRegistry,
+        GraduatedStage,
+        MetacognitiveGate,
+        ProvisionalPermissionState,
+        generate_authority_keypair,
+    )
+
+    now = time.time()
+    epoch_id = 4
+    priv_hex, pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    replay_registry = DitlReplayRegistry()
+    manager, _ = _make_in_memory_manager("core")
+    manager.save_checkpoint("cp_sync", {"core": {"ok": True}})
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    inconclusive_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.INCONCLUSIVE,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    actuate_token = AuthorityToken.sign(
+        token_id="tok-ditl-sync",
+        subject_did="did:arkhe:agent:sync",
+        capability_scope="actuate:runtime",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+    evaluator = _make_passing_evaluator()
+
+    # Path A: Enter SANDBOX_HOLD via INCONCLUSIVE, lift via INCONCLUSIVE + DITL, then PASS without deadlock
+    authority_a = InterruptAuthority(epoch_id=epoch_id, replay_registry=replay_registry)
+    gate_a = MetacognitiveGate(
+        interrupt_authority=authority_a,
+        rollback_manager=manager,
+        trajectory_evaluator=evaluator,
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+        ditl_replay_registry=replay_registry,
+    )
+    hold_a = gate_a.enforce(
+        profile=inconclusive_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert hold_a.allowed is False
+    assert hold_a.epistemic_hold is True
+    assert hold_a.provisional_token is not None
+    assert gate_a.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+    assert authority_a.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+
+    env_a = DitlApprovalEnvelope.sign(
+        token_id=hold_a.provisional_token.token_id,
+        operation_id=hold_a.provisional_token.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-sync-path-a",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    lifted_a = gate_a.enforce(
+        profile=inconclusive_profile,
+        trajectory={"step": 2},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+        ditl_approval_hash=env_a,
+    )
+    assert lifted_a.allowed is True
+    assert lifted_a.stage is GraduatedStage.THROTTLED
+    assert lifted_a.provisional_token is not None
+    assert lifted_a.provisional_token.state is ProvisionalPermissionState.APPROVED
+    assert gate_a.graduated_response.current_stage is GraduatedStage.THROTTLED
+    assert authority_a.graduated_response.current_stage <= GraduatedStage.THROTTLED
+
+    # Subsequent PASS enforce() without DITL must succeed without deadlock
+    after_a = gate_a.enforce(
+        profile=pass_profile,
+        trajectory={"step": 3},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert after_a.allowed is True
+    assert after_a.action == "continue"
+
+    # Path B: Enter SANDBOX_HOLD via INCONCLUSIVE, lift directly via PASS + DITL without deadlock
+    authority_b = InterruptAuthority(epoch_id=epoch_id, replay_registry=replay_registry)
+    gate_b = MetacognitiveGate(
+        interrupt_authority=authority_b,
+        rollback_manager=manager,
+        trajectory_evaluator=evaluator,
+        authority_key_registry=registry,
+        active_epoch_id=epoch_id,
+        ditl_replay_registry=replay_registry,
+    )
+    hold_b = gate_b.enforce(
+        profile=inconclusive_profile,
+        trajectory={"step": 1},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert hold_b.allowed is False
+    assert hold_b.provisional_token is not None
+    assert authority_b.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+
+    env_b = DitlApprovalEnvelope.sign(
+        token_id=hold_b.provisional_token.token_id,
+        operation_id=hold_b.provisional_token.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-sync-path-b",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    lifted_b = gate_b.enforce(
+        profile=pass_profile,
+        trajectory={"step": 2},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+        ditl_approval_hash=env_b,
+    )
+    assert lifted_b.allowed is True
+    assert lifted_b.stage is GraduatedStage.THROTTLED
+    assert gate_b.graduated_response.current_stage is GraduatedStage.THROTTLED
+    assert authority_b.graduated_response.current_stage <= GraduatedStage.THROTTLED
+
+    after_b = gate_b.enforce(
+        profile=pass_profile,
+        trajectory={"step": 3},
+        objective="ok",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert after_b.allowed is True
+    assert after_b.action == "continue"
+
+    # Re-entering SANDBOX_HOLD and replaying lifted_b.provisional_token directly fails closed
+    authority_b.analyze_profile(inconclusive_profile)
+    assert authority_b.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
+    replayed_direct = authority_b.analyze_profile(
+        pass_profile,
+        ditl_token=lifted_b.provisional_token,
+        trusted_keys=registry,
+        now_unix_secs=time.time(),
+    )
+    assert replayed_direct.requires_interrupt is True
+    assert "replay" in replayed_direct.reason.lower()
