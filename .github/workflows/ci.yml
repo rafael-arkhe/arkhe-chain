@@ -145,6 +145,12 @@ jobs:
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: python scripts/record_gate.py cosmwasm-wasm32 -- cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p bn254-groth16-verifier -p metacognitive-gate -p proof-scheme-router -p receipt-anchor -p xclock-heartbeat-supervisor
+      - name: Verify ArkheSwapGuardV1 Solana program compiles and passes unit tests
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml --all-targets
+          cargo test --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml
+          cargo clippy --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml --all-targets -- -D warnings
       - name: Verify arkhe-verify-core feature matrix and arkhe-kernel minimal TCB
         run: |
           set -euo pipefail

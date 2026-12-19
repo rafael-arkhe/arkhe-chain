@@ -12,6 +12,11 @@ process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-api-tokens-
 execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
 
 const { handle } = await import('../lib/http.mjs');
+const {
+  applyOptimisticTokenMint,
+  applyOptimisticTokenRevoke,
+  resolveCallerTokensViewState,
+} = await import('../lib/api-tokens.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003';
 const cookies = {};
@@ -218,4 +223,221 @@ test('API tokens proxy: config, validation, minting, and revocation without sign
       expires_at: minted.data.expiresAt,
     });
   });
+});
+
+test('test_api_tokens_panel_hydrates_and_revokes_after_reload', async t => {
+  await login('owner');
+
+  const now = Math.floor(Date.now() / 1000);
+  const store = [
+    {
+      token_id: 'nc_preexisting_active_01',
+      label: 'deploy-bot',
+      seat: 'prod-core-01',
+      subject: 'deploy-bot',
+      scopes: ['verify:read', 'billing:read'],
+      created_at: now - 300,
+      expires_at: now + 3300,
+      revoked_at: null,
+      // Intentionally injected secret fields that MUST be stripped by listCallerTokens.
+      token: 'arkhe_ct_leaked_secret_9999',
+      secret: 'raw_secret_xyz',
+      bearer: 'Bearer leak_should_never_surface',
+    },
+    {
+      token_id: 'nc_preexisting_revoked_02',
+      label: 'old-runner',
+      seat: 'ci-runner-02',
+      subject: 'old-runner',
+      scopes: ['verify:read'],
+      created_at: now - 7200,
+      expires_at: now - 3600,
+      revoked_at: now - 5400,
+    },
+  ];
+  let listMode = 'ok';
+  const revokeCalls = [];
+
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      if (req.method === 'GET' && req.url === '/v1/auth/tokens') {
+        if (listMode === '404') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: '' }));
+          return;
+        }
+        if (listMode === '501') {
+          res.writeHead(501, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'TOKEN_LIST_UNSUPPORTED' }));
+          return;
+        }
+        if (listMode === '500') {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Erro interno no cofre de tokens.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ tokens: store }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/auth/revoke') {
+        revokeCalls.push(parsed);
+        const match = store.find(item => item.token_id === parsed.token_id);
+        if (match) {
+          match.revoked_at = Math.floor(Date.now() / 1000);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ revoked: true, token_id: parsed.token_id }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+
+  await new Promise(resolve => mockServer.listen(0, '127.0.0.1', resolve));
+  const { port } = mockServer.address();
+  const prevUrl = process.env.ARKHE_PROVENANCE_API_URL;
+  const prevAuth = process.env.ARKHE_PROVENANCE_AUTH_TOKEN;
+  process.env.ARKHE_PROVENANCE_API_URL = `http://127.0.0.1:${port}`;
+  process.env.ARKHE_PROVENANCE_AUTH_TOKEN = 'operator-session-token';
+
+  t.after(() => {
+    mockServer.close();
+    if (prevUrl === undefined) delete process.env.ARKHE_PROVENANCE_API_URL;
+    else process.env.ARKHE_PROVENANCE_API_URL = prevUrl;
+    if (prevAuth === undefined) delete process.env.ARKHE_PROVENANCE_AUTH_TOKEN;
+    else process.env.ARKHE_PROVENANCE_AUTH_TOKEN = prevAuth;
+  });
+
+  // 1. Fresh mount / reload hydrates pre-existing tokens without minting and never exposes secrets.
+  const firstLoad = await request('credentials/tokens', { user: 'owner' });
+  assert.equal(firstLoad.status, 200);
+  assert.equal(firstLoad.data.status, 'ok');
+  assert.equal(firstLoad.data.tokens.length, 2);
+
+  const serialized = JSON.stringify(firstLoad.data);
+  assert.equal(serialized.includes('arkhe_ct_leaked_secret_9999'), false);
+  assert.equal(serialized.includes('raw_secret_xyz'), false);
+  assert.equal(serialized.includes('Bearer leak_should_never_surface'), false);
+  assert.equal('token' in firstLoad.data.tokens[0], false);
+  assert.equal('secret' in firstLoad.data.tokens[0], false);
+  assert.equal('bearer' in firstLoad.data.tokens[0], false);
+
+  const activeEntry = firstLoad.data.tokens.find(item => item.token_id === 'nc_preexisting_active_01');
+  assert.ok(activeEntry);
+  assert.equal(activeEntry.label, 'deploy-bot');
+  assert.deepEqual(activeEntry.scopes, ['verify:read', 'billing:read']);
+  assert.equal(activeEntry.created_at, now - 300);
+  assert.equal(activeEntry.expires_at, now + 3300);
+  assert.equal(activeEntry.revoked_at, null);
+
+  const hydratedView = resolveCallerTokensViewState({
+    isPending: false,
+    isError: false,
+    data: firstLoad.data,
+  });
+  assert.equal(hydratedView.kind, 'ready');
+  assert.equal(hydratedView.activeCount, 1);
+  assert.equal(hydratedView.tokens.length, 2);
+
+  // Optimistic mint update must also never persist raw secret fields into the token list cache.
+  const optimisticAfterMint = applyOptimisticTokenMint(firstLoad.data, {
+    token_id: 'nc_fresh_mint_03',
+    label: 'qa-bot',
+    seat: 'prod-core-01',
+    subject: 'qa-bot',
+    scopes: ['verify:read'],
+    created_at: now,
+    expires_at: now + 900,
+    revoked_at: null,
+    token: 'arkhe_ct_one_time_secret_only',
+  });
+  assert.equal(JSON.stringify(optimisticAfterMint).includes('arkhe_ct_one_time_secret_only'), false);
+  assert.equal(optimisticAfterMint.tokens[0].token_id, 'nc_fresh_mint_03');
+
+  // 2. Revoking a token loaded via listing sends the exact token_id and reflects revoked status.
+  const revokeRes = await request('credentials/tokens/revoke', {
+    method: 'POST',
+    user: 'owner',
+    data: { tokenId: activeEntry.token_id, expiresAt: activeEntry.expires_at },
+  });
+  assert.equal(revokeRes.status, 200);
+  assert.equal(revokeRes.data.revoked, true);
+  assert.equal(revokeRes.data.tokenId, 'nc_preexisting_active_01');
+  assert.deepEqual(revokeCalls.at(-1), {
+    token_id: 'nc_preexisting_active_01',
+    expires_at: activeEntry.expires_at,
+  });
+
+  const optimisticRevoked = applyOptimisticTokenRevoke(firstLoad.data, activeEntry.token_id, now + 10);
+  const optimisticView = resolveCallerTokensViewState({
+    isPending: false,
+    isError: false,
+    data: optimisticRevoked,
+  });
+  assert.equal(optimisticView.kind, 'ready');
+  assert.equal(optimisticView.activeCount, 0);
+
+  // Simulate another reload after revocation: server state confirms revoked_at is set.
+  const reloadedAfterRevoke = await request('credentials/tokens', { user: 'owner' });
+  assert.equal(reloadedAfterRevoke.status, 200);
+  const reloadedEntry = reloadedAfterRevoke.data.tokens.find(
+    item => item.token_id === 'nc_preexisting_active_01',
+  );
+  assert.ok(reloadedEntry);
+  assert.ok(typeof reloadedEntry.revoked_at === 'number' && reloadedEntry.revoked_at > 0);
+  const reloadedView = resolveCallerTokensViewState({
+    isPending: false,
+    isError: false,
+    data: reloadedAfterRevoke.data,
+  });
+  assert.equal(reloadedView.kind, 'ready');
+  assert.equal(reloadedView.activeCount, 0);
+
+  // 3. Listing failures (404, 501, 500) expose explicit pt-BR error state instead of "nenhum token".
+  for (const [mode, expectedStatus, expectedListStatus] of [
+    ['404', 404, 'unavailable'],
+    ['501', 501, 'unavailable'],
+    ['500', 502, 'error'],
+  ]) {
+    listMode = mode;
+    const failed = await request('credentials/tokens', { user: 'owner' });
+    assert.equal(failed.status, expectedStatus);
+    assert.equal(failed.data.status, expectedListStatus);
+    assert.ok(typeof failed.data.error === 'string' && failed.data.error.length > 0);
+    assert.equal(/nenhum\s+token/i.test(failed.data.error), false);
+
+    const errorViewFromPayload = resolveCallerTokensViewState({
+      isPending: false,
+      isError: false,
+      data: failed.data,
+    });
+    assert.equal(errorViewFromPayload.kind, 'error');
+    assert.equal(errorViewFromPayload.errorMessage, failed.data.error);
+
+    const errorViewFromQuery = resolveCallerTokensViewState({
+      isPending: false,
+      isError: true,
+      error: new Error(failed.data.error),
+    });
+    assert.equal(errorViewFromQuery.kind, 'error');
+    assert.equal(errorViewFromQuery.errorMessage, failed.data.error);
+  }
+
+  // 4. Panel consumer contract: hydrates via canonical endpoint, no localStorage, no volatile useState([]).
+  const panelSource = readFileSync(join(cwd, 'components/api-tokens-panel.tsx'), 'utf8');
+  assert.match(panelSource, /api<CallerTokensListResult>\('credentials\/tokens'\)/);
+  assert.match(panelSource, /resolveCallerTokensViewState/);
+  assert.match(panelSource, /applyOptimisticTokenMint/);
+  assert.match(panelSource, /applyOptimisticTokenRevoke/);
+  assert.equal(panelSource.includes('localStorage'), false);
+  assert.equal(panelSource.includes('sessionStorage'), false);
+  assert.equal(/useState<SessionNonce\[\]>\(\[\]\)/.test(panelSource), false);
+  assert.equal(/\bfetch\(/.test(panelSource), false);
 });

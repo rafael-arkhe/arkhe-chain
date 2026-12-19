@@ -17,7 +17,12 @@ from .graduated_response import (
     authority_pubkey_hex_from_private_hex,
     generate_authority_keypair,
 )
-from .interrupt import InterruptAuthority, InterruptSignal, MetacognitiveProfile
+from .interrupt import (
+    HALT_RECOVERY_OPERATION_ID,
+    InterruptAuthority,
+    InterruptSignal,
+    MetacognitiveProfile,
+)
 from .rollback import (
     Checkpoint,
     CheckpointHandle,
@@ -30,6 +35,7 @@ from .rollback import (
 __all__ = [
     "AUTHORITY_TOKEN_SIGNATURE_DOMAIN",
     "DITL_APPROVAL_SIGNATURE_DOMAIN",
+    "HALT_RECOVERY_OPERATION_ID",
     "AuthorityKeyRegistry",
     "AuthorityToken",
     "AuthorityTokenError",

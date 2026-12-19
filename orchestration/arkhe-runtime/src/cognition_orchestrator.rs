@@ -11,7 +11,7 @@ use crate::{
     acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{
-        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthPolicy,
         SCOPE_COGNITION_EXECUTE,
     },
     http_error::{resolve_locale, HttpApiError},
@@ -1235,6 +1235,16 @@ impl CognitiveEndpoint {
         }
     }
 
+    /// Constrói `CognitiveEndpoint` com a política unificada de autenticação HMAC delegada.
+    pub fn with_auth(engine: Arc<dyn CognitiveOrchestrationEngine>, auth: HttpAuthPolicy) -> Self {
+        Self {
+            engine,
+            token: auth.static_dev_token,
+            delegation_key: auth.delegation_key,
+            allow_static_dev_token: auth.allow_static_dev_token,
+        }
+    }
+
     pub fn with_delegated_auth(
         mut self,
         delegation_key: Option<Vec<u8>>,
@@ -1449,13 +1459,162 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
     .with_state(endpoint)
 }
 
+/// Nome da variável de ambiente que controla a exposição HTTP das rotas cognitivas e de calibração.
+pub const COGNITION_HTTP_MODE_ENV: &str = "ARKHE_COGNITION_HTTP_MODE";
+
+/// Modo de exposição da superfície HTTP cognitiva e de calibração no `arkhe-runtime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveHttpMode {
+    Enabled,
+    Disabled,
+}
+
+impl CognitiveHttpMode {
+    /// Lê [`COGNITION_HTTP_MODE_ENV`] do ambiente em modo fail-closed.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var(COGNITION_HTTP_MODE_ENV).ok();
+        Self::from_env_value(raw.as_deref())
+    }
+
+    /// Interpreta o valor de `ARKHE_COGNITION_HTTP_MODE` em modo fail-closed.
+    ///
+    /// Valores aceitos: `enabled`, `disabled` ou ausente/vazio (padrão `Disabled`).
+    /// Qualquer outro valor aborta a inicialização em modo fail-closed.
+    pub fn from_env_value(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(Self::Disabled);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!(
+                "FAIL_CLOSED: valor inválido para {COGNITION_HTTP_MODE_ENV} '{other}' (esperado: enabled ou disabled)"
+            )),
+        }
+    }
+}
+
+/// Facade configurável fail-closed que encapsula os endpoints HTTP `/v1/calibration/*`
+/// e `/v1/cognition/*` compartilhando `CalibrationProjectionService` e autenticação unificada.
+pub struct CognitiveHttpSurface {
+    calibration: Arc<crate::calibration::CalibrationEndpoint>,
+    cognition: Arc<CognitiveEndpoint>,
+}
+
+impl CognitiveHttpSurface {
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed.
+    ///
+    /// Em modo [`CognitiveHttpMode::Disabled`], retorna `Ok(None)`.
+    /// Em modo [`CognitiveHttpMode::Enabled`], exige `CalibrationProjectionService` presente
+    /// e ao menos uma credencial válida em [`HttpAuthPolicy`] (`ARKHE_RUNTIME_DELEGATION_KEY`
+    /// ou `allow_static_dev_token=true` com token não vazio), abortando em modo fail-closed
+    /// caso qualquer dependência esteja ausente.
+    pub fn try_from_state<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        Self::try_from_state_with_runtime_deps(
+            mode,
+            calibration_service,
+            gate,
+            store,
+            auth,
+            HashMap::new(),
+            None,
+        )
+    }
+
+    /// Constrói a facade cognitiva a partir do estado do runtime em modo fail-closed,
+    /// propagando a allowlist de chaves de avaliadores `shadow-rsi` e o `AcalMonitor` compartilhado.
+    pub fn try_from_state_with_runtime_deps<R, S>(
+        mode: CognitiveHttpMode,
+        calibration_service: Option<Arc<CalibrationProjectionService>>,
+        gate: ContainmentGate<R>,
+        store: Arc<S>,
+        auth: HttpAuthPolicy,
+        trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+        acal_monitor: Option<Arc<dyn AcalMonitor>>,
+    ) -> Result<Option<Self>, String>
+    where
+        R: PolicyResolver + Send + Sync + 'static,
+        S: CognitiveEvidenceStore + Send + Sync + 'static,
+    {
+        if mode == CognitiveHttpMode::Disabled {
+            return Ok(None);
+        }
+
+        let Some(calibration_service) = calibration_service else {
+            return Err(format!(
+                "FAIL_CLOSED: CalibrationProjectionService é obrigatório quando {COGNITION_HTTP_MODE_ENV}=enabled"
+            ));
+        };
+
+        if !auth.has_valid_credential() {
+            return Err(format!(
+                "FAIL_CLOSED: ARKHE_RUNTIME_DELEGATION_KEY é obrigatória quando {COGNITION_HTTP_MODE_ENV}=enabled e allow_static_dev_token=false"
+            ));
+        }
+
+        let mut orchestrator = DeterministicCognitiveOrchestrator::new(gate, store)
+            .with_calibration_provider(
+                Arc::clone(&calibration_service) as Arc<dyn CohortCalibrationProvider>
+            )
+            .with_trusted_evaluator_keys(trusted_evaluator_keys);
+        if let Some(monitor) = acal_monitor {
+            orchestrator = orchestrator.with_acal_monitor(monitor);
+        }
+        let orchestrator = Arc::new(orchestrator);
+        let calibration = Arc::new(crate::calibration::CalibrationEndpoint::with_auth(
+            calibration_service,
+            auth.clone(),
+        ));
+        let cognition = Arc::new(CognitiveEndpoint::with_auth(orchestrator, auth));
+
+        Ok(Some(Self {
+            calibration,
+            cognition,
+        }))
+    }
+
+    /// Retorna referência ao endpoint de calibração encapsulado.
+    pub fn calibration_endpoint(&self) -> &Arc<crate::calibration::CalibrationEndpoint> {
+        &self.calibration
+    }
+
+    /// Retorna referência ao endpoint cognitivo encapsulado.
+    pub fn cognitive_endpoint(&self) -> &Arc<CognitiveEndpoint> {
+        &self.cognition
+    }
+
+    /// Monta o roteador combinado das nove rotas `/v1/calibration/*` e `/v1/cognition/*`.
+    pub fn router(&self) -> Router {
+        crate::calibration::router_raw(Arc::clone(&self.calibration))
+            .merge(router_raw(Arc::clone(&self.cognition)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arkhe_core::evidence::EvidenceCommitter;
+    use arkhe_core::{
+        evidence::EvidenceCommitter,
+        work::{RequestIdentity, WorkIntentType},
+    };
+    use arkhe_governance::PolicyVerdict;
     use arkhe_learning::dream_rsi::{
         host_eval_signing_message, HostShadowTraceAttestationPayload, HOST_TRACE_ATTESTATION_KIND,
         HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
+    use arkhe_runtime_client::{
+        sign_delegated_runtime_token, DelegatedRuntimeTokenClaims, RUNTIME_SCOPE_EVIDENCE_READ,
+        RUNTIME_TOKEN_AUDIENCE,
     };
     use arkhe_world_model::{CausalEdge, CausalGraph, Intervention};
     use axum::{
@@ -1464,14 +1623,21 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use std::{
-        collections::HashMap,
+        collections::{BTreeSet, HashMap},
         sync::{
             atomic::{AtomicUsize, Ordering},
             Mutex,
         },
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use tower::ServiceExt;
+
+    struct AllowAllResolver;
+    impl PolicyResolver for AllowAllResolver {
+        fn resolve(&self, _: &WorkIntent, _: &PolicyBinding) -> PolicyVerdict {
+            PolicyVerdict::Allow
+        }
+    }
 
     struct AllowAllAuthorizer;
 
@@ -2104,6 +2270,165 @@ mod tests {
         ) -> Result<Digest32, CognitiveOrchestrationError> {
             persist_via_committer(self, record, kind, subject, policy_digest).await
         }
+    }
+
+    #[tokio::test]
+    async fn cognition_ground_rejects_mismatched_actor_tenant() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let orchestrator = Arc::new(DeterministicCognitiveOrchestrator::new(
+            ContainmentGate::new(AllowAllResolver),
+            store,
+        ));
+        let delegation_key = b"cognition-actor-binding-key-32byte".to_vec();
+        let app = router(Arc::new(
+            CognitiveEndpoint::new(orchestrator, "static-dev-unused")
+                .with_delegated_auth(Some(delegation_key.clone()), false),
+        ));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let make_token = |tenant_id: &str, scope: &str, jti: &str| {
+            sign_delegated_runtime_token(
+                &DelegatedRuntimeTokenClaims {
+                    tenant_id: tenant_id.into(),
+                    iss: "arkhe-control-plane".into(),
+                    aud: RUNTIME_TOKEN_AUDIENCE.into(),
+                    scope: scope.into(),
+                    iat: now - 5,
+                    exp: now + 120,
+                    jti: jti.into(),
+                },
+                &delegation_key,
+            )
+            .unwrap()
+        };
+
+        let rag_payload = |tenant: &str| {
+            serde_json::to_vec(&RagGroundRequest {
+                tenant: tenant.into(),
+                subject: "auditor".into(),
+                query: "containment gate".into(),
+                answer: "ContainmentGate exige evidências admitidas".into(),
+                documents: vec![RagDocumentInput {
+                    id: "doc-1".into(),
+                    tenant: tenant.into(),
+                    text: "Containment gate exige evidências admitidas".into(),
+                }],
+                top_k: Some(1),
+                evidence_refs: vec![],
+                protected_intent: None,
+                policy: None,
+            })
+            .unwrap()
+        };
+
+        // 1. Token delegado com escopo `evidence:read` deve ser bloqueado com 403 INSUFFICIENT_SCOPE.
+        let read_only_token = make_token("tenant-alpha", RUNTIME_SCOPE_EVIDENCE_READ, "jti-cog-1");
+        let scope_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_resp.status(), StatusCode::FORBIDDEN);
+        let scope_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(scope_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(scope_body["code"], "INSUFFICIENT_SCOPE");
+        assert_eq!(scope_body["required_scope"], SCOPE_COGNITION_EXECUTE);
+
+        // 2. Token delegado `cognition:execute` de `tenant-alpha` tentando operar em `tenant-beta` -> 403 ACTOR_MISMATCH.
+        let exec_token = make_token("tenant-alpha", SCOPE_COGNITION_EXECUTE, "jti-cog-2");
+        let mismatch_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-beta")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let mismatch_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(mismatch_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 3. Mesmo token tentando `/v1/cognition/plan` com `intent.requested_by` divergente -> 403 ACTOR_MISMATCH.
+        let plan_mismatch_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/plan")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(
+                        serde_json::to_vec(&ConstrainedPlanRequest {
+                            intent: WorkIntent {
+                                requested_by: "tenant-beta".into(),
+                                intent_type: WorkIntentType::DraftDocument,
+                                target: Digest32([0x11; 32]),
+                                parameters_digest: Digest32([0x22; 32]),
+                                context: vec![],
+                                context_refs: vec![],
+                                request_identity: RequestIdentity::new(b"plan-mismatch"),
+                                claimed_created_at: now,
+                            },
+                            task: Some(PlanningTask {
+                                task_id: "dag-1".into(),
+                                nodes: vec!["step-1".into()],
+                                dependencies: vec![],
+                                protected_nodes: BTreeSet::new(),
+                            }),
+                            candidate_plan_json: None,
+                            candidate_evidence_ref: None,
+                            initial_facts: vec![],
+                            evidence_refs: vec![],
+                            policy: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_mismatch_resp.status(), StatusCode::FORBIDDEN);
+        let plan_mismatch_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(plan_mismatch_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_mismatch_body["code"], "ACTOR_MISMATCH");
+
+        // 4. Token delegado `cognition:execute` com `tenant` coincidente com `auth.actor` -> 200 OK.
+        let ok_resp = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("/v1/cognition/rag/ground")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {exec_token}"))
+                    .body(Body::from(rag_payload("tenant-alpha")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

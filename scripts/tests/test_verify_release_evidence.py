@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sys
 import tempfile
@@ -17,7 +18,65 @@ import verify_release_evidence as ev  # noqa: E402
 COMMIT_SHA = "cebf25e00ac253fb63615bc8073fb97ac382f1a7"
 VALID_SHA256 = "75b5f3bf13bce601aacc851d4966eef6739d48c03ddffbed68babd62776ae812"
 VALID_ATTESTATION_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-VALID_SIG_HEX = "ab" * 64
+TEST_ED25519_SEED = bytes(range(1, 33))
+
+
+def _ed25519_point_compress(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    z_inv = pow(z, -1, ev._ED25519_P)
+    x_aff = (x * z_inv) % ev._ED25519_P
+    y_aff = (y * z_inv) % ev._ED25519_P
+    return (y_aff | ((x_aff & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed25519_sign_digest(seed: bytes, payload_sha256: str) -> tuple[str, str]:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pubkey = _ed25519_point_compress(ev._ed25519_scalar_mult(a, ev._ED25519_B))
+    message = payload_sha256.encode("ascii")
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % ev._ED25519_L
+    r_bytes = _ed25519_point_compress(ev._ed25519_scalar_mult(r, ev._ED25519_B))
+    k = (
+        int.from_bytes(hashlib.sha512(r_bytes + pubkey + message).digest(), "little")
+        % ev._ED25519_L
+    )
+    s = (r + k * a) % ev._ED25519_L
+    return pubkey.hex(), (r_bytes + s.to_bytes(32, "little")).hex()
+
+
+def _make_cosign_dsse_bundle(name: str, digest: str) -> dict:
+    statement = {
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{"name": name, "digest": {"sha256": digest}}],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {},
+    }
+    return {
+        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        "verificationMaterial": {"certificate": {"rawBytes": ""}},
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64.b64encode(json.dumps(statement).encode("utf-8")).decode("ascii"),
+            "signatures": [],
+        },
+    }
+
+
+def _write_signed_bundle(directory: Path, filename: str, bundle: dict) -> Path:
+    cosign_name = f"{filename}.sigstore.json"
+    sig = bundle.get("signature")
+    if isinstance(sig, dict) and sig.get("signature_scheme") == "cosign-oidc-bundle-v0.3":
+        sig["cosign_bundle_path"] = cosign_name
+        (directory / cosign_name).write_text(
+            json.dumps(_make_cosign_dsse_bundle(filename, sig["payload_sha256"])),
+            encoding="utf-8",
+        )
+    path = directory / filename
+    path.write_text(json.dumps(bundle), encoding="utf-8")
+    return path
 
 
 def _make_acal_attestation(**overrides) -> dict:
@@ -37,7 +96,8 @@ def _sign_bundle(
     *,
     signer_identity: str = "external-verifier@acme.example",
     scheme: str = "cosign-oidc-bundle-v0.3",
-    cosign_bundle_path: str | None = None,
+    cosign_bundle_path: str | None = "bundle.json.sigstore.json",
+    ed25519_seed: bytes = TEST_ED25519_SEED,
 ) -> dict:
     bundle = dict(payload)
     digest = ev.compute_canonical_payload_sha256(bundle)
@@ -57,7 +117,7 @@ def _sign_bundle(
             sig["cosign_bundle_path"] = cosign_bundle_path
     else:
         sig["public_key_id"] = "acme-kms-key-01"
-        sig["signature_hex"] = VALID_SIG_HEX
+        _, sig["signature_hex"] = _ed25519_sign_digest(ed25519_seed, digest)
     bundle["signature"] = sig
     return bundle
 
@@ -83,6 +143,7 @@ def _make_m1_payload(**overrides) -> dict:
         "independence_confirmed": True,
         "clean_environment_confirmed": True,
         "no_private_secrets_confirmed": True,
+        "packages_cognitive_modules": False,
     }
     base.update(overrides)
     return base
@@ -502,7 +563,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 "podman.json": _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
             }
             for filename, bundle in non_acal_bundles.items():
-                (ledger / filename).write_text(json.dumps(bundle), encoding="utf-8")
+                _write_signed_bundle(ledger, filename, bundle)
 
             missing_acal = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -514,9 +575,10 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 missing_acal["error_codes"],
             )
 
-            (ledger / "acal.json").write_text(
-                json.dumps(_sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "acal.json",
+                _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
             )
             with_acal = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -555,9 +617,10 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
 
             # Adding M1 unlocks technical_preview while commercial_ga stays blocked
-            (ledger / "m1.json").write_text(
-                json.dumps(_sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "m1.json",
+                _sign_bundle(_make_m1_payload(), signer_identity="auditor@acme.org"),
             )
             tp_ready = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
@@ -566,9 +629,10 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertEqual(tp_ready["missing_gates"], [])
 
             # Adding Windows attestation still keeps commercial_ga blocked
-            (ledger / "windows.json").write_text(
-                json.dumps(_sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "windows.json",
+                _sign_bundle(_make_windows_payload(), signer_identity="ci@arkhe.org"),
             )
             ga_still_blocked = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -586,19 +650,20 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
 
             # Populate M4, Salesforce, On-Prem — commercial_ga still blocked without Podman 22-vector bundle
-            (ledger / "m4.json").write_text(
-                json.dumps(_sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "m4.json",
+                _sign_bundle(_make_m4_payload(), signer_identity="cfo@acme.org"),
             )
-            (ledger / "sf.json").write_text(
-                json.dumps(
-                    _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org")
-                ),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "sf.json",
+                _sign_bundle(_make_salesforce_payload(), signer_identity="ci@arkhe.org"),
             )
-            (ledger / "onprem.json").write_text(
-                json.dumps(_sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "onprem.json",
+                _sign_bundle(_make_onprem_payload(), signer_identity="ops@acme.org"),
             )
             ga_missing_podman = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -610,13 +675,15 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             )
 
             # Populate Podman 22-vector bundle and ACAL epistemic qualification bundle — commercial_ga passes!
-            (ledger / "podman.json").write_text(
-                json.dumps(_sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "podman.json",
+                _sign_bundle(_make_podman_payload(), signer_identity="ops@acme.org"),
             )
-            (ledger / "acal.json").write_text(
-                json.dumps(_sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org")),
-                encoding="utf-8",
+            _write_signed_bundle(
+                ledger,
+                "acal.json",
+                _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
             )
             full_eval = ev.evaluate_release_train(
                 root, release_tag="v0.1.0-rc.1", tier=ev.TIER_COMMERCIAL_GA
@@ -648,7 +715,7 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
                 "acal.json": _sign_bundle(_make_acal_payload(), signer_identity="ci@arkhe.org"),
             }
             for filename, bundle in canonical_bundles.items():
-                (ledger / filename).write_text(json.dumps(bundle), encoding="utf-8")
+                _write_signed_bundle(ledger, filename, bundle)
 
             default_eval = ev.evaluate_release_train(root, release_tag="v0.1.0-rc.1")
             self.assertTrue(default_eval["eligible_for_release"], msg=default_eval)
@@ -820,14 +887,13 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             root = Path(td)
             ledger = root / "evidence" / "release-ledger"
             ledger.mkdir(parents=True)
-            (ledger / "m1.json").write_text(
-                json.dumps(
-                    _sign_bundle(
-                        _make_m1_payload(packages_cognitive_modules=True),
-                        signer_identity="auditor@acme.org",
-                    )
+            _write_signed_bundle(
+                ledger,
+                "m1.json",
+                _sign_bundle(
+                    _make_m1_payload(packages_cognitive_modules=True),
+                    signer_identity="auditor@acme.org",
                 ),
-                encoding="utf-8",
             )
             tp_blocked = ev.evaluate_release_train(
                 root, release_tag="v0.2.0-alpha.1", tier=ev.TIER_TECHNICAL_PREVIEW
@@ -835,6 +901,206 @@ class VerifyReleaseEvidenceTests(unittest.TestCase):
             self.assertFalse(tp_blocked["eligible_for_release"])
             self.assertIn("M1", tp_blocked["missing_gates"])
             self.assertIn("EVIDENCE_ACAL_ATTESTATION_MISSING", tp_blocked["error_codes"])
+
+    def test_acal_qualification_rejects_zero_signature_and_zero_digests(self) -> None:
+        # 1. Valid real Ed25519 signature over payload_sha256 passes when trusted key is provided
+        valid_payload = _make_acal_payload(
+            tau_label="CONFIRMADO",
+            criteria_tau_label="CONFIRMADO",
+            runtime_hardware_attested=True,
+            runtime_attestation_sha256=VALID_SHA256,
+        )
+        valid_digest = ev.compute_canonical_payload_sha256(valid_payload)
+        pubkey_hex, _ = _ed25519_sign_digest(TEST_ED25519_SEED, valid_digest)
+        trusted_pubkeys = {"acme-kms-key-01": pubkey_hex}
+
+        valid_ed25519 = _sign_bundle(
+            valid_payload,
+            signer_identity="auditor@acme.org",
+            scheme="ed25519-detached-v1",
+        )
+        res_valid = ev.verify_evidence_bundle(valid_ed25519, trusted_pubkeys=trusted_pubkeys)
+        self.assertTrue(res_valid["ok"], msg=res_valid["errors"])
+
+        # 2. All-zero Ed25519 signature + ZERO_SHA256 digests + non-independent signer are rejected
+        forged_payload = _make_acal_payload(
+            tau_label="CONFIRMADO",
+            criteria_tau_label="CONFIRMADO",
+            runtime_hardware_attested=True,
+            runtime_attestation_sha256=ev.ZERO_SHA256,
+            ablation_report_sha256=ev.ZERO_SHA256,
+        )
+        forged_bundle = _sign_bundle(
+            forged_payload,
+            signer_identity="rafael-arkhe",
+            scheme="ed25519-detached-v1",
+        )
+        forged_bundle["signature"]["signature_hex"] = "0" * 128
+        res_forged = ev.verify_evidence_bundle(forged_bundle, trusted_pubkeys=trusted_pubkeys)
+        self.assertFalse(res_forged["ok"])
+        self.assertIn(ev.EVIDENCE_SIGNATURE_CRYPTO_INVALID, res_forged["error_codes"])
+        self.assertIn(ev.EVIDENCE_ZERO_SHA256_FORBIDDEN, res_forged["error_codes"])
+        self.assertIn("EVIDENCE_INDEPENDENCE_VIOLATION", res_forged["error_codes"])
+        self.assertIn("EVIDENCE_ACAL_UNATTESTED_CONFIRMADO_FORBIDDEN", res_forged["error_codes"])
+
+        # 3. Real-looking non-zero hex that is NOT a valid Ed25519 signature also fails closed
+        fake_sig_bundle = _sign_bundle(
+            valid_payload,
+            signer_identity="auditor@acme.org",
+            scheme="ed25519-detached-v1",
+        )
+        fake_sig_bundle["signature"]["signature_hex"] = "ab" * 64
+        res_fake = ev.verify_evidence_bundle(fake_sig_bundle, trusted_pubkeys=trusted_pubkeys)
+        self.assertFalse(res_fake["ok"])
+        self.assertIn(ev.EVIDENCE_SIGNATURE_CRYPTO_INVALID, res_fake["error_codes"])
+
+        # 4. Valid Ed25519 signature without trusted_pubkeys fails closed
+        res_untrusted = ev.verify_evidence_bundle(valid_ed25519)
+        self.assertFalse(res_untrusted["ok"])
+        self.assertIn(ev.EVIDENCE_SIGNATURE_CRYPTO_INVALID, res_untrusted["error_codes"])
+
+        # 5. cosign-oidc-bundle-v0.3 without cosign_bundle_path fails closed
+        missing_cosign = _sign_bundle(
+            _make_acal_payload(),
+            signer_identity="auditor@acme.org",
+            scheme="cosign-oidc-bundle-v0.3",
+            cosign_bundle_path=None,
+        )
+        res_no_cosign = ev.verify_evidence_bundle(missing_cosign)
+        self.assertFalse(res_no_cosign["ok"])
+        self.assertIn("EVIDENCE_COSIGN_BUNDLE_PATH_INVALID", res_no_cosign["error_codes"])
+
+    def test_m1_rejects_omitted_cognitive_flag_and_subfloor_tau(self) -> None:
+        # 1. Omitting packages_cognitive_modules on M1 fails closed
+        omitted_payload = _make_m1_payload()
+        del omitted_payload["packages_cognitive_modules"]
+        omitted_bundle = _sign_bundle(omitted_payload, signer_identity="auditor@acme.org")
+        res_omitted = ev.verify_evidence_bundle(omitted_bundle)
+        self.assertFalse(res_omitted["ok"])
+        self.assertIn(ev.EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING, res_omitted["error_codes"])
+
+        # 2. Subfloor tau_floor (< 0.05) and non-finite tau_floor are rejected
+        for bad_tau in (0.0, 0.01, 0.0499, float("nan"), float("inf"), float("-inf")):
+            subfloor_bundle = _sign_bundle(
+                _make_m1_payload(
+                    packages_cognitive_modules=True,
+                    acal_epistemic_attestation=_make_acal_attestation(tau_floor=bad_tau),
+                ),
+                signer_identity="auditor@acme.org",
+            )
+            res_subfloor = ev.verify_evidence_bundle(subfloor_bundle)
+            self.assertFalse(res_subfloor["ok"], msg=f"Expected tau_floor={bad_tau!r} to fail")
+            self.assertIn(
+                ev.EVIDENCE_ACAL_TAU_FLOOR_INVALID,
+                res_subfloor["error_codes"],
+                msg=f"tau_floor={bad_tau!r}",
+            )
+
+        # 3. Exact boundary tau_floor=0.05 passes
+        boundary_bundle = _sign_bundle(
+            _make_m1_payload(
+                packages_cognitive_modules=True,
+                acal_epistemic_attestation=_make_acal_attestation(tau_floor=0.05),
+            ),
+            signer_identity="auditor@acme.org",
+        )
+        res_boundary = ev.verify_evidence_bundle(boundary_bundle)
+        self.assertTrue(res_boundary["ok"], msg=res_boundary["errors"])
+
+    def test_verifiers_ast_and_sys_modules_tcb_isolation(self) -> None:
+        import ast
+        from types import ModuleType
+        from unittest import mock
+
+        verifier_files = (
+            ROOT / "scripts" / "verify_release_evidence.py",
+            ROOT / "integrations" / "arkhe-python-runtime" / "src" / "arkhe_verify" / "__init__.py",
+            ROOT / "python" / "arkhe-attestation" / "src" / "arkhe_attestation" / "gate.py",
+        )
+        for path in verifier_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module)
+            leaked = [
+                mod
+                for mod in sorted(imported)
+                if any(
+                    mod == prefix or mod.startswith(f"{prefix}.")
+                    for prefix in ev.FORBIDDEN_PRODUCER_MODULE_PREFIXES
+                )
+                or (
+                    (mod == "agi_core" or mod.startswith("agi_core."))
+                    and mod not in ev.ALLOWED_AGI_CORE_MODULES
+                )
+            ]
+            self.assertEqual(leaked, [], msg=f"Forbidden producer imports in {path}: {leaked}")
+
+        for forbidden_mod in ("arkhe_runtime", "arkhe", "agi_core.copilot", "agi_n1_copilot"):
+            with mock.patch.dict(sys.modules, {forbidden_mod: ModuleType(forbidden_mod)}):
+                with self.assertRaisesRegex(AssertionError, ev.EVIDENCE_TCB_ISOLATION_VIOLATION):
+                    ev.verify_evidence_bundle(_sign_bundle(_make_m1_payload()))
+
+    def test_rejects_observational_telemetry_payload_as_signed_proof_or_confirmado(self) -> None:
+        # 1. Explicit observational telemetry marker must be rejected even on signed bundle
+        telemetry_bundle = _sign_bundle(
+            _make_m1_payload(evidence_kind="observational_telemetry"),
+            signer_identity="auditor@acme.org",
+        )
+        res_kind = ev.verify_evidence_bundle(telemetry_bundle)
+        self.assertFalse(res_kind["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_kind["error_codes"])
+
+        # 2. telemetry_only=True must be rejected fail-closed
+        telemetry_only_bundle = _sign_bundle(
+            _make_m1_payload(telemetry_only=True),
+            signer_identity="auditor@acme.org",
+        )
+        res_flag = ev.verify_evidence_bundle(telemetry_only_bundle)
+        self.assertFalse(res_flag["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_flag["error_codes"])
+
+        # 3. Unsigned observational telemetry claiming CONFIRMADO fails closed with both barriers
+        unsigned_telemetry_confirmado = {
+            "schema": ev.SCHEMA_M1,
+            "authority": False,
+            "gate": "M1",
+            "evidence_kind": "telemetry",
+            "epistemic_label": "CONFIRMADO",
+            "packages_cognitive_modules": True,
+        }
+        res_unsigned = ev.verify_evidence_bundle(unsigned_telemetry_confirmado)
+        self.assertFalse(res_unsigned["ok"])
+        self.assertIn(ev.EVIDENCE_TELEMETRY_AS_PROOF_FORBIDDEN, res_unsigned["error_codes"])
+        self.assertIn("EVIDENCE_ACAL_CONFIRMADO_UNATTESTED", res_unsigned["error_codes"])
+
+        # 4. SignedAttestationGate.verify_receipt rejects observational telemetry fail-closed
+        att_src = str(ROOT / "python" / "arkhe-attestation" / "src")
+        if att_src not in sys.path:
+            sys.path.insert(0, att_src)
+        from arkhe_attestation.gate import SignedAttestationGate
+
+        gate = object.__new__(SignedAttestationGate)
+        gate.public_key = b"\x01" * 32
+        self.assertFalse(
+            gate.verify_receipt(
+                tool="simulate",
+                intent_type="Simulate",
+                arguments_json="{}",
+                request_id="req-telemetry",
+                receipt={
+                    "decision": "Allow",
+                    "evidence_kind": "observational_telemetry",
+                    "epistemic_label": "CONFIRMADO",
+                    "signature_hex": "00" * 64,
+                    "public_key_hex": "01" * 32,
+                },
+            )
+        )
 
 
 if __name__ == "__main__":

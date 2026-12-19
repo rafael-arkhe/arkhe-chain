@@ -6,7 +6,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 8;
 
 /// Limite global padrão de conexões TCP concorrentes aceitas pelo listener.
 pub const DEFAULT_MAX_TOTAL_CONNECTIONS: usize = 128;
+
+/// Número máximo de endereços IP rastreados simultaneamente para falhas de assinatura.
+pub const MAX_TRACKED_FAILURE_IPS: usize = 16_384;
 
 const HANDSHAKE_V2_DOMAIN: &[u8] = b"ARKHE-P2P-HANDSHAKE-V2:";
 const HEADER_AND_BODY_LEN: usize = 64; // 4 + 1 + 1 + 2 + 32 + 8 + 16
@@ -228,12 +231,35 @@ impl P2pHandshakeV2 {
 
 /// Contrato de validação fail-closed para admissão de conexões P2P v2 na borda.
 pub trait P2pHandshakeValidator: Send + Sync {
-    /// Valida ACL, rate limit e autenticidade do quadro [`P2pHandshakeV2`] antes de alocar frames de 4 MiB.
+    /// Valida o quadro [`P2pHandshakeV2`] antes de alocar frames de 4 MiB.
+    ///
+    /// # Pré-condição de ordenação
+    ///
+    /// Implementações devem executar as etapas nesta ordem estrita para impedir
+    /// lockout de validadores autorizados por pacotes forjados não autenticados:
+    /// 1. Verificação da janela temporal (`verify_timestamp`, O(1) sem alocação);
+    /// 2. Verificação de ACL fail-closed para `sender_pubkey` (O(1));
+    /// 3. Verificação da assinatura Ed25519 (`verify_signature`) antes de debitar
+    ///    qualquer estado associado à chave pública;
+    /// 4. Aplicação do limite de taxa (`rate_limiter`), contabilizando apenas
+    ///    tráfego autenticado do próprio peer.
     fn validate_handshake(
         &self,
         handshake: &P2pHandshakeV2,
         now_secs: u64,
     ) -> Result<[u8; 32], HandshakeError>;
+
+    /// Valida o quadro [`P2pHandshakeV2`] aplicando controle de taxa pré-autenticação por `source_ip`
+    /// e registrando falhas de assinatura por IP antes de debitar qualquer cota por `sender_pubkey`.
+    fn validate_handshake_from_ip(
+        &self,
+        handshake: &P2pHandshakeV2,
+        source_ip: IpAddr,
+        now_secs: u64,
+    ) -> Result<[u8; 32], HandshakeError> {
+        let _ = source_ip;
+        self.validate_handshake(handshake, now_secs)
+    }
 }
 
 /// Escreve um quadro binário [`P2pHandshakeV2`] (128 bytes) no stream assíncrono sem alocação de heap.
@@ -269,6 +295,8 @@ pub async fn read_handshake_v2<R: AsyncRead + Unpin>(
 struct IpLimiterState {
     per_ip: HashMap<IpAddr, usize>,
     total: usize,
+    signature_failures: HashMap<IpAddr, u64>,
+    signature_failure_order: VecDeque<IpAddr>,
 }
 
 /// Controlador de conexões TCP concorrentes por endereço IP e teto global.
@@ -324,6 +352,34 @@ impl IpConnectionLimiter {
     /// Retorna o total de conexões concorrentes ativas no listener.
     pub fn active_total(&self) -> usize {
         self.state.lock().map(|s| s.total).unwrap_or(0)
+    }
+
+    /// Registra uma falha de verificação de assinatura Ed25519 para `ip`,
+    /// retornando o total acumulado de falhas para esse endereço.
+    pub fn record_signature_failure(&self, ip: IpAddr) -> u64 {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        if let Some(count) = state.signature_failures.get_mut(&ip) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if state.signature_failures.len() >= MAX_TRACKED_FAILURE_IPS {
+            if let Some(oldest) = state.signature_failure_order.pop_front() {
+                state.signature_failures.remove(&oldest);
+            }
+        }
+        state.signature_failure_order.push_back(ip);
+        state.signature_failures.insert(ip, 1);
+        1
+    }
+
+    /// Retorna o total acumulado de falhas de assinatura registradas para `ip`.
+    pub fn signature_failures_for_ip(&self, ip: IpAddr) -> u64 {
+        self.state
+            .lock()
+            .map(|s| s.signature_failures.get(&ip).copied().unwrap_or(0))
+            .unwrap_or(0)
     }
 }
 
@@ -412,5 +468,18 @@ mod tests {
         drop(g_b);
         assert_eq!(limiter.active_for_ip(ip_a), 0);
         assert_eq!(limiter.active_total(), 0);
+    }
+
+    #[test]
+    fn test_ip_connection_limiter_records_signature_failures_per_ip() {
+        let limiter = IpConnectionLimiter::new(2, 4);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        assert_eq!(limiter.signature_failures_for_ip(ip_a), 0);
+        assert_eq!(limiter.record_signature_failure(ip_a), 1);
+        assert_eq!(limiter.record_signature_failure(ip_a), 2);
+        assert_eq!(limiter.signature_failures_for_ip(ip_a), 2);
+        assert_eq!(limiter.signature_failures_for_ip(ip_b), 0);
     }
 }
