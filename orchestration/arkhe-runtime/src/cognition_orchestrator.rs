@@ -1458,6 +1458,8 @@ pub struct CognitiveEndpoint {
     pub token: String,
     pub delegation_key: Option<Vec<u8>>,
     pub allow_static_dev_token: bool,
+    pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<crate::http_auth::FencingEpochGuard>,
 }
 
 impl CognitiveEndpoint {
@@ -1467,6 +1469,8 @@ impl CognitiveEndpoint {
             token: token.into(),
             delegation_key: None,
             allow_static_dev_token: true,
+            jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(crate::http_auth::FencingEpochGuard::default()),
         }
     }
 
@@ -1477,6 +1481,8 @@ impl CognitiveEndpoint {
             token: auth.static_dev_token,
             delegation_key: auth.delegation_key,
             allow_static_dev_token: auth.allow_static_dev_token,
+            jti_replay_cache: auth.jti_replay_cache,
+            fencing_epoch_guard: auth.fencing_epoch_guard,
         }
     }
 
@@ -1565,7 +1571,9 @@ async fn require_cognition_auth(
             allow_static_dev_token: ep.allow_static_dev_token,
             static_token: &ep.token,
             static_actor: "cognition-static-dev",
-            jti_replay_cache: None,
+            jti_replay_cache: &ep.jti_replay_cache,
+            fencing_epoch_guard: &ep.fencing_epoch_guard,
+            require_fencing_epoch: false,
         },
         locale,
     )?;

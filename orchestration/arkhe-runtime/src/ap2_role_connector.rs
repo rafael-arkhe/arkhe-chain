@@ -8,8 +8,8 @@
 
 use crate::{
     http_auth::{
-        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, HttpAuthConfig,
-        JtiReplayCache,
+        authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy, FencingEpochGuard,
+        HttpAuthConfig, JtiReplayCache,
     },
     http_error::{resolve_locale, HttpApiError},
     portable_wer::{InMemoryEd25519Signer, WerSigner},
@@ -1142,7 +1142,9 @@ fn authenticate_ap2_service_request(
             allow_static_dev_token: false,
             static_token: "",
             static_actor: "",
-            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+            jti_replay_cache: &auth_config.jti_replay_cache,
+            fencing_epoch_guard: &auth_config.fencing_epoch_guard,
+            require_fencing_epoch: false,
         },
         locale,
     )?;
@@ -1376,7 +1378,9 @@ fn authenticate_proxy_request(
             allow_static_dev_token: auth_config.allow_static_dev_token,
             static_token: &auth_config.static_token,
             static_actor: &auth_config.static_actor,
-            jti_replay_cache: Some(&auth_config.jti_replay_cache),
+            jti_replay_cache: &auth_config.jti_replay_cache,
+            fencing_epoch_guard: &auth_config.fencing_epoch_guard,
+            require_fencing_epoch: false,
         },
         locale,
     )?;
@@ -1486,6 +1490,7 @@ pub fn ap2_role_client_router(connector: HttpAp2RoleConnector, api_token: String
         allow_static_dev_token: false,
         delegation_key: Some(connector.delegation_key.clone()),
         jti_replay_cache: Arc::new(JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(FencingEpochGuard::default()),
     });
     ap2_role_client_router_with_auth(connector, auth_config)
 }

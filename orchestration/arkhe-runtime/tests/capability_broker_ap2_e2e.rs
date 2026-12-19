@@ -282,6 +282,7 @@ fn test_ap2_auth_config() -> Arc<arkhe_runtime::http_auth::HttpAuthConfig> {
         allow_static_dev_token: false,
         delegation_key: Some(TEST_AP2_DELEGATION_KEY.to_vec()),
         jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     })
 }
 

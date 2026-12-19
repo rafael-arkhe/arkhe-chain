@@ -98,6 +98,8 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
         token: "unused-static-token".into(),
         delegation_key: Some(delegation_key.clone()),
         allow_static_dev_token: false,
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+        fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     }));
 
     let readonly_token = sign_token(

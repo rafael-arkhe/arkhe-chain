@@ -657,6 +657,7 @@ pub struct LiveState {
     pub latest_formal_state: Arc<std::sync::Mutex<Option<CommittedFormalState>>>,
     pub federation: Option<Arc<FederationCoordinator>>,
     pub jti_replay_cache: Arc<crate::http_auth::JtiReplayCache>,
+    pub fencing_epoch_guard: Arc<crate::http_auth::FencingEpochGuard>,
     #[cfg(feature = "cognition-full")]
     pub cognitive_surface: Option<Arc<crate::cognition_orchestrator::CognitiveHttpSurface>>,
     #[cfg(feature = "cognition-full")]
@@ -2494,12 +2495,16 @@ pub fn build_router_with_readiness(
             token: state.token.clone(),
             delegation_key: state.delegation_key.clone(),
             allow_static_dev_token: state.allow_static_dev_token,
+            jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         }));
         let cognition_routes = cognition_orchestrator::router_raw(Arc::new(CognitiveEndpoint {
             engine: cognition_orchestrator,
             token: state.token.clone(),
             delegation_key: state.delegation_key.clone(),
             allow_static_dev_token: state.allow_static_dev_token,
+            jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         }));
         Some(calibration_routes.merge(cognition_routes))
     } else {
@@ -2511,6 +2516,7 @@ pub fn build_router_with_readiness(
         allow_static_dev_token: state.allow_static_dev_token,
         delegation_key: state.delegation_key.clone(),
         jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+        fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
     });
     let runs = run_report::router_with_auth(
         Arc::new(RunEndpoint {
@@ -2550,6 +2556,7 @@ pub fn build_router_with_readiness(
             allow_static_dev_token: state.allow_static_dev_token,
             delegation_key: state.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&state.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&state.fencing_epoch_guard),
         },
     );
     state.acal_monitor.sync_ablation_metrics();
@@ -3040,6 +3047,7 @@ mod probe_tests {
             latest_formal_state: Arc::new(std::sync::Mutex::new(None)),
             federation,
             jti_replay_cache: Arc::new(crate::http_auth::JtiReplayCache::default()),
+            fencing_epoch_guard: Arc::new(crate::http_auth::FencingEpochGuard::default()),
             #[cfg(feature = "cognition-full")]
             cognitive_surface: None,
             #[cfg(feature = "cognition-full")]
@@ -3314,6 +3322,7 @@ mod probe_tests {
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&s.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&s.fencing_epoch_guard),
         };
         let auth =
             crate::http_auth::authenticate_headers(&headers, &auth_cfg(&state), Locale::EnUs)
@@ -3507,6 +3516,7 @@ mod probe_tests {
             allow_static_dev_token: s.allow_static_dev_token,
             delegation_key: s.delegation_key.clone(),
             jti_replay_cache: Arc::clone(&s.jti_replay_cache),
+            fencing_epoch_guard: Arc::clone(&s.fencing_epoch_guard),
         };
         let state = build_test_live_state(None, None);
         assert!(crate::http_auth::authenticate_headers(
