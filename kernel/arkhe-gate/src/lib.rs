@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)]
+#![deny(unused_must_use)]
 //! Fail-closed capability check.
 //!
 //! Allow only when some listed capability matches principal, action and scope
@@ -41,6 +42,25 @@ impl Gate {
     ///
     /// The first listed match decides. An earlier expired capability hides a
     /// later valid one for the same principal, action and scope.
+    ///
+    /// # Exemplo (`compile_fail`)
+    ///
+    /// Ignorar o retorno [`Decision`] de [`Gate::decide`] é erro de compilação sob `#![deny(unused_must_use)]`:
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use arkhe_gate::{Capability, Gate};
+    ///
+    /// let gate = Gate {
+    ///     capabilities: vec![Capability {
+    ///         principal: "alice".into(),
+    ///         action: "transfer".into(),
+    ///         scope: "ledger".into(),
+    ///         expires_at: 100,
+    ///     }],
+    /// };
+    /// gate.decide("alice", "transfer", "ledger", 50);
+    /// ```
     pub fn decide(&self, principal: &str, action: &str, scope: &str, now: u64) -> Decision {
         let cap = self
             .capabilities
