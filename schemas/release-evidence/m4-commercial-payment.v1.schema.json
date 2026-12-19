@@ -102,7 +102,7 @@
       "properties": {
         "tau_floor": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0.05,
           "maximum": 1
         },
         "ablation_verdict": {
