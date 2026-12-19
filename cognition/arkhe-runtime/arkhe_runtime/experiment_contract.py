@@ -37,6 +37,13 @@ EXPERIMENT_CONTRACT_SCHEMA_VERSION = "arkhe.f1.experiment-contract.v1"
 EVIDENCE_SIGNATURE_DOMAIN = b"ARKHE:F1:EVIDENCE:v1\x00"
 GLOBAL_AGI_CLAIM_SCOPE = "global_agi_declaration"
 
+REQUIRED_TOKENIZER_KIND = "byte_level_bpe"
+REQUIRED_TOKENIZER_DOMAINS: frozenset[str] = frozenset({"pt-br", "code"})
+PRETRAINING_SUB_1B_VOCAB_RANGE: tuple[int, int] = (32_000, 64_000)
+PRETRAINING_1B_PLUS_VOCAB_RANGE: tuple[int, int] = (64_000, 128_000)
+DEFAULT_MAX_PT_BR_FERTILITY: float = 2.0
+REQUIRED_CONTAMINATION_EVAL_FAMILIES: tuple[str, ...] = ("f2", "f6")
+
 FORBIDDEN_AUTO_GRANT_AUTHORITIES: frozenset[str] = frozenset(
     {
         "global_agi_declaration",
@@ -366,6 +373,87 @@ class DatasetIdentity:
 
 
 @dataclass(frozen=True)
+class ShardManifestEntry:
+    """Entrada imutável do manifesto SHA-256 de shards de pré-treino (Fase F1)."""
+
+    shard_id: str
+    sha256: str
+    token_count: int
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+@dataclass(frozen=True)
+class MinHashLshConfig:
+    """Parâmetros auditáveis de deduplicação MinHash/LSH para dados de pré-treino."""
+
+    num_perm: int
+    lsh_threshold: float
+    ngram_size: int
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+@dataclass(frozen=True)
+class ContaminationFilterSpec:
+    """Especificação fail-closed do filtro anti-contaminação n-gram contra suítes F2/F6."""
+
+    eval_sets_excluded: tuple[str, ...]
+    ngram_size: int
+    blocked_ngrams_index_sha256: str
+    detected_overlap_count: int = 0
+    observed_overlap_ratio: float = 0.0
+    max_overlap_ratio: float = 0.0
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+@dataclass(frozen=True)
+class FrozenBpeTokenizerSpec:
+    """Especificação imutável de tokenizer BPE byte-level congelado e fertilidade pt-BR."""
+
+    kind: str
+    vocab_size: int
+    frozen_sha256: str
+    supported_domains: tuple[str, ...]
+    pt_br_fertility: float
+    max_pt_br_fertility: float = DEFAULT_MAX_PT_BR_FERTILITY
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+@dataclass(frozen=True)
+class PretrainingDataTokenizerContract:
+    """Subcontrato fail-closed F1 de dados de pré-treino, deduplicação, anti-contaminação e tokenizer."""
+
+    model_scale_billions: float
+    shards: tuple[ShardManifestEntry, ...]
+    minhash_lsh: MinHashLshConfig
+    contamination_filter: ContaminationFilterSpec
+    tokenizer: FrozenBpeTokenizerSpec
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+    def canonical_digest(self) -> str:
+        raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+def validate_pretraining_data_contract(
+    contract: PretrainingDataTokenizerContract,
+    *,
+    pretraining_texts: Sequence[str] = (),
+    eval_texts_by_suite: Mapping[str, Sequence[str]] | None = None,
+) -> None:
+    """Valida fail-closed o subcontrato de dados de pré-treino e tokenizer BPE congelado."""
+    raise NotImplementedError("Implementação pendente do contrato F1 de pré-treino.")
+
+
+@dataclass(frozen=True)
 class OperationalLimits:
     """Limites operacionais explícitos de orçamento, checkpoint, rollback e autorização."""
 
@@ -564,6 +652,8 @@ class ExperimentManifest:
     criteria: AcceptanceCriteria
     created_at: int
     schema_version: str = EXPERIMENT_CONTRACT_SCHEMA_VERSION
+    pretraining_data_contract: PretrainingDataTokenizerContract | None = None
+    is_pretraining: bool = False
 
     def validate(self) -> None:
         if self.schema_version != EXPERIMENT_CONTRACT_SCHEMA_VERSION:
@@ -614,6 +704,13 @@ class ExperimentManifest:
 
     def artifact_digest(self) -> str:
         return _sha256_canonical(self.to_canonical_dict())
+
+    def experiment_hash(self) -> str:
+        """Retorna o digest canônico SHA-256 do contrato F1 de experimento."""
+        raise NotImplementedError("Implementação pendente do digest experiment_hash().")
+
+
+ExperimentContract = ExperimentManifest
 
 
 @dataclass(frozen=True)
@@ -1298,15 +1395,22 @@ def measurement_from_eval_receipt(
 
 __all__ = [
     "ALLOWED_TASK_TRANSITIONS",
+    "DEFAULT_MAX_PT_BR_FERTILITY",
     "DEPENDENCY_FIELDS",
     "EVIDENCE_SIGNATURE_DOMAIN",
     "EXPERIMENT_CONTRACT_SCHEMA_VERSION",
     "FORBIDDEN_AUTO_GRANT_AUTHORITIES",
     "GLOBAL_AGI_CLAIM_SCOPE",
+    "PRETRAINING_1B_PLUS_VOCAB_RANGE",
+    "PRETRAINING_SUB_1B_VOCAB_RANGE",
+    "REQUIRED_CONTAMINATION_EVAL_FAMILIES",
+    "REQUIRED_TOKENIZER_DOMAINS",
+    "REQUIRED_TOKENIZER_KIND",
     "AcceptanceCriteria",
     "ActorIdentity",
     "ArtifactKind",
     "CodeIdentity",
+    "ContaminationFilterSpec",
     "DatasetIdentity",
     "DependencyGraph",
     "DependencyInvalidationError",
@@ -1314,16 +1418,21 @@ __all__ = [
     "EpistemicTypeViolationError",
     "EvaluationOutcome",
     "EvidenceVerificationError",
+    "ExperimentContract",
     "ExperimentContractError",
     "ExperimentManifest",
     "ForecastRecord",
+    "FrozenBpeTokenizerSpec",
     "InvalidStateTransitionError",
     "MeasurementRecord",
+    "MinHashLshConfig",
     "ModelIdentity",
     "OperationalLimits",
+    "PretrainingDataTokenizerContract",
     "PromptConfigIdentity",
     "ScopeAuthorityViolationError",
     "SelfApprovalRejectedError",
+    "ShardManifestEntry",
     "TaskRecord",
     "TaskState",
     "VerdictRecord",
@@ -1333,5 +1442,6 @@ __all__ = [
     "measurement_from_eval_receipt",
     "sign_measurement",
     "transition_task_state",
+    "validate_pretraining_data_contract",
     "verify_measurement",
 ]
