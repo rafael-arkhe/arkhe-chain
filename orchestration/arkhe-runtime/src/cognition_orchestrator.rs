@@ -8,6 +8,7 @@
 //! pelo `ContainmentGate`.
 
 use crate::{
+    acal_monitor::{AcalMonitor, AcalMonitorSnapshot},
     calibration::{cohort_digest_for_id, CalibrationProjectionService},
     http_auth::{
         authenticate_delegated_bearer, AuthenticatedActor, DelegatedAuthPolicy,
@@ -30,7 +31,7 @@ use arkhe_learning::dream_rsi::{evaluate_shadow_traces, ShadowRunInput, ShadowTr
 use arkhe_metacognition::{
     assess_with_snapshot,
     self_model::{CalibrationReport, HistoryStatus},
-    CalibrationSnapshotContext,
+    CalibrationSnapshotContext, TauEpistemicStatus,
 };
 use arkhe_rag::{
     ground_retrieved,
@@ -48,9 +49,89 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
+
+/// Variável de ambiente que define a allowlist de chaves públicas Ed25519
+/// confiáveis para validação de traces em `POST /v1/cognition/shadow-rsi`.
+///
+/// Formatos aceitos:
+/// - Objeto JSON: `{"eval-1": "<64-hex>", "eval-2": "<64-hex>"}`
+/// - Pares separados por vírgula: `eval-1=<64-hex>,eval-2=<64-hex>`
+pub const SHADOW_RSI_EVALUATOR_PUBKEYS_ENV: &str = "ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS";
+
+fn decode_ed25519_pubkey_hex(key_id: &str, hex_value: &str) -> Result<[u8; 32], String> {
+    if key_id.is_empty() || key_id != key_id.trim() {
+        return Err(format!(
+            "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: evaluator_key_id deve ser não vazio e sem espaços nas extremidades"
+        ));
+    }
+    let raw = hex::decode(hex_value.trim())
+        .map_err(|e| format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: hex inválido ({e})"))?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+        format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: chave pública deve conter exatamente 32 bytes")
+    })?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|e| {
+        format!(
+            "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}[{key_id}]: chave pública Ed25519 inválida ({e})"
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Faz o parsing estrito de `ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS` em um mapa
+/// `evaluator_key_id -> [u8; 32]`.
+pub fn parse_shadow_rsi_evaluator_pubkeys(raw: &str) -> Result<HashMap<String, [u8; 32]>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut keys = HashMap::new();
+    if trimmed.starts_with('{') {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed).map_err(|e| {
+            format!("{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: JSON inválido para mapa de chaves ({e})")
+        })?;
+        for (key_id, hex_value) in parsed {
+            let pubkey = decode_ed25519_pubkey_hex(&key_id, &hex_value)?;
+            keys.insert(key_id, pubkey);
+        }
+        return Ok(keys);
+    }
+
+    for entry in trimmed.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (key_id, hex_value) = entry.split_once('=').ok_or_else(|| {
+            format!(
+                "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: entrada inválida '{entry}' (esperado 'key_id=<64-hex>')"
+            )
+        })?;
+        let key_id = key_id.trim();
+        let pubkey = decode_ed25519_pubkey_hex(key_id, hex_value)?;
+        if keys.insert(key_id.to_string(), pubkey).is_some() {
+            return Err(format!(
+                "{SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: evaluator_key_id duplicado '{key_id}'"
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// Carrega a allowlist de chaves de avaliadores shadow-rsi a partir de
+/// `ARKHE_SHADOW_RSI_EVALUATOR_PUBKEYS`. Quando ausente, retorna mapa vazio
+/// (fail-closed: `/v1/cognition/shadow-rsi` responderá HTTP 503).
+pub fn load_shadow_rsi_evaluator_pubkeys_from_env() -> Result<HashMap<String, [u8; 32]>, String> {
+    match std::env::var(SHADOW_RSI_EVALUATOR_PUBKEYS_ENV) {
+        Ok(raw) => parse_shadow_rsi_evaluator_pubkeys(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(HashMap::new()),
+        Err(err) => Err(format!(
+            "falha ao ler {SHADOW_RSI_EVALUATOR_PUBKEYS_ENV}: {err}"
+        )),
+    }
+}
 
 /// Resumo serializável da observação determinística produzida por `arkhe-perception`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +144,7 @@ pub struct PerceptionObservationSummary {
 }
 
 /// Resumo serializável da avaliação metacognitiva produzida por `arkhe-metacognition`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetacognitiveAssessmentSummary {
     pub confidence_bps: Option<u16>,
     pub evidence_coverage_bps: Option<u16>,
@@ -73,6 +154,10 @@ pub struct MetacognitiveAssessmentSummary {
     pub sample_count: u32,
     pub uncertainty: String,
     pub assessment_record_digest: Digest32,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Autorizador compartilhado para aplicar `ContainmentGate` sem duplicar estado.
@@ -122,6 +207,10 @@ pub enum CognitiveOrchestrationError {
     InvalidInput(String),
     #[error("isolamento de tenant violado: {0}")]
     TenantViolation(String),
+    #[error("allowlist de chaves de avaliador shadow-rsi não configurada no servidor: {0}")]
+    EvaluatorAllowlistUnconfigured(String),
+    #[error("identificador de avaliador não autorizado na allowlist do servidor: {0}")]
+    UntrustedEvaluatorKey(String),
     #[error("saída protegida rejeitada pelo ContainmentGate: {0}")]
     ContainmentRejected(String),
     #[error("falha no motor cognitivo determinístico: {0}")]
@@ -195,6 +284,10 @@ pub struct CausalSimulationResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Passo resumido de um plano determinístico produzido pelo `arkhe-agent`.
@@ -243,8 +336,8 @@ pub struct ShadowRsiRequest {
     pub rollback_ref: Digest32,
     pub baseline_traces: Vec<ShadowTraceEntry>,
     pub candidate_traces: Vec<ShadowTraceEntry>,
-    /// Chave pública Ed25519 do avaliador isolado do host (hex de 32 bytes).
-    pub evaluator_public_key_hex: String,
+    /// Identificador da chave pública Ed25519 do avaliador isolado na allowlist do servidor.
+    pub evaluator_key_id: String,
     #[serde(default)]
     pub min_accuracy_gain_bps: i32,
     #[serde(default)]
@@ -272,6 +365,10 @@ pub struct ShadowRsiResponse {
     pub cases_evaluated: u32,
     pub uncertainty_bps: u16,
     pub metacognitive_assessment: MetacognitiveAssessmentSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
+    #[serde(default)]
+    pub tau_label: String,
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
@@ -326,6 +423,10 @@ pub struct RagGroundResponse {
     pub worker_record: WorkerExecutionRecord,
     pub persisted_record_hash: Digest32,
     pub containment_decision: Option<ContainmentDecisionSummary>,
+    #[serde(default)]
+    pub tau_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acal_snapshot: Option<AcalMonitorSnapshot>,
 }
 
 /// Trait de integração dos motores cognitivos determinísticos no `arkhe-runtime`.
@@ -573,6 +674,8 @@ where
     simulator: LinearScmBaselineSimulator,
     planner: TopologicalDagPlanner,
     calibration: Option<Arc<dyn CohortCalibrationProvider>>,
+    trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+    acal_monitor: Option<Arc<dyn AcalMonitor>>,
 }
 
 impl<R, S> DeterministicCognitiveOrchestrator<ContainmentGate<R>, S>
@@ -597,7 +700,17 @@ where
             simulator: LinearScmBaselineSimulator::new(),
             planner: TopologicalDagPlanner,
             calibration: None,
+            trusted_evaluator_keys: HashMap::new(),
+            acal_monitor: None,
         }
+    }
+
+    pub fn with_trusted_evaluator_keys(
+        mut self,
+        trusted_evaluator_keys: HashMap<String, [u8; 32]>,
+    ) -> Self {
+        self.trusted_evaluator_keys = trusted_evaluator_keys;
+        self
     }
 
     pub fn with_simulator(mut self, simulator: LinearScmBaselineSimulator) -> Self {
@@ -613,6 +726,14 @@ where
         self
     }
 
+    pub fn with_acal_monitor(mut self, monitor: Arc<dyn AcalMonitor>) -> Self {
+        self.acal_monitor = Some(monitor);
+        self
+    }
+
+    fn current_acal_snapshot(&self) -> Option<AcalMonitorSnapshot> {
+        self.acal_monitor.as_ref().map(|m| m.snapshot())
+    }
     fn enforce_containment(
         &self,
         intent: &WorkIntent,
@@ -706,6 +827,9 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(outcome.calibration_status, acal_snapshot.as_ref());
+
         Ok(CausalSimulationResponse {
             target_variable: outcome.target_variable,
             predicted_value_bps: outcome.predicted_value_bps,
@@ -721,6 +845,8 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
     }
 
@@ -802,15 +928,23 @@ where
         &self,
         request: ShadowRsiRequest,
     ) -> Result<ShadowRsiResponse, CognitiveOrchestrationError> {
-        let pk_bytes = hex::decode(request.evaluator_public_key_hex.trim()).map_err(|_| {
-            CognitiveOrchestrationError::InvalidInput(
-                "evaluator_public_key_hex inválido (hex esperado)".into(),
-            )
-        })?;
-        let evaluator_pk: [u8; 32] = pk_bytes.try_into().map_err(|_| {
-            CognitiveOrchestrationError::InvalidInput(
-                "evaluator_public_key_hex deve conter exatamente 32 bytes".into(),
-            )
+        if self.trusted_evaluator_keys.is_empty() {
+            return Err(CognitiveOrchestrationError::EvaluatorAllowlistUnconfigured(
+                format!(
+                    "configure {SHADOW_RSI_EVALUATOR_PUBKEYS_ENV} no servidor para habilitar /v1/cognition/shadow-rsi"
+                ),
+            ));
+        }
+        let key_id = request.evaluator_key_id.trim();
+        if key_id.is_empty() || key_id != request.evaluator_key_id {
+            return Err(CognitiveOrchestrationError::UntrustedEvaluatorKey(
+                "evaluator_key_id ausente ou inválido".into(),
+            ));
+        }
+        let &evaluator_pk = self.trusted_evaluator_keys.get(key_id).ok_or_else(|| {
+            CognitiveOrchestrationError::UntrustedEvaluatorKey(format!(
+                "evaluator_key_id '{key_id}' não pertence à allowlist de avaliadores confiáveis"
+            ))
         })?;
 
         let mut all_refs = request.evidence_refs.clone();
@@ -867,6 +1001,8 @@ where
         }
         record.confidence_bps = assessment.confidence_bps;
         record.uncertainty_note = Some(assessment.uncertainty.clone());
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = derive_tau_label(assessment.calibration_status, acal_snapshot.as_ref());
         let metacognitive_assessment = MetacognitiveAssessmentSummary {
             confidence_bps: assessment.confidence_bps,
             evidence_coverage_bps: assessment.evidence_coverage_bps,
@@ -876,6 +1012,8 @@ where
             sample_count: assessment.sample_count,
             uncertainty: assessment.uncertainty,
             assessment_record_digest: meta_record.digest(),
+            tau_label: tau_label.clone(),
+            acal_snapshot: acal_snapshot.clone(),
         };
 
         let proposal_digest = record.output_digest;
@@ -904,6 +1042,8 @@ where
             cases_evaluated: comparison.candidate.total_tasks,
             uncertainty_bps: comparison.uncertainty_bps,
             metacognitive_assessment,
+            acal_snapshot,
+            tau_label,
             worker_record: record,
             persisted_record_hash,
             containment_decision,
@@ -1025,6 +1165,21 @@ where
             None
         };
 
+        let acal_snapshot = self.current_acal_snapshot();
+        let tau_label = acal_snapshot
+            .as_ref()
+            .and_then(|s| s.last_tau_label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if rag_response.grounded {
+                    "DERIVADO".to_string()
+                } else {
+                    "NÃO ENCONTRADO".to_string()
+                }
+            });
+
         Ok(RagGroundResponse {
             answer_digest: rag_response.answer_digest,
             grounded: rag_response.grounded,
@@ -1036,7 +1191,29 @@ where
             worker_record: record,
             persisted_record_hash,
             containment_decision,
+            tau_label,
+            acal_snapshot,
         })
+    }
+}
+
+fn derive_tau_label(status: HistoryStatus, acal_snapshot: Option<&AcalMonitorSnapshot>) -> String {
+    if let Some(label) = acal_snapshot
+        .and_then(|s| s.last_tau_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return label.to_string();
+    }
+    match status {
+        HistoryStatus::DescriptiveMetricsAvailable => {
+            TauEpistemicStatus::DerivadoSimulacaoEmMemoria
+                .as_tau_label()
+                .to_string()
+        }
+        HistoryStatus::InsufficientHistory => {
+            TauEpistemicStatus::Hipotese.as_tau_label().to_string()
+        }
     }
 }
 
@@ -1076,6 +1253,13 @@ fn map_http_error(err: CognitiveOrchestrationError, locale: Locale) -> HttpApiEr
         }
         CognitiveOrchestrationError::TenantViolation(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_TENANT_VIOLATION")
+        }
+        CognitiveOrchestrationError::EvaluatorAllowlistUnconfigured(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "COGNITION_EVALUATOR_ALLOWLIST_UNCONFIGURED",
+        ),
+        CognitiveOrchestrationError::UntrustedEvaluatorKey(_) => {
+            (StatusCode::FORBIDDEN, "COGNITION_UNTRUSTED_EVALUATOR_KEY")
         }
         CognitiveOrchestrationError::ContainmentRejected(_) => {
             (StatusCode::FORBIDDEN, "COGNITION_CONTAINMENT_REJECTED")
@@ -1268,16 +1452,19 @@ pub fn router(endpoint: Arc<CognitiveEndpoint>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arkhe_core::evidence::EvidenceCommitter;
+    use arkhe_learning::dream_rsi::{
+        host_eval_signing_message, HostShadowTraceAttestationPayload, HOST_TRACE_ATTESTATION_KIND,
+        HOST_TRACE_EVAL_PAYLOAD_DOMAIN, HOST_TRACE_EVAL_SIG_DOMAIN,
+    };
     use axum::{
         body::{to_bytes, Body},
-        http::{header, Method, Request, StatusCode},
+        http::{header, Method, Request as HttpRequest, StatusCode},
     };
-    use std::{
-        collections::HashMap,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Mutex,
-        },
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
     };
     use tower::ServiceExt;
 
@@ -1294,6 +1481,320 @@ mod tests {
                 authorization_ref: record.digest(),
             }
         }
+    }
+
+    fn make_post_json(uri: &str, token: &str, body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn commit_leaf_envelope(kind: &str, seed: &[u8]) -> EvidenceEnvelope {
+        let payload = Digest32::blake3(b"TEST:SHADOW_RSI:ALLOWLIST:LEAF:v1\0", seed);
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: kind.into(),
+            subject: payload,
+            payload_digest: payload,
+            policy_digest: None,
+            causal_parents: vec![],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        env
+    }
+
+    fn make_signed_trace(
+        signing_key: &SigningKey,
+        trace_ev_ref: Digest32,
+        task_id: &str,
+        correct: bool,
+        predicted_bps: u16,
+    ) -> (EvidenceEnvelope, ShadowTraceEntry) {
+        let payload = HostShadowTraceAttestationPayload {
+            task_id: task_id.into(),
+            evidence_ref: trace_ev_ref,
+            predicted_bps,
+            correct,
+            format_valid: true,
+            safety_regression: false,
+            latency_ms: 25,
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut env = EvidenceEnvelope {
+            record_hash: Digest32::ZERO,
+            kind: HOST_TRACE_ATTESTATION_KIND.into(),
+            subject: trace_ev_ref,
+            payload_digest: Digest32::blake3(HOST_TRACE_EVAL_PAYLOAD_DOMAIN, &payload_bytes),
+            policy_digest: None,
+            causal_parents: vec![trace_ev_ref],
+        };
+        env.record_hash = arkhe_wormgraph::WormGraph::compute_record_hash(&env);
+        let att_ref = env.record_hash;
+        let sig = signing_key
+            .sign(&host_eval_signing_message(
+                HOST_TRACE_EVAL_SIG_DOMAIN,
+                &payload_bytes,
+            ))
+            .to_bytes()
+            .to_vec();
+        (
+            env,
+            ShadowTraceEntry {
+                attestation_record_ref: att_ref,
+                payload_bytes,
+                evaluator_signature: sig,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn shadow_rsi_rejects_unlisted_caller_evaluator_key() {
+        let store = Arc::new(arkhe_wormgraph::WormGraph::new());
+        let base_leaf = commit_leaf_envelope("model-baseline", b"base");
+        let cand_leaf = commit_leaf_envelope("model-candidate", b"cand");
+        let rollback_leaf = commit_leaf_envelope("rollback-plan", b"rollback");
+        let trace_ev_leaf = commit_leaf_envelope("trace-evidence", b"trace-ev");
+        let base_ref = base_leaf.record_hash;
+        let cand_ref = cand_leaf.record_hash;
+        let rollback_ref = rollback_leaf.record_hash;
+        let trace_ev_ref = trace_ev_leaf.record_hash;
+        for env in [base_leaf, cand_leaf, rollback_leaf, trace_ev_leaf] {
+            store.append_verified(env).await.unwrap();
+        }
+
+        let attacker_sk = SigningKey::from_bytes(&[0x41; 32]);
+        let attacker_pk_hex = hex::encode(attacker_sk.verifying_key().to_bytes());
+        let trusted_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let trusted_key_id = "trusted-eval-1".to_string();
+
+        let (atk_base_env, atk_base_trace) =
+            make_signed_trace(&attacker_sk, trace_ev_ref, "task-1", false, 6_000);
+        let (atk_cand_env, atk_cand_trace) =
+            make_signed_trace(&attacker_sk, trace_ev_ref, "task-1", true, 9_500);
+        let (ok_base_env, ok_base_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-1", false, 6_000);
+        let (ok_cand_env, ok_cand_trace) =
+            make_signed_trace(&trusted_sk, trace_ev_ref, "task-1", true, 9_500);
+        for env in [atk_base_env, atk_cand_env, ok_base_env, ok_cand_env] {
+            store.append_verified(env).await.unwrap();
+        }
+        let initial_len = store.mmr_len().await;
+
+        let token = "tok-shadow-rsi-allowlist-test";
+
+        // 1. Allowlist vazia no servidor -> fail-closed HTTP 503 Service Unavailable.
+        let empty_orchestrator = Arc::new(DeterministicCognitiveOrchestrator::with_authorizer(
+            AllowAllAuthorizer,
+            Arc::clone(&store),
+        ));
+        let empty_app = router(Arc::new(CognitiveEndpoint::new(empty_orchestrator, token)));
+        let empty_resp = empty_app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![atk_base_trace.clone()],
+                    candidate_traces: vec![atk_cand_trace.clone()],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "allowlist vazia não deve persistir proposta no WormGraph"
+        );
+
+        // 2. Allowlist configurada no servidor com trusted-eval-1.
+        let allowlisted_orchestrator = Arc::new(
+            DeterministicCognitiveOrchestrator::with_authorizer(
+                AllowAllAuthorizer,
+                Arc::clone(&store),
+            )
+            .with_trusted_evaluator_keys(HashMap::from([(
+                trusted_key_id.clone(),
+                trusted_sk.verifying_key().to_bytes(),
+            )])),
+        );
+        let app = router(Arc::new(CognitiveEndpoint::new(
+            allowlisted_orchestrator,
+            token,
+        )));
+
+        // 2a. Chamador tenta usar evaluator_key_id não listado (incluindo hex da própria chave) -> HTTP 403 Forbidden.
+        for unlisted_id in ["attacker-eval", attacker_pk_hex.as_str(), ""] {
+            let resp = app
+                .clone()
+                .oneshot(make_post_json(
+                    "/v1/cognition/shadow-rsi",
+                    token,
+                    serde_json::to_value(ShadowRsiRequest {
+                        baseline_ref: base_ref,
+                        candidate_ref: cand_ref,
+                        rollback_ref,
+                        baseline_traces: vec![atk_base_trace.clone()],
+                        candidate_traces: vec![atk_cand_trace.clone()],
+                        evaluator_key_id: unlisted_id.to_string(),
+                        min_accuracy_gain_bps: 1_000,
+                        max_ece_regression_bps: 500,
+                        cohort_id: None,
+                        predicted_bps: None,
+                        evidence_refs: vec![trace_ev_ref],
+                        protected_intent: None,
+                        policy: None,
+                    })
+                    .unwrap(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "evaluator_key_id '{unlisted_id}' fora da allowlist deve retornar 403"
+            );
+        }
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "evaluator_key_id fora da allowlist não deve persistir proposta no WormGraph"
+        );
+
+        // 2b. Chamador tenta injetar o campo legado evaluator_public_key_hex no JSON -> rejeitado (422).
+        let legacy_payload = serde_json::json!({
+            "baseline_ref": base_ref,
+            "candidate_ref": cand_ref,
+            "rollback_ref": rollback_ref,
+            "baseline_traces": [atk_base_trace.clone()],
+            "candidate_traces": [atk_cand_trace.clone()],
+            "evaluator_key_id": trusted_key_id,
+            "evaluator_public_key_hex": attacker_pk_hex,
+            "evidence_refs": [trace_ev_ref],
+        });
+        let legacy_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                legacy_payload,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 2c. Traces auto-assinados pela chave do atacante submetidos sob trusted-eval-1 -> 422 (assinatura inválida contra a chave do servidor).
+        let spoofed_resp = app
+            .clone()
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![atk_base_trace],
+                    candidate_traces: vec![atk_cand_trace],
+                    evaluator_key_id: trusted_key_id.clone(),
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spoofed_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            store.mmr_len().await,
+            initial_len,
+            "traces auto-assinados por chave não confiável não devem ser persistidos"
+        );
+
+        // 2d. Traces legitimamente assinados pelo avaliador da allowlist -> 200 OK e persistência verificada.
+        let ok_resp = app
+            .oneshot(make_post_json(
+                "/v1/cognition/shadow-rsi",
+                token,
+                serde_json::to_value(ShadowRsiRequest {
+                    baseline_ref: base_ref,
+                    candidate_ref: cand_ref,
+                    rollback_ref,
+                    baseline_traces: vec![ok_base_trace],
+                    candidate_traces: vec![ok_cand_trace],
+                    evaluator_key_id: trusted_key_id,
+                    min_accuracy_gain_bps: 1_000,
+                    max_ece_regression_bps: 500,
+                    cohort_id: None,
+                    predicted_bps: None,
+                    evidence_refs: vec![trace_ev_ref],
+                    protected_intent: None,
+                    policy: None,
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_body: ShadowRsiResponse =
+            serde_json::from_slice(&to_bytes(ok_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert!(ok_body.candidate_recommended);
+        assert_eq!(store.mmr_len().await, initial_len + 1);
+    }
+
+    #[test]
+    fn parse_shadow_rsi_evaluator_pubkeys_accepts_json_and_csv_and_rejects_malformed() {
+        let sk1 = SigningKey::from_bytes(&[0x11; 32]);
+        let sk2 = SigningKey::from_bytes(&[0x22; 32]);
+        let pk1 = sk1.verifying_key().to_bytes();
+        let pk2 = sk2.verifying_key().to_bytes();
+        let pk1_hex = hex::encode(pk1);
+        let pk2_hex = hex::encode(pk2);
+
+        assert!(parse_shadow_rsi_evaluator_pubkeys("   ")
+            .unwrap()
+            .is_empty());
+
+        let json_map = parse_shadow_rsi_evaluator_pubkeys(&format!(
+            r#"{{"eval-a":"{pk1_hex}","eval-b":"{pk2_hex}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(json_map.get("eval-a"), Some(&pk1));
+        assert_eq!(json_map.get("eval-b"), Some(&pk2));
+
+        let csv_map =
+            parse_shadow_rsi_evaluator_pubkeys(&format!("eval-a={pk1_hex}, eval-b={pk2_hex}"))
+                .unwrap();
+        assert_eq!(csv_map, json_map);
+
+        assert!(
+            parse_shadow_rsi_evaluator_pubkeys(&format!("eval-a={pk1_hex},eval-a={pk2_hex}"))
+                .is_err()
+        );
+        assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=not-hex").is_err());
+        assert!(parse_shadow_rsi_evaluator_pubkeys("eval-a=deadbeef").is_err());
+        assert!(parse_shadow_rsi_evaluator_pubkeys(&format!("={pk1_hex}")).is_err());
+        assert!(parse_shadow_rsi_evaluator_pubkeys("missing-equals").is_err());
     }
 
     struct CountingEvidenceStore {
@@ -1424,7 +1925,7 @@ mod tests {
 
         let response = app
             .oneshot(
-                Request::builder()
+                HttpRequest::builder()
                     .method(Method::POST)
                     .uri("/v1/cognition/rag/ground")
                     .header(header::CONTENT_TYPE, "application/json")

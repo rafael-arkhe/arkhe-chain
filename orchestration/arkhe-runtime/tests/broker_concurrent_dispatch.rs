@@ -286,6 +286,8 @@ impl AsyncDispatchJournal for ConcurrentMemoryJournal {
     }
 }
 
+const TEST_AP2_DELEGATION_KEY: &[u8] = b"test-ap2-role-delegation-key-32b!";
+
 async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::JoinHandle<()>) {
     let mut trusted_issuer_keys = BTreeMap::new();
     trusted_issuer_keys.insert(
@@ -306,7 +308,14 @@ async fn spawn_local_ap2_role_service(keys: &TestKeys) -> (String, tokio::task::
         })
         .unwrap(),
     );
-    let app = ap2_role_service_router(verifier);
+    let auth_config = Arc::new(arkhe_runtime::http_auth::HttpAuthConfig {
+        static_token: String::new(),
+        static_actor: String::new(),
+        allow_static_dev_token: false,
+        delegation_key: Some(TEST_AP2_DELEGATION_KEY.to_vec()),
+        jti_replay_cache: Arc::new(arkhe_runtime::http_auth::JtiReplayCache::default()),
+    });
+    let app = ap2_role_service_router(verifier, auth_config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -569,7 +578,7 @@ async fn concurrent_eight_way_payment_dispatch_runs_in_parallel_under_600ms() {
     let keys = TestKeys::deterministic();
     let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
-    let connector = HttpAp2RoleConnector::new(role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let (provider_url, provider_calls, provider_handle) =
         spawn_mock_provider(Duration::from_millis(200), false).await;
 
@@ -652,7 +661,7 @@ async fn concurrent_eight_way_duplicate_operation_executes_provider_at_most_once
     let keys = TestKeys::deterministic();
     let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
-    let connector = HttpAp2RoleConnector::new(role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let (provider_url, provider_calls, provider_handle) =
         spawn_mock_provider(Duration::from_millis(200), false).await;
 
@@ -747,7 +756,7 @@ async fn provider_failure_leaves_slot_uncertain_without_retrying() {
     let keys = TestKeys::deterministic();
     let now = unix_now_secs();
     let (role_url, role_handle) = spawn_local_ap2_role_service(&keys).await;
-    let connector = HttpAp2RoleConnector::new(role_url).unwrap();
+    let connector = HttpAp2RoleConnector::new(role_url, TEST_AP2_DELEGATION_KEY.to_vec()).unwrap();
     let (provider_url, provider_calls, provider_handle) =
         spawn_mock_provider(Duration::from_millis(10), true).await;
 

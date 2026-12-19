@@ -180,7 +180,9 @@ describe('@arkhe/preflight-a11y primitives and Melodic Lab WCAG 2.2 fixes', () =
       expect(scatterButtons[0].getAttribute('aria-pressed')).toBe('true');
       expect(scatterButtons[0].classList.contains('ring-2')).toBe(true);
       expect(scatterButtons[0].classList.contains('ring-cyan-400')).toBe(true);
-      expect(el.querySelector('[role="status"]')?.textContent).toContain('Ponto selecionado:');
+      expect(
+        el.querySelector('[data-testid="calibration-selected-point"][role="status"]')?.textContent,
+      ).toContain('Ponto selecionado:');
 
       fixture.componentInstance.shuffleSeed();
       fixture.detectChanges();

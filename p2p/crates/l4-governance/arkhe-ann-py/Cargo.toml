@@ -15,7 +15,10 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 arkhe-ann-spec.workspace = true
+arkhe-cognition-bridge = { path = "../../../../cognition/arkhe-cognition-bridge" }
+arkhe-cognition-sdk = { path = "../../../../cognition/arkhe-cognition-sdk" }
 arkhe-core = { package = "arkhe-p2p-core", path = "../../common/arkhe-p2p-core" }
+arkhe-metacognition = { path = "../../../../cognition/arkhe-metacognition" }
 arkhe-rsi-verifier.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true

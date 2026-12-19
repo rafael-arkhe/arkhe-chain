@@ -540,3 +540,78 @@ fn incremental_accumulator_rejects_corrupt_state_and_missing_previous_snapshot()
             .is_err()
     );
 }
+
+#[test]
+fn selective_risk_decreases_under_calibrated_abstention() {
+    // 1. Empty history has no invented selective risk.
+    let empty_reader = EvidenceReader::from_snapshot(vec![]).unwrap();
+    let (empty_report, _) = calibrate_history(cohort(), 4, &[], &empty_reader).unwrap();
+    assert_eq!(empty_report.selective_risk_bps(), None);
+    assert_eq!(empty_report.selective_risk_at_threshold_bps(5_000), None);
+
+    // 2. Calibrated predictions: high-confidence bin succeeds, low-confidence bin fails.
+    //    Overall error rate = 50% (5000 bps), while AURC and abstention risk are strictly lower.
+    let calibrated_rows = [
+        (9_500, true),
+        (9_200, true),
+        (9_100, true),
+        (9_400, true),
+        (1_200, false),
+        (1_500, false),
+        (1_800, false),
+        (1_100, false),
+    ];
+    let (cal_samples, cal_records) = fixture(&calibrated_rows);
+    let cal_reader = EvidenceReader::from_snapshot(cal_records).unwrap();
+    let (cal_report, _) = calibrate_history(cohort(), 4, &cal_samples, &cal_reader).unwrap();
+    let cal_selective_risk = cal_report
+        .selective_risk_bps()
+        .expect("selective_risk_bps must be populated for non-empty history");
+    let cal_abstain_risk = cal_report
+        .selective_risk_at_threshold_bps(5_000)
+        .expect("selective_risk_at_threshold_bps must be populated");
+
+    // 3. Flat / unmonitored baseline with identical 50% outcome distribution but constant confidence.
+    let flat_rows = [
+        (8_000, true),
+        (8_000, true),
+        (8_000, true),
+        (8_000, true),
+        (8_000, false),
+        (8_000, false),
+        (8_000, false),
+        (8_000, false),
+    ];
+    let (flat_samples, flat_records) = fixture(&flat_rows);
+    let flat_reader = EvidenceReader::from_snapshot(flat_records).unwrap();
+    let (flat_report, _) = calibrate_history(cohort(), 4, &flat_samples, &flat_reader).unwrap();
+    let flat_selective_risk = flat_report
+        .selective_risk_bps()
+        .expect("flat selective_risk_bps");
+
+    // 4. Inverted / miscalibrated predictions: high confidence fails, low confidence succeeds.
+    let inverted_rows = [
+        (9_500, false),
+        (9_200, false),
+        (9_100, false),
+        (9_400, false),
+        (1_200, true),
+        (1_500, true),
+        (1_800, true),
+        (1_100, true),
+    ];
+    let (inv_samples, inv_records) = fixture(&inverted_rows);
+    let inv_reader = EvidenceReader::from_snapshot(inv_records).unwrap();
+    let (inv_report, _) = calibrate_history(cohort(), 4, &inv_samples, &inv_reader).unwrap();
+    let inv_selective_risk = inv_report
+        .selective_risk_bps()
+        .expect("inverted selective_risk_bps");
+
+    // Under calibrated abstention, selective risk strictly decreases vs flat and inverted regimes.
+    assert_eq!(cal_abstain_risk, 0);
+    assert_eq!(cal_selective_risk, 2_500);
+    assert_eq!(flat_selective_risk, 5_000);
+    assert_eq!(inv_selective_risk, 7_500);
+    assert!(cal_selective_risk < flat_selective_risk);
+    assert!(flat_selective_risk < inv_selective_risk);
+}

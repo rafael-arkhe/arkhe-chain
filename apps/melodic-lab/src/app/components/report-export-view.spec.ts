@@ -423,4 +423,65 @@ describe('ReportExportView', () => {
     expect(alertBanner).toBeTruthy();
     expect(alertBanner?.textContent).toContain('Não foi possível copiar');
   });
+
+  it('hydrates_full_benchmark_before_export_without_manual_tab_visit', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await TestBed.configureTestingModule({
+      imports: [ReportExportView],
+      providers: [provideMelodicLabIcons()],
+    }).compileComponents();
+
+    const pipeline = TestBed.inject(PipelineService);
+    expect(pipeline.presetsHydrated()).toBe(false);
+    expect(pipeline.calibrationResult().n_negatives).toBe(6);
+    expect(pipeline.calibrationResult().calibration_valid).toBe(false);
+
+    const fixture = TestBed.createComponent(ReportExportView);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const el = fixture.nativeElement as HTMLElement;
+    const copyJsonBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Copiar JSON'),
+    );
+    expect(copyJsonBtn).toBeTruthy();
+
+    copyJsonBtn!.click();
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+
+    expect(pipeline.presetsHydrated()).toBe(true);
+    const exported = JSON.parse(writeText.mock.calls[0][0] as string) as {
+      report_hash: string;
+      similarity: {
+        melodic: {
+          decision: string;
+          calibration: {
+            n_negatives: number;
+            calibration_valid: boolean;
+            alpha_guaranteed: boolean;
+          };
+        };
+      };
+    };
+
+    expect(exported.similarity.melodic.calibration.n_negatives).toBe(40);
+    expect(exported.similarity.melodic.calibration.calibration_valid).toBe(true);
+    expect(exported.similarity.melodic.calibration.alpha_guaranteed).toBe(true);
+    expect(exported.similarity.melodic.decision).toBe('above_threshold');
+    expect(exported.report_hash).toMatch(/^[0-9a-f]{64}$/);
+  });
 });

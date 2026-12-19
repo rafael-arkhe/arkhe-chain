@@ -1,4 +1,5 @@
 import { DeferBlockState, TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import { App } from './app';
 import { provideMelodicLabIcons } from './icons/melodic-lab-icons';
 import { PipelineService } from './services/pipeline.service';
@@ -229,5 +230,26 @@ describe('App', () => {
 
     expect(el.querySelector('[data-testid="youtube-custom-session-notice"]')).toBeNull();
     expect(el.querySelectorAll('app-youtube-music-explorer').length).toBe(1);
+  });
+
+  it('hydrates the full 40-negative conformal benchmark on client boot via afterNextRender and on report/youtube tab visits', async () => {
+    const pipeline = TestBed.inject(PipelineService);
+    expect(pipeline.presetsHydrated()).toBe(false);
+
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    await vi.waitFor(() => {
+      expect(pipeline.presetsHydrated()).toBe(true);
+    });
+    expect(pipeline.calibrationResult().n_negatives).toBe(40);
+    expect(pipeline.calibrationResult().calibration_valid).toBe(true);
+    expect(pipeline.decisionStatus()).toBe('above_threshold');
+
+    const ensureSpy = vi.spyOn(pipeline, 'ensureAllPresetsLoaded');
+    fixture.componentInstance.selectTab('report');
+    fixture.componentInstance.selectTab('youtube');
+    expect(ensureSpy).toHaveBeenCalledTimes(2);
   });
 });
