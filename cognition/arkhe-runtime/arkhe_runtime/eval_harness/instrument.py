@@ -42,6 +42,7 @@ from arkhe_runtime.viability_observatory import (
     AvcObservationInput,
     AvcTrendEstimate,
     AvcViabilityObservatory,
+    LatencyBudgetPolicy,
     RegimeShiftReport,
 )
 
@@ -147,9 +148,13 @@ class EvaluatorInstrument:
         now: int | None = None,
         active_manifests: Mapping[str, ExperimentManifest] | None = None,
         allow_degraded_on_regime_shift: bool = True,
+        latency_budget_policy: LatencyBudgetPolicy | None = None,
     ) -> tuple[AvcTrendEstimate, AvcConditionalForecast]:
         """Executa o Observatório AVC F4 sobre medições F1/F2/F3 elegíveis em modo fail-closed."""
-        observatory = AvcViabilityObservatory(key_registry=key_registry)
+        observatory = AvcViabilityObservatory(
+            key_registry=key_registry,
+            latency_budget_policy=latency_budget_policy,
+        )
         for item in observations:
             observatory.ingest_observation(
                 item,
