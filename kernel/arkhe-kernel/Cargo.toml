@@ -12,6 +12,8 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 arkhe-core = { path = "../arkhe-core" }
+arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
+arkhe-metacognition = { path = "../../cognition/arkhe-metacognition" }
 arkhe-agi-lean-bridge.workspace = true
 arkhe-ethercat-types = { path = "../../integration/arkhe-ethercat-types", optional = true }
 arkhe-gate = { path = "../arkhe-gate" }
@@ -42,6 +44,7 @@ test-utils = ["arkhe-ethercat-types?/sim-test-only"]
 [dev-dependencies]
 arkhe-cognition-sdk = { path = "../../cognition/arkhe-cognition-sdk" }
 arkhe-ethercat-bus = { path = "../../integration/arkhe-ethercat-bus", features = ["sim-test-only"] }
+arkhe-perception = { path = "../../cognition/arkhe-perception" }
 base64 = "0.22"
 sha2.workspace = true
 sha3 = "0.10"

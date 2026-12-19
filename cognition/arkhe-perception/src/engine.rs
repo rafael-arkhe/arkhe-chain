@@ -13,6 +13,10 @@ use crate::vision::{
     VISION_SNAPSHOT_WORDS,
 };
 use arkhe_cognition_sdk::worker::WorkerExecutionRecord;
+use arkhe_cognition_sdk::Digest32;
+use arkhe_metacognition::{
+    AccessMarker, BroadcastEvent, BroadcastToMetacognition, TauEpistemicStatus, NOISE_THRESHOLD,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -347,6 +351,89 @@ pub struct FusedPerceptionSnapshot {
     pub mcu_packets_produced: u64,
 }
 
+/// Sinal de anomalia sensorial extraído de `PerceptionCore` (`skew`, `vision_stale`,
+/// `torque_perturbation`) para encaminhamento ao contrato ablatável [`BroadcastToMetacognition`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensoryAnomalySignal {
+    /// Indica se a fusão temporal foi rejeitada por skew acima do limiar (`PC-1`).
+    pub skew_rejected: bool,
+    /// Indica se o snapshot de visão está obsoleto (`PC-6`).
+    pub vision_stale: bool,
+    /// Perturbação de torque observada/solicitada em N·m (`>= 0.0`, finita).
+    pub torque_perturbation_nm: f64,
+    /// Limite nominal de torque articular em N·m (`> 0.0`) usado na normalização do sinal.
+    pub torque_limit_nm: f64,
+    /// Total acumulado de rejeições por skew no barramento de percepção.
+    pub skew_rejections_total: u64,
+    /// Total acumulado de falhas de câmera observadas.
+    pub camera_fault_count: u64,
+    /// Latência observada do ciclo proprioceptivo de 1 kHz em nanossegundos.
+    pub proprioceptive_cycle_ns: u64,
+    /// Saliência declarada do evento em basis points (`0..=10_000`).
+    pub salience_bps: u16,
+    /// Classificação epistemológica τ da origem do sinal (`DERIVADO` para sensor sintético,
+    /// `CONFIRMADO` apenas para runtime vivo verificado multi-seed).
+    pub source_tau_status: TauEpistemicStatus,
+}
+
+impl SensoryAnomalySignal {
+    /// Converte o sinal de anomalia sensorial em [`BroadcastEvent`] determinístico.
+    ///
+    /// Falha fechado (`NOISE_THRESHOLD + 1.0`) caso `torque_perturbation_nm` seja não finito
+    /// ou negativo, ou caso `torque_limit_nm` não seja finito e positivo.
+    pub fn to_broadcast_event(&self, broadcast_id: Digest32) -> BroadcastEvent {
+        let noise_level = if !self.torque_perturbation_nm.is_finite()
+            || self.torque_perturbation_nm < 0.0
+            || !self.torque_limit_nm.is_finite()
+            || self.torque_limit_nm <= 0.0
+        {
+            NOISE_THRESHOLD + 1.0
+        } else {
+            let normalized_torque = (self.torque_perturbation_nm / self.torque_limit_nm).min(2.0);
+            let mut noise = normalized_torque * 0.10;
+            if self.skew_rejected {
+                noise += 0.025;
+            }
+            if self.vision_stale {
+                noise += 0.015;
+            }
+            noise.max(f64::EPSILON)
+        };
+
+        BroadcastEvent {
+            broadcast_id,
+            source_module: "arkhe-perception/perception_core".into(),
+            salience_bps: self.salience_bps.min(10_000),
+            noise_level,
+            evidence_refs: vec![broadcast_id],
+        }
+    }
+}
+
+impl FusedPerceptionSnapshot {
+    /// Constrói um [`SensoryAnomalySignal`] combinando flags temporais (`skew_rejected`,
+    /// `vision_stale`) do snapshot fundido com a perturbação de torque observada.
+    pub fn sensory_anomaly_signal(
+        &self,
+        torque_perturbation_nm: f64,
+        torque_limit_nm: f64,
+        salience_bps: u16,
+        source_tau_status: TauEpistemicStatus,
+    ) -> SensoryAnomalySignal {
+        SensoryAnomalySignal {
+            skew_rejected: self.skew_rejected,
+            vision_stale: self.vision_stale,
+            torque_perturbation_nm,
+            torque_limit_nm,
+            skew_rejections_total: self.skew_rejections_total,
+            camera_fault_count: self.camera_fault_count,
+            proprioceptive_cycle_ns: self.proprioceptive.cycle_latency_ns,
+            salience_bps: salience_bps.min(10_000),
+            source_tau_status,
+        }
+    }
+}
+
 /// Métricas agregadas coletadas ao encerrar uma execução do motor dual-tier.
 #[derive(Debug, Clone)]
 pub struct EngineRunMetrics {
@@ -529,6 +616,29 @@ impl DualTierPerceptionEngine {
             camera_fault_count: self.shared.camera_fault_count.load(Ordering::Acquire),
             mcu_packets_produced: self.shared.mcu_ring.produced_count(),
         })
+    }
+
+    /// Lê o snapshot fundido mais recente de forma lock-free (fora do loop crítico de 1 kHz)
+    /// e encaminha o [`SensoryAnomalySignal`] ao contrato ablatável [`BroadcastToMetacognition`].
+    pub fn broadcast_latest_anomaly<M: BroadcastToMetacognition>(
+        &self,
+        monitor: &mut M,
+        broadcast_id: Digest32,
+        torque_perturbation_nm: f64,
+        torque_limit_nm: f64,
+        salience_bps: u16,
+        source_tau_status: TauEpistemicStatus,
+    ) -> Option<(SensoryAnomalySignal, Option<AccessMarker>)> {
+        let snapshot = self.latest_fused_snapshot()?;
+        let signal = snapshot.sensory_anomaly_signal(
+            torque_perturbation_nm,
+            torque_limit_nm,
+            salience_bps,
+            source_tau_status,
+        );
+        let event = signal.to_broadcast_event(broadcast_id);
+        let marker = monitor.on_broadcast(&event);
+        Some((signal, marker))
     }
 
     /// Consome o próximo pacote de estado fundido destinado ao MCU central sem bloqueio.
