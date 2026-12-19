@@ -58,7 +58,76 @@ pub const OTLP_METRIC_EXPORT_INTERVAL: Duration = Duration::from_secs(15);
 /// Default bounded timeout for flushing traces and metrics during graceful shutdown.
 pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// Nome canônico do campo de correlação operacional da carga executada em spans e logs JSON.
+///
+/// Este identificador destina-se estritamente à telemetria operacional (correlação de incidentes
+/// com a revisão da carga) e **não** substitui atestação criptográfica (`TEE`/`ZKML`/recibo AFiR).
+pub const WORKLOAD_ID_FIELD: &str = "workload_id";
+
+/// Limite máximo de bytes para `ARKHE_WORKLOAD_ID` de baixa cardinalidade.
+const MAX_WORKLOAD_ID_LEN: usize = 128;
+
+/// Revisão determinística de build usada como fallback quando `ARKHE_WORKLOAD_ID` não está
+/// definido ou não passa na validação de baixa cardinalidade/privacidade.
+const DEFAULT_WORKLOAD_BUILD_REV: &str = match option_env!("ARKHE_BUILD_REV") {
+    Some(rev) if !rev.is_empty() => rev,
+    _ => match option_env!("GITHUB_SHA") {
+        Some(sha) if !sha.is_empty() => sha,
+        _ => env!("CARGO_PKG_VERSION"),
+    },
+};
+
 static RESOLVED_SERVICE_NAME: OnceLock<&'static str> = OnceLock::new();
+static RESOLVED_WORKLOAD_ID: OnceLock<&'static str> = OnceLock::new();
+
+/// Valida se o identificador de carga operacional é de baixa cardinalidade e livre de PII/segredos.
+fn is_safe_workload_id(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > MAX_WORKLOAD_ID_LEN {
+        return false;
+    }
+    if candidate.contains("..") {
+        return false;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if lower.starts_with("eyj")
+        || lower.starts_with("sk_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("akia")
+        || lower.starts_with("bearer")
+    {
+        return false;
+    }
+    candidate
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+/// Resolve o `workload_id` operacional a partir de um valor opcional de ambiente, aplicando
+/// fallback determinístico de build/revisão (nunca vazio).
+fn resolve_workload_id_from(env_value: Option<&str>) -> String {
+    if let Some(trimmed) = env_value.map(str::trim).filter(|s| is_safe_workload_id(s)) {
+        return trimmed.to_owned();
+    }
+    let rev = DEFAULT_WORKLOAD_BUILD_REV.trim();
+    if is_safe_workload_id(rev) {
+        format!("arkhe-build:{rev}")
+    } else {
+        format!("arkhe-build:{}", env!("CARGO_PKG_VERSION"))
+    }
+}
+
+/// Retorna o identificador operacional da carga (`workload_id`) lido de `ARKHE_WORKLOAD_ID`
+/// com fallback determinístico de build/revisão (nunca vazio e livre de PII/segredos).
+///
+/// Uso estritamente operacional para correlação de spans e logs; não substitui atestação
+/// criptográfica de workload (`TEE`/`ZKML`/recibo AFiR).
+pub fn resolved_workload_id() -> &'static str {
+    RESOLVED_WORKLOAD_ID.get_or_init(|| {
+        let env_val = std::env::var("ARKHE_WORKLOAD_ID").ok();
+        let resolved = resolve_workload_id_from(env_val.as_deref());
+        Box::leak(resolved.into_boxed_str())
+    })
+}
 
 /// Returns the service name registered during [`init`], or `"arkhe-service"` if unset.
 pub fn resolved_service_name() -> &'static str {
