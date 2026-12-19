@@ -1,4 +1,5 @@
 use crate::episodic::OnChainAnchorRef;
+pub use crate::episodic::{KIND_EVAL_RESULT, KIND_PREREG_MANIFEST};
 use arkhe_core::{
     evidence::{EvidenceCommitter, EvidenceEnvelope, EvidenceReader, WorkEvidenceCommitter},
     work::WorkIntent,
@@ -8,9 +9,38 @@ use arkhe_core::{
 use arkhe_mmr::{verify_inclusion_proof_checked, InclusionProof, Mmr};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use tokio::sync::RwLock;
 
 const WORMGRAPH_ENVELOPE_DOMAIN: &[u8] = b"AKG:WORMGRAPH:ENVELOPE:v1\0";
+
+/// Erros tipados de admissão evidencial no `WormGraph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WormGraphError {
+    /// Envelope `KIND_EVAL_RESULT` rejeitado por não possuir ancestral
+    /// `KIND_PREREG_MANIFEST` previamente admitido no `WormGraph`.
+    MissingPreregManifestAncestor { record_hash: Digest32 },
+}
+
+impl fmt::Display for WormGraphError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPreregManifestAncestor { record_hash } => write!(
+                f,
+                "envelope `{KIND_EVAL_RESULT}` ({}) exige ancestral prévio `{KIND_PREREG_MANIFEST}` no WormGraph",
+                record_hash.to_hex()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WormGraphError {}
+
+impl From<WormGraphError> for String {
+    fn from(err: WormGraphError) -> Self {
+        err.to_string()
+    }
+}
 
 /// Armazenamento evidencial em memória (`WormGraph`).
 ///
@@ -478,6 +508,7 @@ mod tests {
                     anchor_state: Some("NOMINAL".into()),
                     action: Some("MAINTAIN".into()),
                     outcome: Some("APPROVED".into()),
+                    prereg_manifest_hash: None,
                 },
             )
             .await

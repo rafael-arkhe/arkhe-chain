@@ -13,6 +13,68 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+/// Tipo canônico de envelope para manifesto de pré-registro de experimento/avaliação.
+pub const KIND_PREREG_MANIFEST: &str = "prereg-manifest";
+
+/// Tipo canônico de envelope para resultado de avaliação vinculado a um pré-registro.
+pub const KIND_EVAL_RESULT: &str = "eval-result";
+
+/// Contrato tipado para admissão de manifesto de pré-registro (`KIND_PREREG_MANIFEST`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreregManifestReceipt {
+    pub subject: Digest32,
+    pub payload_digest: Digest32,
+    pub policy_digest: Option<Digest32>,
+    pub causal_parents: Vec<Digest32>,
+}
+
+impl PreregManifestReceipt {
+    /// Constrói o `EvidenceEnvelope` canônico de pré-registro (`KIND_PREREG_MANIFEST`).
+    pub fn into_envelope(self) -> EvidenceEnvelope {
+        WormGraph::build_canonical_envelope(
+            KIND_PREREG_MANIFEST,
+            self.subject,
+            self.payload_digest,
+            self.policy_digest,
+            self.causal_parents,
+        )
+    }
+}
+
+/// Contrato tipado para admissão de resultado de avaliação (`KIND_EVAL_RESULT`).
+///
+/// Exige estruturalmente o `prereg_manifest_hash` do manifesto de pré-registro ancestral,
+/// impedindo a construção de um recibo de avaliação desvinculado de pré-registro.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalResultReceipt {
+    pub prereg_manifest_hash: Digest32,
+    pub subject: Digest32,
+    pub payload_digest: Digest32,
+    pub policy_digest: Option<Digest32>,
+    pub additional_causal_parents: Vec<Digest32>,
+}
+
+impl EvalResultReceipt {
+    /// Constrói o `EvidenceEnvelope` canônico de resultado de avaliação (`KIND_EVAL_RESULT`),
+    /// garantindo `prereg_manifest_hash` nos `causal_parents` sem duplicação.
+    pub fn into_envelope(self) -> EvidenceEnvelope {
+        let mut causal_parents = Vec::with_capacity(1 + self.additional_causal_parents.len());
+        causal_parents.push(self.prereg_manifest_hash);
+        for parent in self.additional_causal_parents {
+            if parent != self.prereg_manifest_hash {
+                causal_parents.push(parent);
+            }
+        }
+        WormGraph::build_canonical_envelope(
+            KIND_EVAL_RESULT,
+            self.subject,
+            self.payload_digest,
+            self.policy_digest,
+            causal_parents,
+        )
+    }
+}
+
 /// Critérios de filtro para consulta de recibos episódicos ancorados.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpisodicReceiptQuery {
@@ -53,6 +115,9 @@ pub struct EpisodicReceiptMetadata {
     pub anchor_state: Option<String>,
     pub action: Option<String>,
     pub outcome: Option<String>,
+    /// Hash do manifesto de pré-registro (`KIND_PREREG_MANIFEST`) associado a avaliações (`KIND_EVAL_RESULT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prereg_manifest_hash: Option<Digest32>,
 }
 
 /// Vínculo de ancoragem on-chain associado a um checkpoint MMR.
@@ -77,6 +142,8 @@ pub struct AnchoredReceiptRecord {
     pub anchor_state: Option<String>,
     pub action: Option<String>,
     pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prereg_manifest_hash: Option<String>,
     pub causal_parents: Vec<String>,
     pub mmr_leaf_count: Option<u64>,
     pub mmr_root: Option<String>,
@@ -725,6 +792,7 @@ impl PaginatedEpisodicReceiptReader for EpisodicReceiptIndex {
                 anchor_state: candidate.metadata.anchor_state,
                 action: candidate.metadata.action,
                 outcome: candidate.metadata.outcome,
+                prereg_manifest_hash: candidate.metadata.prereg_manifest_hash.map(|d| d.to_hex()),
                 causal_parents: env.causal_parents.iter().map(Digest32::to_hex).collect(),
                 mmr_leaf_count: anchor.as_ref().map(|a| a.mmr_leaf_count),
                 mmr_root: anchor.as_ref().map(|a| a.mmr_root.to_hex()),
@@ -783,6 +851,7 @@ mod tests {
             anchor_state: None,
             action: None,
             outcome: None,
+            prereg_manifest_hash: None,
         };
         assert!(window
             .insert(Digest32([0xAA; 32]), oversized, vec![])
@@ -795,6 +864,7 @@ mod tests {
                 anchor_state: Some("NOMINAL".into()),
                 action: None,
                 outcome: None,
+                prereg_manifest_hash: None,
             };
             window.insert(Digest32([idx; 32]), meta, vec![]).unwrap();
             assert!(window.len() <= cfg.max_entries);
