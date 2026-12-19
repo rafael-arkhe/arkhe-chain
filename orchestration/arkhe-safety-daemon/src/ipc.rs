@@ -239,6 +239,8 @@ pub struct SafetyPlaneEngine {
     audit_journal: AuditJournalHandle,
     lease_verifier: Option<Arc<SafetyEpochLeaseVerifier>>,
     lease_bus: Option<Arc<SharedMemoryLeaseBus>>,
+    #[allow(dead_code)]
+    lease_revocation_signer: Option<(String, SigningKey)>,
     inner: Mutex<SafetyPlaneInner>,
 }
 
@@ -284,6 +286,7 @@ impl SafetyPlaneEngine {
             audit_journal,
             lease_verifier: None,
             lease_bus: None,
+            lease_revocation_signer: None,
             inner: Mutex::new(SafetyPlaneInner {
                 safety_state: EStopState::Nominal,
                 watchdog: HierarchicalWatchdog::new(now_ns, config.watchdog_thresholds),
@@ -352,6 +355,18 @@ impl SafetyPlaneEngine {
     /// Attaches a [`SharedMemoryLeaseBus`] for immediate host-local lease invalidation on local E-stop.
     pub fn with_lease_bus(mut self, bus: Arc<SharedMemoryLeaseBus>) -> Self {
         self.lease_bus = Some(bus);
+        self
+    }
+
+    /// Configura a credencial Ed25519 (`key_id`, `signing_key`) usada para assinar registros
+    /// de revogação local no [`SharedMemoryLeaseBus`], preservando o erro semântico
+    /// `SafetyLeaseError::LocalEStopRevoked` para processos co-localizados.
+    pub fn with_lease_revocation_signer(
+        mut self,
+        key_id: impl Into<String>,
+        signing_key: SigningKey,
+    ) -> Self {
+        self.lease_revocation_signer = Some((key_id.into(), signing_key));
         self
     }
 
