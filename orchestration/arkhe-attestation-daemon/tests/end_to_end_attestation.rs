@@ -216,10 +216,12 @@ async fn request_attestation(
     socket: &Path,
     req: AttestationRequest,
 ) -> Result<SignedConstitutionalAttestation, String> {
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         socket,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await?;

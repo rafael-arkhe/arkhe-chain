@@ -1,3 +1,4 @@
+#![deny(unused_must_use)]
 //! Protocolo IPC canônico de contenção e plano de segurança da Arkhe (`CG-1..CG-7`).
 //!
 //! Define o envelope JSON delimitado por nova linha (`\n`), os comandos unificados
@@ -74,6 +75,7 @@ pub enum SafetyEStopState {
 }
 
 impl SafetyEStopState {
+    #[must_use]
     pub const fn allows_actuation(self) -> bool {
         matches!(self, Self::Nominal)
     }
@@ -91,6 +93,7 @@ pub enum SafetyWatchdogLevel {
 }
 
 /// Decisão serializável de verificação de capacidade (`check_capability`).
+#[must_use = "decisões de capacidade não devem ser descartadas silenciosamente"]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum CapabilityCheckDecision {
@@ -124,6 +127,7 @@ pub struct SignedHeartbeatUpdate {
 
 impl SignedHeartbeatUpdate {
     /// Calcula o digest BLAKE3 canônico sobre todos os campos semânticos do heartbeat on-chain.
+    #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(SIGNED_HEARTBEAT_UPDATE_DOMAIN);
@@ -306,6 +310,7 @@ fn default_true() -> bool {
 
 impl CanonicalSafetyReceipt {
     /// Calcula o digest BLAKE3 canônico encadeado (`prev_hash_hex` + campos semânticos).
+    #[must_use]
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(CANONICAL_SAFETY_RECEIPT_DOMAIN);
@@ -504,6 +509,43 @@ pub struct CanonicalSafetyResponse {
 impl CanonicalSafetyResponse {
     /// Retorna `true` somente quando o plano de segurança está nominal, com watchdog
     /// saudável, sem E-stop/STO ativo, auditoria íntegra e heartbeat on-chain/externo válido.
+    ///
+    /// # Exemplo (`compile_fail`)
+    ///
+    /// Ignorar o retorno booleano de [`CanonicalSafetyResponse::is_nominal_for_actuation`]
+    /// é erro de compilação sob `#![deny(unused_must_use)]`:
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use arkhe_safety_protocol::{CanonicalSafetyResponse, SafetyEStopState, SafetyWatchdogLevel};
+    ///
+    /// let response = CanonicalSafetyResponse {
+    ///     ok: true,
+    ///     allowed: true,
+    ///     code: "OK".into(),
+    ///     safety_state: SafetyEStopState::Nominal,
+    ///     watchdog_level: SafetyWatchdogLevel::Healthy,
+    ///     watchdog_stage: Some("NOMINAL".into()),
+    ///     hardware_estop_active: false,
+    ///     sto_latched: false,
+    ///     quick_stop_latched: false,
+    ///     audit_healthy: true,
+    ///     clamps_active: false,
+    ///     onchain_heartbeat_fresh: true,
+    ///     onchain_heartbeat_ttl_remaining_ms: None,
+    ///     pinned_cpu: None,
+    ///     peer_uid: None,
+    ///     audit_events: 0,
+    ///     external_heartbeat_fresh: true,
+    ///     external_heartbeat_ttl_remaining_secs: None,
+    ///     command_evaluation: None,
+    ///     capability_decision: None,
+    ///     receipt: None,
+    ///     error: None,
+    /// };
+    /// response.is_nominal_for_actuation();
+    /// ```
+    #[must_use = "verificação nominal de atuação não deve ser descartada silenciosamente"]
     pub fn is_nominal_for_actuation(&self) -> bool {
         let stage_nominal = match self.watchdog_stage.as_deref() {
             Some(stage) => stage == "NOMINAL",

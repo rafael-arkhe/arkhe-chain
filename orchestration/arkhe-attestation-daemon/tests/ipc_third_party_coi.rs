@@ -47,6 +47,7 @@ impl AttestationPersistence for CountingPersistence {
     fn persist_durable_attestation(
         &self,
         attestation: &SignedConstitutionalAttestation,
+        policy_version_digest: Digest32,
     ) -> Result<DurablePersistenceProof, AttestationPersistenceError> {
         let leaf_index = u64::try_from(self.calls.fetch_add(1, Ordering::SeqCst)).unwrap_or(0);
         let op_hex = attestation.payload.operation_id.to_hex();
@@ -55,6 +56,7 @@ impl AttestationPersistence for CountingPersistence {
             operation_id_hex: op_hex,
             mmr_root_hex: root.to_hex(),
             leaf_index,
+            policy_version_digest,
         })
     }
 }
@@ -216,10 +218,12 @@ async fn rejects_replication_attestation_with_same_author_key() {
         1_010,
     );
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
@@ -262,10 +266,12 @@ async fn rejects_replication_attestation_with_same_author_key() {
         1_000,
         1_010,
     );
+    let retry_policy_version_digest = valid_retry.policy.policy_digest;
     let retry_resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(valid_retry),
+            policy_version_digest: retry_policy_version_digest,
         },
     )
     .await
@@ -321,10 +327,12 @@ async fn rejects_replication_attestation_when_coi_conflict_is_declared() {
         1_010,
     );
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
@@ -382,10 +390,12 @@ async fn rejects_replication_attestation_with_empty_coi_statement() {
         1_010,
     );
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req),
+            policy_version_digest,
         },
     )
     .await
@@ -451,10 +461,12 @@ async fn rejects_replication_attestation_with_malformed_keys() {
             1_000,
             1_010,
         );
+        let policy_version_digest = req.policy.policy_digest;
         let resp = send_ipc_command(
             &socket_path,
             &AttestationIpcCommand::Attest {
                 request: Box::new(req),
+                policy_version_digest,
             },
         )
         .await
@@ -498,8 +510,10 @@ async fn rejects_ipc_payload_missing_identity_fail_closed() {
         1_000,
         1_010,
     );
+    let policy_version_digest = req.policy.policy_digest;
     let mut cmd_json = serde_json::to_value(AttestationIpcCommand::Attest {
         request: Box::new(req),
+        policy_version_digest,
     })
     .expect("serializar comando");
     cmd_json
@@ -572,10 +586,12 @@ async fn accepts_replication_attestation_with_distinct_keys_and_clean_coi_declar
         1_010,
     );
 
+    let policy_version_digest = req.policy.policy_digest;
     let resp = send_ipc_command(
         &socket_path,
         &AttestationIpcCommand::Attest {
             request: Box::new(req.clone()),
+            policy_version_digest,
         },
     )
     .await
