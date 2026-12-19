@@ -379,3 +379,36 @@ test('assistant_exposes_tau_hypothesis_status', () => {
   assert.ok(assistantPage.includes('HIPÓTESE'), 'app/assistente/page.tsx must default/display HIPÓTESE');
   assert.ok(assistantPage.includes('Saída não calibrada'), 'app/assistente/page.tsx must render explicit uncalibrated output notice');
 });
+
+test('faturamento_skips_tenant_queries_in_offline_bypass', () => {
+  const billingPage = readFileSync(join(root, 'app/faturamento/page.tsx'), 'utf8');
+
+  // /faturamento must derive offline-bypass state from GET /api/billing and gate usage, invoices, and alerts queries.
+  assert.ok(
+    billingPage.includes("billingStateQuery.data?.mode === 'offline-bypass'"),
+    '/faturamento must detect offline-bypass from billingStateQuery.data?.mode',
+  );
+  assert.ok(
+    billingPage.includes("billingStateQuery.data?.mode !== 'offline-bypass'"),
+    '/faturamento must gate tenant queries on billingStateQuery.data?.mode !== offline-bypass',
+  );
+  assert.equal(
+    (billingPage.match(/enabled:\s*tenantQueriesEnabled/g) || []).length,
+    3,
+    '/faturamento must bind usageQuery, invoicesQuery, and alertsQuery to enabled: tenantQueriesEnabled',
+  );
+
+  // Offline-bypass must render cohesive informational states without dead retry buttons or active reconcile controls.
+  assert.ok(
+    billingPage.includes('Modo offline-bypass ativo'),
+    '/faturamento must render cohesive offline-bypass informational banner',
+  );
+  assert.ok(
+    billingPage.includes('disabled={reconciling || isOfflineBypass}'),
+    '/faturamento must disable manual Stripe reconciliation in offline-bypass mode',
+  );
+  assert.ok(
+    billingPage.includes('!hasBillingAccount && !isOfflineBypass'),
+    '/faturamento must hide Escolher plano CTA in offline-bypass mode',
+  );
+});
