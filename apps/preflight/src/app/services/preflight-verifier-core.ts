@@ -289,6 +289,29 @@ export function parseJsonRejectingDuplicates(rawJson: string): {parsed: unknown;
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function parseAndValidateLedgerJson(raw: string): ArkheLedger {
+  const {parsed, error} = parseJsonRejectingDuplicates(raw);
+  if (error) {
+    throw new Error(error);
+  }
+
+  if (
+    !isPlainObject(parsed) ||
+    !isPlainObject(parsed['target_a']) ||
+    !isPlainObject(parsed['target_b'])
+  ) {
+    throw new Error(
+      'Estrutura de Ledger Arkhe inválida (campos target_a e target_b devem ser objetos JSON válidos).'
+    );
+  }
+
+  return parsed as unknown as ArkheLedger;
+}
+
 // --- Trust Policy & Context Checks ---
 
 export function checkTrustPolicyBinding(ledger: ArkheLedger, requirePolicy?: TrustPolicy | null): PreflightCheck[] {

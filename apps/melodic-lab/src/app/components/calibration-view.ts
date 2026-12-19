@@ -23,7 +23,7 @@ interface CalibrationScatterPoint {
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
         <div>
           <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <mat-icon class="text-purple-400 text-lg" svgIcon="science"></mat-icon>
+            <mat-icon class="text-purple-400 text-lg" aria-hidden="true" svgIcon="science"></mat-icon>
             Bancada de Calibração Conformal (<code class="text-purple-300 font-mono text-sm">calibrate_threshold</code>)
           </h2>
           <p class="text-xs text-slate-400">
@@ -31,7 +31,7 @@ interface CalibrationScatterPoint {
           </p>
         </div>
 
-        <div class="flex items-center space-x-2 text-xs font-mono">
+        <div class="flex items-center space-x-2 text-xs font-mono" role="status" aria-live="polite">
           <span class="px-2.5 py-1 rounded-lg border" [class]="cal().calibration_valid ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : 'bg-rose-500/10 text-rose-300 border-rose-500/30'">
             {{ cal().calibration_valid ? 'CALIBRAÇÃO VÁLIDA (ALFA GARANTIDO)' : 'NÃO CALIBRADO' }}
           </span>
@@ -41,7 +41,7 @@ interface CalibrationScatterPoint {
       <!-- Conformal Prediction Theory Explanation -->
       <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 text-xs text-slate-300 space-y-2">
         <div class="flex items-center space-x-2 font-bold text-white">
-          <mat-icon class="text-purple-400 text-base" svgIcon="balance"></mat-icon>
+          <mat-icon class="text-purple-400 text-base" aria-hidden="true" svgIcon="balance"></mat-icon>
           <span>Método Conformal de Negativos e Distribuição Nula Empírica</span>
         </div>
         <p class="leading-relaxed text-slate-400">
@@ -88,9 +88,9 @@ interface CalibrationScatterPoint {
           <button
             type="button"
             (click)="shuffleSeed()"
-            class="w-full py-1.5 rounded-lg border border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono flex items-center justify-center gap-1.5 transition"
+            class="w-full py-1.5 rounded-lg border melodic-control-border bg-slate-900 hover:bg-slate-800 text-slate-300 text-xs font-mono flex items-center justify-center gap-1.5 transition"
           >
-            <mat-icon class="text-sm text-sky-400" svgIcon="shuffle"></mat-icon>
+            <mat-icon class="text-sm text-sky-400" aria-hidden="true" svgIcon="shuffle"></mat-icon>
             <span>Reembaralhar Negativos</span>
           </button>
         </div>
@@ -139,17 +139,17 @@ interface CalibrationScatterPoint {
       <div class="space-y-2 pt-2">
         <div class="flex justify-between items-center text-xs font-mono text-slate-400">
           <span>Distribuição de Similaridade: Negativos Nulos vs. Precedentes de Benchmark</span>
-          <span class="text-purple-400 font-bold">Limiar &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
+          <span class="text-purple-400 font-bold" role="status" aria-live="polite">Limiar &tau; = {{ (cal().threshold * 100).toFixed(1) }}%</span>
         </div>
 
-        <div class="relative bg-slate-950 rounded-xl border border-slate-800 p-4 h-24 flex items-center select-none overflow-hidden">
+        <div class="relative bg-slate-950 rounded-xl border border-slate-800 p-4 min-h-24 flex items-center select-none">
           <!-- Background Zones -->
-          <div class="absolute inset-y-0 left-0 bg-slate-900/40" [style.width.%]="cal().threshold * 100"></div>
-          <div class="absolute inset-y-0 right-0 bg-rose-950/20" [style.left.%]="cal().threshold * 100"></div>
+          <div class="absolute inset-y-0 left-0 rounded-l-xl bg-slate-900/40" [style.width.%]="cal().threshold * 100"></div>
+          <div class="absolute inset-y-0 right-0 rounded-r-xl bg-rose-950/20" [style.left.%]="cal().threshold * 100"></div>
 
           <!-- Threshold Line -->
           <div class="absolute inset-y-0 w-0.5 bg-purple-400 z-10 shadow-lg shadow-purple-500" [style.left.%]="cal().threshold * 100">
-            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-[9px] font-mono font-bold">
+            <span class="absolute -top-1 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[var(--arkhe-badge-accent-bg,#6d28d9)] text-[color:var(--arkhe-badge-accent-fg,#ffffff)] text-xs font-mono font-bold whitespace-nowrap">
               &tau; {{ (cal().threshold * 100).toFixed(0) }}%
             </span>
           </div>
@@ -160,7 +160,7 @@ interface CalibrationScatterPoint {
             [style.left.%]="pipeline.similarityResult().normalizedScore * 100"
           >
             <span class="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-mono text-[10px] font-extrabold shadow-lg shadow-emerald-500/50 flex items-center gap-1">
-              <mat-icon class="text-xs" svgIcon="flag"></mat-icon> Caso Ativo: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
+              <mat-icon class="text-xs" aria-hidden="true" svgIcon="flag"></mat-icon> Caso Ativo: {{ (pipeline.similarityResult().normalizedScore * 100).toFixed(1) }}%
             </span>
             <div class="w-1 h-12 bg-emerald-400"></div>
           </div>

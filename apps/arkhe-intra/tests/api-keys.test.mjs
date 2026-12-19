@@ -10,7 +10,14 @@ const cwd = fileURLToPath(new URL('..', import.meta.url));
 process.env.ARKHE_INTRA_DATA_DIR = mkdtempSync(join(tmpdir(), 'arkhe-api-keys-test-'));
 execFileSync(process.execPath, ['scripts/setup.mjs'], { cwd, env: process.env, stdio: 'pipe' });
 const { handle } = await import('../lib/http.mjs');
-const { DEFAULT_GRACE_SECONDS, MAX_GRACE_SECONDS } = await import('../lib/api-keys.mjs');
+const {
+  DEFAULT_GRACE_SECONDS,
+  MAX_GRACE_SECONDS,
+  listApiKeys,
+  createApiKey,
+  rotateApiKey,
+  revokeApiKey,
+} = await import('../lib/api-keys.mjs');
 const { db, auditIntegrity } = await import('../lib/store.mjs');
 const credentials = JSON.parse(readFileSync(join(process.env.ARKHE_INTRA_DATA_DIR, 'credentials.json')));
 const origin = 'http://127.0.0.1:3003';
@@ -176,5 +183,101 @@ test('API keys rotate accepts multi-day grace windows up to 7 days and rejects a
     data: { graceSeconds: 604801 },
   });
   assert.equal(rejected.status, 400);
+  assert.equal(auditIntegrity(), true);
+});
+
+test('api_keys_routes_reject_non_owner_roles_with_403', async () => {
+  if (!ownerCookie) {
+    const loginRes = await request('login', {
+      method: 'POST',
+      cookie: '',
+      data: credentials.find(row => row.email.startsWith('owner@')),
+    });
+    assert.equal(loginRes.status, 200);
+    ownerCookie = loginRes.response.headers.get('set-cookie').split(';')[0];
+  }
+
+  // Owner creates a target key to ensure non-owners cannot list, rotate, or revoke it
+  const ownerKey = await request('credentials/api-keys', {
+    method: 'POST',
+    data: {
+      name: 'Chave protegida de governança',
+      seat: 'prod-guard-01',
+      environment: 'live',
+      scopes: ['verify:read'],
+    },
+  });
+  assert.equal(ownerKey.status, 201);
+  const targetId = ownerKey.data.key.id;
+
+  const beforeCount = db().prepare('SELECT COUNT(*) AS count FROM api_keys').get().count;
+
+  for (const rolePrefix of ['author@', 'reviewer@']) {
+    const cred = credentials.find(row => row.email.startsWith(rolePrefix));
+    assert.ok(cred, `Credencial esperada ausente: ${rolePrefix}`);
+    const loginRes = await request('login', { method: 'POST', cookie: '', data: cred });
+    assert.equal(loginRes.status, 200);
+    const roleCookie = loginRes.response.headers.get('set-cookie').split(';')[0];
+    const role = loginRes.data.role;
+    assert.notEqual(role, 'owner');
+
+    // HTTP routes (including enterprise and govtech origins inheriting @intra/lib/http.mjs)
+    for (const source of [origin, 'http://127.0.0.1:3004', 'http://127.0.0.1:3012']) {
+      const getRes = await request('credentials/api-keys', { cookie: roleCookie, source });
+      assert.equal(getRes.status, 403);
+
+      const postRes = await request('credentials/api-keys', {
+        method: 'POST',
+        cookie: roleCookie,
+        source,
+        data: {
+          name: `Tentativa ${role}`,
+          seat: 'unauth-seat-01',
+          environment: 'live',
+          scopes: ['verify:read'],
+        },
+      });
+      assert.equal(postRes.status, 403);
+
+      const rotateRes = await request(`credentials/api-keys/${targetId}/rotate`, {
+        method: 'POST',
+        cookie: roleCookie,
+        source,
+        data: { graceSeconds: 900 },
+      });
+      assert.equal(rotateRes.status, 403);
+
+      const deleteRes = await request(`credentials/api-keys/${targetId}`, {
+        method: 'DELETE',
+        cookie: roleCookie,
+        source,
+      });
+      assert.equal(deleteRes.status, 403);
+    }
+
+    // Direct function calls must also enforce requireOwner (403)
+    const nonOwnerUser = { id: loginRes.data.id, role };
+    assert.throws(() => listApiKeys(nonOwnerUser), err => err.status === 403);
+    assert.throws(
+      () => createApiKey(nonOwnerUser, { name: 'Direta', seat: 'direct-01', scopes: ['verify:read'] }),
+      err => err.status === 403,
+    );
+    assert.throws(() => rotateApiKey(nonOwnerUser, targetId, { graceSeconds: 900 }), err => err.status === 403);
+    assert.throws(() => revokeApiKey(nonOwnerUser, targetId), err => err.status === 403);
+  }
+
+  // Unauthenticated direct calls still fail with 401
+  assert.throws(() => listApiKeys(null), err => err.status === 401);
+  assert.throws(() => createApiKey(undefined, {}), err => err.status === 401);
+  assert.throws(() => rotateApiKey(null, targetId), err => err.status === 401);
+  assert.throws(() => revokeApiKey(undefined, targetId), err => err.status === 401);
+
+  // Verify no keys were created, rotated, or revoked by non-owners
+  const afterCount = db().prepare('SELECT COUNT(*) AS count FROM api_keys').get().count;
+  assert.equal(afterCount, beforeCount);
+  const targetRow = db().prepare('SELECT status, revoked_at, rotated_to_key_id FROM api_keys WHERE id=?').get(targetId);
+  assert.equal(targetRow.status, 'active');
+  assert.equal(targetRow.revoked_at, null);
+  assert.equal(targetRow.rotated_to_key_id, null);
   assert.equal(auditIntegrity(), true);
 });

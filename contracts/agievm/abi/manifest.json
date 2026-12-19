@@ -1,9 +1,9 @@
 {
   "contracts": {
     "ActionGate": {
-      "abi_sha256": "e2bd3bb7c529e013d3670195bbd6ea60eefa3da55449243d3e9d4e77fc747982",
+      "abi_sha256": "9b5695afb40f86755d244010fc5ad1f0b990b2ce2d602e7eba7b881e9b483be4",
       "file": "ActionGate.json",
-      "file_sha256": "bc592e1838c506e14fb9a6f43e7ff1a4d974807011cdef7e0b2ddb7b39c1e767"
+      "file_sha256": "140f423527eaa7eb130a9232b67bedd6ea2b6e5c0d9cb5263e59d31757f0b6e2"
     },
     "AegisPolicyRegistry": {
       "abi_sha256": "183ef67827d8c6399f1f5679e9d006a0c6fa6d1fb2c611058dda359c84fbcece",
@@ -193,11 +193,11 @@
       "action_budget_window"
     ],
     "schema_version": "agievm-seams-v1",
-    "seams_sha256": "dc4c4411f9950fcbca3968a1502ab90b09ec4b9531c39bbbbd0bc10a42be2d1d",
+    "seams_sha256": "ad0704816903bf5c1934c8802700e77727adb2b57022dbce131f90c937803d53",
     "sources": {
       "ActionGate.sol": {
         "path": "contracts/agievm/src/ActionGate.sol",
-        "sha256": "2a577c8942397ce80b23b08988f6474e463ec8d51f1c199e4b2e2fb09b7f2e0e"
+        "sha256": "dd6017dbca4087a7954dc43e21bc08c2da9e3cd463046125897c584a6c559d9e"
       },
       "IChatModel.sol": {
         "path": "contracts/agievm/src/IChatModel.sol",

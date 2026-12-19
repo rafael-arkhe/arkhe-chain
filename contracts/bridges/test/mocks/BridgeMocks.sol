@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /// @notice Mock ERC20 token (USDC / ARKHE) for Foundry bridge tests.
 contract MockERC20 is ERC20 {
@@ -123,23 +124,36 @@ contract MockTokenMessenger {
     }
 }
 
-/// @notice Strict mock Circle CCTP V2 MessageTransmitter supporting full 256-bit bytes32 nonces.
+/// @notice Strict mock Circle CCTP V2 MessageTransmitter supporting full 256-bit bytes32 nonces
+///         and Circle Attestable ECDSA quorum verification over keccak256(message).
 contract MockMessageTransmitter {
     MockERC20 public immutable usdc;
-    bytes32 public requiredAttestationHash;
+    uint256 public signatureThreshold;
+    mapping(address => bool) public isEnabledAttester;
     mapping(bytes32 => uint256) public usedNonces;
 
     event MessageReceived(
         bytes32 indexed messageHash, bytes32 indexed sourceNonce, address indexed recipient, uint256 amount
     );
 
-    constructor(address usdcToken, bytes32 expectedAttestationHash) {
+    constructor(address usdcToken, address initialAttester) {
         usdc = MockERC20(usdcToken);
-        requiredAttestationHash = expectedAttestationHash;
+        if (initialAttester != address(0)) {
+            isEnabledAttester[initialAttester] = true;
+            signatureThreshold = 1;
+        }
+    }
+
+    function setSignatureThreshold(uint256 newThreshold) external {
+        signatureThreshold = newThreshold;
+    }
+
+    function setEnabledAttester(address attester, bool enabled) external {
+        isEnabledAttester[attester] = enabled;
     }
 
     function receiveMessage(bytes calldata message, bytes calldata attestation) external returns (bool success) {
-        if (keccak256(attestation) != requiredAttestationHash) {
+        if (!_verifyAttestation(message, attestation)) {
             return false;
         }
         require(message.length >= 248, "short CCTP V2 message");
@@ -158,6 +172,27 @@ contract MockMessageTransmitter {
         address recipient = address(uint160(uint256(mintRecipient)));
         usdc.mint(recipient, amount);
         emit MessageReceived(keccak256(message), sourceNonce, recipient, amount);
+        return true;
+    }
+
+    function _verifyAttestation(bytes calldata message, bytes calldata attestation) internal view returns (bool) {
+        uint256 threshold = signatureThreshold;
+        if (threshold == 0 || attestation.length != threshold * 65) {
+            return false;
+        }
+        bytes32 digest = keccak256(message);
+        address latestAttester = address(0);
+        for (uint256 i = 0; i < threshold; ++i) {
+            uint256 offset = i * 65;
+            bytes32 r = bytes32(attestation[offset:offset + 32]);
+            bytes32 s = bytes32(attestation[offset + 32:offset + 64]);
+            uint8 v = uint8(attestation[offset + 64]);
+            (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, v, r, s);
+            if (err != ECDSA.RecoverError.NoError || recovered <= latestAttester || !isEnabledAttester[recovered]) {
+                return false;
+            }
+            latestAttester = recovered;
+        }
         return true;
     }
 }

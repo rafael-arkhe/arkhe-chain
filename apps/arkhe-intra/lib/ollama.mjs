@@ -48,7 +48,13 @@ export async function askOllama(prompt, options = {}) {
     const executable = process.env.ARKHE_OLLAMA_EXECUTABLE || resolve(root, 'target/debug/arkhe-ollama' + (process.platform === 'win32' ? '.exe' : ''));
     const stdout = await runProvider(executable, prompt, providerEnvironment(), options?.signal);
     outcome = 'success';
-    return { answer: stdout.trim(), status: 'UNTRUSTED_PROPOSAL', requestId };
+    return {
+      answer: stdout.trim(),
+      status: 'UNTRUSTED_PROPOSAL',
+      tauStatus: 'HIPÓTESE',
+      metacognitionStatus: 'unavailable',
+      requestId,
+    };
   } finally {
     busy = false;
     // Fixed schema: never include prompts, answers, user identifiers or exception messages.

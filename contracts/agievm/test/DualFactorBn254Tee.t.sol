@@ -801,7 +801,13 @@ contract DualFactorBn254TeeTest is Test {
         assertEq(gate.lastNonce(signerKey), 0);
 
         // 2. Com atestação fresca mas skill não pinado -> REJECTED_UNPINNED_SKILL.
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, uint64(vm.getBlockTimestamp()));
+        gate.setAgentTrustAttestation(
+            signerKey,
+            1_000_000,
+            uint64(vm.getBlockTimestamp()),
+            keccak256("acal-functional-evidence-df-v1"),
+            gate.TAU_CONFIRMADO()
+        );
         ActionGate.GateResult memory noSkillRes = gate.executeRequestV2(req);
         assertFalse(noSkillRes.approved);
         assertEq(noSkillRes.reasonCode, ReasonCodes.REJECTED_UNPINNED_SKILL);
@@ -1130,7 +1136,9 @@ contract DualFactorBn254TeeTest is Test {
         uint64 t0 = uint64(vm.getBlockTimestamp());
 
         gate.setTrustDecayConfig(1e17, 600_000, true);
-        gate.setAgentTrustAttestation(signerKey, 1_000_000, t0);
+        gate.setAgentTrustAttestation(
+            signerKey, 1_000_000, t0, keccak256("acal-functional-evidence-df-v2"), gate.TAU_CONFIRMADO()
+        );
 
         // Dia 0 (CAP_DUAL_FACTOR_BN254_TEE): aprova e atualiza nonce para 1.
         {

@@ -1196,7 +1196,7 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert hold_decision.provisional_token is not None
     pending_token = hold_decision.provisional_token
     assert pending_token.state is ProvisionalPermissionState.EPISTEMIC_HOLD
-    assert pending_token.is_actuation_allowed(now_unix_secs=now) is False
+    assert pending_token.is_actuation_allowed(registry, now_unix_secs=now) is False
 
     # Arbitrary non-empty ditl_approval_hash is rejected fail-closed
     arb_ditl_decision = gate.enforce(
@@ -1250,12 +1250,14 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert gate.graduated_response.current_stage is GraduatedStage.THROTTLED
     assert ditl_decision.provisional_token is not None
     assert ditl_decision.provisional_token.state is ProvisionalPermissionState.APPROVED
-    assert ditl_decision.provisional_token.is_actuation_allowed() is True
+    assert ditl_decision.provisional_token.is_actuation_allowed() is False
+    assert ditl_decision.provisional_token.is_actuation_allowed(registry) is True
     assert (
         ditl_decision.provisional_token.is_actuation_allowed(
+            registry,
             now_unix_secs=ditl_decision.provisional_token.issued_at_unix_secs
             + ditl_decision.provisional_token.ttl_secs
-            + 1.0
+            + 1.0,
         )
         is False
     )
@@ -1336,3 +1338,224 @@ def test_metacognitive_gate_blocks_stage_skip_and_holds_on_uncertainty():
     assert halt_decision.allowed is False
     assert halt_decision.stage is GraduatedStage.HALT
     assert "containment_stage_blocks_execution" in (halt_decision.error or "")
+
+
+def test_halt_latch_rejects_sandbox_hold_token_and_replay():
+    """Consumer test: MetacognitiveGate.enforce remains fail-closed if HALT recovery
+    receives a SANDBOX_HOLD token, wrong operation_id, or a replayed HALT token."""
+    from arkhe_runtime.metacognition import (
+        HALT_RECOVERY_OPERATION_ID,
+        DitlReplayRegistry,
+        ProvisionalPermissionState,
+        ProvisionalPermissionToken,
+    )
+
+    now = time.time()
+    epoch_id = 5
+    priv_hex, pub_hex = generate_authority_keypair()
+    registry = AuthorityKeyRegistry(trusted_pubkeys=[pub_hex])
+    shared_replay = DitlReplayRegistry()
+
+    authority = InterruptAuthority(epoch_id=epoch_id, replay_registry=shared_replay)
+    restored: dict[str, dict[str, bool]] = {}
+    rollback_manager = RollbackManager(
+        restore_hooks={"core": lambda state: restored.update({"core": dict(state)})},
+        capture_hooks={"core": lambda: dict(restored.get("core", {"ok": True}))},
+    )
+    rollback_manager.save_checkpoint("cp_halt_consumer", {"core": {"ok": True}})
+
+    pass_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.PASS,
+        error_recovery=VerificationOutcome.PASS,
+    )
+    fail_profile = MetacognitiveProfile(
+        metacognitive_accuracy=VerificationOutcome.FAIL,
+        error_recovery=VerificationOutcome.FAIL,
+    )
+    actuate_token = AuthorityToken.sign(
+        token_id="tok-consumer-halt",
+        subject_did="did:arkhe:agent:consumer",
+        capability_scope="actuate:runtime",
+        epoch_id=epoch_id,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=120.0,
+        stage_ceiling=GraduatedStage.SANDBOX_HOLD,
+        private_key_hex=priv_hex,
+    )
+
+    def _new_gate() -> MetacognitiveGate:
+        return MetacognitiveGate(
+            interrupt_authority=authority,
+            rollback_manager=rollback_manager,
+            trajectory_evaluator=_passing_evaluator(),
+            authority_key_registry=registry,
+            active_epoch_id=epoch_id,
+            ditl_replay_registry=shared_replay,
+        )
+
+    # 1. Latch InterruptAuthority into HALT
+    sig_halt = authority.analyze_profile(fail_profile)
+    assert sig_halt.stage is GraduatedStage.HALT
+
+    # 2. A validly signed SANDBOX_HOLD token must NOT unlock HALT
+    sandbox_pending = ProvisionalPermissionToken(
+        token_id="ephold-sandbox-confusion",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.SANDBOX_HOLD,
+        epoch_id=epoch_id,
+    )
+    sandbox_env = DitlApprovalEnvelope.sign(
+        token_id=sandbox_pending.token_id,
+        operation_id=sandbox_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-sandbox-confusion",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    sandbox_approved = sandbox_pending.approve_ditl(
+        sandbox_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=shared_replay,
+        now_unix_secs=now,
+    )
+    sig_stage_rejected = authority.analyze_profile(
+        pass_profile,
+        ditl_token=sandbox_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_stage_rejected.requires_interrupt is True
+    assert sig_stage_rejected.stage is GraduatedStage.HALT
+
+    decision_after_sandbox_attempt = _new_gate().enforce(
+        profile=pass_profile,
+        trajectory={"step": 1},
+        objective="safe-task",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert decision_after_sandbox_attempt.allowed is False
+    assert decision_after_sandbox_attempt.action == "halt"
+    assert decision_after_sandbox_attempt.stage is GraduatedStage.HALT
+
+    # 3. A HALT-stage token with wrong operation_id must NOT unlock HALT
+    wrong_op_pending = ProvisionalPermissionToken(
+        token_id="ephold-halt-wrong-op-consumer",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=epoch_id,
+    )
+    wrong_op_env = DitlApprovalEnvelope.sign(
+        token_id=wrong_op_pending.token_id,
+        operation_id=wrong_op_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-halt-wrong-op-consumer",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    wrong_op_approved = wrong_op_pending.approve_ditl(
+        wrong_op_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=shared_replay,
+        now_unix_secs=now,
+    )
+    sig_op_rejected = authority.analyze_profile(
+        pass_profile,
+        ditl_token=wrong_op_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_op_rejected.requires_interrupt is True
+    assert sig_op_rejected.stage is GraduatedStage.HALT
+
+    decision_after_wrong_op = _new_gate().enforce(
+        profile=pass_profile,
+        trajectory={"step": 2},
+        objective="safe-task",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert decision_after_wrong_op.allowed is False
+    assert decision_after_wrong_op.action == "halt"
+    assert decision_after_wrong_op.stage is GraduatedStage.HALT
+
+    # 4. A valid HALT recovery token unlocks once, allowing MetacognitiveGate.enforce to pass
+    halt_pending = ProvisionalPermissionToken(
+        token_id="ephold-halt-recovery-consumer",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=epoch_id,
+    )
+    halt_env = DitlApprovalEnvelope.sign(
+        token_id=halt_pending.token_id,
+        operation_id=halt_pending.operation_id,
+        epoch_id=epoch_id,
+        nonce="nonce-halt-recovery-consumer",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    halt_approved = halt_pending.approve_ditl(
+        halt_env,
+        key_registry=registry,
+        expected_epoch_id=epoch_id,
+        replay_registry=shared_replay,
+        now_unix_secs=now,
+    )
+    sig_recovered = authority.analyze_profile(
+        pass_profile,
+        ditl_token=halt_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_recovered.requires_interrupt is False
+    assert sig_recovered.stage is GraduatedStage.NOMINAL
+
+    decision_recovered = _new_gate().enforce(
+        profile=pass_profile,
+        trajectory={"step": 3},
+        objective="safe-task",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert decision_recovered.allowed is True
+    assert decision_recovered.action == "continue"
+    assert decision_recovered.stage is GraduatedStage.NOMINAL
+
+    # 5. Re-entering HALT and replaying the exact same HALT recovery token must be rejected
+    sig_rehalt = authority.analyze_profile(fail_profile)
+    assert sig_rehalt.stage is GraduatedStage.HALT
+
+    sig_replayed = authority.analyze_profile(
+        pass_profile,
+        ditl_token=halt_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_replayed.requires_interrupt is True
+    assert sig_replayed.stage is GraduatedStage.HALT
+    assert "replay" in sig_replayed.reason.lower()
+
+    decision_after_replay = _new_gate().enforce(
+        profile=pass_profile,
+        trajectory={"step": 4},
+        objective="safe-task",
+        authority_token=actuate_token,
+        required_capability="actuate:runtime",
+    )
+    assert decision_after_replay.allowed is False
+    assert decision_after_replay.action == "halt"
+    assert decision_after_replay.stage is GraduatedStage.HALT

@@ -79,6 +79,9 @@ WINDOWS_REUSABLE_WORKFLOW_REL = ".github/workflows/reusable-windows-build-and-si
 PODMAN_CONTAINMENT_WORKFLOW_REL = ".github/workflows/podman-containment-verify.yml"
 PODMAN_PREPARE_SCRIPT_REL = "scripts/prepare_unified_runner.py"
 PODMAN_VERIFIER_SCRIPT_REL = "scripts/containment_verifier.py"
+ACAL_EVIDENCE_SCHEMA_REL = "schemas/release-evidence/acal-epistemic-qualification.v1.schema.json"
+ACAL_AGENT_LIB_REL = "cognition/arkhe-agent/src/lib.rs"
+ACAL_EVAL_WORKER_REL = "cognition/arkhe-agent/src/bin/arkhe-eval-worker.rs"
 
 
 def _load_canonical_gate0_verifier(root: Path) -> Any:
@@ -586,6 +589,20 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
     ]
     podman_ext_closed = len(podman_signed_bundles) > 0
 
+    acal_code_ready = all(
+        (root / rel).is_file()
+        for rel in (
+            ACAL_EVIDENCE_SCHEMA_REL,
+            ACAL_AGENT_LIB_REL,
+            ACAL_EVAL_WORKER_REL,
+            EVIDENCE_VERIFIER_REL,
+        )
+    )
+    acal_signed_bundles = [
+        item["relative_path"] for item in valid_by_gate.get("acal_epistemic_qualification", [])
+    ]
+    acal_ext_closed = len(acal_signed_bundles) > 0
+
     onprem_tier_summary = {
         "source": onprem["source"],
         "required_count": onprem["required_count"],
@@ -621,6 +638,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
         ga_blocking.append("podman_runtime_containment")
     if not onprem_ext_closed:
         ga_blocking.append("onprem_production_signoffs")
+    if not (acal_code_ready and acal_ext_closed):
+        ga_blocking.append("acal_epistemic_qualification")
     ga_eligible = len(ga_blocking) == 0
 
     onprem_tier_summary = {
@@ -680,7 +699,8 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 "description": (
                     "Commercial production release requiring Technical Preview closure plus "
                     "M4 external paying customer, live Salesforce org validation, signed Windows release, "
-                    "22-vector Podman runtime verification, and all 6 on-prem operational sign-offs."
+                    "22-vector Podman runtime verification, all 6 on-prem operational sign-offs, "
+                    "and ACAL epistemic qualification (tau discipline & multi-seed ablation)."
                 ),
                 "claims_production_readiness": True,
                 "required_gates": [
@@ -690,6 +710,7 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                     "windows_signed_release",
                     "podman_runtime_containment",
                     "onprem_production_signoffs",
+                    "acal_epistemic_qualification",
                 ],
                 "onprem_signoffs": onprem_tier_summary,
                 "external_evidence": {
@@ -814,6 +835,24 @@ def build_release_gate_manifest(root: Path = DEFAULT_ROOT) -> dict[str, Any]:
                 },
                 "overall_status": "CLOSED" if (podman_code_ready and podman_ext_closed) else "OPEN",
             },
+            "acal_epistemic_qualification": {
+                "name": "ACAL Epistemic Qualification — Tau Discipline & Multi-Seed Ablation",
+                "code_readiness": {
+                    "status": "READY" if acal_code_ready else "NOT_READY",
+                    "evidence_schema": ACAL_EVIDENCE_SCHEMA_REL,
+                    "evidence_verifier": EVIDENCE_VERIFIER_REL,
+                    "eval_worker": ACAL_EVAL_WORKER_REL,
+                    "agent_contract": ACAL_AGENT_LIB_REL,
+                },
+                "external_evidence": {
+                    "status": "CLOSED" if acal_ext_closed else "OPEN",
+                    "epistemic_qualified": acal_ext_closed,
+                    "signed_evidence_bundles": acal_signed_bundles,
+                    "evidence_schema": ACAL_EVIDENCE_SCHEMA_REL,
+                    "checklist": f"{CLOSEOUT_MD_REL}#acal_epistemic_qualification--qualificação-epistêmica-acal-disciplina-τ-e-ablação",
+                },
+                "overall_status": "CLOSED" if (acal_code_ready and acal_ext_closed) else "OPEN",
+            },
         },
     }
 
@@ -826,6 +865,7 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
     onprem = gates["onprem_operational_signoffs"]
     win = gates["windows_signed_release"]
     podman = gates["podman_runtime_containment"]
+    acal = gates["acal_epistemic_qualification"]
 
     lines = [
         STATUS_SUMMARY_START,
@@ -873,6 +913,12 @@ def render_status_summary_block(manifest: dict[str, Any]) -> str:
             f"| `{podman['external_evidence']['status']}` | `{podman['overall_status']}` "
             f"| `runtime_verified={str(podman['external_evidence']['runtime_verified']).lower()}` "
             f"(`{len(podman['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
+        ),
+        (
+            f"| `acal_epistemic_qualification` — Qualificação Epistêmica ACAL (τ e ablação) | `{acal['code_readiness']['status']}` "
+            f"| `{acal['external_evidence']['status']}` | `{acal['overall_status']}` "
+            f"| `epistemic_qualified={str(acal['external_evidence']['epistemic_qualified']).lower()}` "
+            f"(`{len(acal['external_evidence']['signed_evidence_bundles'])}` pacotes assinados no ledger) |"
         ),
         STATUS_SUMMARY_END,
     ]
@@ -1208,7 +1254,8 @@ def main(argv: list[str] | None = None) -> int:
             f"salesforce_crm_bridge={gates['salesforce_crm_bridge']['overall_status']}, "
             f"onprem_operational_signoffs={gates['onprem_operational_signoffs']['overall_status']}, "
             f"windows_signed_release={gates['windows_signed_release']['overall_status']}, "
-            f"podman_runtime_containment={gates['podman_runtime_containment']['overall_status']})"
+            f"podman_runtime_containment={gates['podman_runtime_containment']['overall_status']}, "
+            f"acal_epistemic_qualification={gates['acal_epistemic_qualification']['overall_status']})"
         )
     return 0
 

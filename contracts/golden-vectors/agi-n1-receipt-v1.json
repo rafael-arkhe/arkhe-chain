@@ -24,6 +24,10 @@
       "evidence_refs_count": 1,
       "policy_max_risk_bps": 4000,
       "policy_min_evidence_coverage_bps": 7500,
+      "signing_digest": "0x8af374a1edd57a0013f4c63ca474e5788d4faaf80a3b04764a85bd9ac8c4e4c7",
+      "signature": "0x3fa0543d48a4b3cd1e7599c0089616088a2a79d5b11ec7bfe0aaa7c45162acc73a8a6ecfe0ee01a77655d900bdae73bd08569df76e76fe12ce4e3bcaf22207cf1b",
+      "signer": "0xe05fcc23807536bee418f142d19fa0d21bb0cff7",
+      "signature_scheme": "ECDSA_SECP256K1",
       "fields": {
         "chain_id": 31337,
         "gate_address": "0xfcd5f4eeacac02f7ebf410544a3363daa014e755",
@@ -67,6 +71,10 @@
       "evidence_refs_count": 1,
       "policy_max_risk_bps": 4000,
       "policy_min_evidence_coverage_bps": 7500,
+      "signing_digest": "0x708812394c98bf5adff44fa11c7139c82f0a86a2eabc98b43c40f8cfcfa0ba84",
+      "signature": "0xd91ff92e2c12b60a36211613f59fd65ad59229ac61645a04372c901b903253ec408293ee1ce71cc29f5a62e9306e3c7c7a4a6c53395b8a686ad24f1bc28052511c",
+      "signer": "0xe05fcc23807536bee418f142d19fa0d21bb0cff7",
+      "signature_scheme": "ECDSA_SECP256K1",
       "fields": {
         "chain_id": 31337,
         "gate_address": "0xfcd5f4eeacac02f7ebf410544a3363daa014e755",
@@ -110,6 +118,10 @@
       "evidence_refs_count": 1,
       "policy_max_risk_bps": 4000,
       "policy_min_evidence_coverage_bps": 7500,
+      "signing_digest": "0x5e6edeb45b556d6b548106377ca396228aaf12f78adff235ab549fd399283737",
+      "signature": "0xf428fdb0effd1e5ebbcb1ab4fefae42ce0b26b452fd1ff6d2c7a5c0386b04d6e17a0484920824c1b8b247f968037da536c5bc3eae68a7f762f201ae06e1b5ba71b",
+      "signer": "0xe05fcc23807536bee418f142d19fa0d21bb0cff7",
+      "signature_scheme": "ECDSA_SECP256K1",
       "fields": {
         "chain_id": 31337,
         "gate_address": "0xfcd5f4eeacac02f7ebf410544a3363daa014e755",
@@ -153,6 +165,10 @@
       "evidence_refs_count": 1,
       "policy_max_risk_bps": 4000,
       "policy_min_evidence_coverage_bps": 7500,
+      "signing_digest": "0x90023c86204ce7a9b1644b761ef4df6ac5913f932db298d0faee52de5778f595",
+      "signature": "0xee3e246784c9edd5a29be4a432e61edd0bd05dec3d1bd094e3ed15c80304397d0c8accff69c9a81207982261420d8765edc47271255b45788875393bccb543f31b",
+      "signer": "0xe05fcc23807536bee418f142d19fa0d21bb0cff7",
+      "signature_scheme": "ECDSA_SECP256K1",
       "fields": {
         "chain_id": 31337,
         "gate_address": "0x75324b95b3a9b3d5ac46ed092b012fcf561ccdd8",

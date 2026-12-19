@@ -39,6 +39,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           enable-sccache: "true"
+      - name: Enforce -D unused-must-use for arkhe-runtime and arkhe-agent ACAL results
+        env:
+          RUSTFLAGS: "-D warnings -D unused-must-use"
+        run: |
+          cargo check --locked --all-targets -p arkhe-runtime -p arkhe-agent
       - name: Compile cognition, runtime, kernel, and safety-daemon test targets (--locked --no-run)
         run: |
           cargo test --locked --no-run \
@@ -54,6 +59,7 @@ jobs:
             -p arkhe-runtime \
             -p arkhe-kernel \
             -p arkhe-safety-daemon
+          cargo bench --locked --no-run -p arkhe-metacognition --bench acal_overhead
   kernel-and-contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -139,6 +145,12 @@ jobs:
         env:
           RUSTFLAGS: "-Dwarnings -C link-arg=--allow-undefined -C target-cpu=mvp"
         run: python scripts/record_gate.py cosmwasm-wasm32 -- cargo build --locked --profile wasm-release --target wasm32-unknown-unknown --lib -p bn254-groth16-verifier -p metacognitive-gate -p proof-scheme-router -p receipt-anchor -p xclock-heartbeat-supervisor
+      - name: Verify ArkheSwapGuardV1 Solana program compiles and passes unit tests
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml --all-targets
+          cargo test --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml
+          cargo clippy --manifest-path ops/solana-swap-firewall/programs/arkhe-swap-guard/Cargo.toml --all-targets -- -D warnings
       - name: Verify arkhe-verify-core feature matrix and arkhe-kernel minimal TCB
         run: |
           set -euo pipefail
@@ -192,8 +204,10 @@ jobs:
       - run: python scripts/record_gate.py idbind-fixtures -- cargo run --locked -p arkhe-wormgraph --example idbind-vectors -- --check
       - run: python scripts/record_gate.py domain-registry -- python scripts/check_domains.py
       - run: python scripts/record_gate.py nextest -- cargo nextest run --workspace --locked
-      - run: python scripts/record_gate.py cognition -- python scripts/cognition_conformance.py
+      - run: python scripts/record_gate.py cognition -- uv run --frozen --no-sync python scripts/cognition_conformance.py
       - run: python scripts/record_gate.py cognition-benchmarks -- python scripts/verify_cognition_benchmarks.py
+      - run: python scripts/record_gate.py acal-overhead-bench-test -- cargo test --locked -p arkhe-metacognition --benches
+      - run: python scripts/record_gate.py acal-overhead-bench-release -- cargo bench --locked -p arkhe-metacognition --bench acal_overhead
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -456,11 +470,32 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.gate != 'architecture'
+      - name: Cache uv packages
+        if: matrix.gate == 'conformance'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-cognition-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-cognition-
+            ${{ runner.os }}-uv-
+      - name: Install Python cognition runtime dependencies via unified uv workspace
+        if: matrix.gate == 'conformance'
+        run: |
+          python -m pip install --no-cache-dir "uv>=0.6,<1.0"
+          uv sync --frozen
+          echo "${PWD}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${PWD}/.venv" >> "$GITHUB_ENV"
       - name: Execute gate and capture evidence
         env:
           ARKHE_GATE: ${{ matrix.gate }}
           ARKHE_EVIDENCE_OUTPUT: docs/evidence/ci/${{ github.run_id }}/${{ matrix.gate }}
-        run: python scripts/cognition_ci.py gate "$ARKHE_GATE" --output "$ARKHE_EVIDENCE_OUTPUT"
+        run: |
+          if [ "$ARKHE_GATE" = "conformance" ]; then
+            uv run --frozen --no-sync python scripts/cognition_ci.py gate "$ARKHE_GATE" --output "$ARKHE_EVIDENCE_OUTPUT"
+          else
+            python scripts/cognition_ci.py gate "$ARKHE_GATE" --output "$ARKHE_EVIDENCE_OUTPUT"
+          fi
       - name: Preserve gate evidence even on failure
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -582,14 +617,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rafael-arkhe/arkhe
-          ref: 59b605e2facd42cb8734771ab5a55bd38b0d46a9
+          ref: ae5c14f1c56092dd32eb2ad4d5bb98bb14ec49f6
           path: .adversarial-harness-tools
-          sparse-checkout: |
-            tools/adversarial_harness
           persist-credentials: false
       - name: Run deterministic offline adversarial harness
         run: |
           set -euo pipefail
+          cargo build --locked \
+            --manifest-path .adversarial-harness-tools/Cargo.toml \
+            -p arkhe-prompt-detector \
+            --bin adversarial_probe
+          export ARKHE_ADVERSARIAL_PROBE_BIN="$PWD/.adversarial-harness-tools/target/debug/adversarial_probe"
           mkdir -p adversarial-evidence
           python3 .adversarial-harness-tools/tools/adversarial_harness/run_harness.py \
             --repo arkhe-chain \
