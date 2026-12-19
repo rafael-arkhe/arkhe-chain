@@ -712,7 +712,37 @@ def _require_finite(
     return fval
 
 
+def _reject_forecast_manifest(manifest: Any) -> None:
+    if isinstance(manifest, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode substituir ExperimentManifest F1 (F0-I08).",
+            reason="forecast_not_manifest",
+        )
+    if isinstance(manifest, Mapping):
+        for raw_key, raw_val in manifest.items():
+            key_norm = str(raw_key).strip().lower()
+            if key_norm in FORECAST_MARKER_KEYS:
+                raise EpistemicTypeViolationError(
+                    f"Manifesto com chave de previsão '{key_norm}' rejeitado (F0-I08).",
+                    reason="forecast_not_manifest",
+                )
+            if (
+                key_norm in DISCRIMINATOR_FIELD_NAMES
+                and _normalize_discriminator_value(raw_val) in FORECAST_MARKER_VALUES
+            ):
+                raise EpistemicTypeViolationError(
+                    f"Manifesto marcado como forecast ('{key_norm}={raw_val!r}') rejeitado (F0-I08).",
+                    reason="forecast_not_manifest",
+                )
+    elif _normalize_discriminator_value(getattr(manifest, "kind", None)) in FORECAST_MARKER_VALUES:
+        raise EpistemicTypeViolationError(
+            "Objeto marcado como forecast não pode substituir ExperimentManifest F1 (F0-I08).",
+            reason="forecast_not_manifest",
+        )
+
+
 def _require_valid_manifest(manifest: Any) -> ExperimentManifest:
+    _reject_forecast_manifest(manifest)
     if not isinstance(manifest, ExperimentManifest):
         raise InvalidManifestRequirementError(
             "O harness F2 exige um ExperimentManifest F1 válido antes de executar ou pontuar.",
@@ -1146,10 +1176,17 @@ def verify_split_custody_and_contamination(
 ) -> ContaminationAuditResult:
     """Audita disjunção `dev ∩ held_out == ∅`, custódia independente e ausência de vazamento."""
     valid_manifest = _require_valid_manifest(manifest)
+    validate_prereg_epistemic_structure(custody, path="custody_manifest")
     if not isinstance(custody, HeldOutCustodyManifest):
         raise HeldOutContaminationError(
             "HeldOutCustodyManifest válido é obrigatório.",
             reason="missing_custody_manifest",
+        )
+    if executor_context_payload is not None:
+        validate_prereg_epistemic_structure(
+            executor_context_payload,
+            path="executor_context_payload",
+            allow_flat_scalar_mapping=True,
         )
 
     custodian_id = _require_non_empty_str(custody.custodian_id, "custodian_id")
@@ -1404,6 +1441,26 @@ def _is_valid_external_f6_replication(
     )
 
 
+def _require_strict_battery_input(evaluation_input: Any) -> BatteryEvaluationInput:
+    validate_prereg_epistemic_structure(evaluation_input, path="evaluation_input")
+    if not isinstance(evaluation_input, BatteryEvaluationInput):
+        raise EpistemicTypeViolationError(
+            "Entrada F2 exige BatteryEvaluationInput tipado com discriminador explícito 'prereg_verdict' (F0-I08).",
+            reason="untyped_or_non_prereg_battery_input",
+        )
+    return evaluation_input
+
+
+def _require_strict_prereg_verdict(verdict: Any, *, path: str = "battery_verdict") -> PreregVerdict:
+    validate_prereg_epistemic_structure(verdict, path=path)
+    if not isinstance(verdict, BatteryVerdict):
+        raise EpistemicTypeViolationError(
+            "Veredito F2 exige PreregVerdict/BatteryVerdict tipado com discriminador explícito (F0-I08).",
+            reason="untyped_or_non_prereg_verdict",
+        )
+    return verdict
+
+
 def evaluate_agi_battery(
     manifest: ExperimentManifest,
     evaluation_input: BatteryEvaluationInput,
@@ -1415,25 +1472,14 @@ def evaluate_agi_battery(
     now: int | None = None,
 ) -> BatteryVerdict:
     """Avalia uma bateria completa sob `arkhe.f2.agi-eval-protocol.v1` vinculada ao contrato F1."""
-    if isinstance(evaluation_input, ForecastRecord) or (
-        getattr(evaluation_input, "kind", None) == ArtifactKind.FORECAST.value
-    ):
-        raise EpistemicTypeViolationError(
-            "ForecastRecord não pode ser pontuado como bateria empírica F2 (F0-I08).",
-            reason="forecast_not_battery_input",
-        )
+    strict_input = _require_strict_battery_input(evaluation_input)
     valid_manifest = _require_valid_manifest(manifest)
-    if not isinstance(evaluation_input, BatteryEvaluationInput):
-        raise AgiEvalProtocolError(
-            "BatteryEvaluationInput válido é obrigatório.",
-            reason="invalid_battery_input",
-        )
 
-    task_id = _require_non_empty_str(evaluation_input.task_id, "task_id")
-    profile = evaluation_input.capability_profile
+    task_id = _require_non_empty_str(strict_input.task_id, "task_id")
+    profile = strict_input.capability_profile
     _validate_capability_profile(profile)
 
-    paired = evaluation_input.paired_comparison
+    paired = strict_input.paired_comparison
     _require_int(paired.wins, "paired.wins", min_value=0)
     _require_int(paired.losses, "paired.losses", min_value=0)
     _require_int(paired.total_evaluated, "paired.total_evaluated", min_value=1)
@@ -1631,6 +1677,17 @@ class AgiEvaluationHarness:
         public_payload: Mapping[str, Any],
     ) -> ExecutorTaskEnvelope:
         """Constrói envelope sanitizado para o executor sem expor conteúdo `held_out` nem seeds."""
+        validate_prereg_epistemic_structure(descriptor, path="descriptor")
+        if not isinstance(public_payload, Mapping):
+            raise EpistemicTypeViolationError(
+                "public_payload deve ser um mapeamento sanitizado sem artefatos de previsão (F0-I08).",
+                reason="invalid_executor_public_payload",
+            )
+        validate_prereg_epistemic_structure(
+            public_payload,
+            path="public_payload",
+            allow_flat_scalar_mapping=True,
+        )
         if descriptor.split is EvalSplit.HELD_OUT:
             raise HeldOutContaminationError(
                 "O executor nunca pode receber acesso direto ao conteúdo bruto do split held_out.",
@@ -1765,9 +1822,10 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> BatteryVerdict:
         """Pontua bateria F2 emitindo `MeasurementRecord` e `VerdictRecord` F1 (nunca `ForecastRecord`)."""
+        strict_input = _require_strict_battery_input(evaluation_input)
         return evaluate_agi_battery(
             self._manifest,
-            evaluation_input,
+            strict_input,
             evaluator_private_key_hex=self._evaluator_private_key_hex,
             key_registry=self._key_registry,
             measured_at=measured_at,
@@ -1783,9 +1841,11 @@ class AgiEvaluationHarness:
         now: int | None = None,
     ) -> tuple[TaskRecord, dict[str, tuple[str, ...]]]:
         """Invalida transitivamente o resultado F2 quando qualquer dependência do manifesto muda."""
+        strict_verdict = _require_strict_prereg_verdict(verdict, path="verdict")
+        valid_updated_manifest = _require_valid_manifest(updated_manifest)
         updated_tasks, invalidated = invalidate_on_dependency_change(
-            (verdict.task_record,),
-            updated_manifest,
+            (strict_verdict.task_record,),
+            valid_updated_manifest,
             now=now,
         )
         return updated_tasks[0], invalidated
@@ -1798,11 +1858,21 @@ def reject_pretraining_only_eval_bypass(
     manifest: ExperimentManifest | None = None,
 ) -> BatteryVerdict:
     """Impede em modo fail-closed que quedas de loss/perplexity de pré-treino contornem F2."""
+    if isinstance(evidence_metrics, ForecastRecord):
+        raise EpistemicTypeViolationError(
+            "ForecastRecord não pode substituir métricas empíricas F2 (F0-I08).",
+            reason="forecast_not_evidence_metrics",
+        )
     if not isinstance(evidence_metrics, Mapping) or not evidence_metrics:
         raise PretrainingBypassRejectedError(
             "Mapa de métricas de evidência não vazio é obrigatório na verificação F2.",
             reason="empty_evidence_metrics",
         )
+    validate_prereg_epistemic_structure(
+        evidence_metrics,
+        path="evidence_metrics",
+        allow_flat_scalar_mapping=True,
+    )
 
     normalized_keys: set[str] = set()
     for raw_key, raw_val in evidence_metrics.items():
@@ -1827,66 +1897,54 @@ def reject_pretraining_only_eval_bypass(
             reason="missing_independent_f2_verdict",
         )
 
-    if isinstance(battery_verdict, ForecastRecord) or (
-        getattr(battery_verdict, "kind", None) == ArtifactKind.FORECAST.value
-    ):
-        raise EpistemicTypeViolationError(
-            "ForecastRecord não pode substituir BatteryVerdict F2 independente (F0-I08).",
-            reason="forecast_not_independent_f2_verdict",
-        )
+    strict_verdict = _require_strict_prereg_verdict(battery_verdict, path="battery_verdict")
 
-    if not isinstance(battery_verdict, BatteryVerdict):
+    if strict_verdict.protocol_version != AGI_EVAL_PROTOCOL_VERSION:
         raise PretrainingBypassRejectedError(
-            "Veredito F2 deve ser instância válida de BatteryVerdict.",
-            reason="invalid_f2_battery_verdict",
-        )
-
-    if battery_verdict.protocol_version != AGI_EVAL_PROTOCOL_VERSION:
-        raise PretrainingBypassRejectedError(
-            f"Versão de protocolo F2 incompatível: {battery_verdict.protocol_version!r}.",
+            f"Versão de protocolo F2 incompatível: {strict_verdict.protocol_version!r}.",
             reason="unsupported_f2_protocol_version",
         )
 
-    if battery_verdict.global_agi_validated:
+    if strict_verdict.global_agi_validated:
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 não pode declarar global_agi_validated=True (F0-I02).",
             reason="invalid_global_agi_claim_in_f2",
         )
 
     if (
-        not battery_verdict.contamination_audit.clean
-        or not battery_verdict.contamination_audit.disjoint_splits
-        or battery_verdict.contamination_audit.violations
+        not strict_verdict.contamination_audit.clean
+        or not strict_verdict.contamination_audit.disjoint_splits
+        or strict_verdict.contamination_audit.violations
     ):
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 contaminado não pode autorizar passagem.",
             reason="contaminated_f2_verdict",
         )
 
-    if not battery_verdict.budget_result.within_budget or battery_verdict.budget_result.violations:
+    if not strict_verdict.budget_result.within_budget or strict_verdict.budget_result.violations:
         raise PretrainingBypassRejectedError(
             "BatteryVerdict F2 com estouro de orçamento não pode autorizar passagem.",
             reason="f2_budget_exceeded",
         )
 
-    if battery_verdict.status is not ProtocolVerdictStatus.PASSED:
+    if strict_verdict.status is not ProtocolVerdictStatus.PASSED:
         if pretraining_only:
             raise PretrainingBypassRejectedError(
                 "Métricas de pré-treino não podem mascarar ou contornar BatteryVerdict F2 "
-                f"com status '{battery_verdict.status.value}'.",
+                f"com status '{strict_verdict.status.value}'.",
                 reason="pretraining_only_metrics_cannot_bypass_f2",
             )
         raise PretrainingBypassRejectedError(
-            f"BatteryVerdict F2 não aprovado (status='{battery_verdict.status.value}').",
-            reason=f"f2_verdict_not_passed:{battery_verdict.status.value.lower()}",
+            f"BatteryVerdict F2 não aprovado (status='{strict_verdict.status.value}').",
+            reason=f"f2_verdict_not_passed:{strict_verdict.status.value.lower()}",
         )
 
     if manifest is not None:
         valid_manifest = _require_valid_manifest(manifest)
         if (
-            battery_verdict.experiment_id != valid_manifest.experiment_id
-            or battery_verdict.artifact_digest != valid_manifest.artifact_digest()
-            or battery_verdict.dependency_root_digest
+            strict_verdict.experiment_id != valid_manifest.experiment_id
+            or strict_verdict.artifact_digest != valid_manifest.artifact_digest()
+            or strict_verdict.dependency_root_digest
             != valid_manifest.dependency_graph().root_digest()
         ):
             raise PretrainingBypassRejectedError(
@@ -1903,7 +1961,7 @@ def reject_pretraining_only_eval_bypass(
             reason="pretraining_only_metrics_cannot_bypass_f2",
         )
 
-    return battery_verdict
+    return strict_verdict
 
 
 __all__ = [
