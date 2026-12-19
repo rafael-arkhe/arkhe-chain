@@ -119,6 +119,99 @@ export const f3CycleBudgetPolicy = Object.freeze({
   requirePrePromotionCheckpoint: true,
   requireVerifiableRollback: true,
 });
+export const COMPUTE_COST_NOT_INFORMED = 'NÃO INFORMADO';
+export const COMPUTE_COST_NORMALIZATION_RATES = Object.freeze({
+  tokenCostUsdPer1k: 0.002,
+  gpuCostUsdPerSecond: 0.001,
+});
+function roundMetric6(value) {
+  const rounded = Math.round(value * 1e6) / 1e6;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+function parseNonNegativeFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function parsePositiveInteger(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : null;
+}
+export function ComputeCostSummary(telemetry = null, budget = f3CycleBudgetPolicy) {
+  const maxTokens = parseNonNegativeFinite(budget?.maxTokens);
+  const maxCostUsd = parseNonNegativeFinite(budget?.maxCostUsd);
+  const limits = Object.freeze({
+    maxTokens: maxTokens ?? COMPUTE_COST_NOT_INFORMED,
+    maxCostUsd: maxCostUsd ?? COMPUTE_COST_NOT_INFORMED,
+  });
+  const source = telemetry && typeof telemetry === 'object' ? telemetry : null;
+  const rawTokens = source ? (source.totalTokens ?? source.tokensUsed) : undefined;
+  const rawGpuSeconds = source ? source.gpuSeconds : undefined;
+  const rawSeedCount = source
+    ? (source.seedCount ?? (Array.isArray(source.seeds) ? source.seeds.length : undefined))
+    : undefined;
+  const hasExplicitCost = source !== null && (source.normalizedCostUsd !== undefined || source.costUsd !== undefined);
+  const rawCostUsd = source ? (source.normalizedCostUsd ?? source.costUsd) : undefined;
+
+  const parsedTokens = parseNonNegativeFinite(rawTokens);
+  const parsedGpuSeconds = parseNonNegativeFinite(rawGpuSeconds);
+  const parsedSeedCount = parsePositiveInteger(rawSeedCount);
+  const parsedExplicitCost = hasExplicitCost ? parseNonNegativeFinite(rawCostUsd) : null;
+
+  const missingFields = [];
+  if (parsedTokens === null) missingFields.push('totalTokens');
+  if (parsedGpuSeconds === null) missingFields.push('gpuSeconds');
+  if (parsedSeedCount === null) missingFields.push('seedCount');
+  if (hasExplicitCost && parsedExplicitCost === null) missingFields.push('normalizedCostUsd');
+  missingFields.sort();
+
+  const totalTokens = parsedTokens === null ? COMPUTE_COST_NOT_INFORMED : Math.round(parsedTokens);
+  const gpuSeconds = parsedGpuSeconds === null ? COMPUTE_COST_NOT_INFORMED : roundMetric6(parsedGpuSeconds);
+  const seedCount = parsedSeedCount === null ? COMPUTE_COST_NOT_INFORMED : parsedSeedCount;
+
+  if (missingFields.length > 0 || maxTokens === null || maxCostUsd === null) {
+    const violations = [];
+    if (missingFields.length > 0) violations.push('missing_compute_telemetry');
+    if (maxTokens === null || maxCostUsd === null) violations.push('invalid_budget_policy');
+    return Object.freeze({
+      totalTokens,
+      gpuSeconds,
+      seedCount,
+      normalizedCostUsd: COMPUTE_COST_NOT_INFORMED,
+      budgetCompliance: Object.freeze({
+        status: COMPUTE_COST_NOT_INFORMED,
+        compliant: false,
+        failClosed: true,
+        missingFields: Object.freeze(missingFields),
+        violations: Object.freeze(violations),
+        limits,
+      }),
+    });
+  }
+
+  const normalizedCostUsd = roundMetric6(
+    parsedExplicitCost !== null
+      ? parsedExplicitCost
+      : (totalTokens / 1000) * COMPUTE_COST_NORMALIZATION_RATES.tokenCostUsdPer1k
+        + gpuSeconds * COMPUTE_COST_NORMALIZATION_RATES.gpuCostUsdPerSecond,
+  );
+  const violations = [];
+  if (totalTokens > maxTokens) violations.push('max_tokens_exceeded');
+  if (normalizedCostUsd > maxCostUsd) violations.push('max_cost_usd_exceeded');
+  const compliant = violations.length === 0;
+
+  return Object.freeze({
+    totalTokens,
+    gpuSeconds,
+    seedCount,
+    normalizedCostUsd,
+    budgetCompliance: Object.freeze({
+      status: compliant ? 'COMPLIANT' : 'BUDGET_EXCEEDED',
+      compliant,
+      failClosed: !compliant,
+      missingFields: Object.freeze([]),
+      violations: Object.freeze(violations),
+      limits,
+    }),
+  });
+}
 export const EVAL_SPLITS = Object.freeze({
   DEV: 'dev',
   HELD_OUT: 'held_out',
