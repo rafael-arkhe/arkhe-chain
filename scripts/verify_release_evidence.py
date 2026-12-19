@@ -25,6 +25,7 @@ import json
 import math
 import re
 import sys
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -243,6 +244,49 @@ EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
 EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
 EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
 EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
+
+REPLICATION_BUNDLE_FIELD = "independent_replication_bundle"
+REPLICATION_COI_NO_CONFLICT = "NO_CONFLICT"
+REPLICATION_ALLOWED_KEYS = frozenset(
+    {
+        "replicator_org",
+        "coi_declaration_status",
+        "no_coi_attestation",
+        "replicated_artifact_sha256",
+        "reproduction_report_sha256",
+        "signature",
+    }
+)
+EVIDENCE_REPLICATION_BUNDLE_MISSING = "EVIDENCE_REPLICATION_BUNDLE_MISSING"
+EVIDENCE_REPLICATION_COI_CONFLICT = "EVIDENCE_REPLICATION_COI_CONFLICT"
+EVIDENCE_REPLICATION_HASH_INVALID = "EVIDENCE_REPLICATION_HASH_INVALID"
+EVIDENCE_REPLICATION_SIGNATURE_INVALID = "EVIDENCE_REPLICATION_SIGNATURE_INVALID"
+EVIDENCE_REPLICATION_ORG_INVALID = "EVIDENCE_REPLICATION_ORG_INVALID"
+
+
+@dataclass(frozen=True)
+class ReleaseReplicationRequirement:
+    """Contrato imutável de replicação independente por terceiros sem conflito de interesse (COI)."""
+
+    replicator_org: str
+    coi_declaration_status: str
+    replicated_artifact_sha256: str
+    reproduction_report_sha256: str
+    signature: dict[str, Any]
+    no_coi_attestation: bool = True
+
+
+def validate_independent_replication_bundle(
+    bundle: dict[str, Any],
+    errors: list[dict[str, Any]],
+    *,
+    bundle_dir: Path | None = None,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> ReleaseReplicationRequirement | None:
+    """Validar `independent_replication_bundle` em modo fail-closed conforme `ReleaseReplicationRequirement`."""
+    raise NotImplementedError(
+        "validate_independent_replication_bundle será implementado no commit de integração"
+    )
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
