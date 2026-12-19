@@ -1,8 +1,8 @@
-"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2 e F3."""
+"""Instrumento de avaliação conectado aos Contratos Canônicos F1, F2, F3 e F4."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from arkhe_runtime.agi_eval_protocol import (
@@ -21,12 +21,18 @@ from arkhe_runtime.cognitive_candidate_pipeline import (
 )
 from arkhe_runtime.eval_receipt import EvaluatorKeyRegistry
 from arkhe_runtime.experiment_contract import ExperimentManifest
+from arkhe_runtime.viability_observatory import (
+    AvcConditionalForecast,
+    AvcObservationInput,
+    AvcTrendEstimate,
+    AvcViabilityObservatory,
+)
 
 from .decomposition import TaskResult
 
 
 class EvaluatorInstrument:
-    """Instrumento de avaliação para decomposição e execução sob os protocolos F2 e F3."""
+    """Instrumento de avaliação para decomposição e execução sob os protocolos F2, F3 e F4."""
 
     def __init__(self, bare_model_runner: Callable, scaffolded_model_runner: Callable):
         self.bare_model_runner = bare_model_runner
@@ -108,3 +114,40 @@ class EvaluatorInstrument:
             now_fn=now_fn,
             max_attempts=max_attempts,
         )
+
+    def evaluate_viability_observatory(
+        self,
+        *,
+        observations: Sequence[AvcObservationInput],
+        key_registry: EvaluatorKeyRegistry,
+        forecast_id: str,
+        horizon_steps: int,
+        horizon_label: str,
+        declared_scope: str,
+        assumptions: Sequence[str],
+        issued_at: int,
+        valid_until: int,
+        now: int | None = None,
+        active_manifests: Mapping[str, ExperimentManifest] | None = None,
+        allow_degraded_on_regime_shift: bool = True,
+    ) -> tuple[AvcTrendEstimate, AvcConditionalForecast]:
+        """Executa o Observatório AVC F4 sobre medições F1/F2/F3 elegíveis em modo fail-closed."""
+        observatory = AvcViabilityObservatory(key_registry=key_registry)
+        for item in observations:
+            observatory.ingest_observation(
+                item,
+                now=now,
+                active_manifests=active_manifests,
+            )
+        trend = observatory.estimate_trend()
+        forecast = observatory.issue_conditional_forecast(
+            forecast_id=forecast_id,
+            horizon_steps=horizon_steps,
+            horizon_label=horizon_label,
+            declared_scope=declared_scope,
+            assumptions=assumptions,
+            issued_at=issued_at,
+            valid_until=valid_until,
+            allow_degraded_on_regime_shift=allow_degraded_on_regime_shift,
+        )
+        return trend, forecast
