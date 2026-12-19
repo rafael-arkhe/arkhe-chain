@@ -23,7 +23,8 @@ use arkhe_core::work::WorkIntent;
 use arkhe_core::Digest32;
 use arkhe_federation_proto::{validate_acal_tau_discipline, AcalEpistemicAttestation};
 use arkhe_observability::{
-    record_acal_ablation_state, record_acal_schema_rejection, record_acal_snapshot,
+    record_acal_ablation_state, record_acal_ood_distance, record_acal_ood_hold,
+    record_acal_schema_rejection, record_acal_snapshot, record_acal_tau_decision,
     AcalAblationModule, AcalMetricSnapshot, AcalSchemaRejectionReason, AcalTauDecisionStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -152,6 +153,7 @@ const CANONICAL_TAU_LABELS: &[&str] = &[
     "CONFIRMADO",
     "REPORTADO",
     "NÃO ENCONTRADO",
+    "HOLD",
 ];
 
 /// Normaliza qualquer rótulo `τ` para o conjunto canônico de baixa cardinalidade.
@@ -474,6 +476,17 @@ impl AcalMonitorSnapshot {
             ));
         }
 
+        if self
+            .regime_shift
+            .as_ref()
+            .is_some_and(|shift| shift.state == RegimeShiftState::HoldOod)
+        {
+            return Err(
+                "FAIL_CLOSED: shift OOD ativo (RegimeShiftState::HoldOod) — regime rebaixado para HOLD"
+                    .into(),
+            );
+        }
+
         if let Some(ref label) = self.last_tau_label {
             let trimmed = label.trim();
             let valid_label = matches!(
@@ -733,6 +746,14 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
         && snap.process_model_active
         && snap.broadcast_active
         && snap.metacognition_active;
+    let hold_ood_active = snap
+        .regime_shift
+        .as_ref()
+        .is_some_and(|shift| shift.state == RegimeShiftState::HoldOod)
+        || snap
+            .last_tau_label
+            .as_deref()
+            .is_some_and(|label| label.trim() == "HOLD");
 
     if let Some(report) = snap.last_report.as_ref() {
         let attestation_digest = match &report.provenance {
@@ -748,8 +769,13 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
                 .abs_diff(report.reported_focus_share_bps),
         )
         .saturating_mul(100);
+        let tau_label = if hold_ood_active {
+            "HOLD".to_string()
+        } else {
+            report.tau_status.as_str().to_string()
+        };
         AcalEpistemicAttestation {
-            tau_label: report.tau_status.as_str().to_string(),
+            tau_label,
             provenance: report.provenance.as_str().to_string(),
             ablation_integrity_ok: local_modules_ok
                 && report.schema_active
@@ -759,10 +785,13 @@ pub fn attestation_from_snapshot(snap: &AcalMonitorSnapshot) -> AcalEpistemicAtt
             attestation_digest,
         }
     } else {
-        let tau_label = snap
-            .last_tau_label
-            .clone()
-            .unwrap_or_else(|| "DERIVADO".to_string());
+        let tau_label = if hold_ood_active {
+            "HOLD".to_string()
+        } else {
+            snap.last_tau_label
+                .clone()
+                .unwrap_or_else(|| "DERIVADO".to_string())
+        };
         let calibration_error_e6 = snap
             .last_derived_noise_level
             .map(|n| (n.clamp(0.0, 1.0) * 1_000_000.0) as u64)
@@ -1012,14 +1041,171 @@ impl AcalMonitorService {
 
     /// Avalia a distância distribucional OOD frente a `threshold` com rebaixamento
     /// automático fail-closed para `RegimeShiftState::HoldOod` e `tau_status = "HOLD"`.
+    ///
+    /// - Quando `distance > threshold` ou qualquer entrada é não finita (`NaN`/infinito)
+    ///   ou fora do domínio (`distance < 0.0`, `threshold <= 0.0`), transita imediatamente
+    ///   para `RegimeShiftState::HoldOod`, registra `hold_triggered_at_ms` via
+    ///   `monotonic_ms()`, força `last_tau_label = Some("HOLD")` no snapshot ACAL e emite
+    ///   evento estruturado `tracing::warn!` com `tau_status = "HOLD"`.
+    /// - Quando já está em `HoldOod` e a distância cai para `<= threshold * hysteresis_ratio`,
+    ///   transita para `RegimeShiftState::Nominal`, registra `recovery_duration_ms` monotônico,
+    ///   restaura `last_tau_label = Some("DERIVADO")` e emite evento auditável `tracing::info!`.
+    /// - Exporta `arkhe_acal_ood_distance` e `arkhe_acal_ood_hold_total` tanto no Prometheus
+    ///   quanto em `AcalOtlpInstruments`.
     pub fn evaluate_ood_regime(&self, distance: f64, threshold: f64) -> RegimeShiftTelemetry {
-        RegimeShiftTelemetry {
-            distribution_distance: distance,
-            threshold,
-            state: RegimeShiftState::Nominal,
-            hold_triggered_at_ms: None,
-            recovery_duration_ms: None,
+        let now_ms = self.monotonic_ms();
+        let invalid_input =
+            !distance.is_finite() || !threshold.is_finite() || threshold <= 0.0 || distance < 0.0;
+        let exceeds_threshold = invalid_input || distance > threshold;
+
+        let (telemetry, entered_hold, recovered_from_hold, hysteresis_bound) = {
+            let mut guard = self.state.write().unwrap_or_else(|err| err.into_inner());
+            let prev_state = guard
+                .regime_shift
+                .as_ref()
+                .map_or(RegimeShiftState::Nominal, |shift| shift.state);
+            let prev_hold_at = guard
+                .regime_shift
+                .as_ref()
+                .and_then(|shift| shift.hold_triggered_at_ms);
+            let hysteresis_bound = if threshold.is_finite() && threshold > 0.0 {
+                threshold * guard.ood_hysteresis_ratio
+            } else {
+                0.0
+            };
+
+            let (next_state, hold_triggered_at_ms, recovery_duration_ms, entered_hold, recovered) =
+                if exceeds_threshold {
+                    let entered = prev_state != RegimeShiftState::HoldOod;
+                    let hold_at = if entered {
+                        Some(now_ms)
+                    } else {
+                        Some(prev_hold_at.unwrap_or(now_ms))
+                    };
+                    (RegimeShiftState::HoldOod, hold_at, None, entered, false)
+                } else if prev_state == RegimeShiftState::HoldOod {
+                    if distance <= hysteresis_bound {
+                        let duration = prev_hold_at.map(|started| now_ms.saturating_sub(started));
+                        (
+                            RegimeShiftState::Nominal,
+                            prev_hold_at,
+                            duration,
+                            false,
+                            true,
+                        )
+                    } else {
+                        (
+                            RegimeShiftState::HoldOod,
+                            Some(prev_hold_at.unwrap_or(now_ms)),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                } else if distance > hysteresis_bound {
+                    (RegimeShiftState::DriftWarning, None, None, false, false)
+                } else {
+                    (RegimeShiftState::Nominal, None, None, false, false)
+                };
+
+            let telemetry = RegimeShiftTelemetry {
+                distribution_distance: distance,
+                threshold,
+                state: next_state,
+                hold_triggered_at_ms,
+                recovery_duration_ms,
+            };
+
+            match next_state {
+                RegimeShiftState::HoldOod => {
+                    guard.last_tau_label = Some("HOLD".to_string());
+                }
+                RegimeShiftState::Nominal if recovered => {
+                    guard.last_tau_label = Some("DERIVADO".to_string());
+                }
+                _ => {}
+            }
+
+            guard.regime_shift = Some(telemetry.clone());
+            self.publish_snapshot(&guard);
+            (telemetry, entered_hold, recovered, hysteresis_bound)
+        };
+
+        record_acal_ood_distance(ACAL_RUNTIME_SERVICE_NAME, distance);
+
+        match telemetry.state {
+            RegimeShiftState::HoldOod => {
+                if entered_hold {
+                    record_acal_ood_hold(ACAL_RUNTIME_SERVICE_NAME);
+                }
+                record_acal_tau_decision(ACAL_RUNTIME_SERVICE_NAME, AcalTauDecisionStatus::Hold);
+                for &candidate in CANONICAL_TAU_LABELS {
+                    let active = if candidate == "HOLD" { 1.0 } else { 0.0 };
+                    metrics::gauge!(
+                        METRIC_ACAL_TAU_STATUS,
+                        LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                        LABEL_TAU_STATUS => candidate,
+                    )
+                    .set(active);
+                }
+                tracing::warn!(
+                    service = ACAL_RUNTIME_SERVICE_NAME,
+                    event = "acal_ood_regime_shift",
+                    regime_state = telemetry.state.as_str(),
+                    tau_status = "HOLD",
+                    distribution_distance = distance,
+                    threshold = threshold,
+                    invalid_input = invalid_input,
+                    transitioned_to_hold = entered_hold,
+                    hold_triggered_at_ms = telemetry.hold_triggered_at_ms,
+                    monotonic_ms = now_ms,
+                    "fail-closed: shift OOD detectado — regime rebaixado automaticamente para HOLD"
+                );
+            }
+            RegimeShiftState::Nominal if recovered_from_hold => {
+                record_acal_tau_decision(
+                    ACAL_RUNTIME_SERVICE_NAME,
+                    AcalTauDecisionStatus::Derivado,
+                );
+                for &candidate in CANONICAL_TAU_LABELS {
+                    let active = if candidate == "DERIVADO" { 1.0 } else { 0.0 };
+                    metrics::gauge!(
+                        METRIC_ACAL_TAU_STATUS,
+                        LABEL_SERVICE => ACAL_SERVICE_LABEL,
+                        LABEL_TAU_STATUS => candidate,
+                    )
+                    .set(active);
+                }
+                tracing::info!(
+                    service = ACAL_RUNTIME_SERVICE_NAME,
+                    event = "acal_ood_regime_recovered",
+                    regime_state = telemetry.state.as_str(),
+                    tau_status = "DERIVADO",
+                    distribution_distance = distance,
+                    threshold = threshold,
+                    hysteresis_bound = hysteresis_bound,
+                    hold_triggered_at_ms = telemetry.hold_triggered_at_ms,
+                    recovery_duration_ms = telemetry.recovery_duration_ms,
+                    monotonic_ms = now_ms,
+                    "recuperação autônoma de shift OOD concluída abaixo do limiar de histerese"
+                );
+            }
+            RegimeShiftState::DriftWarning => {
+                tracing::warn!(
+                    service = ACAL_RUNTIME_SERVICE_NAME,
+                    event = "acal_ood_drift_warning",
+                    regime_state = telemetry.state.as_str(),
+                    distribution_distance = distance,
+                    threshold = threshold,
+                    hysteresis_bound = hysteresis_bound,
+                    monotonic_ms = now_ms,
+                    "alerta de deriva distribucional OOD na banda de histerese antes de HOLD"
+                );
+            }
+            RegimeShiftState::Nominal => {}
         }
+
+        telemetry
     }
 
     /// Publica o estado atual das quatro flags de ablação em `arkhe_acal_ablation_module_active`.
