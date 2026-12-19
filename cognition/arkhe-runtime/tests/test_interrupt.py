@@ -1727,13 +1727,87 @@ def test_interrupt_authority_halt_latches_on_pass_without_ditl():
     assert sig_hold_latched.stage is GraduatedStage.SANDBOX_HOLD
     assert hold_authority.graduated_response.current_stage is GraduatedStage.SANDBOX_HOLD
 
-    # 3. Cryptographically verified Ed25519 DITL token allows step-by-step recovery to NOMINAL
-    pending = ProvisionalPermissionToken(
-        token_id="ephold-recovery-halt",
+    # 3. Stage confusion (SANDBOX_HOLD token) and wrong operation_id cannot unlock HALT
+    from arkhe_runtime.metacognition import HALT_RECOVERY_OPERATION_ID
+
+    sandbox_pending = ProvisionalPermissionToken(
+        token_id="ephold-sandbox-only",
         operation_id="metacognitive_profile_gate",
         state=ProvisionalPermissionState.EPISTEMIC_HOLD,
         issued_at_unix_secs=now - 1.0,
         ttl_secs=60.0,
+        stage=GraduatedStage.SANDBOX_HOLD,
+        epoch_id=7,
+    )
+    sandbox_env = DitlApprovalEnvelope.sign(
+        token_id=sandbox_pending.token_id,
+        operation_id=sandbox_pending.operation_id,
+        epoch_id=7,
+        nonce="nonce-sandbox-only",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    sandbox_approved = sandbox_pending.approve_ditl(
+        sandbox_env,
+        key_registry=registry,
+        expected_epoch_id=7,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_wrong_stage = authority.analyze_profile(
+        pass_profile,
+        ditl_token=sandbox_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_wrong_stage.requires_interrupt is True
+    assert sig_wrong_stage.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    wrong_op_pending = ProvisionalPermissionToken(
+        token_id="ephold-halt-wrong-op",
+        operation_id="metacognitive_profile_gate",
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
+        epoch_id=7,
+    )
+    wrong_op_env = DitlApprovalEnvelope.sign(
+        token_id=wrong_op_pending.token_id,
+        operation_id=wrong_op_pending.operation_id,
+        epoch_id=7,
+        nonce="nonce-halt-wrong-op",
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        private_key_hex=priv_hex,
+    )
+    wrong_op_approved = wrong_op_pending.approve_ditl(
+        wrong_op_env,
+        key_registry=registry,
+        expected_epoch_id=7,
+        replay_registry=replay_registry,
+        now_unix_secs=now,
+    )
+    sig_wrong_op = authority.analyze_profile(
+        pass_profile,
+        ditl_token=wrong_op_approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_wrong_op.requires_interrupt is True
+    assert sig_wrong_op.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
+
+    # 3b. Cryptographically verified HALT recovery DITL token allows single-use recovery to NOMINAL
+    pending = ProvisionalPermissionToken(
+        token_id="ephold-recovery-halt",
+        operation_id=HALT_RECOVERY_OPERATION_ID,
+        state=ProvisionalPermissionState.EPISTEMIC_HOLD,
+        issued_at_unix_secs=now - 1.0,
+        ttl_secs=60.0,
+        stage=GraduatedStage.HALT,
         epoch_id=7,
     )
     valid_env = DitlApprovalEnvelope.sign(
@@ -1766,6 +1840,19 @@ def test_interrupt_authority_halt_latches_on_pass_without_ditl():
         abs(int(tr.next_stage) - int(tr.previous_stage)) <= 1
         for tr in authority.graduated_response.history
     )
+
+    # 3c. Replaying the exact same HALT recovery token after re-entering HALT is rejected fail-closed
+    sig_rehalted = authority.analyze_profile(fail_profile)
+    assert sig_rehalted.stage is GraduatedStage.HALT
+    sig_replay = authority.analyze_profile(
+        pass_profile,
+        ditl_token=approved,
+        trusted_keys=registry,
+        now_unix_secs=now,
+    )
+    assert sig_replay.requires_interrupt is True
+    assert sig_replay.stage is GraduatedStage.HALT
+    assert authority.graduated_response.current_stage is GraduatedStage.HALT
 
     # 4. Concurrent analyze_profile calls remain serialized via RLock without stage-jump races
     concurrent_authority = InterruptAuthority(epoch_id=7)

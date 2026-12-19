@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ..teleology.constraint_engine import VerificationOutcome
 from .graduated_response import (
     AuthorityKeyRegistry,
+    DitlApprovalEnvelope,
     DitlReplayRegistry,
     GraduatedResponse,
     GraduatedStage,
@@ -128,12 +129,14 @@ class InterruptAuthority:
 
             if ma is VerificationOutcome.PASS and er is VerificationOutcome.PASS:
                 if prev_stage not in (GraduatedStage.NOMINAL, GraduatedStage.THROTTLED):
-                    ditl_verified = isinstance(
-                        ditl_token, ProvisionalPermissionToken
-                    ) and ditl_token.is_actuation_allowed(
-                        trusted_keys,
-                        now_unix_secs=now_unix_secs,
-                        expected_epoch_id=self.epoch_id,
+                    ditl_verified = (
+                        isinstance(ditl_token, ProvisionalPermissionToken)
+                        and ditl_token.is_actuation_allowed(
+                            trusted_keys,
+                            now_unix_secs=now_unix_secs,
+                            expected_epoch_id=self.epoch_id,
+                        )
+                        and isinstance(ditl_token.ditl_envelope, DitlApprovalEnvelope)
                     )
                     if not ditl_verified:
                         reason = (
@@ -148,6 +151,77 @@ class InterruptAuthority:
                             stage=stage,
                             previous_stage=prev_stage,
                         )
+
+                    assert ditl_token is not None
+                    assert ditl_token.ditl_envelope is not None
+                    envelope = ditl_token.ditl_envelope
+
+                    if (
+                        not isinstance(ditl_token.stage, GraduatedStage)
+                        or ditl_token.stage is not prev_stage
+                    ):
+                        reason = (
+                            "Fail-closed latch: DITL token stage "
+                            f"{ditl_token.stage!r} does not match active stage {prev_stage.name}."
+                        )
+                        stage = self.graduated_response.current_stage
+                        return InterruptSignal(
+                            requires_interrupt=True,
+                            reason=reason,
+                            suggested_action=_stage_to_legacy_action(stage),
+                            stage=stage,
+                            previous_stage=prev_stage,
+                        )
+
+                    if prev_stage is GraduatedStage.HALT and (
+                        ditl_token.operation_id != HALT_RECOVERY_OPERATION_ID
+                        or envelope.operation_id != HALT_RECOVERY_OPERATION_ID
+                    ):
+                        reason = (
+                            "Fail-closed latch: HALT recovery requires "
+                            f"operation_id='{HALT_RECOVERY_OPERATION_ID}', "
+                            f"got '{ditl_token.operation_id}'."
+                        )
+                        stage = self.graduated_response.current_stage
+                        return InterruptSignal(
+                            requires_interrupt=True,
+                            reason=reason,
+                            suggested_action=_stage_to_legacy_action(stage),
+                            stage=stage,
+                            previous_stage=prev_stage,
+                        )
+
+                    active_replay_registry = (
+                        self.replay_registry if replay_registry is None else replay_registry
+                    )
+                    if not isinstance(active_replay_registry, DitlReplayRegistry):
+                        reason = (
+                            "Fail-closed latch: valid DitlReplayRegistry is required "
+                            "for single-use DITL recovery."
+                        )
+                        stage = self.graduated_response.current_stage
+                        return InterruptSignal(
+                            requires_interrupt=True,
+                            reason=reason,
+                            suggested_action=_stage_to_legacy_action(stage),
+                            stage=stage,
+                            previous_stage=prev_stage,
+                        )
+
+                    replay_key = f"interrupt_deescalate:{ditl_token.token_id}:{envelope.nonce}"
+                    try:
+                        active_replay_registry.consume(replay_key)
+                    except ValueError as exc:
+                        reason = f"Fail-closed latch: DITL replay rejected ({exc})."
+                        stage = self.graduated_response.current_stage
+                        return InterruptSignal(
+                            requires_interrupt=True,
+                            reason=reason,
+                            suggested_action=_stage_to_legacy_action(stage),
+                            stage=stage,
+                            previous_stage=prev_stage,
+                        )
+
                     self.graduated_response.deescalate_to(
                         GraduatedStage.NOMINAL,
                         reason="ditl_verified_recovery",
