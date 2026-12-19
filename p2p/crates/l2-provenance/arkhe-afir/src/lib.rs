@@ -10,8 +10,10 @@ pub use afir_retrieval::{
     Expectation as RetrievalExpectation, Receipt as RetrievalReceipt, Request as RetrievalRequest,
 };
 pub use invariant_receipt::{
-    compute_invariant_inference_root, validate_formal_invariant_proof_pins,
-    InvariantBoundAfirReceipt, InvariantReceiptError, AFIR_INVARIANT_ROOT_DOMAIN,
+    compute_acal_inference_root, compute_invariant_inference_root, validate_acal_evidence_binding,
+    validate_formal_invariant_proof_pins, AcalBoundAfirReceipt, AcalEvidenceBinding,
+    AcalReceiptError, InvariantBoundAfirReceipt, InvariantReceiptError, AFIR_ACAL_ROOT_DOMAIN,
+    AFIR_INVARIANT_ROOT_DOMAIN,
 };
 pub use receipt::{AfirReceipt, ReceiptError, AFIR_V2_FIPS204_CONTEXT};
 pub use signer::AfirSigner;

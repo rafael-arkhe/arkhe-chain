@@ -135,3 +135,114 @@ fn host_afir_signer_rejects_missing_stale_abi_and_nonzero_invariant_proofs() {
         Err(InvariantReceiptError::NonZeroVerdictCode { verdict_code: 11 })
     ));
 }
+
+#[test]
+fn rejects_tampered_acal_binding_in_afir_receipt() {
+    use arkhe_afir::{AcalEvidenceBinding, AcalReceiptError};
+    use arkhe_cognition_bridge::{AcalProvenance, AcalTauLabel};
+
+    let keypair = MlDsa65KeyPair::generate();
+    let trusted = vec![keypair.public.clone()];
+    let signer = AfirSigner::new(keypair);
+    let record = make_verified_worker_record();
+
+    let quote_digest = [0x42u8; 32];
+    let quote_hex = format!("sha256:{}", hex::encode(quote_digest));
+    let binding = AcalEvidenceBinding {
+        acal_digest: [0xA1; 32],
+        tau_label: AcalTauLabel::Confirmado,
+        provenance: AcalProvenance::HardwareAttested {
+            attestation_digest: quote_hex,
+        },
+        mmr_leaf_hash: [0xB2; 32],
+        tee_quote_digest: Some(quote_digest),
+    };
+
+    let bound = signer
+        .issue_acal_bound_receipt(
+            "sess-acal-001",
+            1,
+            1_760_000_100,
+            [0x22; 16],
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            &record,
+            &binding,
+        )
+        .expect("recibo AFiR ML-DSA-65 com binding ACAL válido deve ser emitido");
+
+    AfirVerifier::verify_acal_bound_receipt(&bound, &trusted)
+        .expect("verificação offline ML-DSA-65 + binding ACAL deve passar");
+
+    // 1. Alterar acal_digest pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_digest = bound.clone();
+    tampered_digest.acal_binding.acal_digest[0] ^= 0xFF;
+    assert!(matches!(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_digest, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
+    ));
+
+    // 2. Alterar tau_label pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_tau = bound.clone();
+    tampered_tau.acal_binding.tau_label = AcalTauLabel::Derivado;
+    assert!(matches!(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_tau, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
+    ));
+
+    // 3. Alterar mmr_leaf_hash pós-assinatura deve falhar fechado com BindingMismatch.
+    let mut tampered_mmr = bound.clone();
+    tampered_mmr.acal_binding.mmr_leaf_hash[31] ^= 0x01;
+    assert!(matches!(
+        AfirVerifier::verify_acal_bound_receipt(&tampered_mmr, &trusted),
+        Err(AcalReceiptError::BindingMismatch)
+    ));
+
+    // 4. Confirmado sem tee_quote_digest ou com tee_quote_digest zerado falha fechado na emissão.
+    let mut missing_quote = binding.clone();
+    missing_quote.tee_quote_digest = None;
+    assert!(matches!(
+        signer.issue_acal_bound_receipt(
+            "sess-acal-002",
+            2,
+            1_760_000_101,
+            [0x23; 16],
+            "cid",
+            &record,
+            &missing_quote,
+        ),
+        Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest)
+    ));
+
+    let mut zero_quote = binding.clone();
+    zero_quote.tee_quote_digest = Some([0u8; 32]);
+    assert!(matches!(
+        signer.issue_acal_bound_receipt(
+            "sess-acal-003",
+            3,
+            1_760_000_102,
+            [0x24; 16],
+            "cid",
+            &record,
+            &zero_quote,
+        ),
+        Err(AcalReceiptError::MissingOrZeroTeeQuoteDigest)
+    ));
+
+    // 5. Confirmado com attestation_digest arbitrário (não-hex 32 bytes) falha fechado.
+    let mut arbitrary_attestation = binding;
+    arbitrary_attestation.provenance = AcalProvenance::HardwareAttested {
+        attestation_digest: "arbitrary-unverified-string".into(),
+    };
+    assert!(matches!(
+        signer.issue_acal_bound_receipt(
+            "sess-acal-004",
+            4,
+            1_760_000_103,
+            [0x25; 16],
+            "cid",
+            &record,
+            &arbitrary_attestation,
+        ),
+        Err(AcalReceiptError::InvalidProvenanceTau(_))
+    ));
+}
