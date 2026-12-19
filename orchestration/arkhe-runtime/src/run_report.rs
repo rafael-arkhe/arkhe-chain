@@ -72,7 +72,7 @@ async fn post_run_report(
             static_actor: &auth_config.static_actor,
             jti_replay_cache: &auth_config.jti_replay_cache,
             fencing_epoch_guard: &auth_config.fencing_epoch_guard,
-            require_fencing_epoch: false,
+            require_fencing_epoch: true,
         },
         locale,
     )?;
@@ -297,6 +297,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {read_only}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )
@@ -325,6 +326,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )
@@ -349,6 +351,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(VALID_BODY))
                     .unwrap(),
             )

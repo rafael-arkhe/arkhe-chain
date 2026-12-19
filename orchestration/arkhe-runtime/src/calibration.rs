@@ -1448,7 +1448,7 @@ async fn require_calibration_auth(
             static_actor: "calibration-static-dev",
             jti_replay_cache: &ep.jti_replay_cache,
             fencing_epoch_guard: &ep.fencing_epoch_guard,
-            require_fencing_epoch: false,
+            require_fencing_epoch: crate::http_auth::is_mutating_http_method(request.method()),
         },
         locale,
     )?;
@@ -1890,19 +1890,21 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let read_only_token = sign_delegated_runtime_token(
-            &DelegatedRuntimeTokenClaims {
-                tenant_id: "tenant-calibration-scope".into(),
-                iss: "arkhe-control-plane".into(),
-                aud: RUNTIME_TOKEN_AUDIENCE.into(),
-                scope: RUNTIME_SCOPE_EVIDENCE_READ.into(),
-                iat: now - 5,
-                exp: now + 120,
-                jti: "jti-cal-evidence-read".into(),
-            },
-            &delegation_key,
-        )
-        .unwrap();
+        let make_read_only_token = |jti: &str| {
+            sign_delegated_runtime_token(
+                &DelegatedRuntimeTokenClaims {
+                    tenant_id: "tenant-calibration-scope".into(),
+                    iss: "arkhe-control-plane".into(),
+                    aud: RUNTIME_TOKEN_AUDIENCE.into(),
+                    scope: RUNTIME_SCOPE_EVIDENCE_READ.into(),
+                    iat: now - 5,
+                    exp: now + 120,
+                    jti: jti.into(),
+                },
+                &delegation_key,
+            )
+            .unwrap()
+        };
 
         let cohort_hex = cohort_digest_for_id("scope-cohort").unwrap().to_hex();
         let write_cases: [(&str, Value); 3] = [
@@ -1936,7 +1938,8 @@ mod tests {
             ),
         ];
 
-        for (uri, payload) in write_cases {
+        for (idx, (uri, payload)) in write_cases.into_iter().enumerate() {
+            let read_only_token = make_read_only_token(&format!("jti-cal-evidence-read-{idx}"));
             let resp = app
                 .clone()
                 .oneshot(
@@ -1945,6 +1948,10 @@ mod tests {
                         .uri(uri)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                        .header(
+                            crate::http_auth::HEADER_FENCING_EPOCH,
+                            (idx + 1).to_string(),
+                        )
                         .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                         .unwrap(),
                 )
@@ -1962,13 +1969,14 @@ mod tests {
         }
 
         // Rotas de leitura de calibração também exigem `calibration:read` (não `evidence:read`).
+        let snap_token = make_read_only_token("jti-cal-evidence-read-snap");
         let snap_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri(format!("/v1/calibration/cohorts/{cohort_hex}/snapshot"))
-                    .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {snap_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1980,13 +1988,15 @@ mod tests {
         assert_eq!(snap_body["code"], "INSUFFICIENT_SCOPE");
         assert_eq!(snap_body["required_scope"], SCOPE_CALIBRATION_READ);
 
+        let assess_token = make_read_only_token("jti-cal-evidence-read-assess");
         let assess_resp = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/v1/calibration/assess")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {read_only_token}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {assess_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "4")
                     .body(Body::from(
                         serde_json::to_vec(&json!({
                             "cohort_id": "scope-cohort",

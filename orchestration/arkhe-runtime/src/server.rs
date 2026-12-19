@@ -3611,6 +3611,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -3648,6 +3649,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/cognition/handoff")
                     .header("authorization", format!("Bearer {handoff_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -3857,6 +3859,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {replay_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -3874,6 +3877,7 @@ mod probe_tests {
                     .method("POST")
                     .uri("/v1/work/simple")
                     .header("authorization", format!("Bearer {replay_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({"prompt": "", "capability": "simulate"}).to_string(),
@@ -3908,6 +3912,10 @@ mod probe_tests {
                         .method("POST")
                         .uri(*uri)
                         .header("authorization", format!("Bearer {readonly_token}"))
+                        .header(
+                            crate::http_auth::HEADER_FENCING_EPOCH,
+                            (idx + 2).to_string(),
+                        )
                         .header("content-type", "application/json")
                         .body(Body::from(payload.clone()))
                         .unwrap(),
@@ -4435,6 +4443,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {delegated_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(payload))
                     .unwrap(),
             )
@@ -4546,6 +4555,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {delegated_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(draft_payload.clone()))
                     .unwrap(),
             )
@@ -4576,6 +4586,7 @@ mod tests {
                     .uri("/v1/tasks")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {other_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(draft_payload))
                     .unwrap(),
             )
@@ -4651,6 +4662,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {readonly_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "1")
                     .body(Body::from(payload.clone()))
                     .unwrap(),
             )
@@ -4681,6 +4693,7 @@ mod tests {
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
                     .header("authorization", format!("Bearer {submit_token}"))
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .body(Body::from(payload.clone()))
                     .unwrap(),
             )
@@ -4695,6 +4708,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/runs")
                     .header("content-type", "application/json")
+                    .header(crate::http_auth::HEADER_FENCING_EPOCH, "2")
                     .header("authorization", format!("Bearer {submit_token}"))
                     .body(Body::from(payload))
                     .unwrap(),

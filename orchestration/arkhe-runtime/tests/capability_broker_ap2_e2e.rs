@@ -1101,6 +1101,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
             "tenant-test",
             arkhe_runtime::ap2_role_connector::AP2_SCOPE_ATTEST,
         ))
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "1")
         .send()
         .await
         .unwrap()
@@ -1138,6 +1139,7 @@ async fn ap2_role_connector_rejects_tampered_sd_jwt_replayed_unknown_and_expired
             "tenant-test",
             arkhe_runtime::ap2_role_connector::AP2_SCOPE_ATTEST,
         ))
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "2")
         .json(&proxy_attest_req)
         .send()
         .await
@@ -1210,6 +1212,7 @@ async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
     let wrong_scope_resp = http
         .post(format!("{role_url}/v1/ap2/challenge"))
         .bearer_auth(&wrong_scope_token)
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "1")
         .send()
         .await
         .unwrap();
@@ -1222,6 +1225,7 @@ async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
     let forged_resp = http
         .post(format!("{role_url}/v1/ap2/challenge"))
         .bearer_auth(&forged_header_token)
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "2")
         .header("x-tenant-id", "tenant-victim")
         .send()
         .await
@@ -1235,6 +1239,7 @@ async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
     let ok_resp = http
         .post(format!("{role_url}/v1/ap2/challenge"))
         .bearer_auth(&valid_token)
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "3")
         .send()
         .await
         .unwrap();
@@ -1245,6 +1250,7 @@ async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
     let replay_resp = http
         .post(format!("{role_url}/v1/ap2/challenge"))
         .bearer_auth(&valid_token)
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "4")
         .send()
         .await
         .unwrap();
@@ -1255,6 +1261,7 @@ async fn ap2_role_http_rejects_unauthenticated_and_forged_tenant_header() {
     let oversized_resp = http
         .post(format!("{role_url}/v1/ap2/attest"))
         .bearer_auth(&oversized_token)
+        .header(arkhe_runtime::http_auth::HEADER_FENCING_EPOCH, "5")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(vec![b' '; AP2_MAX_BODY_BYTES + 1024])
         .send()
@@ -1360,9 +1367,18 @@ async fn ap2_role_attest_ignores_backdated_client_now_for_expired_sd_jwt() {
     )
     .unwrap();
 
+    let expired_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
+        .max(1) as u64;
     let expired_resp = http
         .post(format!("{role_url}/v1/ap2/attest"))
         .bearer_auth(&token)
+        .header(
+            arkhe_runtime::http_auth::HEADER_FENCING_EPOCH,
+            expired_epoch.to_string(),
+        )
         .json(&backdated_req)
         .send()
         .await

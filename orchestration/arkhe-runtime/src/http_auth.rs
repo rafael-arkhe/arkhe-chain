@@ -408,6 +408,58 @@ fn current_unix_secs(locale: Locale) -> Result<i64, HttpApiError> {
     })
 }
 
+fn map_fencing_epoch_error(err: FencingEpochError, locale: Locale) -> HttpApiError {
+    match err {
+        FencingEpochError::MissingHeader => HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "FENCING_EPOCH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field(
+            "header",
+            serde_json::Value::String(HEADER_FENCING_EPOCH.into()),
+        ),
+        FencingEpochError::InvalidHeader(detail) => HttpApiError::new(
+            StatusCode::UNAUTHORIZED,
+            locale,
+            "FENCING_EPOCH_REQUIRED",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field(
+            "header",
+            serde_json::Value::String(HEADER_FENCING_EPOCH.into()),
+        )
+        .with_field("detail", serde_json::Value::String(detail.into())),
+        FencingEpochError::StaleEpoch {
+            actor,
+            presented,
+            last_accepted,
+        } => HttpApiError::new(
+            StatusCode::CONFLICT,
+            locale,
+            "STALE_FENCING_EPOCH",
+            "http.error.CONFLICTING_AUTHORITY",
+        )
+        .with_field("actor", serde_json::Value::String(actor))
+        .with_field(
+            "presented_fencing_epoch",
+            serde_json::Value::Number(presented.into()),
+        )
+        .with_field(
+            "last_accepted_fencing_epoch",
+            serde_json::Value::Number(last_accepted.into()),
+        ),
+        FencingEpochError::Unavailable(detail) => HttpApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            locale,
+            "FENCING_GUARD_UNAVAILABLE",
+            "http.error.AUTH_REQUIRED",
+        )
+        .with_field("detail", serde_json::Value::String(detail.into())),
+    }
+}
+
 /// Verifica o cabeçalho `Authorization: Bearer <token>` usando autenticação HMAC delegada (`v1.*`)
 /// com fallback opcional controlado por `allow_static_dev_token`.
 pub fn authenticate_delegated_bearer(
@@ -443,21 +495,45 @@ pub fn authenticate_delegated_bearer(
         let now = current_unix_secs(locale)?;
         let claims = arkhe_runtime_client::verify_delegated_runtime_token(token, key, now)
             .map_err(|_| unauthorized())?;
+        let parsed_epoch =
+            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if policy.require_fencing_epoch && parsed_epoch.is_none() {
+            return Err(map_fencing_epoch_error(
+                FencingEpochError::MissingHeader,
+                locale,
+            ));
+        }
+        // Verifica replay de jti ANTES de avançar a guarda de fencing_epoch para
+        // garantir que um token retransmitido nunca consiga envenenar a época.
         policy
             .jti_replay_cache
             .check_and_insert(&claims.jti, claims.exp, now)
             .map_err(|_| unauthorized())?;
+        if let Some(epoch) = parsed_epoch {
+            policy
+                .fencing_epoch_guard
+                .check_and_advance(&claims.tenant_id, epoch)
+                .map_err(|e| map_fencing_epoch_error(e, locale))?;
+        }
         let scopes = claims.scope.split_whitespace().map(str::to_owned).collect();
         return Ok(AuthenticatedActor {
             actor: claims.tenant_id,
             scopes,
             issuer: claims.iss,
             jti: claims.jti,
-            fencing_epoch: None,
+            fencing_epoch: parsed_epoch,
         });
     }
 
     if policy.allow_static_dev_token && verify_bearer_token(headers, policy.static_token) {
+        let parsed_epoch =
+            parse_fencing_epoch_header(headers).map_err(|e| map_fencing_epoch_error(e, locale))?;
+        if let Some(epoch) = parsed_epoch {
+            policy
+                .fencing_epoch_guard
+                .check_and_advance(policy.static_actor, epoch)
+                .map_err(|e| map_fencing_epoch_error(e, locale))?;
+        }
         return Ok(AuthenticatedActor {
             actor: policy.static_actor.to_string(),
             scopes: vec![
@@ -470,7 +546,7 @@ pub fn authenticate_delegated_bearer(
             ],
             issuer: "static-dev-token".into(),
             jti: "static-dev".into(),
-            fencing_epoch: None,
+            fencing_epoch: parsed_epoch,
         });
     }
 
@@ -478,9 +554,12 @@ pub fn authenticate_delegated_bearer(
 }
 
 /// Autentica os cabeçalhos HTTP conforme `HttpAuthConfig` e o método HTTP da requisição.
+///
+/// Para qualquer método HTTP mutável (`!GET/HEAD/OPTIONS`), exige `X-Arkhe-Fencing-Epoch`
+/// monotônico em modo fail-closed além do cache anti-replay `JtiReplayCache`.
 pub fn authenticate_headers_for_method(
     headers: &HeaderMap,
-    _method: &Method,
+    method: &Method,
     config: &HttpAuthConfig,
     locale: Locale,
 ) -> Result<AuthenticatedActor, HttpApiError> {
@@ -493,7 +572,7 @@ pub fn authenticate_headers_for_method(
             static_actor: &config.static_actor,
             jti_replay_cache: &config.jti_replay_cache,
             fencing_epoch_guard: &config.fencing_epoch_guard,
-            require_fencing_epoch: false,
+            require_fencing_epoch: is_mutating_http_method(method),
         },
         locale,
     )
@@ -517,7 +596,7 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     let locale = resolve_locale(request.headers());
-    match authenticate_headers(request.headers(), &config, locale) {
+    match authenticate_headers_for_method(request.headers(), request.method(), &config, locale) {
         Ok(actor) => {
             request.extensions_mut().insert(actor);
             next.run(request).await

@@ -57,12 +57,16 @@ fn sign_token(key: &[u8], tenant_id: &str, scope: &str, jti: &str) -> String {
     sign_delegated_runtime_token(&claims, key).expect("assinatura HMAC delegada deve suceder")
 }
 
-fn post_json(uri: &str, bearer: &str, body: Value) -> Request<Body> {
+fn post_json(uri: &str, bearer: &str, fencing_epoch: u64, body: Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(
+            arkhe_runtime::http_auth::HEADER_FENCING_EPOCH,
+            fencing_epoch.to_string(),
+        )
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap()
 }
@@ -102,16 +106,9 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
         fencing_epoch_guard: Arc::new(arkhe_runtime::http_auth::FencingEpochGuard::default()),
     }));
 
-    let readonly_token = sign_token(
-        &delegation_key,
-        "tenant-alpha",
-        SCOPE_CALIBRATION_READ,
-        "jti-readonly-1",
-    );
-
     // 1a. Token somente leitura (`calibration:read`) é rejeitado com 403 INSUFFICIENT_SCOPE
     //     em todas as rotas de mutação de calibração.
-    for (uri, payload) in [
+    for (idx, (uri, payload)) in [
         (
             "/v1/calibration/predictions",
             json!({
@@ -143,10 +140,19 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
                 "source": "native"
             }),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let readonly_token = sign_token(
+            &delegation_key,
+            "tenant-alpha",
+            SCOPE_CALIBRATION_READ,
+            &format!("jti-readonly-cal-{idx}"),
+        );
         let resp = cal_app
             .clone()
-            .oneshot(post_json(uri, &readonly_token, payload))
+            .oneshot(post_json(uri, &readonly_token, (idx + 1) as u64, payload))
             .await
             .unwrap();
         assert_eq!(
@@ -189,11 +195,18 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
     };
 
     // 2a. Token somente leitura (`calibration:read`) é rejeitado com 403 INSUFFICIENT_SCOPE em `/v1/cognition/*`.
+    let cog_readonly_token = sign_token(
+        &delegation_key,
+        "tenant-alpha",
+        SCOPE_CALIBRATION_READ,
+        "jti-readonly-cog-1",
+    );
     let cog_readonly_resp = cog_app
         .clone()
         .oneshot(post_json(
             "/v1/cognition/simulate",
-            &readonly_token,
+            &cog_readonly_token,
+            1,
             serde_json::to_value(CausalSimulationRequest {
                 scenario: scenario.clone(),
                 cohort_id: None,
@@ -217,7 +230,7 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
 
     // 2b. Token com `cognition:execute` para `tenant-alpha` é rejeitado com 403 ACTOR_MISMATCH
     //     quando tenta operar sobre `RagGroundRequest.tenant = "tenant-beta"`.
-    let cog_exec_token = sign_token(
+    let cog_exec_token_1 = sign_token(
         &delegation_key,
         "tenant-alpha",
         SCOPE_COGNITION_EXECUTE,
@@ -227,7 +240,8 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
         .clone()
         .oneshot(post_json(
             "/v1/cognition/rag/ground",
-            &cog_exec_token,
+            &cog_exec_token_1,
+            2,
             serde_json::to_value(RagGroundRequest {
                 tenant: "tenant-beta".into(),
                 subject: "auditor".into(),
@@ -258,11 +272,18 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
 
     // 2c. Token com `cognition:execute` para `tenant-alpha` é rejeitado com 403 ACTOR_MISMATCH
     //     quando `WorkIntent.requested_by` diverge de `auth.actor` em `/v1/cognition/plan`.
+    let cog_exec_token_2 = sign_token(
+        &delegation_key,
+        "tenant-alpha",
+        SCOPE_COGNITION_EXECUTE,
+        "jti-cog-exec-2",
+    );
     let plan_mismatch_resp = cog_app
         .clone()
         .oneshot(post_json(
             "/v1/cognition/plan",
-            &cog_exec_token,
+            &cog_exec_token_2,
+            3,
             serde_json::to_value(ConstrainedPlanRequest {
                 intent: sample_intent("tenant-beta"),
                 task: Some(PlanningTask {
@@ -291,11 +312,18 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
     assert_eq!(plan_mismatch_body["code"], "ACTOR_MISMATCH");
 
     // 2d. Token com `cognition:execute` e `tenant`/`requested_by` correspondentes a `auth.actor` sucede (200 OK).
+    let cog_exec_token_3 = sign_token(
+        &delegation_key,
+        "tenant-alpha",
+        SCOPE_COGNITION_EXECUTE,
+        "jti-cog-exec-3",
+    );
     let rag_ok_resp = cog_app
         .clone()
         .oneshot(post_json(
             "/v1/cognition/rag/ground",
-            &cog_exec_token,
+            &cog_exec_token_3,
+            4,
             serde_json::to_value(RagGroundRequest {
                 tenant: "tenant-alpha".into(),
                 subject: "auditor".into(),
@@ -317,10 +345,17 @@ async fn readonly_token_rejected_on_calibration_and_cognition_mutations() {
         .unwrap();
     assert_eq!(rag_ok_resp.status(), StatusCode::OK);
 
+    let cog_exec_token_4 = sign_token(
+        &delegation_key,
+        "tenant-alpha",
+        SCOPE_COGNITION_EXECUTE,
+        "jti-cog-exec-4",
+    );
     let plan_ok_resp = cog_app
         .oneshot(post_json(
             "/v1/cognition/plan",
-            &cog_exec_token,
+            &cog_exec_token_4,
+            5,
             serde_json::to_value(ConstrainedPlanRequest {
                 intent: sample_intent("tenant-alpha"),
                 task: Some(PlanningTask {
