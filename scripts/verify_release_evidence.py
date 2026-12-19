@@ -151,7 +151,13 @@ ACAL_ATTESTATION_ALLOWED_KEYS = frozenset(
         "attestation_digest",
     }
 )
+ACAL_MIN_TAU_FLOOR = 0.05
 ZERO_SHA256 = "0" * 64
+
+EVIDENCE_SIGNATURE_CRYPTO_INVALID = "EVIDENCE_SIGNATURE_CRYPTO_INVALID"
+EVIDENCE_ZERO_SHA256_FORBIDDEN = "EVIDENCE_ZERO_SHA256_FORBIDDEN"
+EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING = "EVIDENCE_ACAL_COGNITIVE_FLAG_MISSING"
+EVIDENCE_ACAL_TAU_FLOOR_INVALID = "EVIDENCE_ACAL_TAU_FLOOR_INVALID"
 
 
 def compute_canonical_payload_sha256(bundle: dict[str, Any]) -> str:
@@ -193,6 +199,24 @@ def _add_error(
     message: str,
 ) -> None:
     errors.append({"code": code, "field": field, "message": message})
+
+
+def verify_ed25519_envelope(
+    signature: dict[str, Any],
+    payload_sha256: str,
+    trusted_pubkeys: dict[str, str | bytes] | None = None,
+) -> tuple[bool, str | None]:
+    """Cryptographically verify an `ed25519-detached-v1` signature envelope over `payload_sha256`.
+
+    Contract:
+    - `signature`: signature envelope dict containing `public_key_id` and `signature_hex`.
+    - `payload_sha256`: canonical 64-char lowercase hex SHA-256 digest of the unsigned bundle.
+    - `trusted_pubkeys`: mapping from `public_key_id` to 32-byte raw Ed25519 public key
+      (`bytes` or 64-char hex `str`).
+    - Returns `(True, None)` when the RFC 8032 Ed25519 signature verifies against a trusted key;
+      otherwise `(False, reason)` (fail-closed).
+    """
+    raise NotImplementedError("Ed25519 envelope verification contract not yet implemented")
 
 
 def _verify_cosign_bundle_offline(
