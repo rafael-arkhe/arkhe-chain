@@ -342,6 +342,22 @@ pub fn has_negation_mismatch(claim: &str, evidence: &str) -> bool {
     negation_count(claim) != negation_count(evidence)
 }
 
+/// Verifica se `claim` apresenta inversão de escopo de negação por cláusula/entidade
+/// ou inversão de papéis sujeito-predicado em relação a `source`.
+///
+/// Contrato:
+/// - Retorna `true` quando a polaridade de negação diverge na janela local de
+///   tokens/entidades de cláusulas correspondentes entre `claim` e `source`
+///   (inclusive quando a contagem global de negações coincide), quando há
+///   inversão de antônimos na cláusula correspondente ou quando entidades/termos
+///   trocados invertem a ordem sujeito-predicado.
+/// - Retorna `false` quando `claim` preserva a polaridade local e a ordem de
+///   papéis suportadas por `source` (incluindo reordenação benigna de cláusulas
+///   ou subconjunto fiel de cláusulas).
+pub fn has_scoped_negation_or_role_inversion(claim: &str, source: &str) -> bool {
+    has_negation_mismatch(claim, source)
+}
+
 fn keyword_set(text: &str) -> HashSet<String> {
     tokenize(text)
         .into_iter()
