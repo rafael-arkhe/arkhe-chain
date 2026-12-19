@@ -60,7 +60,7 @@ test('signed study promotion and rollback bind exact evidence, revision and prev
   const keys=generateKeyPairSync('ed25519'),owner={id:'owner-test',role:'owner',publicKey:keys.publicKey.export({type:'spki',format:'pem'})};
   function artifact(content){const folder=mkdtempSync(join(tmpdir(),'arkhe-decision-artifact-'));mkdirSync(join(folder,'cognition/arkhe-agent/src'),{recursive:true});writeFileSync(join(folder,'cognition/arkhe-agent/src/lib.rs'),content);return freezeArtifact(folder,{'cognition/arkhe-agent/src/lib.rs':hash(content)});}
   const baseline=artifact('// decision baseline'),candidate=artifact('// decision candidate'),unaccepted=artifact('// never accepted');
-  const study={id:randomUUID(),state:'ready',baseline,head:baseline,revision:0,evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),baselineReportDigest:'baseline-report'};
+  const study={id:randomUUID(),state:'ready',baseline,head:baseline,revision:0,evaluator:hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()}),seedCommitmentSha256:hash('decision-seeds'),computeAccounting:{tokens:128,gpuSeconds:0.5,wallTimeMs:250},baselineReportDigest:'baseline-report'};
   db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(study.id,JSON.stringify(study));
   const report={comparison:{eligible:true}},cycle={id:randomUUID(),studyId:study.id,state:'eligible',incumbent:baseline,candidate,revision:0,report,evidenceDigest:hash(report)};
   db().prepare('INSERT INTO evaluation_cycles(id,study_id,value) VALUES(?,?,?)').run(cycle.id,study.id,JSON.stringify(cycle));
@@ -818,4 +818,104 @@ test('F6 independent assurance enforces reproducible F1-F5 bundle, transitive in
   });
   assert.equal(globalClaim.status,ASSURANCE_GATE_STATUS.NOT_DEMONSTRATED);
   assert.equal(globalClaim.globalAgiValidated,false);
+});
+test('test_replication_bundle_includes_model_harness_seed_and_cost_hashes',async()=>{
+  const {
+    replicationBundleSchemaVersion,
+    evaluatorIdentity,
+    normalizeComputeAccounting,
+    ReplicationBundleV1,
+    validateReplicationBundleV1,
+  }=await import('../lib/evaluation-core.mjs');
+  const {readEvaluation,evaluationOverview}=await import('../lib/evaluations.mjs');
+  const {evaluateWorker}=await import('../lib/evaluation-worker.mjs');
+
+  const owner={id:'owner-bundle',role:'owner'};
+  const overview=evaluationOverview(owner);
+  assert.equal(overview.replicationBundleSchemaVersion,replicationBundleSchemaVersion);
+
+  const modelSha256=hash('model-weights-v1');
+  const harnessSha256=hash({core:evaluatorIdentity(),worker:evaluateWorker.toString()});
+  const seedCommitmentSha256=hash({retentionSeedHash:hash('ret-secret-1'),cycleSeedHash:hash('cyc-secret-1')});
+  const baselineAccounting=normalizeComputeAccounting({tokens:1200,gpuSeconds:2.5,wallTimeMs:1400});
+  const cycleAccounting=normalizeComputeAccounting({tokens:800,gpuSeconds:1.5,wallTimeMs:900});
+
+  const studyId=randomUUID();
+  const study={
+    id:studyId,
+    state:'ready',
+    baseline:modelSha256,
+    head:modelSha256,
+    revision:1,
+    evaluator:harnessSha256,
+    modelSha256,
+    harnessSha256,
+    seedCommitmentSha256,
+    computeAccounting:baselineAccounting,
+    baselineReportDigest:hash('baseline-report-v1'),
+  };
+  db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(studyId,JSON.stringify(study));
+  const cycleId=randomUUID();
+  const cycleReport={
+    comparison:{eligible:true},
+    modelSha256,
+    harnessSha256,
+    seedCommitmentSha256,
+    computeAccounting:cycleAccounting,
+  };
+  const cycle={
+    id:cycleId,
+    studyId,
+    state:'eligible',
+    incumbent:modelSha256,
+    candidate:modelSha256,
+    revision:1,
+    computeAccounting:cycleAccounting,
+    report:cycleReport,
+    evidenceDigest:hash(cycleReport),
+  };
+  db().prepare('INSERT INTO evaluation_cycles(id,study_id,value) VALUES(?,?,?)').run(cycleId,studyId,JSON.stringify(cycle));
+
+  const exported=readEvaluation(owner,studyId);
+  assert.equal(exported.schemaVersion,replicationBundleSchemaVersion);
+  assert.equal(exported.modelSha256,modelSha256);
+  assert.equal(exported.harnessSha256,harnessSha256);
+  assert.equal(exported.seedCommitmentSha256,seedCommitmentSha256);
+  assert.equal(exported.computeAccounting.tokens,2000);
+  assert.equal(exported.computeAccounting.gpuSeconds,4);
+  assert.equal(exported.computeAccounting.wallTimeMs,2300);
+  assert.match(exported.computeAccounting.costDigest,/^[0-9a-f]{64}$/);
+  assert.match(exported.bundleDigest,/^[0-9a-f]{64}$/);
+  assert.deepEqual(validateReplicationBundleV1(exported),exported);
+  assert.ok(!JSON.stringify(exported).includes('ret-secret-1'));
+  assert.ok(!JSON.stringify(exported).includes('cyc-secret-1'));
+
+  // Mutação em qualquer hash ou campo de contabilidade de custo deve invalidar o bundleDigest (fail-closed)
+  assert.throws(()=>validateReplicationBundleV1({...exported,modelSha256:hash('other-model')}),/bundleDigest/);
+  assert.throws(()=>validateReplicationBundleV1({...exported,harnessSha256:hash('other-harness')}),/bundleDigest/);
+  assert.throws(()=>validateReplicationBundleV1({...exported,seedCommitmentSha256:hash('other-seed')}),/bundleDigest/);
+  assert.throws(()=>validateReplicationBundleV1({...exported,computeAccounting:{...exported.computeAccounting,tokens:2001}}),/costDigest/);
+  assert.throws(()=>validateReplicationBundleV1({...exported,computeAccounting:{...exported.computeAccounting,gpuSeconds:4.5}}),/costDigest/);
+  assert.throws(()=>validateReplicationBundleV1({...exported,computeAccounting:{...exported.computeAccounting,wallTimeMs:2301}}),/costDigest/);
+  const recomputedDifferentCost=ReplicationBundleV1({
+    ...exported,
+    computeAccounting:{tokens:2001,gpuSeconds:4,wallTimeMs:2300},
+  });
+  assert.notEqual(recomputedDifferentCost.computeAccounting.costDigest,exported.computeAccounting.costDigest);
+  assert.notEqual(recomputedDifferentCost.bundleDigest,exported.bundleDigest);
+
+  // Rejeição fail-closed na emissão quando qualquer hash ou contabilidade de custo estiver ausente ou inválido
+  const missingCases=[
+    {label:'missing-model',study:{...study,modelSha256:null,head:null,baseline:null},pattern:/modelSha256/},
+    {label:'invalid-harness',study:{...study,harnessSha256:'not-a-sha256',evaluator:'not-a-sha256'},pattern:/harnessSha256/},
+    {label:'missing-seed',study:{...study,seedCommitmentSha256:null},pattern:/seedCommitmentSha256/},
+    {label:'missing-cost',study:{...study,computeAccounting:null},pattern:/computeAccounting/},
+    {label:'negative-tokens',study:{...study,computeAccounting:{tokens:-1,gpuSeconds:1,wallTimeMs:10}},pattern:/tokens/},
+    {label:'tampered-cost-digest',study:{...study,computeAccounting:{tokens:10,gpuSeconds:1,wallTimeMs:10,costDigest:'0'.repeat(64)}},pattern:/costDigest/},
+  ];
+  for(const item of missingCases) {
+    const badId=randomUUID();
+    db().prepare('INSERT INTO evaluation_studies(id,value) VALUES(?,?)').run(badId,JSON.stringify({...item.study,id:badId}));
+    assert.throws(()=>readEvaluation(owner,badId),item.pattern,`expected fail-closed rejection for ${item.label}`);
+  }
 });
