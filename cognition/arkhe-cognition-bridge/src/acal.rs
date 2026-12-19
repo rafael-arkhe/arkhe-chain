@@ -11,6 +11,20 @@ use thiserror::Error;
 /// Versão canônica do esquema IPC JSON para telemetria ACAL entre Python e Rust.
 pub const ACAL_IPC_SCHEMA_VERSION: &str = "acal-ipc/v2";
 
+/// Contexto FIPS 204 canônico obrigatório para assinaturas ML-DSA-65 de telemetria ACAL.
+pub const ACAL_TELEMETRY_FIPS204_CONTEXT: &[u8] = b"arkhe.acal.telemetry.v1";
+
+/// Representação textual UTF-8 do contexto FIPS 204 canônico de telemetria ACAL.
+pub const ACAL_TELEMETRY_FIPS204_CONTEXT_STR: &str = "arkhe.acal.telemetry.v1";
+
+/// Política de verificação de contexto FIPS 204 para assinaturas ML-DSA-65 de telemetria ACAL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ContextPolicy {
+    /// Modo estrito fail-closed: exige exclusivamente `b"arkhe.acal.telemetry.v1"` não vazio.
+    #[default]
+    Strict,
+}
+
 /// Proveniência estrutural obrigatória da telemetria ACAL no envelope `acal-ipc/v2`.
 ///
 /// Separa em tempo de compilação telemetria simulada em memória (restrita a
@@ -63,6 +77,31 @@ impl AcalProvenance {
             }
         }
     }
+
+    /// Valida a compatibilidade epistemológica (`τ`) em conjunto com o modo de
+    /// lesão controlada ACAL em modo estritamente fail-closed.
+    ///
+    /// Qualquer um dos 4 modos de lesão ativos (`metacognition`, `broadcast`,
+    /// `attention_schema` ou `process_self_model`) bloqueia a autorização mesmo
+    /// quando `validate_tau` é satisfeita.
+    pub fn validate_tau_with_lesion(
+        &self,
+        tau_status: AcalTauLabel,
+        lesion_mode: AcalLesionMode,
+    ) -> Result<(), AcalSchemaError> {
+        self.validate_tau(tau_status)?;
+        if lesion_mode.is_lesioned() {
+            return Err(AcalSchemaError::InvalidProvenanceTau {
+                provenance: self.as_str().to_string(),
+                tau_status: tau_status.as_str().to_string(),
+                reason: format!(
+                    "modo de lesão ACAL '{}' ativo bloqueia autorização fail-closed",
+                    lesion_mode.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Rótulo epistemológico explícito (`τ`) associado a cada telemetria ou métrica ACAL.
@@ -76,6 +115,8 @@ pub enum AcalTauLabel {
     Derivado,
     #[serde(rename = "HIPÓTESE")]
     Hipotese,
+    #[serde(rename = "INDETERMINADO")]
+    Indeterminado,
     #[serde(rename = "NÃO ENCONTRADO")]
     NaoEncontrado,
 }
@@ -87,6 +128,7 @@ impl AcalTauLabel {
             Self::Reportado => "REPORTADO",
             Self::Derivado => "DERIVADO",
             Self::Hipotese => "HIPÓTESE",
+            Self::Indeterminado => "INDETERMINADO",
             Self::NaoEncontrado => "NÃO ENCONTRADO",
         }
     }
@@ -113,6 +155,11 @@ impl AcalLesionMode {
             Self::AttentionSchema => "attention_schema",
             Self::ProcessSelfModel => "process_self_model",
         }
+    }
+
+    /// Retorna `true` quando qualquer um dos 4 modos de lesão controlada ACAL está ativo.
+    pub const fn is_lesioned(self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
@@ -177,6 +224,18 @@ pub struct AcalTelemetryIpc {
     pub broadcast_event: AcalBroadcastEventIpc,
     pub focus_dwell_steps: u64,
     pub focus_transitions_tracked: u64,
+    /// Assinatura ML-DSA-65 em hexadecimal (3309 bytes) obrigatória para `CONFIRMADO`.
+    #[serde(default)]
+    pub signature_mldsa65: Option<String>,
+    /// Identificador da chave pública ML-DSA-65 registrada que assinou o envelope.
+    #[serde(default)]
+    pub signer_key_id: Option<String>,
+    /// Nonce monotônico anti-replay obrigatório para `CONFIRMADO`.
+    #[serde(default)]
+    pub nonce: Option<u64>,
+    /// Contexto FIPS 204 explícito (`"arkhe.acal.telemetry.v1"`).
+    #[serde(default)]
+    pub fips204_context: Option<String>,
 }
 
 fn is_valid_transition(value: &str) -> bool {
@@ -191,9 +250,140 @@ fn is_valid_scope(value: &str) -> bool {
 }
 
 impl AcalTelemetryIpc {
-    /// Valida todos os campos do payload IPC ACAL em modo fail-closed antes de
-    /// qualquer mutação de estado no runtime Rust.
-    pub fn validate(&self) -> Result<(), AcalSchemaError> {
+    /// Serializa de forma determinística o payload canônico assinado por ML-DSA-65
+    /// (todos os campos do envelope exceto `signature_mldsa65`).
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, AcalSchemaError> {
+        #[derive(Serialize)]
+        struct CanonicalAcalPayload<'a> {
+            schema_version: &'a str,
+            #[serde(flatten)]
+            provenance: &'a AcalProvenance,
+            tau_status: AcalTauLabel,
+            modeling_scope: &'a str,
+            observation: &'a AcalProcessObservationIpc,
+            self_report: &'a AcalSelfReportIpc,
+            broadcast_event: &'a AcalBroadcastEventIpc,
+            focus_dwell_steps: u64,
+            focus_transitions_tracked: u64,
+            signer_key_id: Option<&'a str>,
+            nonce: Option<u64>,
+            fips204_context: Option<&'a str>,
+        }
+
+        let view = CanonicalAcalPayload {
+            schema_version: &self.schema_version,
+            provenance: &self.provenance,
+            tau_status: self.tau_status,
+            modeling_scope: &self.modeling_scope,
+            observation: &self.observation,
+            self_report: &self.self_report,
+            broadcast_event: &self.broadcast_event,
+            focus_dwell_steps: self.focus_dwell_steps,
+            focus_transitions_tracked: self.focus_transitions_tracked,
+            signer_key_id: self.signer_key_id.as_deref(),
+            nonce: self.nonce,
+            fips204_context: self.fips204_context.as_deref(),
+        };
+
+        let mut out = b"ARKHE:ACAL:TELEMETRY:SIGN:v1\0".to_vec();
+        let body = serde_json::to_vec(&view).map_err(|e| {
+            AcalSchemaError::MalformedField(format!("falha ao serializar payload canônico: {e}"))
+        })?;
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Assina este envelope com ML-DSA-65 sob o contexto FIPS 204 canônico
+    /// (`b"arkhe.acal.telemetry.v1"`) e nonce anti-replay monotônico (> 0).
+    pub fn sign_mldsa65(
+        &mut self,
+        signer_key_id: impl Into<String>,
+        nonce: u64,
+        secret_key: &arkhe_pqc_core::MlDsa65PrivateKey,
+    ) -> Result<(), AcalSchemaError> {
+        let key_id = signer_key_id.into();
+        if key_id.trim().is_empty() {
+            return Err(AcalSchemaError::InvalidAttestationSignature(
+                "signer_key_id não pode estar vazio".into(),
+            ));
+        }
+        if nonce == 0 {
+            return Err(AcalSchemaError::InvalidAttestationSignature(
+                "nonce anti-replay deve ser maior que zero".into(),
+            ));
+        }
+        self.signer_key_id = Some(key_id);
+        self.nonce = Some(nonce);
+        self.fips204_context = Some(ACAL_TELEMETRY_FIPS204_CONTEXT_STR.to_string());
+        self.signature_mldsa65 = None;
+
+        let msg = self.canonical_signing_bytes()?;
+        let sig = secret_key
+            .sign_deterministic(&msg, ACAL_TELEMETRY_FIPS204_CONTEXT)
+            .map_err(|e| AcalSchemaError::InvalidAttestationSignature(e.to_string()))?;
+        self.signature_mldsa65 = Some(hex::encode(sig));
+        Ok(())
+    }
+
+    /// Verifica criptograficamente a assinatura ML-DSA-65 via `arkhe-pqc-core`
+    /// sob `ContextPolicy::Strict` (contexto FIPS 204 `b"arkhe.acal.telemetry.v1"` não vazio).
+    pub fn verify_mldsa65(
+        &self,
+        public_key: &[u8],
+        policy: ContextPolicy,
+    ) -> Result<(), AcalSchemaError> {
+        let ContextPolicy::Strict = policy;
+        let signer_key_id = self
+            .signer_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AcalSchemaError::InvalidAttestationSignature(
+                    "signer_key_id ausente ou vazio".into(),
+                )
+            })?;
+        let _ = signer_key_id;
+        let nonce = self.nonce.filter(|&n| n > 0).ok_or_else(|| {
+            AcalSchemaError::InvalidAttestationSignature(
+                "nonce anti-replay ausente ou igual a zero".into(),
+            )
+        })?;
+        let _ = nonce;
+        let ctx = self.fips204_context.as_deref().ok_or_else(|| {
+            AcalSchemaError::InvalidAttestationSignature("fips204_context ausente".into())
+        })?;
+        if ctx.as_bytes() != ACAL_TELEMETRY_FIPS204_CONTEXT {
+            return Err(AcalSchemaError::InvalidAttestationSignature(format!(
+                "fips204_context inválido: esperado '{ACAL_TELEMETRY_FIPS204_CONTEXT_STR}', observado '{ctx}'"
+            )));
+        }
+        let sig_hex = self
+            .signature_mldsa65
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AcalSchemaError::InvalidAttestationSignature("signature_mldsa65 ausente".into())
+            })?;
+        let sig_bytes = hex::decode(sig_hex).map_err(|e| {
+            AcalSchemaError::InvalidAttestationSignature(format!(
+                "signature_mldsa65 hexadecimal inválida: {e}"
+            ))
+        })?;
+        let msg = self.canonical_signing_bytes()?;
+        arkhe_pqc_core::verify_ml_dsa_65(
+            public_key,
+            &msg,
+            &sig_bytes,
+            ACAL_TELEMETRY_FIPS204_CONTEXT,
+        )
+        .map_err(|e| AcalSchemaError::InvalidAttestationSignature(e.to_string()))
+    }
+
+    /// Valida os campos estruturais do payload IPC ACAL em modo fail-closed
+    /// (versão do esquema, proveniência, escopo, transições e limites numéricos).
+    pub fn validate_structure(&self) -> Result<(), AcalSchemaError> {
         if self.schema_version != ACAL_IPC_SCHEMA_VERSION {
             return Err(AcalSchemaError::InvalidSchemaVersion {
                 expected: ACAL_IPC_SCHEMA_VERSION.to_string(),
@@ -289,6 +479,70 @@ impl AcalTelemetryIpc {
         }
         Ok(())
     }
+
+    /// Valida todos os campos do payload IPC ACAL em modo fail-closed antes de
+    /// qualquer mutação de estado no runtime Rust.
+    ///
+    /// Para `AcalTauLabel::Confirmado`, exige presença e formato válidos de
+    /// `signer_key_id`, `nonce` (> 0), `fips204_context` (`"arkhe.acal.telemetry.v1"`)
+    /// e `signature_mldsa65` (3309 bytes em hexadecimal).
+    pub fn validate(&self) -> Result<(), AcalSchemaError> {
+        self.validate_structure()?;
+        if self.tau_status == AcalTauLabel::Confirmado {
+            if self
+                .signer_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                return Err(AcalSchemaError::InvalidAttestationSignature(
+                    "CONFIRMADO exige signer_key_id não vazio".into(),
+                ));
+            }
+            if self.nonce.filter(|&n| n > 0).is_none() {
+                return Err(AcalSchemaError::InvalidAttestationSignature(
+                    "CONFIRMADO exige nonce anti-replay > 0".into(),
+                ));
+            }
+            match self.fips204_context.as_deref() {
+                Some(ctx) if ctx.as_bytes() == ACAL_TELEMETRY_FIPS204_CONTEXT => {}
+                Some(ctx) => {
+                    return Err(AcalSchemaError::InvalidAttestationSignature(format!(
+                        "CONFIRMADO exige fips204_context '{ACAL_TELEMETRY_FIPS204_CONTEXT_STR}', observado '{ctx}'"
+                    )));
+                }
+                None => {
+                    return Err(AcalSchemaError::InvalidAttestationSignature(
+                        "CONFIRMADO exige fips204_context explícito".into(),
+                    ));
+                }
+            }
+            let sig_hex = self
+                .signature_mldsa65
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AcalSchemaError::InvalidAttestationSignature(
+                        "CONFIRMADO exige signature_mldsa65 não vazia".into(),
+                    )
+                })?;
+            let sig_bytes = hex::decode(sig_hex).map_err(|e| {
+                AcalSchemaError::InvalidAttestationSignature(format!(
+                    "signature_mldsa65 hexadecimal inválida: {e}"
+                ))
+            })?;
+            if sig_bytes.len() != arkhe_pqc_core::ML_DSA_65_SIG_LEN {
+                return Err(AcalSchemaError::InvalidAttestationSignature(format!(
+                    "comprimento inválido de signature_mldsa65: esperado {}, observado {}",
+                    arkhe_pqc_core::ML_DSA_65_SIG_LEN,
+                    sig_bytes.len()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Erro fail-closed ao validar ou ingerir um payload IPC ACAL malformado.
@@ -304,6 +558,14 @@ pub enum AcalSchemaError {
     },
     #[error("campo ACAL malformado: {0}")]
     MalformedField(String),
+    #[error("assinatura ML-DSA-65 de atestação ACAL inválida: {0}")]
+    InvalidAttestationSignature(String),
+    #[error("replay de telemetria ACAL detectado para signer '{signer_key_id}': nonce {nonce} <= último nonce {last_nonce}")]
+    ReplayDetected {
+        signer_key_id: String,
+        nonce: u64,
+        last_nonce: u64,
+    },
 }
 
 /// Resumo determinístico da ingestão de telemetria ACAL em um adaptador Rust.
@@ -405,6 +667,10 @@ mod tests {
             },
             focus_dwell_steps: 1,
             focus_transitions_tracked: 0,
+            signature_mldsa65: None,
+            signer_key_id: None,
+            nonce: None,
+            fips204_context: None,
         }
     }
 
@@ -461,18 +727,39 @@ mod tests {
         let decoded: AcalTelemetryIpc = serde_json::from_str(&json).expect("desserialização JSON");
         assert_eq!(decoded, in_mem);
 
-        let hw = sample_telemetry(
+        let mut hw = sample_telemetry(
             ACAL_IPC_SCHEMA_VERSION,
             AcalProvenance::HardwareAttested {
                 attestation_digest: "sha256:abcdef0123456789".into(),
             },
             AcalTauLabel::Confirmado,
         );
+        // Sem assinatura ML-DSA-65 ou nonce, CONFIRMADO deve falhar fechado.
+        assert!(matches!(
+            hw.validate(),
+            Err(AcalSchemaError::InvalidAttestationSignature(_))
+        ));
+
+        let (pk, sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+        hw.sign_mldsa65("hw-tee-signer-1", 1, &sk)
+            .expect("assinatura ML-DSA-65 deve suceder");
         hw.validate()
-            .expect("hardware_attested com digest não vazio + CONFIRMADO deve ser válido");
+            .expect("hardware_attested assinado com ML-DSA-65 + CONFIRMADO deve ser válido");
+        hw.verify_mldsa65(&pk.to_bytes(), ContextPolicy::Strict)
+            .expect("verificação ML-DSA-65 sob ContextPolicy::Strict deve suceder");
+
+        // Contexto FIPS 204 vazio ou divergente deve falhar fechado.
+        let mut bad_ctx = hw.clone();
+        bad_ctx.fips204_context = Some(String::new());
+        assert!(matches!(
+            bad_ctx.verify_mldsa65(&pk.to_bytes(), ContextPolicy::Strict),
+            Err(AcalSchemaError::InvalidAttestationSignature(_))
+        ));
+
         let hw_json = serde_json::to_string(&hw).expect("serialização JSON hw");
         assert!(hw_json.contains("\"provenance\":\"hardware_attested\""));
         assert!(hw_json.contains("\"attestation_digest\":\"sha256:abcdef0123456789\""));
+        assert!(hw_json.contains("\"fips204_context\":\"arkhe.acal.telemetry.v1\""));
         let hw_decoded: AcalTelemetryIpc =
             serde_json::from_str(&hw_json).expect("desserialização JSON hw");
         assert_eq!(hw_decoded, hw);
@@ -716,6 +1003,8 @@ mod tests {
                 < 1e-12
         );
 
+        let (mldsa_pk, mldsa_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+
         let vectors = manifest["vectors"]
             .as_array()
             .expect("array 'vectors' obrigatório");
@@ -781,19 +1070,37 @@ mod tests {
                         other => panic!("{id}: proveniência desconhecida '{other}'"),
                     };
 
-                    let payload = sample_telemetry(schema_version, provenance.clone(), tau_label);
-                    let payload_res = payload.validate();
+                    let mut payload =
+                        sample_telemetry(schema_version, provenance.clone(), tau_label);
                     let expected_valid = expected["valid"].as_bool().expect("expected.valid");
 
                     if expected_valid {
                         provenance
                             .validate_tau(tau_label)
                             .unwrap_or_else(|e| panic!("{id}: validate_tau deveria aceitar: {e}"));
-                        payload_res.unwrap_or_else(|e| {
+                        if tau_label == AcalTauLabel::Confirmado {
+                            assert!(
+                                matches!(
+                                    payload.validate(),
+                                    Err(AcalSchemaError::InvalidAttestationSignature(_))
+                                ),
+                                "{id}: CONFIRMADO sem assinatura ML-DSA-65 deve falhar fechado"
+                            );
+                            payload
+                                .sign_mldsa65("hw-tee-signer-1", prov_count as u64, &mldsa_sk)
+                                .expect("assinatura ML-DSA-65 deve suceder");
+                            payload
+                                .verify_mldsa65(&mldsa_pk.to_bytes(), ContextPolicy::Strict)
+                                .unwrap_or_else(|e| {
+                                    panic!("{id}: verificação ML-DSA-65 deveria aceitar: {e}")
+                                });
+                        }
+                        payload.validate().unwrap_or_else(|e| {
                             panic!("{id}: AcalTelemetryIpc::validate deveria aceitar: {e}")
                         });
                     } else {
-                        let err = payload_res
+                        let err = payload
+                            .validate()
                             .expect_err(&format!("{id}: caso negativo deveria falhar fechado"));
                         match expected["error_code"].as_str().expect("error_code") {
                             "invalid_provenance_tau" => {
@@ -897,6 +1204,146 @@ mod tests {
         assert!(
             abl_count >= 6,
             "cobertura mínima de vereditos de ablação violada"
+        );
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LeanAcalVectorFile {
+        schema_version: String,
+        source: String,
+        vector_count: usize,
+        vectors: Vec<LeanAcalVector>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct LeanAcalVector {
+        name: String,
+        provenance: String,
+        attestation_digest: Option<String>,
+        tau_status: AcalTauLabel,
+        lesion_mode: AcalLesionMode,
+        expected_tau_ok: bool,
+        expected_tau_verdict: String,
+        expected_coupling_ok: bool,
+        expected_coupling_verdict: String,
+    }
+
+    #[test]
+    fn validates_all_lean_acal_epistemic_vectors() {
+        let raw = include_str!("../../conformance/acal_epistemic_vectors.v1.json");
+        let parsed: LeanAcalVectorFile =
+            serde_json::from_str(raw).expect("vetores ACAL canônicos gerados por Lean inválidos");
+
+        assert_eq!(parsed.schema_version, "arkhe-acal-epistemic-vectors-v1");
+        assert_eq!(parsed.source, "lean-llm-agi/AcalEpistemic.lean");
+        assert_eq!(parsed.vector_count, parsed.vectors.len());
+        assert_eq!(
+            parsed.vectors.len(),
+            100,
+            "matriz canônica deve cobrir 4 casos de proveniência x 5 rótulos τ x 5 modos de lesão"
+        );
+
+        let (_mldsa_pk, mldsa_sk) = arkhe_pqc_core::keygen_ml_dsa_65_from_seed(&[0x42u8; 32]);
+
+        let mut saw_in_memory_confirmado_rejected = false;
+        let mut saw_empty_digest_rejected = false;
+        let mut saw_whitespace_digest_rejected = false;
+        let mut saw_lesion_rejections = [false; 4];
+
+        for vec in &parsed.vectors {
+            let provenance = match vec.provenance.as_str() {
+                "in_memory_simulation" => AcalProvenance::InMemorySimulation,
+                "hardware_attested" => AcalProvenance::HardwareAttested {
+                    attestation_digest: vec.attestation_digest.clone().unwrap_or_default(),
+                },
+                other => panic!(
+                    "proveniência desconhecida no vetor '{}': {}",
+                    vec.name, other
+                ),
+            };
+
+            let tau_res = provenance.validate_tau(vec.tau_status);
+            assert_eq!(
+                tau_res.is_ok(),
+                vec.expected_tau_ok,
+                "divergência validate_tau no vetor '{}' (veredito Lean: {})",
+                vec.name,
+                vec.expected_tau_verdict
+            );
+
+            let coupling_res = provenance.validate_tau_with_lesion(vec.tau_status, vec.lesion_mode);
+            assert_eq!(
+                coupling_res.is_ok(),
+                vec.expected_coupling_ok,
+                "divergência validate_tau_with_lesion no vetor '{}' (veredito Lean: {})",
+                vec.name,
+                vec.expected_coupling_verdict
+            );
+
+            // Também valida coerência com o envelope completo AcalTelemetryIpc::validate.
+            let mut payload =
+                sample_telemetry(ACAL_IPC_SCHEMA_VERSION, provenance.clone(), vec.tau_status);
+            if vec.expected_tau_ok && vec.tau_status == AcalTauLabel::Confirmado {
+                payload
+                    .sign_mldsa65("hw-tee-signer-1", 1, &mldsa_sk)
+                    .expect("assinatura ML-DSA-65 deve suceder");
+            }
+            assert_eq!(
+                payload.validate().is_ok(),
+                vec.expected_tau_ok,
+                "divergência AcalTelemetryIpc::validate no vetor '{}'",
+                vec.name
+            );
+
+            // Rastreamento explícito dos casos de fronteira obrigatórios.
+            if matches!(provenance, AcalProvenance::InMemorySimulation)
+                && vec.tau_status == AcalTauLabel::Confirmado
+            {
+                assert!(!vec.expected_tau_ok);
+                assert!(!vec.expected_coupling_ok);
+                assert!(tau_res.is_err());
+                saw_in_memory_confirmado_rejected = true;
+            }
+            if let AcalProvenance::HardwareAttested {
+                ref attestation_digest,
+            } = provenance
+            {
+                if attestation_digest.is_empty() {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_empty_digest_rejected = true;
+                } else if attestation_digest.trim().is_empty() {
+                    assert!(!vec.expected_tau_ok);
+                    assert!(!vec.expected_coupling_ok);
+                    assert!(tau_res.is_err());
+                    saw_whitespace_digest_rejected = true;
+                }
+            }
+            if vec.lesion_mode.is_lesioned() {
+                assert!(
+                    !vec.expected_coupling_ok,
+                    "lesão '{}' deve bloquear acoplamento no vetor '{}'",
+                    vec.lesion_mode.as_str(),
+                    vec.name
+                );
+                assert!(coupling_res.is_err());
+                match vec.lesion_mode {
+                    AcalLesionMode::Metacognition => saw_lesion_rejections[0] = true,
+                    AcalLesionMode::Broadcast => saw_lesion_rejections[1] = true,
+                    AcalLesionMode::AttentionSchema => saw_lesion_rejections[2] = true,
+                    AcalLesionMode::ProcessSelfModel => saw_lesion_rejections[3] = true,
+                    AcalLesionMode::None => unreachable!(),
+                }
+            }
+        }
+
+        assert!(saw_in_memory_confirmado_rejected);
+        assert!(saw_empty_digest_rejected);
+        assert!(saw_whitespace_digest_rejected);
+        assert!(
+            saw_lesion_rejections.iter().all(|&seen| seen),
+            "todos os 4 modos de lesão ACAL devem ser cobertos e rejeitados"
         );
     }
 }

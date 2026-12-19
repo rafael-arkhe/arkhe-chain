@@ -1266,3 +1266,119 @@ async fn fail_closed_startup_l1_uid_separation_so_peercred_and_uncertain_transpo
     role_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn capability_broker_non_blocking_health_during_sqlite_lock() {
+    use arkhe_kernel::broker::{AsyncDispatchJournal, Reservation};
+    use arkhe_kernel::broker_sqlite::AuthenticatedOperator;
+    use arkhe_runtime::capability_broker_daemon::BrokerJournal;
+    use axum::{routing::get, Router};
+    use std::time::{Duration, Instant};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "arkhe-broker-non-blocking-health-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("journal.sqlite");
+
+    // 1. Open BrokerJournal::Sqlite (backed by dedicated SQLite actor thread)
+    //    and disengage the global kill switch so reservations can execute.
+    let journal = Arc::new(BrokerJournal::sqlite(
+        SqliteDispatchJournal::open_halted(&db_path).unwrap(),
+    ));
+    let operator = AuthenticatedOperator::from_os_peer(0, None);
+    journal
+        .disengage_global_kill_switch_as(&operator, "non-blocking-health-test", 1_760_000_000)
+        .await
+        .expect("disengage global kill switch");
+
+    // 2. Start a lightweight /health HTTP listener on the SAME 1-worker Tokio runtime.
+    let health_app = Router::new().route("/health", get(|| async { "ok" }));
+    let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_addr = health_listener.local_addr().unwrap();
+    let health_task = tokio::spawn(async move {
+        let _ = axum::serve(health_listener, health_app).await;
+    });
+
+    // 3. Acquire an active SQLite write lock (`BEGIN IMMEDIATE`) on a separate OS thread
+    //    using `SqliteDispatchJournal::transact_authenticated` and hold it until signaled.
+    let (lock_acquired_tx, lock_acquired_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel::<()>();
+    let db_path_for_lock = db_path.clone();
+    let lock_thread = std::thread::spawn(move || {
+        let mut ext_journal = SqliteDispatchJournal::open(&db_path_for_lock).unwrap();
+        let _ = ext_journal.transact_authenticated(
+            "lock-holder",
+            Digest32([0xAA; 32]),
+            Digest32([0xBB; 32]),
+            Digest32([0xCC; 32]),
+            |_tx| {
+                let _ = lock_acquired_tx.send(());
+                let _ = release_lock_rx.recv_timeout(Duration::from_secs(2));
+                Err("intentional rollback to release BEGIN IMMEDIATE lock".to_owned())
+            },
+        );
+    });
+    lock_acquired_rx
+        .await
+        .expect("external connection must acquire BEGIN IMMEDIATE lock");
+
+    // 4. Fire a concurrent SQLite dispatch write against BrokerJournal on the 1-worker runtime.
+    //    With inline rusqlite + std::sync::Mutex, this blocks the single Tokio worker thread
+    //    inside busy_timeout until the 2s lock-holder timeout expires.
+    let journal_for_dispatch = Arc::clone(&journal);
+    let dispatch_task = tokio::spawn(async move {
+        journal_for_dispatch
+            .reserve(
+                "concurrent-agent",
+                Digest32([0x11; 32]),
+                Digest32([0x22; 32]),
+            )
+            .await
+    });
+
+    // Give the spawned dispatch task time to enter SQLite and contend on the write lock.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // 5. Probe /health and assert it responds within <50ms despite the active SQLite lock.
+    let start = Instant::now();
+    let mut stream = tokio::net::TcpStream::connect(health_addr)
+        .await
+        .expect("connect to /health");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write /health request");
+    let mut resp_bytes = Vec::new();
+    stream
+        .read_to_end(&mut resp_bytes)
+        .await
+        .expect("read /health response");
+    let elapsed = start.elapsed();
+
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 OK from /health, got: {resp_text}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "/health took {:?} while SQLite write lock was held (expected <50ms); Tokio worker was blocked!",
+        elapsed
+    );
+
+    // 6. Release the SQLite write lock and verify the queued dispatch reservation completes cleanly.
+    let _ = release_lock_tx.send(());
+    lock_thread.join().expect("lock holder thread must exit");
+
+    let reserve_outcome = dispatch_task
+        .await
+        .expect("dispatch task must not panic")
+        .expect("queued SQLite reservation must succeed once write lock is released");
+    assert!(matches!(reserve_outcome, Reservation::Acquired));
+
+    journal.shutdown().await;
+    health_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
